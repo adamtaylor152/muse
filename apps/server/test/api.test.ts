@@ -94,3 +94,15 @@ test('validation and upstream errors', { skip }, async () => {
   assert.equal((await noKey.inject({ method: 'POST', url: '/api/library', payload: { type: 'movie', tmdbId: 550 } })).statusCode, 503);
   await noKey.close();
 });
+
+test('the API describes itself as OpenAPI from the route schemas', { skip }, async () => {
+  const app = buildApp({ db });
+  const doc = (await app.inject({ url: '/api/openapi.json' })).json();
+  assert.equal(doc.openapi, '3.1.0');
+  const page = doc.paths['/api/library/page'].get;
+  assert.ok(page.parameters.some((p: { name: string; in: string; required: boolean }) => p.name === 'type' && p.in === 'query' && p.required));
+  assert.ok(doc.paths['/api/works/{id}'].patch.requestBody.content['application/json'].schema.properties.versions);
+  assert.ok(doc.paths['/api/library/{id}'].delete.parameters.some((p: { name: string; in: string }) => p.name === 'id' && p.in === 'path'));
+  assert.ok(Object.keys(doc.paths).length > 80);
+  await app.close();
+});

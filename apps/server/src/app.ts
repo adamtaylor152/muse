@@ -1,7 +1,7 @@
 import { HttpError, type Tmdb } from '@muse/metadata';
 import Fastify from 'fastify';
 import type pg from 'pg';
-import { addToLibrary, listLibrary, removeFromLibrary, type TmdbType } from './library.ts';
+import { addToLibrary, libraryIndex, libraryPage, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
 import { acquireRoutes } from './routes-acquire.ts';
@@ -13,6 +13,11 @@ import { enqueue } from './jobs.ts';
 
 export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch }) {
   const app = Fastify();
+
+  // Every route's own validation schema doubles as the public API description at /api/openapi.json.
+  const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
+  app.addHook('onRoute', (r) => { if (r.url.startsWith('/api/')) routes.push({ method: r.method, url: r.url, schema: r.schema as Record<string, unknown> | undefined }); });
+  app.get('/api/openapi.json', async () => openApi(routes));
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof HttpError) {
@@ -32,6 +37,15 @@ export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: T
   app.get('/api/health', async () => ({ ok: true, tmdb: Boolean(tmdb) }));
 
   app.get('/api/library', async () => listLibrary(db));
+  app.get('/api/library/index', async () => libraryIndex(db));
+  app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
+    schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
+      type: { enum: ['movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted'] },
+      decade: { type: 'integer', minimum: 1800, maximum: 2200 }, monitored: { type: 'boolean' },
+      sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
+      offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
+    } } },
+  }, async (req) => libraryPage(db, req.query));
 
   app.post<{ Body: { type: TmdbType; tmdbId: number } }>(
     '/api/library',
@@ -71,4 +85,43 @@ export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: T
   });
 
   return app;
+}
+
+type RouteInfo = { method: string | string[]; url: string; schema?: Record<string, unknown> };
+
+/** OpenAPI 3.1 from the registered routes. JSON Schema validation rules map across as they are. */
+export function openApi(routes: RouteInfo[]) {
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const r of routes) {
+    if (r.url === '/api/openapi.json') continue;
+    const path = r.url.replace(/:(\w+)/g, '{$1}');
+    const s = r.schema ?? {};
+    const params = (where: 'path' | 'query', schema: unknown) => {
+      const props = (schema as { properties?: Record<string, unknown>; required?: string[] } | undefined);
+      return Object.entries(props?.properties ?? {}).map(([name, sch]) => ({ name, in: where, required: where === 'path' || Boolean(props?.required?.includes(name)), schema: sch }));
+    };
+    const pathParams = [...r.url.matchAll(/:(\w+)/g)].map((m) => m[1]!);
+    const declared = params('path', s.params);
+    const op = {
+      tags: [path.split('/')[2]],
+      parameters: [
+        ...declared,
+        ...pathParams.filter((p) => !declared.some((d) => d.name === p)).map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })),
+        ...params('query', s.querystring),
+      ],
+      ...(s.body ? { requestBody: { required: true, content: { 'application/json': { schema: s.body } } } } : {}),
+      responses: { default: { description: 'JSON; errors are { "error": "plain-language message" }' } },
+    };
+    for (const m of [r.method].flat()) {
+      if (m === 'HEAD' || m === 'OPTIONS') continue;
+      (paths[path] ??= {})[m.toLowerCase()] = op;
+    }
+  }
+  return {
+    openapi: '3.1.0',
+    info: { title: 'MUSE API', version: '1', description: 'Everything the MUSE web app does goes through this API. Authenticate with a session cookie or an X-Api-Key header (make a key under Settings → Your account).' },
+    components: { securitySchemes: { apiKey: { type: 'apiKey', in: 'header', name: 'X-Api-Key' } } },
+    security: [{ apiKey: [] }],
+    paths: Object.fromEntries(Object.entries(paths).sort(([a], [b]) => a.localeCompare(b))),
+  };
 }

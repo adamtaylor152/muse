@@ -7,7 +7,7 @@ import { parse } from '@muse/parser';
 import { refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
-import { backupJob, retentionJob } from './routes-people.ts';
+import { backupJob, retentionJob, syncWatchlists } from './routes-people.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
@@ -48,6 +48,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       }
     },
     retention: async () => retentionJob(db),
+    'sync-watchlists': async () => syncWatchlists(db, tmdb, f),
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),
     'import-download': async ({ grabId, path }) => importDownload(db, String(grabId), path ? String(path) : null),

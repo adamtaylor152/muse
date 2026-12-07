@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { basename, dirname } from 'node:path';
+import { readdir, readFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { AcoustId, MusicBrainz, type AcoustIdMatch, type Fetch } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
@@ -48,10 +49,19 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string)
 export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: string) {
   const { rows: [rg] } = await db.query<{ value: string }>(`select value from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current'`, [albumId]);
   if (!rg) return;
-  const editions = (await mb.releases(rg.value)).filter((e) => e.status === 'Official' || !e.status);
-  const pick = editions.sort((x, y) => (x.date ?? '9999').localeCompare(y.date ?? '9999'))[0];
+  const { rows: [{ pinned } = { pinned: null }] } = await db.query<{ pinned: string | null }>(`select metadata->'edition'->>'mbid' as pinned from work where id = $1 and (metadata->'edition'->>'pinned')::boolean`, [albumId]);
+  const all = await mb.releases(rg.value);
+  const editions = all.filter((e) => e.status === 'Official' || !e.status);
+  // A chosen edition wins; otherwise the earliest official one.
+  const pick = all.find((e) => e.mbid === pinned) ?? editions.sort((x, y) => (x.date ?? '9999').localeCompare(y.date ?? '9999'))[0];
   if (!pick) return;
-  await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [albumId, { edition: { mbid: pick.mbid, title: pick.title, date: pick.date, country: pick.country } }]);
+  await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [albumId, { edition: { mbid: pick.mbid, title: pick.title, date: pick.date, country: pick.country, pinned: pick.mbid === pinned } }]);
+  // Tracks from another edition go; files map onto the new track list below.
+  await db.query(
+    `delete from unit u where u.work_id = $1 and u.kind = 'track' and not exists (select 1 from external_id e where e.unit_id = u.id and e.provider = 'musicbrainz' and e.namespace = 'track' and e.value = any ($2::text[]))`,
+    [albumId, pick.media.flatMap((m) => m.tracks.map((t) => t.mbid))],
+  );
+  await db.query(`update file set unit_ids = '{}', facts = facts - 'acoustid' where work_id = $1 and not (facts ? 'manual') and not (unit_ids <@ array(select id from unit where work_id = $1))`, [albumId]);
   for (const medium of pick.media) {
     for (const t of medium.tracks) {
       const known = await db.query<{ unit_id: string }>(`select unit_id from external_id where provider = 'musicbrainz' and namespace = 'track' and value = $1`, [t.mbid]);
@@ -86,6 +96,40 @@ export function envFingerprinter(f?: Fetch): Fingerprinter | null {
 
 let last = 0;
 
+export type CueTrack = { track: number; title: string | null; startSec: number };
+
+/** Tracks for one audio file from a cue sheet: TRACK numbers, TITLEs and INDEX 01 start times (mm:ss:ff, 75 frames a second). */
+export function parseCue(text: string, audioName: string): CueTrack[] {
+  const out: CueTrack[] = [];
+  let inFile = false;
+  for (const raw of text.replace(/^﻿/, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    const file = line.match(/^FILE\s+"?(.+?)"?\s+\w+$/i);
+    if (file) { inFile = basename(file[1]!).toLowerCase() === audioName.toLowerCase(); continue; }
+    if (!inFile) continue;
+    const track = line.match(/^TRACK\s+(\d+)\s+AUDIO/i);
+    if (track) { out.push({ track: Number(track[1]), title: null, startSec: 0 }); continue; }
+    const cur = out.at(-1);
+    if (!cur) continue;
+    const title = line.match(/^TITLE\s+"(.*)"$/i);
+    if (title) cur.title = title[1]!;
+    const index = line.match(/^INDEX\s+01\s+(\d+):(\d{2}):(\d{2})$/i);
+    if (index) cur.startSec = Number(index[1]) * 60 + Number(index[2]) + Number(index[3]) / 75;
+  }
+  return out;
+}
+
+/** The cue sheet next to an audio file that lists more than one track for it, if any. */
+// ponytail: reads the folder once per audio file; cache per folder if music scans get slow.
+async function cueFor(path: string): Promise<CueTrack[] | undefined> {
+  const dir = dirname(path);
+  for (const name of (await readdir(dir).catch(() => [])).filter((n) => n.toLowerCase().endsWith('.cue'))) {
+    const tracks = parseCue(await readFile(join(dir, name), 'utf8').catch(() => ''), basename(path));
+    if (tracks.length > 1) return tracks;
+  }
+  return undefined;
+}
+
 const TRACK_NO = /^(?:(\d)[-. ])?(\d{1,3})[\s._-]/;
 
 /**
@@ -109,6 +153,15 @@ export async function mapMusicFiles(db: pg.Pool, workId: string, fingerprint: Fi
   for (const albumId of albumIds) {
     const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1 and not (facts ? 'manual')`, [albumId]);
     for (const f of files) {
+      // A whole album in one file: its cue sheet lists the tracks it holds.
+      const cue = await cueFor(f.path);
+      if (cue) {
+        await db.query(
+          `update file set facts = facts || jsonb_build_object('cue', $3::jsonb), unit_ids = coalesce((select array_agg(id) from unit where work_id = $2 and kind = 'track' and (numbering->>'track')::int = any ($4::int[])), '{}') where id = $1`,
+          [f.id, albumId, JSON.stringify(cue), cue.map((t) => t.track)],
+        );
+        continue;
+      }
       const m = basename(f.path).match(TRACK_NO);
       if (!m) continue;
       const disc = m[1] ? Number(m[1]) : null;
@@ -154,6 +207,29 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const id = await addArtist(db, mb, req.body.mbid, req.body.monitor ?? 'all', root?.id);
     return reply.code(201).send({ id });
+  });
+
+  /** Editions (pressings) of an album, to pick the one whose track list MUSE should follow. */
+  app.get<{ Params: { id: string } }>('/api/music/albums/:id/editions', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req, reply) => {
+    const { rows: [a] } = await db.query<{ rg: string; current: string | null }>(
+      `select e.value as rg, w.metadata->'edition'->>'mbid' as current from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' where w.id = $1`, [req.params.id]);
+    if (!a) return reply.code(404).send({ error: 'Album not found' });
+    return (await mb.releases(a.rg)).map((e) => ({
+      mbid: e.mbid, title: e.title, date: e.date, country: e.country, status: e.status, disambiguation: e.disambiguation,
+      formats: [...new Set(e.media.map((m) => m.format).filter(Boolean))], tracks: e.media.reduce((n, m) => n + m.tracks.length, 0), current: e.mbid === a.current,
+    })).sort((x, y) => (x.date ?? '9999').localeCompare(y.date ?? '9999'));
+  });
+
+  app.put<{ Params: { id: string }; Body: { mbid: string | null } }>('/api/music/albums/:id/edition', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: ['string', 'null'], pattern: '^[0-9a-f-]{36}$' } } } },
+  }, async (req, reply) => {
+    const r = await db.query(
+      `update work set metadata = metadata || jsonb_build_object('edition', coalesce(metadata->'edition', '{}') || jsonb_build_object('mbid', $2::text, 'pinned', $2::text is not null)) where id = $1 and kind = 'album'`,
+      [req.params.id, req.body.mbid],
+    );
+    if (!r.rowCount) return reply.code(404).send({ error: 'Album not found' });
+    await syncAlbumTracks(db, mb, req.params.id);
+    return reply.code(204).send();
   });
 
   /** Artist page: albums with have/total tracks. */

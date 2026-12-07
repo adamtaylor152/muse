@@ -1,10 +1,10 @@
 import { Link, useParams } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
-import { api, bytes, useApi } from './api.ts';
+import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item, type Status } from './data.ts';
-import { entryToItem, libraryList, removeFromLibrary, statusOf, toast, useLibrary } from './library.ts';
+import { entryToItem, libraryList, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, WorkPanel } from './work.tsx';
 
@@ -128,11 +128,62 @@ function AttentionBanner() {
 }
 
 // ---------- Library grids ----------
-const FILTERS: (Status | 'all')[] = ['all', 'available', 'pending', 'wanted', 'problem'];
+const FILTERS: (Status | 'all')[] = ['all', 'available', 'wanted'];
+const OFFLINE_FILTERS: (Status | 'all')[] = ['all', 'available', 'pending', 'wanted', 'problem'];
 
-type Filters = { status: Status | 'all'; q: string; decade: string; monitored: '' | 'yes' | 'no'; sort: 'added' | 'title' | 'year' };
+type Sort = 'added' | 'title' | 'year' | 'size';
+type Filters = { status: Status | 'all'; q: string; decade: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
 type SavedView = { name: string; type: string; filters: Filters };
+type LibPage = { total: number; items: Entry[]; decades: number[] };
+const PAGE = 60;
+
+/** Pages of one library tab from the server; more load as the end of the grid scrolls into view. */
+function useLibraryPages(type: 'movie' | 'tv' | 'music', f: Filters, enabled: boolean) {
+  const [q, setQ] = useState(f.q);
+  useEffect(() => { const t = setTimeout(() => setQ(f.q), 250); return () => clearTimeout(t); }, [f.q]);
+  const qs = new URLSearchParams({
+    type, sort: f.sort, ...(f.dir ? { dir: f.dir } : {}), ...(q.trim() ? { q: q.trim() } : {}),
+    ...(f.status === 'available' || f.status === 'wanted' ? { status: f.status } : {}),
+    ...(f.decade ? { decade: f.decade } : {}), ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
+  }).toString();
+  const [page, setPage] = useState<LibPage & { qs: string; loading: boolean }>();
+  const shown = useRef(PAGE);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    shown.current = PAGE;
+    const load = () => api<LibPage>(`/library/page?${qs}&limit=${Math.min(200, shown.current)}`)
+      .then((p) => live && setPage({ ...p, qs, loading: false }))
+      .catch(() => undefined);
+    void load();
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const off = onLive((kind) => { if (kind === 'activity') { clearTimeout(t); t = setTimeout(load, 800); } });
+    return () => { live = false; off(); clearTimeout(t); };
+  }, [qs, enabled]);
+  const current = page?.qs === qs ? page : undefined;
+  const more = async () => {
+    if (!current || current.loading || current.items.length >= current.total) return;
+    setPage({ ...current, loading: true });
+    const p = await api<LibPage>(`/library/page?${qs}&offset=${current.items.length}&limit=${PAGE}`).catch(() => undefined);
+    setPage((s) => (s?.qs === qs ? { ...s, items: p ? [...s.items, ...p.items] : s.items, total: p?.total ?? s.total, loading: false } : s));
+    shown.current = current.items.length + PAGE;
+  };
+  return { page: current, more };
+}
+
+/** Calls onVisible whenever it scrolls near the viewport. */
+function LoadMore({ onVisible }: { onVisible: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const cb = useRef(onVisible);
+  cb.current = onVisible;
+  useEffect(() => {
+    const io = new IntersectionObserver((e) => e[0]?.isIntersecting && cb.current(), { rootMargin: '800px' });
+    if (ref.current) io.observe(ref.current);
+    return () => io.disconnect();
+  }, []);
+  return <div ref={ref} className="load-more" aria-hidden="true" />;
+}
 
 export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const me = useMe();
@@ -142,19 +193,19 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const { data: views, setData: setViews } = useApi<SavedView[]>('/me/views');
   const [view, setView] = useState<'posters' | 'list'>(() => (localStorage.getItem('muse.view') as 'list') ?? 'posters');
   const pickView = (v: 'posters' | 'list') => { setView(v); localStorage.setItem('muse.view', v); };
-  // ponytail: sample catalog stands in when the server is offline, so the shell still demos.
-  const offline = !c?.live || !!lib.error;
-  const all = offline && type !== 'music' ? (!c ? [] : type === 'movie' ? c.movies : c.tv)
-    : libraryList(lib).filter((i) => i.type === type && (type !== 'music' || i.kind === 'artist'));
-  const entryOf = (i: Item) => [...lib.entries.values()].find((e) => e.id === i.workId);
+  // Sample titles only when the MUSE server can't be reached; a server without a TMDB key still shows the real library.
+  const offline = !!lib.error;
+  const { page, more } = useLibraryPages(type, f, !offline || type === 'music');
   const needle = f.q.trim().toLowerCase();
-  const shown = all
+  const sample = offline && type !== 'music' ? (!c ? [] : type === 'movie' ? c.movies : c.tv)
     .filter((i) => f.status === 'all' || statusOf(i, lib) === f.status)
     .filter((i) => !needle || i.title.toLowerCase().includes(needle))
     .filter((i) => !f.decade || (i.year !== undefined && Math.floor(i.year / 10) * 10 === Number(f.decade)))
-    .filter((i) => !f.monitored || (entryOf(i)?.monitored ?? true) === (f.monitored === 'yes'))
-    .sort((a, b) => f.sort === 'title' ? a.title.localeCompare(b.title) : f.sort === 'year' ? (b.year ?? 0) - (a.year ?? 0) : 0);
-  const decades = [...new Set(all.map((i) => i.year && Math.floor(i.year / 10) * 10).filter(Boolean))].sort().reverse() as number[];
+    .sort((a, b) => f.sort === 'title' ? a.title.localeCompare(b.title) : f.sort === 'year' ? (b.year ?? 0) - (a.year ?? 0) : 0) : undefined;
+  const entries = page?.items ?? [];
+  const count = sample ? sample.length : entries.length;
+  const total = sample ? sample.length : page?.total ?? 0;
+  const decades = sample ? [...new Set(sample.map((i) => i.year && Math.floor(i.year / 10) * 10).filter(Boolean))].sort().reverse() as number[] : page?.decades ?? [];
   const mine = (views ?? []).filter((v) => v.type === type);
   const saveViews = async (next: SavedView[]) => {
     setViews(next);
@@ -167,8 +218,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const filtered = JSON.stringify(f) !== JSON.stringify(NO_FILTERS);
   const title = { movie: 'Movies', tv: 'TV', music: 'Music' }[type];
   const noun = type === 'movie' ? 'movie' : type === 'music' ? 'music' : 'TV';
-  const emptyText = !c || !lib.loaded ? 'Loading…'
-    : all.length ? 'Nothing matches these filters. Clear them to see everything.'
+  const emptyText = !c || (!sample && !page) ? 'Loading…'
+    : filtered ? 'Nothing matches these filters. Clear them to see everything.'
     : type === 'music' ? 'No artists yet. Find one above, or add your music folder in Settings.'
     : `Your ${noun} library is empty. Add ${type === 'movie' ? 'films' : 'shows'} from Home or search with ⌘K.`;
   return (
@@ -189,7 +240,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
       <div className="filters">
         <input type="search" aria-label={`Filter ${title.toLowerCase()}`} placeholder="Filter by title" value={f.q} onChange={(e) => setF({ ...f, q: e.target.value })} />
         <select aria-label="Status" value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as Filters['status'] })}>
-          {FILTERS.map((s) => <option key={s} value={s}>{s === 'all' ? 'Any status' : STATUS_LABEL[s]}</option>)}
+          {(offline ? OFFLINE_FILTERS : FILTERS).map((s) => <option key={s} value={s}>{s === 'all' ? 'Any status' : STATUS_LABEL[s]}</option>)}
         </select>
         {decades.length > 1 && (
           <select aria-label="Decade" value={f.decade} onChange={(e) => setF({ ...f, decade: e.target.value })}>
@@ -201,53 +252,54 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
             <option value="">Downloading or not</option><option value="yes">Downloading new releases</option><option value="no">Not downloading</option>
           </select>
         )}
-        <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Filters['sort'] })}>
+        <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Sort, dir: undefined })}>
           <option value="added">Recently added</option><option value="title">Title</option><option value="year">Newest first</option>
+          {!offline && <option value="size">Largest first</option>}
         </select>
         {filtered && <button className="link-btn" onClick={() => setF(NO_FILTERS)}>Clear</button>}
         {filtered && !offline && <button className="link-btn" onClick={saveView}>Save this view</button>}
-        {!offline && type !== 'music' && shown.length > 0 && (
+        {!offline && total > 0 && <span className="muted filter-count">{total} {total === 1 ? 'title' : 'titles'}</span>}
+        {!offline && type !== 'music' && count > 0 && (
           <div className="chips view-toggle" role="group" aria-label="View">
             <button aria-pressed={view === 'posters'} onClick={() => pickView('posters')}>Posters</button>
             <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
           </div>
         )}
       </div>
-      {shown.length && view === 'list' && !offline && type !== 'music' ? (
-        <LibraryTable items={shown} />
-      ) : shown.length ? (
-        <div className={type === 'music' ? 'grid grid-square' : 'grid'}>{shown.map((i) => <PosterCard key={i.id} item={i} />)}</div>
-      ) : (
+      {!count ? (
         <p className="empty">{emptyText}</p>
+      ) : sample ? (
+        <div className="grid">{sample.map((i) => <PosterCard key={i.id} item={i} />)}</div>
+      ) : view === 'list' && type !== 'music' ? (
+        <LibraryTable entries={entries} sort={f.sort} dir={f.dir} onSort={(sort, dir) => setF({ ...f, sort, dir })} />
+      ) : (
+        <div className={type === 'music' ? 'grid grid-square' : 'grid'}>{entries.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</div>
       )}
+      {!sample && page && count < total && <LoadMore onVisible={() => void more()} />}
     </div>
   );
 }
 
-/** Dense list for big libraries: sortable by any column. */
-function LibraryTable({ items }: { items: Item[] }) {
-  const lib = useLibrary();
-  const [sort, setSort] = useState<{ key: 'title' | 'year' | 'status' | 'size' | 'added'; dir: 1 | -1 }>({ key: 'title', dir: 1 });
-  const rows = items.map((i) => ({ item: i, entry: [...lib.entries.values()].find((e) => e.id === i.workId) }));
-  const val = (r: (typeof rows)[number]) => ({ title: r.item.title.toLowerCase(), year: r.item.year ?? 0, status: statusOf(r.item, lib), size: r.entry?.sizeOnDisk ?? 0, added: r.entry?.addedAt ?? '' })[sort.key];
-  rows.sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * sort.dir);
-  const th = (key: typeof sort.key, label: string) => (
-    <th aria-sort={sort.key === key ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined}>
-      <button onClick={() => setSort({ key, dir: sort.key === key ? (-sort.dir as 1 | -1) : 1 })}>{label}</button>
+/** Dense list for big libraries; sorting happens on the server. */
+function LibraryTable({ entries, sort, dir, onSort }: { entries: Entry[]; sort: Sort; dir?: 'asc' | 'desc'; onSort: (s: Sort, d: 'asc' | 'desc') => void }) {
+  const current = dir ?? (sort === 'title' ? 'asc' : 'desc');
+  const th = (key: Sort, label: string) => (
+    <th aria-sort={sort === key ? (current === 'asc' ? 'ascending' : 'descending') : undefined}>
+      <button onClick={() => onSort(key, sort === key ? (current === 'asc' ? 'desc' : 'asc') : key === 'title' ? 'asc' : 'desc')}>{label}</button>
     </th>
   );
   return (
     <table className="lib-table">
-      <thead><tr>{th('title', 'Title')}{th('year', 'Year')}{th('status', 'Status')}<th>Episodes</th>{th('size', 'On disk')}{th('added', 'Added')}</tr></thead>
+      <thead><tr>{th('title', 'Title')}{th('year', 'Year')}<th>Status</th><th>Episodes</th>{th('size', 'On disk')}{th('added', 'Added')}</tr></thead>
       <tbody>
-        {rows.map(({ item, entry }) => (
-          <tr key={item.id}>
-            <td><Link {...detailLink(item)}>{item.title}</Link></td>
-            <td>{item.year ?? ''}</td>
-            <td><span className={`s-${statusOf(item, lib)}`}>{STATUS_LABEL[statusOf(item, lib)]}</span></td>
-            <td>{entry?.episodes ? `${entry.episodes.have} of ${entry.episodes.total}` : ''}</td>
-            <td>{entry?.sizeOnDisk ? bytes(entry.sizeOnDisk) : ''}</td>
-            <td>{entry ? new Date(entry.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : ''}</td>
+        {entries.map((e) => (
+          <tr key={e.id}>
+            <td><Link {...detailLink(entryToItem(e))}>{e.title}</Link></td>
+            <td>{e.year ?? ''}</td>
+            <td><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span></td>
+            <td>{e.episodes ? `${e.episodes.have} of ${e.episodes.total}` : ''}</td>
+            <td>{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
+            <td>{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
           </tr>
         ))}
       </tbody>

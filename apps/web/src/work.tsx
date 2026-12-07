@@ -48,6 +48,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
   const { data: targets } = useApi<Target[]>(admin ? '/quality/targets' : null);
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
+  const [edition, setEdition] = useState(false);
   if (!data) return null;
   const e = data.entry;
 
@@ -124,6 +125,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
           {standalone && <button className="pill pill-glass" onClick={searchNow}>Search now</button>}
           <button className="pill pill-glass" onClick={() => setSearch({ label: e.title })}>Choose a release</button>
           {data.files.length > 0 && <button className="pill pill-glass" onClick={() => setRename(true)}>Rename files</button>}
+          {e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
         </div>
       )}
       <div className="work-facts muted">
@@ -211,6 +213,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
       )}
       <div><ReportProblem workId={workId} title={e.title} /></div>
       {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
+      {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
     </section>
   );
@@ -292,7 +295,42 @@ function RenamePreview({ workId, onClose }: { workId: string; onClose: () => voi
 }
 
 // ---------- Music ----------
-type Album = { id: string; title: string; year: number | null; monitored: boolean; cover: string | null; type: string | null; tracks: number; have: number; files: number };
+type Edition = { mbid: string; title: string; date: string | null; country: string | null; status: string | null; disambiguation: string; formats: string[]; tracks: number; current: boolean };
+
+/** Pick which pressing of an album MUSE follows: its track list decides what counts as complete. */
+function EditionPicker({ workId, onClose }: { workId: string; onClose: () => void }) {
+  const { data } = useApi<Edition[]>(`/music/albums/${workId}/editions`);
+  const choose = async (mbid: string | null, label: string) => {
+    try {
+      await api(`/music/albums/${workId}/edition`, { method: 'PUT', json: { mbid } });
+      toast(mbid ? `Following the ${label} track list.` : 'MUSE will pick the edition again.');
+      onClose();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <Modal title="Choose an edition" onClose={onClose}>
+      <p className="muted">The edition decides which tracks this album should have. Files you already have are matched to the new track list.</p>
+      {!data ? <p className="empty">Looking up editions on MusicBrainz…</p> : (
+        <ul className="rows">
+          {data.map((ed) => (
+            <li key={ed.mbid} className="row">
+              <div className="row-main">
+                <span className="row-title">{ed.title}{ed.disambiguation ? ` (${ed.disambiguation})` : ''}</span>
+                <small className="muted">{[ed.date?.slice(0, 4), ed.country, ed.formats.join(' + '), `${ed.tracks} tracks`, ed.status && ed.status !== 'Official' ? ed.status : null].filter(Boolean).join(', ')}</small>
+              </div>
+              {ed.current ? <span className="s-available">Following</span> : <button className="pill pill-glass" onClick={() => choose(ed.mbid, ed.title)}>Use this</button>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <button className="link-btn" onClick={() => choose(null, '')}>Let MUSE choose</button>
+    </Modal>
+  );
+}
+
+type Album ={ id: string; title: string; year: number | null; monitored: boolean; cover: string | null; type: string | null; tracks: number; have: number; files: number };
 
 function Artist({ entry }: { entry: Entry }) {
   const { data } = useApi<{ albums: Album[] }>(`/music/artists/${entry.id}`, ['activity']);

@@ -12,6 +12,7 @@ export default defineConfig({
   workers: 1,
   use: { baseURL: 'http://127.0.0.1:5174', trace: 'retain-on-failure' },
   webServer: [
+    { command: 'node e2e/mocks.ts', cwd: '..', port: 4200, reuseExistingServer: false },
     { command: 'node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '' }, reuseExistingServer: false },
     { command: 'pnpm --filter @muse/web exec vite --host 127.0.0.1 --port 5174 --strictPort --bypass-lock', cwd: '..', port: 5174, env: { MUSE_API: 'http://127.0.0.1:4100' }, reuseExistingServer: false },
   ],

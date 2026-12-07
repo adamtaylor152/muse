@@ -4,12 +4,12 @@ import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
-import { retentionCandidates } from '@muse/mediaserver';
+import { plexWatchlist, retentionCandidates } from '@muse/mediaserver';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { notifyHook } from './acquire.ts';
-import { can, type User } from './auth.ts';
+import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
 import { attentionActions } from './routes-core.ts';
@@ -93,8 +93,96 @@ const REQ_SELECT = `
   left join source_record s on s.provider = 'tmdb' and s.namespace = x.namespace and s.value = x.value
   left join app_user u on u.id = r.user_id left join app_user d on d.id = r.decided_by`;
 
+export type RequestBody = { type: TmdbType; tmdbId: number; seasons?: number[]; is4k?: boolean; note?: string };
+const out = (code: number, body: unknown) => ({ code, body });
+
+/** One click: auto-approvers get it added straight away; everyone else creates a pending request. Shared by the API and watchlist sync. */
+export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetch | undefined, u: User | undefined, body: RequestBody): Promise<{ code: number; body: unknown }> {
+  if (!tmdb) return out(503, { error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
+  const { type, tmdbId } = body;
+  if (u && !can(u, 'request') && !can(u, `request_${type === 'movie' ? 'movie' : 'tv'}`)) return out(403, { error: 'Your account can’t make requests' });
+  if (body.is4k && u && !can(u, 'request_4k')) return out(403, { error: 'Your account can’t request 4K' });
+  const details = (type === 'movie' ? await tmdb.get<Record<string, unknown> & { id: number; title?: string; release_date?: string }>(`/movie/${tmdbId}`, { append_to_response: 'external_ids,release_dates' })
+    : await tmdb.get<Record<string, unknown> & { id: number; name?: string; first_air_date?: string }>(`/tv/${tmdbId}`, { append_to_response: 'external_ids,content_ratings' }));
+  if (u && overCap(certification(details), u.ratingCap)) return out(403, { error: `This is rated ${certification(details)}, above your limit of ${u.ratingCap}` });
+  const auto = !u || can(u, 'auto_approve') || can(u, `auto_approve_${type === 'movie' ? 'movie' : 'tv'}`);
+  const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; external_ids?: { imdb_id?: string; tvdb_id?: number } };
+  const date = d.release_date || d.first_air_date;
+  const ns = type === 'movie' ? 'movie' : 'series';
+  const aliases = [{ provider: 'tmdb', namespace: type, value: String(d.id) }, ...(d.external_ids?.imdb_id ? [{ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id }] : []), ...(d.external_ids?.tvdb_id ? [{ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) }] : [])];
+  const { id: workId } = await upsertWork(db, { kind: ns, title: d.title ?? d.name ?? 'Untitled', year: date ? Number(date.slice(0, 4)) : null, aliases, inLibrary: false });
+  await saveTmdbRecord(db, type, details as Parameters<typeof saveTmdbRecord>[2]);
+  const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved') and is_4k = $2`, [workId, Boolean(body.is4k)]);
+  if (dupe.rowCount) return out(409, { error: 'Someone already asked for this' });
+  if (u) {
+    const q = await quotaLeft(db, u, type);
+    if (q && q.left === 0) return out(429, { error: `You’ve used your ${q.limit} ${type === 'movie' ? 'movie' : 'TV'} requests for the last ${q.days} days` });
+  }
+  const { rows: [r] } = await db.query<{ id: string }>(
+    `insert into request (work_id, user_id, status, seasons, is_4k, note, decided_at) values ($1, $2, $3, $4, $5, $6, case when $3 = 'approved' then now() end) returning id`,
+    [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.seasons ?? [], Boolean(body.is4k), body.note ?? null],
+  );
+  if (auto) await approveWork(db, tmdb, workId, type, tmdbId, body.seasons);
+  await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${auto ? ' (approved automatically)' : ''}` });
+  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+  return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
+}
+
+async function approveWork(d: pg.Pool, tmdb: Tmdb | undefined, workId: string, type: TmdbType, tmdbId: number, seasons?: number[]) {
+  await addToLibrary(d, tmdb!, type, tmdbId);
+  if (type === 'tv' && seasons?.length) await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
+}
+
+/**
+ * Plex watchlists become requests: for each user who turned it on, anything new on their watchlist is asked for
+ * with their own permissions, quota and rating cap. Each item is tried once, unless the quota was full.
+ */
+export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fetch) {
+  if (!tmdb) return;
+  const { rows: users } = await db.query<User>(
+    `select ${USER_COLS} from app_user u where exists (select 1 from setting where key = 'watchlist:' || u.id and value = 'true'::jsonb)
+       and exists (select 1 from setting where key = 'plex.userToken:' || u.id)`,
+  );
+  for (const u of users) {
+    const token = await getSetting<string>(db, `plex.userToken:${u.id}`);
+    if (!token) continue;
+    let items;
+    try {
+      items = await plexWatchlist(token, { fetch: f });
+    } catch (err) {
+      await raise(db, { kind: 'watchlist', title: `Can’t read ${u.username}’s Plex watchlist`, detail: `${(err as Error).message}. Signing in with Plex again usually fixes this.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist:${u.id}` });
+      continue;
+    }
+    const seen = new Set((await getSetting<string[]>(db, `watchlist.seen:${u.id}`)) ?? []);
+    for (const it of items) {
+      const tmdbId = Number(it.aliases.find((a) => a.provider === 'tmdb')?.value);
+      const type = it.type === 'movie' ? 'movie' : it.type === 'show' ? 'tv' : undefined;
+      const key = `${type}:${tmdbId}`;
+      if (!type || !tmdbId || seen.has(key)) continue;
+      const owned = await db.query(`select 1 from external_id e join work w on w.id = e.work_id where e.provider = 'tmdb' and e.namespace = $1 and e.value = $2 and w.added_at is not null`, [type, String(tmdbId)]);
+      const r = owned.rowCount ? { code: 200 } : await createRequest(db, tmdb, f, u, { type, tmdbId, note: 'From Plex watchlist' }).catch(() => ({ code: 500 }));
+      if (r.code !== 429 && r.code !== 500) seen.add(key);
+    }
+    await setSetting(db, `watchlist.seen:${u.id}`, [...seen]);
+  }
+}
+
 export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
   notifyHook.send = (d, e) => sendNotification(d, e, f);
+
+  /** Whether this user's Plex watchlist turns into requests. Needs a Plex sign-in at least once. */
+  app.get('/api/me/watchlist', async (req) => ({
+    available: Boolean(req.user && (await getSetting<string>(db, `plex.userToken:${req.user.id}`))),
+    enabled: Boolean(req.user && (await getSetting<boolean>(db, `watchlist:${req.user.id}`))),
+  }));
+  app.put<{ Body: { enabled: boolean } }>('/api/me/watchlist', {
+    schema: { body: { type: 'object', required: ['enabled'], additionalProperties: false, properties: { enabled: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    await setSetting(db, `watchlist:${req.user.id}`, req.body.enabled);
+    if (req.body.enabled) await enqueue(db, 'sync-watchlists', {}, { dedupeKey: 'sync-watchlists' });
+    return { enabled: req.body.enabled };
+  });
 
   app.get<{ Querystring: { status?: string; mine?: string } }>('/api/requests', async (req) => {
     const mine = req.query.mine === 'true' || !can(req.user, 'manage_requests');
@@ -102,45 +190,13 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
       [req.query.status ?? null, mine && req.user ? req.user.id : null])).rows;
   });
 
-  /** One click: auto-approvers get it added straight away; everyone else creates a pending request. */
   app.post<{ Body: { type: TmdbType; tmdbId: number; seasons?: number[]; is4k?: boolean; note?: string } }>('/api/requests', {
     schema: { body: { type: 'object', required: ['type', 'tmdbId'], additionalProperties: false, properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer', minimum: 1 }, seasons: { type: 'array', items: { type: 'integer', minimum: 0 } }, is4k: { type: 'boolean' }, note: { type: 'string', maxLength: 500 } } } },
   }, async (req, reply) => {
-    if (!tmdb) return reply.code(503).send({ error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
-    const u = req.user;
-    const { type, tmdbId } = req.body;
-    if (u && !can(u, 'request') && !can(u, `request_${type === 'movie' ? 'movie' : 'tv'}`)) return reply.code(403).send({ error: 'Your account can’t make requests' });
-    if (req.body.is4k && u && !can(u, 'request_4k')) return reply.code(403).send({ error: 'Your account can’t request 4K' });
-    const details = (type === 'movie' ? await tmdb.get<Record<string, unknown> & { id: number; title?: string; release_date?: string }>(`/movie/${tmdbId}`, { append_to_response: 'external_ids,release_dates' })
-      : await tmdb.get<Record<string, unknown> & { id: number; name?: string; first_air_date?: string }>(`/tv/${tmdbId}`, { append_to_response: 'external_ids,content_ratings' }));
-    if (u && overCap(certification(details), u.ratingCap)) return reply.code(403).send({ error: `This is rated ${certification(details)}, above your limit of ${u.ratingCap}` });
-    const auto = !u || can(u, 'auto_approve') || can(u, `auto_approve_${type === 'movie' ? 'movie' : 'tv'}`);
-    const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; external_ids?: { imdb_id?: string; tvdb_id?: number } };
-    const date = d.release_date || d.first_air_date;
-    const ns = type === 'movie' ? 'movie' : 'series';
-    const aliases = [{ provider: 'tmdb', namespace: type, value: String(d.id) }, ...(d.external_ids?.imdb_id ? [{ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id }] : []), ...(d.external_ids?.tvdb_id ? [{ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) }] : [])];
-    const { id: workId } = await upsertWork(db, { kind: ns, title: d.title ?? d.name ?? 'Untitled', year: date ? Number(date.slice(0, 4)) : null, aliases, inLibrary: false });
-    await saveTmdbRecord(db, type, details as Parameters<typeof saveTmdbRecord>[2]);
-    const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved') and is_4k = $2`, [workId, Boolean(req.body.is4k)]);
-    if (dupe.rowCount) return reply.code(409).send({ error: 'Someone already asked for this' });
-    if (u) {
-      const q = await quotaLeft(db, u, type);
-      if (q && q.left === 0) return reply.code(429).send({ error: `You’ve used your ${q.limit} ${type === 'movie' ? 'movie' : 'TV'} requests for the last ${q.days} days` });
-    }
-    const { rows: [r] } = await db.query<{ id: string }>(
-      `insert into request (work_id, user_id, status, seasons, is_4k, note, decided_at) values ($1, $2, $3, $4, $5, $6, case when $3 = 'approved' then now() end) returning id`,
-      [workId, u?.id ?? null, auto ? 'approved' : 'pending', req.body.seasons ?? [], Boolean(req.body.is4k), req.body.note ?? null],
-    );
-    if (auto) await approveWork(db, workId, type, tmdbId, req.body.seasons);
-    await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${auto ? ' (approved automatically)' : ''}` });
-    await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
-    return reply.code(201).send((await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
+    const r = await createRequest(db, tmdb, f, req.user, req.body);
+    return reply.code(r.code).send(r.body);
   });
 
-  const approveWork = async (d: pg.Pool, workId: string, type: TmdbType, tmdbId: number, seasons?: number[]) => {
-    await addToLibrary(d, tmdb!, type, tmdbId);
-    if (type === 'tv' && seasons?.length) await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
-  };
 
   app.post<{ Params: { id: string; action: 'approve' | 'decline' }; Body: { note?: string } }>('/api/requests/:id/:action', {
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, action: { enum: ['approve', 'decline'] } } } },
@@ -152,7 +208,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     if (!r) return reply.code(404).send({ error: 'That request was already handled' });
     const approve = req.params.action === 'approve';
     await db.query(`update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note) where id = $1`, [req.params.id, approve ? 'approved' : 'declined', req.user?.id ?? null, req.body?.note ?? null]);
-    if (approve && tmdb && r.tmdb) await approveWork(db, r.work_id, r.kind === 'movie' ? 'movie' : 'tv', Number(r.tmdb), r.seasons);
+    if (approve && tmdb && r.tmdb) await approveWork(db, tmdb, r.work_id, r.kind === 'movie' ? 'movie' : 'tv', Number(r.tmdb), r.seasons);
     await logActivity(db, { kind: 'request', workId: r.work_id, message: `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
     await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: r.work_id, userId: r.user_id ?? undefined, message: req.body?.note }, f);
     return { ok: true };

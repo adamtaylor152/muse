@@ -479,3 +479,12 @@ a.row-title:hover { text-decoration: underline; }
 .versions .chip { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 4px 0 12px; border-radius: 999px; background: var(--glass); font-size: 14px; }
 .versions .chip button { width: 24px; height: 24px; border-radius: 50%; color: var(--muted); }
 .versions .chip button:hover { background: var(--glass-strong); color: var(--text); }
+
+/* Big libraries: the browser skips layout and paint for posters and rows that are off screen. */
+.grid > * { content-visibility: auto; contain-intrinsic-size: auto 320px; }
+.lib-table tbody tr { content-visibility: auto; contain-intrinsic-size: auto 44px; }
+.load-more { height: 1px; }
+.filter-count { font-size: 14px; }
+
+.setting-line { display: grid; gap: 4px; }
+.setting-line small { padding-left: 52px; }

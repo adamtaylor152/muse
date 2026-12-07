@@ -3,28 +3,33 @@ import { useSyncExternalStore } from 'react';
 import type { Item, Status } from './data.ts';
 import { api, onLive } from './api.ts';
 
-export type Entry = {
+/** Slim library entry from /library/index: enough for status badges, quick search and posters. */
+export type IndexEntry = {
   id: string;
   type: 'movie' | 'tv' | 'music';
   kind: string;
   tmdbId: number | null;
+  title: string;
+  year: number | null;
   monitored: boolean;
+  status: 'wanted' | 'available';
+  addedAt: string;
+  posterPath: string | null;
+};
+
+/** Full entry, from /library/page and /works/:id. */
+export type Entry = IndexEntry & {
   path: string | null;
   targetId: string | null;
   ordering?: 'aired' | 'dvd' | 'absolute';
   versions?: string[];
   sizeOnDisk: number;
   episodes: { have: number; total: number } | null;
-  title: string;
-  year: number | null;
-  status: 'wanted' | 'available';
-  addedAt: string;
   overview: string | null;
-  posterPath: string | null;
   backdropPath: string | null;
 };
 
-type State = { entries: Map<string, Entry>; loaded: boolean; error?: string };
+type State = { entries: Map<string, IndexEntry>; loaded: boolean; error?: string };
 
 let state: State = { entries: new Map(), loaded: false };
 const listeners = new Set<() => void>();
@@ -37,7 +42,7 @@ const key = (type: string, tmdbId: number | null) => `${type}-${tmdbId}`;
 let started = false;
 async function load() {
   try {
-    const list = await api<Entry[]>('/library');
+    const list = await api<IndexEntry[]>('/library/index');
     set({ entries: new Map(list.map((e) => [e.tmdbId ? key(e.type, e.tmdbId) : e.id, e])), loaded: true, error: undefined });
   } catch {
     set({ loaded: true, error: 'The MUSE server isn’t running, so your library can’t be shown. Start it with pnpm dev.' });
@@ -93,7 +98,7 @@ export const reloadLibrary = load;
 export const libraryList = (s: State) => [...new Map([...s.entries.values()].map((e) => [e.id, e])).values()]
   .sort((a, b) => b.addedAt.localeCompare(a.addedAt))
   .map(entryToItem);
-export const entryToItem = (e: Entry): Item => ({
+export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
   id: e.tmdbId ? key(e.type, e.tmdbId) : e.id,
   workId: e.id,
   kind: e.kind,

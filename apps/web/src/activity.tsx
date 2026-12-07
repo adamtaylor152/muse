@@ -212,11 +212,13 @@ type CalRow = { id: string; workId: string; seriesTitle: string; title: string |
 export function Calendar() {
   const me = useMe();
   const [feed, setFeed] = useState<string>();
+  const [feedFilter, setFeedFilter] = useState({ type: '', monitored: false });
   const subscribe = async () => {
     if (!confirm('This makes a new personal key for the link and replaces any key you made before. Continue?')) return;
     const { apiKey } = await api<{ apiKey: string }>('/me/api-key', { method: 'POST' });
     setFeed(`${location.origin.replace(/^http/, 'webcal')}/api/calendar.ics?key=${apiKey}`);
   };
+  const feedUrl = feed && feed + (feedFilter.type ? `&type=${feedFilter.type}` : '') + (feedFilter.monitored ? '&monitored=true' : '');
   const [offset, setOffset] = useState(0);
   const from = new Date(Date.now() + offset * 7 * 86400000 - 86400000 * new Date().getDay());
   const to = new Date(from.getTime() + 27 * 86400000);
@@ -236,7 +238,20 @@ export function Calendar() {
           {me && <button onClick={subscribe}>Add to my calendar app</button>}
         </div>
       </div>
-      {feed && <div className="callout"><p>Open this link on your phone or computer, or paste it into your calendar app’s “subscribe” option:</p><a className="copy" href={feed}>{feed}</a></div>}
+      {feedUrl && (
+        <div className="callout">
+          <p>Open this link on your phone or computer, or paste it into your calendar app’s “subscribe” option:</p>
+          <div className="toolbar">
+            <label className="select-label">Show
+              <select value={feedFilter.type} onChange={(e) => setFeedFilter({ ...feedFilter, type: e.target.value })}>
+                <option value="">Movies and TV</option><option value="tv">TV only</option><option value="movie">Movies only</option>
+              </select>
+            </label>
+            <label className="switch"><input type="checkbox" checked={feedFilter.monitored} onChange={(e) => setFeedFilter({ ...feedFilter, monitored: e.target.checked })} /> <span>Only what MUSE will download</span></label>
+          </div>
+          <a className="copy" href={feedUrl}>{feedUrl}</a>
+        </div>
+      )}
       <ol className="calendar" aria-label="Upcoming releases">
         {days.map((d) => (
           <li key={d} className={d === today ? 'day today' : d < today ? 'day past' : 'day'}>

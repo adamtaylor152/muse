@@ -41,7 +41,7 @@ async function startSession(db: pg.Pool, reply: FastifyReply, userId: string) {
 
 const userCount = async (db: pg.Pool) => (await db.query<{ n: number }>(`select count(*)::int as n from app_user`)).rows[0]!.n;
 
-const USER_COLS = `id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
+export const USER_COLS = `id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
   // Calendar apps can't send headers, so the read-only ICS feed also takes the key in the URL.
@@ -170,6 +170,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
       ));
       if (n === 0) await setSetting(db, 'plex.token', token);
     }
+    // Kept server-side for watchlist sync (never returned to the browser); refreshed on every Plex sign-in.
+    await setSetting(db, `plex.userToken:${u!.id}`, token);
     await startSession(db, reply, u!.id);
     return { done: true };
   });

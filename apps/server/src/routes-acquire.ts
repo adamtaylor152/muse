@@ -226,12 +226,19 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   )).rows;
   app.get<{ Querystring: { from?: string; to?: string } }>('/api/calendar', async (req) => calendar(req.query.from ?? null, req.query.to ?? null));
 
-  /** Subscribe from any calendar app: /api/calendar.ics?key=<personal API key>. Past 30 days to 6 months ahead. */
-  app.get('/api/calendar.ics', async (_req, reply) => {
+  /**
+   * Subscribe from any calendar app: /api/calendar.ics?key=<personal API key>. Past 30 days to 6 months ahead.
+   * Optional filters: type=tv|movie, monitored=true (only what MUSE will download).
+   */
+  app.get<{ Querystring: { type?: 'tv' | 'movie'; monitored?: boolean } }>('/api/calendar.ics', {
+    schema: { querystring: { type: 'object', properties: { key: { type: 'string' }, type: { enum: ['tv', 'movie'] }, monitored: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    const { type, monitored } = req.query;
     const d = (n: number) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
     const esc = (t: string) => t.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, '\\n');
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
-    const events = (await calendar(d(-30), d(180))).filter((r) => r.airDate).map((r) => {
+    const rows = (await calendar(d(-30), d(180))) as (Awaited<ReturnType<typeof calendar>>[number] & { monitored: boolean })[];
+    const events = rows.filter((r) => r.airDate && (!type || (type === 'tv') === Boolean(r.numbering?.aired)) && (!monitored || r.monitored)).map((r) => {
       // pg hands DATE columns back as local midnight; format in local time so the day doesn't shift.
       const a = r.airDate!;
       const day = `${a.getFullYear()}${String(a.getMonth() + 1).padStart(2, '0')}${String(a.getDate()).padStart(2, '0')}`;

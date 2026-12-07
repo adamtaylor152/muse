@@ -29,6 +29,7 @@ startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'search-missing', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'retention', everyMs: 24 * HOUR },
+  { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },

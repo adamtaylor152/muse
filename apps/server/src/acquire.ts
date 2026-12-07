@@ -207,7 +207,7 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
   const { id } = await clientFor(row, f).add({ url: d.release.downloadUrl, category: row.category });
   const { rows: [g] } = await db.query<{ id: string }>(
     `insert into grab (work_id, unit_ids, release, verdict, client_id, client_item_id) values ($1, $2, $3, $4, $5, $6) returning id`,
-    [workId, unitIds, { ...d.release, publishedAt: d.release.publishedAt?.toISOString(), ...(version ? { version } : {}) }, d.verdict ?? null, row.id, id],
+    [workId, unitIds, { ...d.release, publishedAt: d.release.publishedAt ? new Date(d.release.publishedAt).toISOString() : undefined, ...(version ? { version } : {}) }, d.verdict ?? null, row.id, id],
   );
   await logActivity(db, { kind: 'grabbed', workId, message: `Sent ${d.release.title} to ${row.name}`, data: { grabId: g!.id, verdict: d.verdict, indexer: d.release.indexer } });
   await notifyHook.send?.(db, { type: 'grabbed', workId, quality: d.release.title });
@@ -271,7 +271,8 @@ async function failGrab(db: pg.Pool, g: { id: string; work_id: string; client_it
 // ---------- Import and rename ----------
 const VIDEO = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov)$/i;
 const AUDIO = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf)$/i;
-const SUBS = /\.(srt|ass|ssa|sub|idx|vtt)$/i;
+// Side files that travel with a media file of the same name: subtitles, and cue sheets for single-file albums.
+const SUBS = /\.(srt|ass|ssa|sub|idx|vtt|cue)$/i;
 const unsafe = (s: string) => s.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
 
 export type NamingFormat = { movieFolder: string; movieFile: string; seriesFolder: string; seasonFolder: string; episodeFile: string };

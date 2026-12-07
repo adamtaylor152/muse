@@ -80,6 +80,60 @@ export async function listLibrary(db: Db): Promise<LibraryEntry[]> {
   return (await db.query<Row>(`${SELECT} order by w.added_at desc`)).rows.map(toEntry);
 }
 
+export type LibraryQuery = {
+  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted'; decade?: number; monitored?: boolean;
+  sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
+};
+
+const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 'size' } as const;
+const AVAILABLE = `(files > 0 and coalesce(total, 0) = coalesce(have, 0))`;
+
+/** One page of a library tab, filtered and sorted in Postgres, with the total and the decades present. */
+export async function libraryPage(db: Db, q: LibraryQuery) {
+  const kinds = q.type === 'music' ? ['artist'] : [q.type === 'movie' ? 'movie' : 'series'];
+  const args: unknown[] = [kinds];
+  const arg = (v: unknown) => `$${args.push(v)}`;
+  const where = ['kind = any ($1)'];
+  const text = q.q?.trim();
+  if (text) where.push(`strpos(lower(title), lower(${arg(text)})) > 0`);
+  if (q.status) where.push(q.status === 'available' ? AVAILABLE : `not ${AVAILABLE}`);
+  if (q.decade) where.push(`year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
+  if (q.monitored !== undefined) where.push(`monitored = ${arg(q.monitored)}`);
+  const sort = q.sort ?? 'added';
+  const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
+  const limit = Math.min(q.limit ?? 60, 200);
+  const offset = Math.max(0, q.offset ?? 0);
+  // The window count gives the total without a second scan.
+  const { rows } = await db.query<Row & { n: number }>(
+    `select *, count(*) over ()::int as n from (${SELECT}) x where ${where.join(' and ')}
+     order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit} offset ${offset}`,
+    args,
+  );
+  const { rows: d } = await db.query<{ decade: number }>(
+    `select distinct (year / 10 * 10)::int as decade from work where added_at is not null and status = 'active' and kind = any ($1) and year is not null order by 1 desc`, [kinds],
+  );
+  // ponytail: an offset past the end reports total 0; clients only page forward from 0.
+  return { total: rows[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade) };
+}
+
+/** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
+export async function libraryIndex(db: Db) {
+  const { rows } = await db.query<{ id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(
+    `select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id, coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+            exists (select 1 from file f where f.work_id = w.id)
+              and not exists (select 1 from unit u where u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date
+                              and not exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids))) as available
+     from work w
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where w.added_at is not null and w.status = 'active' order by w.added_at desc`,
+  );
+  return rows.map((r) => ({
+    id: r.id, type: TYPE[r.kind] ?? 'movie', kind: r.kind, tmdbId: r.tmdb_id ? Number(r.tmdb_id) : null, title: r.title, year: r.year, monitored: r.monitored,
+    addedAt: r.added_at.toISOString(), posterPath: r.poster_path, status: r.available ? ('available' as const) : ('wanted' as const),
+  }));
+}
+
 export async function entryById(db: Db, id: string): Promise<LibraryEntry | undefined> {
   const r = (await db.query<Row>(`${SELECT} and w.id = $1`, [id])).rows[0];
   return r && toEntry(r);

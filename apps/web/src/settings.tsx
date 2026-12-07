@@ -499,12 +499,28 @@ function Backup() {
 }
 
 // ---------- Account ----------
+function WatchlistSync() {
+  const { data, setData } = useApi<{ available: boolean; enabled: boolean }>('/me/watchlist');
+  if (!data) return null;
+  const toggle = async (enabled: boolean) => {
+    setData({ ...data, enabled });
+    await api('/me/watchlist', { method: 'PUT', json: { enabled } }).catch((e: Error) => { toast(e.message); setData(data); });
+  };
+  return (
+    <div className="setting-line">
+      <label className="switch"><input type="checkbox" checked={data.enabled} disabled={!data.available} onChange={(e) => toggle(e.target.checked)} /> <span>Ask for what I add to my Plex watchlist</span></label>
+      <small className="muted">{data.available ? 'Checked every 30 minutes. Each title is asked for once, with your usual approval and limits.' : 'Sign in with Plex once to turn this on.'}</small>
+    </div>
+  );
+}
+// ---------- Account ----------
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
   return (
     <Panel title="Your account" lede={me ? `Signed in as ${me.username}.` : 'No accounts yet: MUSE is open to anyone on your network until you create one.'}>
       <BrowserPush />
+      {me && <WatchlistSync />}
       {me && (
         <div className="toolbar">
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
@@ -512,6 +528,7 @@ function Account() {
         </div>
       )}
       {key && <p className="callout">Your new API key (shown once, send it as the X-Api-Key header): <code className="copy">{key}</code></p>}
+      {me && <p className="muted">Building something on MUSE? The <a href="/api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
     </Panel>
   );
 }

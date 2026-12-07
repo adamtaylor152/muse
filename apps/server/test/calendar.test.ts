@@ -16,7 +16,7 @@ test('the ICS feed works with a personal key in the URL and nothing else', { ski
   const { apiKey } = (await app.inject({ method: 'POST', url: '/api/me/api-key', headers: { cookie } })).json();
 
   const { rows: [w] } = await db.query(`insert into work (kind, title, added_at) values ('series', 'Night Harbor', now()) returning id`);
-  await db.query(`insert into unit (work_id, kind, title, air_date, numbering) values ($1, 'episode', 'Low Water', current_date + 1, '{"aired":{"season":2,"episode":6}}')`, [w.id]);
+  await db.query(`insert into unit (work_id, kind, title, air_date, numbering, monitored) values ($1, 'episode', 'Low Water', current_date + 1, '{"aired":{"season":2,"episode":6}}', false)`, [w.id]);
 
   assert.equal((await app.inject({ url: '/api/calendar.ics' })).statusCode, 401);
   assert.equal((await app.inject({ url: '/api/calendar.ics?key=wrong' })).statusCode, 401);
@@ -27,5 +27,8 @@ test('the ICS feed works with a personal key in the URL and nothing else', { ski
   const tomorrow = new Date(Date.now() + 86400000);
   const day = `${tomorrow.getFullYear()}${String(tomorrow.getMonth() + 1).padStart(2, '0')}${String(tomorrow.getDate()).padStart(2, '0')}`;
   assert.match(ics.body, new RegExp(`DTSTART;VALUE=DATE:${day}\\r\\nSUMMARY:Night Harbor S02E06 - Low Water`));
+  assert.doesNotMatch((await app.inject({ url: `/api/calendar.ics?key=${apiKey}&type=movie` })).body, /Night Harbor/, 'filtered to movies');
+  assert.doesNotMatch((await app.inject({ url: `/api/calendar.ics?key=${apiKey}&monitored=true` })).body, /Night Harbor/, 'the episode isn’t monitored');
+  assert.match((await app.inject({ url: `/api/calendar.ics?key=${apiKey}&type=tv` })).body, /Night Harbor/);
   await app.close();
 });
