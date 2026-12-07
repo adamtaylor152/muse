@@ -1,10 +1,14 @@
 import { Tmdb } from '@muse/metadata';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { buildApp } from './app.ts';
 import { startWorker } from './jobs.ts';
 import { migrate } from './migrate.ts';
 import { watchRoots, type RootFolder } from './scanner.ts';
 import { coreHandlers } from './worker.ts';
+import { serveWeb } from './web.ts';
 import { refreshHook } from './acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 
@@ -45,6 +49,10 @@ app.watchRoots = () => {
   });
 };
 app.watchRoots();
+
+// The built web app (pnpm build), served from the same port so one process is all a deployment needs.
+const web = resolve(process.env.WEB_DIR ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));
+if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(scope, web));
 
 const port = Number(process.env.PORT ?? 4000);
 await app.listen({ port, host: process.env.HOST ?? '127.0.0.1' });

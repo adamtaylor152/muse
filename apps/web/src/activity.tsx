@@ -1,7 +1,7 @@
 // Activity, Needs attention, Downloads (queue) and Calendar: the live views of what MUSE is doing.
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
-import { ago, api, bytes, useApi } from './api.ts';
+import { absolute, ago, api, bytes, useApi } from './api.ts';
 import { useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { Identify } from './work.tsx';
@@ -216,7 +216,7 @@ export function Calendar() {
   const subscribe = async () => {
     if (!confirm('This makes a new personal key for the link and replaces any key you made before. Continue?')) return;
     const { apiKey } = await api<{ apiKey: string }>('/me/api-key', { method: 'POST' });
-    setFeed(`${location.origin.replace(/^http/, 'webcal')}/api/calendar.ics?key=${apiKey}`);
+    setFeed(absolute(`api/calendar.ics?key=${apiKey}`).replace(/^http/, 'webcal'));
   };
   const feedUrl = feed && feed + (feedFilter.type ? `&type=${feedFilter.type}` : '') + (feedFilter.monitored ? '&monitored=true' : '');
   const [offset, setOffset] = useState(0);

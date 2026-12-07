@@ -31,6 +31,20 @@ export type LibraryEntry = {
 const KIND = { movie: 'movie', tv: 'series' } as const;
 const TYPE: Record<string, LibraryEntry['type']> = { movie: 'movie', series: 'tv', artist: 'music', album: 'music' };
 
+// Aired, monitored episodes of a series and how many have a file. Unnesting the work's files once beats testing
+// every episode against every file's unit_ids; `w.kind = 'series'` is a one-time filter, so movies skip it.
+const EPISODES = `
+    select count(*)::int as total, count(h.id)::int as have
+    from unit u left join (select distinct unnest(f.unit_ids) as id from file f where f.work_id = w.id) h on h.id = u.id
+    where w.kind = 'series' and u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date`;
+
+// The same, for every series at once: one pass over units, checked against a hashed set of every file's units. Joined on
+// work_id and grouped by it, so Postgres drops the join entirely when a query doesn't read these columns.
+const ALL_EPISODES = `
+    select u.work_id, count(*)::int as total, count(*) filter (where u.id in (select unnest(unit_ids) from file))::int as have
+    from unit u where u.kind = 'episode' and u.monitored and u.air_date <= current_date group by u.work_id`;
+const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
+
 const SELECT = `
   select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, e.value as tmdb_id,
          coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
@@ -42,11 +56,7 @@ const SELECT = `
   from work w
   left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
   left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-  left join lateral (
-    select count(*)::int as total,
-           count(*) filter (where exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids)))::int as have
-    from unit u where u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date
-  ) ep on w.kind = 'series'
+  left join lateral (${EPISODES}) ep on true
   where w.added_at is not null and w.status = 'active'`;
 
 type Row = {
@@ -93,37 +103,45 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
   const kinds = q.type === 'music' ? ['artist'] : [q.type === 'movie' ? 'movie' : 'series'];
   const args: unknown[] = [kinds];
   const arg = (v: unknown) => `$${args.push(v)}`;
-  const where = ['kind = any ($1)'];
+  const where = ['w.added_at is not null', `w.status = 'active'`, 'w.kind = any ($1)'];
   const text = q.q?.trim();
-  if (text) where.push(`strpos(lower(title), lower(${arg(text)})) > 0`);
-  if (q.status) where.push(q.status === 'available' ? AVAILABLE : `not ${AVAILABLE}`);
-  if (q.decade) where.push(`year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
-  if (q.monitored !== undefined) where.push(`monitored = ${arg(q.monitored)}`);
+  if (text) where.push(`strpos(lower(w.title), lower(${arg(text)})) > 0`);
+  if (q.decade) where.push(`w.year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
+  if (q.monitored !== undefined) where.push(`w.monitored = ${arg(q.monitored)}`);
   const sort = q.sort ?? 'added';
   const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
   const limit = Math.min(q.limit ?? 60, 200);
   const offset = Math.max(0, q.offset ?? 0);
-  // The window count gives the total without a second scan.
-  const { rows } = await db.query<Row & { n: number }>(
-    `select *, count(*) over ()::int as n from (${SELECT}) x where ${where.join(' and ')}
+  // First rank the matching works on cheap columns only (the window count gives the total without a second scan),
+  // then load artwork and overviews for just the page.
+  const { rows: ids } = await db.query<{ id: string; n: number }>(
+    `select id, count(*) over ()::int as n from (
+       select w.id, w.title, w.year, w.added_at, coalesce(fs.size, 0) as size, coalesce(fs.files, 0) as files, ep.total, ep.have
+       from work w
+       left join (${ALL_FILES}) fs on fs.work_id = w.id
+       left join (${ALL_EPISODES}) ep on ep.work_id = w.id
+       where ${where.join(' and ')}
+     ) x ${q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE}`}` : ''}
      order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit} offset ${offset}`,
     args,
   );
+  const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1)`, [ids.map((r) => r.id)])).rows.map((r) => [r.id, r]));
+  const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
   const { rows: d } = await db.query<{ decade: number }>(
     `select distinct (year / 10 * 10)::int as decade from work where added_at is not null and status = 'active' and kind = any ($1) and year is not null order by 1 desc`, [kinds],
   );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
-  return { total: rows[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade) };
+  return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade) };
 }
 
 /** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
 export async function libraryIndex(db: Db) {
   const { rows } = await db.query<{ id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(
     `select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id, coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
-            exists (select 1 from file f where f.work_id = w.id)
-              and not exists (select 1 from unit u where u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date
-                              and not exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids))) as available
+            coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0) as available
      from work w
+     left join (${ALL_FILES}) fs on fs.work_id = w.id
+     left join (${ALL_EPISODES}) ep on ep.work_id = w.id
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
      where w.added_at is not null and w.status = 'active' order by w.added_at desc`,

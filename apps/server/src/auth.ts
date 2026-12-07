@@ -229,7 +229,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
       ));
     }
     await startSession(db, reply, u!.id);
-    return reply.redirect('/');
+    return reply.redirect(`${(await getSetting<string>(db, 'publicUrl')) ?? ''}/`);
   });
 
   // ---------- Profile and users ----------

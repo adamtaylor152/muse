@@ -13,7 +13,8 @@
     "db:migrate": "node --env-file-if-exists=.env apps/server/src/migrate.ts",
     "dev": "pnpm --parallel --filter \"./apps/*\" dev",
     "build": "pnpm --filter @muse/web build",
-    "e2e": "playwright test -c e2e/playwright.config.ts"
+    "e2e": "playwright test -c e2e/playwright.config.ts",
+    "perf": "node --env-file-if-exists=.env scripts/perf.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",

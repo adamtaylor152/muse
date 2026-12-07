@@ -4,7 +4,7 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: muse
-      POSTGRES_PASSWORD: muse # dev only
+      POSTGRES_PASSWORD: muse # dev only: change it (here and in DATABASE_URL below) before exposing anything
       POSTGRES_DB: muse
     ports: ["54329:5432"]
     volumes: [db:/var/lib/postgresql/data]
@@ -12,5 +12,22 @@ services:
       test: ["CMD-SHELL", "pg_isready -U muse"]
       interval: 2s
       retries: 15
+
+  # The whole app on http://localhost:4000. Start it with: docker compose --profile app up -d --build
+  app:
+    profiles: [app]
+    build: .
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgres://muse:muse@db:5432/muse
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TVDB_API_KEY: ${TVDB_API_KEY:-}
+      ACOUSTID_KEY: ${ACOUSTID_KEY:-}
+    ports: ["4000:4000"]
+    # Mount your media and downloads at the same paths your download client uses, so hardlinks work.
+    volumes:
+      - ${MEDIA_DIR:-./media}:/media
+    restart: unless-stopped
+
 volumes:
   db:

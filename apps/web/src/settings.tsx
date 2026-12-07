@@ -1,6 +1,6 @@
 // Settings: every connection is set up once and shared by movies, TV and music.
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, useApi } from './api.ts';
+import { absolute, api, useApi } from './api.ts';
 import { signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
@@ -191,7 +191,7 @@ function Servers() {
         <div className="callout">
           <strong>Instant updates</strong>
           <p className="muted">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so MUSE hears about plays straight away:</p>
-          <code className="copy" onClick={() => { void navigator.clipboard.writeText(location.origin + hook.path); toast('Copied.'); }}>{location.origin}{hook.path}</code>
+          <code className="copy" onClick={() => { void navigator.clipboard.writeText(absolute(hook.path)); toast('Copied.'); }}>{absolute(hook.path)}</code>
         </div>
       )}
     </Panel>
@@ -469,7 +469,7 @@ function Backup() {
     if (!confirm(`Replace everything MUSE knows with the backup “${file.name}”? MUSE saves a copy of the current state first, so this can be reversed.`)) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/backup/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
+      const res = await fetch('api/backup/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
       const r = (await res.json()) as { error?: string; safetyBackup?: string };
       if (!res.ok) throw new Error(r.error);
       toast(`Restored. The previous state was saved to ${r.safetyBackup}.`);
@@ -484,7 +484,7 @@ function Backup() {
   return (
     <Panel title="Backup" lede="Everything MUSE knows (library, history, settings and people) in one file. Your media files aren’t included.">
       <div className="toolbar">
-        <a className="pill pill-glass" href="/api/backup" download>Download backup</a>
+        <a className="pill pill-glass" href="api/backup" download>Download backup</a>
         <label className="pill pill-glass file-pick">
           {busy ? 'Restoring…' : 'Restore from a file'}
           <input type="file" accept=".dump" disabled={busy} onChange={(e) => e.target.files?.[0] && restore(e.target.files[0])} />
@@ -528,7 +528,7 @@ function Account() {
         </div>
       )}
       {key && <p className="callout">Your new API key (shown once, send it as the X-Api-Key header): <code className="copy">{key}</code></p>}
-      {me && <p className="muted">Building something on MUSE? The <a href="/api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
+      {me && <p className="muted">Building something on MUSE? The <a href="api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
     </Panel>
   );
 }

@@ -88,7 +88,7 @@ export function fromTmdb(r: TmdbResult, type: 'movie' | 'tv'): Item {
 }
 
 export async function tmdb<T>(path: string): Promise<T> {
-  const res = await fetch(`/api/tmdb${path}${path.includes('?') ? '&' : '?'}language=en-US`);
+  const res = await fetch(`api/tmdb${path}${path.includes('?') ? '&' : '?'}language=en-US`);
   if (!res.ok) throw new Error(`TMDB ${res.status}`);
   return res.json() as Promise<T>;
 }

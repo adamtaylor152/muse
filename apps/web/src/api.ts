@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 export async function api<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, ...rest } = init ?? {};
   // Fastify rejects a JSON content-type with an empty body (DELETE), so only send it with one.
-  const res = await fetch(`/api${path}`, json !== undefined ? { ...rest, method: rest.method ?? 'POST', body: JSON.stringify(json), headers: { 'content-type': 'application/json', ...rest.headers } } : rest);
+  const res = await fetch(`api${path}`, json !== undefined ? { ...rest, method: rest.method ?? 'POST', body: JSON.stringify(json), headers: { 'content-type': 'application/json', ...rest.headers } } : rest);
   if (res.status === 401 && !path.startsWith('/auth')) window.dispatchEvent(new Event('muse:signed-out'));
   if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string; message?: string }).error ?? `Request failed (${res.status})`);
   return (res.status === 204 || res.status === 202 && res.headers.get('content-length') === '0' ? undefined : await res.json()) as T;
@@ -16,7 +16,7 @@ const listeners = new Set<Listener>();
 let source: EventSource | undefined;
 function connect() {
   if (source) return;
-  source = new EventSource('/api/events');
+  source = new EventSource('api/events');
   for (const type of ['activity', 'attention', 'queue']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
 }
 /** Subscribe outside React; returns an unsubscribe. */
@@ -52,3 +52,6 @@ export const ago = (iso: string) => {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
   return s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} hr ago` : new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 };
+
+/** Full address of a server path, keeping any subpath MUSE is hosted under (e.g. https://host/muse/). */
+export const absolute = (path: string) => new URL(path.replace(/^\//, ''), new URL('.', location.href)).href;

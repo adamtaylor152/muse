@@ -84,7 +84,7 @@ function SignIn({ setup = false, methods }: { setup?: boolean; methods: Status['
         <button className="pill pill-white pill-lg" disabled={busy}>{setup ? 'Create account' : 'Sign in'}</button>
         {(methods.plex || methods.oidc) && <p className="or muted">or</p>}
         {methods.plex && <button type="button" className="pill pill-glass pill-lg" onClick={plex} disabled={busy}>Continue with Plex</button>}
-        {!setup && methods.oidc && <a className="pill pill-glass pill-lg" href="/api/auth/oidc/start">Continue with single sign-on</a>}
+        {!setup && methods.oidc && <a className="pill pill-glass pill-lg" href="api/auth/oidc/start">Continue with single sign-on</a>}
       </form>
     </div>
   );
