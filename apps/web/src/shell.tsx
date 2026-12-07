@@ -1,23 +1,20 @@
 import { Link, Outlet, useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
-import { attention, works } from './data.ts';
+import { allItems, ATTENTION, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
+import { statusOf, useLibrary, useToasts } from './library.ts';
+import { Art, detailLink, Icon } from './ui.tsx';
 
-export const NAV = [
+const TABS = [
   { path: '/', label: 'Home' },
   { path: '/movies', label: 'Movies' },
   { path: '/tv', label: 'TV' },
   { path: '/music', label: 'Music' },
   { path: '/requests', label: 'Requests' },
-  { path: '/calendar', label: 'Calendar' },
-  { path: '/activity', label: 'Activity' },
-  { path: '/attention', label: 'Needs attention' },
-  { path: '/settings', label: 'Settings' },
 ] as const;
-
-const LIBRARY_PATH = { movie: '/movies', series: '/tv', album: '/music' } as const;
 
 export function Shell() {
   const [open, setOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -26,106 +23,143 @@ export function Shell() {
         setOpen(true);
       }
     };
+    const onScroll = () => setScrolled(window.scrollY > 24);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll);
+    };
   }, []);
 
   return (
-    <div className="shell">
+    <>
       <a className="skip" href="#main">Skip to content</a>
-      <nav className="rail" aria-label="Main">
-        <Link to="/" className="wordmark" aria-label="MUSE home">
-          muse
-        </Link>
-        <ul>
-          {NAV.map((n) => (
-            <li key={n.path}>
-              <Link to={n.path} activeOptions={{ exact: n.path === '/' }} activeProps={{ 'aria-current': 'page' }}>
-                {n.label}
-                {n.path === '/attention' && <span className="count" aria-label={`${attention.length} items`}>{attention.length}</span>}
-              </Link>
-            </li>
+      <header className={scrolled ? 'nav nav-solid' : 'nav'}>
+        <Link to="/" className="wordmark" aria-label="MUSE home">MUSE</Link>
+        <nav aria-label="Main" className="tabs">
+          {TABS.map((t) => (
+            <Link key={t.path} to={t.path} activeOptions={{ exact: t.path === '/' }} activeProps={{ 'aria-current': 'page' }}>
+              {t.label}
+            </Link>
           ))}
-        </ul>
-        <p className="credits">
-          Metadata from <a href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a>,{' '}
-          <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer">TMDB</a> and{' '}
-          <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>
+        </nav>
+        <div className="nav-right">
+          <button className="icon-btn" onClick={() => setOpen(true)} aria-label="Search (⌘K)"><Icon.search /></button>
+          <Link to="/attention" className="icon-btn" aria-label={`Needs attention, ${ATTENTION.length} items`}>
+            <Icon.bell />
+            <span className="dot" aria-hidden="true">{ATTENTION.length}</span>
+          </Link>
+          <Link to="/settings" className="avatar" aria-label="Settings">A</Link>
+        </div>
+      </header>
+      <main id="main">
+        <Outlet />
+      </main>
+      <footer className="footer">
+        <p>
+          Metadata and artwork from <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer">TMDB</a>,{' '}
+          <a href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a> and{' '}
+          <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>. This product uses the TMDB API but is not endorsed or certified by TMDB.
         </p>
-      </nav>
-      <div className="stage">
-        <header className="topbar">
-          <button className="search" onClick={() => setOpen(true)}>
-            <span>Search your library, find something new, or jump to a page</span>
-            <kbd>⌘K</kbd>
-          </button>
-        </header>
-        <main id="main" className="main">
-          <Outlet />
-        </main>
-      </div>
-      <Palette open={open} onClose={() => setOpen(false)} />
+        <nav aria-label="More">
+          <Link to="/calendar">Calendar</Link>
+          <Link to="/activity">Activity</Link>
+          <Link to="/attention">Needs attention</Link>
+          <Link to="/settings">Settings</Link>
+        </nav>
+      </footer>
+      <Spotlight open={open} onClose={() => setOpen(false)} />
+      <Toaster />
+    </>
+  );
+}
+
+function Toaster() {
+  const toasts = useToasts();
+  return (
+    <div className="toaster" role="status" aria-live="polite">
+      {toasts.map((t) => <p key={t.id} className="toast">{t.text}</p>)}
     </div>
   );
 }
 
-type Hit = { label: string; hint: string; to: string };
-
-function Palette({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** Spotlight-style search: your library first, then TMDB results you can add. */
+function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const [q, setQ] = useState('');
-  const [active, setActive] = useState(0);
+  const catalog = useCatalog();
+  const lib = useLibrary();
   const navigate = useNavigate();
+  const [q, setQ] = useState('');
+  const [remote, setRemote] = useState<Item[]>([]);
+  const [active, setActive] = useState(0);
 
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (open && !d.open) {
       setQ('');
+      setRemote([]);
       setActive(0);
       d.showModal();
     } else if (!open && d.open) d.close();
   }, [open]);
 
-  const needle = q.trim().toLowerCase();
-  const hits: Hit[] = [
-    ...works.map((w) => ({ label: w.title, hint: `${w.year}, ${w.detail}`, to: LIBRARY_PATH[w.kind] })),
-    ...NAV.map((n) => ({ label: n.label, hint: 'Page', to: n.path })),
-  ].filter((h) => !needle || h.label.toLowerCase().includes(needle)).slice(0, 8);
+  useEffect(() => {
+    const term = q.trim();
+    if (!catalog?.live || term.length < 2) return setRemote([]);
+    const t = setTimeout(() => {
+      type R = { results: (Parameters<typeof fromTmdb>[0] & { media_type: string })[] };
+      tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
+        .then((r) => setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 8).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv'))))
+        .catch(() => setRemote([]));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [q, catalog?.live]);
 
-  const go = (hit: Hit | undefined) => {
-    if (!hit) return;
+  const needle = q.trim().toLowerCase();
+  const local = catalog && needle ? allItems(catalog).filter((i) => i.title.toLowerCase().includes(needle)) : [];
+  const hits = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))].slice(0, 8);
+
+  const go = (item: Item | undefined) => {
+    if (!item) return;
     onClose();
-    void navigate({ to: hit.to });
+    void navigate(detailLink(item));
   };
 
   return (
-    <dialog ref={ref} className="palette" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()} aria-label="Search">
-      <input
-        autoFocus
-        value={q}
-        placeholder="Type a title or a page"
-        aria-controls="palette-results"
-        aria-activedescendant={hits[active] ? `hit-${active}` : undefined}
-        onChange={(e) => {
-          setQ(e.target.value);
-          setActive(0);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(a + 1, hits.length - 1)); }
-          if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
-          if (e.key === 'Enter') go(hits[active]);
-        }}
-      />
-      <ul id="palette-results" role="listbox">
-        {hits.map((h, i) => (
-          <li key={h.label + h.to} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
-            <span>{h.label}</span>
-            <small>{h.hint}</small>
-          </li>
-        ))}
-        {!hits.length && <li className="palette-empty">Nothing in your library matches “{q}”. Check the spelling, or try the original title.</li>}
-      </ul>
+    <dialog ref={ref} className="spotlight" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()} aria-label="Search">
+      <div className="spotlight-field">
+        <Icon.search />
+        <input
+          autoFocus
+          value={q}
+          placeholder="Movies, shows and music"
+          aria-controls="spotlight-results"
+          aria-activedescendant={hits[active] ? `hit-${active}` : undefined}
+          onChange={(e) => { setQ(e.target.value); setActive(0); }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(a + 1, hits.length - 1)); }
+            if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
+            if (e.key === 'Enter') go(hits[active]);
+          }}
+        />
+      </div>
+      {needle && (
+        <ul id="spotlight-results" role="listbox">
+          {hits.map((h, i) => (
+            <li key={h.id} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
+              <Art item={h} kind="poster" className="thumb" />
+              <span className="hit-text">
+                <span>{h.title}</span>
+                <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : 'Album', h.year].filter(Boolean).join(', ')}</small>
+              </span>
+              <small className={`hit-status s-${statusOf(h, lib)}`}>{STATUS_LABEL[statusOf(h, lib)]}</small>
+            </li>
+          ))}
+          {!hits.length && <li className="spotlight-empty">No matches for “{q}”. Try the original title.</li>}
+        </ul>
+      )}
     </dialog>
   );
 }

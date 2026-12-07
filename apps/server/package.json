@@ -2,6 +2,13 @@
   "name": "@muse/server",
   "private": true,
   "type": "module",
-  "dependencies": { "pg": "^8.23.1" },
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=../../.env src/main.ts"
+  },
+  "dependencies": {
+    "@muse/metadata": "workspace:*",
+    "fastify": "^5.12.8",
+    "pg": "^8.23.1"
+  },
   "devDependencies": { "@types/pg": "^8.15.0" }
 }

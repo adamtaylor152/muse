@@ -17,6 +17,11 @@ export class Tmdb {
     this.#language = opts.language ?? 'en-US';
   }
 
+  /** Raw GET for any v3 path, e.g. get('/trending/all/week'). */
+  get<T>(path: string, params: Record<string, string> = {}): Promise<T> {
+    return this.#get<T>(path, params);
+  }
+
   #get<T>(path: string, params: Record<string, string> = {}): Promise<T> {
     const bearer = this.#key.startsWith('eyJ');
     const q = new URLSearchParams({ language: this.#language, ...params, ...(bearer ? {} : { api_key: this.#key }) });

@@ -1,6 +1,7 @@
 {
   "version": "0.0.1",
   "configurations": [
+    { "name": "server", "runtimeExecutable": "pnpm", "runtimeArgs": ["--filter", "@muse/server", "dev"], "port": 4000 },
     { "name": "web", "runtimeExecutable": "pnpm", "runtimeArgs": ["--filter", "@muse/web", "dev"], "port": 5173 }
   ]
 }

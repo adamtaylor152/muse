@@ -3,3 +3,4 @@ node_modules/
 .claude-flow/
 .claude/settings.local.json
 dist/
+env.html

@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p apps/web/tsconfig.json",
     "db:up": "docker compose up -d --wait db",
     "db:migrate": "node --env-file-if-exists=.env apps/server/src/migrate.ts",
-    "dev": "pnpm --filter @muse/web dev",
+    "dev": "pnpm --parallel --filter \"./apps/*\" dev",
     "build": "pnpm --filter @muse/web build"
   },
   "devDependencies": {
