@@ -1,0 +1,11 @@
+{
+  "status": "success",
+  "data": [
+    { "entityType": "series", "recordType": "series", "recordId": 81189, "methodInt": 2, "method": "update", "timeStamp": 1796600000, "seriesId": 0, "mergeToId": 0, "mergeToType": "" },
+    { "entityType": "series", "recordType": "series", "recordId": 81189, "methodInt": 2, "method": "update", "timeStamp": 1796600100, "seriesId": 0, "mergeToId": 0, "mergeToType": "" },
+    { "entityType": "series", "recordType": "series", "recordId": 450001, "methodInt": 3, "method": "delete", "timeStamp": 1796600200, "seriesId": 0, "mergeToId": 361753, "mergeToType": "series" },
+    { "entityType": "series", "recordType": "series", "recordId": 450002, "methodInt": 3, "method": "delete", "timeStamp": 1796600300, "seriesId": 0, "mergeToId": 0, "mergeToType": "" },
+    { "entityType": "episodes", "recordType": "episode", "recordId": 9900001, "methodInt": 1, "method": "create", "timeStamp": 1796600400, "seriesId": 81189, "mergeToId": 0, "mergeToType": "" }
+  ],
+  "links": { "prev": null, "self": "https://api4.thetvdb.com/v4/updates?since=1796600000&page=0", "next": "https://api4.thetvdb.com/v4/updates?since=1796600000&page=1", "total_items": 6, "page_size": 5 }
+}

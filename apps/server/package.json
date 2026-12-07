@@ -1,0 +1,7 @@
+{
+  "name": "@muse/server",
+  "private": true,
+  "type": "module",
+  "dependencies": { "pg": "^8.23.1" },
+  "devDependencies": { "@types/pg": "^8.15.0" }
+}

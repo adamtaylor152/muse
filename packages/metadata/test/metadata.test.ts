@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { detectRedirect, exportDeletionCandidates, HttpError, Tmdb, Tvdb, tvdbChangeEvents, Tvmaze, type Fetch } from '../src/index.ts';
+
+const fixture = (name: string) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+/** Records requests and answers from a route table: (url, init) => Response. */
+function stub(route: (url: URL, init: RequestInit) => Response) {
+  const calls: { url: URL; init: RequestInit }[] = [];
+  const f: Fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    calls.push({ url, init });
+    return route(url, init);
+  };
+  return { fetch: f, calls };
+}
+
+test('TVDB logs in lazily, reuses the token, and re-logs in once on 401', async () => {
+  let tokens = 0;
+  let expired = false;
+  const s = stub((url, init) => {
+    if (url.pathname.endsWith('/login')) {
+      assert.deepEqual(JSON.parse(String(init.body)), { apikey: 'k' });
+      return json({ status: 'success', data: { token: `t${++tokens}` } });
+    }
+    const auth = new Headers(init.headers).get('authorization');
+    if (expired && auth === 'Bearer t1') return json({ status: 'failure' }, 401);
+    return json(fixture('tvdb-updates.json'));
+  });
+  const tvdb = new Tvdb({ apiKey: 'k', fetch: s.fetch });
+
+  const first = await tvdb.updates(1796600000, { type: 'series' });
+  assert.equal(first.updates.length, 5);
+  assert.equal(first.hasMore, true);
+  assert.equal(s.calls[1]?.url.searchParams.get('type'), 'series');
+  await tvdb.updates(1796600000);
+  assert.equal(tokens, 1, 'token reused');
+
+  expired = true;
+  await tvdb.updates(1796600000);
+  assert.equal(tokens, 2, 'refreshed after 401');
+});
+
+test('TVDB merges become redirects, plain deletes stay deletes, latest event per record wins', () => {
+  const events = tvdbChangeEvents(fixture('tvdb-updates.json').data);
+  assert.deepEqual(events, [
+    { provider: 'tvdb', namespace: 'series', value: '81189', at: 1796600100, kind: 'updated' },
+    { provider: 'tvdb', namespace: 'series', value: '450001', at: 1796600200, kind: 'redirected', redirectTo: '361753' },
+    { provider: 'tvdb', namespace: 'series', value: '450002', at: 1796600300, kind: 'deleted' },
+    { provider: 'tvdb', namespace: 'episode', value: '9900001', at: 1796600400, kind: 'updated' },
+  ]);
+});
+
+test('TMDB uses query key for v3 keys and Bearer for v4 tokens', async () => {
+  const s = stub(() => json({ id: 550 }));
+  await new Tmdb({ apiKey: 'abc', fetch: s.fetch }).movie(550);
+  assert.equal(s.calls[0]?.url.searchParams.get('api_key'), 'abc');
+  await new Tmdb({ apiKey: 'eyJhbGciOi.x.y', fetch: s.fetch }).movie(550);
+  assert.equal(s.calls[1]?.url.searchParams.get('api_key'), null);
+  assert.equal(new Headers(s.calls[1]?.init.headers).get('authorization'), 'Bearer eyJhbGciOi.x.y');
+});
+
+test('TMDB 404 surfaces as HttpError(404) for deletion handling; 429 is retried', async () => {
+  let n = 0;
+  const s = stub(() => (++n === 1 ? new Response('slow down', { status: 429, headers: { 'retry-after': '0.01' } }) : json({ status_code: 34 }, 404)));
+  await assert.rejects(new Tmdb({ apiKey: 'abc', fetch: s.fetch }).tv(1), (e) => e instanceof HttpError && e.status === 404);
+  assert.equal(n, 2);
+});
+
+test('TMDB redirect detection and export-diff deletion candidates', () => {
+  assert.equal(detectRedirect(100, { id: 200 }), 200);
+  assert.equal(detectRedirect(100, { id: 100 }), undefined);
+  const prev = ['{"id":1,"adult":false}', '{"id":2,"adult":false}', '{"id":3,"adult":false}'].join('\n');
+  const curr = ['{"id":1,"adult":false}', '{"id":3,"adult":false}', '{"id":4,"adult":false}', ''].join('\n');
+  assert.deepEqual(exportDeletionCandidates(prev, curr), [2]);
+});
+
+test('TVmaze show parses a recorded real response with cross-provider IDs', async () => {
+  const s = stub(() => json(fixture('tvmaze-show-1.json')));
+  const show = await new Tvmaze({ fetch: s.fetch }).show(1);
+  assert.equal(s.calls[0]?.url.pathname, '/shows/1');
+  assert.equal(s.calls[0]?.url.searchParams.get('embed'), 'episodes');
+  assert.equal(show.externals.thetvdb, 264492);
+  assert.equal(show.externals.imdb, 'tt1553656');
+  assert.equal(show._embedded?.episodes[0]?.name, 'Pilot');
+});

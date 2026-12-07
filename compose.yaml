@@ -1,0 +1,16 @@
+name: muse
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: muse
+      POSTGRES_PASSWORD: muse # dev only
+      POSTGRES_DB: muse
+    ports: ["54329:5432"]
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U muse"]
+      interval: 2s
+      retries: 15
+volumes:
+  db:

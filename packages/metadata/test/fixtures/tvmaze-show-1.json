@@ -1,0 +1,44 @@
+{
+ "id": 1,
+ "name": "Under the Dome",
+ "status": "Ended",
+ "premiered": "2013-06-24",
+ "ended": "2015-09-10",
+ "externals": {
+  "tvrage": 25988,
+  "thetvdb": 264492,
+  "imdb": "tt1553656"
+ },
+ "updated": 1789071819,
+ "_embedded": {
+  "episodes": [
+   {
+    "id": 1,
+    "name": "Pilot",
+    "season": 1,
+    "number": 1,
+    "type": "regular",
+    "airdate": "2013-06-24",
+    "runtime": 60
+   },
+   {
+    "id": 2,
+    "name": "The Fire",
+    "season": 1,
+    "number": 2,
+    "type": "regular",
+    "airdate": "2013-07-01",
+    "runtime": 60
+   },
+   {
+    "id": 3,
+    "name": "Manhunt",
+    "season": 1,
+    "number": 3,
+    "type": "regular",
+    "airdate": "2013-07-08",
+    "runtime": 60
+   }
+  ]
+ }
+}

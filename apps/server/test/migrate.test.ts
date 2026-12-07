@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import pg from 'pg';
+import { migrate } from '../src/migrate.ts';
+
+const url = process.env.DATABASE_URL;
+
+test('schema migrates idempotently and models aliases, redirects and quarantine', { skip: !url && 'DATABASE_URL not set' }, async () => {
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  const schema = `test_${process.pid}_${Date.now()}`;
+  try {
+    await client.query(`create schema ${schema}`);
+    await client.query(`set search_path to ${schema}, public`);
+
+    assert.deepEqual(await migrate(client), ['0001_init.sql']);
+    assert.deepEqual(await migrate(client), [], 'second run applies nothing');
+
+    const { rows: [work] } = await client.query(
+      `insert into work (kind, title, year) values ('series', 'Night Harbor', 2024) returning id`,
+    );
+    // A TVDB merge: the work keeps the old ID as a redirect alias plus the new current ID.
+    await client.query(
+      `insert into external_id (provider, namespace, value, work_id, status, redirect_to) values
+         ('tvdb', 'series', '1001', $1, 'redirected', '2002'),
+         ('tvdb', 'series', '2002', $1, 'current', null),
+         ('imdb', 'series', 'tt0000001', $1, 'current', null)`,
+      [work.id],
+    );
+    const { rows } = await client.query(
+      `select w.title from external_id e join work w on w.id = e.work_id where e.provider = 'tvdb' and e.value = '1001'`,
+    );
+    assert.equal(rows[0]?.title, 'Night Harbor', 'old upstream ID still resolves');
+
+    await assert.rejects(
+      client.query(`insert into external_id (provider, namespace, value, work_id, status) values ('tvdb', 'series', '3003', $1, 'redirected')`, [work.id]),
+      /check/, 'a redirect must say where it points',
+    );
+    await assert.rejects(
+      client.query(`insert into external_id (provider, namespace, value) values ('tvdb', 'series', '4004')`),
+      /check/, 'an alias must belong to exactly one work or unit',
+    );
+
+    await client.query(
+      `insert into pending_change (provider, namespace, value, kind, apply_after) values ('tvdb', 'series', '2002', 'deleted', now() + interval '7 days')`,
+    );
+    const due = await client.query(`select count(*)::int as n from pending_change where apply_after <= now() and applied_at is null`);
+    assert.equal(due.rows[0].n, 0, 'deletes stay quarantined until apply_after');
+  } finally {
+    await client.query(`drop schema if exists ${schema} cascade`);
+    await client.end();
+  }
+});
