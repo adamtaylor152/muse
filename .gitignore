@@ -4,3 +4,5 @@ node_modules/
 .claude/settings.local.json
 dist/
 env.html
+.claude/proven-config.json
+.claude/.proven-config-version
