@@ -1,7 +1,9 @@
 import { Link, Outlet, useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
-import { allItems, ATTENTION, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
-import { statusOf, useLibrary, useToasts } from './library.ts';
+import { useApi } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
+import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
+import { libraryList, statusOf, useLibrary, useToasts } from './library.ts';
 import { Art, detailLink, Icon } from './ui.tsx';
 
 const TABS = [
@@ -13,6 +15,10 @@ const TABS = [
 ] as const;
 
 export function Shell() {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
+  const { data: attention } = useApi<unknown[]>(admin ? '/attention' : null, ['attention']);
+  const problems = attention?.length ?? 0;
   const [open, setOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
@@ -46,11 +52,13 @@ export function Shell() {
         </nav>
         <div className="nav-right">
           <button className="icon-btn" onClick={() => setOpen(true)} aria-label="Search (⌘K)"><Icon.search /></button>
-          <Link to="/attention" className="icon-btn" aria-label={`Needs attention, ${ATTENTION.length} items`}>
-            <Icon.bell />
-            <span className="dot" aria-hidden="true">{ATTENTION.length}</span>
-          </Link>
-          <Link to="/settings" className="avatar" aria-label="Settings">A</Link>
+          {admin && (
+            <Link to="/attention" className="icon-btn" aria-label={`Needs attention, ${problems} items`}>
+              <Icon.bell />
+              {problems > 0 && <span className="dot" aria-hidden="true">{problems}</span>}
+            </Link>
+          )}
+          <Link to="/settings" className="avatar" aria-label="Settings">{(me?.username ?? 'M').slice(0, 1).toUpperCase()}</Link>
         </div>
       </header>
       <main id="main">
@@ -64,8 +72,9 @@ export function Shell() {
         </p>
         <nav aria-label="More">
           <Link to="/calendar">Calendar</Link>
-          <Link to="/activity">Activity</Link>
-          <Link to="/attention">Needs attention</Link>
+          <Link to="/downloads">Downloads</Link>
+          {admin && <Link to="/activity">Activity</Link>}
+          {admin && <Link to="/attention">Needs attention</Link>}
           <Link to="/settings">Settings</Link>
         </nav>
       </footer>
@@ -118,7 +127,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   }, [q, catalog?.live]);
 
   const needle = q.trim().toLowerCase();
-  const local = catalog && needle ? allItems(catalog).filter((i) => i.title.toLowerCase().includes(needle)) : [];
+  const local = needle ? [...new Map([...libraryList(lib), ...(catalog ? allItems(catalog) : [])].map((i) => [i.id, i])).values()].filter((i) => i.title.toLowerCase().includes(needle)) : [];
   const hits = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))].slice(0, 8);
 
   const go = (item: Item | undefined) => {
@@ -152,7 +161,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
               <Art item={h} kind="poster" className="thumb" />
               <span className="hit-text">
                 <span>{h.title}</span>
-                <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : 'Album', h.year].filter(Boolean).join(', ')}</small>
+                <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : h.kind === 'artist' ? 'Artist' : 'Album', h.year].filter(Boolean).join(', ')}</small>
               </span>
               <small className={`hit-status s-${statusOf(h, lib)}`}>{STATUS_LABEL[statusOf(h, lib)]}</small>
             </li>

@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "es2023",
+    "target": "es2024",
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "strict": true,
@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["packages/*/src", "packages/*/test", "apps/server/src", "apps/server/test"]
+  "include": ["packages/*/src", "packages/*/test", "apps/server/src", "apps/server/test", "apps/feed/src", "apps/feed/test"]
 }

@@ -1,0 +1,67 @@
+{
+  "system/status": { "appName": "Sonarr", "instanceName": "Sonarr", "version": "4.0.14.2939", "isDocker": true },
+  "tag": [{ "id": 1, "label": "kids" }, { "id": 2, "label": "4k" }],
+  "rootfolder": [{ "id": 1, "path": "/tv", "accessible": true, "freeSpace": 1099511627776, "unmappedFolders": [] }],
+  "qualityprofile": [{ "id": 4, "name": "HD-1080p", "upgradeAllowed": true, "cutoff": 7, "items": [] }],
+  "customformat": [{ "id": 3, "name": "x265 (HD)", "includeCustomFormatWhenRenaming": false, "specifications": [] }],
+  "indexer": [
+    {
+      "id": 1, "name": "NZBgeek", "implementation": "Newznab", "configContract": "NewznabSettings", "protocol": "usenet",
+      "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true, "priority": 25, "tags": [2],
+      "fields": [
+        { "order": 0, "name": "baseUrl", "value": "https://api.nzbgeek.info" },
+        { "order": 1, "name": "apiPath", "value": "/api" },
+        { "order": 2, "name": "apiKey", "value": "********", "privacy": "apiKey" },
+        { "order": 3, "name": "categories", "value": [5030, 5040] }
+      ]
+    },
+    {
+      "id": 2, "name": "Public tracker", "implementation": "Torznab", "protocol": "torrent",
+      "enableRss": false, "enableAutomaticSearch": false, "enableInteractiveSearch": false, "priority": 30, "tags": [],
+      "fields": [
+        { "name": "baseUrl", "value": "http://prowlarr:9696/1/" },
+        { "name": "seedCriteria.seedRatio", "value": 1.5 }
+      ]
+    }
+  ],
+  "downloadclient": [
+    {
+      "id": 1, "name": "SABnzbd", "implementation": "Sabnzbd", "protocol": "usenet", "enable": true, "priority": 1, "tags": [],
+      "fields": [
+        { "name": "host", "value": "sabnzbd" },
+        { "name": "port", "value": 8080 },
+        { "name": "apiKey", "value": "********", "privacy": "apiKey" },
+        { "name": "password", "value": "********", "privacy": "password" },
+        { "name": "tvCategory", "value": "tv" }
+      ]
+    }
+  ],
+  "series": [
+    {
+      "id": 1, "title": "The Expanse", "year": 2015, "tvdbId": 280619, "tvMazeId": 1825, "imdbId": "tt3230854", "tmdbId": 63639,
+      "monitored": true, "path": "/tv/The Expanse", "rootFolderPath": "/tv/", "qualityProfileId": 4, "added": "2021-03-01T10:00:00Z", "tags": [2],
+      "seasons": [
+        { "seasonNumber": 0, "monitored": false, "statistics": { "episodeFileCount": 0 } },
+        { "seasonNumber": 1, "monitored": true, "statistics": { "episodeFileCount": 2 } }
+      ]
+    },
+    {
+      "id": 2, "title": "Bluey", "year": 2018, "tvdbId": 353546, "tvMazeId": 0, "imdbId": "", "tmdbId": 0,
+      "monitored": false, "path": "/tv/Bluey", "rootFolderPath": "/tv/", "qualityProfileId": 4, "added": "2022-05-05T00:00:00Z", "tags": [1],
+      "seasons": [{ "seasonNumber": 1, "monitored": false, "statistics": { "episodeFileCount": 0 } }]
+    }
+  ],
+  "episodefile?seriesId=1": [
+    { "id": 10, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E01.mkv", "path": "/tv/The Expanse/Season 01/The Expanse - S01E01.mkv", "size": 2147483648, "releaseGroup": "NTb", "sceneName": "The.Expanse.S01E01.1080p.BluRay.x264-NTb", "quality": { "quality": { "id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080 }, "revision": { "version": 1 } } },
+    { "id": 11, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E02.mkv", "size": 2000000000, "releaseGroup": "", "quality": { "quality": { "id": 3, "name": "WEBDL-1080p" } } }
+  ],
+  "episodefile?seriesId=2": [],
+  "episode?seriesId=1": [
+    { "id": 100, "seriesId": 1, "seasonNumber": 1, "episodeNumber": 1, "title": "Dulcinea", "monitored": true, "hasFile": true },
+    { "id": 101, "seriesId": 1, "seasonNumber": 1, "episodeNumber": 2, "title": "The Big Empty", "monitored": true, "hasFile": true },
+    { "id": 102, "seriesId": 1, "seasonNumber": 1, "episodeNumber": 3, "title": "Remember the Cant", "monitored": true, "hasFile": false }
+  ],
+  "episode?seriesId=2": [{ "id": 200, "seriesId": 2, "seasonNumber": 1, "episodeNumber": 1, "title": "Magic Xylophone", "monitored": false, "hasFile": false }],
+  "importlistexclusion/paged?page=1&pageSize=250": { "page": 1, "pageSize": 250, "totalRecords": 3, "records": [{ "id": 1, "tvdbId": 121361, "title": "Game of Thrones" }, { "id": 2, "tvdbId": 81189, "title": "Breaking Bad" }] },
+  "importlistexclusion/paged?page=2&pageSize=250": { "page": 2, "pageSize": 250, "totalRecords": 3, "records": [{ "id": 3, "tvdbId": 73739, "title": "Lost" }] }
+}

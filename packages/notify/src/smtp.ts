@@ -1,0 +1,188 @@
+import { randomBytes } from 'node:crypto';
+import net from 'node:net';
+import tls from 'node:tls';
+import type { Duplex } from 'node:stream';
+import { encodeWord, NotifyError } from './http.ts';
+
+export interface SocketFactory {
+  connect(opts: { host: string; port: number; secure: boolean; rejectUnauthorized?: boolean }): Promise<Duplex>;
+  startTls(socket: Duplex, opts: { host: string; rejectUnauthorized?: boolean }): Promise<Duplex>;
+}
+
+export const nodeSocketFactory: SocketFactory = {
+  connect: ({ host, port, secure, rejectUnauthorized }) =>
+    new Promise((resolve, reject) => {
+      const s = secure
+        ? tls.connect({ host, port, servername: host, rejectUnauthorized: rejectUnauthorized ?? true }, () => resolve(s))
+        : net.connect({ host, port }, () => resolve(s));
+      s.once('error', reject);
+    }),
+  startTls: (socket, { host, rejectUnauthorized }) =>
+    new Promise((resolve, reject) => {
+      const s = tls.connect({ socket: socket as net.Socket, servername: host, rejectUnauthorized: rejectUnauthorized ?? true }, () => resolve(s));
+      s.once('error', reject);
+    }),
+};
+
+export interface MailOptions {
+  host: string;
+  port?: number;
+  secure?: boolean;
+  starttls?: 'auto' | 'required' | 'never';
+  username?: string;
+  password?: string;
+  from: string;
+  to: string[];
+  subject: string;
+  text: string;
+  clientName?: string;
+  rejectUnauthorized?: boolean;
+  timeoutMs?: number;
+  now?: () => Date;
+}
+
+interface Reply { code: number; lines: string[] }
+
+/** Reads CRLF-terminated, possibly multi-line SMTP replies from a socket. */
+class ReplyReader {
+  private buf = '';
+  private lines: string[] = [];
+  private ready: Reply[] = [];
+  private waiter: ((r: Reply | Error) => void) | undefined;
+  private failure: Error | undefined;
+  private socket: Duplex;
+  constructor(socket: Duplex) {
+    this.socket = socket;
+    socket.on('data', this.onData);
+    socket.on('error', this.onEnd);
+    socket.on('close', this.onEnd);
+  }
+  private onData = (chunk: Buffer | string) => {
+    this.buf += chunk.toString();
+    let i: number;
+    while ((i = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, i).replace(/\r$/, '');
+      this.buf = this.buf.slice(i + 1);
+      this.lines.push(line);
+      if (line[3] !== '-') {
+        this.ready.push({ code: Number(line.slice(0, 3)), lines: this.lines.map((l) => l.slice(4)) });
+        this.lines = [];
+      }
+    }
+    this.flush();
+  };
+  private onEnd = () => {
+    this.failure ??= new NotifyError('The mail server closed the connection unexpectedly.', 'closed');
+    this.flush();
+  };
+  private flush() {
+    if (!this.waiter) return;
+    const next = this.ready.shift() ?? this.failure;
+    if (!next) return;
+    const w = this.waiter;
+    this.waiter = undefined;
+    w(next);
+  }
+  next(timeoutMs: number): Promise<Reply> {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => { this.waiter = undefined; reject(new NotifyError('The mail server stopped responding.', 'timeout')); }, timeoutMs);
+      this.waiter = (r) => { clearTimeout(t); r instanceof Error ? reject(r) : resolve(r); };
+      this.flush();
+    });
+  }
+  detach() {
+    this.socket.off('data', this.onData);
+    this.socket.off('error', this.onEnd);
+    this.socket.off('close', this.onEnd);
+  }
+}
+
+const addr = (s: string) => /<([^>]+)>/.exec(s)?.[1] ?? s.trim();
+
+/** Dot-stuff and normalise to CRLF line endings (RFC 5321 §4.5.2). */
+export function dotStuff(data: string): string {
+  return data.replace(/\r?\n/g, '\r\n').split('\r\n').map((l) => (l.startsWith('.') ? `.${l}` : l)).join('\r\n');
+}
+
+function rfc5322Date(d: Date): string {
+  return d.toUTCString().replace(/GMT$/, '+0000');
+}
+
+export function buildMessage(o: MailOptions, eightBit: boolean): string {
+  const domain = addr(o.from).split('@')[1] ?? 'muse.local';
+  const headers = [
+    `From: ${o.from}`,
+    `To: ${o.to.join(', ')}`,
+    `Subject: ${encodeWord(o.subject)}`,
+    `Date: ${rfc5322Date(o.now?.() ?? new Date())}`,
+    `Message-ID: <${randomBytes(12).toString('hex')}@${domain}>`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    `Content-Transfer-Encoding: ${eightBit ? '8bit' : 'base64'}`,
+  ];
+  const body = eightBit ? o.text : (Buffer.from(o.text, 'utf8').toString('base64').match(/.{1,76}/g) ?? []).join('\r\n');
+  return `${headers.join('\r\n')}\r\n\r\n${body}`;
+}
+
+/** Send one plain-text email. Throws NotifyError with a user-safe message on failure. */
+export async function sendMail(o: MailOptions, factory: SocketFactory = nodeSocketFactory): Promise<void> {
+  const port = o.port ?? (o.secure ? 465 : 587);
+  const secure = o.secure ?? port === 465;
+  const timeout = o.timeoutMs ?? 30_000;
+  let socket: Duplex;
+  try {
+    socket = await factory.connect({ host: o.host, port, secure, rejectUnauthorized: o.rejectUnauthorized });
+  } catch {
+    throw new NotifyError(`Couldn't connect to the mail server at ${o.host}:${port}.`, 'unreachable');
+  }
+  let reader = new ReplyReader(socket);
+  const send = async (line: string, expect: number[], what: string): Promise<Reply> => {
+    if (line) socket.write(`${line}\r\n`);
+    const r = await reader.next(timeout);
+    if (!expect.includes(r.code)) throw new NotifyError(`The mail server ${what} (${r.code}).`, `smtp_${r.code}`);
+    return r;
+  };
+  try {
+    await send('', [220], "didn't greet us");
+    const ehlo = `EHLO ${o.clientName ?? 'muse.local'}`;
+    let caps = (await send(ehlo, [250], 'rejected EHLO')).lines.slice(1).map((l) => l.toUpperCase());
+    const mode = o.starttls ?? 'auto';
+    if (!secure && mode !== 'never') {
+      const offered = caps.some((c) => c === 'STARTTLS');
+      if (!offered && mode === 'required') throw new NotifyError("The mail server doesn't support STARTTLS, which is required.", 'no_starttls');
+      if (offered) {
+        await send('STARTTLS', [220], 'refused STARTTLS');
+        reader.detach();
+        try {
+          socket = await factory.startTls(socket, { host: o.host, rejectUnauthorized: o.rejectUnauthorized });
+        } catch {
+          throw new NotifyError("Couldn't establish a secure connection to the mail server.", 'tls');
+        }
+        reader = new ReplyReader(socket);
+        caps = (await send(ehlo, [250], 'rejected EHLO')).lines.slice(1).map((l) => l.toUpperCase());
+      }
+    }
+    if (o.username) {
+      const auth = caps.find((c) => c.startsWith('AUTH'))?.split(/[\s=]+/).slice(1) ?? [];
+      const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
+      const fail = 'rejected the username or password';
+      if (auth.includes('PLAIN') || !auth.includes('LOGIN')) {
+        await send(`AUTH PLAIN ${b64(`\0${o.username}\0${o.password ?? ''}`)}`, [235], fail);
+      } else {
+        await send('AUTH LOGIN', [334], fail);
+        await send(b64(o.username), [334], fail);
+        await send(b64(o.password ?? ''), [235], fail);
+      }
+    }
+    const eightBit = caps.includes('8BITMIME');
+    await send(`MAIL FROM:<${addr(o.from)}>${eightBit ? ' BODY=8BITMIME' : ''}`, [250], 'rejected the sender address');
+    for (const to of o.to) await send(`RCPT TO:<${addr(to)}>`, [250, 251], `rejected the recipient ${addr(to)}`);
+    await send('DATA', [354], 'refused the message');
+    await send(`${dotStuff(buildMessage(o, eightBit))}\r\n.`, [250], 'refused the message');
+    socket.write('QUIT\r\n');
+    await reader.next(timeout).catch(() => undefined);
+  } finally {
+    reader.detach();
+    socket.destroy();
+  }
+}

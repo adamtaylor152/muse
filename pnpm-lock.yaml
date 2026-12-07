@@ -8,6 +8,9 @@ importers:
 
   .:
     devDependencies:
+      '@playwright/test':
+        specifier: ^1.65.2
+        version: 1.65.2
       '@types/node':
         specifier: ^22.20.7
         version: 22.20.7
@@ -15,11 +18,45 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
-  apps/server:
+  apps/feed:
     dependencies:
       '@muse/metadata':
         specifier: workspace:*
         version: link:../../packages/metadata
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.15.0
+        version: 8.23.1
+
+  apps/server:
+    dependencies:
+      '@muse/acquire':
+        specifier: workspace:*
+        version: link:../../packages/acquire
+      '@muse/importers':
+        specifier: workspace:*
+        version: link:../../packages/importers
+      '@muse/mediaserver':
+        specifier: workspace:*
+        version: link:../../packages/mediaserver
+      '@muse/metadata':
+        specifier: workspace:*
+        version: link:../../packages/metadata
+      '@muse/notify':
+        specifier: workspace:*
+        version: link:../../packages/notify
+      '@muse/parser':
+        specifier: workspace:*
+        version: link:../../packages/parser
+      '@muse/quality':
+        specifier: workspace:*
+        version: link:../../packages/quality
       fastify:
         specifier: ^5.12.8
         version: 5.12.8
@@ -56,9 +93,23 @@ importers:
         specifier: ^8.4.1
         version: 8.4.1(@types/node@22.20.7)
 
+  packages/acquire: {}
+
+  packages/importers: {}
+
+  packages/mediaserver: {}
+
   packages/metadata: {}
 
+  packages/notify: {}
+
   packages/parser: {}
+
+  packages/quality:
+    dependencies:
+      '@muse/parser':
+        specifier: workspace:*
+        version: link:../parser
 
 packages:
 
@@ -88,6 +139,11 @@ packages:
 
   '@pinojs/redact@0.4.0':
     resolution: {integrity: sha512-k2ENnmBugE/rzQfEcdWHcCY+/FM3VLzH9cYEsbdsoqrvzAKRhUZeRNhAZvB8OitQJ1TBed3yqWtdjzS6wJKBwg==}
+
+  '@playwright/test@1.65.2':
+    resolution: {integrity: sha512-YCNiTHPXCL7V3SOXfjAW27WcmwhqtInvsSbz8by1nRKZ7n6/GGgZfXtEx2ALLs+yUpiMptPFCT9V4HskTVw8Tg==}
+    engines: {node: '>=20'}
+    hasBin: true
 
   '@rolldown/binding-android-arm-eabi@1.3.4':
     resolution: {integrity: sha512-xCW8CkL/ualx/SbYqeG9iK87lJCZGDQ0soE+kaORJ0Bd+pHALyE4qK7BStmEAyYWLEzZ3/biSIpA6/7GDFvzIg==}
@@ -609,6 +665,16 @@ packages:
     resolution: {integrity: sha512-bk1ZMTwG/Vymx+zPoa28MhNzucFvXJWp3csrSuxuHPSMeUettaCoQ5Jvg07mtC4JGNpcfTwz41oVCnNgBK9+vA==}
     hasBin: true
 
+  playwright-core@1.65.2:
+    resolution: {integrity: sha512-aHu9F46Mx5ha9iiB+VLZMUUtex3PBw4am9MHptc0IXaJhz++6YXsH96eEyThwCwMkIUiB8TdZcwXqnb3xKDzmA==}
+    engines: {node: '>=20'}
+    hasBin: true
+
+  playwright@1.65.2:
+    resolution: {integrity: sha512-Bfg9lfUnqknFzjWrvz2GMckl656TWYwDHiR+T8MQK1V+Sp1D+ODuxpcsnMQ31BYH+LBiKs6kXRMInesqO8F41w==}
+    engines: {node: '>=20'}
+    hasBin: true
+
   postcss@8.5.34:
     resolution: {integrity: sha512-P1Qzj0XXZjMda74C7qiVnBG90UKNbyNUAOeQRBW8X63RsIMV57gevRqjnkELdwtZ/S2/uQFksJhmwuN8xShLPw==}
     engines: {node: ^10 || ^12 || >=14}
@@ -812,6 +878,10 @@ snapshots:
   '@oxc-project/types@0.160.0': {}
 
   '@pinojs/redact@0.4.0': {}
+
+  '@playwright/test@1.65.2':
+    dependencies:
+      playwright: 1.65.2
 
   '@rolldown/binding-android-arm-eabi@1.3.4':
     optional: true
@@ -1196,6 +1266,12 @@ snapshots:
       safe-stable-stringify: 2.5.0
       sonic-boom: 4.2.1
       thread-stream: 4.2.1
+
+  playwright-core@1.65.2: {}
+
+  playwright@1.65.2:
+    dependencies:
+      playwright-core: 1.65.2
 
   postcss@8.5.34:
     dependencies:

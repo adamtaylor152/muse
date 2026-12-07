@@ -1,0 +1,171 @@
+import { requestJson, type Fetch } from './http.ts';
+import type { ChangeEvent } from './index.ts';
+
+// Wikidata is CC0: the open-tier ID spine linking IMDb, TMDB, TVDB, MusicBrainz and AniDB.
+// Both endpoints ask for a descriptive User-Agent. Merged items become redirects.
+
+export type WikidataIds = {
+  wikidataId: string;
+  label: string | null;
+  year: number | null;
+  imdbId: string | null;
+  tmdbMovieId: number | null;
+  tmdbTvId: number | null;
+  tvdbId: number | null;
+  musicBrainzArtistId: string | null;
+  musicBrainzReleaseGroupId: string | null;
+  anidbId: number | null;
+};
+
+export type WikidataLookup = { imdbId: string } | { tmdbMovieId: number } | { tvdbId: number } | { wikidataId: string };
+
+export type WikidataEntity = { id: string; label: string | null; description: string | null; redirect: ChangeEvent | undefined };
+
+type Binding = Record<string, { type: string; value: string } | undefined>;
+type SparqlResults = { results: { bindings: Binding[] } };
+
+/** Variable name → Wikidata property. */
+const PROPS = {
+  imdb: 'P345',
+  tmdbMovie: 'P4947',
+  tmdbTv: 'P4983',
+  tvdb: 'P4835',
+  mbArtist: 'P434',
+  mbReleaseGroup: 'P436',
+  anidb: 'P5646',
+} as const;
+
+const QID = /^Q\d+$/;
+const IMDB = /^(tt|nm)\d+$/;
+
+/** Builds the lookup query. Values are validated against strict patterns before being embedded, so the query cannot be injected. */
+export function wikidataIdsQuery(by: WikidataLookup): string {
+  let anchor: string;
+  if ('wikidataId' in by) {
+    if (!QID.test(by.wikidataId)) throw new Error(`Not a Wikidata item id: ${by.wikidataId}`);
+    anchor = `VALUES ?item { wd:${by.wikidataId} }`;
+  } else if ('imdbId' in by) {
+    if (!IMDB.test(by.imdbId)) throw new Error(`Not an IMDb id: ${by.imdbId}`);
+    anchor = `?item wdt:${PROPS.imdb} "${by.imdbId}" .`;
+  } else {
+    const [prop, n] = 'tmdbMovieId' in by ? [PROPS.tmdbMovie, by.tmdbMovieId] : [PROPS.tvdb, by.tvdbId];
+    if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Not a numeric id: ${n}`);
+    anchor = `?item wdt:${prop} "${n}" .`;
+  }
+  const optionals = Object.entries(PROPS)
+    .map(([v, p]) => `OPTIONAL { ?item wdt:${p} ?${v} . }`)
+    .join('\n  ');
+  return `SELECT ?item ?itemLabel ?published ?started ${Object.keys(PROPS).map((v) => `?${v}`).join(' ')} WHERE {
+  ${anchor}
+  ${optionals}
+  OPTIONAL { ?item wdt:P577 ?published . }
+  OPTIONAL { ?item wdt:P580 ?started . }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+}`;
+}
+
+const num = (s: string | undefined) => {
+  const n = s === undefined ? NaN : Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+};
+const yearOf = (s: string | undefined) => {
+  const m = s ? /^(-?\d{1,4})-/.exec(s.replace(/^\+/, '')) : null;
+  return m?.[1] ? Number(m[1]) : null;
+};
+
+/**
+ * Folds SPARQL rows (one per combination of multi-valued properties) into one record per item.
+ * The first value seen wins for each id; the earliest date wins for the year. Several items can
+ * share an external id when Wikidata has duplicates, so the result is a list.
+ */
+export function parseWikidataIds(json: SparqlResults): WikidataIds[] {
+  const byItem = new Map<string, WikidataIds>();
+  for (const row of json.results.bindings) {
+    const uri = row.item?.value;
+    if (!uri) continue;
+    const qid = uri.slice(uri.lastIndexOf('/') + 1);
+    let rec = byItem.get(qid);
+    if (!rec) {
+      const label = row.itemLabel?.value;
+      rec = {
+        wikidataId: qid,
+        // The label service falls back to the bare QID when no English label exists.
+        label: label && label !== qid ? label : null,
+        year: null,
+        imdbId: null,
+        tmdbMovieId: null,
+        tmdbTvId: null,
+        tvdbId: null,
+        musicBrainzArtistId: null,
+        musicBrainzReleaseGroupId: null,
+        anidbId: null,
+      };
+      byItem.set(qid, rec);
+    }
+    const v = (k: string) => row[k]?.value;
+    rec.imdbId ??= v('imdb') ?? null;
+    rec.tmdbMovieId ??= num(v('tmdbMovie'));
+    rec.tmdbTvId ??= num(v('tmdbTv'));
+    rec.tvdbId ??= num(v('tvdb'));
+    rec.musicBrainzArtistId ??= v('mbArtist') ?? null;
+    rec.musicBrainzReleaseGroupId ??= v('mbReleaseGroup') ?? null;
+    rec.anidbId ??= num(v('anidb'));
+    for (const y of [yearOf(v('published')), yearOf(v('started'))]) {
+      if (y !== null && (rec.year === null || y < rec.year)) rec.year = y;
+    }
+  }
+  return [...byItem.values()];
+}
+
+type RawEntities = {
+  entities: Record<
+    string,
+    {
+      id: string;
+      missing?: string;
+      redirects?: { from: string; to: string };
+      labels?: Record<string, { value: string }>;
+      descriptions?: Record<string, { value: string }>;
+    }
+  >;
+};
+
+export class Wikidata {
+  #fetch: Fetch;
+  #userAgent: string;
+  #sparql: string;
+  #api: string;
+
+  constructor(opts: { userAgent: string; fetch?: Fetch; sparqlUrl?: string; apiUrl?: string }) {
+    if (!opts.userAgent) throw new Error('Wikidata user agent missing');
+    this.#userAgent = opts.userAgent;
+    this.#fetch = opts.fetch ?? fetch;
+    this.#sparql = opts.sparqlUrl ?? 'https://query.wikidata.org/sparql';
+    this.#api = opts.apiUrl ?? 'https://www.wikidata.org/w/api.php';
+  }
+
+  /** Cross-provider ids, label and year for the item(s) matching one known id. Empty when Wikidata has no match. */
+  async idsFor(by: WikidataLookup): Promise<WikidataIds[]> {
+    const q = new URLSearchParams({ query: wikidataIdsQuery(by), format: 'json' });
+    const res = await requestJson<SparqlResults>(this.#fetch, `${this.#sparql}?${q}`, {
+      headers: { accept: 'application/sparql-results+json', 'user-agent': this.#userAgent },
+    });
+    return parseWikidataIds(res);
+  }
+
+  /** One item via wbgetentities. Undefined when deleted; `redirect` is set when the QID was merged into another item. */
+  async entity(qid: string, opts: { language?: string; at?: number } = {}): Promise<WikidataEntity | undefined> {
+    if (!QID.test(qid)) throw new Error(`Not a Wikidata item id: ${qid}`);
+    const language = opts.language ?? 'en';
+    const q = new URLSearchParams({ action: 'wbgetentities', ids: qid, props: 'labels|descriptions', languages: language, format: 'json' });
+    const res = await requestJson<RawEntities>(this.#fetch, `${this.#api}?${q}`, { headers: { 'user-agent': this.#userAgent } });
+    const e = res.entities[qid] ?? Object.values(res.entities)[0];
+    if (!e || e.missing !== undefined) return undefined;
+    const target = e.redirects?.to ?? e.id;
+    const redirect: ChangeEvent | undefined =
+      target !== qid
+        ? { kind: 'redirected', provider: 'wikidata', namespace: 'item', value: qid, redirectTo: target, at: opts.at ?? Math.floor(Date.now() / 1000) }
+        : undefined;
+    return { id: target, label: e.labels?.[language]?.value ?? null, description: e.descriptions?.[language]?.value ?? null, redirect };
+  }
+}

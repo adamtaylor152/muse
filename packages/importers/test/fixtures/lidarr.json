@@ -1,0 +1,23 @@
+{
+  "system/status": { "appName": "Lidarr", "version": "2.8.2.4493" },
+  "tag": [],
+  "rootfolder": [{ "id": 1, "name": "Music", "path": "/music", "freeSpace": 200000000000, "defaultMetadataProfileId": 1, "defaultQualityProfileId": 1 }],
+  "qualityprofile": [{ "id": 1, "name": "Lossless" }],
+  "customformat": [],
+  "metadataprofile": [{ "id": 1, "name": "Standard", "primaryAlbumTypes": [{ "albumType": { "id": 0, "name": "Album" }, "allowed": true }] }],
+  "indexer": [],
+  "downloadclient": [],
+  "artist": [
+    { "id": 1, "artistName": "Radiohead", "foreignArtistId": "a74b1b7f-71a5-4011-9441-d0b5e4122711", "oldForeignArtistIds": ["11111111-2222-3333-4444-555555555555"], "monitored": true, "path": "/music/Radiohead", "rootFolderPath": "/music", "qualityProfileId": 1, "metadataProfileId": 1, "added": "2023-02-02T00:00:00Z", "tags": [] }
+  ],
+  "album": [
+    { "id": 10, "title": "OK Computer", "artistId": 1, "foreignAlbumId": "b1392450-e666-3926-a536-22c65f834433", "oldForeignAlbumIds": ["99999999-8888-7777-6666-555555555555"], "monitored": true, "releaseDate": "1997-05-21T00:00:00Z" },
+    { "id": 11, "title": "Kid A", "artistId": 1, "foreignAlbumId": "b8048f24-c026-3398-b23a-b5e50716cbc7", "monitored": false, "releaseDate": "2000-10-02T00:00:00Z" },
+    { "id": 12, "title": "Orphan", "artistId": 99, "foreignAlbumId": "00000000-0000-0000-0000-000000000000", "monitored": false }
+  ],
+  "trackfile?artistId=1": [
+    { "id": 1, "artistId": 1, "albumId": 10, "path": "/music/Radiohead/OK Computer (1997)/01 - Airbag.flac", "size": 40000000, "quality": { "quality": { "name": "FLAC" } } },
+    { "id": 2, "artistId": 1, "albumId": 10, "path": "/music/Radiohead/OK Computer (1997)/02 - Paranoid Android.flac", "size": 60000000, "quality": { "quality": { "name": "FLAC" } } }
+  ],
+  "importlistexclusion": [{ "id": 1, "foreignId": "f59c5520-5f46-4d2c-b2c4-822eabf53419", "artistName": "Linkin Park" }]
+}

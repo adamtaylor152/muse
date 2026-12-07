@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ArrError, fillMaskedSecrets, readLidarr, readRadarr, readSonarr, summarize } from '../src/index.ts';
+import { fixture, stubFetch } from './helpers.ts';
+
+const URL_ = 'http://sonarr:8989/';
+const KEY = 'abc123';
+
+test('sonarr: aliases, seasons, files, tags and API key header', async () => {
+  const { fetch, calls } = stubFetch(fixture('sonarr'), '/api/v3/');
+  const plan = await readSonarr({ url: URL_, apiKey: KEY, fetch });
+  assert.equal(plan.source.app, 'sonarr');
+  assert.equal(plan.source.version, '4.0.14.2939');
+  assert.ok(calls.every((c) => c.apiKey === KEY));
+  assert.ok(!calls.some((c) => c.path.startsWith('episode?')), 'no episode calls by default');
+
+  const [expanse, bluey] = plan.works;
+  assert.deepEqual(expanse!.aliases, [
+    { provider: 'tvdb', namespace: 'series', value: '280619' },
+    { provider: 'tvmaze', namespace: 'series', value: '1825' },
+    { provider: 'imdb', namespace: 'series', value: 'tt3230854' },
+    { provider: 'tmdb', namespace: 'tv', value: '63639' },
+  ]);
+  assert.deepEqual(bluey!.aliases, [{ provider: 'tvdb', namespace: 'series', value: '353546' }], 'empty/zero ids dropped');
+  assert.deepEqual(expanse!.units, [
+    { season: 0, monitored: false, hasFile: false },
+    { season: 1, monitored: true, hasFile: true },
+  ]);
+  assert.equal(expanse!.qualityProfileSourceId, 4);
+  assert.deepEqual(expanse!.tags, ['4k']);
+  assert.deepEqual(expanse!.files![0], {
+    path: '/tv/The Expanse/Season 01/The Expanse - S01E01.mkv',
+    size: 2147483648,
+    quality: 'Bluray-1080p',
+    releaseGroup: 'NTb',
+    sceneName: 'The.Expanse.S01E01.1080p.BluRay.x264-NTb',
+  });
+  assert.equal(expanse!.files![1]!.path, '/tv/The Expanse/Season 01/The Expanse - S01E02.mkv', 'path built from relativePath');
+  assert.equal(expanse!.files![1]!.releaseGroup, undefined);
+  assert.deepEqual(plan.rootFolders, [{ path: '/tv', freeSpace: 1099511627776 }]);
+  assert.equal(plan.customFormats[0]!.name, 'x265 (HD)');
+});
+
+test('sonarr: paginated exclusions and episodes on request', async () => {
+  const { fetch } = stubFetch(fixture('sonarr'), '/api/v3/');
+  const plan = await readSonarr({ url: URL_, apiKey: KEY, fetch, includeEpisodes: true });
+  assert.deepEqual(
+    plan.exclusions.map((x) => x[0]!.value),
+    ['121361', '81189', '73739'],
+  );
+  const eps = plan.works[0]!.units!.filter((u) => u.episode !== undefined);
+  assert.deepEqual(eps.at(-1), { season: 1, episode: 3, monitored: true, hasFile: false });
+  const s = summarize(plan);
+  assert.equal(s.counts.series, 2);
+  assert.equal(s.counts.episodes, 4);
+  assert.equal(s.counts.seasons, 3);
+  assert.equal(s.counts.files, 2);
+  assert.equal(s.counts.exclusions, 3);
+  assert.equal(s.maskedSecrets, 2);
+});
+
+test('sonarr: unpaged exclusion endpoint on older versions', async () => {
+  const routes = fixture('sonarr');
+  delete routes['importlistexclusion/paged?page=1&pageSize=250'];
+  routes['importlistexclusion'] = [{ id: 1, tvdbId: 121361, title: 'Game of Thrones' }];
+  const { fetch } = stubFetch(routes, '/api/v3/');
+  const plan = await readSonarr({ url: URL_, apiKey: KEY, fetch });
+  assert.deepEqual(plan.exclusions, [[{ provider: 'tvdb', namespace: 'series', value: '121361' }]]);
+});
+
+test('masked secrets are flagged, warned about and filled from database rows', async () => {
+  const { fetch } = stubFetch(fixture('sonarr'), '/api/v3/');
+  const plan = await readSonarr({ url: URL_, apiKey: KEY, fetch });
+  const geek = plan.indexers[0]!;
+  assert.deepEqual(geek.settings.apiKey, { masked: true });
+  assert.equal(geek.settings.baseUrl, 'https://api.nzbgeek.info');
+  assert.equal(geek.enabled, true);
+  assert.deepEqual(geek.tags, ['4k']);
+  assert.equal(plan.indexers[1]!.enabled, false);
+  assert.deepEqual(plan.downloadClients[0]!.settings.password, { masked: true });
+  assert.equal(plan.warnings.length, 2);
+  assert.match(plan.warnings[0]!, /Indexer "NZBgeek": apiKey hidden/);
+  assert.match(plan.warnings[1]!, /Download client "SABnzbd": apiKey, password hidden/);
+
+  const filled = fillMaskedSecrets(plan, {
+    indexers: [{ id: 1, name: 'NZBgeek', implementation: 'Newznab', settings: JSON.stringify({ baseUrl: 'https://api.nzbgeek.info', apiKey: 'geek-key' }) }],
+    // matched by name when ids differ; password missing from the row stays masked
+    downloadClients: [{ id: 9, name: 'SABnzbd', implementation: 'Sabnzbd', settings: { host: 'sabnzbd', apiKey: 'sab-key' } }],
+  });
+  assert.equal(filled.indexers[0]!.settings.apiKey, 'geek-key');
+  assert.equal(filled.downloadClients[0]!.settings.apiKey, 'sab-key');
+  assert.deepEqual(filled.downloadClients[0]!.settings.password, { masked: true });
+  assert.deepEqual(filled.warnings, ['Download client "SABnzbd": password hidden by sonarr. Re-enter after import, or provide a backup or database export so they can be filled in.']);
+  assert.deepEqual(plan.indexers[0]!.settings.apiKey, { masked: true }, 'input plan untouched');
+  assert.equal(summarize(filled).maskedSecrets, 1);
+});
+
+test('fillMaskedSecrets resolves dotted field names into nested settings', () => {
+  const plan = {
+    source: { app: 'radarr' as const, version: '5' }, works: [], rootFolders: [], indexers: [
+      { sourceId: 1, name: 'T', implementation: 'Torznab', enabled: true, settings: { 'seedCriteria.seedRatio': { masked: true } }, tags: [] },
+    ], downloadClients: [], qualityProfiles: [], customFormats: [], tags: [], exclusions: [], users: [], requests: [], issues: [], warnings: [],
+  };
+  const out = fillMaskedSecrets(plan, { indexers: [{ id: 1, name: 'T', implementation: 'Torznab', settings: '{"SeedCriteria":{"SeedRatio":2}}' }] });
+  assert.equal(out.indexers[0]!.settings['seedCriteria.seedRatio'], 2);
+});
+
+test('wrong app or bad key gives a clear error without the key', async () => {
+  const { fetch } = stubFetch(fixture('radarr'), '/api/v3/');
+  await assert.rejects(readSonarr({ url: URL_, apiKey: KEY, fetch }), /Expected sonarr at this address but found Radarr/);
+  const denied = (async () => new Response('Unauthorized', { status: 401 })) as typeof fetch;
+  await assert.rejects(readSonarr({ url: URL_, apiKey: KEY, fetch: denied }), (e: Error) => {
+    assert.ok(e instanceof ArrError);
+    assert.match(e.message, /HTTP 401\. Check the API key/);
+    assert.ok(!e.message.includes(KEY));
+    return true;
+  });
+});
+
+test('radarr: movies, embedded and fetched files, collections, exclusions', async () => {
+  const { fetch, calls } = stubFetch(fixture('radarr'), '/api/v3/');
+  const plan = await readRadarr({ url: 'http://radarr:7878', apiKey: KEY, fetch });
+  assert.equal(plan.source.app, 'radarr');
+  const [dune, arrival, dune2] = plan.works;
+  assert.deepEqual(dune!.aliases, [
+    { provider: 'tmdb', namespace: 'movie', value: '438631' },
+    { provider: 'imdb', namespace: 'movie', value: 'tt1160419' },
+  ]);
+  assert.equal(dune!.files![0]!.quality, 'Remux-2160p');
+  assert.deepEqual(arrival!.files, [{ path: '/movies/Arrival (2016)/Arrival (2016).mkv', size: 9000000000, quality: 'Bluray-1080p', releaseGroup: undefined, sceneName: undefined }]);
+  assert.deepEqual(dune2!.files, []);
+  assert.deepEqual(
+    calls.filter((c) => c.path.startsWith('moviefile')).map((c) => c.path),
+    ['moviefile?movieId=2'],
+  );
+  assert.equal(plan.collections![0]!.movies.length, 2);
+  assert.deepEqual(plan.collections![0]!.aliases, [{ provider: 'tmdb', namespace: 'collection', value: '726871' }]);
+  assert.deepEqual(plan.exclusions, [[{ provider: 'tmdb', namespace: 'movie', value: '9799' }]]);
+  assert.deepEqual(plan.downloadClients[0]!.settings.password, { masked: true });
+  assert.equal(plan.downloadClients[0]!.settings.username, 'admin');
+});
+
+test('lidarr: artist and album MBIDs with old IDs as redirects, track files per album', async () => {
+  const { fetch } = stubFetch(fixture('lidarr'), '/api/v1/');
+  const plan = await readLidarr({ url: 'http://lidarr:8686', apiKey: KEY, fetch });
+  const artist = plan.works.find((w) => w.kind === 'artist')!;
+  assert.deepEqual(artist.aliases, [
+    { provider: 'musicbrainz', namespace: 'artist', value: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' },
+    { provider: 'musicbrainz', namespace: 'artist', value: '11111111-2222-3333-4444-555555555555', status: 'redirected', redirectTo: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' },
+  ]);
+  assert.equal(artist.metadataProfileSourceId, 1);
+  const albums = plan.works.filter((w) => w.kind === 'album');
+  assert.equal(albums.length, 2, 'orphan album skipped');
+  const ok = albums[0]!;
+  assert.equal(ok.year, 1997);
+  assert.deepEqual(ok.parent, { provider: 'musicbrainz', namespace: 'artist', value: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' });
+  assert.equal(ok.aliases[0]!.namespace, 'release_group');
+  assert.equal(ok.aliases[1]!.status, 'redirected');
+  assert.equal(ok.files!.length, 2);
+  assert.deepEqual(albums[1]!.files, []);
+  assert.equal(plan.metadataProfiles![0]!.name, 'Standard');
+  assert.deepEqual(plan.exclusions, [[{ provider: 'musicbrainz', namespace: 'artist', value: 'f59c5520-5f46-4d2c-b2c4-822eabf53419' }]]);
+  assert.match(plan.warnings.join('\n'), /Album "Orphan"/);
+  assert.deepEqual(summarize(plan).counts, { artists: 1, albums: 2, files: 2, rootFolders: 1, qualityProfiles: 1, metadataProfiles: 1, exclusions: 1 });
+});

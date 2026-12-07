@@ -1,0 +1,256 @@
+import { prowlarrIndexers, type IndexerRelease } from '@muse/acquire';
+import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
+import { parse } from '@muse/parser';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, queueSnapshot, renamePlan, type IntegrationRow } from './acquire.ts';
+import { enqueue, getSetting, raise, setSetting } from './jobs.ts';
+import { attentionActions } from './routes-core.ts';
+import { importHooks } from './routes-import.ts';
+import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
+
+type Fetch = typeof fetch;
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+
+/** Imported Sonarr/Radarr quality profiles become Quality Targets; anything the controls can't express is flagged for review. */
+importHooks.qualityProfiles = async (db, plan) => {
+  const map = new Map<number, string>();
+  const app = plan.source.app;
+  if (app !== 'sonarr' && app !== 'radarr') return map;
+  for (const p of plan.qualityProfiles) {
+    const r = fromArrProfile({ app, profile: p.raw as ArrQualityProfile, customFormats: plan.customFormats.map((c) => c.raw as ArrCustomFormat) });
+    const name = (await db.query(`select 1 from quality_target where name = $1`, [r.target.name])).rowCount ? `${r.target.name} (${app})` : r.target.name;
+    const { rows: [row] } = await db.query<{ id: string }>(`insert into quality_target (name, config) values ($1, $2) on conflict (name) do update set config = excluded.config returning id`, [name, { ...r.target, name }]);
+    map.set(p.sourceId, row!.id);
+    if (r.unmapped.length) {
+      await raise(db, { kind: 'unmapped-format', tone: 'info', title: `Check “${name}”: ${r.unmapped.length} custom format${r.unmapped.length === 1 ? '' : 's'} became custom rules`, detail: r.unmapped.map((u) => u.name).join(', '), actions: [{ label: 'Open Quality Targets', action: 'open', payload: { to: '/settings' } }, { label: 'Looks fine', action: 'dismiss' }], dedupeKey: `unmapped:${row!.id}` });
+    }
+  }
+  return map;
+};
+
+function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' | 'download_client', f?: Fetch) {
+  const base = table === 'indexer' ? '/api/indexers' : '/api/download-clients';
+  const make = (r: IntegrationRow) => (table === 'indexer' ? indexerFor(r, f) : clientFor(r, f));
+  const test = async (r: IntegrationRow) => {
+    try {
+      if (table === 'indexer') {
+        await (make(r) as ReturnType<typeof indexerFor>).caps(true);
+        return { ok: true as const };
+      }
+      return await (make(r) as ReturnType<typeof clientFor>).test();
+    } catch (err) {
+      return { ok: false as const, error: (err as Error).message };
+    }
+  };
+  const cols = table === 'indexer' ? 'id, name, implementation, settings, enabled, priority, last_ok_at as "lastOkAt", last_error as "lastError", latency_ms as "latencyMs", failures, disabled_until as "disabledUntil"' : 'id, name, implementation, settings, enabled, category';
+
+  app.get(base, async () => (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
+
+  app.post<{ Body: { name: string; implementation: string; settings: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(base, {
+    schema: { body: { type: 'object', required: ['name', 'implementation', 'settings'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, implementation: { type: 'string' }, settings: { type: 'object', required: ['url'], properties: { url: { type: 'string', pattern: '^https?://' } } }, enabled: { type: 'boolean' }, priority: { type: 'integer' }, category: { type: 'string' } } } },
+  }, async (req, reply) => {
+    const r = { id: '', enabled: true, ...req.body } as IntegrationRow;
+    let result;
+    try {
+      result = await test(r);
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    if (!result.ok) return reply.code(400).send({ error: result.error });
+    const { rows: [row] } = table === 'indexer'
+      ? await db.query(`insert into indexer (name, implementation, settings, enabled, priority) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), r.settings, r.enabled, req.body.priority ?? 25])
+      : await db.query(`insert into download_client (name, implementation, settings, enabled, category) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), r.settings, r.enabled, req.body.category ?? 'muse']);
+    return reply.code(201).send({ id: row.id, ...result });
+  });
+
+  /** Secrets left out of the body keep their stored value. */
+  app.patch<{ Params: { id: string }; Body: { name?: string; settings?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(`${base}/:id`, { schema: { params: uuidParam } }, async (req, reply) => {
+    const { rows: [cur] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from ${table} where id = $1`, [req.params.id]);
+    if (!cur) return reply.code(404).send({ error: 'Not found' });
+    const incoming = Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null)))));
+    const next = { ...cur, ...req.body, settings: { ...cur.settings, ...incoming } };
+    if (req.body.settings || req.body.enabled) {
+      const result = await test(next);
+      if (!result.ok) return reply.code(400).send({ error: result.error });
+    }
+    await db.query(
+      table === 'indexer'
+        ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), failures = 0, disabled_until = null where id = $1`
+        : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category) where id = $1`,
+      [cur.id, next.name, next.settings, next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null],
+    );
+    return { ok: true };
+  });
+
+  app.delete<{ Params: { id: string } }>(`${base}/:id`, { schema: { params: uuidParam } }, async (req, reply) => {
+    const r = await db.query(`delete from ${table} where id = $1`, [req.params.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Not found' });
+  });
+
+  app.post<{ Params: { id: string } }>(`${base}/:id/test`, { schema: { params: uuidParam } }, async (req, reply) => {
+    const { rows: [r] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from ${table} where id = $1`, [req.params.id]);
+    return r ? test(r) : reply.code(404).send({ error: 'Not found' });
+  });
+}
+
+export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+  integrationRoutes(app, db, 'indexer', f);
+  integrationRoutes(app, db, 'download_client', f);
+
+  attentionActions['indexer-retry'] = async (d, p) => {
+    await d.query(`update indexer set disabled_until = null where id = $1`, [p.id]);
+    return 'MUSE will use it on the next search.';
+  };
+
+  /** Adds every indexer Prowlarr manages (as Torznab/Newznab endpoints through Prowlarr). */
+  app.post<{ Body: { url: string; apiKey: string } }>('/api/indexers/prowlarr', {
+    schema: { body: { type: 'object', required: ['url', 'apiKey'], properties: { url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string', minLength: 1 } } } },
+  }, async (req, reply) => {
+    let list;
+    try {
+      list = await prowlarrIndexers({ ...req.body, fetch: f });
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    let added = 0;
+    for (const i of list) {
+      const exists = await db.query(`select 1 from indexer where settings->>'url' = $1`, [i.url]);
+      if (exists.rowCount) continue;
+      await db.query(`insert into indexer (name, implementation, settings) values ($1, $2, $3)`, [i.name, i.kind, { url: i.url, apiKey: i.apiKey }]);
+      added++;
+    }
+    return { added, total: list.length };
+  });
+
+  // ---------- Quality Targets ----------
+  app.get('/api/quality/presets', async () => Object.keys(PRESETS).map((id) => ({ id, ...preset(id as PresetId) })));
+  app.get('/api/quality/targets', async () => (await db.query(`select id, name, config, is_default as "isDefault", (select count(*) from work where target_id = q.id)::int as titles from quality_target q order by name`)).rows);
+
+  const targetSchema = { type: 'object', required: ['name', 'config'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, config: { type: 'object', required: ['criteriaOrder'] }, isDefault: { type: 'boolean' } } } as const;
+  const saveTarget = async (id: string | null, b: { name: string; config: QualityTarget; isDefault?: boolean }) => {
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      if (b.isDefault) await client.query(`update quality_target set is_default = false where is_default`);
+      const { rows: [row] } = id
+        ? await client.query(`update quality_target set name = $2, config = $3, is_default = coalesce($4, is_default) where id = $1 returning id`, [id, b.name, { ...b.config, name: b.name }, b.isDefault ?? null])
+        : await client.query(`insert into quality_target (name, config, is_default) values ($1, $2, coalesce($3, not exists (select 1 from quality_target))) returning id`, [b.name, { ...b.config, name: b.name }, b.isDefault ?? null]);
+      await client.query('commit');
+      return row;
+    } catch (err) {
+      await client.query('rollback');
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+  app.post<{ Body: { name: string; config: QualityTarget; isDefault?: boolean } }>('/api/quality/targets', { schema: { body: targetSchema } }, async (req, reply) => reply.code(201).send(await saveTarget(null, req.body)));
+  app.put<{ Params: { id: string }; Body: { name: string; config: QualityTarget; isDefault?: boolean } }>('/api/quality/targets/:id', { schema: { params: uuidParam, body: targetSchema } }, async (req, reply) => (await saveTarget(req.params.id, req.body)) ?? reply.code(404).send({ error: 'Not found' }));
+  app.delete<{ Params: { id: string } }>('/api/quality/targets/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    const r = await db.query(`delete from quality_target where id = $1 and not is_default`, [req.params.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(400).send({ error: 'Pick another default before deleting this one' });
+  });
+
+  /** "Test this target": replays recently seen releases and the current library against an unsaved target. */
+  app.post<{ Body: { config: QualityTarget } }>('/api/quality/test', async (req) => {
+    const { rows } = await db.query<{ title: string; size: number | null }>(
+      `select distinct on (t) t as title, s as size from (
+         select jsonb_array_elements(data->'top')->>'title' as t, null::float8 as s from activity where kind = 'search'
+         union all select release_title, size::float8 from file where release_title is not null
+       ) x where t is not null limit 300`,
+    );
+    return testTarget(req.body.config, rows.map((r) => ({ release: parse(r.title), title: r.title, sizeBytes: r.size ?? undefined })));
+  });
+
+  // ---------- Interactive search ----------
+  app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string } }>('/api/works/:id/releases', { schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string' }, episode: { type: 'string' }, version: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+    const season = req.query.season !== undefined ? Number(req.query.season) : undefined;
+    const episode = req.query.episode !== undefined ? Number(req.query.episode) : undefined;
+    const unitIds = season === undefined ? [] : (await db.query<{ id: string }>(
+      `select id from unit where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and ($3::int is null or (numbering->'aired'->>'episode')::int = $3)`,
+      [req.params.id, season, episode ?? null],
+    )).rows.map((r) => r.id);
+    const want = season === undefined ? undefined : { season, episodes: episode !== undefined ? [episode] : undefined, unitIds, label: '' };
+    const { decisions } = await findReleases(db, req.params.id, want, f, req.query.version ?? null);
+    return decisions.map((d) => ({
+      release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
+    }));
+  });
+
+  app.post<{ Params: { id: string }; Body: { release: IndexerRelease; unitIds?: string[]; verdict?: string; version?: string | null } }>('/api/works/:id/grab', { schema: { params: uuidParam } }, async (req, reply) => {
+    const id = await grab(db, req.params.id, req.body.unitIds ?? [], { release: req.body.release, verdict: req.body.verdict }, f, req.body.version ?? null);
+    return id ? reply.code(201).send({ grabId: id }) : reply.code(409).send({ error: 'No download client for this kind of release. Add one in Settings.' });
+  });
+
+  // ---------- Queue ----------
+  app.get('/api/queue', async () => {
+    const live = new Map(queueSnapshot().map((q) => [q.grabId, q]));
+    const { rows } = await db.query(
+      `select g.id, g.work_id as "workId", w.title, g.release->>'title' as release, g.status, g.error, g.verdict, g.grabbed_at as "grabbedAt", c.name as client
+       from grab g join work w on w.id = g.work_id left join download_client c on c.id = g.client_id
+       where g.status in ('grabbed', 'downloading', 'importing') or g.updated_at > now() - interval '1 day' order by g.grabbed_at desc`,
+    );
+    return rows.map((r) => ({ ...r, progress: live.get(r.id)?.progress ?? (r.status === 'imported' ? 1 : 0), etaSeconds: live.get(r.id)?.etaSeconds, state: live.get(r.id)?.state, sizeBytes: live.get(r.id)?.sizeBytes }));
+  });
+
+  app.delete<{ Params: { id: string }; Querystring: { deleteData?: string; blocklist?: string } }>('/api/queue/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    const { rows: [g] } = await db.query(`select g.client_item_id, g.work_id, g.release, c.id as cid, c.name, c.implementation, c.settings, c.enabled from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [req.params.id]);
+    if (!g) return reply.code(404).send({ error: 'Not in the queue' });
+    if (g.cid) await clientFor({ id: g.cid, name: g.name, implementation: g.implementation, settings: g.settings, enabled: g.enabled }, f).remove(g.client_item_id, req.query.deleteData === 'true').catch(() => undefined);
+    if (req.query.blocklist === 'true') await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Removed from the queue')`, [g.work_id, g.release.title, g.release.guid]);
+    await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1`, [req.params.id]);
+    return reply.code(204).send();
+  });
+
+  // ---------- Rename ----------
+  app.get<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => renamePlan(db, req.params.id));
+  app.post<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => ({ renamed: await applyRename(db, req.params.id) }));
+
+  // ---------- Calendar ----------
+  const calendar = async (from: string | null, to: string | null) => (await db.query<{ id: string; workId: string; seriesTitle: string; title: string | null; airDate: Date | null; numbering: { aired?: { season: number; episode: number } } }>(
+    `select u.id, u.work_id as "workId", w.title as "seriesTitle", u.title, u.air_date as "airDate", u.numbering, u.monitored,
+            exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile",
+            coalesce(s.payload->>'poster_path', null) as "posterPath", coalesce(s.payload->>'backdrop_path', null) as "backdropPath"
+     from unit u join work w on w.id = u.work_id
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where w.added_at is not null and u.kind = 'episode' and u.air_date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
+     union all
+     select w.id, w.id, w.title, null, (s.payload->>'release_date')::date, '{}'::jsonb, w.monitored, exists (select 1 from file where work_id = w.id), s.payload->>'poster_path', s.payload->>'backdrop_path'
+     from work w join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current'
+     join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = e.value
+     where w.added_at is not null and (s.payload->>'release_date')::date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
+     order by "airDate"`,
+    [from, to],
+  )).rows;
+  app.get<{ Querystring: { from?: string; to?: string } }>('/api/calendar', async (req) => calendar(req.query.from ?? null, req.query.to ?? null));
+
+  /** Subscribe from any calendar app: /api/calendar.ics?key=<personal API key>. Past 30 days to 6 months ahead. */
+  app.get('/api/calendar.ics', async (_req, reply) => {
+    const d = (n: number) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+    const esc = (t: string) => t.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, '\\n');
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+    const events = (await calendar(d(-30), d(180))).filter((r) => r.airDate).map((r) => {
+      // pg hands DATE columns back as local midnight; format in local time so the day doesn't shift.
+      const a = r.airDate!;
+      const day = `${a.getFullYear()}${String(a.getMonth() + 1).padStart(2, '0')}${String(a.getDate()).padStart(2, '0')}`;
+      const ep = r.numbering?.aired ? ` S${String(r.numbering.aired.season).padStart(2, '0')}E${String(r.numbering.aired.episode).padStart(2, '0')}` : '';
+      return ['BEGIN:VEVENT', `UID:${r.id}@muse`, `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${day}`, `SUMMARY:${esc(r.seriesTitle + ep + (r.title ? ` - ${r.title}` : ''))}`, 'END:VEVENT'].join('\r\n');
+    });
+    return reply.type('text/calendar; charset=utf-8').send(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//MUSE//Calendar//EN', 'X-WR-CALNAME:MUSE', ...events, 'END:VCALENDAR', ''].join('\r\n'));
+  });
+
+  // ---------- Acquisition settings ----------
+  app.get('/api/settings/media', async () => ({ naming: { ...DEFAULT_NAMING, ...(await getSetting<Record<string, string>>(db, 'naming')) }, hardlinkOnly: Boolean(await getSetting(db, 'hardlinkOnly')) }));
+  app.put<{ Body: { naming?: Record<string, string>; hardlinkOnly?: boolean } }>('/api/settings/media', async (req) => {
+    if (req.body.naming) await setSetting(db, 'naming', req.body.naming);
+    if (req.body.hardlinkOnly !== undefined) await setSetting(db, 'hardlinkOnly', req.body.hardlinkOnly);
+    return { ok: true };
+  });
+
+  app.post('/api/search/missing', async (_req, reply) => {
+    await enqueue(db, 'search-missing', {}, { dedupeKey: 'search-missing' });
+    return reply.code(202).send({ queued: true });
+  });
+}

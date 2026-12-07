@@ -1,0 +1,62 @@
+[
+ {
+  "id": 19,
+  "quality": {
+   "id": 19,
+   "name": "Bluray-2160p",
+   "source": "bluray",
+   "resolution": 2160,
+   "modifier": "none"
+  },
+  "title": "Bluray-2160p",
+  "weight": 30,
+  "minSize": 102,
+  "maxSize": 400,
+  "preferredSize": 399
+ },
+ {
+  "id": 18,
+  "quality": {
+   "id": 18,
+   "name": "WEBDL-2160p",
+   "source": "webdl",
+   "resolution": 2160,
+   "modifier": "none"
+  },
+  "title": "WEBDL-2160p",
+  "weight": 29,
+  "minSize": 50,
+  "maxSize": 400,
+  "preferredSize": 399
+ },
+ {
+  "id": 17,
+  "quality": {
+   "id": 17,
+   "name": "WEBRip-2160p",
+   "source": "webrip",
+   "resolution": 2160,
+   "modifier": "none"
+  },
+  "title": "WEBRip-2160p",
+  "weight": 29,
+  "minSize": 50,
+  "maxSize": 400,
+  "preferredSize": 399
+ },
+ {
+  "id": 7,
+  "quality": {
+   "id": 7,
+   "name": "Bluray-1080p",
+   "source": "bluray",
+   "resolution": 1080,
+   "modifier": "none"
+  },
+  "title": "Bluray-1080p",
+  "weight": 20,
+  "minSize": 20,
+  "maxSize": null,
+  "preferredSize": null
+ }
+]

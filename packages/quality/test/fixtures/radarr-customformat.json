@@ -1,0 +1,318 @@
+[
+ {
+  "id": 101,
+  "name": "DV",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Dolby Vision",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(dv|dovi|dolby[ .]?vision)\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 102,
+  "name": "HDR10+",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "HDR10+",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\bhdr10(\\+|plus)"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 103,
+  "name": "HDR",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "HDR",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\bhdr(\\b|10)"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 104,
+  "name": "DV without HDR fallback",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "DV",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": true,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(dv|dovi)\\b"
+     }
+    ]
+   },
+   {
+    "name": "No HDR",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": true,
+    "required": true,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\bhdr"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 105,
+  "name": "TrueHD Atmos",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "TrueHD",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": true,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\btrue[ .-]?hd\\b"
+     }
+    ]
+   },
+   {
+    "name": "Atmos",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": true,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\batmos\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 106,
+  "name": "Remux",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Remux",
+    "implementation": "QualityModifierSpecification",
+    "implementationName": "QualityModifier",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 5
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 107,
+  "name": "BR-DISK",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Disc",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(br[-_. ]?disk|bdmv|full[-_. ]?blu[-_. ]?ray)\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 108,
+  "name": "DSNP",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Disney+",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(dsnp|disney\\+?)\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 109,
+  "name": "IMAX",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "IMAX",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\bimax\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 110,
+  "name": "Freeleech",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Freeleech",
+    "implementation": "IndexerFlagSpecification",
+    "implementationName": "IndexerFlag",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 1
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 111,
+  "name": "Internal",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Internal",
+    "implementation": "IndexerFlagSpecification",
+    "implementationName": "IndexerFlag",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 32
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 112,
+  "name": "Trusted UHD groups",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Groups",
+    "implementation": "ReleaseGroupSpecification",
+    "implementationName": "ReleaseGroup",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "^(FraMeSToR|HQMUX)$"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 113,
+  "name": "WEB-DL",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "WEB-DL",
+    "implementation": "SourceSpecification",
+    "implementationName": "Source",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 7
+     }
+    ]
+   }
+  ]
+ }
+]

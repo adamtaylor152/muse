@@ -1,0 +1,383 @@
+import { requestJson, query, trimSlash, type Fetch } from './http.ts';
+import { parseGuids, type Alias } from './guids.ts';
+
+const PLEX_TV = 'https://plex.tv';
+const DISCOVER = 'https://discover.provider.plex.tv';
+
+export interface PlexClientOptions {
+  clientId: string;
+  product?: string;
+  fetch?: Fetch;
+}
+
+/** Plex type numbers for /library/sections/{key}/all?type= */
+export const PLEX_TYPE = { movie: 1, show: 2, season: 3, episode: 4, artist: 8, album: 9, track: 10 } as const;
+export type PlexType = keyof typeof PLEX_TYPE;
+
+function plexHeaders(o: { clientId?: string; product?: string; token?: string }): Record<string, string> {
+  const h: Record<string, string> = { accept: 'application/json' };
+  if (o.clientId) h['X-Plex-Client-Identifier'] = o.clientId;
+  if (o.product) h['X-Plex-Product'] = o.product;
+  if (o.token) h['X-Plex-Token'] = o.token;
+  return h;
+}
+
+// --- PIN login -------------------------------------------------------------
+
+export interface PlexPin {
+  id: number;
+  code: string;
+  authUrl: string;
+}
+
+/** Start the PIN login flow. Send the user to `authUrl`, then poll `checkPin(id)`. */
+export async function createPin(o: PlexClientOptions & { forwardUrl?: string }): Promise<PlexPin> {
+  const product = o.product ?? 'MUSE';
+  const pin = await requestJson<{ id: number; code: string }>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/pins?strong=true`, {
+    method: 'POST',
+    headers: plexHeaders({ clientId: o.clientId, product }),
+  });
+  const params = new URLSearchParams({ clientID: o.clientId, code: pin.code, 'context[device][product]': product });
+  if (o.forwardUrl) params.set('forwardUrl', o.forwardUrl);
+  return { id: pin.id, code: pin.code, authUrl: `https://app.plex.tv/auth#?${params}` };
+}
+
+/** Returns the auth token once the user has approved the PIN, otherwise null. */
+export async function checkPin(id: number, o: PlexClientOptions): Promise<string | null> {
+  const pin = await requestJson<{ authToken?: string | null }>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/pins/${id}`, {
+    headers: plexHeaders({ clientId: o.clientId, product: o.product ?? 'MUSE' }),
+  });
+  return pin.authToken || null;
+}
+
+// --- plex.tv account -------------------------------------------------------
+
+export interface PlexAccount {
+  id: number;
+  uuid: string;
+  username: string;
+  email?: string;
+  thumb?: string;
+}
+
+interface TokenOpts {
+  clientId?: string;
+  product?: string;
+  fetch?: Fetch;
+}
+
+const toAccount = (u: Record<string, any>): PlexAccount => ({
+  id: u.id,
+  uuid: u.uuid,
+  username: u.username || u.title,
+  email: u.email || undefined,
+  thumb: u.thumb || undefined,
+});
+
+export async function plexUser(token: string, o: TokenOpts = {}): Promise<PlexAccount> {
+  const u = await requestJson<Record<string, any>>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/user`, {
+    headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+  });
+  return toAccount(u);
+}
+
+/** Users the token's owner shares with (plex.tv friends). */
+export async function plexFriends(token: string, o: TokenOpts = {}): Promise<PlexAccount[]> {
+  const list = await requestJson<Record<string, any>[]>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/friends`, {
+    headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+  });
+  return list.map(toAccount);
+}
+
+export interface PlexConnection {
+  uri: string;
+  protocol: string;
+  local: boolean;
+  relay: boolean;
+}
+
+export interface PlexResource {
+  name: string;
+  clientIdentifier: string;
+  owned: boolean;
+  accessToken?: string;
+  connections: PlexConnection[];
+}
+
+const connectionRank = (c: PlexConnection) => (c.relay ? 4 : 0) + (c.local ? 0 : 2) + (c.protocol === 'https' ? 0 : 1);
+
+/** Servers on the account; each server's connections sorted best-first: local over remote, https over http, relay last. */
+export async function plexResources(token: string, o: TokenOpts = {}): Promise<PlexResource[]> {
+  const list = await requestJson<Record<string, any>[]>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/resources?includeHttps=1&includeRelay=1`, {
+    headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+  });
+  return list
+    .filter((r) => String(r.provides ?? '').split(',').includes('server'))
+    .map((r) => ({
+      name: r.name,
+      clientIdentifier: r.clientIdentifier,
+      owned: Boolean(r.owned),
+      accessToken: r.accessToken || undefined,
+      connections: ((r.connections ?? []) as Record<string, any>[])
+        .map((c) => ({ uri: c.uri, protocol: c.protocol, local: Boolean(c.local), relay: Boolean(c.relay) }))
+        .sort((a, b) => connectionRank(a) - connectionRank(b)),
+    }));
+}
+
+// --- Plex Media Server -----------------------------------------------------
+
+export interface PlexItem {
+  ratingKey: string;
+  type: string;
+  title: string;
+  year?: number;
+  guid?: string;
+  aliases: Alias[];
+  parentRatingKey?: string;
+  grandparentRatingKey?: string;
+  index?: number;
+  parentIndex?: number;
+  addedAt?: number;
+  /** Watch state of the token's user. */
+  viewCount: number;
+  lastViewedAt?: number;
+  files: string[];
+}
+
+export interface PlexSection {
+  key: string;
+  title: string;
+  type: string;
+  agent?: string;
+  locations: string[];
+}
+
+export interface PlexSession {
+  ratingKey: string;
+  type: string;
+  title: string;
+  aliases: Alias[];
+  user?: { id: string; title: string };
+  state?: string;
+  viewOffset?: number;
+}
+
+export interface PlexPage<T> {
+  items: T[];
+  offset: number;
+  total: number;
+}
+
+export function toPlexItem(m: Record<string, any>): PlexItem {
+  const files: string[] = [];
+  for (const media of m.Media ?? []) for (const part of media.Part ?? []) if (part.file) files.push(part.file);
+  return {
+    ratingKey: String(m.ratingKey),
+    type: m.type,
+    title: m.title,
+    year: m.year,
+    guid: m.guid,
+    aliases: parseGuids(m),
+    parentRatingKey: m.parentRatingKey,
+    grandparentRatingKey: m.grandparentRatingKey,
+    index: m.index,
+    parentIndex: m.parentIndex,
+    addedAt: m.addedAt,
+    viewCount: Number(m.viewCount ?? 0),
+    lastViewedAt: m.lastViewedAt,
+    files,
+  };
+}
+
+export class PlexServer {
+  readonly url: string;
+  readonly #token: string;
+  readonly #fetch: Fetch;
+  readonly #clientId?: string;
+  readonly #product: string;
+
+  constructor(o: { url: string; token: string; clientId?: string; product?: string; fetch?: Fetch }) {
+    this.url = trimSlash(o.url);
+    this.#token = o.token;
+    this.#fetch = o.fetch ?? fetch;
+    this.#clientId = o.clientId;
+    this.#product = o.product ?? 'MUSE';
+  }
+
+  #headers(extra: Record<string, string> = {}) {
+    return { ...plexHeaders({ clientId: this.#clientId, product: this.#product, token: this.#token }), ...extra };
+  }
+
+  async #get(path: string, extra?: Record<string, string>): Promise<Record<string, any>> {
+    const body = await requestJson<{ MediaContainer?: Record<string, any> }>(this.#fetch, this.url + path, { headers: this.#headers(extra) });
+    return body?.MediaContainer ?? {};
+  }
+
+  async identity(): Promise<{ machineIdentifier: string; version: string }> {
+    const mc = await this.#get('/identity');
+    return { machineIdentifier: mc.machineIdentifier, version: mc.version };
+  }
+
+  async sections(): Promise<PlexSection[]> {
+    const mc = await this.#get('/library/sections');
+    return ((mc.Directory ?? []) as Record<string, any>[]).map((d) => ({
+      key: String(d.key),
+      title: d.title,
+      type: d.type,
+      agent: d.agent,
+      locations: ((d.Location ?? []) as { path: string }[]).map((l) => l.path),
+    }));
+  }
+
+  /** One page of a section, paged with X-Plex-Container-Start/Size. */
+  async items(sectionKey: string, o: { type?: PlexType; offset?: number; size?: number } = {}): Promise<PlexPage<PlexItem>> {
+    const offset = o.offset ?? 0;
+    const size = o.size ?? 200;
+    const q = query({ type: o.type ? PLEX_TYPE[o.type] : undefined, includeGuids: 1 });
+    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/all${q}`, {
+      'X-Plex-Container-Start': String(offset),
+      'X-Plex-Container-Size': String(size),
+    });
+    const items = ((mc.Metadata ?? []) as Record<string, any>[]).map(toPlexItem);
+    return { items, offset, total: Number(mc.totalSize ?? offset + items.length) };
+  }
+
+  /** Every item in a section, page by page. */
+  async *allItems(sectionKey: string, o: { type?: PlexType; size?: number } = {}): AsyncGenerator<PlexItem> {
+    for (let offset = 0; ; ) {
+      const page = await this.items(sectionKey, { ...o, offset });
+      yield* page.items;
+      offset += page.items.length;
+      if (page.items.length === 0 || offset >= page.total) return;
+    }
+  }
+
+  /** All episodes of a show (its grandchildren). */
+  async allEpisodes(showRatingKey: string): Promise<PlexItem[]> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(showRatingKey)}/allLeaves?includeGuids=1`);
+    return ((mc.Metadata ?? []) as Record<string, any>[]).map(toPlexItem);
+  }
+
+  async item(ratingKey: string): Promise<PlexItem | null> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeGuids=1`);
+    const m = (mc.Metadata ?? [])[0];
+    return m ? toPlexItem(m) : null;
+  }
+
+  /** Partial scan of one folder. Without a path, scans the whole section. */
+  async refreshPath(sectionKey: string, path?: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/sections/${encodeURIComponent(sectionKey)}/refresh${query({ path })}`, {
+      headers: this.#headers(),
+    });
+  }
+
+  async sessions(): Promise<PlexSession[]> {
+    const mc = await this.#get('/status/sessions');
+    return ((mc.Metadata ?? []) as Record<string, any>[]).map((m) => ({
+      ratingKey: String(m.ratingKey),
+      type: m.type,
+      title: m.title,
+      aliases: parseGuids(m),
+      user: m.User ? { id: String(m.User.id), title: m.User.title } : undefined,
+      state: m.Player?.state,
+      viewOffset: m.viewOffset,
+    }));
+  }
+
+  /** Watch state of the token's user for one item. */
+  async watchState(ratingKey: string): Promise<{ viewCount: number; lastViewedAt?: number } | null> {
+    const it = await this.item(ratingKey);
+    return it ? { viewCount: it.viewCount, lastViewedAt: it.lastViewedAt } : null;
+  }
+
+  /** Shared users of the server owner (via plex.tv). */
+  users(): Promise<PlexAccount[]> {
+    return plexFriends(this.#token, { clientId: this.#clientId, product: this.#product, fetch: this.#fetch });
+  }
+}
+
+// --- Watchlist -------------------------------------------------------------
+
+export interface PlexWatchlistItem {
+  ratingKey: string;
+  type: string;
+  title: string;
+  year?: number;
+  guid?: string;
+  aliases: Alias[];
+}
+
+/** The token owner's watchlist from the Plex discover provider, all pages. */
+export async function plexWatchlist(token: string, o: TokenOpts & { pageSize?: number } = {}): Promise<PlexWatchlistItem[]> {
+  const size = o.pageSize ?? 100;
+  const out: PlexWatchlistItem[] = [];
+  for (let offset = 0; ; ) {
+    const body = await requestJson<{ MediaContainer?: Record<string, any> }>(
+      o.fetch ?? fetch,
+      `${DISCOVER}/library/sections/watchlist/all?includeGuids=1`,
+      {
+        headers: {
+          ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+          'X-Plex-Container-Start': String(offset),
+          'X-Plex-Container-Size': String(size),
+        },
+      },
+    );
+    const mc = body?.MediaContainer ?? {};
+    const meta = (mc.Metadata ?? []) as Record<string, any>[];
+    for (const m of meta) {
+      out.push({ ratingKey: String(m.ratingKey), type: m.type, title: m.title, year: m.year, guid: m.guid, aliases: parseGuids(m) });
+    }
+    offset += meta.length;
+    if (meta.length === 0 || offset >= Number(mc.totalSize ?? 0)) return out;
+  }
+}
+
+// --- Webhooks --------------------------------------------------------------
+
+export interface MediaServerEvent {
+  /** Plex event names (library.new, media.play, media.scrobble, ...); Jellyfin events are mapped onto them where they match. */
+  event: string;
+  ratingKey?: string;
+  type?: string;
+  title?: string;
+  guids: Alias[];
+  user?: { id?: string; title?: string };
+  serverId?: string;
+}
+
+/** Extract the `payload` field of a multipart/form-data body (Plex also sends a `thumb` image part). */
+function multipartPayload(body: string): string | null {
+  const boundary = /^--([^\r\n]+)/.exec(body)?.[1];
+  const parts = boundary ? body.split(`--${boundary}`) : [body];
+  for (const part of parts) {
+    if (!/name="payload"/i.test(part)) continue;
+    const start = part.search(/\r?\n\r?\n/);
+    if (start < 0) continue;
+    return part.slice(start).trim();
+  }
+  return null;
+}
+
+/** Parse a Plex webhook: the raw multipart body (string/bytes), the payload JSON string, or the parsed payload object. */
+export function parsePlexWebhook(input: string | Uint8Array | Record<string, any>): MediaServerEvent {
+  let payload: Record<string, any>;
+  if (typeof input === 'object' && !(input instanceof Uint8Array)) payload = input;
+  else {
+    const text = typeof input === 'string' ? input : new TextDecoder().decode(input);
+    const trimmed = text.trim();
+    const json = trimmed.startsWith('{') ? trimmed : multipartPayload(text);
+    if (!json) throw new Error('Plex webhook has no payload field');
+    payload = JSON.parse(json);
+  }
+  const m = (payload.Metadata ?? {}) as Record<string, any>;
+  return {
+    event: String(payload.event ?? ''),
+    ratingKey: m.ratingKey !== undefined ? String(m.ratingKey) : undefined,
+    type: m.type,
+    title: m.title,
+    guids: parseGuids(m),
+    user: payload.Account ? { id: payload.Account.id !== undefined ? String(payload.Account.id) : undefined, title: payload.Account.title } : undefined,
+    serverId: payload.Server?.uuid,
+  };
+}

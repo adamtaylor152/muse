@@ -1,0 +1,166 @@
+// Requests from the household (approve / decline) and reported problems with files.
+import { Link } from '@tanstack/react-router';
+import { useState } from 'react';
+import { ago, api, useApi } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
+import { toast } from './library.ts';
+
+const IMG = 'https://image.tmdb.org/t/p';
+
+type RequestRow = { id: string; status: 'pending' | 'approved' | 'declined' | 'available'; seasons: number[]; is4k: boolean; note: string | null; createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null; username: string | null; decidedBy: string | null };
+const REQ_LABEL = { pending: 'Waiting for approval', approved: 'Approved, downloading', declined: 'Declined', available: 'Ready to watch' };
+
+export function Requests() {
+  const me = useMe();
+  const manager = canDo(me, 'manage_requests');
+  const [tab, setTab] = useState<'requests' | 'issues'>('requests');
+  const [filter, setFilter] = useState<'all' | 'pending'>('pending');
+  const { data, reload } = useApi<RequestRow[]>(`/requests${filter === 'pending' ? '?status=pending' : ''}`, ['activity']);
+  const decide = async (r: RequestRow, action: 'approve' | 'decline') => {
+    const note = action === 'decline' ? prompt(`Tell ${r.username ?? 'them'} why (optional)`) ?? undefined : undefined;
+    try {
+      await api(`/requests/${r.id}/${action}`, { json: { note } });
+      toast(action === 'approve' ? `Approved ${r.title}. MUSE is searching for it.` : `Declined ${r.title}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  const cancel = async (r: RequestRow) => {
+    try { await api(`/requests/${r.id}`, { method: 'DELETE' }); reload(); } catch (e) { toast((e as Error).message); }
+  };
+  return (
+    <div className="page">
+      <h1 className="page-title">Requests</h1>
+      <div className="chips" role="tablist">
+        <button role="tab" aria-selected={tab === 'requests'} aria-pressed={tab === 'requests'} onClick={() => setTab('requests')}>Requests</button>
+        <button role="tab" aria-selected={tab === 'issues'} aria-pressed={tab === 'issues'} onClick={() => setTab('issues')}>Problems reported</button>
+      </div>
+      {tab === 'issues' ? <Issues /> : (
+        <>
+          <p className="lede">{manager ? 'Titles your household asked for. Approving one adds it to the library and starts the search.' : 'Titles you asked for and where each one is up to.'}</p>
+          <div className="chips" role="group" aria-label="Show">
+            <button aria-pressed={filter === 'pending'} onClick={() => setFilter('pending')}>Waiting</button>
+            <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All</button>
+          </div>
+          {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">{filter === 'pending' ? 'Nothing waiting for approval.' : 'No requests yet. Ask for a title from its page.'}</p> : (
+            <ul className="rows">
+              {data.map((r) => (
+                <li key={r.id} className="row">
+                  {r.posterPath ? <img className="row-poster" src={`${IMG}/w154${r.posterPath}`} alt="" loading="lazy" /> : <span className="row-poster" />}
+                  <div className="row-main">
+                    <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
+                    <small className="muted row-sub">
+                      {[r.username && `Asked by ${r.username}`, ago(r.createdAt), r.seasons.length ? `Seasons ${r.seasons.join(', ')}` : null, r.is4k ? '4K' : null].filter(Boolean).join(', ')}
+                    </small>
+                    {r.note && <small className="muted">“{r.note}”</small>}
+                    <small className={`s-${r.status === 'available' ? 'available' : r.status === 'declined' ? 'problem' : r.status === 'pending' ? 'pending' : 'wanted'}`}>{REQ_LABEL[r.status]}</small>
+                  </div>
+                  <div className="row-actions">
+                    {manager && r.status === 'pending' && <>
+                      <button className="pill pill-white" onClick={() => decide(r, 'approve')}>Approve</button>
+                      <button className="pill pill-glass" onClick={() => decide(r, 'decline')}>Decline</button>
+                    </>}
+                    {!manager && r.status === 'pending' && <button className="pill pill-glass" onClick={() => cancel(r)}>Cancel request</button>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+type IssueRow = { id: string; kind: string; message: string; status: 'open' | 'resolved'; createdAt: string; workId: string; title: string; username: string | null; releaseTitle: string | null; comments: number };
+const ISSUE_KIND: Record<string, string> = { video: 'Picture problem', audio: 'Sound problem', subtitles: 'Subtitles', wrong: 'Wrong title', other: 'Other' };
+
+function Issues() {
+  const me = useMe();
+  const manager = canDo(me, 'manage_issues');
+  const { data, reload } = useApi<IssueRow[]>('/issues', ['activity']);
+  const [open, setOpen] = useState<string>();
+  const act = async (i: IssueRow, what: 'resolve' | 'replace') => {
+    if (what === 'replace' && !confirm(`Replace the file for ${i.title}? The current file moves to the recycle folder and MUSE downloads a different release.`)) return;
+    try {
+      await api(`/issues/${i.id}/${what}`, { method: 'POST' });
+      toast(what === 'replace' ? `Looking for a different release of ${i.title}.` : 'Marked as fixed.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  if (!data) return <p className="empty">Loading…</p>;
+  if (!data.length) return <p className="empty">No problems reported. Anyone can report a bad file from its title page.</p>;
+  return (
+    <ul className="rows">
+      {data.map((i) => (
+        <li key={i.id} className="row row-wrap">
+          <div className="row-main">
+            <Link to="/work/$id" params={{ id: i.workId }} className="row-title">{i.title}</Link>
+            <small className="muted row-sub">{[ISSUE_KIND[i.kind] ?? i.kind, i.username && `reported by ${i.username}`, ago(i.createdAt)].filter(Boolean).join(', ')}</small>
+            <p>{i.message}</p>
+            {i.releaseTitle && <small className="muted">File: {i.releaseTitle}</small>}
+            <button className="link-btn" onClick={() => setOpen(open === i.id ? undefined : i.id)}>{open === i.id ? 'Hide replies' : `Replies (${i.comments})`}</button>
+            {open === i.id && <Comments id={i.id} />}
+          </div>
+          <div className="row-actions">
+            {i.status === 'resolved' ? <span className="s-available">Fixed</span> : manager && <>
+              <button className="pill pill-white" onClick={() => act(i, 'replace')}>Download a different release</button>
+              <button className="pill pill-glass" onClick={() => act(i, 'resolve')}>Mark fixed</button>
+            </>}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Comments({ id }: { id: string }) {
+  const { data, reload } = useApi<{ id: string; message: string; username: string | null; createdAt: string }[]>(`/issues/${id}/comments`);
+  const [text, setText] = useState('');
+  const send = async () => {
+    if (!text.trim()) return;
+    await api(`/issues/${id}/comments`, { json: { message: text } }).catch((e: Error) => toast(e.message));
+    setText('');
+    reload();
+  };
+  return (
+    <div className="comments">
+      {data?.map((c) => <p key={c.id}><strong>{c.username ?? 'Someone'}</strong> <span className="muted">{ago(c.createdAt)}</span><br />{c.message}</p>)}
+      <div className="inline-form">
+        <input aria-label="Reply" placeholder="Write a reply" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && send()} />
+        <button className="pill pill-glass" onClick={send}>Reply</button>
+      </div>
+    </div>
+  );
+}
+
+/** Report a problem with a title's file (any signed-in user). */
+export function ReportProblem({ workId, title }: { workId: string; title: string }) {
+  const [open, setOpen] = useState(false);
+  const [kind, setKind] = useState('video');
+  const [message, setMessage] = useState('');
+  const send = async () => {
+    try {
+      await api('/issues', { json: { workId, kind, message: message || ISSUE_KIND[kind] } });
+      toast(`Thanks. The problem with ${title} was reported.`);
+      setOpen(false);
+      setMessage('');
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  if (!open) return <button className="pill pill-glass pill-lg" onClick={() => setOpen(true)}>Report a problem</button>;
+  return (
+    <div className="report">
+      <select aria-label="What’s wrong" value={kind} onChange={(e) => setKind(e.target.value)}>
+        {Object.entries(ISSUE_KIND).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+      </select>
+      <input aria-label="Details" placeholder="What did you notice?" value={message} onChange={(e) => setMessage(e.target.value)} />
+      <button className="pill pill-white" onClick={send}>Send</button>
+      <button className="pill pill-glass" onClick={() => setOpen(false)}>Cancel</button>
+    </div>
+  );
+}

@@ -6,3 +6,6 @@ dist/
 env.html
 .claude/proven-config.json
 .claude/.proven-config-version
+test-results/
+playwright-report/
+e2e/test-results/

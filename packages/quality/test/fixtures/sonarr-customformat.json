@@ -1,0 +1,326 @@
+[
+ {
+  "id": 1,
+  "name": "x265 (HD)",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "x265",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b[xh]\\.?265\\b|\\bHEVC\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 2,
+  "name": "AMZN",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Amazon",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(amzn|amazon)\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 3,
+  "name": "NF",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Netflix",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(nf|netflix)\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 4,
+  "name": "Low quality groups",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Groups",
+    "implementation": "ReleaseGroupSpecification",
+    "implementationName": "ReleaseGroup",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "^(BadGrp|YIFY)$"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 5,
+  "name": "Repack/Proper",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Repack or proper",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b(repack|proper)\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 6,
+  "name": "Dual audio, not English",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Dual",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": true,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\bdual\\b"
+     }
+    ]
+   },
+   {
+    "name": "English",
+    "implementation": "LanguageSpecification",
+    "implementationName": "Language",
+    "negate": true,
+    "required": true,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 1
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 7,
+  "name": "10bit tag",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "10bit",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "\\b10bit\\b"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 8,
+  "name": "Trusted WEB groups",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Groups",
+    "implementation": "ReleaseGroupSpecification",
+    "implementationName": "ReleaseGroup",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "^(FLUX|NTb)$"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 9,
+  "name": "Season pack",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Pack",
+    "implementation": "ReleaseTypeSpecification",
+    "implementationName": "ReleaseType",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 3
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 10,
+  "name": "French",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "French",
+    "implementation": "LanguageSpecification",
+    "implementationName": "Language",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 2
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 11,
+  "name": "Freeleech",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Freeleech",
+    "implementation": "IndexerFlagSpecification",
+    "implementationName": "IndexerFlag",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 1
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 12,
+  "name": "Huge episodes",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Over 6 GB",
+    "implementation": "SizeSpecification",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "name": "min",
+      "value": 6
+     },
+     {
+      "name": "max",
+      "value": 100
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 13,
+  "name": "Not HDTV",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Television",
+    "implementation": "SourceSpecification",
+    "implementationName": "Source",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": 1
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": 14,
+  "name": "Unused",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+   {
+    "name": "Anything",
+    "implementation": "ReleaseTitleSpecification",
+    "implementationName": "ReleaseTitle",
+    "negate": false,
+    "required": false,
+    "fields": [
+     {
+      "order": 0,
+      "name": "value",
+      "label": "Value",
+      "value": "."
+     }
+    ]
+   }
+  ]
+ }
+]

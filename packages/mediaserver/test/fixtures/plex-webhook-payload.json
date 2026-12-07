@@ -1,0 +1,20 @@
+{
+  "event": "library.new",
+  "user": true,
+  "owner": true,
+  "Account": { "id": 1, "thumb": "https://plex.tv/users/abc/avatar", "title": "owner" },
+  "Server": { "title": "Home", "uuid": "srv-uuid-1" },
+  "Player": { "local": true, "publicAddress": "203.0.113.4", "title": "Living room", "uuid": "player-1" },
+  "Metadata": {
+    "librarySectionType": "show",
+    "ratingKey": "4242",
+    "key": "/library/metadata/4242",
+    "guid": "plex://episode/5d9c0874ffd9ef001e99607a",
+    "type": "episode",
+    "title": "Pilot",
+    "grandparentTitle": "Example Show",
+    "index": 1,
+    "parentIndex": 1,
+    "Guid": [{ "id": "imdb://tt0959621" }, { "id": "tmdb://62085" }, { "id": "tvdb://349232" }]
+  }
+}

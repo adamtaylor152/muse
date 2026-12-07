@@ -1,0 +1,102 @@
+import { EventEmitter } from 'node:events';
+import type pg from 'pg';
+
+type Db = pg.Pool | pg.ClientBase;
+export type Handler = (payload: Record<string, unknown>) => Promise<void>;
+
+// ---------- Live events (SSE fan-out) ----------
+export const events = new EventEmitter();
+events.setMaxListeners(0);
+export const publish = (type: string, data: unknown) => events.emit('event', { type, data });
+
+// ---------- Jobs: a small Postgres queue (SKIP LOCKED) ----------
+// ponytail: single-process worker; pg-boss or LISTEN/NOTIFY if several MUSE instances ever share a database.
+export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string } = {}) {
+  await db.query(
+    `insert into job (kind, payload, run_after, dedupe_key) values ($1, $2, coalesce($3, now()), $4) on conflict do nothing`,
+    [kind, payload, opts.runAfter ?? null, opts.dedupeKey ?? null],
+  );
+}
+
+const MAX_ATTEMPTS = 5;
+
+/** Runs one due job if any. Returns false when the queue is empty. */
+export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Promise<boolean> {
+  const { rows: [job] } = await db.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
+    `update job set status = 'running', attempts = attempts + 1
+     where id = (select id from job where status = 'queued' and run_after <= now() order by run_after, id for update skip locked limit 1)
+     returning id, kind, payload, attempts`,
+  );
+  if (!job) return false;
+  try {
+    const handler = handlers[job.kind];
+    if (!handler) throw new Error(`No handler for job ${job.kind}`);
+    await handler(job.payload);
+    await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
+  } catch (err) {
+    const msg = (err as Error).message;
+    const retry = job.attempts < MAX_ATTEMPTS;
+    await db.query(
+      retry
+        ? `update job set status = 'queued', error = $2, run_after = now() + make_interval(secs => 30 * power(2, attempts)) where id = $1`
+        : `update job set status = 'failed', error = $2, finished_at = now() where id = $1`,
+      [job.id, msg],
+    );
+  }
+  return true;
+}
+
+export function startWorker(db: pg.Pool, handlers: Record<string, Handler>, schedules: { kind: string; everyMs: number }[] = []) {
+  let stopped = false;
+  const timers = schedules.map((s) => {
+    const tick = () => void enqueue(db, s.kind, {}, { dedupeKey: `schedule:${s.kind}` }).catch(() => undefined);
+    tick();
+    return setInterval(tick, s.everyMs);
+  });
+  void (async () => {
+    // Jobs left running by a crash go back to the queue.
+    await db.query(`update job set status = 'queued' where status = 'running'`).catch(() => undefined);
+    while (!stopped) {
+      const worked = await runOne(db, handlers).catch(() => false);
+      if (!worked) await new Promise((r) => setTimeout(r, 1000));
+    }
+  })();
+  return () => {
+    stopped = true;
+    timers.forEach(clearInterval);
+  };
+}
+
+// ---------- Activity feed ----------
+export async function logActivity(db: Db, a: { kind: string; message: string; workId?: string | null; data?: unknown; undo?: unknown }) {
+  const { rows: [row] } = await db.query(
+    `insert into activity (kind, work_id, message, data, undo) values ($1, $2, $3, $4, $5) returning id, at, kind, work_id as "workId", message, data`,
+    [a.kind, a.workId ?? null, a.message, a.data ?? {}, a.undo ?? null],
+  );
+  publish('activity', row);
+}
+
+// ---------- Needs attention ----------
+export type AttentionAction = { label: string; action: string; payload?: Record<string, unknown> };
+
+export async function raise(db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
+  await db.query(
+    `insert into attention (kind, tone, work_id, title, detail, actions, dedupe_key) values ($1, $2, $3, $4, $5, $6, $7)
+     on conflict (dedupe_key) do update set title = excluded.title, detail = excluded.detail, actions = excluded.actions, resolved_at = null`,
+    [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, a.detail ?? '', JSON.stringify(a.actions ?? []), a.dedupeKey],
+  );
+  publish('attention', { dedupeKey: a.dedupeKey });
+}
+
+export async function resolve(db: Db, dedupeKey: string) {
+  await db.query(`update attention set resolved_at = now() where dedupe_key = $1 and resolved_at is null`, [dedupeKey]);
+  publish('attention', { dedupeKey });
+}
+
+// ---------- Settings ----------
+export async function getSetting<T>(db: Db, key: string): Promise<T | undefined> {
+  return (await db.query(`select value from setting where key = $1`, [key])).rows[0]?.value as T | undefined;
+}
+export async function setSetting(db: Db, key: string, value: unknown) {
+  await db.query(`insert into setting (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value`, [key, JSON.stringify(value)]);
+}

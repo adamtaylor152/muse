@@ -2,6 +2,31 @@ export { HttpError, type Fetch } from './http.ts';
 export { Tvdb, tvdbChangeEvents, type TvdbEntityUpdate } from './tvdb.ts';
 export { Tmdb, detectRedirect, exportDeletionCandidates } from './tmdb.ts';
 export { Tvmaze } from './tvmaze.ts';
+export {
+  MusicBrainz,
+  detectMbRedirect,
+  type MbEntity,
+  type MbArtist,
+  type MbAlbum,
+  type MbEdition,
+  type MbMedium,
+  type MbTrack,
+  type MbRecording,
+} from './musicbrainz.ts';
+export { AcoustId, type AcoustIdMatch, type AcoustIdRecording } from './acoustid.ts';
+export { Wikidata, parseWikidataIds, wikidataIdsQuery, type WikidataIds, type WikidataLookup, type WikidataEntity } from './wikidata.ts';
+export {
+  parseAnimeOfflineDatabase,
+  animeIds,
+  episodeOrderings,
+  findByOrdering,
+  type AnimeIds,
+  type AnimeIndex,
+  type UnitNumbering,
+  type SeasonEpisode,
+  type Ordering,
+  type TvdbEpisodeLike,
+} from './anime.ts';
 
 /** Normalised upstream change, consumed by the feed's quarantine (pending_change). */
 export type ChangeEvent =

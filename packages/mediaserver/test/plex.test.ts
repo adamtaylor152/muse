@@ -1,0 +1,246 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  checkPin,
+  createPin,
+  parsePlexWebhook,
+  plexResources,
+  plexUser,
+  plexWatchlist,
+  PlexServer,
+  HttpError,
+} from '../src/index.ts';
+import { stubFetch } from './stub.ts';
+
+const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+
+test('createPin posts strong pin with client headers and builds auth url', async () => {
+  const { fetch, calls } = stubFetch({ '/api/v2/pins': { id: 123, code: 'abcd1234' } });
+  const pin = await createPin({ clientId: 'muse-client', product: 'MUSE', fetch });
+  assert.equal(calls[0]!.method, 'POST');
+  assert.equal(calls[0]!.url, 'https://plex.tv/api/v2/pins?strong=true');
+  assert.equal(calls[0]!.headers['x-plex-client-identifier'], 'muse-client');
+  assert.equal(calls[0]!.headers['x-plex-product'], 'MUSE');
+  assert.equal(calls[0]!.headers.accept, 'application/json');
+  assert.equal(pin.id, 123);
+  assert.equal(pin.code, 'abcd1234');
+  assert.ok(pin.authUrl.startsWith('https://app.plex.tv/auth#?'));
+  const params = new URLSearchParams(pin.authUrl.split('#?')[1]);
+  assert.equal(params.get('clientID'), 'muse-client');
+  assert.equal(params.get('code'), 'abcd1234');
+  assert.equal(params.get('context[device][product]'), 'MUSE');
+});
+
+test('checkPin returns null until approved, then the token', async () => {
+  let approved = false;
+  const { fetch, calls } = stubFetch({ '/api/v2/pins/123': () => ({ id: 123, authToken: approved ? 'tok-1' : null }) });
+  assert.equal(await checkPin(123, { clientId: 'c', fetch }), null);
+  approved = true;
+  assert.equal(await checkPin(123, { clientId: 'c', fetch }), 'tok-1');
+  assert.equal(calls[1]!.headers['x-plex-client-identifier'], 'c');
+});
+
+test('plexUser sends X-Plex-Token header, never in the url', async () => {
+  const { fetch, calls } = stubFetch({
+    '/api/v2/user': { id: 7, uuid: 'u-7', username: 'alice', email: 'a@example.com', thumb: 'https://plex.tv/t.png', authToken: 'x' },
+  });
+  const u = await plexUser('secret-token', { clientId: 'c', fetch });
+  assert.deepEqual(u, { id: 7, uuid: 'u-7', username: 'alice', email: 'a@example.com', thumb: 'https://plex.tv/t.png' });
+  assert.equal(calls[0]!.headers['x-plex-token'], 'secret-token');
+  assert.ok(!calls[0]!.url.includes('secret-token'));
+});
+
+test('http errors do not leak the token', async () => {
+  const { fetch } = stubFetch({});
+  await assert.rejects(plexUser('secret-token', { fetch }), (e: unknown) => e instanceof HttpError && !e.message.includes('secret-token'));
+});
+
+test('plexResources keeps servers and orders connections local, https, relay last', async () => {
+  const { fetch } = stubFetch({
+    '/api/v2/resources': [
+      { name: 'Phone', provides: 'player', clientIdentifier: 'p', connections: [] },
+      {
+        name: 'Home',
+        provides: 'server',
+        clientIdentifier: 'srv',
+        owned: true,
+        accessToken: 'srv-token',
+        connections: [
+          { protocol: 'https', uri: 'https://relay.plex.direct:8443', local: false, relay: true },
+          { protocol: 'https', uri: 'https://1-2-3-4.plex.direct:32400', local: false, relay: false },
+          { protocol: 'http', uri: 'http://192.168.1.5:32400', local: true, relay: false },
+          { protocol: 'https', uri: 'https://192-168-1-5.plex.direct:32400', local: true, relay: false },
+        ],
+      },
+    ],
+  });
+  const res = await plexResources('t', { fetch });
+  assert.equal(res.length, 1);
+  assert.equal(res[0]!.accessToken, 'srv-token');
+  assert.deepEqual(
+    res[0]!.connections.map((c) => c.uri),
+    [
+      'https://192-168-1-5.plex.direct:32400',
+      'http://192.168.1.5:32400',
+      'https://1-2-3-4.plex.direct:32400',
+      'https://relay.plex.direct:8443',
+    ],
+  );
+});
+
+const server = (fetch: typeof globalThis.fetch) => new PlexServer({ url: 'http://pms:32400/', token: 'pms-token', clientId: 'muse-client', fetch });
+
+test('PlexServer identity and sections', async () => {
+  const { fetch, calls } = stubFetch({
+    '/identity': { MediaContainer: { machineIdentifier: 'mid', version: '1.41.0' } },
+    '/library/sections': {
+      MediaContainer: {
+        Directory: [{ key: '1', title: 'TV', type: 'show', agent: 'tv.plex.agents.series', Location: [{ id: 1, path: '/tv' }] }],
+      },
+    },
+  });
+  const s = server(fetch);
+  assert.deepEqual(await s.identity(), { machineIdentifier: 'mid', version: '1.41.0' });
+  assert.deepEqual(await s.sections(), [{ key: '1', title: 'TV', type: 'show', agent: 'tv.plex.agents.series', locations: ['/tv'] }]);
+  for (const c of calls) {
+    assert.equal(c.headers['x-plex-token'], 'pms-token');
+    assert.equal(c.headers['x-plex-client-identifier'], 'muse-client');
+    assert.equal(c.headers['x-plex-product'], 'MUSE');
+    assert.equal(c.headers.accept, 'application/json');
+  }
+  assert.equal(calls[0]!.url, 'http://pms:32400/identity');
+});
+
+test('items pages with X-Plex-Container-Start/Size and includeGuids', async () => {
+  const all = Array.from({ length: 5 }, (_, i) => ({
+    ratingKey: String(100 + i),
+    type: 'movie',
+    title: `Movie ${i}`,
+    guid: `plex://movie/m${i}`,
+    Guid: [{ id: `tmdb://${i}` }],
+    viewCount: i,
+    lastViewedAt: i ? 1_700_000_000 + i : undefined,
+    Media: [{ Part: [{ file: `/movies/m${i}.mkv` }] }],
+  }));
+  const { fetch, calls } = stubFetch({
+    '/library/sections/2/all': (c) => {
+      const start = Number(c.headers['x-plex-container-start']);
+      const size = Number(c.headers['x-plex-container-size']);
+      return { MediaContainer: { totalSize: all.length, offset: start, Metadata: all.slice(start, start + size) } };
+    },
+  });
+  const s = server(fetch);
+  const page = await s.items('2', { type: 'movie', offset: 2, size: 2 });
+  assert.equal(page.total, 5);
+  assert.deepEqual(page.items.map((i) => i.ratingKey), ['102', '103']);
+  assert.ok(calls[0]!.url.includes('type=1'));
+  assert.ok(calls[0]!.url.includes('includeGuids=1'));
+  assert.equal(page.items[0]!.viewCount, 2);
+  assert.equal(page.items[0]!.lastViewedAt, 1_700_000_002);
+  assert.deepEqual(page.items[0]!.files, ['/movies/m2.mkv']);
+  assert.deepEqual(page.items[0]!.aliases, [
+    { provider: 'tmdb', namespace: 'movie', value: '2' },
+    { provider: 'plex', namespace: 'movie', value: 'm2' },
+  ]);
+
+  calls.length = 0;
+  const keys: string[] = [];
+  for await (const it of s.allItems('2', { size: 2 })) keys.push(it.ratingKey);
+  assert.deepEqual(keys, ['100', '101', '102', '103', '104']);
+  assert.deepEqual(calls.map((c) => c.headers['x-plex-container-start']), ['0', '2', '4']);
+});
+
+test('allEpisodes, refreshPath, sessions, users', async () => {
+  const { fetch, calls } = stubFetch({
+    '/library/metadata/55/allLeaves': {
+      MediaContainer: { Metadata: [{ ratingKey: '56', type: 'episode', title: 'E1', index: 1, parentIndex: 1, Guid: [{ id: 'tvdb://9001' }] }] },
+    },
+    '/library/sections/1/refresh': undefined,
+    '/status/sessions': {
+      MediaContainer: {
+        Metadata: [{ ratingKey: '56', type: 'episode', title: 'E1', viewOffset: 1000, User: { id: 3, title: 'bob' }, Player: { state: 'playing' } }],
+      },
+    },
+    'plex.tv/api/v2/friends': [{ id: 3, uuid: 'u-3', username: 'bob', email: 'b@example.com', thumb: 'x' }],
+  });
+  const s = server(fetch);
+  const eps = await s.allEpisodes('55');
+  assert.deepEqual(eps[0]!.aliases, [{ provider: 'tvdb', namespace: 'episode', value: '9001' }]);
+  assert.ok(calls[0]!.url.includes('includeGuids=1'));
+
+  await s.refreshPath('1', '/tv/Show Name (2020)/Season 01');
+  assert.equal(calls[1]!.url, 'http://pms:32400/library/sections/1/refresh?path=%2Ftv%2FShow+Name+%282020%29%2FSeason+01');
+
+  const sess = await s.sessions();
+  assert.deepEqual(sess[0]!.user, { id: '3', title: 'bob' });
+  assert.equal(sess[0]!.state, 'playing');
+
+  const users = await s.users();
+  assert.equal(users[0]!.username, 'bob');
+  assert.equal(calls[3]!.headers['x-plex-token'], 'pms-token');
+});
+
+test('plexWatchlist pages the discover provider', async () => {
+  const items = [
+    { ratingKey: 'a', type: 'movie', title: 'A', year: 2001, guid: 'plex://movie/aaa', Guid: [{ id: 'imdb://tt1' }] },
+    { ratingKey: 'b', type: 'show', title: 'B', guid: 'plex://show/bbb' },
+    { ratingKey: 'c', type: 'movie', title: 'C', guid: 'plex://movie/ccc' },
+  ];
+  const { fetch, calls } = stubFetch({
+    'discover.provider.plex.tv/library/sections/watchlist/all': (c) => {
+      const start = Number(c.headers['x-plex-container-start']);
+      return { MediaContainer: { totalSize: 3, Metadata: items.slice(start, start + 2) } };
+    },
+  });
+  const list = await plexWatchlist('user-token', { fetch, pageSize: 2 });
+  assert.deepEqual(list.map((i) => i.title), ['A', 'B', 'C']);
+  assert.deepEqual(list[0]!.aliases, [
+    { provider: 'imdb', namespace: 'movie', value: 'tt1' },
+    { provider: 'plex', namespace: 'movie', value: 'aaa' },
+  ]);
+  assert.equal(list[1]!.aliases[0]!.namespace, 'series');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.headers['x-plex-token'], 'user-token');
+});
+
+test('parsePlexWebhook handles multipart body, JSON string, and object', () => {
+  const json = fixture('plex-webhook-payload.json');
+  const boundary = '------------------------abc123';
+  const multipart = [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="payload"',
+    'Content-Type: application/json',
+    '',
+    json,
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="thumb"; filename="image.jpg"',
+    'Content-Type: image/jpeg',
+    '',
+    '\xff\xd8binary',
+    `--${boundary}--`,
+    '',
+  ].join('\r\n');
+
+  const expected = {
+    event: 'library.new',
+    ratingKey: '4242',
+    type: 'episode',
+    title: 'Pilot',
+    guids: [
+      { provider: 'imdb', namespace: 'episode', value: 'tt0959621' },
+      { provider: 'tmdb', namespace: 'episode', value: '62085' },
+      { provider: 'tvdb', namespace: 'episode', value: '349232' },
+      { provider: 'plex', namespace: 'episode', value: '5d9c0874ffd9ef001e99607a' },
+    ],
+    user: { id: '1', title: 'owner' },
+    serverId: 'srv-uuid-1',
+  };
+  assert.deepEqual(parsePlexWebhook(multipart), expected);
+  assert.deepEqual(parsePlexWebhook(new TextEncoder().encode(multipart)), expected);
+  assert.deepEqual(parsePlexWebhook(json), expected);
+  assert.deepEqual(parsePlexWebhook(JSON.parse(json)), expected);
+  const scrobble = parsePlexWebhook({ ...JSON.parse(json), event: 'media.scrobble' });
+  assert.equal(scrobble.event, 'media.scrobble');
+  assert.throws(() => parsePlexWebhook('--x\r\nContent-Disposition: form-data; name="other"\r\n\r\nhi\r\n--x--'));
+});

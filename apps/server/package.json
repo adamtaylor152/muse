@@ -6,9 +6,17 @@
     "dev": "node --watch --env-file-if-exists=../../.env src/main.ts"
   },
   "dependencies": {
+    "@muse/acquire": "workspace:*",
+    "@muse/importers": "workspace:*",
+    "@muse/mediaserver": "workspace:*",
     "@muse/metadata": "workspace:*",
+    "@muse/notify": "workspace:*",
+    "@muse/parser": "workspace:*",
+    "@muse/quality": "workspace:*",
     "fastify": "^5.12.8",
     "pg": "^8.23.1"
   },
-  "devDependencies": { "@types/pg": "^8.15.0" }
+  "devDependencies": {
+    "@types/pg": "^8.15.0"
+  }
 }

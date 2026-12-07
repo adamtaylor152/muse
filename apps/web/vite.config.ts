@@ -6,5 +6,5 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   base: './',
   plugins: [react()],
-  server: { port: 5173, proxy: { '/api': 'http://127.0.0.1:4000' } },
+  server: { port: 5173, proxy: { '/api': process.env.MUSE_API ?? 'http://127.0.0.1:4000' } },
 });

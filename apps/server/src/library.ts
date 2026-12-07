@@ -1,70 +1,135 @@
-import { detectRedirect, type Tmdb } from '@muse/metadata';
+import { detectRedirect, episodeOrderings, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
+import { enqueue, logActivity } from './jobs.ts';
 
 export type TmdbType = 'movie' | 'tv';
+type Db = pg.Pool | pg.ClientBase;
+export type Alias = { provider: string; namespace: string; value: string; status?: 'current' | 'redirected'; redirectTo?: string };
 
 export type LibraryEntry = {
   id: string;
-  type: TmdbType;
-  tmdbId: number;
+  type: TmdbType | 'music';
+  kind: string;
+  tmdbId: number | null;
   title: string;
   year: number | null;
   monitored: boolean;
   addedAt: string;
-  // ponytail: 'available' arrives with the file scanner / Plex sync; until then everything added is wanted.
   status: 'wanted' | 'available';
   overview: string | null;
   posterPath: string | null;
   backdropPath: string | null;
+  path: string | null;
+  targetId: string | null;
+  ordering: 'aired' | 'dvd' | 'absolute';
+  /** Extra quality targets this title also keeps a copy at. */
+  versions: string[];
+  sizeOnDisk: number;
+  episodes: { have: number; total: number } | null;
 };
 
 const KIND = { movie: 'movie', tv: 'series' } as const;
+const TYPE: Record<string, LibraryEntry['type']> = { movie: 'movie', series: 'tv', artist: 'music', album: 'music' };
 
 const SELECT = `
-  select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, e.namespace, e.value,
-         s.payload->>'overview' as overview, s.payload->>'poster_path' as poster_path, s.payload->>'backdrop_path' as backdrop_path
+  select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, e.value as tmdb_id,
+         coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+         coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
+         coalesce((select sum(f.size) from file f where f.work_id = w.id), 0)::float8 as size,
+         (select count(*) from file f where f.work_id = w.id)::int as files,
+         ep.total, ep.have
   from work w
-  join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+  left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
   left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-  where w.added_at is not null`;
+  left join lateral (
+    select count(*)::int as total,
+           count(*) filter (where exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids)))::int as have
+    from unit u where u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date
+  ) ep on w.kind = 'series'
+  where w.added_at is not null and w.status = 'active'`;
 
 type Row = {
-  id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; namespace: TmdbType; value: string;
-  overview: string | null; poster_path: string | null; backdrop_path: string | null;
+  id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tmdb_id: string | null;
+  overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null;
 };
 
 const toEntry = (r: Row): LibraryEntry => ({
   id: r.id,
-  type: r.namespace,
-  tmdbId: Number(r.value),
+  type: TYPE[r.kind] ?? 'movie',
+  kind: r.kind,
+  tmdbId: r.tmdb_id ? Number(r.tmdb_id) : null,
   title: r.title,
   year: r.year,
   monitored: r.monitored,
   addedAt: r.added_at.toISOString(),
-  status: 'wanted',
+  // A series is available once every aired, monitored episode has a file.
+  status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : 'wanted',
   overview: r.overview,
   posterPath: r.poster_path,
   backdropPath: r.backdrop_path,
+  path: r.path,
+  targetId: r.target_id,
+  ordering: r.ordering as LibraryEntry['ordering'],
+  versions: r.versions,
+  sizeOnDisk: r.size,
+  episodes: r.kind === 'series' ? { have: r.have ?? 0, total: r.total ?? 0 } : null,
 });
 
-export async function listLibrary(db: pg.Pool): Promise<LibraryEntry[]> {
+export async function listLibrary(db: Db): Promise<LibraryEntry[]> {
   return (await db.query<Row>(`${SELECT} order by w.added_at desc`)).rows.map(toEntry);
 }
 
-async function entryById(db: pg.ClientBase | pg.Pool, id: string): Promise<LibraryEntry | undefined> {
+export async function entryById(db: Db, id: string): Promise<LibraryEntry | undefined> {
   const r = (await db.query<Row>(`${SELECT} and w.id = $1`, [id])).rows[0];
   return r && toEntry(r);
 }
 
-async function workForAlias(db: pg.ClientBase | pg.Pool, type: TmdbType, tmdbId: number): Promise<string | undefined> {
+/** The work owning any of these aliases (current or redirected). */
+export async function workForAliases(db: Db, aliases: Alias[]): Promise<string | undefined> {
+  if (!aliases.length) return undefined;
   const r = await db.query<{ work_id: string }>(
-    `select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2 and work_id is not null`,
-    [type, String(tmdbId)],
+    `select work_id from external_id e join unnest($1::text[], $2::text[], $3::text[]) as a(p, n, v) on e.provider = a.p and e.namespace = a.n and e.value = a.v
+     where work_id is not null limit 1`,
+    [aliases.map((a) => a.provider), aliases.map((a) => a.namespace), aliases.map((a) => a.value)],
   );
   return r.rows[0]?.work_id;
 }
 
-async function markAdded(db: pg.ClientBase | pg.Pool, workId: string) {
+const workForAlias = (db: Db, type: TmdbType, tmdbId: number) => workForAliases(db, [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }]);
+
+export async function attachAliases(db: Db, workId: string, aliases: Alias[]) {
+  for (const a of aliases) {
+    // ponytail: an alias already owned by another work is a duplicate signal; it is kept on its owner and left for the merge flow.
+    await db.query(
+      `insert into external_id (provider, namespace, value, work_id, status, redirect_to) values ($1, $2, $3, $4, $5, $6) on conflict do nothing`,
+      [a.provider, a.namespace, a.value, workId, a.status ?? 'current', a.status === 'redirected' ? a.redirectTo : null],
+    );
+  }
+}
+
+/** Finds or creates a work from what an importer or the scanner knows, without calling TMDB. Metadata is filled in by a job. */
+export async function upsertWork(db: Db, w: { kind: string; title: string; year?: number | null; aliases: Alias[]; path?: string | null; rootFolderId?: string | null; monitored?: boolean; addedAt?: string | null; inLibrary?: boolean }): Promise<{ id: string; created: boolean }> {
+  const inLib = w.inLibrary ?? true;
+  const known = await workForAliases(db, w.aliases);
+  let id = known;
+  if (!id) {
+    const ins = await db.query<{ id: string }>(
+      `insert into work (kind, title, year, path, root_folder_id, added_at, monitored) values ($1, $2, $3, $4, $5, case when $8 then coalesce($6::timestamptz, now()) end, $7) returning id`,
+      [w.kind, w.title, w.year ?? null, w.path ?? null, w.rootFolderId ?? null, w.addedAt ?? null, w.monitored ?? inLib, inLib],
+    );
+    id = ins.rows[0]!.id;
+  } else {
+    await db.query(
+      `update work set added_at = case when $6 then coalesce(added_at, coalesce($2::timestamptz, now())) else added_at end, path = coalesce(path, $3), root_folder_id = coalesce(root_folder_id, $4), monitored = case when $6 then coalesce($5, monitored) else monitored end, updated_at = now() where id = $1`,
+      [id, w.addedAt ?? null, w.path ?? null, w.rootFolderId ?? null, w.monitored ?? null, inLib],
+    );
+  }
+  await attachAliases(db, id, w.aliases);
+  return { id, created: !known };
+}
+
+async function markAdded(db: Db, workId: string) {
   await db.query(`update work set added_at = coalesce(added_at, now()), monitored = true, updated_at = now() where id = $1`, [workId]);
 }
 
@@ -77,6 +142,22 @@ type TmdbDetails = {
   external_ids?: { imdb_id?: string | null; tvdb_id?: number | null };
 };
 
+const tmdbAliases = (type: TmdbType, d: TmdbDetails): Alias[] => {
+  const ns = type === 'movie' ? 'movie' : 'series';
+  const out: Alias[] = [{ provider: 'tmdb', namespace: type, value: String(d.id) }];
+  if (d.external_ids?.imdb_id) out.push({ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id });
+  if (d.external_ids?.tvdb_id) out.push({ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) });
+  return out;
+};
+
+export async function saveTmdbRecord(db: Db, type: TmdbType, details: TmdbDetails) {
+  await db.query(
+    `insert into source_record (provider, namespace, value, payload) values ('tmdb', $1, $2, $3)
+     on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()`,
+    [type, String(details.id), details],
+  );
+}
+
 /** Adds a TMDB title to the library. Idempotent: an existing alias (current or redirected) resolves to the same work. */
 export async function addToLibrary(db: pg.Pool, tmdb: Tmdb, type: TmdbType, tmdbId: number): Promise<LibraryEntry> {
   const known = await workForAlias(db, type, tmdbId);
@@ -88,10 +169,11 @@ export async function addToLibrary(db: pg.Pool, tmdb: Tmdb, type: TmdbType, tmdb
   const details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
   const redirectedTo = detectRedirect(tmdbId, details);
   const client = await db.connect();
+  let workId: string;
   try {
     await client.query('begin');
-    // TMDB merged this ID into one we may already hold.
-    let workId = redirectedTo ? await workForAlias(client, type, redirectedTo) : undefined;
+    // TMDB merged this ID into one we may already hold; otherwise any cross-ID (IMDb, TVDB) may already be ours.
+    workId = (await workForAliases(client, tmdbAliases(type, details))) ?? '';
     if (!workId) {
       const date = details.release_date || details.first_air_date;
       const ins = await client.query<{ id: string }>(
@@ -99,41 +181,139 @@ export async function addToLibrary(db: pg.Pool, tmdb: Tmdb, type: TmdbType, tmdb
         [KIND[type], details.title ?? details.name ?? 'Untitled', date ? Number(date.slice(0, 4)) : null],
       );
       workId = ins.rows[0]!.id;
-      const aliases: [string, string, string][] = [['tmdb', type, String(details.id)]];
-      if (details.external_ids?.imdb_id) aliases.push(['imdb', type === 'movie' ? 'movie' : 'series', details.external_ids.imdb_id]);
-      if (details.external_ids?.tvdb_id) aliases.push(['tvdb', type === 'movie' ? 'movie' : 'series', String(details.external_ids.tvdb_id)]);
-      for (const [provider, namespace, value] of aliases) {
-        // ponytail: an alias already owned by another work is a duplicate signal; flagging it comes with the Needs-attention backend.
-        await client.query(
-          `insert into external_id (provider, namespace, value, work_id) values ($1, $2, $3, $4) on conflict do nothing`,
-          [provider, namespace, value, workId],
-        );
-      }
     }
-    if (redirectedTo) {
-      await client.query(
-        `insert into external_id (provider, namespace, value, work_id, status, redirect_to) values ('tmdb', $1, $2, $3, 'redirected', $4) on conflict do nothing`,
-        [type, String(tmdbId), workId, String(redirectedTo)],
-      );
-    }
-    await client.query(
-      `insert into source_record (provider, namespace, value, payload) values ('tmdb', $1, $2, $3)
-       on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()`,
-      [type, String(details.id), details],
-    );
+    await attachAliases(client, workId, tmdbAliases(type, details));
+    if (redirectedTo) await attachAliases(client, workId, [{ provider: 'tmdb', namespace: type, value: String(tmdbId), status: 'redirected', redirectTo: String(redirectedTo) }]);
+    await saveTmdbRecord(client, type, details);
     await markAdded(client, workId);
+    if (type === 'tv') await enqueue(client, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+    await enqueue(client, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
     await client.query('commit');
-    return (await entryById(db, workId))!;
   } catch (err) {
     await client.query('rollback');
     throw err;
   } finally {
     client.release();
   }
+  const entry = (await entryById(db, workId))!;
+  await logActivity(db, { kind: 'added', workId, message: `Added ${entry.title} to the library` });
+  return entry;
 }
 
 /** Removes from the library but keeps the work and its aliases, so re-adding is instant and history survives. Files are never touched. */
 export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolean> {
-  const r = await db.query(`update work set added_at = null, monitored = false, updated_at = now() where id = $1 and added_at is not null`, [id]);
-  return r.rowCount === 1;
+  const r = await db.query<{ title: string }>(`update work set added_at = null, monitored = false, updated_at = now() where id = $1 and added_at is not null returning title`, [id]);
+  if (r.rowCount !== 1) return false;
+  await logActivity(db, { kind: 'removed', workId: id, message: `Removed ${r.rows[0]!.title} from the library`, undo: { action: 'readd', workId: id } });
+  return true;
+}
+
+/** Fills in TMDB metadata for works created from imports or folders (resolving TMDB via IMDb/TVDB when needed). */
+export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
+  const { rows } = await db.query<{ kind: string; provider: string; value: string }>(
+    `select w.kind, e.provider, e.value from work w join external_id e on e.work_id = w.id and e.status = 'current' where w.id = $1`,
+    [workId],
+  );
+  const kind = rows[0]?.kind;
+  if (kind !== 'movie' && kind !== 'series') return;
+  const type: TmdbType = kind === 'movie' ? 'movie' : 'tv';
+  let tmdbId = Number(rows.find((r) => r.provider === 'tmdb')?.value) || undefined;
+  if (!tmdbId) {
+    for (const [provider, source] of [['imdb', 'imdb_id'], ['tvdb', 'tvdb_id']] as const) {
+      const v = rows.find((r) => r.provider === provider)?.value;
+      if (!v) continue;
+      const found = await tmdb.find(v, source);
+      tmdbId = (type === 'movie' ? found.movie_results : found.tv_results)[0]?.id;
+      if (tmdbId) break;
+    }
+  }
+  if (!tmdbId) return;
+  const details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+  await attachAliases(db, workId, tmdbAliases(type, details));
+  await saveTmdbRecord(db, type, details);
+  const date = details.release_date || details.first_air_date;
+  await db.query(`update work set title = $2, year = coalesce($3, year), updated_at = now() where id = $1`, [workId, details.title ?? details.name, date ? Number(date.slice(0, 4)) : null]);
+  if (type === 'tv') await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+}
+
+type TmdbSeason = { season_number: number; name: string; air_date: string | null; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null }[] };
+
+/** Creates/updates season and episode units from TMDB. Episodes gone upstream are marked orphaned, never deleted. */
+export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
+  const { rows: [t] } = await db.query<{ value: string }>(
+    `select value from external_id where work_id = $1 and provider = 'tmdb' and namespace = 'tv' and status = 'current'`,
+    [workId],
+  );
+  if (!t) return;
+  const show = await tmdb.get<{ seasons: TmdbSeason[] }>(`/tv/${t.value}`);
+  // Season monitoring carried over from an import applies when the units are first created.
+  const { rows: [w] } = await db.query<{ m: Record<string, boolean> | null }>(`select metadata->'importedMonitoring' as m from work where id = $1`, [workId]);
+  const monitoredSeason = (n: number) => w?.m?.[n] ?? n > 0;
+  const seen = new Set<string>();
+  for (const s of show.seasons) {
+    const season = await tmdb.get<TmdbSeason>(`/tv/${t.value}/season/${s.season_number}`);
+    const seasonUnit = await upsertUnit(db, workId, null, 'season', `tmdb-season:${t.value}:${s.season_number}`, { title: s.name, airDate: s.air_date, numbering: { aired: { season: s.season_number } }, monitored: monitoredSeason(s.season_number) });
+    seen.add(seasonUnit);
+    for (const e of season.episodes ?? []) {
+      seen.add(await upsertUnit(db, workId, seasonUnit, 'episode', String(e.id), {
+        title: e.name, airDate: e.air_date, numbering: { aired: { season: e.season_number, episode: e.episode_number } },
+        monitored: monitoredSeason(e.season_number), metadata: { overview: e.overview, runtime: e.runtime ?? null },
+      }));
+    }
+  }
+  await db.query(`update unit set status = 'orphaned' where work_id = $1 and status = 'active' and not (id = any ($2::uuid[]))`, [workId, [...seen]]);
+  await computeAbsolute(db, workId);
+}
+
+/** Absolute numbers (anime) from aired order: specials excluded, counting across seasons. TVDB's own numbers replace these when available. */
+async function computeAbsolute(db: pg.Pool, workId: string) {
+  await db.query(
+    `update unit u set numbering = u.numbering || jsonb_build_object('absolute', x.n)
+     from (select id, row_number() over (order by (numbering->'aired'->>'season')::int, (numbering->'aired'->>'episode')::int) as n
+           from unit where work_id = $1 and kind = 'episode' and status = 'active' and (numbering->'aired'->>'season')::int > 0) x
+     where u.id = x.id and not coalesce((u.numbering->>'absoluteFromTvdb')::boolean, false)`,
+    [workId],
+  );
+}
+
+/** TVDB's absolute and DVD orders, matched onto units by aired season/episode. */
+export async function syncTvdbOrderings(db: pg.Pool, tvdb: Tvdb, workId: string) {
+  const { rows: [t] } = await db.query<{ value: string }>(`select value from external_id where work_id = $1 and provider = 'tvdb' and namespace = 'series' and status = 'current'`, [workId]);
+  if (!t) return 0;
+  const all = async (type: string) => {
+    const out: TvdbEpisodeLike[] = [];
+    for (let page = 0; ; page++) {
+      const r = await tvdb.episodes(Number(t.value), type, page);
+      out.push(...(r.episodes as TvdbEpisodeLike[]));
+      if (!r.hasMore || page > 50) return out;
+    }
+  };
+  const aired = await all('default');
+  const dvd = await all('dvd').catch(() => []);
+  let n = 0;
+  for (const { numbering } of episodeOrderings(aired, dvd)) {
+    const extra = { ...(numbering.absolute ? { absolute: numbering.absolute, absoluteFromTvdb: true } : {}), ...(numbering.dvd ? { dvd: numbering.dvd } : {}) };
+    if (!Object.keys(extra).length) continue;
+    n += (await db.query(
+      `update unit set numbering = numbering || $4::jsonb where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and (numbering->'aired'->>'episode')::int = $3`,
+      [workId, numbering.aired.season, numbering.aired.episode, extra],
+    )).rowCount ?? 0;
+  }
+  return n;
+}
+
+async function upsertUnit(db: pg.Pool, workId: string, parentId: string | null, kind: 'season' | 'episode', tmdbKey: string, u: { title: string; airDate: string | null; numbering: unknown; monitored: boolean; metadata?: unknown }): Promise<string> {
+  const ns = kind === 'season' ? 'season' : 'episode';
+  const existing = await db.query<{ unit_id: string }>(`select unit_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2`, [ns, tmdbKey]);
+  const id = existing.rows[0]?.unit_id;
+  if (id) {
+    await db.query(`update unit set title = $2, air_date = $3, numbering = numbering || $4::jsonb, metadata = $5, status = 'active', updated_at = now() where id = $1`, [id, u.title, u.airDate, u.numbering, u.metadata ?? {}]);
+    return id;
+  }
+  const ins = await db.query<{ id: string }>(
+    `insert into unit (work_id, parent_id, kind, title, air_date, numbering, monitored, metadata) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
+    [workId, parentId, kind, u.title, u.airDate, u.numbering, u.monitored, u.metadata ?? {}],
+  );
+  await db.query(`insert into external_id (provider, namespace, value, unit_id) values ('tmdb', $1, $2, $3) on conflict do nothing`, [ns, tmdbKey, ins.rows[0]!.id]);
+  return ins.rows[0]!.id;
 }

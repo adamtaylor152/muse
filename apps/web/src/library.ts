@@ -1,11 +1,20 @@
 // Client-side view of the MUSE server's library, shared by every component.
 import { useSyncExternalStore } from 'react';
 import type { Item, Status } from './data.ts';
+import { api, onLive } from './api.ts';
 
 export type Entry = {
   id: string;
-  type: 'movie' | 'tv';
-  tmdbId: number;
+  type: 'movie' | 'tv' | 'music';
+  kind: string;
+  tmdbId: number | null;
+  monitored: boolean;
+  path: string | null;
+  targetId: string | null;
+  ordering?: 'aired' | 'dvd' | 'absolute';
+  versions?: string[];
+  sizeOnDisk: number;
+  episodes: { have: number; total: number } | null;
   title: string;
   year: number | null;
   status: 'wanted' | 'available';
@@ -23,20 +32,13 @@ const set = (next: Partial<State>) => {
   state = { ...state, ...next };
   listeners.forEach((l) => l());
 };
-const key = (type: string, tmdbId: number) => `${type}-${tmdbId}`;
-
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  // Fastify rejects a JSON content-type with an empty body (DELETE), so only send it with one.
-  const res = await fetch(`/api${path}`, init?.body ? { ...init, headers: { 'content-type': 'application/json', ...init.headers } } : init);
-  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `Request failed (${res.status})`);
-  return (res.status === 204 ? undefined : await res.json()) as T;
-}
+const key = (type: string, tmdbId: number | null) => `${type}-${tmdbId}`;
 
 let started = false;
 async function load() {
   try {
     const list = await api<Entry[]>('/library');
-    set({ entries: new Map(list.map((e) => [key(e.type, e.tmdbId), e])), loaded: true, error: undefined });
+    set({ entries: new Map(list.map((e) => [e.tmdbId ? key(e.type, e.tmdbId) : e.id, e])), loaded: true, error: undefined });
   } catch {
     set({ loaded: true, error: 'The MUSE server isn’t running, so your library can’t be shown. Start it with pnpm dev.' });
   }
@@ -46,6 +48,13 @@ export function useLibrary(): State {
   if (!started) {
     started = true;
     void load();
+    // Scans, imports and approvals change the library; refresh shortly after each burst of activity.
+    let t: ReturnType<typeof setTimeout> | undefined;
+    onLive((type) => {
+      if (type !== 'activity') return;
+      clearTimeout(t);
+      t = setTimeout(() => void load(), 800);
+    });
   }
   return useSyncExternalStore(
     (l) => (listeners.add(l), () => listeners.delete(l)),
@@ -61,7 +70,7 @@ export function statusOf(item: Item, s: State): Status {
 
 export async function addToLibrary(item: Item): Promise<Entry> {
   if (!item.tmdbId || item.type === 'music') throw new Error('Only movies and TV can be added for now');
-  const entry = await api<Entry>('/library', { method: 'POST', body: JSON.stringify({ type: item.type, tmdbId: item.tmdbId }) });
+  const entry = await api<Entry>('/library', { json: { type: item.type, tmdbId: item.tmdbId } });
   const entries = new Map(state.entries);
   entries.set(key(entry.type, entry.tmdbId), entry);
   entries.set(item.id, entry); // a merged TMDB ID resolves to the survivor; keep the clicked ID mapped too
@@ -79,14 +88,21 @@ export async function removeFromLibrary(item: Item): Promise<void> {
 }
 
 const IMG = 'https://image.tmdb.org/t/p';
+export const reloadLibrary = load;
+/** Library entries, newest first, de-duplicated (a merged TMDB ID maps to the same entry twice). */
+export const libraryList = (s: State) => [...new Map([...s.entries.values()].map((e) => [e.id, e])).values()]
+  .sort((a, b) => b.addedAt.localeCompare(a.addedAt))
+  .map(entryToItem);
 export const entryToItem = (e: Entry): Item => ({
-  id: key(e.type, e.tmdbId),
-  tmdbId: e.tmdbId,
+  id: e.tmdbId ? key(e.type, e.tmdbId) : e.id,
+  workId: e.id,
+  kind: e.kind,
+  tmdbId: e.tmdbId ?? undefined,
   type: e.type,
   title: e.title,
   year: e.year ?? undefined,
   overview: e.overview ?? '',
-  poster: e.posterPath ? `${IMG}/w500${e.posterPath}` : undefined,
+  poster: e.posterPath ? (e.posterPath.startsWith('http') ? e.posterPath : `${IMG}/w500${e.posterPath}`) : undefined,
   backdrop: e.backdropPath ? `${IMG}/w1280${e.backdropPath}` : undefined,
   status: e.status,
 });

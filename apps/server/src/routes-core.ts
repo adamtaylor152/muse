@@ -1,0 +1,249 @@
+import { mkdir, rename, stat } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { isAbsolute } from 'node:path';
+import type { Tmdb } from '@muse/metadata';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
+import { entryById, upsertWork } from './library.ts';
+import { mapFileUnits } from './scanner.ts';
+
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+const notFound = (what: string) => Object.assign(new Error(`${what} not found`), { statusCode: 404 });
+
+/** Undo handlers for activity entries, keyed by undo.action. Other modules register theirs. */
+export const undoActions: Record<string, (db: pg.Pool, undo: Record<string, unknown>) => Promise<string | void>> = {};
+
+/** Handlers for "Needs attention" fix buttons. Other modules register theirs. */
+export const attentionActions: Record<string, (db: pg.Pool, payload: Record<string, unknown>, tmdb?: Tmdb) => Promise<string | void>> = {
+  dismiss: async () => undefined,
+  'match-folder': async (db, p) => {
+    const { dir, rootId, type, tmdbId } = p as { dir: string; rootId: string; type: 'movie' | 'tv'; tmdbId: number };
+    const kind = type === 'movie' ? 'movie' : 'series';
+    const w = await upsertWork(db, { kind, title: dir.split('/').pop()!, aliases: [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }], path: dir, rootFolderId: rootId });
+    await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
+    await enqueue(db, 'scan-folder', { rootId, dir }, { dedupeKey: `scan-folder:${dir}` });
+    return 'Matched. MUSE is reading the folder now.';
+  },
+};
+
+export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
+  // ---------- Root folders ----------
+  app.get('/api/root-folders', async () => (await db.query(
+    `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
+  )).rows);
+
+  app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
+    schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
+  }, async (req, reply) => {
+    const path = req.body.path.replace(/\/+$/, '') || '/';
+    if (!isAbsolute(path)) return reply.code(400).send({ error: 'Use a full path, like /media/movies' });
+    const s = await stat(path).catch(() => undefined);
+    if (!s?.isDirectory()) return reply.code(400).send({ error: `MUSE can’t see a folder at ${path}. Check the path and that MUSE has permission to read it.` });
+    const { rows: [row] } = await db.query(`insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set kind = excluded.kind returning id, path, kind`, [path, req.body.kind]);
+    await enqueue(db, 'scan-root', { rootId: row.id }, { dedupeKey: `scan-root:${row.id}` });
+    app.watchRoots?.();
+    return reply.code(201).send(row);
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/root-folders/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    const r = await db.query(`delete from root_folder where id = $1`, [req.params.id]);
+    app.watchRoots?.();
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Folder not found' });
+  });
+
+  app.post<{ Params: { id: string } }>('/api/root-folders/:id/scan', { schema: { params: uuidParam } }, async (req, reply) => {
+    await enqueue(db, 'scan-root', { rootId: req.params.id }, { dedupeKey: `scan-root:${req.params.id}` });
+    return reply.code(202).send({ queued: true });
+  });
+
+  // ---------- Works ----------
+  app.get<{ Params: { id: string } }>('/api/works/:id', { schema: { params: uuidParam } }, async (req) => {
+    const entry = await entryById(db, req.params.id);
+    if (!entry) throw notFound('Title');
+    const id = req.params.id;
+    const [files, units, activity, requests, issues] = await Promise.all([
+      db.query(`select id, path, size::float8 as size, facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
+      db.query(
+        `select u.id, u.parent_id as "parentId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
+                exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile"
+         from unit u where u.work_id = $1 order by (u.numbering->'aired'->>'season')::int nulls first, (u.numbering->'aired'->>'episode')::int nulls first`,
+        [id],
+      ),
+      db.query(`select id, at, kind, message, data from activity where work_id = $1 order by at desc limit 50`, [id]),
+      db.query(`select r.id, r.status, r.seasons, r.is_4k as "is4k", r.created_at as "createdAt", u.username from request r left join app_user u on u.id = r.user_id where r.work_id = $1 order by r.created_at desc`, [id]),
+      db.query(`select id, kind, message, status, created_at as "createdAt" from issue where work_id = $1 order by created_at desc`, [id]),
+    ]);
+    const seasons = units.rows.filter((u) => u.kind === 'season').map((s) => ({
+      ...s,
+      number: s.numbering?.aired?.season,
+      episodes: units.rows.filter((e) => e.parentId === s.id).map((e) => ({ ...e, number: e.numbering?.aired?.episode })),
+    }));
+    return { entry, files: files.rows, seasons, activity: activity.rows, requests: requests.rows, issues: issues.rows };
+  });
+
+  app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[] } }>('/api/works/:id', {
+    schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: {
+      monitored: { type: 'boolean' }, targetId: { type: ['string', 'null'], format: 'uuid' }, ordering: { enum: ['aired', 'dvd', 'absolute'] },
+      versions: { type: 'array', maxItems: 4, uniqueItems: true, items: { type: 'string', format: 'uuid' } },
+    } } },
+  }, async (req, reply) => {
+    const { monitored, targetId, ordering, versions } = req.body;
+    if (versions) {
+      // Extra copies at other quality targets (e.g. 4K next to 1080p); each is searched and upgraded on its own.
+      const known = await db.query(`select 1 from quality_target where id = any ($1::uuid[])`, [versions]);
+      if (known.rowCount !== versions.length) return reply.code(400).send({ error: 'Unknown quality target' });
+      await db.query(`update work set metadata = metadata || jsonb_build_object('versions', $2::jsonb) where id = $1`, [req.params.id, JSON.stringify(versions)]);
+      if (versions.length) await enqueue(db, 'search-work', { workId: req.params.id }, { dedupeKey: `search-work:${req.params.id}` });
+    }
+    if (ordering) {
+      await db.query(`update work set metadata = metadata || jsonb_build_object('ordering', $2::text) where id = $1`, [req.params.id, ordering]);
+      await mapFileUnits(db, req.params.id);
+    }
+    const r = await db.query(
+      `update work set monitored = coalesce($2, monitored), target_id = case when $4 then $3::uuid else target_id end, updated_at = now() where id = $1 returning id`,
+      [req.params.id, monitored ?? null, targetId ?? null, targetId !== undefined],
+    );
+    if (!r.rowCount) throw notFound('Title');
+    if (monitored) await enqueue(db, 'search-work', { workId: req.params.id }, { dedupeKey: `search-work:${req.params.id}` });
+    return entryById(db, req.params.id);
+  });
+
+  /** Monitoring a season monitors its episodes too. */
+  app.patch<{ Params: { id: string }; Body: { monitored: boolean } }>('/api/units/:id', {
+    schema: { params: uuidParam, body: { type: 'object', required: ['monitored'], additionalProperties: false, properties: { monitored: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    const r = await db.query(`update unit set monitored = $2, updated_at = now() where id = $1 or parent_id = $1`, [req.params.id, req.body.monitored]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Episode not found' });
+  });
+
+  app.post<{ Params: { id: string } }>('/api/works/:id/monitor-future', { schema: { params: uuidParam } }, async (req, reply) => {
+    await db.query(`update unit set monitored = (air_date is null or air_date > current_date) where work_id = $1 and kind = 'episode'`, [req.params.id]);
+    return reply.code(204).send();
+  });
+
+  app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
+    await enqueue(db, 'search-work', { workId: req.params.id, manual: true }, { dedupeKey: `search-work:${req.params.id}` });
+    return reply.code(202).send({ queued: true });
+  });
+
+  // ---------- Library health: what MUSE can't fully account for ----------
+  app.get('/api/library/health', async () => {
+    const [unidentified, unmapped, orphaned, folders] = await Promise.all([
+      db.query(`select w.id, w.title, w.year, w.kind, w.path from work w where w.added_at is not null and w.status = 'active'
+                and not exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current' and e.provider in ('tmdb', 'tvdb', 'musicbrainz')) order by w.title limit 200`),
+      db.query(`select f.id, f.path, w.id as "workId", w.title from file f join work w on w.id = f.work_id
+                where w.kind in ('series', 'album') and cardinality(f.unit_ids) = 0 order by w.title, f.path limit 200`),
+      db.query(`select u.id, u.title, u.numbering, w.id as "workId", w.title as "workTitle" from unit u join work w on w.id = u.work_id
+                where u.status = 'orphaned' and exists (select 1 from file f where u.id = any (f.unit_ids)) order by w.title limit 200`),
+      db.query<{ id: string; title: string; path: string }>(`select id, title, path from work where added_at is not null and path is not null order by title`),
+    ]);
+    const missing = [];
+    for (const w of folders.rows) if (!(await stat(w.path).catch(() => undefined))) missing.push(w);
+    return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200) };
+  });
+
+  /** Manual match: point a file at episodes or tracks by hand. Kept on later scans. */
+  app.patch<{ Params: { id: string }; Body: { unitIds: string[] } }>('/api/files/:id', {
+    schema: { params: uuidParam, body: { type: 'object', required: ['unitIds'], additionalProperties: false, properties: { unitIds: { type: 'array', items: { type: 'string', format: 'uuid' } } } } },
+  }, async (req, reply) => {
+    const { rows: [f] } = await db.query<{ work_id: string }>(`select work_id from file where id = $1`, [req.params.id]);
+    if (!f) return reply.code(404).send({ error: 'File not found' });
+    const { rows: units } = await db.query<{ id: string; season: number | null; episode: number | null }>(
+      `select id, (numbering->'aired'->>'season')::int as season, (numbering->'aired'->>'episode')::int as episode from unit where work_id = $1 and id = any ($2::uuid[])`, [f.work_id, req.body.unitIds]);
+    if (units.length !== req.body.unitIds.length) return reply.code(400).send({ error: 'Those episodes belong to another title' });
+    // Episodes: rewrite the stored facts so mapping stays consistent; anything else is pinned.
+    const eps = units.filter((u) => u.episode !== null);
+    const facts = eps.length === units.length && units.length
+      ? { season: eps[0]!.season, episodes: eps.map((u) => u.episode), manual: true }
+      : { manual: true };
+    await db.query(`update file set unit_ids = $2, facts = facts || $3::jsonb where id = $1`, [req.params.id, req.body.unitIds, facts]);
+    await logActivity(db, { kind: 'matched', workId: f.work_id, message: `Matched a file by hand to ${units.length} ${units.length === 1 ? 'item' : 'items'}` });
+    return reply.code(204).send();
+  });
+
+  /** Identify a title by hand with a TMDB ID (search results in the UI supply it). */
+  app.post<{ Params: { id: string }; Body: { type: 'movie' | 'tv'; tmdbId: number } }>('/api/works/:id/match', {
+    schema: { params: uuidParam, body: { type: 'object', required: ['type', 'tmdbId'], additionalProperties: false, properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer' } } } },
+  }, async (req, reply) => {
+    const { rows: [owner] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2`, [req.body.type, String(req.body.tmdbId)]);
+    if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another title in your library already has that match. Merge them from its page.' });
+    await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3) on conflict do nothing`, [req.body.type, String(req.body.tmdbId), req.params.id]);
+    await enqueue(db, 'refresh-metadata', { workId: req.params.id }, { dedupeKey: `refresh-metadata:${req.params.id}` });
+    if (req.body.type === 'tv') await enqueue(db, 'sync-episodes', { workId: req.params.id }, { dedupeKey: `sync-episodes:${req.params.id}` });
+    return reply.code(202).send({ queued: true });
+  });
+
+  // ---------- Activity, attention, live events ----------
+  app.get<{ Querystring: { before?: string; limit?: string } }>('/api/activity', async (req) => (await db.query(
+    `select a.id, a.at, a.kind, a.work_id as "workId", w.title, a.message, a.data, a.undo is not null as undoable
+     from activity a left join work w on w.id = a.work_id where ($1::bigint is null or a.id < $1) order by a.id desc limit $2`,
+    [req.query.before ?? null, Math.min(Number(req.query.limit) || 50, 200)],
+  )).rows);
+
+  app.post<{ Params: { id: string } }>('/api/activity/:id/undo', async (req, reply) => {
+    const { rows: [a] } = await db.query<{ undo: { action: string; workId?: string; from?: string; to?: string; moves?: { from: string; to: string }[] } | null; work_id: string | null }>(`select undo, work_id from activity where id = $1`, [req.params.id]);
+    if (!a?.undo) return reply.code(404).send({ error: 'Nothing to undo' });
+    const registered = undoActions[a.undo.action];
+    if (registered) {
+      const message = await registered(db, a.undo as Record<string, unknown>);
+      await db.query(`update activity set undo = null where id = $1`, [req.params.id]);
+      await logActivity(db, { kind: 'undo', workId: a.work_id, message: message ?? 'Undone' });
+      return { ok: true };
+    }
+    if (a.undo.action === 'readd' && a.undo.workId) {
+      await db.query(`update work set added_at = now(), monitored = true where id = $1`, [a.undo.workId]);
+      await db.query(`update activity set undo = null where id = $1`, [req.params.id]);
+      await logActivity(db, { kind: 'undo', workId: a.undo.workId, message: 'Undid a removal' });
+      return { ok: true };
+    }
+    // File moves (upgrade replacements, renames) are reversed on disk; the next scan re-reads them.
+    const moves = a.undo.action === 'restore-file' && a.undo.from && a.undo.to ? [{ from: a.undo.from, to: a.undo.to }] : a.undo.action === 'rename-back' ? a.undo.moves ?? [] : [];
+    if (!moves.length) return reply.code(400).send({ error: 'This can’t be undone' });
+    for (const m of moves) {
+      await mkdir(dirname(m.to), { recursive: true });
+      await rename(m.from, m.to);
+      await db.query(`update file set path = $2 where path = $1`, [m.from, m.to]);
+    }
+    await db.query(`update activity set undo = null where id = $1`, [req.params.id]);
+    const { rows: [w] } = await db.query<{ root_folder_id: string; path: string }>(`select root_folder_id, path from work where id = $1`, [a.work_id]);
+    if (w?.path) await enqueue(db, 'scan-folder', { rootId: w.root_folder_id, dir: w.path }, { dedupeKey: `scan-folder:${w.path}` });
+    await logActivity(db, { kind: 'undo', workId: a.work_id, message: `Undid: moved ${moves.length} file${moves.length === 1 ? '' : 's'} back` });
+    return { ok: true };
+  });
+
+  app.get('/api/attention', async () => (await db.query(
+    `select a.id, a.kind, a.tone, a.title, a.detail, a.actions, a.work_id as "workId", a.created_at as "createdAt"
+     from attention a where a.resolved_at is null order by a.tone = 'problem' desc, a.created_at desc`,
+  )).rows);
+
+  app.post<{ Params: { id: string; index: string } }>('/api/attention/:id/actions/:index', async (req, reply) => {
+    const { rows: [a] } = await db.query<{ actions: AttentionAction[]; dedupe_key: string }>(`select actions, dedupe_key from attention where id = $1 and resolved_at is null`, [req.params.id]);
+    const action = a?.actions[Number(req.params.index)];
+    if (!a || !action) return reply.code(404).send({ error: 'That fix is no longer available' });
+    const handler = attentionActions[action.action];
+    if (!handler) return reply.code(400).send({ error: 'Unknown fix' });
+    const message = await handler(db, action.payload ?? {}, tmdb);
+    await resolve(db, a.dedupe_key);
+    return { ok: true, message: message ?? 'Done.' };
+  });
+
+  // Server-sent events: activity, attention, queue progress. No refresh buttons.
+  app.get('/api/events', (req, reply) => {
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    reply.raw.write(': connected\n\n');
+    const send = (e: { type: string; data: unknown }) => reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
+    const ping = setInterval(() => reply.raw.write(': ping\n\n'), 25_000);
+    events.on('event', send);
+    req.raw.on('close', () => {
+      clearInterval(ping);
+      events.off('event', send);
+    });
+  });
+}
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    watchRoots?: () => void;
+  }
+}

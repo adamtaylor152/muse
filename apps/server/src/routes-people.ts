@@ -1,0 +1,371 @@
+import { spawn } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
+import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import type { Tmdb } from '@muse/metadata';
+import { retentionCandidates } from '@muse/mediaserver';
+import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { notifyHook } from './acquire.ts';
+import { can, type User } from './auth.ts';
+import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
+import { attentionActions } from './routes-core.ts';
+import { redact } from './routes-mediaserver.ts';
+
+type Fetch = typeof fetch;
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+const IMG = 'https://image.tmdb.org/t/p/w500';
+
+// ---------- Notifications ----------
+type ChannelRow = { id: string; name: string; kind: string; config: ChannelConfig; event_types: string[]; user_id: string | null; enabled: boolean };
+
+async function eventFor(db: pg.Pool, e: { type: string; workId?: string; quality?: string; message?: string; userId?: string }): Promise<NotifyEvent> {
+  const { rows: [w] } = e.workId ? await db.query<{ title: string; year: number | null; kind: string; poster: string | null }>(
+    `select w.title, w.year, w.kind, s.payload->>'poster_path' as poster from work w
+     left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = x.namespace and s.value = x.value where w.id = $1`, [e.workId]) : { rows: [] };
+  const { rows: [u] } = e.userId ? await db.query<{ username: string }>(`select username from app_user where id = $1`, [e.userId]) : { rows: [] };
+  return {
+    type: e.type as EventType, title: w?.title ?? 'MUSE', year: w?.year ?? undefined, kind: w?.kind === 'movie' ? 'movie' : w?.kind === 'series' ? 'series' : w ? 'album' : undefined,
+    quality: e.quality, message: e.message, user: u?.username, imageUrl: w?.poster ? `${IMG}${w.poster}` : undefined,
+  };
+}
+
+/** Sends an event to every enabled channel subscribed to it. Personal channels only get their owner's request events. */
+export async function sendNotification(db: pg.Pool, e: { type: string; workId?: string; quality?: string; message?: string; userId?: string }, f?: Fetch) {
+  const { rows } = await db.query<ChannelRow>(`select id, name, kind, config, event_types, user_id, enabled from notification_channel where enabled and $1 = any (event_types)`, [e.type]);
+  if (!rows.length) return;
+  const event = await eventFor(db, e);
+  const templates = (await getSetting<Partial<Record<EventType, Template>>>(db, 'notify.templates')) ?? {};
+  for (const ch of rows) {
+    if (ch.user_id && ch.user_id !== e.userId) continue;
+    try {
+      await notify(ch.config, event, templates[event.type], { fetch: f });
+    } catch (err) {
+      if ((err as { code?: string }).code === 'gone') await db.query(`delete from notification_channel where id = $1`, [ch.id]);
+      else await raise(db, { kind: 'notify-failed', tone: 'info', title: `Couldn’t send to ${ch.name}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `notify:${ch.id}` });
+    }
+  }
+}
+
+// ---------- Requests ----------
+const RATINGS = ['G', 'PG', 'PG-13', 'R', 'NC-17'];
+const TV_RATINGS = ['TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
+
+/** US certification from TMDB details (movies: release_dates, TV: content_ratings). */
+export function certification(payload: Record<string, unknown>): string | undefined {
+  const rd = (payload.release_dates as { results?: { iso_3166_1: string; release_dates: { certification: string }[] }[] } | undefined)?.results;
+  const movie = rd?.find((r) => r.iso_3166_1 === 'US')?.release_dates.find((d) => d.certification)?.certification;
+  const tv = (payload.content_ratings as { results?: { iso_3166_1: string; rating: string }[] } | undefined)?.results?.find((r) => r.iso_3166_1 === 'US')?.rating;
+  return movie || tv || undefined;
+}
+
+export function overCap(cert: string | undefined, cap: string | null): boolean {
+  if (!cap || !cert) return false;
+  const scale = RATINGS.includes(cap) ? RATINGS : TV_RATINGS;
+  const capIdx = scale.indexOf(cap);
+  const i = scale.indexOf(cert);
+  // A TV cap against a movie rating (or the reverse) maps by position: PG-13 ≈ TV-14.
+  const other = scale === RATINGS ? TV_RATINGS : RATINGS;
+  const j = i >= 0 ? i : other.indexOf(cert) - (other === TV_RATINGS ? 1 : -1);
+  return capIdx >= 0 && j > capIdx;
+}
+
+async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: number; limit: number; days: number } | undefined> {
+  const q = u.quota?.[type];
+  if (!q?.limit) return undefined;
+  const n = (await db.query<{ n: number }>(
+    `select count(*)::int as n from request r join work w on w.id = r.work_id where r.user_id = $1 and w.kind = $2 and r.created_at > now() - make_interval(days => $3)`,
+    [u.id, type === 'movie' ? 'movie' : 'series', q.days || 7],
+  )).rows[0]!.n;
+  return { left: Math.max(q.limit - n, 0), limit: q.limit, days: q.days || 7 };
+}
+
+const REQ_SELECT = `
+  select r.id, r.status, r.seasons, r.is_4k as "is4k", r.note, r.created_at as "createdAt", r.decided_at as "decidedAt",
+         w.id as "workId", w.title, w.year, w.kind, x.value as "tmdbId", s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath",
+         u.id as "userId", u.username, u.avatar, d.username as "decidedBy"
+  from request r join work w on w.id = r.work_id
+  left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current'
+  left join source_record s on s.provider = 'tmdb' and s.namespace = x.namespace and s.value = x.value
+  left join app_user u on u.id = r.user_id left join app_user d on d.id = r.decided_by`;
+
+export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
+  notifyHook.send = (d, e) => sendNotification(d, e, f);
+
+  app.get<{ Querystring: { status?: string; mine?: string } }>('/api/requests', async (req) => {
+    const mine = req.query.mine === 'true' || !can(req.user, 'manage_requests');
+    return (await db.query(`${REQ_SELECT} where ($1::text is null or r.status = $1) and ($2::uuid is null or r.user_id = $2) order by r.status = 'pending' desc, r.created_at desc limit 200`,
+      [req.query.status ?? null, mine && req.user ? req.user.id : null])).rows;
+  });
+
+  /** One click: auto-approvers get it added straight away; everyone else creates a pending request. */
+  app.post<{ Body: { type: TmdbType; tmdbId: number; seasons?: number[]; is4k?: boolean; note?: string } }>('/api/requests', {
+    schema: { body: { type: 'object', required: ['type', 'tmdbId'], additionalProperties: false, properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer', minimum: 1 }, seasons: { type: 'array', items: { type: 'integer', minimum: 0 } }, is4k: { type: 'boolean' }, note: { type: 'string', maxLength: 500 } } } },
+  }, async (req, reply) => {
+    if (!tmdb) return reply.code(503).send({ error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
+    const u = req.user;
+    const { type, tmdbId } = req.body;
+    if (u && !can(u, 'request') && !can(u, `request_${type === 'movie' ? 'movie' : 'tv'}`)) return reply.code(403).send({ error: 'Your account can’t make requests' });
+    if (req.body.is4k && u && !can(u, 'request_4k')) return reply.code(403).send({ error: 'Your account can’t request 4K' });
+    const details = (type === 'movie' ? await tmdb.get<Record<string, unknown> & { id: number; title?: string; release_date?: string }>(`/movie/${tmdbId}`, { append_to_response: 'external_ids,release_dates' })
+      : await tmdb.get<Record<string, unknown> & { id: number; name?: string; first_air_date?: string }>(`/tv/${tmdbId}`, { append_to_response: 'external_ids,content_ratings' }));
+    if (u && overCap(certification(details), u.ratingCap)) return reply.code(403).send({ error: `This is rated ${certification(details)}, above your limit of ${u.ratingCap}` });
+    const auto = !u || can(u, 'auto_approve') || can(u, `auto_approve_${type === 'movie' ? 'movie' : 'tv'}`);
+    const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; external_ids?: { imdb_id?: string; tvdb_id?: number } };
+    const date = d.release_date || d.first_air_date;
+    const ns = type === 'movie' ? 'movie' : 'series';
+    const aliases = [{ provider: 'tmdb', namespace: type, value: String(d.id) }, ...(d.external_ids?.imdb_id ? [{ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id }] : []), ...(d.external_ids?.tvdb_id ? [{ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) }] : [])];
+    const { id: workId } = await upsertWork(db, { kind: ns, title: d.title ?? d.name ?? 'Untitled', year: date ? Number(date.slice(0, 4)) : null, aliases, inLibrary: false });
+    await saveTmdbRecord(db, type, details as Parameters<typeof saveTmdbRecord>[2]);
+    const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved') and is_4k = $2`, [workId, Boolean(req.body.is4k)]);
+    if (dupe.rowCount) return reply.code(409).send({ error: 'Someone already asked for this' });
+    if (u) {
+      const q = await quotaLeft(db, u, type);
+      if (q && q.left === 0) return reply.code(429).send({ error: `You’ve used your ${q.limit} ${type === 'movie' ? 'movie' : 'TV'} requests for the last ${q.days} days` });
+    }
+    const { rows: [r] } = await db.query<{ id: string }>(
+      `insert into request (work_id, user_id, status, seasons, is_4k, note, decided_at) values ($1, $2, $3, $4, $5, $6, case when $3 = 'approved' then now() end) returning id`,
+      [workId, u?.id ?? null, auto ? 'approved' : 'pending', req.body.seasons ?? [], Boolean(req.body.is4k), req.body.note ?? null],
+    );
+    if (auto) await approveWork(db, workId, type, tmdbId, req.body.seasons);
+    await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${auto ? ' (approved automatically)' : ''}` });
+    await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+    return reply.code(201).send((await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
+  });
+
+  const approveWork = async (d: pg.Pool, workId: string, type: TmdbType, tmdbId: number, seasons?: number[]) => {
+    await addToLibrary(d, tmdb!, type, tmdbId);
+    if (type === 'tv' && seasons?.length) await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
+  };
+
+  app.post<{ Params: { id: string; action: 'approve' | 'decline' }; Body: { note?: string } }>('/api/requests/:id/:action', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, action: { enum: ['approve', 'decline'] } } } },
+  }, async (req, reply) => {
+    if (!can(req.user, 'manage_requests')) return reply.code(403).send({ error: 'Only request managers can do this' });
+    const { rows: [r] } = await db.query<{ work_id: string; user_id: string | null; seasons: number[]; kind: string; tmdb: string; title: string }>(
+      `select r.work_id, r.user_id, r.seasons, w.kind, w.title, x.value as tmdb from request r join work w on w.id = r.work_id
+       left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current' where r.id = $1 and r.status = 'pending'`, [req.params.id]);
+    if (!r) return reply.code(404).send({ error: 'That request was already handled' });
+    const approve = req.params.action === 'approve';
+    await db.query(`update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note) where id = $1`, [req.params.id, approve ? 'approved' : 'declined', req.user?.id ?? null, req.body?.note ?? null]);
+    if (approve && tmdb && r.tmdb) await approveWork(db, r.work_id, r.kind === 'movie' ? 'movie' : 'tv', Number(r.tmdb), r.seasons);
+    await logActivity(db, { kind: 'request', workId: r.work_id, message: `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
+    await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: r.work_id, userId: r.user_id ?? undefined, message: req.body?.note }, f);
+    return { ok: true };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/requests/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    const r = await db.query(`delete from request where id = $1 and ($2::uuid is null or user_id = $2 and status = 'pending')`, [req.params.id, can(req.user, 'manage_requests') ? null : req.user!.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Request not found' });
+  });
+
+  app.get('/api/me/quota', async (req) => req.user ? { movie: await quotaLeft(db, req.user, 'movie'), tv: await quotaLeft(db, req.user, 'tv') } : {});
+
+  // ---------- Issues ----------
+  app.get<{ Querystring: { status?: string } }>('/api/issues', async (req) => (await db.query(
+    `select i.id, i.kind, i.message, i.status, i.created_at as "createdAt", i.resolved_at as "resolvedAt", w.id as "workId", w.title, u.username,
+            f.path as "filePath", f.release_title as "releaseTitle", (select count(*) from issue_comment c where c.issue_id = i.id)::int as comments
+     from issue i join work w on w.id = i.work_id left join app_user u on u.id = i.user_id left join file f on f.id = i.file_id
+     where ($1::text is null or i.status = $1) and ($2::uuid is null or i.user_id = $2) order by i.status = 'open' desc, i.created_at desc limit 200`,
+    [req.query.status ?? null, can(req.user, 'manage_issues') ? null : req.user?.id ?? null],
+  )).rows);
+
+  app.post<{ Body: { workId: string; unitId?: string; kind: 'video' | 'audio' | 'subtitles' | 'wrong' | 'other'; message: string } }>('/api/issues', {
+    schema: { body: { type: 'object', required: ['workId', 'kind', 'message'], additionalProperties: false, properties: { workId: { type: 'string', format: 'uuid' }, unitId: { type: 'string', format: 'uuid' }, kind: { enum: ['video', 'audio', 'subtitles', 'wrong', 'other'] }, message: { type: 'string', minLength: 1, maxLength: 2000 } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'create_issues')) return reply.code(403).send({ error: 'Your account can’t report problems' });
+    // Linked to the file (and through it the release) that caused it.
+    const { rows: [file] } = await db.query<{ id: string }>(`select id from file where work_id = $1 and ($2::uuid is null or $2 = any (unit_ids)) order by imported_at desc limit 1`, [req.body.workId, req.body.unitId ?? null]);
+    const { rows: [i] } = await db.query(`insert into issue (work_id, unit_id, file_id, user_id, kind, message) values ($1, $2, $3, $4, $5, $6) returning id`,
+      [req.body.workId, req.body.unitId ?? null, file?.id ?? null, req.user?.id ?? null, req.body.kind, req.body.message]);
+    await sendNotification(db, { type: 'issue.created', workId: req.body.workId, userId: req.user?.id, message: req.body.message }, f);
+    return reply.code(201).send(i);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/issues/:id/comments', { schema: { params: uuidParam } }, async (req) => (await db.query(
+    `select c.id, c.message, c.created_at as "createdAt", u.username from issue_comment c left join app_user u on u.id = c.user_id where c.issue_id = $1 order by c.id`, [req.params.id],
+  )).rows);
+  app.post<{ Params: { id: string }; Body: { message: string } }>('/api/issues/:id/comments', { schema: { params: uuidParam, body: { type: 'object', required: ['message'], properties: { message: { type: 'string', minLength: 1 } } } } }, async (req, reply) => {
+    await db.query(`insert into issue_comment (issue_id, user_id, message) values ($1, $2, $3)`, [req.params.id, req.user?.id ?? null, req.body.message]);
+    return reply.code(201).send({ ok: true });
+  });
+
+  app.post<{ Params: { id: string } }>('/api/issues/:id/resolve', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (!can(req.user, 'manage_issues')) return reply.code(403).send({ error: 'Only issue managers can do this' });
+    const { rows: [i] } = await db.query<{ work_id: string; user_id: string | null }>(`update issue set status = 'resolved', resolved_at = now() where id = $1 returning work_id, user_id`, [req.params.id]);
+    if (!i) return reply.code(404).send({ error: 'Issue not found' });
+    await sendNotification(db, { type: 'issue.resolved', workId: i.work_id, userId: i.user_id ?? undefined }, f);
+    return { ok: true };
+  });
+
+  /** "Replace this file": blocklists the release that caused the issue, moves the file to .recycle and searches again. */
+  app.post<{ Params: { id: string } }>('/api/issues/:id/replace', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (!can(req.user, 'manage_issues')) return reply.code(403).send({ error: 'Only issue managers can do this' });
+    const { rows: [i] } = await db.query<{ work_id: string; file_id: string | null; path: string | null; release_title: string | null; root: string | null }>(
+      `select i.work_id, i.file_id, f.path, f.release_title, r.path as root from issue i left join file f on f.id = i.file_id left join work w on w.id = i.work_id left join root_folder r on r.id = w.root_folder_id where i.id = $1`, [req.params.id]);
+    if (!i?.path) return reply.code(400).send({ error: 'There’s no file linked to this issue' });
+    if (i.release_title) await db.query(`insert into blocklist (work_id, title, reason) values ($1, $2, 'Replaced after an issue report')`, [i.work_id, i.release_title]);
+    const bin = join(i.root ?? dirname(i.path), '.recycle', basename(i.path));
+    await mkdir(dirname(bin), { recursive: true });
+    await rename(i.path, bin).catch(() => undefined);
+    await db.query(`delete from file where id = $1`, [i.file_id]);
+    await logActivity(db, { kind: 'replaced', workId: i.work_id, message: `Moved ${basename(i.path)} to the recycle folder and searching for a replacement`, undo: { action: 'restore-file', from: bin, to: i.path } });
+    await enqueue(db, 'search-work', { workId: i.work_id }, { dedupeKey: `search-work:${i.work_id}` });
+    await db.query(`update issue set status = 'resolved', resolved_at = now() where id = $1`, [req.params.id]);
+    return { ok: true };
+  });
+
+  // ---------- Notification channels ----------
+  app.get('/api/notifications', async (req) => (await db.query<ChannelRow>(
+    `select id, name, kind, config, event_types, user_id, enabled from notification_channel where ($1::uuid is null or user_id = $1) order by name`, [can(req.user, 'admin') ? null : req.user?.id ?? null],
+  )).rows.map((r) => ({ id: r.id, name: r.name, kind: r.kind, config: redact(r.config as Record<string, unknown>), eventTypes: r.event_types, userId: r.user_id, enabled: r.enabled })));
+
+  app.get('/api/notifications/events', async () => EVENT_TYPES.filter((t) => t !== 'test').map((type) => ({ type, template: defaultTemplates[type], sample: preview(defaultTemplates[type], type) })));
+
+  app.post<{ Body: { name: string; config: ChannelConfig; eventTypes: string[]; personal?: boolean } }>('/api/notifications', {
+    schema: { body: { type: 'object', required: ['name', 'config', 'eventTypes'], properties: { name: { type: 'string', minLength: 1 }, config: { type: 'object', required: ['type'] }, eventTypes: { type: 'array', items: { type: 'string' } }, personal: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    const t = await testChannel(req.body.config, { fetch: f });
+    if (!t.ok) return reply.code(400).send({ error: t.error });
+    const { rows: [r] } = await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, $2, $3, $4, $5) returning id`,
+      [req.body.name, req.body.config.type, req.body.config, req.body.eventTypes, req.body.personal ? req.user?.id ?? null : null]);
+    return reply.code(201).send(r);
+  });
+  app.delete<{ Params: { id: string } }>('/api/notifications/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    const r = await db.query(`delete from notification_channel where id = $1`, [req.params.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Not found' });
+  });
+  app.post<{ Body: { config: ChannelConfig } }>('/api/notifications/test', async (req) => testChannel(req.body.config, { fetch: f }));
+  app.post<{ Body: { type: EventType; template: Template } }>('/api/notifications/preview', async (req) => preview(req.body.template, sampleEvent(req.body.type)));
+  app.get('/api/notifications/templates', async () => ({ ...defaultTemplates, ...(await getSetting<Record<string, Template>>(db, 'notify.templates')) }));
+  app.put<{ Body: Record<string, Template> }>('/api/notifications/templates', async (req) => {
+    await setSetting(db, 'notify.templates', req.body);
+    return { ok: true };
+  });
+
+  // Browser push: each signed-in device subscribes itself.
+  app.get('/api/push/key', async () => ({ publicKey: (await vapid(db)).publicKey }));
+  app.post<{ Body: { subscription: { endpoint: string; keys: { p256dh: string; auth: string } } } }>('/api/push/subscribe', async (req, reply) => {
+    const keys = await vapid(db);
+    await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, 'webpush', $2, $3, $4)`,
+      ['This browser', { type: 'webpush', subscription: req.body.subscription, vapid: { ...keys, subject: 'mailto:admin@localhost' } }, ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])], req.user?.id ?? null]);
+    return reply.code(201).send({ ok: true });
+  });
+
+  // ---------- Retention: suggestions only, nothing is deleted without a click ----------
+  app.get('/api/settings/retention', async () => (await getSetting(db, 'retention')) ?? { keepDaysAfterWatched: 0 });
+  app.put<{ Body: { keepDaysAfterWatched: number } }>('/api/settings/retention', async (req) => {
+    await setSetting(db, 'retention', req.body);
+    return { ok: true };
+  });
+  attentionActions['retention-remove'] = async (d, p) => {
+    const ids = (p.workIds as string[]) ?? [];
+    for (const id of ids) {
+      const { rows } = await d.query<{ path: string; root: string | null }>(`select f.path, r.path as root from file f join work w on w.id = f.work_id left join root_folder r on r.id = w.root_folder_id where f.work_id = $1`, [id]);
+      for (const f of rows) {
+        const bin = join(f.root ?? dirname(f.path), '.recycle', basename(f.path));
+        await mkdir(dirname(bin), { recursive: true });
+        await rename(f.path, bin).catch(() => undefined);
+      }
+      await d.query(`delete from file where work_id = $1`, [id]);
+      await d.query(`update work set added_at = null, monitored = false where id = $1`, [id]);
+    }
+    return `Moved ${ids.length} titles to the recycle folder.`;
+  };
+
+  // ---------- Backups (pg_dump custom format), restore, and daily backups to a folder ----------
+  app.get('/api/backup', async (_req, reply) => {
+    const dump = spawn(pgBin('pg_dump'), ['--format=custom', '--no-owner', process.env.DATABASE_URL ?? ''], { stdio: ['ignore', 'pipe', 'pipe'] });
+    dump.on('error', () => undefined);
+    reply.header('content-type', 'application/octet-stream').header('content-disposition', `attachment; filename="muse-${new Date().toISOString().slice(0, 10)}.dump"`);
+    return reply.send(dump.stdout);
+  });
+
+  app.get('/api/settings/backup', async () => (await getSetting(db, 'backup')) ?? { dir: '', keep: 7 });
+  app.put<{ Body: { dir: string; keep: number } }>('/api/settings/backup', {
+    schema: { body: { type: 'object', required: ['dir', 'keep'], properties: { dir: { type: 'string' }, keep: { type: 'integer', minimum: 1, maximum: 365 } } } },
+  }, async (req) => {
+    await setSetting(db, 'backup', req.body);
+    return { ok: true };
+  });
+
+  // Restore replaces everything in the database. A safety backup is written first so it can be reversed.
+  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 4 * 2 ** 30 }, (_req, body, done) => done(null, body));
+  app.post('/api/backup/restore', async (req, reply) => {
+    const body = req.body as Buffer;
+    if (!Buffer.isBuffer(body) || body.subarray(0, 5).toString() !== 'PGDMP') return reply.code(400).send({ error: 'That isn’t a MUSE backup file' });
+    const dir = (await getSetting<{ dir: string }>(db, 'backup'))?.dir || tmpdir();
+    const safety = join(dir, `muse-before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.dump`);
+    const file = join(tmpdir(), `muse-restore-${process.pid}.dump`);
+    try {
+      await mkdir(dir, { recursive: true });
+      await dumpToFile(safety);
+      await writeFile(file, body);
+      await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', '--dbname', process.env.DATABASE_URL ?? '', file]);
+    } catch (err) {
+      return reply.code(500).send({ error: `Restore failed, nothing was changed: ${(err as Error).message.slice(0, 300)}` });
+    } finally {
+      await rm(file, { force: true });
+    }
+    await logActivity(db, { kind: 'restore', message: `Restored a backup. The previous state was saved to ${safety}` });
+    return { ok: true, safetyBackup: safety };
+  });
+}
+
+/** Postgres client tools; PG_BIN points at a folder whose versions match the server. */
+const pgBin = (name: string) => (process.env.PG_BIN ? join(process.env.PG_BIN, name) : name);
+
+function runPg(name: string, args: string[], out?: NodeJS.WritableStream): Promise<void> {
+  return new Promise((res, rej) => {
+    const p = spawn(pgBin(name), args, { stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'] });
+    let err = '';
+    if (out) p.stdout!.pipe(out);
+    p.stderr!.on('data', (d) => (err += d));
+    p.on('error', rej);
+    p.on('close', (code) => (code === 0 ? res() : rej(new Error(err.trim() || `${name} exited with ${code}`))));
+  });
+}
+
+export async function dumpToFile(path: string) {
+  const out = createWriteStream(path);
+  await runPg('pg_dump', ['--format=custom', '--no-owner', process.env.DATABASE_URL ?? ''], out);
+  await new Promise((r) => out.end(r));
+}
+
+/** Daily: a backup into the chosen folder, keeping the newest N. */
+export async function backupJob(db: pg.Pool) {
+  const cfg = await getSetting<{ dir: string; keep: number }>(db, 'backup');
+  if (!cfg?.dir) return;
+  await mkdir(cfg.dir, { recursive: true });
+  await dumpToFile(join(cfg.dir, `muse-${new Date().toISOString().slice(0, 10)}.dump`));
+  const old = (await readdir(cfg.dir)).filter((f) => /^muse-\d{4}-\d{2}-\d{2}\.dump$/.test(f)).sort().reverse().slice(cfg.keep || 7);
+  for (const f of old) await rm(join(cfg.dir, f), { force: true });
+}
+
+async function vapid(db: pg.Pool) {
+  let k = await getSetting<{ publicKey: string; privateKey: string }>(db, 'vapid');
+  if (!k) await setSetting(db, 'vapid', (k = generateVapidKeys()));
+  return k;
+}
+
+/** Daily: titles watched longer ago than the retention window become one suggestion in Needs attention. */
+export async function retentionJob(db: pg.Pool) {
+  const rule = await getSetting<{ keepDaysAfterWatched: number }>(db, 'retention');
+  if (!rule?.keepDaysAfterWatched) return;
+  const { rows } = await db.query<{ id: string; title: string; watched: number | null; views: number; added: Date }>(
+    `select id, title, (metadata->'watch'->>'lastViewedAt')::bigint as watched, coalesce((metadata->'watch'->>'viewCount')::int, 0) as views, added_at as added
+     from work where added_at is not null and exists (select 1 from file where work_id = work.id)`,
+  );
+  const picks = retentionCandidates(rows.map((r) => ({ id: r.id, watchedAt: r.watched ? r.watched * 1000 : undefined, viewCount: r.views, addedAt: r.added.getTime() })), { keepDaysAfterWatched: rule.keepDaysAfterWatched }, Date.now());
+  if (!picks.length) return;
+  const titles = picks.map((p) => rows.find((r) => r.id === p.id)?.title).filter(Boolean);
+  await raise(db, {
+    kind: 'retention', tone: 'info', title: `${picks.length} watched titles could free up space`, detail: `${titles.slice(0, 5).join(', ')}${titles.length > 5 ? ` and ${titles.length - 5} more` : ''}. Watched more than ${rule.keepDaysAfterWatched} days ago.`,
+    actions: [{ label: 'Move to recycle folder', action: 'retention-remove', payload: { workIds: picks.map((p) => p.id) } }, { label: 'Keep them', action: 'dismiss' }],
+    dedupeKey: 'retention',
+  });
+}

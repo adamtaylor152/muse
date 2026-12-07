@@ -1,0 +1,284 @@
+{
+ "id": 4,
+ "name": "WEB-1080p",
+ "upgradeAllowed": true,
+ "cutoff": 1002,
+ "items": [
+  {
+   "quality": {
+    "id": 0,
+    "name": "Unknown",
+    "source": "unknown",
+    "resolution": 0
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 1,
+    "name": "SDTV",
+    "source": "television",
+    "resolution": 480
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 2,
+    "name": "DVD",
+    "source": "dvd",
+    "resolution": 480
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 13,
+    "name": "Bluray-480p",
+    "source": "bluray",
+    "resolution": 480
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 4,
+    "name": "HDTV-720p",
+    "source": "television",
+    "resolution": 720
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "id": 1001,
+   "name": "WEB 720p",
+   "items": [
+    {
+     "quality": {
+      "id": 14,
+      "name": "WEBRip-720p",
+      "source": "webRip",
+      "resolution": 720
+     },
+     "items": [],
+     "allowed": true
+    },
+    {
+     "quality": {
+      "id": 5,
+      "name": "WEBDL-720p",
+      "source": "web",
+      "resolution": 720
+     },
+     "items": [],
+     "allowed": true
+    }
+   ],
+   "allowed": true
+  },
+  {
+   "quality": {
+    "id": 6,
+    "name": "Bluray-720p",
+    "source": "bluray",
+    "resolution": 720
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 9,
+    "name": "HDTV-1080p",
+    "source": "television",
+    "resolution": 1080
+   },
+   "items": [],
+   "allowed": true
+  },
+  {
+   "id": 1002,
+   "name": "WEB 1080p",
+   "items": [
+    {
+     "quality": {
+      "id": 15,
+      "name": "WEBRip-1080p",
+      "source": "webRip",
+      "resolution": 1080
+     },
+     "items": [],
+     "allowed": true
+    },
+    {
+     "quality": {
+      "id": 3,
+      "name": "WEBDL-1080p",
+      "source": "web",
+      "resolution": 1080
+     },
+     "items": [],
+     "allowed": true
+    }
+   ],
+   "allowed": true
+  },
+  {
+   "quality": {
+    "id": 7,
+    "name": "Bluray-1080p",
+    "source": "bluray",
+    "resolution": 1080
+   },
+   "items": [],
+   "allowed": true
+  },
+  {
+   "quality": {
+    "id": 20,
+    "name": "Bluray-1080p Remux",
+    "source": "blurayRaw",
+    "resolution": 1080
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 16,
+    "name": "HDTV-2160p",
+    "source": "television",
+    "resolution": 2160
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "id": 1003,
+   "name": "WEB 2160p",
+   "items": [
+    {
+     "quality": {
+      "id": 17,
+      "name": "WEBRip-2160p",
+      "source": "webRip",
+      "resolution": 2160
+     },
+     "items": [],
+     "allowed": false
+    },
+    {
+     "quality": {
+      "id": 18,
+      "name": "WEBDL-2160p",
+      "source": "web",
+      "resolution": 2160
+     },
+     "items": [],
+     "allowed": false
+    }
+   ],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 19,
+    "name": "Bluray-2160p",
+    "source": "bluray",
+    "resolution": 2160
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 21,
+    "name": "Bluray-2160p Remux",
+    "source": "blurayRaw",
+    "resolution": 2160
+   },
+   "items": [],
+   "allowed": false
+  }
+ ],
+ "minFormatScore": 0,
+ "cutoffFormatScore": 0,
+ "minUpgradeFormatScore": 1,
+ "formatItems": [
+  {
+   "format": 1,
+   "name": "x265 (HD)",
+   "score": -10000
+  },
+  {
+   "format": 2,
+   "name": "AMZN",
+   "score": 50
+  },
+  {
+   "format": 3,
+   "name": "NF",
+   "score": 40
+  },
+  {
+   "format": 4,
+   "name": "Low quality groups",
+   "score": -10000
+  },
+  {
+   "format": 5,
+   "name": "Repack/Proper",
+   "score": 5
+  },
+  {
+   "format": 6,
+   "name": "Dual audio, not English",
+   "score": -100
+  },
+  {
+   "format": 7,
+   "name": "10bit tag",
+   "score": -20
+  },
+  {
+   "format": 8,
+   "name": "Trusted WEB groups",
+   "score": 100
+  },
+  {
+   "format": 9,
+   "name": "Season pack",
+   "score": 10
+  },
+  {
+   "format": 10,
+   "name": "French",
+   "score": -10000
+  },
+  {
+   "format": 11,
+   "name": "Freeleech",
+   "score": 10
+  },
+  {
+   "format": 12,
+   "name": "Huge episodes",
+   "score": -10000
+  },
+  {
+   "format": 13,
+   "name": "Not HDTV",
+   "score": -50
+  },
+  {
+   "format": 14,
+   "name": "Unused",
+   "score": 0
+  }
+ ]
+}

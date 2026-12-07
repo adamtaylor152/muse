@@ -2,8 +2,16 @@ import { HttpError, type Tmdb } from '@muse/metadata';
 import Fastify from 'fastify';
 import type pg from 'pg';
 import { addToLibrary, listLibrary, removeFromLibrary, type TmdbType } from './library.ts';
+import { attentionActions, coreRoutes } from './routes-core.ts';
+import { importRoutes } from './routes-import.ts';
+import { acquireRoutes } from './routes-acquire.ts';
+import { authRoutes } from './auth.ts';
+import { peopleRoutes } from './routes-people.ts';
+import { musicRoutes } from './music.ts';
+import { mediaServerRoutes } from './routes-mediaserver.ts';
+import { enqueue } from './jobs.ts';
 
-export function buildApp({ db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
+export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch }) {
   const app = Fastify();
 
   app.setErrorHandler((err, _req, reply) => {
@@ -45,6 +53,15 @@ export function buildApp({ db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
     { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } },
     async (req, reply) => ((await removeFromLibrary(db, req.params.id)) ? reply.code(204).send() : reply.code(404).send({ error: 'Not in library' })),
   );
+
+  authRoutes(app, { db, fetch: fetchImpl });
+  coreRoutes(app, { db, tmdb });
+  mediaServerRoutes(app, { db, fetch: fetchImpl });
+  importRoutes(app, { db, fetch: fetchImpl });
+  acquireRoutes(app, { db, fetch: fetchImpl });
+  peopleRoutes(app, { db, tmdb, fetch: fetchImpl });
+  musicRoutes(app, { db, fetch: fetchImpl });
+  attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
 
   // Read-only TMDB passthrough for discovery; the key stays on the server.
   app.get<{ Params: { '*': string }; Querystring: Record<string, string> }>('/api/tmdb/*', async (req, reply) => {

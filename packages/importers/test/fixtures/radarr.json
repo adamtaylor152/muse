@@ -1,0 +1,21 @@
+{
+  "system/status": { "appName": "Radarr", "version": "5.14.0.9383" },
+  "tag": [],
+  "rootfolder": [{ "id": 1, "path": "/movies", "freeSpace": 500000000000 }],
+  "qualityprofile": [{ "id": 1, "name": "Any" }, { "id": 6, "name": "UHD Bluray + WEB" }],
+  "customformat": [],
+  "indexer": [],
+  "downloadclient": [
+    { "id": 3, "name": "qBittorrent", "implementation": "QBittorrent", "protocol": "torrent", "enable": true, "priority": 1, "tags": [],
+      "fields": [{ "name": "host", "value": "qbit" }, { "name": "username", "value": "admin" }, { "name": "password", "value": "********", "privacy": "password" }] }
+  ],
+  "movie": [
+    { "id": 1, "title": "Dune", "year": 2021, "tmdbId": 438631, "imdbId": "tt1160419", "monitored": true, "path": "/movies/Dune (2021)", "rootFolderPath": "/movies", "qualityProfileId": 6, "added": "2022-01-01T00:00:00Z", "hasFile": true, "tags": [],
+      "movieFile": { "id": 5, "movieId": 1, "relativePath": "Dune (2021) Bluray-2160p.mkv", "path": "/movies/Dune (2021)/Dune (2021) Bluray-2160p.mkv", "size": 60000000000, "releaseGroup": "FraMeSToR", "sceneName": "Dune.2021.2160p.UHD.BluRay.REMUX-FraMeSToR", "quality": { "quality": { "id": 31, "name": "Remux-2160p" } } } },
+    { "id": 2, "title": "Arrival", "year": 2016, "tmdbId": 329865, "imdbId": "tt2543164", "monitored": true, "path": "/movies/Arrival (2016)", "rootFolderPath": "/movies", "qualityProfileId": 1, "hasFile": true, "tags": [] },
+    { "id": 3, "title": "Dune: Part Two", "year": 2024, "tmdbId": 693134, "monitored": true, "path": "/movies/Dune Part Two (2024)", "rootFolderPath": "/movies", "qualityProfileId": 6, "hasFile": false, "tags": [] }
+  ],
+  "moviefile?movieId=2": [{ "id": 6, "movieId": 2, "relativePath": "Arrival (2016).mkv", "size": 9000000000, "quality": { "quality": { "name": "Bluray-1080p" } } }],
+  "collection": [{ "id": 1, "title": "Dune Collection", "tmdbId": 726871, "monitored": true, "rootFolderPath": "/movies", "qualityProfileId": 6, "movies": [{ "tmdbId": 438631, "imdbId": "tt1160419", "title": "Dune" }, { "tmdbId": 693134, "title": "Dune: Part Two" }] }],
+  "exclusions": [{ "id": 1, "tmdbId": 9799, "movieTitle": "The Fast and the Furious", "movieYear": 2001 }]
+}

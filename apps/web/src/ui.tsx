@@ -1,7 +1,9 @@
 import { Link } from '@tanstack/react-router';
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { hue, STATUS_LABEL, type Item, type Status } from './data.ts';
-import { addToLibrary, statusOf, toast, useLibrary } from './library.ts';
+import { api } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
+import { addToLibrary, reloadLibrary, statusOf, toast, useLibrary } from './library.ts';
 
 // ---------- Icons (inline, 20px, currentColor) ----------
 const svg = (d: ReactNode, size = 20) => (
@@ -34,38 +36,52 @@ export function Badge({ status }: { status: Status }) {
   return <span className={`badge badge-${status}`}>{STATUS_LABEL[status]}</span>;
 }
 
-// ---------- Primary action, Seerr-style by library state ----------
+// ---------- Primary action, by library state and role ----------
+// Owners add straight to the library (MUSE downloads it); everyone else asks, and a manager approves.
 export function PrimaryAction({ item, large = false }: { item: Item; large?: boolean }) {
   const lib = useLibrary();
+  const me = useMe();
   const [busy, setBusy] = useState(false);
   const cls = `pill pill-white${large ? ' pill-lg' : ''}`;
-  const add = async () => {
+  const entry = lib.entries.get(item.id);
+  const run = async (fn: () => Promise<string>) => {
     setBusy(true);
     try {
-      await addToLibrary(item);
-      toast(`Added ${item.title}. MUSE will search for it once an indexer is connected.`);
+      toast(await fn());
     } catch (e) {
-      toast(e instanceof Error ? e.message : `Couldn’t add ${item.title}.`);
+      toast(e instanceof Error ? e.message : 'That didn’t work.');
     } finally {
       setBusy(false);
     }
   };
-  switch (statusOf(item, lib)) {
-    case 'available':
-      return <button className={cls}><Icon.play /> Play on Plex</button>;
-    case 'pending':
-      return <button className={cls}><Icon.check /> Approve</button>;
-    case 'wanted':
-      return <button className={cls} onClick={() => toast('Searching needs an indexer. Connect one in Settings.')}><Icon.search /> Search now</button>;
-    case 'problem':
-      return <Link to="/attention" className={cls}>Fix problem</Link>;
-    default:
-      return <button className={cls} onClick={add} disabled={busy} aria-busy={busy}><Icon.plus /> {busy ? 'Adding…' : 'Add to library'}</button>;
+  const add = () => run(async () => {
+    await addToLibrary(item);
+    return `Added ${item.title}. MUSE is looking for a download.`;
+  });
+  const ask = () => run(async () => {
+    const r = await api<{ status: string }>('/requests', { json: { type: item.type, tmdbId: item.tmdbId } });
+    void reloadLibrary();
+    return r.status === 'pending' ? `Asked for ${item.title}. You’ll hear when it’s approved.` : `Added ${item.title}. MUSE is looking for a download.`;
+  });
+  const status = statusOf(item, lib);
+  if (status === 'available') return <span className={`${cls} pill-static`}><Icon.check /> Ready to watch</span>;
+  if (status === 'problem') return <Link to="/attention" className={cls}>Fix problem</Link>;
+  if (status === 'wanted' && entry) {
+    return canDo(me, 'admin')
+      ? <button className={cls} disabled={busy} onClick={() => run(async () => { await api(`/works/${entry.id}/search`, { method: 'POST' }); return `Searching for ${item.title}. Results show up in Activity.`; })}><Icon.search /> Search now</button>
+      : <span className={`${cls} pill-static`}>Downloading soon</span>;
   }
+  if (status === 'pending') return <span className={`${cls} pill-static`}>Waiting for approval</span>;
+  if (!item.tmdbId) return null;
+  return canDo(me, 'admin')
+    ? <button className={cls} onClick={add} disabled={busy} aria-busy={busy}><Icon.plus /> {busy ? 'Adding…' : 'Add to library'}</button>
+    : <button className={cls} onClick={ask} disabled={busy} aria-busy={busy}><Icon.plus /> {busy ? 'Asking…' : canDo(me, 'auto_approve') ? 'Add to library' : 'Ask for this'}</button>;
 }
 
 export const detailLink = (item: Item) =>
-  item.type === 'music' ? { to: '/music' as const } : { to: '/title/$id' as const, params: { id: item.id } };
+  item.tmdbId && item.type !== 'music' ? { to: '/title/$id' as const, params: { id: item.id } }
+    : item.workId ? { to: '/work/$id' as const, params: { id: item.workId } }
+    : { to: '/music' as const };
 
 // ---------- Cards ----------
 export function PosterCard({ item }: { item: Item }) {

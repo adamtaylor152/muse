@@ -1,0 +1,517 @@
+// Settings: every connection is set up once and shared by movies, TV and music.
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { api, useApi } from './api.ts';
+import { signOut, useMe } from './auth.tsx';
+import { reloadLibrary, toast } from './library.ts';
+import { Import } from './import.tsx';
+import { QualityTargets } from './quality.tsx';
+
+const SECTIONS = [
+  ['folders', 'Library folders'], ['servers', 'Plex and Jellyfin'], ['indexers', 'Indexers'], ['clients', 'Download clients'],
+  ['quality', 'Quality'], ['files', 'Naming and files'], ['notifications', 'Notifications'], ['people', 'People'],
+  ['signin', 'Sign-in'], ['cleanup', 'Clean-up and backup'], ['import', 'Move from Sonarr, Radarr, Lidarr or Seerr'], ['account', 'Your account'],
+] as const;
+type SectionId = (typeof SECTIONS)[number][0];
+
+export function Settings() {
+  const fromHash = () => (location.hash.split('?s=')[1] as SectionId) || 'folders';
+  const [section, setSection] = useState<SectionId>(fromHash);
+  useEffect(() => {
+    const on = () => setSection(fromHash());
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+  const go = (s: SectionId) => {
+    setSection(s);
+    history.replaceState(null, '', `#/settings?s=${s}`);
+  };
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, import: Import, account: Account }[section];
+  return (
+    <div className="page settings">
+      <h1 className="page-title">Settings</h1>
+      <div className="settings-grid">
+        <nav aria-label="Settings sections" className="settings-nav">
+          {SECTIONS.map(([id, label]) => <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>{label}</button>)}
+        </nav>
+        <div className="settings-body"><Body /></div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Small building blocks ----------
+export function Panel({ title, lede, children }: { title: string; lede?: string; children: ReactNode }) {
+  return (
+    <section className="panel">
+      <h2>{title}</h2>
+      {lede && <p className="muted">{lede}</p>}
+      {children}
+    </section>
+  );
+}
+
+export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox'; options?: [string, string][]; placeholder?: string; required?: boolean; hint?: string };
+
+/** A form from a field list. Values are strings (checkbox: 'true'/''), shaped by onSubmit. */
+export function Form({ fields, submit, onSubmit, initial = {} }: { fields: Field[]; submit: string; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string> }) {
+  const [v, setV] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? (f.type === 'select' ? f.options![0]![0] : '')])));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const send = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(undefined);
+    try {
+      await onSubmit(v);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form className="form" onSubmit={send}>
+      {fields.map((f) => (
+        <label key={f.name} className={f.type === 'checkbox' ? 'switch' : 'field'}>
+          {f.type === 'checkbox' ? (
+            <><input type="checkbox" checked={v[f.name] === 'true'} onChange={(e) => setV({ ...v, [f.name]: e.target.checked ? 'true' : '' })} /> <span>{f.label}</span></>
+          ) : (
+            <>
+              {f.label}
+              {f.type === 'select'
+                ? <select value={v[f.name]} onChange={(e) => setV({ ...v, [f.name]: e.target.value })}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+                : <input type={f.type ?? 'text'} required={f.required} placeholder={f.placeholder} value={v[f.name]} onChange={(e) => setV({ ...v, [f.name]: e.target.value })} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />}
+              {f.hint && <small className="muted">{f.hint}</small>}
+            </>
+          )}
+        </label>
+      ))}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <button className="pill pill-white" disabled={busy}>{busy ? 'Checking…' : submit}</button>
+    </form>
+  );
+}
+
+const del = async (path: string, what: string, reload: () => void) => {
+  if (!confirm(`Remove ${what}?`)) return;
+  try { await api(path, { method: 'DELETE' }); reload(); } catch (e) { toast((e as Error).message); }
+};
+const clean = (v: Record<string, string | undefined>) => Object.fromEntries(Object.entries(v).filter(([, x]) => x));
+
+// ---------- Library folders ----------
+function Folders() {
+  const { data, reload } = useApi<{ id: string; path: string; kind: string; works: number }[]>('/root-folders', ['activity']);
+  const [adding, setAdding] = useState(false);
+  return (
+    <Panel title="Library folders" lede="Where your movies, shows and music live. MUSE reads what’s there, watches for changes and never deletes your files.">
+      <ul className="rows">
+        {data?.map((r) => (
+          <li key={r.id} className="row">
+            <div className="row-main"><span className="row-title">{r.path}</span><small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small></div>
+            <div className="row-actions">
+              <button className="pill pill-glass" onClick={async () => { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }}>Scan now</button>
+              <button className="pill pill-glass" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
+            </div>
+          </li>
+        ))}
+        {data && !data.length && <li className="empty">No folders yet. Add the folder that holds your movies to begin.</li>}
+      </ul>
+      {adding ? (
+        <Form submit="Add folder" fields={[{ name: 'path', label: 'Folder', placeholder: '/media/movies', required: true }, { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] }]}
+          onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); reload(); void reloadLibrary(); }} />
+      ) : <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a folder</button>}
+    </Panel>
+  );
+}
+
+// ---------- Media servers ----------
+type PlexServer = { name: string; connections: { uri: string; local: boolean }[] };
+function Servers() {
+  const { data, reload } = useApi<{ id: string; kind: string; name: string; settings: { url: string } }[]>('/media-servers');
+  const { data: hook } = useApi<{ path: string }>('/webhooks/url');
+  const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
+  const [jelly, setJelly] = useState(false);
+  const signInPlex = async () => {
+    const pin = await api<{ id: number; authUrl: string }>('/plex/pin', { method: 'POST' });
+    const w = window.open(pin.authUrl, 'plex', 'width=600,height=700');
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const r = await api<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>(`/plex/pin/${pin.id}`);
+      if (r.done) { w?.close(); setPlex({ user: r.user!.username, servers: r.servers! }); return; }
+    }
+    toast('Plex sign-in timed out. Try again.');
+  };
+  const addPlex = async (s: PlexServer, uri: string) => {
+    try {
+      await api('/media-servers', { json: { kind: 'plex', name: s.name, settings: { url: uri } } });
+      toast(`Connected ${s.name}. MUSE is reading what’s already there.`);
+      setPlex(undefined);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <Panel title="Plex and Jellyfin" lede="MUSE tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
+      <ul className="rows">
+        {data?.map((s) => (
+          <li key={s.id} className="row">
+            <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
+            <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
+          </li>
+        ))}
+      </ul>
+      {data && data.length > 0 && (
+        <div className="toolbar">
+          <button className="pill pill-glass" onClick={async () => { await api('/media-servers/sync', { json: { importMissing: true } }); toast('Adding titles from your media server to the library.'); }}>Add everything from my media server</button>
+        </div>
+      )}
+      {plex ? (
+        <div className="choice">
+          <p>Signed in to Plex as {plex.user}. Pick the server and address MUSE should use:</p>
+          {plex.servers.map((s) => s.connections.map((c) => (
+            <button key={c.uri} className="pill pill-glass" onClick={() => addPlex(s, c.uri)}>{s.name}: {c.local ? 'on your network' : 'remote'} ({new URL(c.uri).host})</button>
+          )))}
+        </div>
+      ) : (
+        <div className="toolbar">
+          <button className="pill pill-white" onClick={signInPlex}>Connect Plex</button>
+          <button className="pill pill-glass" onClick={() => setJelly(!jelly)}>Connect Jellyfin or Emby</button>
+        </div>
+      )}
+      {jelly && (
+        <Form submit="Connect" fields={[
+          { name: 'kind', label: 'Server', type: 'select', options: [['jellyfin', 'Jellyfin'], ['emby', 'Emby']] },
+          { name: 'name', label: 'Name', placeholder: 'Living room', required: true },
+          { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:8096', required: true },
+          { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Dashboard → API Keys in Jellyfin.' },
+        ]} onSubmit={async (v) => { await api('/media-servers', { json: { kind: v.kind, name: v.name, settings: { url: v.url, apiKey: v.apiKey } } }); setJelly(false); reload(); }} />
+      )}
+      {hook && (
+        <div className="callout">
+          <strong>Instant updates</strong>
+          <p className="muted">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so MUSE hears about plays straight away:</p>
+          <code className="copy" onClick={() => { void navigator.clipboard.writeText(location.origin + hook.path); toast('Copied.'); }}>{location.origin}{hook.path}</code>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+// ---------- Indexers and download clients ----------
+type Integration = { id: string; name: string; implementation: string; settings: { url: string }; enabled: boolean; lastError?: string | null; latencyMs?: number | null; failures?: number; disabledUntil?: string | null; category?: string };
+
+function IntegrationList({ base, rows, reload, label }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string }) {
+  const test = async (r: Integration) => {
+    const res = await api<{ ok: boolean; error?: string }>(`${base}/${r.id}/test`, { method: 'POST' });
+    toast(res.ok ? `${r.name} is working.` : `${r.name}: ${res.error}`);
+    reload();
+  };
+  const toggle = async (r: Integration) => {
+    await api(`${base}/${r.id}`, { method: 'PATCH', json: { enabled: !r.enabled } }).catch((e: Error) => toast(e.message));
+    reload();
+  };
+  return (
+    <ul className="rows">
+      {rows?.map((r) => (
+        <li key={r.id} className="row">
+          <div className="row-main">
+            <span className="row-title">{r.name}{!r.enabled && <small className="muted"> (paused)</small>}</span>
+            <small className="muted">{label(r)}</small>
+            {r.disabledUntil && new Date(r.disabledUntil) > new Date() ? <small className="s-problem">Not responding, retrying {new Date(r.disabledUntil).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}{r.lastError ? `: ${r.lastError}` : ''}</small> : r.latencyMs ? <small className="s-available">Answering in {r.latencyMs} ms</small> : null}
+          </div>
+          <div className="row-actions">
+            <button className="pill pill-glass" onClick={() => test(r)}>Test</button>
+            <button className="pill pill-glass" onClick={() => toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
+            <button className="pill pill-glass" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
+          </div>
+        </li>
+      ))}
+      {rows && !rows.length && <li className="empty">None yet.</li>}
+    </ul>
+  );
+}
+
+function Indexers() {
+  const { data, reload } = useApi<Integration[]>('/indexers');
+  const [mode, setMode] = useState<'prowlarr' | 'manual'>();
+  return (
+    <Panel title="Indexers" lede="The sites MUSE searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically.">
+      <IntegrationList base="/indexers" rows={data} reload={reload} label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`} />
+      <div className="toolbar">
+        <button className="pill pill-white" onClick={() => setMode('prowlarr')}>Bring them in from Prowlarr</button>
+        <button className="pill pill-glass" onClick={() => setMode('manual')}>Add one by hand</button>
+      </div>
+      {mode === 'prowlarr' && (
+        <Form submit="Bring in indexers" fields={[{ name: 'url', label: 'Prowlarr address', type: 'url', placeholder: 'http://192.168.1.10:9696', required: true }, { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Settings → General in Prowlarr.' }]}
+          onSubmit={async (v) => { const r = await api<{ added: number; total: number }>('/indexers/prowlarr', { json: v }); toast(`Added ${r.added} of ${r.total} indexers.`); setMode(undefined); reload(); }} />
+      )}
+      {mode === 'manual' && (
+        <Form submit="Test and add" fields={[
+          { name: 'implementation', label: 'Type', type: 'select', options: [['torznab', 'Torznab (torrents)'], ['newznab', 'Newznab (Usenet)']] },
+          { name: 'name', label: 'Name', required: true },
+          { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'https://indexer.example/api' },
+          { name: 'apiKey', label: 'API key', type: 'password' },
+        ]} onSubmit={async (v) => { await api('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } }); setMode(undefined); reload(); }} />
+      )}
+    </Panel>
+  );
+}
+
+const CLIENTS: [string, string, 'user' | 'key' | 'password'][] = [
+  ['qbittorrent', 'qBittorrent', 'user'], ['transmission', 'Transmission', 'user'], ['deluge', 'Deluge', 'password'], ['rtorrent', 'rTorrent', 'user'],
+  ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'],
+];
+function Clients() {
+  const { data, reload } = useApi<Integration[]>('/download-clients');
+  const [impl, setImpl] = useState<string>();
+  const auth = CLIENTS.find((c) => c[0] === impl)?.[2];
+  return (
+    <Panel title="Download clients" lede="Where downloads happen. MUSE sends torrents and NZBs to the matching client and imports them when they finish.">
+      <IntegrationList base="/download-clients" rows={data} reload={reload} label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`} />
+      <div className="chips" role="group" aria-label="Add a download client">
+        {CLIENTS.map(([id, name]) => <button key={id} aria-pressed={impl === id} onClick={() => setImpl(impl === id ? undefined : id)}>{name}</button>)}
+      </div>
+      {impl && (
+        <Form key={impl} submit="Test and add" initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }} fields={[
+          { name: 'name', label: 'Name', required: true },
+          { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'http://192.168.1.10:8080' },
+          ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
+          ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
+          { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps MUSE’s downloads apart from everything else.' },
+        ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
+      )}
+    </Panel>
+  );
+}
+
+// ---------- Naming and files ----------
+const NAMING: [string, string][] = [['movieFolder', 'Movie folder'], ['movieFile', 'Movie file'], ['seriesFolder', 'Show folder'], ['seasonFolder', 'Season folder'], ['episodeFile', 'Episode file']];
+function Files() {
+  const { data, reload } = useApi<{ naming: Record<string, string>; hardlinkOnly: boolean }>('/settings/media');
+  if (!data) return null;
+  return (
+    <Panel title="Naming and files" lede="How MUSE names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
+      <Form submit="Save" initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '' }}
+        fields={[...NAMING.map(([name, label]) => ({ name, label })), { name: 'hardlinkOnly', label: 'Only hardlink, never copy (keeps seeding without using extra space)', type: 'checkbox' }]}
+        onSubmit={async (v) => { const { hardlinkOnly, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true' } }); toast('Saved.'); reload(); }} />
+    </Panel>
+  );
+}
+
+// ---------- Notifications ----------
+const CHANNELS: Record<string, { label: string; fields: Field[] }> = {
+  discord: { label: 'Discord', fields: [{ name: 'webhookUrl', label: 'Webhook URL', type: 'url', required: true }] },
+  ntfy: { label: 'ntfy', fields: [{ name: 'serverUrl', label: 'Server', type: 'url', placeholder: 'https://ntfy.sh' }, { name: 'topic', label: 'Topic', required: true }, { name: 'token', label: 'Access token', type: 'password' }] },
+  telegram: { label: 'Telegram', fields: [{ name: 'botToken', label: 'Bot token', type: 'password', required: true }, { name: 'chatId', label: 'Chat ID', required: true }] },
+  pushover: { label: 'Pushover', fields: [{ name: 'appToken', label: 'App token', type: 'password', required: true }, { name: 'userKey', label: 'User key', required: true }] },
+  email: { label: 'Email', fields: [{ name: 'host', label: 'SMTP server', required: true }, { name: 'port', label: 'Port', type: 'number', placeholder: '587' }, { name: 'username', label: 'Username' }, { name: 'password', label: 'Password', type: 'password' }, { name: 'from', label: 'From', required: true }, { name: 'to', label: 'To (comma separated)', required: true }] },
+  webhook: { label: 'Webhook', fields: [{ name: 'url', label: 'URL', type: 'url', required: true }] },
+  apprise: { label: 'Apprise', fields: [{ name: 'serverUrl', label: 'Apprise server', type: 'url', required: true }, { name: 'urls', label: 'Notification URLs' }] },
+};
+const EVENT_LABEL: Record<string, string> = { grabbed: 'Download started', imported: 'Ready to watch', upgraded: 'Upgraded to better quality', failed: 'Download failed', 'request.created': 'New request', 'request.approved': 'Request approved', 'request.declined': 'Request declined', 'request.available': 'Request ready to watch', 'issue.created': 'Problem reported', 'issue.resolved': 'Problem fixed', health: 'Something needs attention' };
+
+function Notifications() {
+  const { data, reload } = useApi<{ id: string; name: string; kind: string; eventTypes: string[] }[]>('/notifications');
+  const [kind, setKind] = useState<string>();
+  const [events, setEvents] = useState<string[]>(['imported', 'failed', 'request.created', 'health']);
+  const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
+  return (
+    <Panel title="Notifications" lede="Tell people when something is ready, failed or needs a decision. MUSE sends a test message before saving.">
+      <ul className="rows">
+        {data?.map((c) => (
+          <li key={c.id} className="row">
+            <div className="row-main"><span className="row-title">{c.name}</span><small className="muted">{CHANNELS[c.kind]?.label ?? c.kind}: {c.eventTypes.map((e) => EVENT_LABEL[e] ?? e).join(', ')}</small></div>
+            <button className="pill pill-glass" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
+          </li>
+        ))}
+      </ul>
+      <BrowserPush onDone={reload} />
+      <div className="chips" role="group" aria-label="Add a channel">
+        {Object.entries(CHANNELS).map(([id, c]) => <button key={id} aria-pressed={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
+      </div>
+      {kind && (
+        <>
+          <fieldset className="checks">
+            <legend>Send a message when</legend>
+            {Object.entries(EVENT_LABEL).map(([e, l]) => (
+              <label key={e} className="switch"><input type="checkbox" checked={events.includes(e)} onChange={(x) => setEvents(x.target.checked ? [...events, e] : events.filter((y) => y !== e))} /> <span>{l}</span></label>
+            ))}
+          </fieldset>
+          <Form key={kind} submit="Send test and save" initial={{ name: CHANNELS[kind]!.label }} fields={[{ name: 'name', label: 'Name', required: true }, ...CHANNELS[kind]!.fields]}
+            onSubmit={async ({ name, ...v }) => { await api('/notifications', { json: { name, config: toConfig(v), eventTypes: events } }); toast('Test sent and saved.'); setKind(undefined); reload(); }} />
+        </>
+      )}
+    </Panel>
+  );
+}
+
+/** Web push for this browser: service worker + VAPID key from the server. */
+export function BrowserPush({ onDone }: { onDone?: () => void }) {
+  const supported = 'serviceWorker' in navigator && 'PushManager' in window;
+  const [state, setState] = useState<'idle' | 'busy' | 'on'>('idle');
+  if (!supported) return <p className="muted">This browser can’t show notifications from MUSE. On iPhone, add MUSE to your Home Screen first.</p>;
+  const turnOn = async () => {
+    setState('busy');
+    try {
+      if ((await Notification.requestPermission()) !== 'granted') throw new Error('Notifications are blocked for this site. Allow them in your browser’s site settings.');
+      const reg = await navigator.serviceWorker.register('sw.js');
+      await navigator.serviceWorker.ready;
+      const { publicKey } = await api<{ publicKey: string }>('/push/key');
+      const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+      const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }));
+      await api('/push/subscribe', { json: { subscription: sub.toJSON() } });
+      setState('on');
+      toast('Notifications are on for this browser.');
+      onDone?.();
+    } catch (e) {
+      setState('idle');
+      toast((e as Error).message);
+    }
+  };
+  return state === 'on' ? <p className="s-available">Notifications are on for this browser.</p>
+    : <button className="pill pill-glass" disabled={state === 'busy'} onClick={turnOn}>Turn on notifications in this browser</button>;
+}
+
+// ---------- People ----------
+const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
+type UserRow = { id: string; username: string; email: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plex: boolean; jellyfin: boolean; sso: boolean; requests: number };
+
+function People() {
+  const { data, reload } = useApi<UserRow[]>('/users');
+  const me = useMe();
+  const [adding, setAdding] = useState(false);
+  const patch = async (u: UserRow, body: object) => {
+    await api(`/users/${u.id}`, { method: 'PATCH', json: body }).catch((e: Error) => toast(e.message));
+    reload();
+  };
+  return (
+    <Panel title="People" lede="Everyone who can use MUSE. People you share Plex with can sign in with Plex and appear here automatically.">
+      <ul className="rows">
+        {data?.map((u) => (
+          <li key={u.id} className="row row-wrap">
+            <div className="row-main">
+              <span className="row-title">{u.username}{u.id === me?.id && <small className="muted"> (you)</small>}</span>
+              <small className="muted">{[u.email, u.plex && 'Plex', u.jellyfin && 'Jellyfin', u.sso && 'Single sign-on', `${u.requests} requests`].filter(Boolean).join(', ')}</small>
+              <div className="checks inline">
+                {ROLES.map(([r, l]) => (
+                  <label key={r} className="switch small"><input type="checkbox" checked={u.roles.includes(r)} disabled={u.id === me?.id && r === 'admin'} onChange={(e) => patch(u, { roles: e.target.checked ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} /> <span>{l}</span></label>
+                ))}
+              </div>
+              <div className="inline-form">
+                <label className="select-label">Highest rating
+                  <select value={u.ratingCap ?? ''} onChange={(e) => patch(u, { ratingCap: e.target.value || null })}>
+                    <option value="">No limit</option>
+                    {['G', 'PG', 'PG-13', 'R', 'TV-Y7', 'TV-PG', 'TV-14'].map((r) => <option key={r}>{r}</option>)}
+                  </select>
+                </label>
+                <label className="select-label">Movies per week
+                  <input type="number" min={0} style={{ width: 70 }} defaultValue={u.quota.movie?.limit ?? ''} onBlur={(e) => patch(u, { quota: { ...u.quota, movie: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
+                </label>
+                <label className="select-label">Seasons per week
+                  <input type="number" min={0} style={{ width: 70 }} defaultValue={u.quota.tv?.limit ?? ''} onBlur={(e) => patch(u, { quota: { ...u.quota, tv: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
+                </label>
+              </div>
+            </div>
+            {u.id !== me?.id && <button className="pill pill-glass" onClick={() => del(`/users/${u.id}`, u.username, reload)}>Remove</button>}
+          </li>
+        ))}
+      </ul>
+      {adding ? (
+        <Form submit="Add person" fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex.' }]}
+          onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
+      ) : <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a person</button>}
+    </Panel>
+  );
+}
+
+// ---------- Sign-in ----------
+function SignInSettings() {
+  const { data, reload } = useApi<{ publicUrl: string; oidc: { issuer: string; clientId: string; clientSecret?: { set: boolean }; buttonLabel?: string; autoCreate?: boolean } | null }>('/settings/auth');
+  if (!data) return null;
+  return (
+    <Panel title="Sign-in" lede="Local accounts and Plex always work. Add single sign-on (Authentik, Authelia, Keycloak, Google…) with OpenID Connect.">
+      <Form submit="Save" initial={{ publicUrl: data.publicUrl, issuer: data.oidc?.issuer ?? '', clientId: data.oidc?.clientId ?? '', autoCreate: data.oidc?.autoCreate ? 'true' : '' }} fields={[
+        { name: 'publicUrl', label: 'MUSE’s address', type: 'url', placeholder: 'https://muse.example.com', hint: 'Used for sign-in redirects and links in notifications.' },
+        { name: 'issuer', label: 'OpenID issuer', type: 'url', placeholder: 'https://auth.example.com/application/o/muse/' },
+        { name: 'clientId', label: 'Client ID' },
+        { name: 'clientSecret', label: 'Client secret', type: 'password', placeholder: data.oidc?.clientSecret?.set ? 'Saved (leave empty to keep)' : '' },
+        { name: 'autoCreate', label: 'Create an account the first time someone signs in', type: 'checkbox' },
+      ]} onSubmit={async (v) => {
+        await api('/settings/auth', { method: 'PUT', json: { publicUrl: v.publicUrl, oidc: v.issuer ? { issuer: v.issuer, clientId: v.clientId, clientSecret: v.clientSecret || undefined, autoCreate: v.autoCreate === 'true' } : null } });
+        toast('Saved.');
+        reload();
+      }} />
+      {data.publicUrl && <p className="muted">Redirect URL for your identity provider: <code>{data.publicUrl}/api/auth/oidc/callback</code></p>}
+    </Panel>
+  );
+}
+
+// ---------- Clean-up and backup ----------
+function Cleanup() {
+  const { data, reload } = useApi<{ keepDaysAfterWatched: number }>('/settings/retention');
+  if (!data) return null;
+  return (
+    <>
+      <Panel title="Clean-up" lede="Suggest removing titles everyone has watched. Nothing is deleted without you confirming it in Needs attention.">
+        <Form submit="Save" initial={{ keepDaysAfterWatched: String(data.keepDaysAfterWatched || '') }} fields={[{ name: 'keepDaysAfterWatched', label: 'Suggest removal this many days after everyone has watched', type: 'number', placeholder: 'Off', hint: 'Leave empty to turn this off. Titles someone requested are kept until they watch them.' }]}
+          onSubmit={async (v) => { await api('/settings/retention', { method: 'PUT', json: { keepDaysAfterWatched: Number(v.keepDaysAfterWatched) || 0 } }); toast('Saved.'); reload(); }} />
+      </Panel>
+      <Backup />
+    </>
+  );
+}
+
+function Backup() {
+  const { data, reload } = useApi<{ dir: string; keep: number }>('/settings/backup');
+  const [busy, setBusy] = useState(false);
+  const restore = async (file: File) => {
+    if (!confirm(`Replace everything MUSE knows with the backup “${file.name}”? MUSE saves a copy of the current state first, so this can be reversed.`)) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/backup/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
+      const r = (await res.json()) as { error?: string; safetyBackup?: string };
+      if (!res.ok) throw new Error(r.error);
+      toast(`Restored. The previous state was saved to ${r.safetyBackup}.`);
+      setTimeout(() => location.reload(), 1500);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!data) return null;
+  return (
+    <Panel title="Backup" lede="Everything MUSE knows (library, history, settings and people) in one file. Your media files aren’t included.">
+      <div className="toolbar">
+        <a className="pill pill-glass" href="/api/backup" download>Download backup</a>
+        <label className="pill pill-glass file-pick">
+          {busy ? 'Restoring…' : 'Restore from a file'}
+          <input type="file" accept=".dump" disabled={busy} onChange={(e) => e.target.files?.[0] && restore(e.target.files[0])} />
+        </label>
+      </div>
+      <Form submit="Save" initial={{ dir: data.dir, keep: String(data.keep) }} fields={[
+        { name: 'dir', label: 'Back up every day to this folder', placeholder: '/backups/muse', hint: 'Leave empty to turn daily backups off.' },
+        { name: 'keep', label: 'Keep this many', type: 'number' },
+      ]} onSubmit={async (v) => { await api('/settings/backup', { method: 'PUT', json: { dir: v.dir, keep: Number(v.keep) || 7 } }); toast('Saved.'); reload(); }} />
+    </Panel>
+  );
+}
+
+// ---------- Account ----------
+function Account() {
+  const me = useMe();
+  const [key, setKey] = useState<string>();
+  return (
+    <Panel title="Your account" lede={me ? `Signed in as ${me.username}.` : 'No accounts yet: MUSE is open to anyone on your network until you create one.'}>
+      <BrowserPush />
+      {me && (
+        <div className="toolbar">
+          <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
+          <button className="pill pill-glass" onClick={() => void signOut()}>Sign out</button>
+        </div>
+      )}
+      {key && <p className="callout">Your new API key (shown once, send it as the X-Api-Key header): <code className="copy">{key}</code></p>}
+    </Panel>
+  );
+}

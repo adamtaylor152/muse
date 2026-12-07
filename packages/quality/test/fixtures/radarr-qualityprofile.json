@@ -1,0 +1,298 @@
+{
+ "id": 7,
+ "name": "UHD Bluray + WEB",
+ "upgradeAllowed": true,
+ "cutoff": 19,
+ "items": [
+  {
+   "quality": {
+    "id": 0,
+    "name": "Unknown",
+    "source": "unknown",
+    "resolution": 0,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 24,
+    "name": "WORKPRINT",
+    "source": "workprint",
+    "resolution": 0,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 25,
+    "name": "CAM",
+    "source": "cam",
+    "resolution": 0,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 26,
+    "name": "TELESYNC",
+    "source": "telesync",
+    "resolution": 0,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 27,
+    "name": "TELECINE",
+    "source": "telecine",
+    "resolution": 0,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 29,
+    "name": "REGIONAL",
+    "source": "dvd",
+    "resolution": 480,
+    "modifier": "regional"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 28,
+    "name": "DVDSCR",
+    "source": "dvd",
+    "resolution": 480,
+    "modifier": "screener"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 1,
+    "name": "SDTV",
+    "source": "tv",
+    "resolution": 480,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 2,
+    "name": "DVD",
+    "source": "dvd",
+    "resolution": 0,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 23,
+    "name": "DVD-R",
+    "source": "dvd",
+    "resolution": 480,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 20,
+    "name": "Bluray-480p",
+    "source": "bluray",
+    "resolution": 480,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 21,
+    "name": "Bluray-576p",
+    "source": "bluray",
+    "resolution": 576,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 7,
+    "name": "Bluray-1080p",
+    "source": "bluray",
+    "resolution": 1080,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 30,
+    "name": "Remux-1080p",
+    "source": "bluray",
+    "resolution": 1080,
+    "modifier": "remux"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "id": 1001,
+   "name": "WEB 2160p",
+   "items": [
+    {
+     "quality": {
+      "id": 17,
+      "name": "WEBRip-2160p",
+      "source": "webrip",
+      "resolution": 2160,
+      "modifier": "none"
+     },
+     "items": [],
+     "allowed": true
+    },
+    {
+     "quality": {
+      "id": 18,
+      "name": "WEBDL-2160p",
+      "source": "webdl",
+      "resolution": 2160,
+      "modifier": "none"
+     },
+     "items": [],
+     "allowed": true
+    }
+   ],
+   "allowed": true
+  },
+  {
+   "quality": {
+    "id": 19,
+    "name": "Bluray-2160p",
+    "source": "bluray",
+    "resolution": 2160,
+    "modifier": "none"
+   },
+   "items": [],
+   "allowed": true
+  },
+  {
+   "quality": {
+    "id": 31,
+    "name": "Remux-2160p",
+    "source": "bluray",
+    "resolution": 2160,
+    "modifier": "remux"
+   },
+   "items": [],
+   "allowed": false
+  },
+  {
+   "quality": {
+    "id": 22,
+    "name": "BR-DISK",
+    "source": "bluray",
+    "resolution": 1080,
+    "modifier": "brdisk"
+   },
+   "items": [],
+   "allowed": false
+  }
+ ],
+ "minFormatScore": 5000,
+ "cutoffFormatScore": 10000,
+ "minUpgradeFormatScore": 1,
+ "formatItems": [
+  {
+   "format": 101,
+   "name": "DV",
+   "score": 1500
+  },
+  {
+   "format": 102,
+   "name": "HDR10+",
+   "score": 600
+  },
+  {
+   "format": 103,
+   "name": "HDR",
+   "score": 500
+  },
+  {
+   "format": 104,
+   "name": "DV without HDR fallback",
+   "score": -10000
+  },
+  {
+   "format": 105,
+   "name": "TrueHD Atmos",
+   "score": 300
+  },
+  {
+   "format": 106,
+   "name": "Remux",
+   "score": -10000
+  },
+  {
+   "format": 107,
+   "name": "BR-DISK",
+   "score": -10000
+  },
+  {
+   "format": 108,
+   "name": "DSNP",
+   "score": 30
+  },
+  {
+   "format": 109,
+   "name": "IMAX",
+   "score": 800
+  },
+  {
+   "format": 110,
+   "name": "Freeleech",
+   "score": 10
+  },
+  {
+   "format": 111,
+   "name": "Internal",
+   "score": 20
+  },
+  {
+   "format": 112,
+   "name": "Trusted UHD groups",
+   "score": 2500
+  },
+  {
+   "format": 113,
+   "name": "WEB-DL",
+   "score": 25
+  }
+ ],
+ "language": {
+  "id": -2,
+  "name": "Original"
+ }
+}

@@ -1,0 +1,258 @@
+// Activity, Needs attention, Downloads (queue) and Calendar: the live views of what MUSE is doing.
+import { Link } from '@tanstack/react-router';
+import { useState } from 'react';
+import { ago, api, bytes, useApi } from './api.ts';
+import { useMe } from './auth.tsx';
+import { toast } from './library.ts';
+import { Identify } from './work.tsx';
+
+const IMG = 'https://image.tmdb.org/t/p';
+
+// ---------- Activity ----------
+type ActivityRow = { id: string; at: string; kind: string; workId: string | null; title: string | null; message: string; data: { top?: { title: string; verdict?: string; accepted?: boolean }[] } | null; undoable: boolean };
+
+export function Activity() {
+  const { data, reload } = useApi<ActivityRow[]>('/activity?limit=100', ['activity']);
+  const [open, setOpen] = useState<string>();
+  const undo = async (a: ActivityRow) => {
+    try {
+      await api(`/activity/${a.id}/undo`, { method: 'POST' });
+      toast('Undone.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <div className="page">
+      <h1 className="page-title">Activity</h1>
+      <p className="lede">Every search, download and import, with the reason each release was picked or skipped. Anything that moved files can be undone.</p>
+      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing has happened yet. Add a title or connect a library folder to get started.</p> : (
+        <ol className="timeline">
+          {data.map((a) => (
+            <li key={a.id}>
+              <time dateTime={a.at}>{ago(a.at)}</time>
+              <div className="timeline-body">
+                <p>{a.message}</p>
+                {a.data?.top?.length ? (
+                  <button className="link-btn" aria-expanded={open === a.id} onClick={() => setOpen(open === a.id ? undefined : a.id)}>
+                    {open === a.id ? 'Hide releases' : `Why this release (${a.data.top.length} checked)`}
+                  </button>
+                ) : null}
+                {open === a.id && (
+                  <ul className="verdicts">
+                    {a.data!.top!.map((t) => <li key={t.title} className={t.accepted ? 'ok' : 'no'}><span>{t.title}</span><small className="muted">{t.verdict}</small></li>)}
+                  </ul>
+                )}
+              </div>
+              {a.undoable && <button className="pill pill-glass" onClick={() => undo(a)}>Undo</button>}
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+// ---------- Needs attention ----------
+export type AttentionRow = { id: string; kind: string; tone: 'problem' | 'info'; title: string; detail: string | null; actions: { label: string; action: string }[]; workId: string | null };
+
+export function Attention() {
+  const { data, reload } = useApi<AttentionRow[]>('/attention', ['attention']);
+  const act = async (a: AttentionRow, i: number) => {
+    try {
+      const r = await api<{ message: string }>(`/attention/${a.id}/actions/${i}`, { method: 'POST' });
+      toast(r.message);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <div className="page">
+      <h1 className="page-title">Needs attention</h1>
+      <p className="lede">Things MUSE couldn’t settle on its own. Your files are never deleted to fix these.</p>
+      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">All clear. Nothing needs you right now.</p> : (
+        <ul className="issues">
+          {data.map((a) => (
+            <li key={a.id} className={`issue issue-${a.tone}`}>
+              <div>
+                <h2>{a.title}</h2>
+                {a.detail && <p className="muted">{a.detail}</p>}
+              </div>
+              <div className="issue-actions">
+                {a.actions.map((x, i) => <button key={x.label} className={i === 0 ? 'pill pill-white' : 'pill pill-glass'} onClick={() => act(a, i)}>{x.label}</button>)}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <LibraryHealth />
+    </div>
+  );
+}
+
+type Health = {
+  unidentified: { id: string; title: string; year: number | null; kind: string; path: string | null }[];
+  unmappedFiles: { id: string; path: string; workId: string; title: string }[];
+  orphanedEpisodes: { id: string; title: string | null; numbering: { aired?: { season: number; episode: number } }; workId: string; workTitle: string }[];
+  missingFolders: { id: string; title: string; path: string }[];
+};
+
+function LibraryHealth() {
+  const { data } = useApi<Health>('/library/health', ['activity']);
+  if (!data) return null;
+  const total = data.unidentified.length + data.unmappedFiles.length + data.orphanedEpisodes.length + data.missingFolders.length;
+  const byWork = [...Map.groupBy(data.unmappedFiles, (f) => f.workId).values()];
+  return (
+    <section className="health" aria-labelledby="health-title">
+      <h2 id="health-title">Library health</h2>
+      {!total ? <p className="muted">Every title is identified and every file is matched.</p> : (
+        <div className="health-grid">
+          {data.unidentified.length > 0 && (
+            <div className="panel">
+              <h3>Not identified ({data.unidentified.length})</h3>
+              <p className="muted">MUSE can’t fetch details or find episodes for these until they’re matched.</p>
+              {data.unidentified.map((w) => (
+                <div key={w.id} className="health-item">
+                  <Link to="/work/$id" params={{ id: w.id }} className="row-title">{w.title}{w.year ? ` (${w.year})` : ''}</Link>
+                  {w.path && <small className="muted">{w.path}</small>}
+                  {(w.kind === 'movie' || w.kind === 'series') && <Identify workId={w.id} title={w.title} kind={w.kind} />}
+                </div>
+              ))}
+            </div>
+          )}
+          {byWork.length > 0 && (
+            <div className="panel">
+              <h3>Files not matched to an episode ({data.unmappedFiles.length})</h3>
+              {byWork.map((files) => (
+                <div key={files[0]!.workId} className="health-item">
+                  <Link to="/work/$id" params={{ id: files[0]!.workId }} className="row-title">{files[0]!.title}: match {files.length} {files.length === 1 ? 'file' : 'files'}</Link>
+                  {files.slice(0, 3).map((f) => <small key={f.id} className="muted">{f.path.split('/').pop()}</small>)}
+                </div>
+              ))}
+            </div>
+          )}
+          {data.orphanedEpisodes.length > 0 && (
+            <div className="panel">
+              <h3>Episodes removed upstream ({data.orphanedEpisodes.length})</h3>
+              <p className="muted">The metadata source dropped these, but you have the files. They stay; re-match a file if it now belongs to another episode.</p>
+              {data.orphanedEpisodes.map((u) => <Link key={u.id} to="/work/$id" params={{ id: u.workId }} className="health-item">{u.workTitle} {u.numbering.aired ? `S${u.numbering.aired.season} E${u.numbering.aired.episode}` : ''} {u.title ?? ''}</Link>)}
+            </div>
+          )}
+          {data.missingFolders.length > 0 && (
+            <div className="panel">
+              <h3>Folders MUSE can’t see ({data.missingFolders.length})</h3>
+              <p className="muted">A drive may be unplugged or a share disconnected. Nothing is removed while they’re missing.</p>
+              {data.missingFolders.map((w) => <div key={w.id} className="health-item"><span className="row-title">{w.title}</span><small className="muted">{w.path}</small></div>)}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---------- Downloads ----------
+export type QueueRow = { id: string; workId: string; title: string; release: string; status: string; error: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
+
+export const queueLabel = (q: QueueRow) =>
+  q.status === 'failed' ? `Failed: ${q.error ?? 'unknown error'}`
+    : q.status === 'imported' ? 'Imported'
+    : q.status === 'importing' ? 'Importing…'
+    : q.state === 'stalled' ? 'Stalled, waiting for peers'
+    : q.state === 'queued' || q.status === 'grabbed' ? 'Waiting to start'
+    : `${Math.round(q.progress * 100)}%${q.etaSeconds ? `, ${q.etaSeconds > 3600 ? `${Math.round(q.etaSeconds / 3600)} hr` : `${Math.max(1, Math.round(q.etaSeconds / 60))} min`} left` : ''}`;
+
+export function Queue() {
+  const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
+  const remove = async (q: QueueRow, blocklist: boolean) => {
+    if (!confirm(`Remove ${q.release} from downloads?${blocklist ? ' MUSE won’t pick this release again and will look for another.' : ''}`)) return;
+    try {
+      await api(`/queue/${q.id}?deleteData=true&blocklist=${blocklist}`, { method: 'DELETE' });
+      if (blocklist) await api(`/works/${q.workId}/search`, { method: 'POST' });
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <div className="page">
+      <h1 className="page-title">Downloads</h1>
+      <p className="lede">What MUSE is downloading right now. Progress updates live.</p>
+      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing downloading. MUSE checks your indexers every 15 minutes for wanted titles.</p> : (
+        <ul className="rows">
+          {data.map((q) => (
+            <li key={q.id} className="row">
+              <div className="row-main">
+                <Link to="/work/$id" params={{ id: q.workId }} className="row-title">{q.title}</Link>
+                <small className="muted row-sub">{q.release}{q.client ? `, via ${q.client}` : ''}{q.sizeBytes ? `, ${bytes(q.sizeBytes)}` : ''}</small>
+                <div className={q.status === 'failed' || q.state === 'stalled' ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${q.title} progress`} aria-valuenow={Math.round(q.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+                  <span style={{ width: `${q.progress * 100}%` }} />
+                </div>
+                <small className={q.status === 'failed' ? 's-problem' : 'muted'}>{queueLabel(q)}</small>
+              </div>
+              {['grabbed', 'downloading'].includes(q.status) && (
+                <div className="row-actions">
+                  <button className="pill pill-glass" onClick={() => remove(q, true)}>Try another release</button>
+                  <button className="pill pill-glass" onClick={() => remove(q, false)}>Cancel</button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ---------- Calendar ----------
+type CalRow = { id: string; workId: string; seriesTitle: string; title: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; monitored: boolean; hasFile: boolean; posterPath: string | null };
+
+export function Calendar() {
+  const me = useMe();
+  const [feed, setFeed] = useState<string>();
+  const subscribe = async () => {
+    if (!confirm('This makes a new personal key for the link and replaces any key you made before. Continue?')) return;
+    const { apiKey } = await api<{ apiKey: string }>('/me/api-key', { method: 'POST' });
+    setFeed(`${location.origin.replace(/^http/, 'webcal')}/api/calendar.ics?key=${apiKey}`);
+  };
+  const [offset, setOffset] = useState(0);
+  const from = new Date(Date.now() + offset * 7 * 86400000 - 86400000 * new Date().getDay());
+  const to = new Date(from.getTime() + 27 * 86400000);
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const { data } = useApi<CalRow[]>(`/calendar?from=${iso(from)}&to=${iso(to)}`, ['activity']);
+  const days = Array.from({ length: 28 }, (_, i) => iso(new Date(from.getTime() + i * 86400000)));
+  const byDay = Map.groupBy(data ?? [], (r) => r.airDate.slice(0, 10));
+  const today = iso(new Date());
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h1 className="page-title">Calendar</h1>
+        <div className="chips">
+          <button onClick={() => setOffset(offset - 4)} aria-label="Previous four weeks">Earlier</button>
+          <button onClick={() => setOffset(0)} aria-pressed={offset === 0}>Today</button>
+          <button onClick={() => setOffset(offset + 4)} aria-label="Next four weeks">Later</button>
+          {me && <button onClick={subscribe}>Add to my calendar app</button>}
+        </div>
+      </div>
+      {feed && <div className="callout"><p>Open this link on your phone or computer, or paste it into your calendar app’s “subscribe” option:</p><a className="copy" href={feed}>{feed}</a></div>}
+      <ol className="calendar" aria-label="Upcoming releases">
+        {days.map((d) => (
+          <li key={d} className={d === today ? 'day today' : d < today ? 'day past' : 'day'}>
+            <span className="day-date">{new Date(`${d}T12:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: d.endsWith('-01') || d === days[0] ? 'short' : undefined })}</span>
+            {(byDay.get(d) ?? []).map((r) => (
+              <Link key={r.id} to="/work/$id" params={{ id: r.workId }} className={`cal-item${r.hasFile ? ' have' : r.monitored ? '' : ' unmonitored'}`}>
+                {r.posterPath && <img src={`${IMG}/w92${r.posterPath}`} alt="" loading="lazy" />}
+                <span>
+                  <strong>{r.seriesTitle}</strong>
+                  <small>{r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release'}</small>
+                </span>
+              </Link>
+            ))}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}

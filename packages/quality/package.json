@@ -1,0 +1,9 @@
+{
+  "name": "@muse/quality",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@muse/parser": "workspace:*"
+  }
+}

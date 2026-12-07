@@ -8,6 +8,8 @@ export type Status = 'none' | 'available' | 'pending' | 'wanted' | 'problem';
 export type Item = {
   id: string; // "movie-550", "tv-1399", "music-1"
   tmdbId?: number;
+  workId?: string; // library work, when it is in the library
+  kind?: string; // artist | album for music
   type: MediaType;
   title: string;
   year?: number;
@@ -53,13 +55,6 @@ const SAMPLE: Omit<Item, 'status'>[] = [
   { id: 'tv-s8', type: 'tv', title: 'The Last Frontier', year: 2016, overview: 'Settlers on a remote planet build a town from nothing and fight over who runs it.', rating: 7.8 },
   { id: 'movie-s9', type: 'movie', title: 'Paper Moon Run', year: 2024, overview: 'A courier with one night to cross the city gets a package she should not open.', rating: 7.2 },
   { id: 'tv-s10', type: 'tv', title: 'Dark Matter Show', year: 2025, overview: 'A late-night science show becomes the only source of truth in a strange new world.', rating: 7.6 },
-];
-
-export const MUSIC: Item[] = [
-  { id: 'music-1', type: 'music', title: 'Paper Lanterns', year: 2018, overview: 'FLAC, 11 tracks', status: 'available' },
-  { id: 'music-2', type: 'music', title: 'Low Tide Choir', year: 2023, overview: 'Out 12 December', status: 'wanted' },
-  { id: 'music-3', type: 'music', title: 'Northern Static', year: 2020, overview: 'ALAC, 9 tracks', status: 'available' },
-  { id: 'music-4', type: 'music', title: 'Glasshouse', year: 2021, overview: 'FLAC, 24-bit', status: 'pending' },
 ];
 
 type TmdbResult = {
@@ -140,21 +135,6 @@ export function useCatalog(): Catalog | undefined {
 
 export const allItems = (c: Catalog) => {
   const seen = new Map<string, Item>();
-  for (const i of [...c.trending, ...c.movies, ...c.tv, ...c.upcoming, ...MUSIC]) if (!seen.has(i.id)) seen.set(i.id, i);
+  for (const i of [...c.trending, ...c.movies, ...c.tv, ...c.upcoming]) if (!seen.has(i.id)) seen.set(i.id, i);
   return [...seen.values()];
 };
-
-// Activity that only the server will know about; attached to real titles for the demo.
-export const UP_NEXT_LABELS = ['S2 E6, tonight at 9:00 PM', 'New episode tomorrow', 'Season premiere Wednesday', 'Out on digital Thursday', 'Finale on Sunday'];
-export const DOWNLOADS = [
-  { progress: 0.62, label: '2160p Dolby Vision, 14 min left', stalled: false },
-  { progress: 0.91, label: '1080p WEB-DL, 2 min left', stalled: false },
-  { progress: 0.18, label: 'Stalled 40 min, trying another release', stalled: true },
-];
-
-export const ATTENTION = [
-  { title: 'Removed from TheTVDB', detail: 'Your 62 files are untouched. Two listings look like the same show.', actions: ['Review matches', 'Keep as is'], tone: 'problem' as const },
-  { title: 'Merged on TMDB', detail: 'Two listings were combined. Your files and request history moved to the surviving one.', actions: ['Undo', 'Dismiss'], tone: 'info' as const },
-  { title: 'Import failed', detail: 'The downloaded file says S02E05, but it was grabbed for episode 4.', actions: ['Match by hand', 'Search again'], tone: 'problem' as const },
-  { title: 'Indexer not responding', detail: 'Nyaa hasn’t answered for 3 hours. Other indexers are covering searches.', actions: ['Test connection', 'Pause indexer'], tone: 'problem' as const },
-];

@@ -1,0 +1,35 @@
+{
+  "settings": { "main": { "applicationUrl": "https://requests.example.com", "defaultPermissions": 32 }, "plex": { "name": "Plex", "ip": "plex" } },
+  "rows": {
+    "user": [
+      { "id": 1, "email": "owner@example.com", "username": null, "plexId": 1234567, "plexUsername": "owner", "plexToken": "secret-token", "permissions": 2, "userType": 1, "createdAt": "2022-01-01 00:00:00" },
+      { "id": 2, "email": "kid@example.com", "username": "Kiddo", "plexId": null, "plexUsername": null, "permissions": 4194464, "userType": 2, "createdAt": "2022-06-01 00:00:00" },
+      { "id": 3, "email": "mod@example.com", "username": null, "plexUsername": "mod", "plexId": 7654321, "permissions": 1180720, "userType": 1, "createdAt": "2023-01-01 00:00:00" }
+    ],
+    "media": [
+      { "id": 1, "mediaType": "movie", "tmdbId": 438631, "tvdbId": null, "imdbId": "tt1160419", "status": 5, "status4k": 1 },
+      { "id": 2, "mediaType": "tv", "tmdbId": 63639, "tvdbId": 280619, "imdbId": null, "status": 3, "status4k": 1 },
+      { "id": 3, "mediaType": "movie", "tmdbId": 9799, "tvdbId": null, "imdbId": null, "status": 6, "status4k": 1 },
+      { "id": 4, "mediaType": "movie", "tmdbId": 329865, "tvdbId": null, "imdbId": null, "status": 1, "status4k": 2 }
+    ],
+    "media_request": [
+      { "id": 1, "status": 2, "type": "movie", "is4k": 0, "mediaId": 1, "requestedById": 2, "createdAt": "2023-03-01 12:00:00" },
+      { "id": 2, "status": 1, "type": "tv", "is4k": 0, "mediaId": 2, "requestedById": 2, "createdAt": "2023-03-02 12:00:00" },
+      { "id": 3, "status": 3, "type": "movie", "is4k": 0, "mediaId": 3, "requestedById": 3, "createdAt": "2023-03-03 12:00:00" },
+      { "id": 4, "status": 2, "type": "movie", "is4k": 1, "mediaId": 4, "requestedById": 1, "createdAt": "2023-03-04 12:00:00" },
+      { "id": 5, "status": 1, "type": "movie", "is4k": 0, "mediaId": 77, "requestedById": 1 }
+    ],
+    "season_request": [
+      { "id": 1, "seasonNumber": 2, "status": 1, "requestId": 2 },
+      { "id": 2, "seasonNumber": 1, "status": 1, "requestId": 2 }
+    ],
+    "issue": [
+      { "id": 1, "issueType": 2, "status": 1, "problemSeason": 1, "problemEpisode": 3, "mediaId": 2, "createdById": 2, "createdAt": "2023-04-01 00:00:00" },
+      { "id": 2, "issueType": 3, "status": 2, "problemSeason": 0, "problemEpisode": 0, "mediaId": 1, "createdById": 3 }
+    ],
+    "issue_comment": [
+      { "id": 1, "message": "No sound after the intro", "userId": 2, "issueId": 1, "createdAt": "2023-04-01 00:00:00" },
+      { "id": 2, "message": "Replaced the file", "userId": 1, "issueId": 1, "createdAt": "2023-04-02 00:00:00" }
+    ]
+  }
+}

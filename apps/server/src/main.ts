@@ -1,7 +1,12 @@
 import { Tmdb } from '@muse/metadata';
 import pg from 'pg';
 import { buildApp } from './app.ts';
+import { startWorker } from './jobs.ts';
 import { migrate } from './migrate.ts';
+import { watchRoots, type RootFolder } from './scanner.ts';
+import { coreHandlers } from './worker.ts';
+import { refreshHook } from './acquire.ts';
+import { refreshMediaServers } from './routes-mediaserver.ts';
 
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const client = await db.connect();
@@ -12,7 +17,34 @@ try {
 }
 
 const key = process.env.TMDB_API_KEY;
-const app = buildApp({ db, tmdb: key ? new Tmdb({ apiKey: key }) : undefined });
+const tmdb = key ? new Tmdb({ apiKey: key }) : undefined;
+const app = buildApp({ db, tmdb });
+
+const HOUR = 3_600_000;
+refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);
+startWorker(db, coreHandlers(db, tmdb), [
+  { kind: 'scan-all', everyMs: 12 * HOUR },
+  { kind: 'check-queue', everyMs: 30_000 },
+  { kind: 'rss-sync', everyMs: HOUR / 4 },
+  { kind: 'search-missing', everyMs: 6 * HOUR },
+  { kind: 'media-sync', everyMs: 6 * HOUR },
+  { kind: 'retention', everyMs: 24 * HOUR },
+  { kind: 'sync-artists', everyMs: 24 * HOUR },
+  { kind: 'backup', everyMs: 24 * HOUR },
+  { kind: 'sync-imports', everyMs: HOUR / 2 },
+  { kind: 'feed-sync', everyMs: process.env.FEED_URL ? HOUR / 4 : 24 * HOUR },
+]);
+
+// Filesystem watcher, re-armed whenever root folders change.
+let unwatch = () => {};
+app.watchRoots = () => {
+  void db.query<RootFolder>(`select id, path, kind from root_folder`).then(({ rows }) => {
+    unwatch();
+    unwatch = watchRoots(db, rows);
+  });
+};
+app.watchRoots();
+
 const port = Number(process.env.PORT ?? 4000);
 await app.listen({ port, host: process.env.HOST ?? '127.0.0.1' });
 console.log(`MUSE server on http://localhost:${port}${key ? '' : ' (no TMDB_API_KEY: discovery and adding are disabled)'}`);

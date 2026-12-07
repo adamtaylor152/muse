@@ -1,0 +1,6 @@
+{
+  "name": "@muse/notify",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts"
+}

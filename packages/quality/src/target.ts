@@ -1,0 +1,98 @@
+// The Quality Target: one plain-language concept replacing quality profiles,
+// custom formats, scores, cutoffs, delay profiles and release profiles.
+import type { AudioCodec, Hdr, Release, Resolution, Source, VideoCodec } from '@muse/parser';
+import type { MusicFormat } from './music.ts';
+
+export type Rule = 'must' | 'prefer' | 'avoid' | 'never';
+/** Key order is preference order: earlier Must/Prefer keys rank higher. */
+export type Rules<K extends string = string> = Partial<Record<K, Rule>>;
+
+export type HdrKey = Hdr | 'sdr';
+export type AudioKey = AudioCodec | MusicFormat | 'atmos';
+export type IndexerFlag = 'freeleech' | 'halfleech' | 'doubleupload' | 'internal' | 'scene' | 'golden' | 'approved';
+
+export type CriterionKey =
+  | 'resolution' | 'source' | 'hdr' | 'videoCodec' | 'audio' | 'language'
+  | 'streamingService' | 'edition' | 'releaseGroup' | 'indexer' | 'customRules' | 'size';
+
+export const DEFAULT_ORDER: CriterionKey[] = [
+  'resolution', 'source', 'hdr', 'audio', 'videoCodec', 'language',
+  'releaseGroup', 'streamingService', 'edition', 'customRules', 'indexer', 'size',
+];
+
+/** "Keep upgrading until 1080p WEB-DL from a trusted group." Every field given must be reached. */
+export type UpgradeUntil = {
+  resolution?: Resolution;
+  source?: Source;
+  hdr?: HdrKey;
+  audio?: AudioKey;
+  trustedGroup?: boolean;
+};
+
+export type CustomRule = { pattern: string; rule: Rule; label?: string };
+
+export type QualityTarget = {
+  name: string;
+  kind?: 'video' | 'music';
+  resolutions?: Rules<Resolution>;
+  sources?: Rules<Source>;
+  hdr?: Rules<HdrKey>;
+  videoCodecs?: Rules<VideoCodec>;
+  audio?: Rules<AudioKey>;
+  /** Lower-case language names as the parser emits them, plus 'original', 'multi', 'dual'. */
+  languages?: Rules<string>;
+  /** Service codes as the parser emits them: AMZN, NF, DSNP, ... */
+  streamingServices?: Rules<string>;
+  editions?: Rules<string>;
+  groups?: { trusted?: string[]; blocked?: string[] };
+  indexers?: { allow?: string[]; prefer?: string[]; avoid?: string[] };
+  indexerFlags?: Rules<IndexerFlag>;
+  /** Size budget in MB per hour of runtime; `prefer` breaks ties inside the budget. */
+  sizeMbPerHour?: { min?: number; max?: number; prefer?: 'smaller' | 'larger' };
+  /** stopAfterDays: 0 turns upgrades off. */
+  upgrade?: { until?: UpgradeUntil; stopAfterDays?: number };
+  /** Wait this long after a release appears for something better (only this protocol, if set). */
+  delay?: { minutes: number; protocol?: 'usenet' | 'torrent' };
+  /** Ranking priority, most important first. Criteria left out still enforce Must/Never. */
+  criteriaOrder: CriterionKey[];
+  /** Advanced escape hatch, matched against the raw release name. */
+  customRules?: CustomRule[];
+};
+
+export type Candidate = {
+  release: Release;
+  /** Raw release or file name. */
+  title: string;
+  sizeBytes?: number;
+  indexer?: string;
+  protocol?: 'usenet' | 'torrent';
+  ageMinutes?: number;
+  seeders?: number;
+  flags?: IndexerFlag[];
+};
+
+/** A file already in the library. */
+export type CurrentFile = {
+  release: Release;
+  title: string;
+  sizeBytes?: number;
+  /** Days since the first file for this item was imported (for upgrade.stopAfterDays). */
+  firstImportedDaysAgo?: number;
+};
+
+export type Context = {
+  /** Runtime covered by the release (a season pack covers every episode). */
+  runtimeMinutes?: number;
+  /** Name ("Japanese") or ISO 639-1 code ("ja"). */
+  originalLanguage?: string;
+  current?: CurrentFile;
+};
+
+export type Evaluation = {
+  accepted: boolean;
+  rejections: string[];
+  matches: string[];
+  misses: string[];
+  verdict: string;
+  sortKey: number[];
+};

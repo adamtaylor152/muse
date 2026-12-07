@@ -1,0 +1,15 @@
+{
+  "ServerId": "jf-server-1",
+  "ServerName": "Jelly",
+  "NotificationType": "PlaybackStop",
+  "Timestamp": "2026-12-01T20:00:00.0000000Z",
+  "ItemId": "a1b2c3",
+  "ItemType": "Movie",
+  "Name": "Example Movie",
+  "Year": 1999,
+  "Provider_tmdb": "603",
+  "Provider_imdb": "tt0133093",
+  "NotificationUsername": "alice",
+  "UserId": "user-1",
+  "PlayedToCompletion": "True"
+}
