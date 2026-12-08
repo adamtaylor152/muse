@@ -4,7 +4,7 @@ import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item, type Status } from './data.ts';
-import { entryToItem, libraryList, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
+import { entryOf, entryToItem, remember, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, WorkPanel } from './work.tsx';
 
@@ -37,10 +37,12 @@ export function Home() {
   const today = localDay();
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
+  const { data: recent } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
+  useEffect(() => { if (recent) remember(recent); }, [recent]);
   if (!c) return <div className="hero hero-loading" aria-busy="true" />;
 
   const heroItems = c.trending.filter((i) => i.backdrop || !c.live).slice(0, 5);
-  const library = libraryList(lib);
+  const library = (recent ?? []).map(entryToItem);
   const upNext = (calendar ?? []).filter((r) => !r.hasFile).slice(0, 10);
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));
   const asItem = (title: string, workId: string, backdrop: string | null): Item => ({ id: workId, workId, type: 'tv', title, overview: '', status: 'wanted', backdrop: backdrop ? `${IMG}/w780${backdrop}` : undefined });
@@ -57,14 +59,14 @@ export function Home() {
         {downloading.length > 0 && (
           <Shelf title="Downloading" more={{ to: '/downloads', label: 'All downloads' }}>
             {downloading.map((q) => {
-              const e = [...lib.entries.values()].find((x) => x.id === q.workId);
+              const e = entryOf(q.workId, lib);
               return <WideCard key={q.id} item={e ? entryToItem(e) : asItem(q.title, q.workId, null)} label={queueLabel(q)} progress={q.progress} stalled={q.state === 'stalled'} />;
             })}
           </Shelf>
         )}
         {admin && <AttentionBanner />}
         <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
-        {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.slice(0, 20).map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+        {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
       </div>
     </>
@@ -154,7 +156,7 @@ function useLibraryPages(type: 'movie' | 'tv' | 'music', f: Filters, enabled: bo
     let live = true;
     shown.current = PAGE;
     const load = () => api<LibPage>(`/library/page?${qs}&limit=${Math.min(200, shown.current)}`)
-      .then((p) => live && setPage({ ...p, qs, loading: false }))
+      .then((p) => { remember(p.items); if (live) setPage({ ...p, qs, loading: false }); })
       .catch(() => undefined);
     void load();
     let t: ReturnType<typeof setTimeout> | undefined;
@@ -166,6 +168,7 @@ function useLibraryPages(type: 'movie' | 'tv' | 'music', f: Filters, enabled: bo
     if (!current || current.loading || current.items.length >= current.total) return;
     setPage({ ...current, loading: true });
     const p = await api<LibPage>(`/library/page?${qs}&offset=${current.items.length}&limit=${PAGE}`).catch(() => undefined);
+    if (p) remember(p.items);
     setPage((s) => (s?.qs === qs ? { ...s, items: p ? [...s.items, ...p.items] : s.items, total: p?.total ?? s.total, loading: false } : s));
     shown.current = current.items.length + PAGE;
   };
@@ -339,7 +342,7 @@ export function Title() {
   const [details, setDetails] = useState<Details & Parameters<typeof fromTmdb>[0]>();
   const [type, tmdbId] = id.split('-') as ['movie' | 'tv', string];
   // Titles found through search may not be in the catalog: build them from the details call.
-  const entry = lib.entries.get(id);
+  const entry = entryOf(id, lib) ?? undefined;
   const item = (c && allItems(c).find((i) => i.id === id)) ?? (details ? fromTmdb(details, type) : entry && entryToItem(entry));
 
   useEffect(() => {

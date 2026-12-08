@@ -29,9 +29,10 @@ export type Entry = IndexEntry & {
   backdropPath: string | null;
 };
 
-type State = { entries: Map<string, IndexEntry>; loaded: boolean; error?: string };
+/** What the screens have asked about so far: an entry, or null for "not in the library". Missing keys aren't known yet. */
+type State = { entries: Map<string, Entry | null>; error?: string };
 
-let state: State = { entries: new Map(), loaded: false };
+let state: State = { entries: new Map() };
 const listeners = new Set<() => void>();
 const set = (next: Partial<State>) => {
   state = { ...state, ...next };
@@ -39,20 +40,58 @@ const set = (next: Partial<State>) => {
 };
 const key = (type: string, tmdbId: number | null) => `${type}-${tmdbId}`;
 
-let started = false;
-async function load() {
+// Lookups are per visible title: every card asks during render, and one request per frame answers them all.
+const pending = new Set<string>();
+const asking = new Set<string>(); // sent, not answered yet: renders meanwhile mustn't ask again
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
+function want(k: string) {
+  if (state.entries.has(k) || pending.has(k) || asking.has(k)) return;
+  pending.add(k);
+  flushTimer ??= setTimeout(() => void flush(), 16);
+}
+async function lookup(keys: string[]) {
+  const found: Record<string, Entry> = {};
+  for (let i = 0; i < keys.length; i += 500) Object.assign(found, await api<Record<string, Entry>>('/library/lookup', { json: { keys: keys.slice(i, i + 500) } }));
+  return found;
+}
+async function flush() {
+  flushTimer = undefined;
+  const keys = [...pending];
+  pending.clear();
+  keys.forEach((k) => asking.add(k));
   try {
-    const list = await api<IndexEntry[]>('/library/index');
-    set({ entries: new Map(list.map((e) => [e.tmdbId ? key(e.type, e.tmdbId) : e.id, e])), loaded: true, error: undefined });
+    const found = await lookup(keys);
+    const entries = new Map(state.entries);
+    for (const k of keys) entries.set(k, found[k] ?? null);
+    set({ entries, error: undefined });
   } catch {
-    set({ loaded: true, error: 'The MUSE server isn’t running, so your library can’t be shown. Start it with pnpm dev.' });
+    // Remembered as unknown-but-asked so a down server isn't asked again on every render; a reload asks again.
+    const entries = new Map(state.entries);
+    for (const k of keys) entries.set(k, null);
+    set({ entries, error: 'The MUSE server isn’t running, so your library can’t be shown. Start it with pnpm dev.' });
+  } finally {
+    keys.forEach((k) => asking.delete(k));
   }
 }
 
+/** Re-asks about everything on record (after scans, imports, approvals). A long session's cache is dropped instead. */
+async function load() {
+  const keys = [...state.entries.keys()];
+  if (keys.length > 2000) return set({ entries: new Map() });
+  try {
+    const found = await lookup(keys);
+    set({ entries: new Map(keys.map((k) => [k, found[k] ?? null])), error: undefined });
+  } catch {
+    set({ error: 'The MUSE server isn’t running, so your library can’t be shown. Start it with pnpm dev.' });
+  }
+}
+
+let started = false;
 export function useLibrary(): State {
   if (!started) {
     started = true;
-    void load();
+    // The library page shows sample titles when the server can't be reached at all.
+    api('/health').catch(() => set({ error: 'The MUSE server isn’t running, so your library can’t be shown. Start it with pnpm dev.' }));
     // Scans, imports and approvals change the library; refresh shortly after each burst of activity.
     let t: ReturnType<typeof setTimeout> | undefined;
     onLive((type) => {
@@ -67,19 +106,35 @@ export function useLibrary(): State {
   );
 }
 
+/** Entries that arrived another way (a library page, search, the latest added): no lookup needed for those titles. */
+export function remember(list: Entry[]) {
+  if (!list.length) return;
+  const entries = new Map(state.entries);
+  for (const e of list) {
+    entries.set(e.id, e);
+    if (e.tmdbId) entries.set(key(e.type, e.tmdbId), e);
+  }
+  set({ entries });
+}
+
+/** The library entry for a title (by its item id) or a work id: undefined while it's being looked up, null if not in the library. */
+export function entryOf(id: string, s: State): Entry | null | undefined {
+  const e = s.entries.get(id);
+  if (e === undefined) want(id);
+  return e;
+}
+
 /** Real library status for TMDB titles; sample items (music) keep their own. */
 export function statusOf(item: Item, s: State): Status {
   if (!item.tmdbId || item.type === 'music') return item.status;
-  return s.entries.get(item.id)?.status ?? 'none';
+  return entryOf(item.id, s)?.status ?? 'none';
 }
 
 export async function addToLibrary(item: Item): Promise<Entry> {
   if (!item.tmdbId || item.type === 'music') throw new Error('Only movies and TV can be added for now');
   const entry = await api<Entry>('/library', { json: { type: item.type, tmdbId: item.tmdbId } });
-  const entries = new Map(state.entries);
-  entries.set(key(entry.type, entry.tmdbId), entry);
-  entries.set(item.id, entry); // a merged TMDB ID resolves to the survivor; keep the clicked ID mapped too
-  set({ entries });
+  remember([entry]);
+  set({ entries: new Map(state.entries).set(item.id, entry) }); // a merged TMDB ID resolves to the survivor; keep the clicked ID mapped too
   return entry;
 }
 
@@ -88,23 +143,12 @@ export async function removeFromLibrary(item: Item): Promise<void> {
   if (!entry) return;
   await api<void>(`/library/${entry.id}`, { method: 'DELETE' });
   const entries = new Map(state.entries);
-  for (const [k, v] of entries) if (v.id === entry.id) entries.delete(k);
+  for (const [k, v] of entries) if (v?.id === entry.id) entries.set(k, null);
   set({ entries });
 }
 
 const IMG = 'https://image.tmdb.org/t/p';
 export const reloadLibrary = load;
-/** Library entries, newest first, de-duplicated (a merged TMDB ID maps to the same entry twice). */
-/** Built once per library load and shared: a large library is 100k+ entries, too many to rebuild on every render. */
-const lists = new WeakMap<State['entries'], Item[]>();
-export const libraryList = (s: State) => {
-  let list = lists.get(s.entries);
-  if (!list) {
-    list = [...new Map([...s.entries.values()].map((e) => [e.id, e])).values()].sort((a, b) => b.addedAt.localeCompare(a.addedAt)).map(entryToItem);
-    lists.set(s.entries, list);
-  }
-  return list;
-};
 /** TVDB serves full-size art (680px, ~100KB) at the plain URL and a 340px thumbnail with _t, plenty for a poster card. */
 const tvdbThumb = (url: string) => url.replace(/^(https:\/\/artworks\.thetvdb\.com\/banners\/.+?)(\.(?:jpe?g|png))$/i, '$1_t$2');
 export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({

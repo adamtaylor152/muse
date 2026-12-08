@@ -1,9 +1,9 @@
 import { Link, Outlet, useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
-import { useApi } from './api.ts';
+import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
-import { libraryList, statusOf, useLibrary, useToasts } from './library.ts';
+import { entryToItem, remember, statusOf, useLibrary, useToasts, type Entry } from './library.ts';
 import { Art, detailLink, Icon } from './ui.tsx';
 
 const TABS = [
@@ -129,6 +129,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
   const [q, setQ] = useState('');
   const [remote, setRemote] = useState<Item[]>([]);
+  const [mine, setMine] = useState<Item[]>([]);
   const [active, setActive] = useState(0);
 
   useEffect(() => {
@@ -137,10 +138,24 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     if (open && !d.open) {
       setQ('');
       setRemote([]);
+      setMine([]);
       setActive(0);
       d.showModal();
     } else if (!open && d.open) d.close();
   }, [open]);
+
+  // Your library, searched by the server (it can hold 100k+ titles).
+  useEffect(() => {
+    const term = q.trim();
+    if (!term) return setMine([]);
+    let live = true;
+    const t = setTimeout(() => {
+      api<Entry[]>(`/library/search?q=${encodeURIComponent(term)}&limit=8`)
+        .then((list) => { remember(list); if (live) setMine(list.map(entryToItem)); })
+        .catch(() => live && setMine([]));
+    }, 120);
+    return () => { live = false; clearTimeout(t); };
+  }, [q]);
 
   useEffect(() => {
     const term = q.trim();
@@ -156,10 +171,8 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   const needle = q.trim().toLowerCase();
   const match = (i: Item) => i.title.toLowerCase().includes(needle);
-  // Exact title first, then titles starting with the words typed, then the rest (newest first within each).
-  const rank = (i: Item) => { const t = i.title.toLowerCase(); return t === needle ? 0 : t.startsWith(needle) ? 1 : 2; };
-  const local = needle ? [...new Map([...libraryList(lib).filter(match), ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()]
-    .map((i, n) => [rank(i), n, i] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, , i]) => i) : [];
+  // Library matches (ranked by the server: exact, starts-with, contains), then matching catalog titles.
+  const local = needle ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()] : [];
   const hits = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))].slice(0, 8);
 
   const go = (item: Item | undefined) => {

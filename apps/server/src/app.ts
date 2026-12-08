@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
-import { addToLibrary, libraryIndex, libraryPage, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
+import { addToLibrary, libraryIndex, libraryLookup, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
 import { acquireRoutes } from './routes-acquire.ts';
@@ -56,6 +56,12 @@ export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: T
 
   app.get('/api/library', async () => listLibrary(db));
   app.get('/api/library/index', async () => libraryIndex(db));
+  app.post<{ Body: { keys: string[] } }>('/api/library/lookup', {
+    schema: { body: { type: 'object', required: ['keys'], additionalProperties: false, properties: { keys: { type: 'array', maxItems: 500, items: { type: 'string', maxLength: 64 } } } } },
+  }, async (req) => libraryLookup(db, req.body.keys));
+  app.get<{ Querystring: { q?: string; limit?: number } }>('/api/library/search', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
+  }, async (req) => librarySearch(db, req.query.q, req.query.limit ?? 8));
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
       type: { enum: ['movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted'] },

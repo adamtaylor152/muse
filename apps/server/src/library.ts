@@ -139,6 +139,45 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
   return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade) };
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const entriesFor = async (db: Db, ids: string[]) =>
+  new Map((await db.query<Row>(`${SELECT} and w.id = any ($1::uuid[])`, [ids])).rows.map((r) => [r.id, toEntry(r)]));
+
+/**
+ * Library entries for the titles a screen shows, by the keys the web app uses: "movie-<tmdb id>", "tv-<tmdb id>", or a
+ * work id. Keys not in the library are left out. Older TMDB IDs of merged titles still find the surviving title.
+ */
+export async function libraryLookup(db: Db, keys: string[]): Promise<Record<string, LibraryEntry>> {
+  const tmdb = keys.map((k) => /^(movie|tv)-(\d+)$/.exec(k)).filter((m): m is RegExpExecArray => Boolean(m));
+  const byKey = new Map<string, string>(keys.filter((k) => UUID.test(k)).map((k) => [k, k]));
+  if (tmdb.length) {
+    const { rows } = await db.query<{ k: string; work_id: string }>(
+      `select x.k, e.work_id from unnest($1::text[], $2::text[], $3::text[]) as x(k, ns, v)
+       join external_id e on e.provider = 'tmdb' and e.namespace = x.ns and e.value = x.v and e.work_id is not null`,
+      [tmdb.map((m) => m[0]), tmdb.map((m) => m[1]), tmdb.map((m) => m[2])],
+    );
+    for (const r of rows) byKey.set(r.k, r.work_id);
+  }
+  const entries = await entriesFor(db, [...new Set(byKey.values())]);
+  const out: Record<string, LibraryEntry> = {};
+  for (const [k, id] of byKey) { const e = entries.get(id); if (e) out[k] = e; }
+  return out;
+}
+
+/** Quick search over the whole library (exact title, then starts-with, then contains); without a query, the latest added. */
+export async function librarySearch(db: Db, q: string | undefined, limit: number) {
+  const text = q?.trim().toLowerCase();
+  const { rows } = text
+    ? await db.query<{ id: string }>(
+        `select id from work where added_at is not null and status = 'active' and strpos(lower(title), $1) > 0
+         order by case when lower(title) = $1 then 0 when starts_with(lower(title), $1) then 1 else 2 end, added_at desc limit $2`,
+        [text, limit],
+      )
+    : await db.query<{ id: string }>(`select id from work where added_at is not null and status = 'active' and kind <> 'album' order by added_at desc limit $1`, [limit]);
+  const entries = await entriesFor(db, rows.map((r) => r.id));
+  return rows.flatMap((r) => entries.get(r.id) ?? []);
+}
+
 /** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
 export async function libraryIndex(db: Db) {
   const { rows } = await db.query<{ id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(

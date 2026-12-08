@@ -3,7 +3,7 @@ import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { hue, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { api } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { addToLibrary, reloadLibrary, statusOf, toast, useLibrary } from './library.ts';
+import { addToLibrary, entryOf, reloadLibrary, statusOf, toast, useLibrary } from './library.ts';
 
 // ---------- Icons (inline, 20px, currentColor) ----------
 const svg = (d: ReactNode, size = 20) => (
@@ -46,7 +46,7 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
   const me = useMe();
   const [busy, setBusy] = useState(false);
   const cls = `pill pill-white${large ? ' pill-lg' : ''}`;
-  const entry = lib.entries.get(item.id);
+  const entry = item.tmdbId && item.type !== 'music' ? entryOf(item.id, lib) : null;
   const run = async (fn: () => Promise<string>) => {
     setBusy(true);
     try {
@@ -66,6 +66,7 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
     void reloadLibrary();
     return r.status === 'pending' ? `Asked for ${item.title}. You’ll hear when it’s approved.` : `Added ${item.title}. MUSE is looking for a download.`;
   });
+  if (entry === undefined) return <span className={`${cls} pill-static`} aria-busy="true" />; // still asking the library
   const status = statusOf(item, lib);
   if (status === 'available') return <span className={`${cls} pill-static`}><Icon.check /> Ready to watch</span>;
   if (status === 'problem') return <Link to="/attention" className={cls}>Fix problem</Link>;

@@ -73,3 +73,29 @@ test('large JSON responses are gzipped for clients that accept it', { skip }, as
   assert.equal(small.headers['content-encoding'], undefined, 'tiny bodies are left alone');
   await app.close();
 });
+
+test('library lookup answers for just the titles asked about; search ranks exact, then starts-with, then contains', { skip }, async () => {
+  const app = buildApp({ db });
+  const add = async (kind: string, title: string, tmdb: string | null, addedMinsAgo: number, ns = kind === 'movie' ? 'movie' : 'tv') => {
+    const { rows: [w] } = await db.query(`insert into work (kind, title, added_at) values ($1, $2, now() + interval '1 hour' - make_interval(mins => $3)) returning id`, [kind, title, addedMinsAgo]);
+    if (tmdb) await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3)`, [ns, tmdb, w.id]);
+    return w.id as string;
+  };
+  const harbour = await add('movie', 'Harbour', '9001', 30);
+  await add('movie', 'Harbour Lights', '9002', 10);
+  await add('series', 'The Old Harbour', '9003', 1);
+  const noTmdb = await add('movie', 'Unmatched Home Video', null, 5);
+  await db.query(`insert into external_id (provider, namespace, value, work_id, status, redirect_to) values ('tmdb', 'movie', '8999', $1, 'redirected', '9001')`, [harbour]);
+
+  const look = (keys: string[]) => app.inject({ method: 'POST', url: '/api/library/lookup', payload: { keys } });
+  const r = (await look(['movie-9001', 'tv-9003', 'movie-8999', 'movie-404', noTmdb, 'nonsense'])).json();
+  assert.deepEqual(Object.keys(r).sort(), [noTmdb, 'movie-8999', 'movie-9001', 'tv-9003'].sort(), 'only titles in the library come back');
+  assert.equal(r['movie-8999'].id, harbour, 'a merged title’s old TMDB ID finds the survivor');
+  assert.equal(r['movie-9001'].status, 'wanted');
+  assert.equal((await look(Array.from({ length: 501 }, (_, i) => `movie-${i}`))).statusCode, 400, 'at most 500 per request');
+
+  const search = async (qs: string) => (await app.inject({ url: `/api/library/search?${qs}` })).json().map((e: { title: string }) => e.title);
+  assert.deepEqual(await search('q=harbour'), ['Harbour', 'Harbour Lights', 'The Old Harbour']);
+  assert.deepEqual(await search('limit=2'), ['The Old Harbour', 'Unmatched Home Video'], 'no query: latest added');
+  await app.close();
+});
