@@ -12,7 +12,7 @@ export type IndexEntry = {
   title: string;
   year: number | null;
   monitored: boolean;
-  status: 'wanted' | 'available';
+  status: 'wanted' | 'available' | 'skipped';
   addedAt: string;
   posterPath: string | null;
 };

@@ -126,6 +126,28 @@ function Folders() {
 }
 
 // ---------- Media servers ----------
+type ServerCounts = { id: string; name: string; unmatched?: { movie: number; show: number } };
+/** "N films on Nickflix aren't in your library": add them, as not wanted. Shown in Settings and on an empty library. */
+export function AddFromServers({ kinds }: { kinds: ('movie' | 'show')[] }) {
+  const { data } = useApi<ServerCounts[]>('/media-servers');
+  const [adding, setAdding] = useState(false);
+  const n = (data ?? []).reduce((sum, s) => sum + kinds.reduce((k, kind) => k + (s.unmatched?.[kind] ?? 0), 0), 0);
+  if (!n) return null;
+  const names = (data ?? []).filter((s) => kinds.some((k) => s.unmatched?.[k])).map((s) => s.name).join(' and ');
+  const what = kinds.length > 1 ? (n === 1 ? 'title' : 'titles') : kinds[0] === 'movie' ? (n === 1 ? 'film' : 'films') : (n === 1 ? 'show' : 'shows');
+  return (
+    <div className="server-offer">
+      <p>{adding ? `Adding ${n.toLocaleString()} ${what} from ${names}. They show up in your library as MUSE reads each one.`
+        : `${n.toLocaleString()} ${what} on ${names} aren’t in your library yet. They come in as not wanted, so nothing downloads until you ask.`}</p>
+      {!adding && (
+        <button className="pill pill-white" onClick={async () => {
+          try { await api('/media-servers/sync', { json: { importMissing: true } }); setAdding(true); } catch (e) { toast((e as Error).message); }
+        }}>Add them to the library</button>
+      )}
+    </div>
+  );
+}
+
 type PlexServer = { name: string; machineId: string; owned: boolean; connections: { uri: string; local: boolean; relay: boolean }[] };
 function Servers() {
   const { data, reload } = useApi<{ id: string; kind: string; name: string; settings: { url: string } }[]>('/media-servers');
@@ -146,7 +168,7 @@ function Servers() {
   const addPlex = async (name: string, settings: { machineId: string } | { url: string }) => {
     try {
       await api('/media-servers', { json: { kind: 'plex', name, settings } });
-      toast(`Connected ${name}. MUSE is reading what’s already there.`);
+      toast(`Connected ${name}. MUSE is reading what’s already there, then you can add it to your library here.`);
       setPlex(undefined);
       setManual(false);
       reload();
@@ -168,11 +190,7 @@ function Servers() {
           </li>
         ))}
       </ul>
-      {data && data.length > 0 && (
-        <div className="toolbar">
-          <button className="pill pill-glass" onClick={async () => { await api('/media-servers/sync', { json: { importMissing: true } }); toast('Adding titles from your media server to the library.'); }}>Add everything from my media server</button>
-        </div>
-      )}
+      {data && data.length > 0 && <AddFromServers kinds={['movie', 'show']} />}
       {plex ? (
         <div className="choice">
           <p>Signed in to Plex as {plex.user}. Pick a server. MUSE tries all its addresses and switches if one stops working.</p>
