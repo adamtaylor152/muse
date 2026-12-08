@@ -420,23 +420,25 @@ export function Title() {
         </div>
       </div>
       {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
+      {about?.watch && showAbout && (
+        <section className="title-section watch" aria-label="Where to watch">
+        <div>
+          <h2>Where to watch</h2>
+          {about.watch.services.length > 0 && (
+            <ul className="providers">
+              {about.watch.services.map((p) => (
+                <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
+              ))}
+            </ul>
+          )}
+          <p className="muted fine">{about.watch.services.length ? 'Included with these services. ' : ''}{about.watch.link && <a href={about.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
+        </div>
+        </section>
+      )}
       {entry && <WorkPanel workId={entry.id} />}
       {about && showAbout && (
         <section className="title-section title-about" aria-label="About">
           <div className="title-about-main">
-            {about.watch && (
-              <div className="watch">
-                <h2>Where to watch</h2>
-                {about.watch.services.length > 0 && (
-                  <ul className="providers">
-                    {about.watch.services.map((p) => (
-                      <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
-                    ))}
-                  </ul>
-                )}
-                <p className="muted fine">{about.watch.services.length ? 'Included with these services. ' : ''}{about.watch.link && <a href={about.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
-              </div>
-            )}
             <div className="title-links">
               <h2>Links</h2>
               <ul>{about.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
