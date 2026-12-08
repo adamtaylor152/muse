@@ -14,7 +14,7 @@ import { loadAttributePack } from './changes.ts';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
-import { PROVIDER_RATES, throttle } from '@muse/cache';
+import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
 // Set TZ in containers, e.g. TZ=America/Chicago.
@@ -33,11 +33,15 @@ await loadAttributePack(db);
 const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
 if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb ?? process.env.TMDB_API_KEY;
-// The licensed keys ask us not to hammer the APIs: direct TMDB calls (bulk refreshes included) are paced.
-const tmdb = key ? new Tmdb({ apiKey: key, fetch: throttle(fetch, PROVIDER_RATES) }) : undefined;
 // MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
-const agg = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
-const app = buildApp({ db, tmdb, aggregator: agg === 'off' ? undefined : agg, aggregatorToken: process.env.MUSE_AGGREGATOR_TOKEN });
+const aggUrl = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
+const agg = aggUrl === 'off' ? undefined : aggregator(aggUrl, { token: process.env.MUSE_AGGREGATOR_TOKEN });
+// Every TMDB read (title pages, adding to the library, refreshes, matching scanned files) goes to the aggregator first;
+// TMDB itself only when it's away, paced because the licence asks us not to hammer the API. With the aggregator,
+// MUSE works without a TMDB key of its own.
+const paced = throttle(fetch, PROVIDER_RATES);
+const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmdbFetch(paced) : paced }) : undefined;
+const app = buildApp({ db, tmdb, aggregator: agg });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);

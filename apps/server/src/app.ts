@@ -12,7 +12,7 @@ import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
-import { aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
+import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
@@ -21,7 +21,7 @@ import type { MetadataKeys } from './routes-acquire.ts';
 pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
-export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string; aggregatorToken?: string }) {
+export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
@@ -106,7 +106,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
 
   // Discovery data: the local cache first, then the shared aggregator, then TMDB itself (if this install has a key).
-  const agg = aggUrl ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : undefined;
+  const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
   const viaAggregator = async <T>(path: string, direct: () => Promise<T>): Promise<T> => {
     if (agg) {
       try {

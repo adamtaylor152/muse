@@ -7,7 +7,7 @@ import type pg from 'pg';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-const LIST = /^\/(trending|discover|search)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)$/;
+const LIST = /^\/(trending|discover|search)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air|changes)$/;
 /** How long a copy is used before TMDB is asked again: lists 6 hours, a show still airing a week, anything else a month. */
 export const ttlFor = (path: string, body?: unknown) => {
   if (LIST.test(path)) return 6 * HOUR;
@@ -100,31 +100,55 @@ export function parseOmdb(o: Omdb): { imdb?: number; imdbVotes?: number; rottenT
   return Object.fromEntries(Object.entries(r).filter(([, v]) => v !== undefined));
 }
 
-/**
- * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
- * callers then go to the provider themselves. A 404 is an answer ("gone upstream"), not a failure.
- */
 /** Every aggregator answer carries this, so MUSE only trusts the real thing. */
 export const AGGREGATOR_HEADER = 'x-muse-aggregator';
 
+export type Aggregator = ReturnType<typeof aggregator>;
+
+/**
+ * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
+ * callers then go to the provider themselves, and for a minute after a failure don't wait on it at all.
+ * A 404 is an answer ("gone upstream"), not a failure.
+ */
 export function aggregator(base: string, opts: { token?: string; fetch?: typeof fetch; timeoutMs?: number } = {}) {
   const f = opts.fetch ?? fetch;
   const init = () => ({ signal: AbortSignal.timeout(opts.timeoutMs ?? 8000), headers: opts.token ? { authorization: `Bearer ${opts.token}` } : undefined });
   const root = base.replace(/\/+$/, '');
+  let downUntil = 0;
+  /** The aggregator's answer, or undefined when it's away (unreachable, an impostor, an error): the caller goes direct. */
+  const ask = async (url: string): Promise<Response | undefined> => {
+    if (Date.now() < downUntil) return undefined;
+    try {
+      const res = await f(url, init());
+      if (res.headers.has(AGGREGATOR_HEADER) && res.status < 500) return res;
+    } catch { /* unreachable */ }
+    downUntil = Date.now() + 60_000;
+    return undefined;
+  };
   return {
     async json<T>(path: string): Promise<T> {
-      const res = await f(`${root}${path}`, init());
-      if (!res.headers.has(AGGREGATOR_HEADER)) throw Object.assign(new Error('Not the MUSE aggregator'), { statusCode: 502 }); // wrong DNS, a proxy's error page
+      const res = await ask(`${root}${path}`);
+      if (!res) throw Object.assign(new Error('The MUSE aggregator is unavailable'), { statusCode: 502 });
       if (!res.ok) throw Object.assign(new Error(res.status === 404 ? 'Not found on TMDB' : `Aggregator answered ${res.status}`), { statusCode: res.status === 404 ? 404 : 502 });
       return (await res.json()) as T;
     },
     /** A fetch for provider images: through the aggregator, else straight from the image host. */
     imageFetch: (async (url: string | URL | Request, fallbackInit?: RequestInit) => {
-      try {
-        const res = await f(`${root}/v1/img?u=${encodeURIComponent(String(url))}`, init());
-        if (res.headers.has(AGGREGATOR_HEADER) && (res.ok || res.status === 404)) return res;
-      } catch { /* unreachable: go direct */ }
-      return f(url, fallbackInit);
+      const res = await ask(`${root}/v1/img?u=${encodeURIComponent(String(url))}`);
+      return res && (res.ok || res.status === 404) ? res : f(url, fallbackInit);
+    }) as typeof fetch,
+    /**
+     * A fetch for the TMDB client: its reads go to the aggregator, and to TMDB itself (with this install's key, through
+     * `direct`) only when the aggregator is away or won't serve that path.
+     */
+    tmdbFetch: (direct: typeof fetch): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
+      const u = new URL(input instanceof Request ? input.url : String(input));
+      if (u.hostname === 'api.themoviedb.org' && u.pathname.startsWith('/3/') && (reqInit?.method ?? 'GET') === 'GET') {
+        u.searchParams.delete('api_key');
+        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`);
+        if (res && (res.ok || res.status === 404)) return res;
+      }
+      return direct(input, reqInit);
     }) as typeof fetch,
   };
 }
