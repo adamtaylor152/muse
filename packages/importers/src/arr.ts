@@ -100,6 +100,7 @@ export type ArrFile = {
   quality?: { quality?: { name?: string } };
   releaseGroup?: string;
   sceneName?: string;
+  dateAdded?: string;
 };
 
 export const PROVIDER_LABEL = { indexers: 'Indexer', downloadClients: 'Download client' } as const;
@@ -146,7 +147,7 @@ export function labels(ids: number[] | undefined, tagLabels: Map<number, string>
 
 export function mapFile(f: ArrFile, parentPath?: string): PlanFile {
   const path = f.path ?? (parentPath && f.relativePath ? `${parentPath.replace(/[\\/]+$/, '')}/${f.relativePath}` : f.relativePath ?? '');
-  return { path, size: f.size, quality: f.quality?.quality?.name, releaseGroup: f.releaseGroup || undefined, sceneName: f.sceneName || undefined };
+  return { path, size: f.size, quality: f.quality?.quality?.name, releaseGroup: f.releaseGroup || undefined, sceneName: f.sceneName || undefined, addedAt: f.dateAdded || undefined };
 }
 
 export const alias = (provider: string, namespace: string, value: unknown): PlanAlias[] =>

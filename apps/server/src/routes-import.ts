@@ -93,10 +93,12 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
     const files = w.files ?? [];
     if (files.length) {
       await db.query(
-        `insert into file (work_id, path, size, release_title, facts)
-         select $1, p, s, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::text[], $5::text[]) as t(p, s, r, f) on conflict (path) do nothing`,
+        `insert into file (work_id, path, size, release_title, facts, imported_at)
+         select $1, p, s, r, f::jsonb, coalesce(d, now()) from unnest($2::text[], $3::bigint[], $4::text[], $5::text[], $6::timestamptz[]) as t(p, s, r, f, d) on conflict (path) do nothing`,
         [id, files.map((f) => f.path), files.map((f) => f.size), files.map((f) => f.sceneName ?? basename(f.path)),
-          files.map((f) => JSON.stringify({ ...parse(f.sceneName || basename(f.path).replace(/\.[^.]+$/, '')), ...(f.releaseGroup ? { releaseGroup: f.releaseGroup } : {}) }))],
+          files.map((f) => JSON.stringify({ ...parse(f.sceneName || basename(f.path).replace(/\.[^.]+$/, '')), ...(f.releaseGroup ? { releaseGroup: f.releaseGroup } : {}) })),
+          // The old app's date for the file, so stats show the library growing rather than one jump on import day. Unreadable or zero dates fall back to now.
+          files.map((f) => (f.addedAt && Date.parse(f.addedAt) > 0 ? new Date(f.addedAt) : null))],
       );
       result.files += files.length;
     }
