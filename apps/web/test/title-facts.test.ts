@@ -70,7 +70,7 @@ test('scores, crew, trailer, streaming services and links', () => {
   assert.deepEqual(scores(movie, { imdb: 8.8, rottenTomatoes: 79, metacritic: 67 }).map((s) => `${s.label} ${s.value}`), ['TMDB 84%', 'IMDb 8.8', 'Rotten Tomatoes 79%', 'Metacritic 67']);
   assert.deepEqual(crew(movie, 'movie').map((g) => `${g.label}: ${g.people.map((p) => p.name).join(', ')}`), ['Directed by: David Fincher', 'Written by: Jim Uhls']);
   assert.deepEqual(crew({ created_by: [{ id: 66633, name: 'Vince Gilligan' }] }, 'tv')[0]!.people[0]!.name, 'Vince Gilligan');
-  assert.equal(trailer(movie), 'https://www.youtube.com/watch?v=real', 'official trailer beats a fan upload and a teaser');
+  assert.equal(trailer(movie), 'https://www.youtube-nocookie.com/embed/real?autoplay=1&rel=0', 'official trailer beats a fan upload and a teaser');
   assert.deepEqual(whereToWatch(movie, 'CA')!.services.map((p) => p.provider_name), ['Netflix', 'Pluto TV'], 'ad tiers and repeats folded');
   assert.equal(whereToWatch(movie, 'GB'), undefined);
   assert.deepEqual(links(movie, 'movie', '550').map((l) => l.label), ['TMDB', 'IMDb', 'Trakt', 'Letterboxd']);
