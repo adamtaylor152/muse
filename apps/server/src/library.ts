@@ -357,7 +357,7 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
   if (type === 'tv') await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
 }
 
-type TmdbSeason = { season_number: number; name: string; air_date: string | null; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null }[] };
+type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };
 
 /** Creates/updates season and episode units from TMDB. Episodes gone upstream are marked orphaned, never deleted. */
 export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
@@ -373,12 +373,12 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   const seen = new Set<string>();
   for (const s of show.seasons) {
     const season = await tmdb.get<TmdbSeason>(`/tv/${t.value}/season/${s.season_number}`);
-    const seasonUnit = await upsertUnit(db, workId, null, 'season', `tmdb-season:${t.value}:${s.season_number}`, { title: s.name, airDate: s.air_date, numbering: { aired: { season: s.season_number } }, monitored: monitoredSeason(s.season_number) });
+    const seasonUnit = await upsertUnit(db, workId, null, 'season', `tmdb-season:${t.value}:${s.season_number}`, { title: s.name, airDate: s.air_date, numbering: { aired: { season: s.season_number } }, monitored: monitoredSeason(s.season_number), metadata: { poster: season.poster_path ?? s.poster_path ?? null, overview: season.overview || null } });
     seen.add(seasonUnit);
     for (const e of season.episodes ?? []) {
       seen.add(await upsertUnit(db, workId, seasonUnit, 'episode', String(e.id), {
         title: e.name, airDate: e.air_date, numbering: { aired: { season: e.season_number, episode: e.episode_number } },
-        monitored: monitoredSeason(e.season_number), metadata: { overview: e.overview, runtime: e.runtime ?? null },
+        monitored: monitoredSeason(e.season_number), metadata: { overview: e.overview, runtime: e.runtime ?? null, still: e.still_path ?? null },
       }));
     }
   }

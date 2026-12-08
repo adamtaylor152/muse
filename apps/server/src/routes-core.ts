@@ -94,6 +94,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       db.query(`select id, path, size::float8 as size, facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
       db.query(
         `select u.id, u.parent_id as "parentId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
+                u.metadata->>'poster' as poster, u.metadata->>'still' as still, u.metadata->>'overview' as overview, (u.metadata->>'runtime')::int as runtime,
                 exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile"
          from unit u where u.work_id = $1 order by (u.numbering->'aired'->>'season')::int nulls first, (u.numbering->'aired'->>'episode')::int nulls first`,
         [id],
