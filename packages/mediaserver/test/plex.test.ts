@@ -6,6 +6,7 @@ import {
   createPin,
   parsePlexWebhook,
   plexResources,
+  setPlexClientId,
   plexUser,
   plexHomeUsers,
   findPlexConnection,
@@ -89,6 +90,13 @@ test('plexResources keeps servers and orders connections local, https, relay las
       'https://relay.plex.direct:8443',
     ],
   );
+});
+
+test('plex.tv calls carry the installation client ID when none is given (plex.tv refuses resources without it)', async () => {
+  const { fetch, calls } = stubFetch({ '/api/v2/resources': [] });
+  setPlexClientId('install-id');
+  await plexResources('t', { fetch });
+  assert.equal(calls[0]!.headers['x-plex-client-identifier'], 'install-id');
 });
 
 const server = (fetch: typeof globalThis.fetch) => new PlexServer({ url: 'http://pms:32400/', token: 'pms-token', clientId: 'muse-client', fetch });
