@@ -68,3 +68,14 @@ test('own metadata keys are stored but never sent back, and can be cleared', { s
   assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: false, tvdb: false });
   await app.close();
 });
+
+test('possible duplicates match titles the way people write them, a year apart, but not remakes', async () => {
+  const { possibleDuplicates } = await import('../src/routes-core.ts');
+  const w = (id: string, title: string, year: number | null, kind = 'movie') => ({ id, kind, title, year, path: null, files: 0, identified: false });
+  const groups = possibleDuplicates([
+    w('a', 'The Office', 2005, 'series'), w('b', 'Office, The', 2005, 'series'), w('c', 'The Office', 2005),
+    w('d', 'Dune', 1984), w('e', 'Dune', 2021), w('f', 'Dune', 2020),
+    w('g', 'Amélie', 2001), w('h', 'Amelie', null), w('i', 'Law & Order', 1990, 'series'), w('j', 'Law and Order', 1990, 'series'),
+  ]);
+  assert.deepEqual(groups.map((g) => g.map((x) => x.id).sort()).sort(), [['a', 'b'], ['e', 'f'], ['g', 'h'], ['i', 'j']]);
+});

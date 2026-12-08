@@ -8,6 +8,34 @@ import { enqueue, events, logActivity, resolve, type AttentionAction } from './j
 import { entryById, upsertWork } from './library.ts';
 import { mapFileUnits } from './scanner.ts';
 
+type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
+
+/** Title as people mean it: no accents, case, punctuation, leading article ("The Office" = "Office, The"), "&" = "and". */
+export const titleKey = (t: string) => t.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/&/g, ' and ')
+  .replace(/,\s*(the|a|an)\s*$/, '').replace(/^(the|a|an)\s+/, '').replace(/[^\p{L}\p{N}]+/gu, '');
+
+/**
+ * Same kind and title key, with years at most one apart (release vs air dates differ) or one year unknown.
+ * ponytail: groups chain through years (2001, 2002, 2003 form one group); split on year gaps if that shows up.
+ */
+export function possibleDuplicates(works: DupCandidate[]) {
+  const byKey = Map.groupBy(works, (w) => `${w.kind}\u0000${titleKey(w.title)}`);
+  const groups: DupCandidate[][] = [];
+  for (const same of byKey.values()) {
+    if (same.length < 2) continue;
+    const dated = same.filter((w) => w.year != null).sort((a, b) => a.year! - b.year!);
+    const undated = same.filter((w) => w.year == null);
+    const runs: DupCandidate[][] = [];
+    for (const w of dated) {
+      const run = runs.at(-1);
+      if (run && w.year! - run.at(-1)!.year! <= 1) run.push(w); else runs.push([w]);
+    }
+    if (undated.length) (runs.length === 1 ? runs[0]!.push(...undated) : runs.push(undated));
+    groups.push(...runs.filter((r) => r.length > 1));
+  }
+  return groups;
+}
+
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 const notFound = (what: string) => Object.assign(new Error(`${what} not found`), { statusCode: 404 });
 
@@ -137,16 +165,13 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       db.query(`select u.id, u.title, u.numbering, w.id as "workId", w.title as "workTitle" from unit u join work w on w.id = u.work_id
                 where u.status = 'orphaned' and exists (select 1 from file f where u.id = any (f.unit_ids)) order by w.title limit 200`),
       db.query<{ id: string; title: string; path: string }>(`select id, title, path from work where added_at is not null and path is not null order by title`),
-      // ponytail: same kind + title (letters and digits only) + year; fuzzy matching when this misses real duplicates.
-      db.query(`select json_agg(json_build_object('id', w.id, 'title', w.title, 'year', w.year, 'path', w.path,
-                  'files', (select count(*) from file f where f.work_id = w.id), 'identified', exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current'))
-                  order by w.added_at) as works
-                from work w where w.added_at is not null and w.status = 'active'
-                group by w.kind, lower(regexp_replace(w.title, '[^[:alnum:]]+', '', 'g')), w.year having count(*) > 1 limit 200`),
+      db.query<DupCandidate>(`select w.id, w.kind, w.title, w.year, w.path, (select count(*)::int from file f where f.work_id = w.id) as files,
+                exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current') as identified
+                from work w where w.added_at is not null and w.status = 'active' order by w.added_at`),
     ]);
     const missing = [];
     for (const w of folders.rows) if (!(await stat(w.path).catch(() => undefined))) missing.push(w);
-    return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200), duplicates: duplicates.rows.map((r) => r.works) };
+    return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200), duplicates: possibleDuplicates(duplicates.rows).slice(0, 200).map((g) => g.map(({ kind: _, ...w }) => w)) };
   });
 
   /** Folds another copy of the same title into this one (undoable from Activity). */
