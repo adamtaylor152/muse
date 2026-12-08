@@ -64,8 +64,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST | `/api/invites` | Admin. List invites; make one `{ email?, note?, roles?, days?, send?, baseUrl? }` (default 7 days, request and report roles). The token comes back once, in the POST response; the link is `<MUSE address>/#/invite/<token>`. With `send: true` the link is emailed to `email` through the first shared email channel instead (the address is the Public URL setting, else `baseUrl`) and no token is returned: 400 without an email channel, 502 if sending fails (no invite is kept). |
 | DELETE | `/api/invites/:id` | Admin. Cancels an invite. |
 | POST | `/api/users/import-plex` | Admin. Adds everyone the owner shares Plex with (friends and Plex Home, managed users included); links by matching email. Returns `{ added, linked }`. |
-| GET, POST | `/api/users` | List users; add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
-| PATCH, DELETE | `/api/users/:id` | Change or remove a user. You can't remove your own admin role. |
+| POST | `/api/users/import-jellyfin` | Admin. Adds everyone with an account on the connected Jellyfin or Emby server; links an unlinked MUSE account with the same username instead. Returns `{ added, linked, kind }`. |
+| GET | `/api/users/accounts` | Admin. Accounts a person can be linked to: `{ plex: [{ id, name, thumb }] \| null, jellyfin: [...] \| null, jellyfinKind: 'jellyfin' \| 'emby' \| null }` (null when not connected or unreachable). |
+| GET, POST | `/api/users` | List users (with `plexId`, `jellyfinId`); add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
+| PATCH, DELETE | `/api/users/:id` | Change or remove a user. PATCH also takes `avatar` (a `data:image/png\|jpeg\|webp;base64,` URL or an `https://` address, or null), `plexId` and `jellyfinId` (the account's ID there, or null to unlink; 409 if someone else has it). You can't remove your own admin role or your last way to sign in. |
 | GET, PUT | `/api/settings/auth` | `{ publicUrl?, oidc? }`. |
 
 ### Library (`app.ts`, `routes-core.ts`)
