@@ -24,39 +24,55 @@ after(async () => {
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 
-test('lists expire within hours; title and person pages never do', () => {
-  assert.equal(ttlFor('/trending/all/week'), 6 * 3_600_000);
-  assert.equal(ttlFor('/movie/popular'), 6 * 3_600_000);
-  assert.equal(ttlFor('/search/multi'), 6 * 3_600_000);
-  assert.equal(ttlFor('/movie/550'), null);
-  assert.equal(ttlFor('/person/287'), null);
-  assert.equal(ttlFor('/tv/1399/recommendations'), null);
+test('lists are re-checked after 6 hours, an airing show weekly, everything else monthly', () => {
+  const H = 3_600_000, D = 24 * H;
+  assert.equal(ttlFor('/trending/all/week'), 6 * H);
+  assert.equal(ttlFor('/movie/popular'), 6 * H);
+  assert.equal(ttlFor('/search/multi'), 6 * H);
+  assert.equal(ttlFor('/movie/550', { status: 'Released' }), 30 * D);
+  assert.equal(ttlFor('/person/287', {}), 30 * D);
+  assert.equal(ttlFor('/tv/1399', { status: 'Ended', in_production: false }), 30 * D);
+  assert.equal(ttlFor('/tv/94997', { status: 'Returning Series', in_production: true }), 7 * D);
+  assert.equal(ttlFor('/tv/94998', { status: 'In Production', in_production: true }), 7 * D);
 });
 
-test('a TMDB page is fetched once, whatever the query order, and kept for good; lists are refreshed', { skip }, async () => {
+test('a TMDB page is fetched once whatever the query order, re-checked when due, and an old copy covers a TMDB outage', { skip }, async () => {
   const asked: string[] = [];
+  let down = false;
   const fake = (async (u: string) => {
-    asked.push(new URL(u).pathname);
-    return new Response(JSON.stringify({ id: 550, title: 'Fight Club', n: asked.length }), { headers: { 'content-type': 'application/json' } });
+    const path = new URL(u).pathname;
+    asked.push(path);
+    if (down) return new Response('busy', { status: 503 });
+    const airing = path === '/3/tv/2';
+    return new Response(JSON.stringify({ id: 1, n: asked.length, status: airing ? 'Returning Series' : 'Ended', in_production: airing }), { headers: { 'content-type': 'application/json' } });
   }) as typeof fetch;
   const app = buildApp({ db, tmdb: new Tmdb({ apiKey: 'test', fetch: fake }), images });
-  const get = (q: string) => app.inject({ url: `/api/tmdb/movie/550?${q}` });
-  const [a, b] = await Promise.all([get('append_to_response=credits&language=en-US'), get('language=en-US&append_to_response=credits')]);
-  assert.equal(a.json().title, 'Fight Club');
-  assert.deepEqual(b.json(), a.json());
-  assert.equal((await get('language=en-US&append_to_response=credits')).json().n, 1);
-  assert.deepEqual(asked, ['/3/movie/550'], 'one upstream request for three views');
+  const get = async (path: string, q = '') => (await app.inject({ url: `/api/tmdb${path}?${q}` })).json().n;
+  const age = (days: number) => db.query(`update api_cache set fetched_at = now() - make_interval(days => $1)`, [days]);
 
-  await app.inject({ url: '/api/tmdb/trending/all/week' });
-  assert.equal(asked.length, 2);
-  await db.query(`update api_cache set fetched_at = now() - interval '2 years'`);
-  assert.equal((await get('language=en-US&append_to_response=credits')).json().n, 1, 'a title page is never fetched again');
-  await app.inject({ url: '/api/tmdb/trending/all/week' });
-  assert.deepEqual(asked, ['/3/movie/550', '/3/trending/all/week', '/3/trending/all/week'], 'a stale list is fetched again');
+  const [a, b] = await Promise.all([get('/tv/1', 'append_to_response=credits&language=en-US'), get('/tv/1', 'language=en-US&append_to_response=credits')]);
+  assert.equal(a, 1);
+  assert.equal(b, 1);
+  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 1);
+  assert.deepEqual(asked, ['/3/tv/1'], 'one upstream request for three views');
 
-  await db.query(`update api_cache set fetched_at = now() - interval '2 years'`);
+  await get('/tv/2');
+  await age(8);
+  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 1, 'an ended show is kept past a week');
+  assert.equal(await get('/tv/2'), 3, 'an airing show is re-checked after a week');
+  await age(31);
+  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 4, 'everything is re-checked after a month');
+
+  await age(31);
+  down = true;
+  assert.equal(await get('/tv/2'), 3, 'TMDB failing: the old copy is served');
+  down = false;
+  assert.equal(await get('/tv/2'), asked.length, 'and it is asked again next view'); // after the client's own retries of the 503s
+
+  await get('/trending/all/week');
+  await age(400);
   await pruneApiCache(db);
-  assert.deepEqual((await db.query(`select key from api_cache`)).rows.map((r) => r.key), ['tmdb:/movie/550?append_to_response=credits&language=en-US'], 'cleanup drops old lists only');
+  assert.deepEqual((await db.query(`select key from api_cache order by key`)).rows.map((r) => r.key), ['tmdb:/tv/1?append_to_response=credits&language=en-US', 'tmdb:/tv/2?'], 'cleanup drops old lists only');
   await app.close();
 });
 

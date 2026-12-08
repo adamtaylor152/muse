@@ -6,11 +6,17 @@ import { dirname, join } from 'node:path';
 import type pg from 'pg';
 
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 const LIST = /^\/(trending|discover|search)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)$/;
-/** Lists move daily, so they're kept for 6 hours. Title and person pages are fetched once and kept for good. */
-export const ttlFor = (path: string) => (LIST.test(path) ? 6 * HOUR : null);
+/** How long a copy is used before TMDB is asked again: lists 6 hours, a show still airing a week, anything else a month. */
+export const ttlFor = (path: string, body?: unknown) => {
+  if (LIST.test(path)) return 6 * HOUR;
+  const b = body as { in_production?: boolean; status?: string } | undefined;
+  if (/^\/tv\/\d+$/.test(path) && (b?.in_production || b?.status === 'Returning Series')) return 7 * DAY;
+  return 30 * DAY;
+};
 
-/** Drops list copies long past their 6 hours (run daily). Title and person pages are never dropped. */
+/** Drops list copies long past their 6 hours (run daily). Title and person pages stay: a month-old copy is re-checked on view. */
 export const pruneApiCache = (db: pg.Pool) =>
   db.query(`delete from api_cache where fetched_at < now() - interval '1 day'
             and (key ~ '^tmdb:/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
@@ -29,10 +35,15 @@ const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
 export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, string>, fetchIt: () => Promise<T>): Promise<T> {
   const key = `tmdb:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
   return once(key, async () => {
-    const ttl = ttlFor(path);
-    const { rows } = await db.query<{ body: T }>(`select body from api_cache where key = $1 and ($2::float8 is null or fetched_at > now() - make_interval(secs => $2))`, [key, ttl && ttl / 1000]);
-    if (rows[0]) return rows[0].body;
-    const body = await fetchIt(); // errors aren't cached: the next view asks again
+    const { rows: [hit] } = await db.query<{ body: T; age: number }>(`select body, extract(epoch from now() - fetched_at)::float8 * 1000 as age from api_cache where key = $1`, [key]);
+    if (hit && hit.age < ttlFor(path, hit.body)) return hit.body;
+    let body: T;
+    try {
+      body = await fetchIt();
+    } catch (err) {
+      if (hit) return hit.body; // TMDB down or rate-limiting: the old copy beats an error page; asked again next view
+      throw err;
+    }
     await db.query(`insert into api_cache (key, body) values ($1, $2) on conflict (key) do update set body = excluded.body, fetched_at = now()`, [key, JSON.stringify(body)]);
     return body;
   });
