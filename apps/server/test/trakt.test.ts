@@ -74,7 +74,9 @@ const f = (async (input: string | URL, init?: RequestInit) => {
     if (p === '/sync/history') {
       const sent = body as typeof historyPosts[number];
       historyPosts.push(sent);
-      return json({ added: {}, not_found: { movies: sent.movies.filter((m) => m.ids.tmdb === 999).map((m) => ({ ids: m.ids })), shows: [] } }, 201);
+      // Film 999 and Breaking Bad S1E2 are unknown to Trakt; it echoes them back as sent.
+      const episodes = sent.shows.filter((x) => x.ids.tmdb === 1396).map((x) => ({ ids: x.ids, seasons: x.seasons.map((se) => ({ number: se.number, episodes: se.episodes.filter((e) => se.number === 1 && e.number === 2) })).filter((se) => se.episodes.length) })).filter((x) => x.seasons.length);
+      return json({ added: {}, not_found: { movies: sent.movies.filter((m) => m.ids.tmdb === 999).map((m) => ({ ids: m.ids })), shows: [], seasons: [], episodes } }, 201);
     }
     if (p === '/users/me/lists') return json([{ name: 'Mine', description: null, item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } }]);
     if (p === '/users/likes/lists') return json([{ list: { name: 'Shared with me', item_count: 3, privacy: 'public', ids: { trakt: 9, slug: 'picks' }, user: { username: 'Sam', ids: { slug: 'sam' } } } }]);
@@ -243,6 +245,9 @@ test('Trakt history: opted in, finished plays go to Trakt once each; from now on
   assert.equal(historyPosts.length, 1);
   assert.deepEqual(historyPosts[0]!.movies.map((m) => m.ids.tmdb), [999], 'half-watched, someone else’s and from before turning it on: not sent');
   assert.equal((await db.query(`select count(*)::int as n from attention where dedupe_key = $1 and resolved_at is null`, [`trakt-history-missing:${kidId}`])).rows[0].n, 1, 'a title Trakt doesn’t know is reported');
+  const marks = (await db.query(`select play_id, found from trakt_history_sent where user_id = $1`, [kidId])).rows as { play_id: string; found: boolean }[];
+  assert.deepEqual(marks.map((m) => m.found).sort(), [false, false, true], 'partly accepted: E1 sent; E2 and the unknown film not found');
+  assert.match((await db.query(`select title from attention where dedupe_key = $1`, [`trakt-history-missing:${kidId}`])).rows[0].title, /didn’t recognise 2 /);
   assert.deepEqual(historyPosts[0]!.shows.map((s) => [s.ids.tmdb, s.seasons.map((x) => [x.number, x.episodes.map((e) => e.number)])]), [[1396, [[1, [1, 2]]]]]);
   await sendAllTraktHistory(db, t);
   assert.equal(historyPosts.length, 1, 'sent once (and the unknown title isn’t tried again every run)');
