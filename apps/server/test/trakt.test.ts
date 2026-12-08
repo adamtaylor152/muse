@@ -58,6 +58,7 @@ const f = (async (input: string | URL, init?: RequestInit) => {
   if (u.host === 'api.trakt.tv') {
     const h = new Headers(init?.headers);
     assert.equal(h.get('trakt-api-key'), 'cid');
+    if (!h.get('user-agent')?.startsWith('MUSE')) return new Response('<!DOCTYPE html>', { status: 403 }); // as Trakt does
     if (h.get('authorization') !== `Bearer ${access}`) return json({}, 401);
     const p = u.pathname;
     if (p === '/users/settings') return json({ user: { username: 'Kid', ids: { slug: 'kid' } } });

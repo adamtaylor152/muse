@@ -10,6 +10,8 @@ import { seal, unseal } from './secrets.ts';
 
 type Fetch = typeof fetch;
 const API = 'https://api.trakt.tv';
+/** Trakt turns away Node's default User-Agent (`node`) with a 403, so every call names itself. */
+const UA = 'MUSE/1.0 (+https://github.com/adamtaylor152/muse)';
 type Tokens = { access_token: string; refresh_token: string; expires_in: number; created_at: number };
 type Ids = { trakt: number; slug: string; tmdb?: number | null };
 type Entry = { type?: string; movie?: { title: string; year?: number; ids: Ids }; show?: { title: string; year?: number; ids: Ids } };
@@ -86,7 +88,7 @@ export function trakt(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch
     if (!t) throw new TraktError('Connect Trakt first', 409);
     const res = await f(`${API}${path}`, {
       method: init.method ?? 'GET',
-      headers: { 'content-type': 'application/json', 'trakt-api-version': '2', 'trakt-api-key': await client(), authorization: `Bearer ${t}` },
+      headers: { 'content-type': 'application/json', 'user-agent': UA, 'trakt-api-version': '2', 'trakt-api-key': await client(), authorization: `Bearer ${t}` },
       ...(init.body ? { body: JSON.stringify(init.body) } : {}),
     });
     if (res.status === 401 && !retried) {
@@ -116,7 +118,7 @@ export function trakt(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch
       const r = await agg!.json<Tokens & { state: string }>('/v1/trakt/device/token', { code: unseal(d.code) });
       if (r.state !== 'ok') return { state: r.state };
       await db.query(`delete from setting where key = $1`, [`trakt.device:${userId}`]);
-      const settings = await (await f(`${API}/users/settings`, { headers: { 'trakt-api-version': '2', 'trakt-api-key': await client(), authorization: `Bearer ${r.access_token}` } })).json() as { user: { username: string; ids: { slug: string } } };
+      const settings = await (await f(`${API}/users/settings`, { headers: { 'user-agent': UA, 'trakt-api-version': '2', 'trakt-api-key': await client(), authorization: `Bearer ${r.access_token}` } })).json() as { user: { username: string; ids: { slug: string } } };
       await save(userId, r, { slug: settings.user.ids.slug, username: settings.user.username });
       await resolve(db, `trakt:${userId}`);
       return { state: 'connected', username: settings.user.username };
