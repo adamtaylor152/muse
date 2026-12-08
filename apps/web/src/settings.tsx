@@ -945,7 +945,7 @@ function WatchlistSync() {
     </div>
   );
 }
-/** Trakt for this person: sign in with a code on trakt.tv (MUSE's aggregator holds the app secret, not this server). */
+/** Trakt for this person: sign in with a code on trakt.tv (through MUSE's aggregator, which holds the Trakt app). */
 function TraktConnect() {
   const { data, reload, setData } = useApi<{ available: boolean; connected: boolean; username: string | null; expired: boolean; history: boolean }>('/me/trakt');
   const [asking, setAsking] = useState(false);

@@ -64,6 +64,37 @@
         "MUSE_API=http://127.0.0.1:4110 exec pnpm --filter @muse/web exec vite --port 5176 --strictPort --bypass-lock"
       ],
       "port": 5176
+    },
+    {
+      "name": "lists-aggregator",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "set -a; . $HOME/Github/ArrNext/.env; set +a; cd /private/tmp/claude-502/s/758327398052/scratchpad/agg-lists && DATABASE_URL=\"${DATABASE_URL%/*}/muse_aggregator_preview\" PORT=4195 CHANGES=off ANON_RATE_LIMIT_PER_MINUTE=100000 MISS_LIMIT_PER_MINUTE=100000 CACHE_DIR=/private/tmp/claude-502/s/758327398052/scratchpad/agg-lists/.cache exec node apps/aggregator/src/main.ts"
+      ],
+      "port": 4195,
+      "env": {
+        "TRAKT_CLIENT_ID": "preview-only",
+        "TRAKT_CLIENT_SECRET": "preview-only"
+      }
+    },
+    {
+      "name": "lists-server",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "set -a; . $HOME/Github/ArrNext/.env; set +a; DATABASE_URL=\"${DATABASE_URL%/*}/muse_preview\" MUSE_AGGREGATOR_URL=http://127.0.0.1:4195 PORT=4112 MUSE_WORKER=off exec node apps/server/src/main.ts"
+      ],
+      "port": 4112
+    },
+    {
+      "name": "lists-web",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "MUSE_API=http://127.0.0.1:4112 exec pnpm --filter @muse/web exec vite --port 5178 --strictPort --bypass-lock"
+      ],
+      "port": 5178
     }
   ]
 }
