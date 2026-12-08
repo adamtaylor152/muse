@@ -1,0 +1,59 @@
+# Running a demo locally
+
+There are two local demos. Both use their own throwaway database next to your dev database (`muse`), which they never touch.
+
+| | Preview (design prototype) | Demo from Sonarr/Radarr |
+|---|---|---|
+| What it shows | A small, fully populated library: files at different qualities, seasons, history, requests, things needing attention, searches and downloads in progress | Your real library, imported from copies of `sonarr.db` and `radarr.db` |
+| Database | `muse_preview` | `muse_demo` |
+| Files | `.preview/` in the repo (git-ignored, empty sparse files) | None; read-only, nothing is searched or downloaded |
+| Web | http://localhost:5176 | http://localhost:5174 |
+| API server | 4110 | 4100 (`MUSE_WORKER=off`) |
+| Extra | Fake indexer and download clients on 4180 | None |
+
+Use the preview for design and UI work. It is the one to reach for unless you need the real library.
+
+## Before you start
+
+- Postgres running, and `.env` in the repo root (copy `.env.example`). The demos read `DATABASE_URL` and swap the database name.
+- `pnpm install` done.
+- The preview also needs TMDB data: the shared metadata cache (default, `MUSE_AGGREGATOR_URL`) or `TMDB_API_KEY`. It creates a sign-in from `MUSE_DEV_USERNAME` and `MUSE_DEV_PASSWORD` in `.env`. Never print, paste or commit those values.
+
+The servers are defined in `.claude/launch.json`. Agents start them with the browser preview tool (`preview_start` with the name); people can run the command from that file in a terminal.
+
+## Preview
+
+1. Build the data (drops and recreates `muse_preview` and `.preview/`, takes about a minute):
+   ```bash
+   node --env-file=.env scripts/preview/seed.ts
+   ```
+2. Start `preview-fakes` (4180), `preview-server` (4110) and `preview-web` (5176).
+3. Open http://localhost:5176 and sign in with the dev account from `.env`.
+
+Good pages to check: a movie with a 4K file (Dune: Part Two, `/#/title/movie-693134`), a 1080p movie (Oppenheimer, `/#/title/movie-872585`), a partly downloaded show (Severance, `/#/title/tv-95396`), something not downloaded yet (Avengers: Doomsday, `/#/title/movie-1003596`) and a title outside the library (Fight Club, `/#/title/movie-550`).
+
+Things to know:
+
+- **Reseeding recreates the database**, so restart `preview-server` afterwards and sign in again (every session is gone).
+- **Server code changes need a `preview-server` restart.** Web changes reload on their own (Vite).
+- Files sit where an import would put them, named by the naming format (e.g. `Oppenheimer (2023) [1080p Blu-ray].mkv`). The release name and its facts (codec, audio, group) are kept in the database, as a real import does.
+- The fakes never touch the internet: releases are made up from the search words, and finished downloads are empty files in `.preview/downloads`. State is in `.preview/fakes.json`.
+- No music in the preview yet.
+
+## Demo from Sonarr/Radarr
+
+1. Put copies of `sonarr.db` and/or `radarr.db` in a folder (they're opened read-only, but use copies anyway).
+2. Build `muse_demo`:
+   ```bash
+   node --env-file=.env scripts/demo-from-arr.ts ~/muse-demo
+   ```
+3. Start `demo-server` (4100) and `demo-web` (5174), then open http://localhost:5174.
+
+Indexers and download clients are never imported (the copies hold real keys), and the server runs with `MUSE_WORKER=off`: no scheduled jobs, searches, downloads or folder watching.
+
+## Checking a page as an agent
+
+- Open your own browser tab for checks and close it when done; don't drive a tab the user is looking at.
+- Check desktop (1440 wide) and phone (the `mobile` preset, 375 wide), then reset the viewport to `desktop`.
+- On phones the emulator zooms out when anything overflows, so `innerWidth` can read wider than 375. Measure with `document.documentElement.clientWidth` against `scrollWidth`, and look for elements whose `getBoundingClientRect().right` passes it.
+- To sign in from a script after a reseed, `POST /api/auth/login` with `{ username, password }` from `.env`, then reload.
