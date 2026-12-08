@@ -182,4 +182,4 @@ export const PROVIDER_RATES: Record<string, number> = {
   'query.wikidata.org': 1,
 };
 
-export { assembleTitle, normTitle, sameTitle, type Match, type Sources } from './title.ts';
+export { assembleTitle, normTitle, sameTitle, type Match, type Resolve, type Sources } from './title.ts';

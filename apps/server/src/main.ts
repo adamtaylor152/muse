@@ -36,6 +36,9 @@ const key = own.tmdb ?? process.env.TMDB_API_KEY;
 // MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
 const aggUrl = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
 const agg = aggUrl === 'off' ? undefined : aggregator(aggUrl, { token: process.env.MUSE_AGGREGATOR_TOKEN });
+// The aggregator also publishes the change stream (edits, merged IDs, deletions): every install follows it unless
+// FEED_URL points somewhere else.
+if (agg && !process.env.FEED_URL) process.env.FEED_URL = `${aggUrl.replace(/\/+$/, '')}/v1`;
 // Every TMDB read (title pages, adding to the library, refreshes, matching scanned files) goes to the aggregator first;
 // TMDB itself only when it's away, paced because the licence asks us not to hammer the API. With the aggregator,
 // MUSE works without a TMDB key of its own.

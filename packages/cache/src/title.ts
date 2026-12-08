@@ -11,10 +11,13 @@ type TvmazeShow = { id: number; name: string; premiered: string | null; external
 type Tvmaze = { lookup(by: { thetvdb: number } | { imdb: string }): Promise<TvmazeShow>; full(id: number): Promise<TvmazeShow> };
 type Wikidata = { idsFor(by: { wikidataId: string }): Promise<{ imdbId: string | null; tmdbMovieId: number | null; tmdbTvId: number | null; tvdbId: number | null }[]> };
 
-export type Sources = { tmdb: Tmdb; tvdb?: Tvdb; tvmaze?: Tvmaze; wikidata?: Wikidata; omdbKey?: string; fetch?: typeof fetch };
+/** Where an ID stands now, per the change feed: merged into another (`current` with a new value) or deleted upstream. */
+export type Resolve = (provider: string, namespace: string, value: string) => Promise<{ value: string; status: 'current' | 'deleted' }>;
+
+export type Sources = { tmdb: Tmdb; tvdb?: Tvdb; tvmaze?: Tvmaze; wikidata?: Wikidata; omdbKey?: string; fetch?: typeof fetch; resolve?: Resolve };
 
 /** How each provider's record was tied to this title. `id`: it names our TMDB/IMDb ID. `title`: title and year agree. */
-export type Match = { source: string; id?: string | number; how: 'id' | 'title' | 'mismatch' | 'unavailable' };
+export type Match = { source: string; id?: string | number; how: 'id' | 'title' | 'mismatch' | 'unavailable' | 'redirected' };
 
 type TmdbTitle = {
   id: number; title?: string; name?: string; original_title?: string; original_name?: string;
@@ -48,15 +51,19 @@ const DETAILS = { movie: 'credits,release_dates', tv: 'aggregate_credits,content
  * facts. Gaps in TMDB are filled, never overwritten. Every provider's full answer is kept on its own (api_cache), matched
  * or not, so we hold a complete copy and assembling again asks nobody.
  */
-export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: Record<string, string>, src: Sources) {
+export async function assembleTitle(db: pg.Pool, kind: Kind, requested: number, query: Record<string, string>, src: Sources) {
+  // A merged ID is followed to the surviving title; a deleted one still gets our last copy, flagged, never nothing.
+  const known = await src.resolve?.('tmdb', kind, String(requested)).catch(() => undefined);
+  const asked = known?.status === 'current' && /^\d+$/.test(known.value) ? Number(known.value) : requested;
   // We keep a full copy of what every provider has on the title, so each one is asked for its fullest record.
   const params = {
     include_image_language: 'en,null',
     ...query,
     append_to_response: `${DETAILS[kind]},recommendations,similar,external_ids,videos,watch/providers,images,keywords,alternative_titles,translations`,
   };
-  const path = `/${kind}/${id}`;
-  const t = await cachedJson(db, path, params, () => src.tmdb.get<TmdbTitle>(path, params)); // a 404 here is the answer
+  const path = `/${kind}/${asked}`;
+  const t = await cachedJson(db, path, params, () => src.tmdb.get<TmdbTitle>(path, params)); // no copy and a 404: the answer
+  const id = t.id || asked; // TMDB also serves the surviving record under a merged ID, quietly
   const ext = (t.external_ids ??= {});
   const me = { titles: [t.title, t.name, t.original_title, t.original_name], year: yearOf(t.release_date ?? t.first_air_date) };
   const match: Match[] = [{ source: 'tmdb', id, how: 'id' }];
@@ -109,6 +116,14 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
     ext.tvdb_id = hits?.find((h) => h.movie)?.movie?.id ?? null;
   }
   let tvdb: TvdbTitle | undefined;
+  if (ext.tvdb_id && src.resolve) {
+    const was = ext.tvdb_id;
+    const now = await src.resolve('tvdb', kind === 'tv' ? 'series' : 'movie', String(was)).catch(() => undefined);
+    if (now?.status === 'current' && now.value !== String(was) && /^\d+$/.test(now.value)) {
+      ext.tvdb_id = Number(now.value); // TMDB still points at a record TVDB merged away
+      match.push({ source: 'tvdb', id: was, how: 'redirected' });
+    }
+  }
   const tvdbId = ext.tvdb_id;
   if (tvdbId && src.tvdb) {
     const tvdbKind = kind === 'tv' ? 'series' : 'movies';
@@ -153,6 +168,10 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
     tvdb: tvdb && { id: tvdb.id, name: tvdb.name, status: tvdb.status?.name, network: tvdb.originalNetwork?.name, score: tvdb.score, image: tvdb.image },
     match,
     partial,
+    /** The ID asked for when it was merged into this one. */
+    redirectedFrom: id !== requested ? requested : null,
+    /** The provider removed this title; this is our last copy. */
+    deletedUpstream: known?.status === 'deleted',
     assembledAt: new Date().toISOString(),
   };
   return { ...t, muse };
