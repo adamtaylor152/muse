@@ -277,7 +277,9 @@ export async function syncTraktWatchlist(db: pg.Pool, t: TraktClient, userId: st
 }
 
 type Watched = { server_id: string; key: string; title: string; media_type: 'movie' | 'episode'; season: number | null; episode: number | null; watched_at: Date; tmdb: number };
-type NotFound = { movies?: { ids?: { tmdb?: number } }[]; shows?: { ids?: { tmdb?: number } }[] };
+type Nested = { ids?: { tmdb?: number }; seasons?: { number: number; episodes?: { number: number }[] }[] };
+/** Trakt's `not_found`: what it was sent, as sent. A known show's unknown season or episode comes back nested under the show. */
+type NotFound = { movies?: { ids?: { tmdb?: number } }[]; shows?: Nested[]; seasons?: Nested[]; episodes?: Nested[] };
 const BATCH = 500;
 
 /**
@@ -310,11 +312,17 @@ export async function sendTraktHistory(db: pg.Pool, t: TraktClient, userId: stri
       seasons: [...Map.groupBy(eps, (e) => e.season!)].map(([number, es]) => ({ number, episodes: es.map((e) => ({ number: e.episode!, watched_at: at(e) })) })),
     }));
     const res = await t.call<{ not_found?: NotFound } | undefined>(userId, '/sync/history', { method: 'POST', body: { movies, shows } });
-    // Titles Trakt doesn't know are kept as not found (so they aren't sent again every run) and reported.
-    // ponytail: matched by film or show; an unknown episode of a known show isn't told apart (Trakt adds the rest).
-    const unknownMovies = new Set((res?.not_found?.movies ?? []).map((m) => m.ids?.tmdb));
-    const unknownShows = new Set((res?.not_found?.shows ?? []).map((m) => m.ids?.tmdb));
-    const found = rows.map((r) => !(r.media_type === 'movie' ? unknownMovies : unknownShows).has(r.tmdb));
+    // Titles Trakt doesn't know are kept as not found (so they aren't sent again every run) and reported: films, whole
+    // shows, and a known show's seasons or episodes.
+    const nf = res?.not_found ?? {};
+    const unknown = new Set<string>([
+      ...(nf.movies ?? []).map((m) => `movie:${m.ids?.tmdb}`),
+      ...(nf.shows ?? []).map((x) => `show:${x.ids?.tmdb}`),
+      ...[...(nf.seasons ?? []), ...(nf.episodes ?? [])].flatMap((x) => (x.seasons ?? []).flatMap((se) =>
+        se.episodes?.length ? se.episodes.map((e) => `ep:${x.ids?.tmdb}:${se.number}:${e.number}`) : [`season:${x.ids?.tmdb}:${se.number}`])),
+    ]);
+    const found = rows.map((r) => !(r.media_type === 'movie' ? unknown.has(`movie:${r.tmdb}`)
+      : unknown.has(`show:${r.tmdb}`) || unknown.has(`season:${r.tmdb}:${r.season}`) || unknown.has(`ep:${r.tmdb}:${r.season}:${r.episode}`)));
     await db.query(`insert into trakt_history_sent (user_id, server_id, play_id, found) select $1, unnest($2::uuid[]), unnest($3::text[]), unnest($4::boolean[]) on conflict do nothing`,
       [userId, rows.map((r) => r.server_id), rows.map((r) => r.key), found]);
     rows.forEach((r, i) => { if (!found[i]) missing.push(r.title); });
