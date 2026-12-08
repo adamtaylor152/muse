@@ -420,35 +420,36 @@ export function Title() {
         </div>
       </div>
       {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
-      {about?.watch && showAbout && (
-        <section className="title-section watch" aria-label="Where to watch">
-        <div>
-          <h2>Where to watch</h2>
-          {about.watch.services.length > 0 && (
-            <ul className="providers">
-              {about.watch.services.map((p) => (
-                <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
-              ))}
-            </ul>
-          )}
-          <p className="muted fine">{about.watch.services.length ? 'Included with these services. ' : ''}{about.watch.link && <a href={about.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
-        </div>
-        </section>
-      )}
-      {entry && <WorkPanel workId={entry.id} />}
-      {about && showAbout && (
-        <section className="title-section title-about" aria-label="About">
-          <div className="title-about-main">
-            <div className="title-links">
-              <h2>Links</h2>
-              <ul>{about.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
-            </div>
+      {(() => {
+        const info = about && showAbout ? about : undefined;
+        const watch = info?.watch && (
+          <section className="watch" aria-label="Where to watch">
+            <h2>Where to watch</h2>
+            {info.watch.services.length > 0 && (
+              <ul className="providers">
+                {info.watch.services.map((p) => (
+                  <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
+                ))}
+              </ul>
+            )}
+            <p className="muted fine">{info.watch.services.length ? 'Included with these services. ' : ''}{info.watch.link && <a href={info.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
+          </section>
+        );
+        const links = info && (
+          <section className="title-links" aria-label="Links">
+            <h2>Links</h2>
+            <ul>{info.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
+          </section>
+        );
+        const facts = info && <div className="facts grouped" role="group" aria-label="Details"><dl>{info.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl></div>;
+        // One body grid: the left column reads top to bottom, the right rail holds settings then details.
+        return entry ? <WorkPanel workId={entry.id} lead={watch} tail={links} rail={facts} /> : info && (
+          <div className="title-section">
+            <div className="title-col">{watch}{links}</div>
+            <aside className="copy-side">{facts}</aside>
           </div>
-          <aside className="facts grouped" aria-label="Details">
-            <dl>{about.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
-          </aside>
-        </section>
-      )}
+        );
+      })()}
       {seasons.length > 0 && (
         <section className="title-section seasons" aria-labelledby="seasons-title">
           <h2 id="seasons-title">Seasons</h2>

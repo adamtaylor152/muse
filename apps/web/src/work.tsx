@@ -43,7 +43,7 @@ export function WorkPage() {
 }
 
 /** Everything about a title that only the library knows. */
-export function WorkPanel({ workId, standalone = false }: { workId: string; standalone?: boolean }) {
+export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { workId: string; standalone?: boolean; lead?: ReactNode; tail?: ReactNode; rail?: ReactNode }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
@@ -111,8 +111,10 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
     : e.monitored ? 'Not downloaded yet. MUSE is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
 
   return (
-    <section className={standalone ? 'work-panel' : 'work-panel title-section'} aria-label="Your copy">
-      <div className="copy-main">
+    <div className={standalone ? 'work-panel' : 'work-panel title-section'}>
+      <div className="title-col">
+      {lead}
+      <section className="copy-main" aria-label="Your copy">
       <header className="copy-head">
         {!standalone && <h2>Your copy</h2>}
         {status && <p className="copy-summary">{status}</p>}
@@ -211,11 +213,13 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
           <ol className="grouped history">{history.map((a) => <li key={a.id}><span title={a.message}>{a.message}</span><time className="muted" dateTime={a.at}>{ago(a.at)}</time></li>)}</ol>
         </div>
       )}
+      </section>
+      {tail}
       </div>
 
-      <aside className="copy-side" aria-label="Download settings">
+      <aside className="copy-side">
         {admin && (
-          <ul className="grouped">
+          <ul className="grouped" aria-label="Download settings">
             <li><label className="setting switch"><span>Download new releases</span><input type="checkbox" checked={e.monitored} onChange={(x) => patch({ monitored: x.target.checked })} /></label></li>
             {targets && (
               <li><label className="setting"><span>Quality</span>
@@ -258,11 +262,12 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
           {admin && e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
           <ReportProblem workId={workId} title={e.title} />
         </div>
+        {rail}
       </aside>
       {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
-    </section>
+    </div>
   );
 }
 
