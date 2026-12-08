@@ -308,6 +308,40 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     return { stopped: true };
   });
 
+  /**
+   * Continue watching, for you: what you stopped partway through, and the next episode of shows you're watching (one
+   * per title, last 60 days, newest first). The next episode is the first one after your last finished one that's in
+   * the library or on a media server and that you haven't finished.
+   */
+  app.get('/api/me/continue', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    return (await db.query(
+      `with mine as (
+         select h.* from play_history h join app_user me on me.id = $1 and h.account in (me.plex_id, me.jellyfin_id) where h.work_id is not null
+       ), last as (
+         select distinct on (work_id) * from mine where stopped_at > now() - interval '60 days' order by work_id, stopped_at desc
+       )
+       select l.work_id as "workId", l.stopped_at as at,
+         case when l.complete then 'next' else 'resume' end as kind,
+         coalesce(n.id, l.unit_id) as "unitId", coalesce(n.s, lu.s) as season, coalesce(n.e, lu.e) as episode, coalesce(n.title, lu.title) as "episodeTitle",
+         case when l.complete then null else l.position_ms end as "positionMs", case when l.complete then null else l.duration_ms end as "durationMs"
+       from last l
+         left join lateral (select u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e from unit u where u.id = l.unit_id) lu on true
+         left join lateral (
+           select u.id, u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e
+           from unit u
+           where l.complete and u.work_id = l.work_id and u.kind = 'episode' and (u.numbering->'aired'->>'season')::int > 0
+             and ((u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int) > (lu.s, lu.e)
+             and (exists (select 1 from file f where u.id = any(f.unit_ids)) or exists (select 1 from media_item mi where mi.unit_id = u.id))
+             and not exists (select 1 from mine m where m.unit_id = u.id and m.complete)
+           order by 3, 4 limit 1
+         ) n on true
+       where (not l.complete and l.position_ms > 60000) or n.id is not null
+       order by l.stopped_at desc limit 20`,
+      [req.user.id],
+    )).rows;
+  });
+
   app.get('/api/me/sharing', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     return (await db.query(`select share_activity as share, coalesce(plex_id, jellyfin_id) is not null as plex, coalesce(plex_id, jellyfin_id) as account from app_user where id = $1`, [req.user.id])).rows[0];
