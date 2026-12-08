@@ -54,11 +54,11 @@ export function integrationSettings(p: PlanClient): Record<string, unknown> {
   return { url, username: val('username'), password: val('password'), apiKey: val('apiKey'), category: s.tvCategory ?? s.movieCategory ?? s.musicCategory ?? s.category ?? undefined };
 }
 
-export type ApplyResult = { works: { created: number; matched: number }; files: number; indexers: number; downloadClients: number; users: number; requests: number; issues: number };
+export type ApplyResult = { works: { created: number; matched: number }; files: number; indexers: number; downloadClients: number; users: number; requests: number; issues: number; watchlist: number };
 
 /** Applies an import plan. Idempotent: re-running matches existing works by alias and skips integrations already present by name. */
 export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyResult> {
-  const result: ApplyResult = { works: { created: 0, matched: 0 }, files: 0, indexers: 0, downloadClients: 0, users: 0, requests: 0, issues: 0 };
+  const result: ApplyResult = { works: { created: 0, matched: 0 }, files: 0, indexers: 0, downloadClients: 0, users: 0, requests: 0, issues: 0, watchlist: 0 };
   const kind = plan.source.app === 'radarr' ? 'movie' : plan.source.app === 'lidarr' ? 'music' : 'series';
 
   const roots = new Map<string, string>();
@@ -158,6 +158,17 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
     );
     for (const c of i.comments.slice(1)) await db.query(`insert into issue_comment (issue_id, user_id, message) values ($1, $2, $3)`, [row.id, c.user !== undefined ? users.get(c.user) ?? null : null, c.message]);
     result.issues++;
+  }
+  // Seerr watchlists become MUSE watchlists (Plex sync then carries them to Plex for linked people).
+  for (const w of plan.watchlist ?? []) {
+    const userId = users.get(w.user);
+    const tmdb = w.aliases.find((a) => a.provider === 'tmdb');
+    if (!userId || !tmdb) continue;
+    const { rowCount } = await db.query(
+      `insert into watchlist_item (user_id, type, tmdb_id, title, source) values ($1, $2, $3, $4, 'seerr') on conflict do nothing`,
+      [userId, w.kind === 'movie' ? 'movie' : 'tv', Number(tmdb.value), w.title ?? 'Untitled'],
+    );
+    result.watchlist += rowCount ?? 0;
   }
   return result;
 }
