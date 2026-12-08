@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
 import { mapFileUnits } from './scanner.ts';
@@ -180,6 +181,16 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     }
     return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200), duplicates: possibleDuplicates(duplicates.rows).slice(0, 200).map((g) => g.map(({ kind: _, ...w }) => w)) };
   });
+
+  /** Cleanup: extra copies of the same movie or episode, on disk or in Plex and Jellyfin, and which one stays. */
+  app.get('/api/library/duplicates', async () => {
+    const groups = await findDuplicates(db);
+    return { groups, freeableBytes: groups.reduce((n, g) => n + g.remove.reduce((m, c) => m + c.size, 0), 0) };
+  });
+  /** Moves the extra copies to the recycle folder (all, or just `paths`); the best copy always stays. Undoable from Activity. */
+  app.post<{ Body: { paths?: string[] } }>('/api/library/duplicates/clean', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { paths: { type: 'array', maxItems: 10_000, items: { type: 'string', minLength: 1 } } } } },
+  }, async (req) => removeDuplicates(db, req.body?.paths));
 
   /** Folds another copy of the same title into this one (undoable from Activity). */
   app.post<{ Params: { id: string }; Body: { from: string } }>('/api/works/:id/merge', {

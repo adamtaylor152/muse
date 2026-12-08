@@ -154,10 +154,7 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
       result.unchanged++;
       continue;
     }
-    // Facts come from the file name, or its folder when the file name says little (e.g. "movie.mkv").
-    const own = parse(basename(f.path).replace(/\.[^.]+$/, ''));
-    const facts = own.resolution || own.episodes ? own : { ...parse(basename(dirname(f.path))), ...stripEmpty(own) };
-    changed.push({ ...f, facts });
+    changed.push({ ...f, facts: fileFacts(f.path) });
   }
   if (changed.length) {
     // One statement per title folder, however many episodes it holds.
@@ -178,6 +175,12 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   await mapFileUnits(db, workId);
   if (root.kind === 'music') await mapMusicFiles(db, workId);
   return result;
+}
+
+/** Facts from the file name, or its folder when the file name says little (e.g. "movie.mkv"). */
+export function fileFacts(path: string) {
+  const own = parse(basename(path).replace(/\.[^.]+$/, ''));
+  return own.resolution || own.episodes ? own : { ...parse(basename(dirname(path))), ...stripEmpty(own) };
 }
 
 const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length) && v !== false));

@@ -153,6 +153,22 @@ for (const t of TITLES) {
   if (t.download) downloads.push(e.id);
 }
 
+// ---------- Duplicate copies (Activity → Library health → Duplicate copies) ----------
+// An older 720p Oppenheimer beside the 1080p one, and a second Severance S01E01. An old Dune: Part Two rip only Plex
+// knows about is added with the Plex server below.
+const fileOf = async (tmdbId: number, episode?: [number, number]) => (await db.query<{ work_id: string; path: string; unit_ids: string[] }>(
+  `select f.work_id, f.path, f.unit_ids from file f join external_id e on e.work_id = f.work_id and e.provider = 'tmdb' and e.value = $1
+   left join unit u on u.id = f.unit_ids[1] where $2::int is null or ((u.numbering->'aired'->>'season')::int = $2 and (u.numbering->'aired'->>'episode')::int = $3) limit 1`,
+  [String(tmdbId), episode?.[0] ?? null, episode?.[1] ?? null])).rows[0];
+for (const [tmdbId, ep, name, gb] of [[872585, undefined, 'Oppenheimer.2023.720p.WEB-DL.DD5.1.H.264-FLUX', 3.1], [95396, [1, 1], 'Severance.S01E01.720p.HDTV.x264-DIMENSION', 0.9]] as const) {
+  const f = await fileOf(tmdbId, ep as [number, number] | undefined);
+  if (!f) continue;
+  const path = join(resolve(f.path, '..'), `${name}.mkv`);
+  fakeFile(path, gb * GB);
+  await db.query(`insert into file (work_id, path, size, unit_ids, release_title, facts, imported_at) values ($1, $2, $3, $4, $5, $6, $7)`,
+    [f.work_id, path, Math.round(gb * GB), f.unit_ids, name, parse(name), ago(300)]);
+}
+
 // The Bear's season 2 episodes after the ones on disk are moved into the coming days, so Up next and the calendar
 // have something to show. ponytail: invented dates, preview only.
 const { rows: [bear] } = await db.query<{ id: string }>(`select w.id from work w join external_id e on e.work_id = w.id where e.provider = 'tmdb' and e.namespace = 'tv' and e.value = '136315'`);
@@ -210,6 +226,14 @@ for (const p of WATCH) {
 await setSetting(db, 'plex.ownerId', '9001');
 const { rows: [plex] } = await db.query<{ id: string }>(`insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', $1) returning id`,
   [{ url: `${FAKES}/plex`, token: 'preview', machineId: 'preview' }]);
+
+const dune2 = await fileOf(693134);
+if (dune2) {
+  const old = join(ROOT, 'library/Old Rips/Dune Part Two 2024 480p DVDRip.avi');
+  fakeFile(old, 1.4 * GB);
+  await db.query(`insert into media_item (server_id, key, section_key, type, title, year, files, work_id, match) values ($1, 'old-dune2', '1', 'movie', 'Dune: Part Two', 2024, $2, $3, 'matched')`,
+    [plex!.id, [dune2.path, old], dune2.work_id]);
+}
 
 type Item = { key: string; title: string; minutes: number; workId?: string; unitId?: string; show?: string; season?: number; episode?: number; since: number; until?: number };
 const MOVIE_MINUTES: Record<number, number> = { 693134: 166, 872585: 180, 414906: 176, 27205: 148 };
