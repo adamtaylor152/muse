@@ -165,7 +165,7 @@ if (bear) {
 // ---------- Requests ----------
 for (const r of REQUESTS) {
   const id = people.get(r.who)!;
-  const u = { id, username: r.who, email: null, roles: ['request', 'create_issues'], avatar: null, ratingCap: null, quota: {} };
+  const u = { id, username: nm(r.who), email: null, roles: ['request', 'create_issues'], avatar: null, ratingCap: null, quota: {} };
   const res = await createRequest(db, tmdb, undefined, u, { type: r.type, tmdbId: r.tmdbId, note: r.note });
   if (res.code >= 300) console.log(`Request for ${r.tmdbId} not made: ${JSON.stringify(res.body)}`);
 }
