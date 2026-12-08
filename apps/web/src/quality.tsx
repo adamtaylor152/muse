@@ -25,7 +25,7 @@ const GROUPS: { key: 'resolutions' | 'sources' | 'hdr' | 'videoCodecs' | 'audio'
   { key: 'resolutions', label: 'Resolution', keys: [['2160p', '4K'], ['1080p', '1080p'], ['720p', '720p'], ['576p', '576p'], ['480p', 'SD']] },
   { key: 'sources', label: 'Source', keys: [['remux', 'Remux'], ['bluray', 'Blu-ray'], ['webdl', 'WEB-DL'], ['webrip', 'WEBRip'], ['web', 'WEB'], ['hdtv', 'TV'], ['dvd', 'DVD'], ['telesync', 'Telesync'], ['cam', 'Cam']] },
   { key: 'hdr', label: 'HDR', keys: [['dv', 'Dolby Vision'], ['hdr10plus', 'HDR10+'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']] },
-  { key: 'videoCodecs', label: 'Video codec', keys: [['av1', 'AV1'], ['h265', 'HEVC'], ['h264', 'H.264'], ['xvid', 'XviD']] },
+  { key: 'videoCodecs', label: 'Video codec', keys: [['av1', 'AV1'], ['h265', 'H.265 (HEVC)'], ['h264', 'H.264 (AVC)'], ['xvid', 'XviD']] },
   { key: 'audio', label: 'Audio', music: true, keys: [['atmos', 'Atmos'], ['truehd', 'TrueHD'], ['dts-hd-ma', 'DTS-HD MA'], ['ddp', 'DD+'], ['dd', 'DD'], ['aac', 'AAC'], ['flac', 'FLAC'], ['mp3', 'MP3']] },
 ];
 const RULES: [Rule | '', string][] = [['must', 'Must'], ['prefer', 'Prefer'], ['', 'Either'], ['avoid', 'Avoid'], ['never', 'Never']];

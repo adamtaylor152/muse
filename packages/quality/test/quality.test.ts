@@ -116,12 +116,12 @@ test('ranking puts accepted first, then breaks ties by seeders and age', () => {
 
 test('Never rejects, Avoid only ranks lower', () => {
   const never: QualityTarget = { name: 't', videoCodecs: { h265: 'never' }, criteriaOrder: ['videoCodec'] };
-  assert.deepEqual(evaluate(cand(UHD_SDR), never).rejections, ['This target never accepts HEVC (x265)']);
+  assert.deepEqual(evaluate(cand(UHD_SDR), never).rejections, ['This target never accepts H.265 (HEVC)']);
 
   const avoid: QualityTarget = { name: 't', videoCodecs: { h265: 'avoid' }, criteriaOrder: ['videoCodec'] };
   const e = evaluate(cand(FHD_DV), avoid);
   assert.equal(e.accepted, true);
-  assert.deepEqual(e.misses, ["HEVC (x265), which you'd rather avoid"]);
+  assert.deepEqual(e.misses, ["H.265 (HEVC), which you'd rather avoid"]);
   assert.equal(rank([cand(FHD_DV), cand(FHD_WEB)], avoid)[0]!.candidate.title, FHD_WEB);
 });
 

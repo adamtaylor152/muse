@@ -27,7 +27,7 @@ const LABELS: Record<string, string> = {
   remux: 'Remux', bluray: 'Blu-ray', webdl: 'WEB-DL', webrip: 'WEBRip', web: 'WEB', hdtv: 'HDTV', dvd: 'DVD',
   telesync: 'Telesync', cam: 'Cam',
   dv: 'Dolby Vision', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', hlg: 'HLG', sdr: 'SDR',
-  h265: 'HEVC (x265)', h264: 'H.264', av1: 'AV1', xvid: 'XviD', vc1: 'VC-1', mpeg2: 'MPEG-2',
+  h265: 'H.265 (HEVC)', h264: 'H.264', av1: 'AV1', xvid: 'XviD', vc1: 'VC-1', mpeg2: 'MPEG-2',
   truehd: 'TrueHD', 'dts-hd-ma': 'DTS-HD MA', 'dts-x': 'DTS:X', 'dts-hd': 'DTS-HD', dts: 'DTS',
   ddp: 'Dolby Digital Plus', dd: 'Dolby Digital', aac: 'AAC', flac: 'FLAC', opus: 'Opus', pcm: 'PCM', mp3: 'MP3',
   atmos: 'Atmos', 'flac-24bit': '24-bit FLAC', alac: 'ALAC', wav: 'WAV', ogg: 'Ogg Vorbis',

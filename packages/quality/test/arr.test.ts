@@ -61,7 +61,7 @@ test('sonarr: custom formats become controls, the rest is flagged', () => {
 
 test('sonarr: the imported target behaves like the profile', () => {
   const t = sonarr.target;
-  assert.deepEqual(evaluate(cand('Show.S01E01.1080p.WEB-DL.x265-GRP'), t).rejections, ['This target never accepts HEVC (x265)']);
+  assert.deepEqual(evaluate(cand('Show.S01E01.1080p.WEB-DL.x265-GRP'), t).rejections, ['This target never accepts H.265 (HEVC)']);
   assert.deepEqual(evaluate(cand('Show.S01E01.1080p.WEB-DL.H.264-YIFY'), t).rejections, ['From a blocked release group (YIFY)']);
   const ranked = rank([
     cand('Show.S01E01.1080p.WEB-DL.H.264-GRP'),
