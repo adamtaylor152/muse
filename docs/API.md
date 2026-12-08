@@ -55,7 +55,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/me/api-key` | Makes a new API key for the signed-in user (shown once). |
 | GET, PUT | `/api/me/views` | The user's saved library views. |
 | GET | `/api/me/quota` | The user's request allowance and what's left. |
-| GET, PUT | `/api/me/watchlist` | Whether the user's Plex watchlist becomes requests. |
+| GET, PUT | `/api/me/watchlist` | `{ available, plex, enabled }`: whether what the user adds to their watchlist becomes requests (`enabled`, the only field PUT takes) and whether Plex is linked (`plex`). |
+| GET | `/api/watchlist` | The signed-in user's watchlist, newest first: `type`, `tmdbId`, `title`, `year`, `addedAt`, `source` (`muse`, `plex` or `seerr`), `onPlex`, `posterPath`, `backdropPath`, `overview`. With Plex linked, opening it also pulls in Plex changes (at most every 5 minutes). |
+| PUT | `/api/watchlist/:type/:tmdbId` | Adds a `movie` or `tv` title. Optional `{ title, year }` for titles TMDB can't be asked about. Also adds it to the user's Plex watchlist when Plex is linked. Returns `{ type, tmdbId, title, onPlex }`; 404 if the title isn't known. |
+| DELETE | `/api/watchlist/:type/:tmdbId` | Takes it off (and off Plex). 404 if it isn't on the list. If Plex doesn't answer, it's gone from MUSE at once and the next sync takes it off Plex. |
 | GET | `/api/me/logins` | `{ plex, password, jellyfin, sso }`: how the signed-in user can sign in. |
 | POST | `/api/me/password` | `{ password, current? }`: sets or changes the user's password. `current` is required once one is set. |
 | POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |

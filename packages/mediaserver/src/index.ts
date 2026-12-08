@@ -14,6 +14,8 @@ export {
   setPlexClientId,
   findPlexConnection,
   plexWatchlist,
+  plexMatch,
+  plexWatchlistSet,
   parsePlexWebhook,
   PlexServer,
   PLEX_TYPE,

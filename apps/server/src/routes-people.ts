@@ -4,7 +4,7 @@ import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
-import { plexWatchlist, retentionCandidates } from '@muse/mediaserver';
+import { retentionCandidates } from '@muse/mediaserver';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -135,46 +135,13 @@ async function approveWork(d: pg.Pool, tmdb: Tmdb | undefined, workId: string, t
   if (type === 'tv' && seasons?.length) await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
 }
 
-/**
- * Plex watchlists become requests: for each user who turned it on, anything new on their watchlist is asked for
- * with their own permissions, quota and rating cap. Each item is tried once, unless the quota was full.
- */
-export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fetch) {
-  if (!tmdb) return;
-  const { rows: users } = await db.query<User>(
-    `select ${USER_COLS} from app_user u where exists (select 1 from setting where key = 'watchlist:' || u.id and value = 'true'::jsonb)
-       and exists (select 1 from identity i where i.user_id = u.id and i.provider = 'plex' and i.token is not null)`,
-  );
-  for (const u of users) {
-    const token = await userPlexToken(db, u.id);
-    if (!token) continue;
-    let items;
-    try {
-      items = await plexWatchlist(token, { fetch: f });
-    } catch (err) {
-      await raise(db, { kind: 'watchlist', title: `Can’t read ${u.username}’s Plex watchlist`, detail: `${(err as Error).message}. Signing in with Plex again usually fixes this.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist:${u.id}` });
-      continue;
-    }
-    const seen = new Set((await getSetting<string[]>(db, `watchlist.seen:${u.id}`)) ?? []);
-    for (const it of items) {
-      const tmdbId = Number(it.aliases.find((a) => a.provider === 'tmdb')?.value);
-      const type = it.type === 'movie' ? 'movie' : it.type === 'show' ? 'tv' : undefined;
-      const key = `${type}:${tmdbId}`;
-      if (!type || !tmdbId || seen.has(key)) continue;
-      const owned = await db.query(`select 1 from external_id e join work w on w.id = e.work_id where e.provider = 'tmdb' and e.namespace = $1 and e.value = $2 and w.added_at is not null`, [type, String(tmdbId)]);
-      const r = owned.rowCount ? { code: 200 } : await createRequest(db, tmdb, f, u, { type, tmdbId, note: 'From Plex watchlist' }).catch(() => ({ code: 500 }));
-      if (r.code !== 429 && r.code !== 500) seen.add(key);
-    }
-    await setSetting(db, `watchlist.seen:${u.id}`, [...seen]);
-  }
-}
-
 export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
   notifyHook.send = (d, e) => sendNotification(d, e, f);
 
-  /** Whether this user's Plex watchlist turns into requests. Needs a Plex sign-in at least once. */
+  /** Whether what this user puts on their watchlist turns into requests; `plex`: their watchlist is synced with Plex. */
   app.get('/api/me/watchlist', async (req) => ({
-    available: Boolean(req.user && (await userPlexToken(db, req.user.id))),
+    available: Boolean(req.user),
+    plex: Boolean(req.user && (await userPlexToken(db, req.user.id))),
     enabled: Boolean(req.user && (await getSetting<boolean>(db, `watchlist:${req.user.id}`))),
   }));
   app.put<{ Body: { enabled: boolean } }>('/api/me/watchlist', {

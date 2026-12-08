@@ -11,6 +11,7 @@ const TABS = [
   { path: '/movies', label: 'Movies' },
   { path: '/tv', label: 'TV' },
   { path: '/music', label: 'Music' },
+  { path: '/watchlist', label: 'Watchlist' },
   { path: '/requests', label: 'Requests' },
   { path: '/stats', label: 'Stats' },
 ] as const;
