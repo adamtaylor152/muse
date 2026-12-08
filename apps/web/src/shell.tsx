@@ -12,6 +12,7 @@ const TABS = [
   { path: '/tv', label: 'TV' },
   { path: '/music', label: 'Music' },
   { path: '/watchlist', label: 'Watchlist' },
+  { path: '/lists', label: 'Lists' },
   { path: '/requests', label: 'Requests' },
   { path: '/stats', label: 'Stats' },
 ] as const;
@@ -24,6 +25,7 @@ const SOURCES = [
   ['MusicBrainz', 'https://musicbrainz.org', 'Artists, albums, editions and tracks.', 'Core data CC0.'],
   ['Cover Art Archive', 'https://coverartarchive.org', 'Album covers.', 'Each image is under the licence its uploader chose.'],
   ['AcoustID', 'https://acoustid.org', 'Recognising music files by their sound.', 'CC BY-SA 3.0.'],
+  ['Trakt', 'https://trakt.tv', 'Public lists and what people are watching, for MUSE’s lists and charts.', 'Data from Trakt.'],
   ['TRaSH Guides', 'https://trash-guides.info', 'Suggested lists of good and low-quality release groups.', 'MIT licence.'],
 ] as const;
 

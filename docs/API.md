@@ -89,6 +89,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. |
 | GET | `/api/popular?kind=movie\|tv` | The 20 titles most MUSE installs read this week, from the aggregator: `{ titles: [{ id, installs, title or name, poster_path, … }] }`. Empty without an aggregator. |
+| GET | `/api/lists` | MUSE's featured lists, from the aggregator: its own charts first (trending, top 250, coming soon, popular on MUSE, best of the year; IDs `muse-…`), then featured copies of Trakt lists (`trakt-…`). `{ lists: [{ id, source (muse, trakt or tmdb), title, description, url, owner, count, etag, builtAt, items }] }`, each with its first 20 titles. A title is `{ media_type, id (TMDB), rank, title or name, overview, release_date or first_air_date, vote_average, poster_path, backdrop_path }`. Empty without an aggregator. |
+| GET | `/api/lists/search?q=` | Lists whose title matches (`q` 2–100 characters): ours first, then public Trakt lists not copied yet (opening one copies it). `{ lists: [...] }` without `items`. |
+| GET | `/api/lists/resolve?url=` | A pasted Trakt (`trakt.tv/users/<user>/lists/<slug>`, `trakt.tv/lists/<id>`) or TMDB (`themoviedb.org/list/<id>`) link as `{ id }`. 404 for anything else, with its own message for IMDb links (IMDb's pages turn away servers). |
+| GET | `/api/lists/:id` | One list with every title, plus `count` and `builtAt` (when its titles last changed). A Trakt or TMDB list nobody has opened yet is copied first. 404 if there's no such list; 503 without an aggregator. |
 | GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |

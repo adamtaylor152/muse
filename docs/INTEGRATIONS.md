@@ -15,8 +15,9 @@ MUSE's shared cloud cache. Every install asks it before TMDB, TVDB, OMDb and the
 - **Install tokens.** On its first call each install does `POST /v1/register` and keeps the token it gets in the `aggregator.token` setting, then sends it as `Authorization: Bearer`. A refused token (401) is dropped and the install registers again. While it has none it asks anonymously.
 - **Limits.** Over a limit the answer is `429` with `Retry-After`, and MUSE goes to the provider itself for a minute. A revoked install gets `403` and MUSE stays off the aggregator for an hour.
 - **Popularity.** Title reads by registered installs are counted once per install per day, stored only as a hash keyed by the day. MUSE shows the result on Discover as "Popular on MUSE this week" (`/api/popular`).
-- Endpoints MUSE uses: `POST /v1/register`, `GET /v1/popular`, `GET /v1/tmdb/*`, `GET /v1/title/:kind/:id`, `GET /v1/img?u=`, plus the change feed under `/v1`.
+- Endpoints MUSE uses: `POST /v1/register`, `GET /v1/popular`, `GET /v1/lists`, `GET /v1/lists/search?q=`, `GET /v1/lists/resolve?url=`, `GET /v1/lists/:id` (sends an `ETag`), `GET /v1/tmdb/*`, `GET /v1/title/:kind/:id`, `GET /v1/img?u=`, plus the change feed under `/v1`.
 - Client: `aggregator()` in `packages/cache/src/index.ts`, 8 s timeout. When it's away, MUSE falls back to the provider.
+- **Lists** come only from the aggregator: its own charts and copies of public Trakt and TMDB lists. Without it, Home falls back to TMDB's trending and upcoming shelves and the Lists page is empty. Trakt is credited on the Credits page.
 - Licence rule: provider data and images are **kept for good, never pruned**, and every upstream call goes through one pacer.
 
 ### Change feed
