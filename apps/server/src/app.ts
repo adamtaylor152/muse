@@ -76,7 +76,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
       type: { enum: ['movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
-      decade: { type: 'integer', minimum: 1800, maximum: 2200 }, monitored: { type: 'boolean' },
+      decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, monitored: { type: 'boolean' },
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },

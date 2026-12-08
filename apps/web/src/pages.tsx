@@ -1,4 +1,4 @@
-import { Link, useParams } from '@tanstack/react-router';
+import { Link, useParams, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
@@ -42,6 +42,8 @@ export function Home() {
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
   const { data: recent } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
+  const { data: movieGenres } = useApi<LibPage>('/library/page?type=movie&limit=1');
+  const { data: tvGenres } = useApi<LibPage>('/library/page?type=tv&limit=1');
   useEffect(() => { if (recent) remember(recent); }, [recent]);
   if (!c) return <div className="hero hero-loading" aria-busy="true" />;
 
@@ -77,9 +79,28 @@ export function Home() {
         <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
         {c.popular.length > 0 && <Shelf title="Popular on MUSE this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+        <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} />
         <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
       </div>
     </>
+  );
+}
+
+/** The genres in the library, each opening its tab already filtered. Movies and TV apart: TMDB names them differently. */
+function GenreChips({ movie, tv }: { movie: string[]; tv: string[] }) {
+  if (!movie.length && !tv.length) return null;
+  const row = (label: string, path: string, genres: string[]) => genres.length > 0 && (
+    <div className="genre-row">
+      <span className="muted">{label}</span>
+      <div className="chips">{genres.map((g) => <a key={g} href={`#${path}?genre=${encodeURIComponent(g)}`}>{g}</a>)}</div>
+    </div>
+  );
+  return (
+    <section className="shelf" aria-label="Browse by genre">
+      <div className="shelf-head"><h2>Browse by genre</h2></div>
+      {row('Movies', '/movies', movie)}
+      {row('TV', '/tv', tv)}
+    </section>
   );
 }
 
@@ -144,10 +165,10 @@ const FILTERS: (Status | 'all')[] = ['all', 'available', 'wanted', 'skipped'];
 const OFFLINE_FILTERS: (Status | 'all')[] = ['all', 'available', 'pending', 'wanted', 'problem'];
 
 type Sort = 'added' | 'title' | 'year' | 'size';
-type Filters = { status: Status | 'all'; q: string; decade: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
+type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
 type SavedView = { name: string; type: string; filters: Filters };
-type LibPage = { total: number; items: Entry[]; decades: number[] };
+type LibPage = { total: number; items: Entry[]; decades: number[]; genres: string[] };
 const PAGE = 60;
 
 /** Pages of one library tab from the server; more load as the end of the grid scrolls into view. */
@@ -157,7 +178,7 @@ function useLibraryPages(type: 'movie' | 'tv' | 'music', f: Filters, enabled: bo
   const qs = new URLSearchParams({
     type, sort: f.sort, ...(f.dir ? { dir: f.dir } : {}), ...(q.trim() ? { q: q.trim() } : {}),
     ...(f.status === 'available' || f.status === 'wanted' || f.status === 'skipped' ? { status: f.status } : {}),
-    ...(f.decade ? { decade: f.decade } : {}), ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
+    ...(f.decade ? { decade: f.decade } : {}), ...(f.genre ? { genre: f.genre } : {}), ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
   }).toString();
   const [page, setPage] = useState<LibPage & { qs: string; loading: boolean }>();
   const shown = useRef(PAGE);
@@ -202,7 +223,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const me = useMe();
   const c = useCatalog();
   const lib = useLibrary();
-  const [f, setF] = useState<Filters>(NO_FILTERS);
+  const { genre } = useSearch({ strict: false }) as { genre?: unknown };
+  const [f, setF] = useState<Filters>(() => (genre ? { ...NO_FILTERS, genre: String(genre) } : NO_FILTERS));
   const { data: views, setData: setViews } = useApi<SavedView[]>('/me/views');
   const [view, setView] = useState<'posters' | 'list'>(() => (localStorage.getItem('muse.view') as 'list') ?? 'posters');
   const pickView = (v: 'posters' | 'list') => { setView(v); localStorage.setItem('muse.view', v); };
@@ -219,6 +241,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const count = sample ? sample.length : entries.length;
   const total = sample ? sample.length : page?.total ?? 0;
   const decades = sample ? [...new Set(sample.map((i) => i.year && Math.floor(i.year / 10) * 10).filter(Boolean))].sort().reverse() as number[] : page?.decades ?? [];
+  const genres = sample ? [] : page?.genres ?? [];
   const mine = (views ?? []).filter((v) => v.type === type);
   const saveViews = async (next: SavedView[]) => {
     setViews(next);
@@ -258,6 +281,11 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         {decades.length > 1 && (
           <select aria-label="Decade" value={f.decade} onChange={(e) => setF({ ...f, decade: e.target.value })}>
             <option value="">Any year</option>{decades.map((d) => <option key={d} value={d}>{d}s</option>)}
+          </select>
+        )}
+        {genres.length > 0 && (
+          <select aria-label="Genre" value={f.genre ?? ''} onChange={(e) => setF({ ...f, genre: e.target.value || undefined })}>
+            <option value="">Any genre</option>{genres.map((g) => <option key={g}>{g}</option>)}
           </select>
         )}
         {!offline && (
