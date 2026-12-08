@@ -10,6 +10,7 @@ import { watchRoots, type RootFolder } from './scanner.ts';
 import { coreHandlers } from './worker.ts';
 import { serveWeb } from './web.ts';
 import { refreshHook } from './acquire.ts';
+import { loadAttributePack } from './changes.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -22,6 +23,8 @@ try {
 } finally {
   client.release();
 }
+
+await loadAttributePack(db);
 
 const key = process.env.TMDB_API_KEY;
 const tmdb = key ? new Tmdb({ apiKey: key }) : undefined;

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import { parse } from '@muse/parser';
 import { applyChanges, feedSync } from '../src/changes.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -53,4 +54,17 @@ test('upstream deletes never touch files: works go to Needs attention, episodes 
   assert.equal(rows.length, 1);
   assert.match(rows[0].title, /TMDB removed Gone Show/);
   assert.equal(rows[0].actions[0].action, 'rematch');
+});
+
+test('feed sync takes a newer attribute pack, keeps it, and the parser uses it', { skip }, async () => {
+  let version = 3;
+  const feed = (async (input: string) => String(input).endsWith('/packs/attributes')
+    ? Response.json({ version, streamingServices: ['MUBI'] })
+    : Response.json({ events: [], cursor: '7', more: false })) as unknown as typeof fetch;
+  await feedSync(db, 'http://feed', feed);
+  assert.equal((await db.query(`select value->>'version' as v from setting where key = 'pack.attributes'`)).rows[0].v, '3');
+  assert.equal(parse('Film.2020.1080p.MUBI.WEB-DL-GRP').streamingService, 'MUBI');
+  version = 2;
+  await feedSync(db, 'http://feed', feed);
+  assert.equal((await db.query(`select value->>'version' as v from setting where key = 'pack.attributes'`)).rows[0].v, '3', 'never goes back');
 });

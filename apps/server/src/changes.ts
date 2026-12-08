@@ -1,4 +1,5 @@
 import type { ChangeEvent, Tmdb } from '@muse/metadata';
+import { applyAttributePack, type AttributePack } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions, undoActions } from './routes-core.ts';
@@ -107,7 +108,26 @@ export async function feedSync(db: pg.Pool, feedUrl: string, f: Fetch = fetch) {
     await setSetting(db, 'feed.cursor', cursor);
     if (!page.more) break;
   }
+  await syncAttributePack(db, feedUrl, f);
   return total;
+}
+
+/** Takes the feed's attribute pack when it is newer than the one this install has, and teaches the parser. */
+export async function syncAttributePack(db: pg.Pool, feedUrl: string, f: Fetch = fetch) {
+  const res = await f(`${feedUrl.replace(/\/+$/, '')}/packs/attributes`);
+  if (!res.ok) return;
+  const pack = (await res.json()) as AttributePack;
+  const have = await getSetting<AttributePack>(db, 'pack.attributes');
+  if (!Number.isInteger(pack.version) || (have && have.version >= pack.version)) return;
+  await setSetting(db, 'pack.attributes', pack);
+  applyAttributePack(pack);
+  await logActivity(db, { kind: 'pack', message: `Learned new release tags (attribute pack ${pack.version})` });
+}
+
+/** At startup: the pack stored by the last sync, if any. */
+export async function loadAttributePack(db: pg.Pool) {
+  const pack = await getSetting<AttributePack>(db, 'pack.attributes');
+  if (pack) applyAttributePack(pack);
 }
 
 /** Without a feed: TMDB /changes for the titles this install holds (daily). */

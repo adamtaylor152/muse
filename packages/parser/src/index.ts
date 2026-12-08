@@ -67,7 +67,7 @@ const CODECS: [VideoCodec, RegExp][] = [
   ['mpeg2', tag('mpeg-?2')],
 ];
 // All matches kept, in this order.
-const HDRS: [Hdr, RegExp][] = [
+let HDRS: [Hdr, RegExp][] = [
   ['dv', tag('dv|dovi|dolby[ ._-]?vision')],
   ['hdr10plus', tag('hdr10\\+|hdr10plus')],
   ['hdr10', tag('hdr10(?!\\+|plus)')],
@@ -95,7 +95,32 @@ const CHANNELS = /(?<!\d)(?<!\d\.)([1-9]\.[0-2])(?!\d)(?!\.\d)/;
 const CODEC_DIGITS = /e-?ac-?3|ac-?3|[xh]\.?26[45]|mpeg-?2|vc-?1|av1|mp3/gi;
 // Case-sensitive: these short codes are only meaningful in upper case.
 const SERVICES = ['AMZN', 'NF', 'DSNP', 'ATVP', 'HMAX', 'MAX', 'HULU', 'PCOK', 'PMTP', 'CRAV', 'STAN', 'CR', 'iT', 'ROKU', 'VUDU'];
-const SERVICE = new RegExp(`(?<![A-Za-z0-9])(${SERVICES.join('|')})(?![A-Za-z0-9])`);
+const serviceRe = (list: string[]) => new RegExp(`(?<![A-Za-z0-9])(${list.map(escape).join('|')})(?![A-Za-z0-9])`);
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+let SERVICE = serviceRe(SERVICES);
+const BASE_HDRS = HDRS;
+
+/**
+ * Curated attribute knowledge, shipped as versioned data through the feed so the parser learns new tags without an
+ * app release. Group lists are suggestions for Quality targets; the parser itself doesn't use them.
+ */
+export type AttributePack = {
+  version: number;
+  streamingServices?: string[];
+  hdrAliases?: Partial<Record<Hdr, string[]>>;
+  groupLists?: Record<string, { trusted?: string[]; blocked?: string[] }>;
+};
+const SAFE_TAG = /^[A-Za-z0-9+][A-Za-z0-9+ .-]{0,23}$/;
+
+/** Applies a pack on top of the built-in dictionaries (replacing any pack applied before). Unsafe entries are skipped. */
+export function applyAttributePack(pack: AttributePack) {
+  const services = (pack.streamingServices ?? []).filter((s) => SAFE_TAG.test(s));
+  SERVICE = serviceRe([...SERVICES, ...services.filter((s) => !SERVICES.includes(s))]);
+  const extra = Object.entries(pack.hdrAliases ?? {}).flatMap(([hdr, names]) =>
+    BASE_HDRS.some(([h]) => h === hdr) ? (names ?? []).filter((n) => SAFE_TAG.test(n)).map((n): [Hdr, RegExp] => [hdr as Hdr, tag(escape(n))]) : []);
+  // Keep the built-in order (most specific first); a pack alias joins its format's place in the list.
+  HDRS = BASE_HDRS.flatMap((entry) => [entry, ...extra.filter(([h]) => h === entry[0])]);
+}
 const EDITIONS: [string, RegExp][] = [
   ["Director's Cut", tag("director'?s?[ ._-]cut")],
   ['Final Cut', tag('final[ ._-]cut')],
@@ -122,7 +147,7 @@ const NOT_GROUPS = /^(?:dl|hd|ma|sbs|ou|rip|x|web|dts|[xh]26[45]|hevc|avc)$/i;
 const EXTENSION = /\.(?:mkv|mp4|m4v|avi|wmv|mov|webm|ts|iso)$/i;
 
 const firstOf = <T>(list: [T, RegExp][], s: string) => list.find(([, re]) => re.test(s))?.[0];
-const allOf = <T>(list: [T, RegExp][], s: string) => list.filter(([, re]) => re.test(s)).map(([v]) => v);
+const allOf = <T>(list: [T, RegExp][], s: string) => [...new Set(list.filter(([, re]) => re.test(s)).map(([v]) => v))];
 const range = (a: number, b: number) => Array.from({ length: Math.max(b - a + 1, 1) }, (_, i) => a + i);
 
 function episodeList(part: string): number[] {
