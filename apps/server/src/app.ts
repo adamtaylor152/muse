@@ -9,17 +9,22 @@ import { importRoutes } from './routes-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
 import { authRoutes } from './auth.ts';
+import { playsRoutes } from './plays.ts';
+import { statsRoutes } from './stats.ts';
 import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
+import { openFields } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
 pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
+// Secrets inside settings are stored sealed and read back plain.
+pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v)));
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string }) {
@@ -100,6 +105,8 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   authRoutes(app, { db, fetch: fetchImpl });
   coreRoutes(app, { db, tmdb });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
+  playsRoutes(app, { db });
+  statsRoutes(app, { db });
   importRoutes(app, { db, fetch: fetchImpl });
   acquireRoutes(app, { db, fetch: fetchImpl });
   wantedRoutes(app, { db });
@@ -159,7 +166,8 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     '/api/img',
     { schema: { querystring: { type: 'object', required: ['u'], properties: { u: { type: 'string', maxLength: 500 } } } } },
     async (req, reply) => {
-      const img = await cachedImage(images, req.query.u, imageFetch);
+      // Plex avatars come straight from plex.tv (the aggregator only fetches artwork).
+      const img = await cachedImage(images, req.query.u, req.query.u.startsWith('https://plex.tv/') ? fetchImpl ?? fetch : imageFetch);
       if (img.status !== 200) return reply.code(img.status).header('cache-control', img.status === 404 ? 'public, max-age=86400' : 'no-store').send();
       return reply.type(img.type).header('cache-control', 'public, max-age=31536000, immutable').send(img.body);
     },

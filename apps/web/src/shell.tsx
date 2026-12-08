@@ -12,6 +12,7 @@ const TABS = [
   { path: '/tv', label: 'TV' },
   { path: '/music', label: 'Music' },
   { path: '/requests', label: 'Requests' },
+  { path: '/stats', label: 'Stats' },
 ] as const;
 
 const SOURCES = [
@@ -100,6 +101,7 @@ export function Shell() {
         <nav aria-label="More">
           <Link to="/calendar">Calendar</Link>
           <Link to="/downloads">Downloads</Link>
+          <Link to="/history">History</Link>
           {admin && <Link to="/wanted">Wanted</Link>}
           {admin && <Link to="/import-files">Import files</Link>}
           {admin && <Link to="/blocklist">Blocklist</Link>}

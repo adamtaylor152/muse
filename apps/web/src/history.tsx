@@ -1,0 +1,154 @@
+// What people watch: faces on each title, a title's watch history, and the History page with what's playing now.
+import { Link } from '@tanstack/react-router';
+import { useEffect, useState } from 'react';
+import { ago, api, useApi } from './api.ts';
+import { img } from './data.ts';
+
+/** Plex avatars through MUSE's image cache (plex.tv isn't asked again, and the browser never calls it). */
+export const avatarSrc = (url: string) => (url.startsWith('https://plex.tv/') ? img(url) : url);
+
+export type Play = {
+  serverId: string; id: string; account: string; accountName: string | null; accountThumb: string | null;
+  userId: string | null; username: string | null; avatar: string | null; mediaType: string; title: string; showTitle: string | null;
+  season: number | null; episode: number | null; workId: string | null; startedAt: string; stoppedAt: string; watchedMs: number;
+  positionMs: number; durationMs: number | null; complete: boolean; decision: string | null; player: { title?: string; product?: string; platform?: string; local?: boolean }; source: string; sessions: number;
+};
+type Watcher = { account: string; name: string; avatar: string | null; userId: string | null; plays: number; finished: number; watchedMs: number; lastAt: string };
+type Live = { id: string; account: string; name: string; avatar: string | null; mediaType: string; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string | null; state: string; positionMs: number; durationMs: number | null; decision: string | null; player: Play['player'] };
+
+export const duration = (ms: number) => {
+  const m = Math.round(ms / 60_000);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ''}`;
+};
+const DECISION: Record<string, string> = { 'direct play': 'Direct play', 'direct stream': 'Direct stream', transcode: 'Transcoding' };
+const episodeLabel = (p: { showTitle: string | null; season: number | null; episode: number | null; title: string }) =>
+  p.showTitle ? `${p.showTitle} · S${p.season ?? '?'} E${p.episode ?? '?'} · ${p.title}` : p.title;
+
+/** A person's picture, or their initial when there isn't one. */
+export function Face({ name, avatar, size = 32 }: { name: string; avatar: string | null; size?: number }) {
+  const [broken, setBroken] = useState(false);
+  const style = { width: size, height: size, fontSize: size * 0.44 };
+  return avatar && !broken
+    ? <img className="avatar" src={avatarSrc(avatar)} alt="" style={style} onError={() => setBroken(true)} referrerPolicy="no-referrer" />
+    : <span className="avatar" style={style} aria-hidden="true">{name.slice(0, 1).toUpperCase()}</span>;
+}
+
+/** Everyone who watched this title, as a row of faces. */
+export function Watchers({ workId }: { workId: string }) {
+  const { data } = useApi<Watcher[]>(`/works/${workId}/watchers`);
+  if (!data?.length) return null;
+  const shown = data.slice(0, 8);
+  const label = (w: Watcher) => `${w.name}: ${w.finished ? 'watched' : 'started'}${w.plays > 1 ? ` ${w.plays} times` : ''}, ${ago(w.lastAt)}`;
+  return (
+    <ul className="watchers" aria-label={`Watched by ${data.map((w) => w.name).join(', ')}`}>
+      {shown.map((w) => <li key={w.account} title={label(w)}><Face name={w.name} avatar={w.avatar} />{!w.finished && <span className="watcher-part" aria-hidden="true" />}</li>)}
+      {data.length > shown.length && <li className="watchers-more">+{data.length - shown.length}</li>}
+    </ul>
+  );
+}
+
+function PlayRow({ p, withTitle }: { p: Play; withTitle: boolean }) {
+  const name = p.username ?? p.accountName ?? 'Someone';
+  const pct = p.durationMs ? Math.min(100, Math.round((p.positionMs / p.durationMs) * 100)) : null;
+  return (
+    <li className="play-row">
+      <Face name={name} avatar={p.avatar ?? p.accountThumb} size={36} />
+      <div className="row-main">
+        <span className="row-title">
+          {name}{withTitle && <> · {p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{episodeLabel(p)}</Link> : episodeLabel(p)}</>}
+          {!withTitle && p.showTitle && <> · S{p.season} E{p.episode} · {p.title}</>}
+        </span>
+        <small className="muted row-sub">
+          {p.complete ? 'Finished' : pct !== null ? `Stopped at ${pct}%` : 'Watched'}
+          {p.source === 'live' && p.watchedMs > 0 && ` · ${duration(p.watchedMs)}`}
+          {p.player?.title && ` · ${p.player.title}`}
+          {p.decision && ` · ${DECISION[p.decision] ?? p.decision}`}
+          {p.source === 'plex_history' && ' · from Plex history'}
+        </small>
+      </div>
+      <time className="muted" dateTime={p.startedAt} title={new Date(p.startedAt).toLocaleString()}>{ago(p.startedAt)}</time>
+    </li>
+  );
+}
+
+/** The plays of one title, on its page. */
+export function WatchHistory({ workId }: { workId: string }) {
+  const { data } = useApi<Play[]>(`/history?workId=${workId}&limit=20`);
+  if (!data?.length) return null;
+  return (
+    <section aria-labelledby="watch-history">
+      <h2 id="watch-history">Watch history</h2>
+      <ol className="grouped plays">{data.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} withTitle={false} />)}</ol>
+    </section>
+  );
+}
+
+function NowPlaying() {
+  const { data, reload } = useApi<Live[]>('/now-playing');
+  useEffect(() => {
+    const t = setInterval(reload, 15_000);
+    return () => clearInterval(t);
+  }, [reload]);
+  if (!data?.length) return null;
+  return (
+    <section aria-labelledby="now-playing">
+      <h2 id="now-playing" className="section-title">Playing now</h2>
+      <ul className="now-playing">
+        {data.map((n) => {
+          const pct = n.durationMs ? Math.min(100, (n.positionMs / n.durationMs) * 100) : 0;
+          return (
+            <li key={n.id} className="now-card">
+              <Face name={n.name} avatar={n.avatar} size={44} />
+              <div className="row-main">
+                <span className="row-title">{n.workId ? <Link to="/work/$id" params={{ id: n.workId }}>{episodeLabel(n)}</Link> : episodeLabel(n)}</span>
+                <small className="muted">{n.name}{n.player?.title && ` on ${n.player.title}`}{n.decision && ` · ${DECISION[n.decision] ?? n.decision}`}{n.state === 'paused' && ' · Paused'}</small>
+                <div className="progress" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="How far through"><span style={{ width: `${pct}%` }} /></div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+const PAGE = 50;
+export function History() {
+  const [who, setWho] = useState('');
+  const [plays, setPlays] = useState<Play[]>();
+  const [more, setMore] = useState(false);
+  const [error, setError] = useState<string>();
+  const load = async (before?: string) => {
+    try {
+      const page = await api<Play[]>(`/history?limit=${PAGE}${who ? `&account=${encodeURIComponent(who)}` : ''}${before ? `&before=${encodeURIComponent(before)}` : ''}`);
+      setPlays((p) => (before ? [...(p ?? []), ...page] : page));
+      setMore(page.length === PAGE);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  useEffect(() => { void load(); }, [who]); // load only changes with who
+  // People to filter by: whoever shows up in what's loaded (the first page holds the regulars).
+  const [people, setPeople] = useState<[string, string][]>([]);
+  useEffect(() => {
+    if (!plays || who) return;
+    setPeople([...new Map(plays.map((p) => [p.account, p.username ?? p.accountName ?? p.account])).entries()]);
+  }, [plays, who]);
+
+  return (
+    <div className="page">
+      <h1 className="page-title">History</h1>
+      <NowPlaying />
+      {people.length > 1 && (
+        <div className="chips" role="group" aria-label="Whose plays">
+          <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
+          {people.map(([acct, name]) => <button key={acct} aria-pressed={who === acct} onClick={() => setWho(acct)}>{name}</button>)}
+        </div>
+      )}
+      {error && <p className="empty">{error}</p>}
+      {plays && !plays.length && <p className="empty">Nothing watched yet. Plays show up here as people watch on your Plex servers; you can also bring in Plex’s own history from Settings, Plex and Jellyfin.</p>}
+      {plays && plays.length > 0 && <ol className="grouped plays">{plays.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} withTitle />)}</ol>}
+      {more && <div className="toolbar"><button className="pill pill-glass" onClick={() => void load(plays?.at(-1)?.startedAt)}>Show more</button></div>}
+    </div>
+  );
+}

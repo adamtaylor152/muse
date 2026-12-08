@@ -11,6 +11,8 @@ import type pg from 'pg';
 import { notifyHook, recycle } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { userPlexToken } from './identity.ts';
+import { sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
 import { attentionActions } from './routes-core.ts';
 import { redact } from './routes-mediaserver.ts';
@@ -141,10 +143,10 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
   if (!tmdb) return;
   const { rows: users } = await db.query<User>(
     `select ${USER_COLS} from app_user u where exists (select 1 from setting where key = 'watchlist:' || u.id and value = 'true'::jsonb)
-       and exists (select 1 from setting where key = 'plex.userToken:' || u.id)`,
+       and exists (select 1 from identity i where i.user_id = u.id and i.provider = 'plex' and i.token is not null)`,
   );
   for (const u of users) {
-    const token = await getSetting<string>(db, `plex.userToken:${u.id}`);
+    const token = await userPlexToken(db, u.id);
     if (!token) continue;
     let items;
     try {
@@ -172,7 +174,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
 
   /** Whether this user's Plex watchlist turns into requests. Needs a Plex sign-in at least once. */
   app.get('/api/me/watchlist', async (req) => ({
-    available: Boolean(req.user && (await getSetting<string>(db, `plex.userToken:${req.user.id}`))),
+    available: Boolean(req.user && (await userPlexToken(db, req.user.id))),
     enabled: Boolean(req.user && (await getSetting<boolean>(db, `watchlist:${req.user.id}`))),
   }));
   app.put<{ Body: { enabled: boolean } }>('/api/me/watchlist', {
@@ -286,7 +288,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     const t = await testChannel(req.body.config, { fetch: f });
     if (!t.ok) return reply.code(400).send({ error: t.error });
     const { rows: [r] } = await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, $2, $3, $4, $5) returning id`,
-      [req.body.name, req.body.config.type, req.body.config, req.body.eventTypes, req.body.personal ? req.user?.id ?? null : null]);
+      [req.body.name, req.body.config.type, sealFields(req.body.config), req.body.eventTypes, req.body.personal ? req.user?.id ?? null : null]);
     return reply.code(201).send(r);
   });
   app.delete<{ Params: { id: string } }>('/api/notifications/:id', { schema: { params: uuidParam } }, async (req, reply) => {
@@ -306,7 +308,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
   app.post<{ Body: { subscription: { endpoint: string; keys: { p256dh: string; auth: string } } } }>('/api/push/subscribe', async (req, reply) => {
     const keys = await vapid(db);
     await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, 'webpush', $2, $3, $4)`,
-      ['This browser', { type: 'webpush', subscription: req.body.subscription, vapid: { ...keys, subject: 'mailto:admin@localhost' } }, ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])], req.user?.id ?? null]);
+      ['This browser', sealFields({ type: 'webpush', subscription: req.body.subscription, vapid: { ...keys, subject: 'mailto:admin@localhost' } }), ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])], req.user?.id ?? null]);
     return reply.code(201).send({ ok: true });
   });
 
@@ -409,8 +411,11 @@ export async function retentionJob(db: pg.Pool) {
   const rule = await getSetting<{ keepDaysAfterWatched: number }>(db, 'retention');
   if (!rule?.keepDaysAfterWatched) return;
   const { rows } = await db.query<{ id: string; title: string; watched: number | null; views: number; added: Date }>(
-    `select id, title, (metadata->'watch'->>'lastViewedAt')::bigint as watched, coalesce((metadata->'watch'->>'viewCount')::int, 0) as views, added_at as added
-     from work where added_at is not null and exists (select 1 from file where work_id = work.id)`,
+    // Play history first; the owner's own Plex watched state (from syncs) for titles played before MUSE recorded them.
+    `select w.id, w.title, greatest((w.metadata->'watch'->>'lastViewedAt')::bigint, extract(epoch from p.last)::bigint) as watched,
+       greatest(coalesce((w.metadata->'watch'->>'viewCount')::int, 0), coalesce(p.n, 0)) as views, w.added_at as added
+     from work w left join (select work_id, max(stopped_at) as last, count(*)::int as n from play_history where complete group by work_id) p on p.work_id = w.id
+     where w.added_at is not null and exists (select 1 from file where work_id = w.id)`,
   );
   const picks = retentionCandidates(rows.map((r) => ({ id: r.id, watchedAt: r.watched ? r.watched * 1000 : undefined, viewCount: r.views, addedAt: r.added.getTime() })), { keepDaysAfterWatched: rule.keepDaysAfterWatched }, Date.now());
   if (!picks.length) return;

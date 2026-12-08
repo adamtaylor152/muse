@@ -1,4 +1,4 @@
-import { requestJson, query, trimSlash, type Fetch } from './http.ts';
+import { requestJson, query, trimSlash, HttpError, type Fetch } from './http.ts';
 import { parseGuids, type Alias } from './guids.ts';
 
 const PLEX_TV = 'https://plex.tv';
@@ -81,12 +81,67 @@ export async function plexUser(token: string, o: TokenOpts = {}): Promise<PlexAc
   return toAccount(u);
 }
 
+/** Tell plex.tv a legacy token is still in use (Plex may drop device tokens that go quiet). */
+export async function plexPing(token: string, o: TokenOpts = {}): Promise<void> {
+  await requestJson(o.fetch ?? fetch, `${PLEX_TV}/api/v2/ping`, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
+}
+
+// --- JWT device sign-in ------------------------------------------------------
+// A per-person Ed25519 key is registered with plex.tv once (using a legacy token); after that MUSE signs a short device
+// JWT whenever it needs a fresh 7-day Plex token. Plex: developer.plex.tv, "JWT authentication".
+const PLEX_CLIENTS = 'https://clients.plex.tv';
+const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
+
+/** A new Ed25519 key: the private key as PEM, and the public JWK to register. */
+export async function plexDeviceKey(kid: string): Promise<{ privateKeyPem: string; jwk: Record<string, string> }> {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const pub = publicKey.export({ format: 'jwk' }) as Record<string, string>;
+  return { privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(), jwk: { ...pub, kid, alg: 'EdDSA', use: 'sig' } };
+}
+
+export async function plexRegisterJwk(token: string, jwk: Record<string, string>, o: TokenOpts & { clientId: string }): Promise<void> {
+  await requestJson(o.fetch ?? fetch, `${PLEX_CLIENTS}/api/v2/auth/jwk`, {
+    method: 'POST', headers: { ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }), 'content-type': 'application/json' }, body: JSON.stringify({ jwk }),
+  });
+}
+
+/** A fresh Plex token (a JWT, good for 7 days) from a device JWT signed with the registered key. */
+export async function plexJwtToken(o: TokenOpts & { clientId: string; privateKeyPem: string; kid: string }): Promise<{ token: string; expiresAt: Date }> {
+  const f = o.fetch ?? fetch;
+  const headers = plexHeaders({ ...o, product: o.product ?? 'MUSE' });
+  const { nonce } = await requestJson<{ nonce: string }>(f, `${PLEX_CLIENTS}/api/v2/auth/nonce`, { headers });
+  const { sign } = await import('node:crypto');
+  const now = Math.floor(Date.now() / 1000);
+  const head = b64url(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: o.kid }));
+  const body = b64url(JSON.stringify({ nonce, scope: 'username,email,friendly_name,restricted,anonymous,joinedAt', aud: 'plex.tv', iss: o.clientId, iat: now, exp: now + 300 }));
+  const jwt = `${head}.${body}.${b64url(sign(null, Buffer.from(`${head}.${body}`), o.privateKeyPem))}`;
+  const r = await requestJson<{ auth_token?: string; authToken?: string }>(f, `${PLEX_CLIENTS}/api/v2/auth/token`, {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ jwt }),
+  });
+  const token = r.auth_token ?? r.authToken;
+  if (!token) throw new Error('Plex gave no token');
+  return { token, expiresAt: new Date(Date.now() + 7 * 86_400_000) };
+}
+
 /** Users the token's owner shares with (plex.tv friends). */
 export async function plexFriends(token: string, o: TokenOpts = {}): Promise<PlexAccount[]> {
   const list = await requestJson<Record<string, any>[]>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/friends`, {
     headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
   });
   return list.map(toAccount);
+}
+
+/** Members of the owner's Plex Home, including managed users (who have no email or password of their own). The endpoint only speaks XML. */
+export async function plexHomeUsers(token: string, o: TokenOpts = {}): Promise<(PlexAccount & { managed: boolean })[]> {
+  const url = `${PLEX_TV}/api/home/users`;
+  const res = await (o.fetch ?? fetch)(url, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
+  if (!res.ok) throw new HttpError(res.status, url, await res.text());
+  // ponytail: attribute regex, not an XML parser; the response is a flat list of <User .../> elements.
+  return [...(await res.text()).matchAll(/<User\b([^>]*)>/g)].map(([, attrs]) => {
+    const a = Object.fromEntries([...attrs!.matchAll(/(\w+)="([^"]*)"/g)].map(([, k, v]) => [k!, v!.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')]));
+    return { ...toAccount({ ...a, id: Number(a.id) }), managed: a.restricted === '1' || !a.email };
+  });
 }
 
 export interface PlexConnection {
@@ -124,6 +179,22 @@ export async function plexResources(token: string, o: TokenOpts = {}): Promise<P
     }));
 }
 
+/**
+ * Tries every address at once and returns the first one, in the given order, that answers as this server
+ * (`machineId`, when given). Undefined if none answer within `timeoutMs`.
+ */
+export async function findPlexConnection(uris: string[], token: string, o: TokenOpts & { machineId?: string; timeoutMs?: number } = {}): Promise<string | undefined> {
+  const answers = await Promise.allSettled(uris.map(async (uri) => {
+    const mc = (await requestJson<{ MediaContainer?: { machineIdentifier?: string } }>(o.fetch ?? fetch, `${trimSlash(uri)}/identity`, {
+      headers: plexHeaders({ clientId: o.clientId, product: o.product ?? 'MUSE', token }),
+      signal: AbortSignal.timeout(o.timeoutMs ?? 5000),
+    }))?.MediaContainer;
+    if (o.machineId && mc?.machineIdentifier !== o.machineId) throw new Error('A different server answered');
+  }));
+  const i = answers.findIndex((a) => a.status === 'fulfilled');
+  return i < 0 ? undefined : trimSlash(uris[i]!);
+}
+
 // --- Plex Media Server -----------------------------------------------------
 
 export interface PlexItem {
@@ -138,6 +209,9 @@ export interface PlexItem {
   index?: number;
   parentIndex?: number;
   addedAt?: number;
+  updatedAt?: number;
+  /** Milliseconds. */
+  duration?: number;
   /** Watch state of the token's user. */
   viewCount: number;
   lastViewedAt?: number;
@@ -150,16 +224,47 @@ export interface PlexSection {
   type: string;
   agent?: string;
   locations: string[];
+  /** Unix seconds; changes whenever Plex adds, removes or updates something in the section. */
+  updatedAt?: number;
 }
 
 export interface PlexSession {
+  /** Plex's key for this stream; reused after a restart, so pair it with the item and start time. */
+  sessionKey: string;
   ratingKey: string;
   type: string;
   title: string;
+  showTitle?: string;
+  season?: number;
+  episode?: number;
   aliases: Alias[];
-  user?: { id: string; title: string };
+  user?: { id: string; title: string; thumb?: string };
   state?: string;
   viewOffset?: number;
+  duration?: number;
+  /** How the stream reaches the player. */
+  decision: 'direct play' | 'direct stream' | 'transcode';
+  player: { title?: string; product?: string; platform?: string; address?: string; local?: boolean };
+}
+
+/** One finished view in Plex's own history (no length, pauses or player). */
+export interface PlexHistoryEntry {
+  historyKey: string;
+  ratingKey: string;
+  type: string;
+  title: string;
+  showTitle?: string;
+  season?: number;
+  episode?: number;
+  accountId: string;
+  viewedAt: number;
+}
+
+/** Combined decision for a stream: transcode if video or audio is, direct stream if either is copied, else direct play. */
+export function streamDecision(t?: { videoDecision?: string; audioDecision?: string }): PlexSession['decision'] {
+  if (!t) return 'direct play';
+  if (t.videoDecision === 'transcode' || t.audioDecision === 'transcode') return 'transcode';
+  return 'direct stream';
 }
 
 export interface PlexPage<T> {
@@ -183,6 +288,8 @@ export function toPlexItem(m: Record<string, any>): PlexItem {
     index: m.index,
     parentIndex: m.parentIndex,
     addedAt: m.addedAt,
+    updatedAt: m.updatedAt,
+    duration: m.duration,
     viewCount: Number(m.viewCount ?? 0),
     lastViewedAt: m.lastViewedAt,
     files,
@@ -226,6 +333,7 @@ export class PlexServer {
       type: d.type,
       agent: d.agent,
       locations: ((d.Location ?? []) as { path: string }[]).map((l) => l.path),
+      ...(d.updatedAt ? { updatedAt: d.updatedAt } : {}),
     }));
   }
 
@@ -274,14 +382,53 @@ export class PlexServer {
   async sessions(): Promise<PlexSession[]> {
     const mc = await this.#get('/status/sessions');
     return ((mc.Metadata ?? []) as Record<string, any>[]).map((m) => ({
+      sessionKey: String(m.sessionKey ?? m.Session?.id ?? m.ratingKey),
       ratingKey: String(m.ratingKey),
       type: m.type,
       title: m.title,
+      showTitle: m.grandparentTitle,
+      season: m.parentIndex,
+      episode: m.index,
       aliases: parseGuids(m),
-      user: m.User ? { id: String(m.User.id), title: m.User.title } : undefined,
+      user: m.User ? { id: String(m.User.id), title: m.User.title, ...(m.User.thumb ? { thumb: m.User.thumb } : {}) } : undefined,
       state: m.Player?.state,
       viewOffset: m.viewOffset,
+      duration: m.duration,
+      decision: streamDecision(m.TranscodeSession),
+      player: { title: m.Player?.title, product: m.Player?.product, platform: m.Player?.platform, address: m.Player?.address, local: m.Player?.local === undefined ? undefined : Boolean(m.Player.local) },
     }));
+  }
+
+  /** Where an item's end credits start (ms), from Plex's credits marker, if it has one. */
+  async creditsAt(ratingKey: string): Promise<number | undefined> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeMarkers=1`);
+    const markers = ((mc.Metadata?.[0]?.Marker ?? []) as { type?: string; startTimeOffset?: number }[]).filter((m) => m.type === 'credits' && typeof m.startTimeOffset === 'number');
+    return markers.length ? Math.min(...markers.map((m) => m.startTimeOffset!)) : undefined;
+  }
+
+  /** Plex's own history of finished views, every account, oldest first, from `since` (Unix seconds). */
+  async *history(o: { since?: number; size?: number } = {}): AsyncGenerator<PlexHistoryEntry> {
+    const size = o.size ?? 200;
+    for (let offset = 0; ; offset += size) {
+      const mc = await this.#get(`/status/sessions/history/all?sort=viewedAt:asc${o.since ? `&viewedAt>=${o.since}` : ''}`, {
+        'X-Plex-Container-Start': String(offset),
+        'X-Plex-Container-Size': String(size),
+      });
+      const rows = (mc.Metadata ?? []) as Record<string, any>[];
+      for (const m of rows) {
+        yield {
+          historyKey: String(m.historyKey ?? `${m.ratingKey}:${m.viewedAt}:${m.accountID}`), ratingKey: String(m.ratingKey), type: m.type, title: m.title,
+          showTitle: m.grandparentTitle, season: m.parentIndex, episode: m.index, accountId: String(m.accountID), viewedAt: Number(m.viewedAt),
+        };
+      }
+      if (rows.length < size) return;
+    }
+  }
+
+  /** Accounts the server knows, by its own account IDs (1 is the owner). */
+  async accounts(): Promise<{ id: string; name: string; thumb?: string }[]> {
+    const mc = await this.#get('/accounts');
+    return ((mc.Account ?? []) as Record<string, any>[]).map((a) => ({ id: String(a.id), name: a.name, thumb: a.thumb || undefined }));
   }
 
   /** Watch state of the token's user for one item. */

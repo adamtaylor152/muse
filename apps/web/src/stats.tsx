@@ -1,0 +1,411 @@
+// The Stats page: what people watch and what the library holds. Charts are plain SVG and HTML, no chart library.
+import { Link } from '@tanstack/react-router';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { ago, api, bytes, useApi } from './api.ts';
+import { tmdbImg } from './data.ts';
+import { Face } from './history.tsx';
+
+type Totals = { plays: number; watchedMs: number; people: number; titles: number; movieMs: number; episodeMs: number };
+type Face_ = { name: string; avatar: string | null };
+type Stats = {
+  range: { from: string; to: string; tz: string };
+  totals: Totals; previous: Totals;
+  daily: { day: string; plays: number; watchedMs: number }[];
+  heatmap: { dow: number; hour: number; plays: number; watchedMs: number }[];
+  calendar: { day: string; plays: number; watchedMs: number }[];
+  streaks: { current: number; longest: number };
+  titles: { workId: string | null; title: string; year: number | null; mediaType: string; plays: number; watchedMs: number; people: number; posterPath: string | null; watchers: Face_[] | null }[];
+  people: { account: string; name: string; avatar: string | null; userId: string | null; plays: number; watchedMs: number; lastAt: string }[];
+  players: { product: string; platform: string; plays: number; watchedMs: number }[];
+  decisions: { decision: string; plays: number }[];
+  peak: { streams: number; at: string | null };
+  binge: { show: string; name: string; day: string; episodes: number } | null;
+  library: { composition: { kind: string; titles: number; files: number; bytes: number }[]; resolutions: { resolution: string; files: number; bytes: number }[]; growth: { snapshots: { day: string; titles: number; bytes: number }[]; imports: { day: string; bytes: number; files: number }[] } };
+  disk: { bucket: string; kind: string; titles: number; bytes: number }[] | null;
+  cleanup: { neverWatched: Clean[]; stale: Clean[] } | null;
+  firstWatch: { seconds: number | null; titles: number };
+  flow: { requested: number; approved: number; downloaded: number; watched: number };
+  taste: { a: string; aAvatar: string | null; b: string; bAvatar: string | null; shared: number; score: number }[];
+  profile: { name: string; avatar: string | null; joined: string | null; firstAt: string; lastAt: string; plays: number; watchedMs: number } | null;
+  hidden: boolean;
+  unwatchedRequests: { total: number; items: { workId: string; title: string; username: string; requestedAt: string }[] };
+};
+type Clean = { workId: string; kind: string; title: string; bytes: number; addedAt?: string; lastAt?: string };
+
+// Dark-surface categorical slots (validated: CVD ΔE ≥ 11 on #0f0f0f). Colour follows the thing, never its rank.
+const C = { blue: '#338ced', orange: '#e76624', aqua: '#00a888', yellow: '#d28e05' };
+const KIND: Record<string, [string, string]> = { movie: ['Movies', C.blue], series: ['TV', C.orange], artist: ['Artists', C.aqua], album: ['Albums', C.yellow] };
+const NOUN: Record<string, string> = { movie: 'movies', series: 'shows', artist: 'artists', album: 'albums' };
+const DECISION: Record<string, [string, string]> = { 'direct play': ['Direct play', C.blue], 'direct stream': ['Direct stream', C.aqua], transcode: ['Transcoding', C.orange] };
+// Last watched, newest to never: one blue ramp, then orange for never (what can go).
+const BUCKET: [string, string, string][] = [['month', 'This month', '#84b9f3'], ['months', '1–6 months', '#338ced'], ['year', '6–12 months', '#1b64be'], ['older', 'Over a year', '#0f4a96'], ['never', 'Never watched', C.orange]];
+const RANGES = [[7, '7 days'], [30, '30 days'], [90, '90 days'], [365, '12 months']] as const;
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const hours = (ms: number) => ms / 3_600_000;
+const fmtHours = (ms: number) => { const h = hours(ms); return h >= 100 ? Math.round(h).toLocaleString() : h >= 10 ? h.toFixed(0) : h.toFixed(1); };
+const dayLabel = (d: string, o: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }) => new Date(`${d}T12:00:00`).toLocaleDateString(undefined, o);
+const span = (sec: number) => (sec < 3600 ? `${Math.round(sec / 60)} min` : sec < 172_800 ? `${Math.round(sec / 3600)} hr` : `${Math.round(sec / 86_400)} days`);
+const hourLabel = (h: number) => new Date(2000, 0, 1, h).toLocaleTimeString(undefined, { hour: 'numeric' });
+
+function Delta({ now, before }: { now: number; before: number }) {
+  if (!before) return now ? <span className="delta">New this period</span> : null;
+  const pct = Math.round(((now - before) / before) * 100);
+  if (!pct) return <span className="delta muted">Same as the period before</span>;
+  return <span className={`delta ${pct > 0 ? 'up' : 'down'}`}>{pct > 0 ? '▲' : '▼'} {Math.abs(pct)}% <span className="muted">vs the period before</span></span>;
+}
+
+function Tile({ label, value, unit, now, before }: { label: string; value: string; unit?: string; now: number; before: number }) {
+  return (
+    <div className="tile">
+      <span className="tile-label">{label}</span>
+      <span className="tile-value">{value}{unit && <small> {unit}</small>}</span>
+      <Delta now={now} before={before} />
+    </div>
+  );
+}
+
+/** One series over time: an area with a crosshair and a readout. */
+function Trend({ points, format, label, color = C.blue }: { points: { x: string; y: number }[]; format: (v: number) => string; label: string; color?: string }) {
+  const [hover, setHover] = useState<number>();
+  const ref = useRef<SVGSVGElement>(null);
+  const W = 800, H = 220, P = 8;
+  const max = Math.max(...points.map((p) => p.y), 1);
+  const x = (i: number) => P + (points.length < 2 ? 0 : (i / (points.length - 1)) * (W - 2 * P));
+  const y = (v: number) => H - P - (v / max) * (H - 2 * P);
+  const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.y).toFixed(1)}`).join('');
+  const id = `g${label.replace(/\W/g, '')}`;
+  if (!points.length) return null;
+  const h = hover !== undefined ? points[hover] : undefined;
+  return (
+    <figure className="trend">
+      <div className="trend-readout" aria-live="polite">{h ? <><strong>{format(h.y)}</strong> <span className="muted">{dayLabel(h.x, { weekday: 'short', month: 'short', day: 'numeric' })}</span></> : <span className="muted">Max {format(max)}</span>}</div>
+      <div className="trend-plot">
+      <svg ref={ref} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label} preserveAspectRatio="none"
+        onMouseMove={(e) => { const r = ref.current!.getBoundingClientRect(); setHover(Math.max(0, Math.min(points.length - 1, Math.round(((e.clientX - r.left) / r.width) * (points.length - 1))))); }}
+        onMouseLeave={() => setHover(undefined)}>
+        <defs><linearGradient id={id} x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor={color} stopOpacity="0.45" /><stop offset="1" stopColor={color} stopOpacity="0" /></linearGradient></defs>
+        {[0.25, 0.5, 0.75].map((f) => <line key={f} x1={0} x2={W} y1={y(max * f)} y2={y(max * f)} className="grid-line" vectorEffect="non-scaling-stroke" />)}
+        <path d={`${line}L${x(points.length - 1)},${H - P}L${x(0)},${H - P}Z`} fill={`url(#${id})`} />
+        <path d={line} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+        {hover !== undefined && <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} className="crosshair" vectorEffect="non-scaling-stroke" />}
+      </svg>
+      {hover !== undefined && <span className="trend-dot" style={{ left: `${(x(hover) / W) * 100}%`, top: `${(y(points[hover]!.y) / H) * 100}%`, background: color }} />}
+      </div>
+      <div className="trend-axis muted"><span>{dayLabel(points[0]!.x)}</span><span>{dayLabel(points.at(-1)!.x)}</span></div>
+    </figure>
+  );
+}
+
+/** Weekday × hour: when people watch. One blue, stronger for more. */
+function Heatmap({ cells }: { cells: Stats['heatmap'] }) {
+  const [hover, setHover] = useState<string>();
+  const at = new Map(cells.map((c) => [`${c.dow}:${c.hour}`, c]));
+  const max = Math.max(...cells.map((c) => c.watchedMs), 1);
+  const best = cells.reduce<Stats['heatmap'][number] | undefined>((b, c) => (!b || c.watchedMs > b.watchedMs ? c : b), undefined);
+  return (
+    <div className="heatmap-wrap">
+      <div className="heatmap" role="img" aria-label={best ? `Busiest: ${DAYS[best.dow - 1]} around ${hourLabel(best.hour)}` : 'No plays yet'}>
+        {DAYS.map((d, di) => (
+          <div key={d} className="heat-row">
+            <span className="heat-day muted">{d}</span>
+            {Array.from({ length: 24 }, (_, h) => {
+              const c = at.get(`${di + 1}:${h}`);
+              const v = c ? c.watchedMs / max : 0;
+              return <span key={h} className="heat-cell" style={{ '--v': v } as CSSProperties}
+                onMouseEnter={() => setHover(`${d} ${hourLabel(h)}: ${c ? `${fmtHours(c.watchedMs)} hr, ${c.plays} ${c.plays === 1 ? 'play' : 'plays'}` : 'nothing'}`)} onMouseLeave={() => setHover(undefined)} />;
+            })}
+          </div>
+        ))}
+        <div className="heat-row heat-hours muted"><span className="heat-day" />{[0, 6, 12, 18].map((h) => <span key={h} style={{ gridColumn: `${h + 2} / span 6` }}>{hourLabel(h)}</span>)}</div>
+      </div>
+      <p className="muted readout">{hover ?? (best ? `Busiest: ${DAY_NAMES[best.dow - 1]}s around ${hourLabel(best.hour)}` : 'Hover a square for details.')}</p>
+    </div>
+  );
+}
+
+/** The last year, a square a day. */
+function Calendar({ days, streaks }: { days: Stats['calendar']; streaks: Stats['streaks'] }) {
+  const [hover, setHover] = useState<string>();
+  const by = new Map(days.map((d) => [d.day, d]));
+  const max = Math.max(...days.map((d) => d.watchedMs), 1);
+  const today = new Date();
+  const start = new Date(today);
+  start.setDate(start.getDate() - 364 - ((start.getDay() + 6) % 7)); // a Monday, about a year ago
+  const cells: string[] = [];
+  for (const d = new Date(start); d <= today; d.setDate(d.getDate() + 1)) cells.push(d.toLocaleDateString('en-CA'));
+  const total = days.reduce((n, d) => n + d.watchedMs, 0);
+  return (
+    <div>
+      <div className="calendar" role="img" aria-label={`${days.length} days with something watched in the last year`}>
+        {cells.map((d) => {
+          const c = by.get(d);
+          return <span key={d} style={{ '--v': c ? 0.2 + 0.8 * (c.watchedMs / max) : 0 } as CSSProperties} className="heat-cell"
+            onMouseEnter={() => setHover(`${dayLabel(d, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}: ${c ? `${fmtHours(c.watchedMs)} hr` : 'nothing watched'}`)} onMouseLeave={() => setHover(undefined)} />;
+        })}
+      </div>
+      <p className="muted readout">{hover ?? `${fmtHours(total)} hours over ${days.length} days. Current streak ${streaks.current} ${streaks.current === 1 ? 'day' : 'days'}, longest ${streaks.longest}.`}</p>
+    </div>
+  );
+}
+
+/** Parts of a whole as one bar with 2px gaps, plus a labelled legend. */
+function Split({ parts, format }: { parts: { label: string; value: number; color: string }[]; format: (v: number) => string }) {
+  const total = parts.reduce((n, p) => n + p.value, 0);
+  if (!total) return <p className="muted">Nothing yet.</p>;
+  return (
+    <div className="split">
+      <div className="split-bar" role="img" aria-label={parts.map((p) => `${p.label} ${format(p.value)}`).join(', ')}>
+        {parts.filter((p) => p.value > 0).map((p) => <span key={p.label} title={`${p.label}: ${format(p.value)} (${Math.round((p.value / total) * 100)}%)`} style={{ flexGrow: p.value, background: p.color }} />)}
+      </div>
+      <ul className="legend">{parts.filter((p) => p.value > 0).map((p) => <li key={p.label}><i style={{ background: p.color }} />{p.label} <strong>{format(p.value)}</strong> <span className="muted">{Math.round((p.value / total) * 100)}%</span></li>)}</ul>
+    </div>
+  );
+}
+
+/** Steps that each keep part of the one before: bars shrink, with what share carried on. */
+function Funnel({ steps }: { steps: [string, number][] }) {
+  const top = Math.max(steps[0]?.[1] ?? 0, 1);
+  return (
+    <ol className="funnel">
+      {steps.map(([label, n], i) => (
+        <li key={label}>
+          <span className="funnel-bar" style={{ width: `${Math.max((n / top) * 100, 2)}%` }} />
+          <span className="funnel-label">{label}</span>
+          <strong>{n.toLocaleString()}</strong>
+          {i > 0 && <span className="muted">{steps[i - 1]![1] ? `${Math.round((n / steps[i - 1]![1]) * 100)}%` : '–'}</span>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** A ranked list with bars. */
+function Bars({ rows }: { rows: { key: string; label: ReactNode; value: number; text: string; lead?: ReactNode }[] }) {
+  const max = Math.max(...rows.map((r) => r.value), 1);
+  return (
+    <ol className="bars">
+      {rows.map((r) => (
+        <li key={r.key}>
+          {r.lead}
+          <div className="bar-main"><span className="bar-label">{r.label}</span><span className="bar-track"><span style={{ width: `${(r.value / max) * 100}%` }} /></span></div>
+          <span className="bar-value">{r.text}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function Card({ title, wide, children }: { title: string; wide?: boolean; children: ReactNode }) {
+  return <section className={`stat-card${wide ? ' wide' : ''}`}><h2>{title}</h2>{children}</section>;
+}
+
+function Poster({ t, rank }: { t: Stats['titles'][number]; rank: number }) {
+  const body = (
+    <>
+      <div className="wall-art">{t.posterPath ? <img src={tmdbImg('w342', t.posterPath)} alt="" loading="lazy" /> : <span>{t.title}</span>}<b className="wall-rank">{rank}</b></div>
+      <span className="wall-title">{t.title}</span>
+      <small className="muted">{t.plays} {t.plays === 1 ? 'play' : 'plays'} · {fmtHours(t.watchedMs)} hr</small>
+      {t.watchers && <span className="watchers small">{t.watchers.map((w) => <span key={w.name} title={w.name}><Face name={w.name} avatar={w.avatar} size={22} /></span>)}</span>}
+    </>
+  );
+  return <li className="wall-item">{t.workId ? <Link to="/work/$id" params={{ id: t.workId }}>{body}</Link> : body}</li>;
+}
+
+function growthSeries(g: Stats['library']['growth']) {
+  // From each file's arrival until the first snapshot, then the snapshots themselves.
+  const first = g.snapshots[0]?.day;
+  let sum = 0;
+  const pts = g.imports.filter((i) => !first || i.day < first).map((i) => ({ x: i.day, y: (sum += i.bytes) }));
+  const all = [...pts, ...g.snapshots.map((s) => ({ x: s.day, y: s.bytes }))];
+  const today = new Date().toLocaleDateString('en-CA');
+  return all.length && all.at(-1)!.x < today ? [...all, { x: today, y: all.at(-1)!.y }] : all; // carry the line to today
+}
+
+export function StatsPage() {
+  const [days, setDays] = useState<number>(30);
+  const [who, setWho] = useState('');
+  const [rewind, setRewind] = useState(false);
+  const { data: me } = useApi<{ account: string | null }>('/me/sharing');
+  const path = useMemo(() => {
+    const to = new Date();
+    const from = new Date(to.getTime() - days * 86_400_000);
+    return `/stats?from=${from.toISOString()}&to=${to.toISOString()}&tz=${encodeURIComponent(tz)}${who ? `&account=${encodeURIComponent(who)}` : ''}`;
+  }, [days, who]);
+  const { data: s, error } = useApi<Stats>(path);
+  const [people, setPeople] = useState<Stats['people']>([]);
+  useEffect(() => { if (s && !who) setPeople(s.people); }, [s, who]);
+
+  return (
+    <div className="page stats-page">
+      <div className="stats-head">
+        <div>
+          <h1 className="page-title">Stats</h1>
+          <p className="lede">What everyone’s watching, when, and what your library holds.</p>
+        </div>
+        {me?.account && <button className="pill pill-white" onClick={() => setRewind(true)}>Your {new Date().getFullYear()} Rewind</button>}
+      </div>
+      <div className="stats-filters">
+        <div className="chips" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
+        {people.length > 1 && (
+          <div className="chips" role="group" aria-label="Whose watching">
+            <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
+            {people.map((p) => <button key={p.account} aria-pressed={who === p.account} onClick={() => setWho(p.account)}>{p.name}</button>)}
+          </div>
+        )}
+      </div>
+      {error && <p className="empty">{error}</p>}
+      {!s ? !error && <div className="stats-grid" aria-busy="true">{[1, 2, 3, 4].map((i) => <div key={i} className="stat-card skeleton" />)}</div> : (
+        <div className="stats-grid">
+          {s.profile && (
+            <section className="profile wide">
+              <Face name={s.profile.name} avatar={s.profile.avatar} size={72} />
+              <div>
+                <h2>{s.profile.name}</h2>
+                <p className="muted">{fmtHours(s.profile.watchedMs)} hours over {s.profile.plays.toLocaleString()} plays, all time. Watching since {dayLabel(s.profile.firstAt.slice(0, 10), { month: 'long', year: 'numeric' })}{s.profile.joined ? `, here since ${dayLabel(s.profile.joined.slice(0, 10), { month: 'long', year: 'numeric' })}` : ''}. Last watched {ago(s.profile.lastAt)}.</p>
+              </div>
+            </section>
+          )}
+          {s.hidden && <p className="muted wide">Breakdowns by person show once at least three people share what they watch.</p>}
+          <div className="tiles wide">
+            <Tile label="Hours watched" value={fmtHours(s.totals.watchedMs)} now={s.totals.watchedMs} before={s.previous.watchedMs} />
+            <Tile label="Plays" value={s.totals.plays.toLocaleString()} now={s.totals.plays} before={s.previous.plays} />
+            <Tile label="Titles" value={s.totals.titles.toLocaleString()} now={s.totals.titles} before={s.previous.titles} />
+            <Tile label={who ? 'Longest streak' : 'People watching'} value={String(who ? s.streaks.longest : s.totals.people)} unit={who ? 'days' : undefined} now={who ? 0 : s.totals.people} before={who ? 0 : s.previous.people} />
+          </div>
+
+          <Card title="Hours watched each day" wide>
+            <Trend label="Hours watched each day" points={s.daily.map((d) => ({ x: d.day, y: d.watchedMs }))} format={(v) => `${fmtHours(v)} hr`} />
+            <details className="data-table"><summary>Show as a table</summary>
+              <table><thead><tr><th>Day</th><th>Plays</th><th>Hours</th></tr></thead><tbody>{s.daily.filter((d) => d.plays).map((d) => <tr key={d.day}><td>{dayLabel(d.day, { weekday: 'short', month: 'short', day: 'numeric' })}</td><td>{d.plays}</td><td>{fmtHours(d.watchedMs)}</td></tr>)}</tbody></table>
+            </details>
+          </Card>
+
+          {s.titles.length > 0 && (
+            <Card title="Most watched" wide>
+              <ol className="wall">{s.titles.map((t, i) => <Poster key={`${t.workId ?? t.title}`} t={t} rank={i + 1} />)}</ol>
+            </Card>
+          )}
+
+          <Card title="When people watch"><Heatmap cells={s.heatmap} /></Card>
+          <Card title="The last year"><Calendar days={s.calendar} streaks={s.streaks} /></Card>
+
+          {!who && s.people.length > 0 && (
+            <Card title="Who watches most">
+              <Bars rows={s.people.map((p) => ({ key: p.account, lead: <Face name={p.name} avatar={p.avatar} size={28} />, label: <button className="link-btn" onClick={() => setWho(p.account)}>{p.name}</button>, value: p.watchedMs, text: `${fmtHours(p.watchedMs)} hr` }))} />
+            </Card>
+          )}
+
+          <Card title="Movies and TV">
+            <Split parts={[{ label: 'Movies', value: s.totals.movieMs, color: C.blue }, { label: 'TV', value: s.totals.episodeMs, color: C.orange }]} format={(v) => `${fmtHours(v)} hr`} />
+            <div className="facts-row">
+              {s.binge && <p><strong>Biggest binge</strong><br />{s.binge.name} watched {s.binge.episodes} episodes of {s.binge.show} on {dayLabel(s.binge.day, { weekday: 'long', month: 'short', day: 'numeric' })}.</p>}
+              {s.firstWatch.seconds !== null && <p><strong>Download to first watch</strong><br />Usually {span(s.firstWatch.seconds)}, over {s.firstWatch.titles} titles.</p>}
+            </div>
+          </Card>
+
+          <Card title="Playback">
+            <Split parts={s.decisions.map((d) => ({ label: DECISION[d.decision]?.[0] ?? d.decision, value: d.plays, color: DECISION[d.decision]?.[1] ?? '#8e8e93' }))} format={(v) => `${v} ${v === 1 ? 'play' : 'plays'}`} />
+            <p className="muted">Most at once: <strong className="ink">{s.peak.streams}</strong> {s.peak.streams === 1 ? 'stream' : 'streams'}{s.peak.at && `, ${new Date(s.peak.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`}.</p>
+            {s.players.length > 0 && <Bars rows={s.players.map((p) => ({ key: p.product + p.platform, label: <>{p.product} <span className="muted">{p.platform}</span></>, value: p.plays, text: String(p.plays) }))} />}
+          </Card>
+
+          <Card title="Library">
+            <Split parts={s.library.composition.map((c) => ({ label: KIND[c.kind]?.[0] ?? c.kind, value: c.bytes, color: KIND[c.kind]?.[1] ?? '#8e8e93' }))} format={bytes} />
+            <p className="muted">{s.library.composition.map((c) => `${c.titles.toLocaleString()} ${NOUN[c.kind] ?? c.kind}`).join(', ')}.</p>
+            <Bars rows={s.library.resolutions.map((r) => ({ key: r.resolution, label: r.resolution === 'unknown' ? 'Unknown' : r.resolution === '2160p' ? '4K' : r.resolution, value: r.bytes, text: `${bytes(r.bytes)} · ${r.files} files` }))} />
+          </Card>
+
+          <Card title="Library size over time">
+            <Trend label="Library size over time" points={growthSeries(s.library.growth)} format={bytes} color={C.aqua} />
+          </Card>
+
+          {s.disk && (
+            <Card title="Disk space by when it was last watched" wide>
+              {(() => {
+                const sum = (b: string) => s.disk!.filter((d) => d.bucket === b).reduce((n, d) => n + d.bytes, 0);
+                const reclaim = sum('never') + sum('older');
+                return (
+                  <>
+                    <Split parts={BUCKET.map(([b, label, color]) => ({ label, value: sum(b), color }))} format={bytes} />
+                    {reclaim > 0 && <p className="callout"><span>Never watched, or not watched in over a year: <strong>{bytes(reclaim)}</strong>. A clean-up rule in Settings can clear these.</span></p>}
+                  </>
+                );
+              })()}
+              {s.cleanup && (
+                <div className="cleanup">
+                  {([['Never watched, biggest first', s.cleanup.neverWatched, (c: Clean) => `added ${dayLabel(c.addedAt!.slice(0, 10), { month: 'short', year: 'numeric' })}`], ['Not watched in a year', s.cleanup.stale, (c: Clean) => `last ${dayLabel(c.lastAt!.slice(0, 10), { month: 'short', year: 'numeric' })}`]] as const).map(([h, list, sub]) => list.length > 0 && (
+                    <div key={h}><h3>{h}</h3>
+                      <ol className="grouped plays">{list.map((c) => <li key={c.workId} className="play-row"><div className="row-main"><Link className="row-title" to="/work/$id" params={{ id: c.workId }}>{c.title}</Link><small className="muted">{sub(c)}</small></div><span>{bytes(c.bytes)}</span></li>)}</ol>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          )}
+
+          {s.flow.requested > 0 && (
+            <Card title="From request to watched">
+              <Funnel steps={[['Asked for', s.flow.requested], ['Approved', s.flow.approved], ['Downloaded', s.flow.downloaded], ['Watched by whoever asked', s.flow.watched]]} />
+            </Card>
+          )}
+          {s.taste.length > 0 && (
+            <Card title="Whose tastes match">
+              <ol className="taste">{s.taste.map((t) => (
+                <li key={t.a + t.b}>
+                  <span className="pair"><Face name={t.a} avatar={t.aAvatar} size={30} /><Face name={t.b} avatar={t.bAvatar} size={30} /></span>
+                  <span className="row-main"><span>{t.a} and {t.b}</span><small className="muted">{t.shared} {t.shared === 1 ? 'title' : 'titles'} in common</small></span>
+                  <strong>{Math.round(t.score * 100)}%</strong>
+                </li>
+              ))}</ol>
+            </Card>
+          )}
+
+          {s.unwatchedRequests.total > 0 && (
+            <Card title="Asked for, never watched" wide>
+              <p className="muted">{s.unwatchedRequests.total} {s.unwatchedRequests.total === 1 ? 'title' : 'titles'} came in on request but the person who asked hasn’t watched {s.unwatchedRequests.total === 1 ? 'it' : 'them'} yet.</p>
+              <ul className="rows">{s.unwatchedRequests.items.map((r) => <li key={r.workId + r.username} className="row"><div className="row-main"><Link className="row-title" to="/work/$id" params={{ id: r.workId }}>{r.title}</Link><small className="muted">{r.username}, asked {dayLabel(r.requestedAt.slice(0, 10))}</small></div></li>)}</ul>
+            </Card>
+          )}
+        </div>
+      )}
+      {rewind && me?.account && <Rewind account={me.account} onClose={() => setRewind(false)} />}
+    </div>
+  );
+}
+
+/** The year as a story: one big fact a slide. */
+function Rewind({ account, onClose }: { account: string; onClose: () => void }) {
+  const year = new Date().getFullYear();
+  const [s, setS] = useState<Stats>();
+  const [i, setI] = useState(0);
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    ref.current?.showModal();
+    api<Stats>(`/stats?from=${new Date(year, 0, 1).toISOString()}&to=${new Date().toISOString()}&tz=${encodeURIComponent(tz)}&account=${encodeURIComponent(account)}`).then(setS, () => setS(undefined));
+  }, [account, year]);
+  const slides: ReactNode[] = !s ? [<p key="l" className="muted">Gathering your year…</p>] : !s.totals.plays ? [<><h2>Nothing yet</h2><p>Watch something on Plex and your {year} will show up here.</p></>] : [
+    <><p className="rw-kicker">In {year} you watched</p><p className="rw-big">{fmtHours(s.totals.watchedMs)}<small> hours</small></p><p>{s.totals.plays} plays of {s.totals.titles} titles.</p></>,
+    s.titles[0] && <><p className="rw-kicker">Your most watched</p>{s.titles[0].posterPath && <img className="rw-poster" src={tmdbImg('w342', s.titles[0].posterPath)} alt="" />}<p className="rw-title">{s.titles[0].title}</p><p>{s.titles[0].plays} plays, {fmtHours(s.titles[0].watchedMs)} hours.</p></>,
+    (() => {
+      const best = s.heatmap.reduce<Stats['heatmap'][number] | undefined>((b, c) => (!b || c.watchedMs > b.watchedMs ? c : b), undefined);
+      return best && <><p className="rw-kicker">Your time</p><p className="rw-big">{DAY_NAMES[best.dow - 1]}s<small> around {hourLabel(best.hour)}</small></p><p>Movies {Math.round((s.totals.movieMs / (s.totals.watchedMs || 1)) * 100)}%, TV {Math.round((s.totals.episodeMs / (s.totals.watchedMs || 1)) * 100)}%.</p></>;
+    })(),
+    s.binge && <><p className="rw-kicker">Biggest binge</p><p className="rw-big">{s.binge.episodes}<small> episodes</small></p><p>of {s.binge.show} on {dayLabel(s.binge.day, { month: 'long', day: 'numeric' })}.</p></>,
+    <><p className="rw-kicker">Longest streak</p><p className="rw-big">{s.streaks.longest}<small> {s.streaks.longest === 1 ? 'day' : 'days'}</small></p><p>in a row with something on.</p></>,
+    s.titles.length > 1 && <><p className="rw-kicker">Your top {Math.min(5, s.titles.length)}</p><ol className="rw-list">{s.titles.slice(0, 5).map((t) => <li key={t.title}>{t.title}</li>)}</ol></>,
+  ].filter(Boolean);
+  const last = slides.length - 1;
+  return (
+    <dialog ref={ref} className="rewind" onClose={onClose} aria-label={`Your ${year} Rewind`}
+      onKeyDown={(e) => { if (e.key === 'ArrowRight') setI((n) => Math.min(last, n + 1)); if (e.key === 'ArrowLeft') setI((n) => Math.max(0, n - 1)); }}>
+      <div className="rw-progress">{slides.map((_, n) => <span key={n} className={n <= i ? 'on' : ''} />)}</div>
+      <div className="rw-slide" key={i} onClick={() => setI((n) => (n < last ? n + 1 : n))}>{slides[Math.min(i, last)]}</div>
+      <div className="rw-nav">
+        <button className="pill pill-glass" disabled={i === 0} onClick={() => setI(i - 1)}>Back</button>
+        {i < last ? <button className="pill pill-white" onClick={() => setI(i + 1)}>Next</button> : <button className="pill pill-white" onClick={() => ref.current?.close()}>Done</button>}
+      </div>
+    </dialog>
+  );
+}

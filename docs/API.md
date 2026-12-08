@@ -45,7 +45,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/auth/login` | `{ username, password }`: starts a session. |
 | POST | `/api/auth/logout` | Ends the session. |
 | POST | `/api/auth/plex` | Starts Plex PIN sign-in; returns the PIN and the URL to send the user to. |
-| GET | `/api/auth/plex/:id` | Polls the PIN; signs in once approved. |
+| GET | `/api/auth/plex/:id` | `?invite=` optional. Polls the PIN; signs in once approved. A new Plex account gets in if it's the first account, has a valid invite, or the owner shares Plex with it (friends and Plex Home). A shared account whose email matches an existing account is linked to it. A clashing username gets a number added. |
+| GET | `/api/auth/invite/:token` | Public. `{ email, expiresAt }` for a valid invite; 410 if expired or used. |
+| POST | `/api/auth/invite/:token` | Public. `{ username, password }`: accepts the invite with a new account and signs in. 409 if the username is taken, 410 if the invite is gone. |
 | POST | `/api/auth/jellyfin` | `{ username, password }`: sign in with a Jellyfin/Emby account. |
 | GET | `/api/auth/oidc/start` | Redirects to the OpenID Connect provider (authorization code + PKCE). |
 | GET | `/api/auth/oidc/callback` | Where the provider sends the user back. |
@@ -54,6 +56,14 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, PUT | `/api/me/views` | The user's saved library views. |
 | GET | `/api/me/quota` | The user's request allowance and what's left. |
 | GET, PUT | `/api/me/watchlist` | Whether the user's Plex watchlist becomes requests. |
+| GET | `/api/me/logins` | `{ plex, password, jellyfin, sso }`: how the signed-in user can sign in. |
+| POST | `/api/me/password` | `{ password, current? }`: sets or changes the user's password. `current` is required once one is set. |
+| POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |
+| GET | `/api/me/plex/:id` | Polls the PIN; links once approved. 409 if that Plex account belongs to someone else. |
+| DELETE | `/api/me/plex` | Unlinks Plex. 400 unless the user has another way to sign in. |
+| GET, POST | `/api/invites` | Admin. List invites; make one `{ email?, note?, roles?, days?, send?, baseUrl? }` (default 7 days, request and report roles). The token comes back once, in the POST response; the link is `<MUSE address>/#/invite/<token>`. With `send: true` the link is emailed to `email` through the first shared email channel instead (the address is the Public URL setting, else `baseUrl`) and no token is returned: 400 without an email channel, 502 if sending fails (no invite is kept). |
+| DELETE | `/api/invites/:id` | Admin. Cancels an invite. |
+| POST | `/api/users/import-plex` | Admin. Adds everyone the owner shares Plex with (friends and Plex Home, managed users included); links by matching email. Returns `{ added, linked }`. |
 | GET, POST | `/api/users` | List users; add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
 | PATCH, DELETE | `/api/users/:id` | Change or remove a user. You can't remove your own admin role. |
 | GET, PUT | `/api/settings/auth` | `{ publicUrl?, oidc? }`. |
@@ -152,11 +162,31 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Media servers (`routes-mediaserver.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers. Separate from Plex sign-in. |
-| GET, POST | `/api/media-servers` | List; add `{ kind: plex/jellyfin/emby, name, settings }`. |
+| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
+| GET, POST | `/api/media-servers` | List; add `{ kind: plex/jellyfin/emby, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
+| GET | `/api/media-servers/:id/folders` | `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
+| GET | `/api/media-servers/:id/unmatched` | `?ignored=1` for ignored ones. Movies and shows on the server that aren't matched to the library (up to 500). |
+| POST | `/api/media-servers/:id/items/:key` | `{ workId }` matches a server title to a library title by hand (a show's episodes follow by season and episode number); `{ ignore: true }` hides it; `{}` undoes either. Survives syncs. |
+| PUT | `/api/media-servers/:id/folders` | `[{ from, to }]`: folder mappings, MUSE path → server path. Scans of new files use them. |
 | DELETE | `/api/media-servers/:id` | Remove. |
-| POST | `/api/media-servers/sync` | `{ importMissing? }`: read what's on the servers and what's been watched. |
+| POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows and Plex episodes) and what's been watched. |
+| POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
+
+### Play history (`plays.ts`)
+Admins see everyone's plays. Everyone else sees their own, plus people who turned on sharing. Plex or Jellyfin accounts not linked to a MUSE user are visible to admins only; `account` is the Plex account ID or the Jellyfin user ID.
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/history` | Plays, newest first. `?workId`, `?userId`, `?account` (Plex account ID), `?before` (ISO time, for paging), `?limit` (1–200, default 50). Each: who, what, `startedAt`, `stoppedAt`, `watchedMs`, `positionMs`, `durationMs`, `complete` (90% watched), `decision` (direct play/direct stream/transcode), `player`, `source` (`live` or `plex_history`), `sessions` (streams merged into the play). |
+| GET | `/api/works/:id/watchers` | Everyone who watched a title: `account, name, avatar, userId, plays, finished, watchedMs, lastAt`. |
+| GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): who, what, state, position, player, decision. |
+| GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also gives `plex` (whether Plex is linked) and `account` (your Plex account ID, for your own stats). |
+
+### Stats (`stats.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/stats` | `?from&to` (ISO times, default the last 30 days), `?account` (one person), `?tz` (IANA time zone for days and hours, default UTC). Plays follow the same privacy as history. Returns `totals` and `previous` (the same length of time before), `daily`, `heatmap` (weekday × hour), `calendar` (the last year) and `streaks`, `titles` (top 12 with posters and watcher faces), `people`, `players`, `decisions`, `peak` (most streams at once), `binge`, `library` (by kind, by resolution, growth from snapshots and file dates), `firstWatch` (median time from download to first watch), `unwatchedRequests` (your own unless admin), `flow` (requests made in the range: asked, approved, downloaded, watched by whoever asked), `taste` (pairs of people by titles in common over titles either watched), and `profile` (with `?account`: name, avatar, all-time plays and hours, first and last play). For non-admins, when fewer than 3 people are visible, `people` and `taste` are empty, titles have no watcher faces, and `hidden` is true. Admins also get `disk` (space by when last watched) and `cleanup` (biggest never-watched and not-watched-in-a-year titles); others get `null`. |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 

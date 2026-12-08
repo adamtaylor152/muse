@@ -13,7 +13,9 @@ import { refreshHook } from './acquire.ts';
 import { loadAttributePack } from './changes.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
-import { refreshMediaServers } from './routes-mediaserver.ts';
+import { queueRefresh } from './routes-mediaserver.ts';
+import { startActivity } from './plays.ts';
+import { sealStoredTokens } from './identity.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -27,6 +29,7 @@ try {
   client.release();
 }
 
+await sealStoredTokens(db); // tokens saved before encryption
 await loadAttributePack(db);
 
 // Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
@@ -51,7 +54,7 @@ const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmd
 const app = buildApp({ db, tmdb, aggregator: agg });
 
 const HOUR = 3_600_000;
-refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);
+refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
 if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
@@ -62,6 +65,10 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'prune-jobs', everyMs: 24 * HOUR },
   { kind: 'search-missing', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
+  { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
+  { kind: 'refresh-plays', everyMs: 5 * 60_000 },
+  { kind: 'library-snapshot', everyMs: 24 * HOUR },
+  { kind: 'plex-tokens', everyMs: 24 * HOUR }, // keep Plex tokens alive; renew Plex JWTs
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
@@ -79,6 +86,8 @@ app.watchRoots = () => {
   });
 };
 if (workerOn) app.watchRoots();
+// Live play recording from every Plex server.
+if (workerOn) startActivity(db);
 
 // The built web app (pnpm build), served from the same port so one process is all a deployment needs.
 const web = resolve(process.env.WEB_DIR ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));

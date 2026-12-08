@@ -1,9 +1,10 @@
 // Settings: every connection is set up once and shared by movies, TV and music.
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { absolute, api, useApi } from './api.ts';
-import { signOut, useMe } from './auth.tsx';
+import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
+import { avatarSrc } from './history.tsx';
 import { QualityTargets } from './quality.tsx';
 
 const SECTIONS = [
@@ -125,27 +126,29 @@ function Folders() {
 }
 
 // ---------- Media servers ----------
-type PlexServer = { name: string; connections: { uri: string; local: boolean }[] };
+type PlexServer = { name: string; machineId: string; owned: boolean; connections: { uri: string; local: boolean; relay: boolean }[] };
 function Servers() {
   const { data, reload } = useApi<{ id: string; kind: string; name: string; settings: { url: string } }[]>('/media-servers');
   const { data: hook } = useApi<{ path: string }>('/webhooks/url');
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
+  const [manual, setManual] = useState(false);
+  const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' }>();
+  const toggle = (id: string, what: 'folders' | 'unmatched') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
   const signInPlex = async () => {
-    const pin = await api<{ id: number; authUrl: string }>('/plex/pin', { method: 'POST' });
-    const w = window.open(pin.authUrl, 'plex', 'width=600,height=700');
-    for (let i = 0; i < 120; i++) {
-      await new Promise((r) => setTimeout(r, 2000));
-      const r = await api<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>(`/plex/pin/${pin.id}`);
-      if (r.done) { w?.close(); setPlex({ user: r.user!.username, servers: r.servers! }); return; }
-    }
-    toast('Plex sign-in timed out. Try again.');
-  };
-  const addPlex = async (s: PlexServer, uri: string) => {
     try {
-      await api('/media-servers', { json: { kind: 'plex', name: s.name, settings: { url: uri } } });
-      toast(`Connected ${s.name}. MUSE is reading what’s already there.`);
+      const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
+      setPlex({ user: r.user!.username, servers: r.servers! });
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  const addPlex = async (name: string, settings: { machineId: string } | { url: string }) => {
+    try {
+      await api('/media-servers', { json: { kind: 'plex', name, settings } });
+      toast(`Connected ${name}. MUSE is reading what’s already there.`);
       setPlex(undefined);
+      setManual(false);
       reload();
     } catch (e) {
       toast((e as Error).message);
@@ -155,9 +158,13 @@ function Servers() {
     <Panel title="Plex and Jellyfin" lede="MUSE tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
       <ul className="rows">
         {data?.map((s) => (
-          <li key={s.id} className="row">
+          <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
+            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
+            {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before MUSE was watching. It shows up in History.`); }}>Import history</button>}
+            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
+            {open?.id === s.id && <div className="row-detail">{open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : <ServerUnmatched id={s.id} />}</div>}
           </li>
         ))}
       </ul>
@@ -168,10 +175,16 @@ function Servers() {
       )}
       {plex ? (
         <div className="choice">
-          <p>Signed in to Plex as {plex.user}. Pick the server and address MUSE should use:</p>
-          {plex.servers.map((s) => s.connections.map((c) => (
-            <button key={c.uri} className="pill pill-glass" onClick={() => addPlex(s, c.uri)}>{s.name}: {c.local ? 'on your network' : 'remote'} ({new URL(c.uri).host})</button>
-          )))}
+          <p>Signed in to Plex as {plex.user}. Pick a server. MUSE tries all its addresses and switches if one stops working.</p>
+          {plex.servers.map((s) => (
+            <button key={s.machineId} className="pill pill-glass" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
+          ))}
+          {plex.servers.length === 0 && <p className="muted">No Plex servers on this account.</p>}
+          <button className="pill pill-glass" onClick={() => setManual(!manual)}>Enter an address instead</button>
+          {manual && (
+            <Form submit="Connect" fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'MUSE will only use this address.' }]}
+              onSubmit={(v) => addPlex(v.name!, { url: v.url! })} />
+          )}
         </div>
       ) : (
         <div className="toolbar">
@@ -195,6 +208,102 @@ function Servers() {
         </div>
       )}
     </Panel>
+  );
+}
+
+type Unmatched = { key: string; type: 'movie' | 'show'; title: string; year: number | null; file: string | null; match: string };
+/** Titles on the server MUSE couldn't match by ID: pick the library title by hand, or ignore them. */
+function ServerUnmatched({ id }: { id: string }) {
+  const [ignored, setIgnored] = useState(false);
+  const { data, reload } = useApi<Unmatched[]>(`/media-servers/${id}/unmatched${ignored ? '?ignored=1' : ''}`);
+  const [picking, setPicking] = useState<string>();
+  const set = async (key: string, body: object) => {
+    try { await api(`/media-servers/${id}/items/${key}`, { json: body }); setPicking(undefined); reload(); } catch (e) { toast((e as Error).message); }
+  };
+  return (
+    <div className="form">
+      <div className="chips" role="group" aria-label="Show">
+        <button type="button" aria-pressed={!ignored} onClick={() => setIgnored(false)}>Not matched</button>
+        <button type="button" aria-pressed={ignored} onClick={() => setIgnored(true)}>Ignored</button>
+      </div>
+      {data?.length === 0 && <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>}
+      <ul className="rows">
+        {data?.map((u) => (
+          <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
+            <div className="row-main">
+              <span className="row-title">{u.title}{u.year ? ` (${u.year})` : ''}</span>
+              <small className="muted row-sub">{u.type === 'movie' ? 'Movie' : 'Show'}{u.file ? `, ${u.file}` : ''}</small>
+            </div>
+            {ignored
+              ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
+              : <>
+                  <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>
+                  <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
+                </>}
+            {picking === u.key && <div className="row-detail"><PickTitle kind={u.type === 'movie' ? 'movie' : 'series'} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function PickTitle({ kind, initial, onPick }: { kind: 'movie' | 'series'; initial: string; onPick: (workId: string) => void }) {
+  const [q, setQ] = useState(initial);
+  const { data } = useApi<{ id: string; kind: string; title: string; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
+  const hits = data?.filter((h) => h.kind === kind) ?? [];
+  return (
+    <div className="form">
+      <label className="field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
+      {data && hits.length === 0 && <p className="muted">No {kind === 'movie' ? 'movie' : 'show'} in the library by that name. Add it first, then match.</p>}
+      <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass" onClick={() => onPick(h.id)}>{h.title}{h.year ? ` (${h.year})` : ''}</button>)}</div>
+    </div>
+  );
+}
+
+type FolderInfo = { libraries: { name: string; locations: string[] }[]; mappings: { from: string; to: string }[]; suggestions: { from: string; to: string }[]; roots: { path: string; seenAs: string; covered: boolean }[] };
+/** Where the media server sees MUSE's library folders, so new downloads get scanned in the right place. */
+function ServerFolders({ id, kind }: { id: string; kind: string }) {
+  const { data, reload } = useApi<FolderInfo>(`/media-servers/${id}/folders`);
+  if (!data) return <p className="muted">Asking the server for its library folders…</p>;
+  const save = async (mappings: FolderInfo['mappings']) => {
+    try { await api(`/media-servers/${id}/folders`, { method: 'PUT', json: mappings }); reload(); } catch (e) { toast((e as Error).message); }
+  };
+  const missing = data.roots.filter((r) => !r.covered);
+  return (
+    <div className="form">
+      <p className="muted">When MUSE adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder. If the server sees your files at a different path (Docker, another machine), say where.</p>
+      {data.libraries.length > 0 && <p className="muted">Library folders on the server: {data.libraries.map((l) => `${l.name} (${l.locations.join(', ')})`).join('; ')}</p>}
+      {data.roots.length > 0 && (
+        <ul className="rows">
+          {data.roots.map((r) => (
+            <li key={r.path} className="row">
+              <div className="row-main">
+                <span className="row-title">{r.path}</span>
+                <small className={r.covered ? 'muted' : 's-problem'}>{data.libraries.length === 0 ? `Scans are sent as ${r.seenAs}` : r.covered ? (r.seenAs === r.path ? 'The server sees it at the same path' : `The server sees it as ${r.seenAs}`) : `The server has no library folder for ${r.seenAs}`}</small>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {data.suggestions.map((m) => (
+        <p key={m.from} className="callout">The server probably sees {m.from} as {m.to}. <button className="pill pill-white" onClick={() => save([...data.mappings, m])}>Use this</button></p>
+      ))}
+      {data.mappings.length > 0 && (
+        <ul className="rows">
+          {data.mappings.map((m) => (
+            <li key={m.from} className="row">
+              <div className="row-main"><span className="row-title">{m.from} → {m.to}</span></div>
+              <button className="pill pill-glass" onClick={() => save(data.mappings.filter((x) => x !== m))}>Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(missing.length > 0 || data.mappings.length > 0 || data.libraries.length === 0) && (
+        <Form submit="Add folder mapping" fields={[{ name: 'from', label: 'Folder in MUSE', placeholder: missing[0]?.path ?? '/mnt/media/movies', required: true }, { name: 'to', label: 'Same folder on the server', placeholder: '/data/movies', required: true }]}
+          onSubmit={(v) => save([...data.mappings.filter((x) => x.from !== v.from), { from: v.from!, to: v.to! }])} />
+      )}
+    </div>
   );
 }
 
@@ -523,7 +632,7 @@ export function BrowserPush({ onDone }: { onDone?: () => void }) {
 
 // ---------- People ----------
 const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
-type UserRow = { id: string; username: string; email: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plex: boolean; jellyfin: boolean; sso: boolean; requests: number };
+type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plex: boolean; jellyfin: boolean; sso: boolean; requests: number };
 
 function People() {
   const { data, reload } = useApi<UserRow[]>('/users');
@@ -534,10 +643,20 @@ function People() {
     reload();
   };
   return (
-    <Panel title="People" lede="Everyone who can use MUSE. People you share Plex with can sign in with Plex and appear here automatically.">
+    <Panel title="People" lede="Everyone who can use MUSE. People you share Plex with can sign in with Plex. Invite anyone else with a link; they can use a password or their own Plex account.">
+      <div className="toolbar">
+        <button className="pill pill-glass" onClick={async () => {
+          try {
+            const r = await api<{ added: number; linked: number }>('/users/import-plex', { method: 'POST' });
+            toast(r.added || r.linked ? `Added ${r.added} and linked ${r.linked} ${r.added + r.linked === 1 ? 'person' : 'people'} from Plex.` : 'Everyone you share Plex with is already here.');
+            reload();
+          } catch (e) { toast((e as Error).message); }
+        }}>Add everyone from Plex</button>
+      </div>
       <ul className="rows">
         {data?.map((u) => (
           <li key={u.id} className="row row-wrap">
+            {u.avatar ? <img className="avatar" src={avatarSrc(u.avatar)} alt="" /> : <span className="avatar" aria-hidden>{u.username.slice(0, 1).toUpperCase()}</span>}
             <div className="row-main">
               <span className="row-title">{u.username}{u.id === me?.id && <small className="muted"> (you)</small>}</span>
               <small className="muted">{[u.email, u.plex && 'Plex', u.jellyfin && 'Jellyfin', u.sso && 'Single sign-on', `${u.requests} requests`].filter(Boolean).join(', ')}</small>
@@ -569,7 +688,46 @@ function People() {
         <Form submit="Add person" fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex.' }]}
           onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
       ) : <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a person</button>}
+      <Invites />
     </Panel>
+  );
+}
+
+type InviteRow = { id: string; email: string | null; note: string | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
+function Invites() {
+  const { data, reload } = useApi<InviteRow[]>('/invites');
+  const [link, setLink] = useState<string>();
+  const [making, setMaking] = useState(false);
+  const open = data?.filter((i) => !i.usedAt && new Date(i.expiresAt) > new Date()) ?? [];
+  return (
+    <>
+      <h3>Invites</h3>
+      {open.length > 0 && (
+        <ul className="rows">
+          {open.map((i) => (
+            <li key={i.id} className="row">
+              <div className="row-main">
+                <span className="row-title">{i.note || i.email || 'Invite link'}</span>
+                <small className="muted">{[i.email, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(', ')}</small>
+              </div>
+              <button className="pill pill-glass" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {link && <p className="callout">Send this link to the person you’re inviting. It works once and is shown only now. <code className="copy" onClick={() => { void navigator.clipboard?.writeText(link); toast('Copied.'); }}>{link}</code></p>}
+      {making ? (
+        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }, { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' }]}
+          onSubmit={async (v) => {
+            const send = v.send === 'true';
+            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}) } });
+            if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
+            else toast(`Invite emailed to ${v.email}.`);
+            setMaking(false);
+            reload();
+          }} />
+      ) : <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>}
+    </>
   );
 }
 
@@ -662,6 +820,36 @@ function WatchlistSync() {
   );
 }
 // ---------- Account ----------
+function Logins() {
+  const { data, reload } = useApi<{ plex: boolean; password: boolean }>('/me/logins');
+  const [pw, setPw] = useState(false);
+  if (!data) return null;
+  const run = (fn: () => Promise<unknown>) => fn().then(reload, (e: Error) => toast(e.message));
+  return (
+    <div className="form">
+      <h3>Sign-in</h3>
+      <p className="muted">{data.plex ? 'Your Plex account is linked: you can sign in with Plex.' : 'Link your Plex account to sign in with Plex and sync your watchlist.'}</p>
+      <div className="toolbar">
+        {data.plex
+          ? <button className="pill pill-glass" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
+          : <button className="pill pill-glass" onClick={() => run(async () => toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`)).username}.`))}>Link Plex account</button>}
+        {!pw && <button className="pill pill-glass" onClick={() => setPw(true)}>{data.password ? 'Change password' : 'Set a password'}</button>}
+      </div>
+      {pw && (
+        <Form submit="Save password" fields={[...(data.password ? [{ name: 'current', label: 'Current password', type: 'password' as const, required: true }] : []), { name: 'password', label: 'New password', type: 'password', required: true, hint: 'At least 8 characters.' }]}
+          onSubmit={async (v) => { await api('/me/password', { json: clean(v) }); toast('Password saved.'); setPw(false); reload(); }} />
+      )}
+    </div>
+  );
+}
+
+function Sharing() {
+  const { data, setData } = useApi<{ share: boolean; plex: boolean }>('/me/sharing');
+  if (!data?.plex) return null;
+  const set = (share: boolean) => api('/me/sharing', { method: 'PUT', json: { share } }).then(() => setData({ ...data, share }), (e: Error) => toast(e.message));
+  return <label className="switch"><input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} /> <span>Let other people here see what I watch (admins always can)</span></label>;
+}
+
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
@@ -676,6 +864,8 @@ function Account() {
       <BrowserPush />
       <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
       {me && <WatchlistSync />}
+      {me && <Logins />}
+      {me && <Sharing />}
       {me && (
         <div className="toolbar">
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
