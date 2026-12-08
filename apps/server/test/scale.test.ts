@@ -91,7 +91,7 @@ test('library lookup answers for just the titles asked about; search ranks exact
   const r = (await look(['movie-9001', 'tv-9003', 'movie-8999', 'movie-404', noTmdb, 'nonsense'])).json();
   assert.deepEqual(Object.keys(r).sort(), [noTmdb, 'movie-8999', 'movie-9001', 'tv-9003'].sort(), 'only titles in the library come back');
   assert.equal(r['movie-8999'].id, harbour, 'a merged title’s old TMDB ID finds the survivor');
-  assert.equal(r['movie-9001'].status, 'wanted');
+  assert.equal(r['movie-9001'].status, 'skipped', 'no file and not downloading');
   assert.equal((await look(Array.from({ length: 501 }, (_, i) => `movie-${i}`))).statusCode, 400, 'at most 500 per request');
 
   const search = async (qs: string) => (await app.inject({ url: `/api/library/search?${qs}` })).json().map((e: { title: string }) => e.title);
