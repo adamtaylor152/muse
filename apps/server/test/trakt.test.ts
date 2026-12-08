@@ -70,7 +70,11 @@ const f = (async (input: string | URL, init?: RequestInit) => {
       }
       return json({});
     }
-    if (p === '/sync/history') { historyPosts.push(body as typeof historyPosts[number]); return json({ added: {} }, 201); }
+    if (p === '/sync/history') {
+      const sent = body as typeof historyPosts[number];
+      historyPosts.push(sent);
+      return json({ added: {}, not_found: { movies: sent.movies.filter((m) => m.ids.tmdb === 999).map((m) => ({ ids: m.ids })), shows: [] } }, 201);
+    }
     if (p === '/users/me/lists') return json([{ name: 'Mine', description: null, item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } }]);
     if (p === '/users/likes/lists') return json([{ list: { name: 'Shared with me', item_count: 3, privacy: 'public', ids: { trakt: 9, slug: 'picks' }, user: { username: 'Sam', ids: { slug: 'sam' } } } }]);
     if (p === '/users/me/lists/77') return json({ name: 'Mine', item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } });
@@ -211,6 +215,8 @@ test('Trakt history: opted in, finished plays go to Trakt once each; from now on
     return id;
   };
   const fight = await work('movie', 'Fight Club', 'movie', '550');
+  await db.query(`insert into external_id (provider, namespace, value, work_id, status, redirect_to) values ('tmdb', 'movie', '1', $1, 'redirected', '550')`, [fight]);
+  const mystery = await work('movie', 'Home Movie', 'movie', '999');
   const bad = await work('series', 'Breaking Bad', 'tv', '1396');
   const play = (session: string, account: string, type: string, workId: string, at: string, o: { season?: number; episode?: number; position?: number; source?: string } = {}) => db.query(
     `insert into play_event (server_id, session, item_key, account, media_type, title, season, episode, work_id, state, position_ms, duration_ms, source, at)
@@ -219,24 +225,30 @@ test('Trakt history: opted in, finished plays go to Trakt once each; from now on
 
   assert.deepEqual((await as('PUT', '/api/me/trakt/history', { enabled: true })).json(), { history: true });
   assert.equal((await as('GET', '/api/me/trakt')).json().history, true);
+  const cutoff = async () => (await db.query(`select history_from from identity where user_id = $1 and provider = 'trakt'`, [kidId])).rows[0].history_from.getTime();
+  const first = await cutoff();
+  await as('PUT', '/api/me/trakt/history', { enabled: true });
+  assert.equal(await cutoff(), first, 'turning it on again keeps the cutoff');
   const soon = new Date(Date.now() + 60_000).toISOString();
   await play('old', 'p-kid', 'movie', fight, '2020-01-01T20:00:00Z', { source: 'plex_history' });
   await play('e1', 'p-kid', 'episode', bad, soon, { season: 1, episode: 1 });
   await play('e2', 'p-kid', 'episode', bad, soon, { season: 1, episode: 2 });
   await play('half', 'p-kid', 'movie', fight, soon, { position: 100 });
   await play('theirs', 'p-other', 'movie', fight, soon);
+  await play('mine', 'p-kid', 'movie', mystery, soon);
   await refreshPlays(db);
 
   await sendAllTraktHistory(db, t);
   assert.equal(historyPosts.length, 1);
-  assert.deepEqual(historyPosts[0]!.movies, [], 'half-watched, someone else’s and from before turning it on: not sent');
+  assert.deepEqual(historyPosts[0]!.movies.map((m) => m.ids.tmdb), [999], 'half-watched, someone else’s and from before turning it on: not sent');
+  assert.equal((await db.query(`select count(*)::int as n from attention where dedupe_key = $1 and resolved_at is null`, [`trakt-history-missing:${kidId}`])).rows[0].n, 1, 'a title Trakt doesn’t know is reported');
   assert.deepEqual(historyPosts[0]!.shows.map((s) => [s.ids.tmdb, s.seasons.map((x) => [x.number, x.episodes.map((e) => e.number)])]), [[1396, [[1, [1, 2]]]]]);
   await sendAllTraktHistory(db, t);
-  assert.equal(historyPosts.length, 1, 'sent once');
+  assert.equal(historyPosts.length, 1, 'sent once (and the unknown title isn’t tried again every run)');
 
   await as('PUT', '/api/me/trakt/history', { enabled: true, past: true });
   await sendAllTraktHistory(db, t);
-  assert.deepEqual(historyPosts[1]!.movies, [{ ids: { tmdb: 550 }, watched_at: '2020-01-01T20:00:00.000Z' }], 'the past too, when asked');
+  assert.deepEqual(historyPosts[1]!.movies, [{ ids: { tmdb: 550 }, watched_at: '2020-01-01T20:00:00.000Z' }], 'the past too, when asked, by its current TMDB ID');
 
   assert.deepEqual((await as('PUT', '/api/me/trakt/history', { enabled: false })).json(), { history: false });
   await play('later', 'p-kid', 'movie', fight, new Date(Date.now() + 120_000).toISOString(), { source: 'plex_history' });
