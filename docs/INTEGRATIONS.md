@@ -118,7 +118,7 @@ Events: `grabbed`, `imported`, `upgraded`, `failed`, `request.created`, `request
 | Lidarr | Artists, albums, the same settings | Same |
 | Overseerr / Seerr | Users, requests, issues, watchlists, blocklist | Config folder (`settings.json` + database) or `databaseUrl` |
 
-The API hides indexer and client secrets; reading the database or a backup fills them in (`secrets.ts`), or the user supplies them (`/api/import/:id/secrets`). Always a dry run first (`/api/import/preview`). An import can keep syncing.
+The API hides indexer and client secrets; reading the database or a backup fills them in (`secrets.ts`), or the user supplies them (`/api/import/:id/secrets`). Always a dry run first (`/api/import/preview`). An import can keep syncing. Titles keep the date they were added in the old app, and each file keeps the date the old app got it (`dateAdded`, stored as `file.imported_at`), so the stats growth chart shows the library's real history; a file with no usable date counts from the day of the import.
 
 ## Sign-in providers
 
