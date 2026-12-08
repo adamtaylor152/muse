@@ -13,6 +13,7 @@ import { syncMediaServers } from './routes-mediaserver.ts';
 import { importPlexHistory, refreshPlays } from './plays.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
+import { syncPlexWatched } from './watched.ts';
 import { syncLists, syncSubscription } from './lists.ts';
 import { sendAllTraktHistory, trakt as traktClient } from './trakt.ts';
 import type { Aggregator } from '@muse/cache';
@@ -89,6 +90,8 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     retention: async () => retentionJob(db),
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
+    // What people marked watched (or unwatched) on Plex.
+    'sync-plex-watched': async () => syncPlexWatched(db, f),
     // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
     'sync-lists': async () => syncLists(lists),
     'trakt-history': async () => sendAllTraktHistory(db, t),
