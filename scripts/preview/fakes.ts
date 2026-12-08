@@ -189,6 +189,8 @@ const json = (res: ServerResponse, v: unknown) => res.writeHead(200, { 'content-
 
 // plex.tv for the owner's account (9001): four friends, and the "preview" server shared with three of them.
 // Sharing changes last until the stand-in restarts.
+const PLEX_STARTED = Date.now() - 40 * 60_000;
+let plexStoppedAt = 0;
 const FRIENDS = [[9002, 'sam'], [9003, 'jordan'], [9004, 'riley'], [9005, 'alex']] as const;
 const PLEX_LIBS = [['101', '1', 'Movies', 'movie'], ['102', '2', 'TV Shows', 'show'], ['103', '3', 'Kids', 'movie']] as const;
 let plexShares = [{ id: '1', userID: 9002, ids: ['101', '102'] }, { id: '2', userID: 9003, ids: ['101', '102', '103'] }, { id: '3', userID: 9004, ids: ['102'] }] as { id: string; userID: number; email?: string; ids: string[] }[];
@@ -247,6 +249,14 @@ createServer(async (req, res) => {
       const list = Number(req.headers['x-plex-container-start'] ?? qs.get('X-Plex-Container-Start') ?? 0) || qs.get('unwatched') === '0' ? [] : PLEX_FILMS.map(plexFilm);
       return json(res, { MediaContainer: { totalSize: PLEX_FILMS.length, size: list.length, Metadata: list } });
     }
+    // Sam is watching Dune: Part Two in the living room, until someone stops it (it starts again 5 minutes later).
+    if (url.pathname === '/plex/status/sessions') {
+      const on = Date.now() - plexStoppedAt > 5 * 60_000;
+      const duration = 166 * 60_000;
+      return json(res, { MediaContainer: { size: on ? 1 : 0, Metadata: on ? [{ sessionKey: '1', ratingKey: 'm693134', type: 'movie', title: 'Dune: Part Two', duration, viewOffset: (Date.now() - PLEX_STARTED) % duration,
+        Session: { id: 'preview-stream' }, User: { id: '9002', title: 'sam' }, Player: { state: 'playing', title: 'Living Room', product: 'Plex for Apple TV', platform: 'tvOS', local: true } }] : [] } });
+    }
+    if (url.pathname === '/plex/status/sessions/terminate') { plexStoppedAt = Date.now(); return res.writeHead(200).end(); }
     if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
     if (url.pathname.startsWith('/plextv/')) return plexTv(url.pathname.slice('/plextv'.length), req.method ?? 'GET', Buffer.concat(chunks).toString(), res);
     if (url.pathname.startsWith('/qbt/api/v2/')) return await qbt(url.pathname.slice('/qbt/api/v2/'.length), req, Buffer.concat(chunks), res);
