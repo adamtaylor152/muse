@@ -36,3 +36,21 @@ test('library health lists unidentified titles, unmatched files and missing fold
   assert.equal((await app.inject({ url: '/api/library/health' })).json().unidentified.length, 0);
   await app.close();
 });
+
+test('the same title added twice shows as a possible duplicate, and keeping one merges the other into it', { skip }, async () => {
+  const app = buildApp({ db });
+  const { rows: [a] } = await db.query(`insert into work (kind, title, year, added_at) values ('movie', 'Paper Lanterns', 2001, now()) returning id`);
+  const { rows: [b] } = await db.query(`insert into work (kind, title, year, added_at) values ('movie', 'Paper  lanterns!', 2001, now()) returning id`);
+  await db.query(`insert into work (kind, title, year, added_at) values ('movie', 'Paper Lanterns', 2009, now())`);
+  await db.query(`insert into file (work_id, path, size, facts) values ($1, '/m/pl.mkv', 1, '{}')`, [b.id]);
+
+  const dupes = (await app.inject({ url: '/api/library/health' })).json().duplicates;
+  assert.deepEqual(dupes.map((g: { id: string }[]) => g.map((w) => w.id).sort()), [[a.id, b.id].sort()]);
+
+  assert.equal((await app.inject({ method: 'POST', url: `/api/works/${a.id}/merge`, payload: { from: a.id } })).statusCode, 404);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/works/${a.id}/merge`, payload: { from: b.id } })).statusCode, 204);
+  assert.equal((await db.query(`select count(*)::int as n from file where work_id = $1`, [a.id])).rows[0].n, 1);
+  assert.equal((await db.query(`select status from work where id = $1`, [b.id])).rows[0].status, 'merged');
+  assert.equal((await app.inject({ url: '/api/library/health' })).json().duplicates.length, 0);
+  await app.close();
+});

@@ -98,12 +98,18 @@ type Health = {
   unmappedFiles: { id: string; path: string; workId: string; title: string }[];
   orphanedEpisodes: { id: string; title: string | null; numbering: { aired?: { season: number; episode: number } }; workId: string; workTitle: string }[];
   missingFolders: { id: string; title: string; path: string }[];
+  duplicates: { id: string; title: string; year: number | null; path: string | null; files: number; identified: boolean }[][];
 };
 
 function LibraryHealth() {
-  const { data } = useApi<Health>('/library/health', ['activity']);
+  const { data, reload } = useApi<Health>('/library/health', ['activity']);
   if (!data) return null;
-  const total = data.unidentified.length + data.unmappedFiles.length + data.orphanedEpisodes.length + data.missingFolders.length;
+  const total = data.unidentified.length + data.unmappedFiles.length + data.orphanedEpisodes.length + data.missingFolders.length + data.duplicates.length;
+  const keep = async (id: string, others: string[]) => {
+    for (const from of others) await api(`/works/${id}/merge`, { method: 'POST', json: { from } });
+    toast('Merged. You can undo this from Activity.');
+    reload();
+  };
   const byWork = [...Map.groupBy(data.unmappedFiles, (f) => f.workId).values()];
   return (
     <section className="health" aria-labelledby="health-title">
@@ -139,6 +145,23 @@ function LibraryHealth() {
               <h3>Episodes removed upstream ({data.orphanedEpisodes.length})</h3>
               <p className="muted">The metadata source dropped these, but you have the files. They stay; re-match a file if it now belongs to another episode.</p>
               {data.orphanedEpisodes.map((u) => <Link key={u.id} to="/work/$id" params={{ id: u.workId }} className="health-item">{u.workTitle} {u.numbering.aired ? `S${u.numbering.aired.season} E${u.numbering.aired.episode}` : ''} {u.title ?? ''}</Link>)}
+            </div>
+          )}
+          {data.duplicates.length > 0 && (
+            <div className="panel">
+              <h3>Possible duplicates ({data.duplicates.length})</h3>
+              <p className="muted">The same title appears more than once. Keep one and the others’ files, requests and history move to it.</p>
+              {data.duplicates.map((group) => (
+                <div key={group[0]!.id} className="health-item">
+                  <span className="row-title">{group[0]!.title}{group[0]!.year ? ` (${group[0]!.year})` : ''}</span>
+                  {group.map((w) => (
+                    <div key={w.id} className="dup-row">
+                      <small className="muted">{w.path ?? 'No folder'}, {w.files} {w.files === 1 ? 'file' : 'files'}{w.identified ? '' : ', not identified'}</small>
+                      <button className="link-btn" onClick={() => keep(w.id, group.filter((o) => o.id !== w.id).map((o) => o.id))}>Keep this one</button>
+                    </div>
+                  ))}
+                </div>
+              ))}
             </div>
           )}
           {data.missingFolders.length > 0 && (

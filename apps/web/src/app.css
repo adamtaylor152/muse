@@ -474,6 +474,7 @@ a.row-title:hover { text-decoration: underline; }
 .health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
 .health h3 { margin: 0; font-size: 18px; }
 .health-item { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--hairline); }
+.dup-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .identify { display: grid; gap: 8px; }
 .file-pick { position: relative; overflow: hidden; cursor: pointer; }
 .file-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }

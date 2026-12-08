@@ -129,7 +129,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
 
   // ---------- Library health: what MUSE can't fully account for ----------
   app.get('/api/library/health', async () => {
-    const [unidentified, unmapped, orphaned, folders] = await Promise.all([
+    const [unidentified, unmapped, orphaned, folders, duplicates] = await Promise.all([
       db.query(`select w.id, w.title, w.year, w.kind, w.path from work w where w.added_at is not null and w.status = 'active'
                 and not exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current' and e.provider in ('tmdb', 'tvdb', 'musicbrainz')) order by w.title limit 200`),
       db.query(`select f.id, f.path, w.id as "workId", w.title from file f join work w on w.id = f.work_id
@@ -137,10 +137,28 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       db.query(`select u.id, u.title, u.numbering, w.id as "workId", w.title as "workTitle" from unit u join work w on w.id = u.work_id
                 where u.status = 'orphaned' and exists (select 1 from file f where u.id = any (f.unit_ids)) order by w.title limit 200`),
       db.query<{ id: string; title: string; path: string }>(`select id, title, path from work where added_at is not null and path is not null order by title`),
+      // ponytail: same kind + title (letters and digits only) + year; fuzzy matching when this misses real duplicates.
+      db.query(`select json_agg(json_build_object('id', w.id, 'title', w.title, 'year', w.year, 'path', w.path,
+                  'files', (select count(*) from file f where f.work_id = w.id), 'identified', exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current'))
+                  order by w.added_at) as works
+                from work w where w.added_at is not null and w.status = 'active'
+                group by w.kind, lower(regexp_replace(w.title, '[^[:alnum:]]+', '', 'g')), w.year having count(*) > 1 limit 200`),
     ]);
     const missing = [];
     for (const w of folders.rows) if (!(await stat(w.path).catch(() => undefined))) missing.push(w);
-    return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200) };
+    return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200), duplicates: duplicates.rows.map((r) => r.works) };
+  });
+
+  /** Folds another copy of the same title into this one (undoable from Activity). */
+  app.post<{ Params: { id: string }; Body: { from: string } }>('/api/works/:id/merge', {
+    schema: { params: uuidParam, body: { type: 'object', required: ['from'], additionalProperties: false, properties: { from: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    const { rows } = await db.query<{ id: string; kind: string }>(`select id, kind from work where id = any ($1::uuid[]) and status = 'active'`, [[req.params.id, req.body.from]]);
+    if (rows.length !== 2 || req.params.id === req.body.from) return reply.code(404).send({ error: 'Pick two different titles in your library' });
+    if (rows[0]!.kind !== rows[1]!.kind) return reply.code(400).send({ error: 'Only titles of the same kind can be merged' });
+    const { mergeWorks } = await import('./changes.ts'); // changes.ts imports this module
+    await mergeWorks(db, req.body.from, req.params.id, 'merged by hand');
+    return reply.code(204).send();
   });
 
   /** Manual match: point a file at episodes or tracks by hand. Kept on later scans. */
@@ -167,7 +185,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     schema: { params: uuidParam, body: { type: 'object', required: ['type', 'tmdbId'], additionalProperties: false, properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer' } } } },
   }, async (req, reply) => {
     const { rows: [owner] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2`, [req.body.type, String(req.body.tmdbId)]);
-    if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another title in your library already has that match. Merge them from its page.' });
+    if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another title in your library already has that match. Merge the two under Library health.' });
     await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3) on conflict do nothing`, [req.body.type, String(req.body.tmdbId), req.params.id]);
     await enqueue(db, 'refresh-metadata', { workId: req.params.id }, { dedupeKey: `refresh-metadata:${req.params.id}` });
     if (req.body.type === 'tv') await enqueue(db, 'sync-episodes', { workId: req.params.id }, { dedupeKey: `sync-episodes:${req.params.id}` });
