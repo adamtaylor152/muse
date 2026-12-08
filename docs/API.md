@@ -80,7 +80,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. |
 | GET | `/api/popular?kind=movie\|tv` | The 20 titles most MUSE installs read this week, from the aggregator: `{ titles: [{ id, installs, title or name, poster_path, … }] }`. Empty without an aggregator. |
-| GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
+| GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
@@ -180,6 +180,7 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 |---|---|---|
 | GET | `/api/history` | Plays, newest first. `?workId`, `?userId`, `?account` (Plex account ID), `?before` (ISO time, for paging), `?limit` (1–200, default 50). Each: who, what, `startedAt`, `stoppedAt`, `watchedMs`, `positionMs`, `durationMs`, `complete` (90% watched), `decision` (direct play/direct stream/transcode), `player`, `source` (`live` or `plex_history`), `sessions` (streams merged into the play). |
 | GET | `/api/works/:id/watchers` | Everyone who watched a title: `account, name, avatar, userId, plays, finished, watchedMs, lastAt`. |
+| GET | `/api/works/:id/episode-watchers` | Who watched which episode (same privacy as history): `unitId, account, name, avatar, finished, lastAt`. |
 | GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): who, what, state, position, player, decision. |
 | GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also gives `plex` (whether Plex is linked) and `account` (your Plex account ID, for your own stats). |
 

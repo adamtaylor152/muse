@@ -260,6 +260,16 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     [viewer(req), req.params.id],
   )).rows);
 
+  /** Who watched which episodes of a show: one row per person and episode (season cards draw progress rings from these). */
+  app.get<{ Params: { id: string } }>('/api/works/:id/episode-watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
+    `select h.unit_id as "unitId", h.account, coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar,
+       bool_or(h.complete) as finished, max(h.stopped_at) as "lastAt"
+     from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+     where h.work_id = $2 and h.unit_id is not null and ${visibleTo(1)}
+     group by h.unit_id, h.account, u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
+    [viewer(req), req.params.id],
+  )).rows);
+
   /** Streams playing now (seen in the last two minutes and not stopped). */
   app.get('/api/now-playing', async (req) => (await db.query(
     `select h.session as id, h.account, coalesce(u.username, h.account_name) as name, coalesce(u.avatar, h.account_thumb) as avatar, h.media_type as "mediaType",

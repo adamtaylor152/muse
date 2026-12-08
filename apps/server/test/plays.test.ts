@@ -4,6 +4,8 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
 import { importPlexHistory, ServerActivity, refreshPlays } from '../src/plays.ts';
+import { syncEpisodes } from '../src/library.ts';
+import { Tmdb } from '@muse/metadata';
 import { skip, testDb, url } from './db.ts';
 
 const MOVIE_MS = 2 * 3_600_000;
@@ -154,4 +156,35 @@ test('a Plex server that refuses the live-updates connection doesn\'t bring MUSE
   w.start();
   await new Promise((r) => setTimeout(r, 300));
   w.stop();
+});
+
+test('seasons keep their poster and episodes their still; who watched which episode', { skip }, async () => {
+  const fakeTmdb = (async (input: string | URL | Request) => {
+    const u = new URL(String(input));
+    if (u.pathname.endsWith('/tv/77')) return Response.json({ seasons: [{ season_number: 1, name: 'Season 1', air_date: '2024-01-01', poster_path: '/s1.jpg' }] });
+    if (u.pathname.endsWith('/tv/77/season/1')) return Response.json({ season_number: 1, name: 'Season 1', air_date: '2024-01-01', poster_path: '/s1.jpg', overview: 'It begins.',
+      episodes: [1, 2].map((n) => ({ id: 7700 + n, episode_number: n, season_number: 1, name: `Ep ${n}`, air_date: '2024-01-0' + n, overview: '', runtime: 50, still_path: `/e${n}.jpg` })) });
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+  const show = (await db.query(`insert into work (kind, title, added_at) values ('series', 'Show', now()) returning id`)).rows[0].id;
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'tv', '77', $1)`, [show]);
+  await syncEpisodes(db, new Tmdb({ apiKey: 'k', fetch: fakeTmdb }), show);
+  const admin = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'owner', password: 'correct horse' } }));
+  const detail = (await app.inject({ method: 'GET', url: `/api/works/${show}`, headers: admin })).json();
+  assert.equal(detail.seasons[0].poster, '/s1.jpg');
+  assert.equal(detail.seasons[0].overview, 'It begins.');
+  assert.deepEqual(detail.seasons[0].episodes.map((e: { still: string; runtime: number }) => [e.still, e.runtime]), [['/e1.jpg', 50], ['/e2.jpg', 50]]);
+
+  // alice finishes episode 1 and starts episode 2.
+  const [e1, e2] = detail.seasons[0].episodes.map((e: { id: string }) => e.id);
+  const t = Date.now() - 3_600_000;
+  for (const [unit, pos, i] of [[e1, 2_900_000, 0], [e2, 600_000, 1]] as const) {
+    for (const [state, p, at] of [['playing', 0, t + i * 4e6], ['stopped', pos, t + i * 4e6 + pos]] as const) {
+      await db.query(`insert into play_event (server_id, session, item_key, account, account_name, media_type, title, work_id, unit_id, state, position_ms, duration_ms, at)
+        values ($1, $2, $3, '21', 'alice', 'episode', 'Ep', $4, $5, $6, $7, 3000000, $8)`, [row.id, `s-${unit}`, `k-${unit}`, show, unit, state, p, new Date(at)]);
+    }
+  }
+  await refreshPlays(db);
+  const w = (await app.inject({ method: 'GET', url: `/api/works/${show}/episode-watchers`, headers: admin })).json();
+  assert.deepEqual(w.map((x: { unitId: string; name: string; finished: boolean }) => [x.unitId, x.name, x.finished]), [[e2, 'alice', false], [e1, 'alice', true]]);
 });
