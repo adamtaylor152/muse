@@ -196,6 +196,8 @@ function plexTv(path: string, method: string, body: string, res: ServerResponse)
   const xml = (inner: string) => res.writeHead(200, { 'content-type': 'application/xml' }).end(`<?xml version="1.0" encoding="UTF-8"?><MediaContainer>${inner}</MediaContainer>`);
   const friend = (id: number) => FRIENDS.find(([f]) => f === id);
   if (path === '/api/v2/user') return json(res, { id: 9001, uuid: 'preview-owner', username: 'owner' });
+  // The owner's own token for the preview server (Mark watched sends it to the stand-in Plex, which says yes to anything).
+  if (path === '/api/v2/resources') return json(res, [{ name: 'Living Room Plex', provides: 'server', clientIdentifier: 'preview', owned: true, accessToken: 'preview', connections: [{ uri: `http://127.0.0.1:${PORT}/plex`, protocol: 'http', local: true, relay: false }] }]);
   if (path === '/api/v2/friends') return json(res, FRIENDS.map(([id, username]) => ({ id, uuid: `u${id}`, username, email: `${username}@example.test` })));
   if (path === '/api/home/users') return xml('');
   if (path === '/api/servers/preview') return xml(`<Server name="Living Room Plex" machineIdentifier="preview">${PLEX_LIBS.map(([id, key, title, type]) => `<Section id="${id}" key="${key}" title="${title}" type="${type}"/>`).join('')}</Server>`);

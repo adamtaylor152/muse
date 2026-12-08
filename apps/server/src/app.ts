@@ -16,6 +16,7 @@ import { watchlistRoutes } from './watchlist.ts';
 import { listsRoutes } from './lists.ts';
 import { trakt, traktRoutes } from './trakt.ts';
 import { plexSharingRoutes } from './plex-sharing.ts';
+import { watchedRoutes } from './watched.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
@@ -122,6 +123,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   watchlistRoutes(app, { db, tmdb, fetch: fetchImpl, t });
   listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t });
   plexSharingRoutes(app, { db, fetch: fetchImpl });
+  watchedRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };

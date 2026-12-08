@@ -447,7 +447,7 @@ export function Title() {
           <Badge status={status} resolution={resolutionOf(item, lib)} />
           <h1>{item.title}</h1>
           <Meta item={item} extra={[genres, runtime]} />
-          {entry && <Watchers workId={entry.id} />}
+          {entry && <Watchers workId={entry.id} movie={type === 'movie'} />}
           {about && about.scores.length > 0 && (
             <ul className="hero-scores" aria-label="Ratings">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
           )}

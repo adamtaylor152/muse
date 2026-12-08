@@ -9,11 +9,11 @@ import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
 import type { QueueRow } from './activity.tsx';
-import { Face, Watchers, WatchHistory } from './history.tsx';
+import { Face, markWatched, Watchers, WatchHistory } from './history.tsx';
 
 type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
 /** One person's watching of one episode (GET /works/:id/episode-watchers). */
-type EpisodeWatch = { unitId: string; account: string; name: string; avatar: string | null; finished: boolean; lastAt: string };
+type EpisodeWatch = { unitId: string; account: string; userId: string | null; name: string; avatar: string | null; finished: boolean; lastAt: string };
 type Season = Unit & { episodes: Unit[] };
 type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string }; importedAt: string | null };
 export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[] };
@@ -38,7 +38,7 @@ export function WorkPage() {
         <div>
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.year].filter(Boolean).join(', ')}</p>
-          <Watchers workId={id} />
+          <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album'} />
         </div>
       </div>
       <WorkPanel workId={id} standalone tail={<WatchHistory workId={id} />} />
@@ -54,7 +54,9 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail, season
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
   const { data: targets } = useApi<Target[]>(admin ? '/quality/targets' : null);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
-  const { data: watched } = useApi<EpisodeWatch[]>(`/works/${workId}/episode-watchers`);
+  const { data: watched } = useApi<EpisodeWatch[]>(`/works/${workId}/episode-watchers`, ['watched']);
+  const mine = new Set((watched ?? []).filter((w) => w.finished && w.userId === me?.id).map((w) => w.unitId));
+  const mark = (body: { watched: boolean; season?: number; unitId?: string }) => markWatched(workId, body);
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
@@ -174,12 +176,15 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail, season
         if (!s) return <p className="empty">There’s no season {season}.</p>;
         return (
           <div>
-            {admin && (
-              <div className="season-tools">
+            <div className="season-tools">
+              {admin && <>
                 <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>
                 <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
-              </div>
-            )}
+              </>}
+              {me && s.episodes.length > 0 && (s.episodes.every((ep) => mine.has(ep.id))
+                ? <button className="link-btn" onClick={() => mark({ watched: false, season: s.number })}>Mark season unwatched</button>
+                : <button className="link-btn" onClick={() => mark({ watched: true, season: s.number })}>Mark season watched</button>)}
+            </div>
             {s.episodes.length === 0 ? <p className="empty">No episodes announced yet.</p> : (
               <ol className="episodes episode-cards">
                 {s.episodes.map((ep) => {
@@ -191,6 +196,7 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail, season
                         <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                         <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
                         {ep.overview && <p className="ep-overview">{ep.overview}</p>}
+                        {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
                       </div>
                       <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
                         {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
@@ -353,7 +359,7 @@ export function SeasonPage() {
   const { id, season } = useParams({ from: '/work/$id/season/$season' });
   const n = Number(season);
   const { data, error } = useApi<WorkDetail>(`/works/${id}`, ['activity', 'queue']);
-  const { data: watched } = useApi<EpisodeWatch[]>(`/works/${id}/episode-watchers`);
+  const { data: watched } = useApi<EpisodeWatch[]>(`/works/${id}/episode-watchers`, ['watched']);
   if (error) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">{error}</p></div>;
   if (!data) return <div className="hero hero-loading" aria-busy="true" />;
   const e = data.entry;
