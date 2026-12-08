@@ -1,5 +1,5 @@
 // Play history: recording what people watch on Plex, importing Plex's own history, and reading it back.
-import { plexUser, type Fetch, type JellyfinServer, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
+import { HttpError, plexUser, type Fetch, type PlexServer, type JellyfinServer, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
@@ -233,7 +233,7 @@ export const HISTORY_COLS = `h.server_id as "serverId", h.id, h.account, h.accou
   h.work_id as "workId", h.unit_id as "unitId", h.started_at as "startedAt", h.stopped_at as "stoppedAt", h.watched_ms::float8 as "watchedMs",
   h.position_ms as "positionMs", h.duration_ms as "durationMs", h.complete, h.decision, h.player, h.source, h.sessions`;
 
-export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   /** Plays, newest first. Filters: a title, a person (MUSE user or Plex account), before a time (paging). */
   app.get<{ Querystring: { workId?: string; userId?: string; account?: string; before?: string; limit?: number } }>('/api/history', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: {
@@ -272,7 +272,7 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   /** Streams playing now (seen in the last two minutes and not stopped). */
   app.get('/api/now-playing', async (req) => (await db.query(
-    `select h.session as id, h.account, coalesce(u.username, h.account_name) as name, coalesce(u.avatar, h.account_thumb) as avatar, h.media_type as "mediaType",
+    `select h.session as id, h.server_id as "serverId", (select kind from media_server where id = h.server_id) as "serverKind", h.account, coalesce(u.username, h.account_name) as name, coalesce(u.avatar, h.account_thumb) as avatar, h.media_type as "mediaType",
        h.title, h.show_title as "showTitle", h.season, h.episode, h.work_id as "workId", h.state, h.position_ms as "positionMs", h.duration_ms as "durationMs",
        h.decision, h.player, h.at
      from (select distinct on (server_id, session) * from play_event where source = 'live' and at > now() - interval '2 minutes' order by server_id, session, at desc, id desc) h
@@ -280,6 +280,33 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
      where h.state <> 'stopped' and ${visibleTo(1)} order by h.at desc`,
     [viewer(req)],
   )).rows);
+
+  /** Admin: end a Plex stream, with a message the player shows. `session` is the id from /api/now-playing. */
+  app.post<{ Params: { serverId: string }; Body: { session: string; reason?: string } }>('/api/now-playing/:serverId/stop', {
+    schema: {
+      params: { type: 'object', properties: { serverId: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', required: ['session'], additionalProperties: false, properties: { session: { type: 'string', minLength: 1 }, reason: { type: 'string', maxLength: 200 } } },
+    },
+  }, async (req, reply) => {
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.serverId]);
+    if (row?.kind !== 'plex') return reply.code(404).send({ error: 'Only Plex streams can be stopped from MUSE.' });
+    const [sessionKey, ratingKey] = req.body.session.split(':');
+    try {
+      const stopped = await withPlex(db, row, f, async (plex: PlexServer) => {
+        const s = (await plex.sessions()).find((x) => x.sessionKey === sessionKey && x.ratingKey === ratingKey);
+        if (!s?.sessionId) return false;
+        await plex.terminate(s.sessionId, req.body.reason?.trim() || 'This stream was stopped by the server owner.');
+        return true;
+      });
+      if (!stopped) return reply.code(404).send({ error: 'That stream has already ended.' });
+    } catch (e) {
+      if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+      const status = (e as { status?: number }).status;
+      return reply.code(502).send({ error: status === 401 || status === 403 ? 'Plex said no: stopping streams needs Plex Pass on the server.' : `Plex didn’t stop it: ${e.message}` });
+    }
+    pokeActivity(); // so Playing now catches up straight away
+    return { stopped: true };
+  });
 
   app.get('/api/me/sharing', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });

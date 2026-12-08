@@ -111,7 +111,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   authRoutes(app, { db, fetch: fetchImpl });
   coreRoutes(app, { db, tmdb });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
-  playsRoutes(app, { db });
+  playsRoutes(app, { db, fetch: fetchImpl });
   statsRoutes(app, { db });
   importRoutes(app, { db, fetch: fetchImpl });
   acquireRoutes(app, { db, fetch: fetchImpl });
