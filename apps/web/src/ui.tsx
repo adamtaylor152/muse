@@ -17,6 +17,11 @@ export const Icon = {
   play: () => <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5Z" /></svg>,
   plus: () => svg(<path d="M12 5v14M5 12h14" />),
   check: () => svg(<path d="m5 12 5 5 9-10" />),
+  // Small ones for a file's facts: where it came from, and a download under way.
+  web: () => svg(<><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></>, 14),
+  disc: () => svg(<><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="2.5" /></>, 14),
+  antenna: () => svg(<><rect x="3" y="8" width="18" height="12" rx="2" /><path d="m8 3 4 5 4-5" /></>, 14),
+  download: () => svg(<><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>, 14),
   info: () => svg(<><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></>),
   bell: () => svg(<><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></>),
   left: () => svg(<path d="m15 18-6-6 6-6" />, 28),

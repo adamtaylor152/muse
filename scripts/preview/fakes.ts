@@ -203,6 +203,8 @@ createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/nzb/')) return res.writeHead(200, { 'content-type': 'application/x-nzb' }).end('<?xml version="1.0"?><nzb/>');
     if (url.pathname === '/sab/api') return json(res, sab(qs));
+    // A Plex server with nothing playing and no libraries: the seeded plays belong to it (the preview's history is made up).
+    if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
     if (url.pathname.startsWith('/qbt/api/v2/')) return await qbt(url.pathname.slice('/qbt/api/v2/'.length), req, Buffer.concat(chunks), res);
     res.writeHead(404).end();
   } catch (e) {

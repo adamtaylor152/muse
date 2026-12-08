@@ -13,7 +13,9 @@ import { parse } from '../../packages/parser/src/index.ts';
 import { hashPassword } from '../../apps/server/src/auth.ts';
 import { plannedPath } from '../../apps/server/src/acquire.ts';
 import { setConfig } from '../../apps/server/src/config.ts';
-import { enqueue, raise } from '../../apps/server/src/jobs.ts';
+import { enqueue, raise, setSetting } from '../../apps/server/src/jobs.ts';
+import { refreshPlays } from '../../apps/server/src/plays.ts';
+import { librarySnapshot } from '../../apps/server/src/stats.ts';
 import { addToLibrary, type TmdbType } from '../../apps/server/src/library.ts';
 import { migrate } from '../../apps/server/src/migrate.ts';
 import { createRequest } from '../../apps/server/src/routes-people.ts';
@@ -89,8 +91,10 @@ const handlers = coreHandlers(db, tmdb);
 const owner = process.env.MUSE_DEV_USERNAME ?? 'owner';
 await db.query(`insert into app_user (username, password_hash, roles) values ($1, $2, '{admin}')`, [owner, await hashPassword(process.env.MUSE_DEV_PASSWORD ?? 'preview')]);
 const people = new Map<string, string>();
+// The made-up people keep their own accounts even if the owner signs in with one of their names.
+const nm = (who: string) => (who === owner ? `${who}-demo` : who);
 for (const who of ['sam', 'jordan']) {
-  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [who]);
+  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [nm(who)]);
   people.set(who, u!.id);
 }
 
@@ -161,7 +165,7 @@ if (bear) {
 // ---------- Requests ----------
 for (const r of REQUESTS) {
   const id = people.get(r.who)!;
-  const u = { id, username: r.who, email: null, roles: ['request', 'create_issues'], avatar: null, ratingCap: null, quota: {} };
+  const u = { id, username: nm(r.who), email: null, roles: ['request', 'create_issues'], avatar: null, ratingCap: null, quota: {} };
   const res = await createRequest(db, tmdb, undefined, u, { type: r.type, tmdbId: r.tmdbId, note: r.note });
   if (res.code >= 300) console.log(`Request for ${r.tmdbId} not made: ${JSON.stringify(res.body)}`);
 }
@@ -180,6 +184,146 @@ await db.query(`insert into activity (at, kind, work_id, message) values
   (now() - interval '1 day', 'failed', $1, 'The.Batman.2022.2160p.BluRay.x265.10bit.HDR10-KESTREL failed (stalled with no peers). Trying another release.')`, [batman]);
 await raise(db, { kind: 'import-failed', workId: pastLives, title: 'Couldn’t import Past Lives', detail: 'The download finished, but the only video file in it is 48 MB: it looks like a sample, not the film.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: 'preview:import' });
 await raise(db, { kind: 'disk-space', tone: 'info', title: 'Your Movies folder is getting full', detail: '212 GB free of 4 TB. MUSE keeps downloading until 20 GB is left.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: 'preview:disk' });
+
+// ---------- Watching: a year of plays, people with faces, a few things part-watched ----------
+// ponytail: made-up viewing, written as the moments live recording keeps (a start and a stop per sitting).
+let seed = 7;
+const rnd = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
+const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)]!;
+const face = (bg: string) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="${bg}"/><circle cx="32" cy="25" r="11" fill="#fff" fill-opacity=".92"/><path d="M11 64c1-14 10-21 21-21s20 7 21 21z" fill="#fff" fill-opacity=".92"/></svg>`)}`;
+for (const who of ['riley', 'alex']) {
+  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [nm(who)]);
+  people.set(who, u!.id);
+}
+// How much each person watches, and what: tv (shows in the library), movie, or other (titles on Plex that MUSE doesn't manage).
+const WATCH = [
+  { name: owner, account: '9001', color: '#3d7be0', often: 0.55, likes: { tv: 4, movie: 3, other: 3 } },
+  { name: nm('sam'), account: '9002', color: '#d9534f', often: 0.45, likes: { tv: 2, movie: 5, other: 3 } },
+  { name: nm('jordan'), account: '9003', color: '#2e9e6b', often: 0.35, likes: { tv: 6, movie: 1, other: 3 } },
+  { name: nm('riley'), account: '9004', color: '#9b59b6', often: 0.25, likes: { tv: 3, movie: 3, other: 4 } },
+  { name: nm('alex'), account: '9005', color: '#e08a1e', often: 0.15, likes: { tv: 2, movie: 2, other: 6 } },
+];
+for (const p of WATCH) {
+  await db.query(`update app_user set plex_id = $2, avatar = $3, share_activity = true where username = $1`, [p.name, p.account, face(p.color)]);
+}
+await setSetting(db, 'plex.ownerId', '9001');
+const { rows: [plex] } = await db.query<{ id: string }>(`insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', $1) returning id`,
+  [{ url: `${FAKES}/plex`, token: 'preview', machineId: 'preview' }]);
+
+type Item = { key: string; title: string; minutes: number; workId?: string; unitId?: string; show?: string; season?: number; episode?: number; since: number; until?: number };
+const MOVIE_MINUTES: Record<number, number> = { 693134: 166, 872585: 180, 414906: 176, 27205: 148 };
+// Not watched lately, so Stats has files to suggest cleaning up.
+const WATCHED_UNTIL: Record<number, number> = { 414906: 100, 27205: 200 };
+const movies: Item[] = [];
+for (const [tmdbId, minutes] of Object.entries(MOVIE_MINUTES)) {
+  const { rows: [m] } = await db.query<{ id: string; title: string; since: number }>(
+    `select w.id, w.title, extract(epoch from now() - min(f.imported_at)) / 86400 as since from work w join file f on f.work_id = w.id
+     join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.value = $1 group by w.id`, [tmdbId]);
+  if (m) movies.push({ key: `m${tmdbId}`, title: m.title, minutes, workId: m.id, since: m.since, until: WATCHED_UNTIL[Number(tmdbId)] });
+}
+const OTHER = ['Arrival', 'Paddington 2', 'The Grand Budapest Hotel', 'Spirited Away', 'Mad Max: Fury Road', 'Knives Out', 'Everything Everywhere All at Once', 'Interstellar']
+  .map((title, i) => ({ key: `o${i}`, title, minutes: 100 + ((i * 17) % 60), since: 400 }));
+// Episodes with a file, in order, per show; each person works through them.
+const { rows: eps } = await db.query<{ work_id: string; show: string; unit_id: string; title: string | null; s: number; e: number; minutes: number | null; since: number }>(
+  `select w.id as work_id, w.title as show, u.id as unit_id, u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e,
+     (u.metadata->>'runtime')::int as minutes, extract(epoch from now() - min(f.imported_at)) / 86400 as since
+   from file f cross join unnest(f.unit_ids) fu join unit u on u.id = fu join work w on w.id = u.work_id
+   group by w.id, u.id order by w.title, s, e`);
+const shows = [...Map.groupBy(eps, (x) => x.work_id).values()].map((list) => list.map((x): Item => ({
+  key: `e${x.unit_id}`, title: x.title ?? `Episode ${x.e}`, minutes: x.minutes ?? 45, workId: x.work_id, unitId: x.unit_id, show: x.show, season: x.s, episode: x.e, since: x.since })));
+// Shows on Plex that MUSE doesn't manage, there all year.
+for (const [show, minutes, seasons] of [['The Office', 22, 4], ['Ted Lasso', 32, 3], ['Bluey', 8, 3]] as const) {
+  shows.push(Array.from({ length: seasons * 10 }, (_, i): Item => ({ key: `${show}-${i}`, title: `Episode ${(i % 10) + 1}`, minutes, show, season: Math.floor(i / 10) + 1, episode: (i % 10) + 1, since: 400 })));
+}
+const PLAYERS = [{ title: 'Living Room', product: 'Plex for Apple TV', platform: 'tvOS', local: true }, { title: 'Bedroom TV', product: 'Plex for Roku', platform: 'Roku', local: true },
+  { title: 'iPhone', product: 'Plex for iOS', platform: 'iOS', local: false }, { title: 'Chrome', product: 'Plex Web', platform: 'Chrome', local: true }];
+const events: Record<string, unknown>[] = [];
+let n = 0;
+/** One sitting: started `daysAgo` days ago at `hour`, watched `share` of the item. */
+function sit(p: (typeof WATCH)[number], it: Item, daysAgo: number, hour: number, share: number) {
+  const start = new Date(Date.now() - daysAgo * DAY);
+  start.setHours(Math.floor(hour), Math.floor((hour % 1) * 60), 0, 0);
+  const dur = it.minutes * 60_000;
+  const pos = Math.round(dur * Math.min(share, 1));
+  if (start.getTime() + pos > Date.now()) return;
+  if (start.getTime() < Date.now() - it.since * DAY) return; // not before the file arrived (the day check above ignores the hour)
+  const decision = rnd() < 0.7 ? 'direct play' : rnd() < 0.5 ? 'direct stream' : 'transcode';
+  const base = { server_id: plex!.id, session: `preview-${n++}`, item_key: it.key, account: p.account, account_name: p.name, media_type: it.show ? 'episode' : 'movie',
+    title: it.title, show_title: it.show ?? null, season: it.season ?? null, episode: it.episode ?? null, work_id: it.workId ?? null, unit_id: it.unitId ?? null,
+    duration_ms: dur, credits_ms: Math.round(dur * 0.95), decision, player: pick(PLAYERS) };
+  events.push({ ...base, state: 'playing', position_ms: 0, at: start }, { ...base, state: 'stopped', position_ms: pos, at: new Date(start.getTime() + pos) });
+}
+const progress = new Map<string, number>(); // person + show → next episode
+for (let day = 364; day >= 3; day--) { // the last two days hold the part-watched ones below
+  const weekend = [0, 6].includes(new Date(Date.now() - day * DAY).getDay());
+  for (const p of WATCH) {
+    if (rnd() > p.often * (weekend ? 1.4 : 1)) continue;
+    let hour = pick(weekend ? [10, 13, 15, 16, 18, 19, 19, 20, 20, 21, 21, 22] : [7, 12, 17, 18, 19, 19, 20, 20, 20, 21, 21, 22, 23]) + rnd();
+    const total = p.likes.tv + p.likes.movie + p.likes.other;
+    const r = rnd() * total;
+    const kind = r < p.likes.tv ? 'tv' : r < p.likes.tv + p.likes.movie ? 'movie' : 'other';
+    const partly = () => (rnd() < 0.12 ? 0.2 + rnd() * 0.5 : 0.96 + rnd() * 0.04);
+    if (kind === 'tv') {
+      const show = pick(shows.filter((x) => (x[progress.get(`${p.name}:${x[0]!.key}`) ?? 0]?.since ?? 0) >= day));
+      if (!show) continue;
+      const k = `${p.name}:${show[0]!.key}`;
+      for (let b = rnd() < 0.3 ? 2 + Math.floor(rnd() * 3) : 1; b > 0; b--) {
+        const it = show[progress.get(k) ?? 0];
+        if (!it || it.since < day) break;
+        sit(p, it, day, hour, partly());
+        progress.set(k, (progress.get(k) ?? 0) + 1);
+        hour += it.minutes / 60 + 0.1;
+      }
+    } else {
+      const it = pick((kind === 'movie' ? movies : OTHER).filter((m) => m.since >= day && (m.until ?? 0) <= day));
+      if (it) sit(p, it, day, hour, partly());
+    }
+  }
+}
+// Part-watched lately, by people who haven't seen it before, so titles show someone in the middle of them.
+const byName = (name: string) => WATCH.find((p) => p.name === nm(name))!;
+const firstTime = (p: (typeof WATCH)[number], it: Item) => events.splice(0, events.length, ...events.filter((e) => !(e.account === p.account && e.item_key === it.key)));
+const movie = (tmdbId: number) => movies.find((m) => m.key === `m${tmdbId}`);
+if (movie(693134)) { firstTime(WATCH[0]!, movie(693134)!); sit(WATCH[0]!, movie(693134)!, 1, 20.5, 0.45); }
+if (movie(872585)) { firstTime(byName('riley'), movie(872585)!); sit(byName('riley'), movie(872585)!, 2, 21, 0.3); }
+const sev = shows.find((s) => s[0]!.show === 'Severance');
+if (sev?.at(-1)) { firstTime(byName('sam'), sev.at(-1)!); sit(byName('sam'), sev.at(-1)!, 0.2, new Date().getHours() - 1, 0.4); }
+// Requests that came through: asked for, downloaded, then watched by the person who asked.
+// Recent ones too, so the 30-day view has some (each asker watched it; one still hasn't).
+for (const [tmdbId, who, days, watched] of [[872585, 'sam', 95, true], [126308, 'jordan', 62, true], [27205, 'alex', 305, true], [95396, 'riley', 29, true], [136315, 'jordan', 14, true], [693134, 'alex', 40, false]] as const) {
+  const work = await workByTmdb(tmdbId);
+  if (!work) continue;
+  await db.query(`insert into request (work_id, user_id, status, decided_at, created_at) values ($1, $2, 'available', $3, $4)`, [work, people.get(who), ago(days - 1), ago(days)]);
+  const first = movies.find((m) => m.workId === work) ?? shows.find((x) => x[0]!.workId === work)?.[0];
+  if (watched && first) sit(byName(who), first, Math.min(days, first.since) - 2, 20, 1);
+}
+// Alex asked for Dune: Part Two and hasn't watched it yet.
+events.splice(0, events.length, ...events.filter((e) => !(e.account === '9005' && e.work_id === movie(693134)?.workId)));
+
+await db.query(
+  `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, season, episode, work_id, unit_id, state, position_ms, duration_ms, credits_ms, decision, player, at)
+   select server_id, session, item_key, account, account_name, media_type, title, show_title, season, episode, work_id, unit_id, state, position_ms, duration_ms, credits_ms, decision, player, at
+   from jsonb_to_recordset($1) as x(server_id uuid, session text, item_key text, account text, account_name text, media_type text, title text, show_title text, season int, episode int,
+     work_id uuid, unit_id uuid, state text, position_ms int, duration_ms int, credits_ms int, decision text, player jsonb, at timestamptz)`, [JSON.stringify(events)]);
+await refreshPlays(db);
+console.log(`${events.length / 2} plays by ${WATCH.length} people`);
+
+// The library's size each day of the past year, as the nightly snapshot would have written it.
+await db.query(`
+  insert into library_snapshot (day, titles, by_kind, episodes, files, bytes, by_resolution)
+  select d::date,
+    (select count(*) from work where added_at < d + interval '1 day' and status = 'active'),
+    coalesce((select jsonb_object_agg(kind, jsonb_build_object('titles', titles, 'bytes', bytes)) from (
+      select w.kind, count(distinct w.id) as titles, coalesce(sum(f.size), 0) as bytes from work w
+      left join file f on f.work_id = w.id and f.imported_at < d + interval '1 day'
+      where w.added_at < d + interval '1 day' and w.status = 'active' group by w.kind) k), '{}'),
+    (select count(distinct u) from file, unnest(unit_ids) u where imported_at < d + interval '1 day'),
+    (select count(*) from file where imported_at < d + interval '1 day'),
+    (select coalesce(sum(size), 0) from file where imported_at < d + interval '1 day'),
+    coalesce((select jsonb_object_agg(res, jsonb_build_object('files', n, 'bytes', bytes)) from (
+      select coalesce(facts->>'resolution', 'unknown') as res, count(*) as n, sum(size) as bytes from file where imported_at < d + interval '1 day' group by 1) r), '{}')
+  from generate_series(current_date - 364, current_date - 1, interval '1 day') d`);
+await librarySnapshot(db);
 
 // ---------- Downloads in progress ----------
 // The server's worker picks these up when it starts: real searches against the stand-in indexer, sent to the stand-in clients.
