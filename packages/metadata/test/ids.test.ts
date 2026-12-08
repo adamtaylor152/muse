@@ -177,3 +177,10 @@ test('Wikidata merges: pages through recent redirects and resolves where each no
   assert.equal(seen[0]!.get('rcstart'), '2026-12-08T00:00:00Z');
   assert.equal(seen.at(-1)!.get('titles'), 'Q1|Q2|Q3', 'non-item pages are ignored');
 });
+
+test('withdrawn Wikidata IDs pair the duplicate with its current ID, skipping ambiguous ones', async () => {
+  const b = (o: string, n: string) => ({ old: { type: 'literal', value: o }, new: { type: 'literal', value: n } });
+  const s = stub(() => json({ results: { bindings: [b('1', '2'), b('3', '4'), b('3', '5'), b('6', '6')] } }));
+  assert.deepEqual(await new Wikidata({ userAgent: UA, fetch: s.fetch }).withdrawnIds('P4835'), [{ from: '1', to: '2' }]);
+  assert.match(s.calls[0]!.url.searchParams.get('query')!, /P2241 wd:Q21441764/);
+});

@@ -153,6 +153,24 @@ export class Wikidata {
     return parseWikidataIds(res);
   }
 
+  /**
+   * Duplicate IDs Wikidata has withdrawn: a deprecated value (reason "withdrawn identifier value") beside a current
+   * value of the same property on one item. Old IDs pointing at more than one current ID are left out as ambiguous.
+   */
+  async withdrawnIds(property: 'P4835' | 'P4947' | 'P4983'): Promise<{ from: string; to: string }[]> {
+    const query = `SELECT ?old ?new WHERE { ?item p:${property} ?d . ?d ps:${property} ?old ; wikibase:rank wikibase:DeprecatedRank ; pq:P2241 wd:Q21441764 .
+      ?item p:${property} ?c . ?c ps:${property} ?new ; wikibase:rank ?r . FILTER(?r != wikibase:DeprecatedRank) }`;
+    const res = await requestJson<SparqlResults>(this.#fetch, `${this.#sparql}?${new URLSearchParams({ query, format: 'json' })}`, {
+      headers: { accept: 'application/sparql-results+json', 'user-agent': this.#userAgent },
+    });
+    const targets = new Map<string, Set<string>>();
+    for (const b of res.results.bindings) {
+      const from = b.old?.value, to = b.new?.value;
+      if (from && to && from !== to) targets.set(from, (targets.get(from) ?? new Set()).add(to));
+    }
+    return [...targets].filter(([, to]) => to.size === 1).map(([from, to]) => ({ from, to: [...to][0]! }));
+  }
+
   /** One item via wbgetentities. Undefined when deleted; `redirect` is set when the QID was merged into another item. */
   async entity(qid: string, opts: { language?: string; at?: number } = {}): Promise<WikidataEntity | undefined> {
     if (!QID.test(qid)) throw new Error(`Not a Wikidata item id: ${qid}`);

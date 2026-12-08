@@ -62,7 +62,7 @@ export async function applyChanges(db: pg.Pool, events: ChangeEvent[]) {
       await enqueue(db, 'refresh-metadata', { workId: owner.work_id }, { dedupeKey: `refresh-metadata:${owner.work_id}` });
     } else if (e.kind === 'reordered' && owner.work_id) {
       await enqueue(db, 'sync-episodes', { workId: owner.work_id }, { dedupeKey: `sync-episodes:${owner.work_id}` });
-    } else if (e.kind === 'redirected') {
+    } else if (e.kind === 'redirected' || e.kind === 'merged') {
       const { rows: [target] } = await db.query<{ work_id: string | null }>(
         `select work_id from external_id where provider = $1 and namespace = $2 and value = $3`, [e.provider, e.namespace, e.redirectTo],
       );
