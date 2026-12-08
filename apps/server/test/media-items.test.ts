@@ -117,3 +117,23 @@ test('adding everything from the server: films sharing one folder each come in, 
   assert.equal(rows.length, 2, 'both added; the sync did not stop at the second');
   assert.deepEqual(rows.map((r) => r.path).sort(), ['/data/flat', null].sort());
 });
+
+test('titles added from the server are not wanted; the server says how many are still outside the library', { skip }, async () => {
+  const added = (await db.query(`select title, monitored from work where title in ('Tenet', 'Soul') order by title`)).rows;
+  assert.deepEqual(added, [{ title: 'Soul', monitored: false }, { title: 'Tenet', monitored: false }], 'nothing downloads for them');
+  const page = (await app.inject({ method: 'GET', url: '/api/library/page?type=movie&status=skipped' })).json();
+  assert.deepEqual(page.items.filter((i: { title: string }) => i.title !== 'Dune').map((i: { title: string; status: string }) => [i.title, i.status]).sort(), [['Soul', 'skipped'], ['Tenet', 'skipped']]);
+  const wanted = (await app.inject({ method: 'GET', url: '/api/library/page?type=movie&status=wanted' })).json();
+  assert.ok(!wanted.items.some((i: { title: string }) => ['Soul', 'Tenet'].includes(i.title)), 'not wanted is not wanted');
+
+  const [server] = (await app.inject({ method: 'GET', url: '/api/media-servers' })).json();
+  assert.deepEqual(server.unmatched, { movie: 0, show: 0 }, 'Home Video is ignored and Local News matched by hand earlier');
+  await db.query(`update media_item set match = 'unmatched' where key in ('11', '21')`);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/api/media-servers' })).json()[0].unmatched, { movie: 1, show: 1 });
+
+  // Asking to add them while a plain sync waits: both stay queued.
+  await db.query(`delete from job`);
+  await app.inject({ method: 'POST', url: '/api/media-servers/sync', payload: {} });
+  await app.inject({ method: 'POST', url: '/api/media-servers/sync', payload: { importMissing: true } });
+  assert.deepEqual((await db.query(`select payload->>'importMissing' as add from job where kind = 'media-sync' order by id`)).rows.map((r) => r.add), ['false', 'true']);
+});

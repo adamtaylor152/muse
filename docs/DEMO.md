@@ -39,6 +39,7 @@ Things to know:
 - Files sit where an import would put them, named by the naming format (e.g. `Oppenheimer (2023) [1080p Blu-ray].mkv`). The release name and its facts (codec, audio, group) are kept in the database, as a real import does.
 - The fakes never touch the internet: releases are made up from the search words, and finished downloads are empty files in `.preview/downloads`. State is in `.preview/fakes.json`.
 - **Watching is made up:** five people with faces (the owner, sam, jordan, riley, alex), about 700 plays over the past year on a stand-in Plex server, titles in the library and some only on Plex, and a year of nightly library snapshots. A few are part-watched (Dune: Part Two by the owner, Oppenheimer by riley, the latest Severance episode by sam), so titles show someone mid-watch. Good pages: Stats (`/#/stats`), History (`/#/history`) and the faces under a title (Dune: Part Two). Nothing shows under Now playing: nothing is streaming.
+- **Plex has films MUSE doesn't:** the stand-in Plex lists 8 films (Arrival, Interstellar, …) that aren't in the library, so Settings → Plex and Jellyfin and the note on Home offer to add them. Adding them brings them in as not wanted (filter Movies by "Not wanted"). A reseed puts them back outside the library.
 - No music in the preview yet.
 
 ## Demo from Sonarr/Radarr
