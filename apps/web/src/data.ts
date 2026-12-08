@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 
 export type MediaType = 'movie' | 'tv' | 'music';
-export type Status = 'none' | 'available' | 'pending' | 'wanted' | 'problem';
+export type Status = 'none' | 'available' | 'pending' | 'wanted' | 'skipped' | 'problem';
 
 export type Item = {
   id: string; // "movie-550", "tv-1399", "music-1"
@@ -25,6 +25,7 @@ export const STATUS_LABEL: Record<Status, string> = {
   available: 'In library',
   pending: 'Awaiting approval',
   wanted: 'Wanted',
+  skipped: 'Not wanted',
   problem: 'Needs attention',
 };
 

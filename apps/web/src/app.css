@@ -102,6 +102,7 @@ img.avatar { object-fit: cover; flex: none; }
 .badge-pending { background: color-mix(in srgb, var(--pending) 90%, transparent); }
 .badge-wanted { background: color-mix(in srgb, var(--wanted) 90%, transparent); color: var(--on-wanted); }
 .badge-problem { background: color-mix(in srgb, var(--problem) 90%, transparent); }
+.badge-skipped { background: rgb(0 0 0 / 0.6); color: #fff; } /* readable on any poster */
 .card-frame .badge { position: absolute; top: 8px; right: 8px; }
 
 /* ---------- Hero carousel ---------- */
@@ -283,6 +284,7 @@ img.avatar { object-fit: cover; flex: none; }
 .s-available { color: var(--available); }
 .s-pending { color: var(--pending); }
 .s-wanted { color: var(--wanted); }
+.s-skipped { color: var(--muted); }
 .s-problem { color: var(--problem); }
 .spotlight-empty { color: var(--muted); cursor: default; }
 
@@ -823,3 +825,7 @@ span.row-poster { display: block; }
   .ep-still { width: 88px; }
   .ep-overview, .ep-watchers { display: none; }
 }
+
+/* Offer to add what's on Plex/Jellyfin to the library */
+.server-offer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin: 12px 0; padding: 14px 16px; border-radius: 14px; background: rgb(255 255 255 / 0.06); }
+.server-offer p { margin: 0; flex: 1 1 280px; }
