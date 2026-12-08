@@ -1,0 +1,147 @@
+# MUSE integrations reference
+
+Every outside system MUSE talks to, or that talks to MUSE: what it's for, where the code is, what it needs, and the rules for using it. The HTTP API is in [API.md](API.md).
+
+**Keep this file current.** Adding, removing or changing an integration (a new client, provider, channel or importer, a new setting or env var, a changed rate or licence rule) updates this file in the same commit.
+
+Clean room: every integration is written from public API docs and observed behaviour, never from Sonarr/Radarr/Lidarr/Prowlarr/Seerr code (GPL). Secrets are never logged or put in URLs or error messages.
+
+## Metadata
+
+### MUSE aggregator
+MUSE's shared cloud cache. Every install asks it before TMDB, TVDB, OMDb and the image hosts, so each title, score and picture is fetched from the provider once for everyone. With it, an install needs no TMDB key of its own. The aggregator and change-feed services live in a separate private repository; this is what MUSE needs to know as their client.
+
+- Default `https://api.ajtaylor.net`. `MUSE_AGGREGATOR_URL=off` talks to the providers directly. `MUSE_AGGREGATOR_TOKEN` is a fixed token to send instead of registering.
+- **Install tokens.** On its first call each install does `POST /v1/register` and keeps the token it gets in the `aggregator.token` setting, then sends it as `Authorization: Bearer`. A refused token (401) is dropped and the install registers again. While it has none it asks anonymously.
+- **Limits.** Over a limit the answer is `429` with `Retry-After`, and MUSE goes to the provider itself for a minute. A revoked install gets `403` and MUSE stays off the aggregator for an hour.
+- **Popularity.** Title reads by registered installs are counted once per install per day, stored only as a hash keyed by the day. MUSE shows the result on Discover as "Popular on MUSE this week" (`/api/popular`).
+- Endpoints MUSE uses: `POST /v1/register`, `GET /v1/popular`, `GET /v1/tmdb/*`, `GET /v1/title/:kind/:id`, `GET /v1/img?u=`, plus the change feed under `/v1`.
+- Client: `aggregator()` in `packages/cache/src/index.ts`, 8 s timeout. When it's away, MUSE falls back to the provider.
+- Licence rule: provider data and images are **kept for good, never pruned**, and every upstream call goes through one pacer.
+
+### Change feed
+Upstream edits, merged IDs and deletions, so every install follows them from one place. Served by the aggregator at `/v1` unless `FEED_URL` points elsewhere.
+
+- `GET /changes?cursor&limit`: the stream (`feedSync` in `apps/server/src/changes.ts`). A merge is a redirect, never a delete.
+- `POST /reports/tags`: opt-in (`shareRuleTags` setting). Sends only the patterns of custom rules, once each, nothing about the library.
+
+### Providers (`packages/metadata`)
+Calls are paced per host (`PROVIDER_RATES` in `packages/cache/src/index.ts`, requests a second).
+
+| Provider | Used for | Key | Pace | Licence / notes |
+|---|---|---|---|---|
+| TMDB | Titles, people, art, discovery | `TMDB_API_KEY` or settings, optional with the aggregator | 10/s API, 20/s images | Keep for good, don't hammer. Show the TMDB notice. Merged IDs come back as a different `id`. |
+| TheTVDB v4 | Episode orderings (aired, DVD, absolute), updates | `TVDB_API_KEY` or settings | 5/s API, 10/s art | Key stays server-side. A delete with `mergeToId` is a merge. |
+| OMDb | IMDb, Rotten Tomatoes and Metacritic scores | `OMDB_API_KEY` or settings | 2/s | |
+| TVmaze | Schedules | none | 2/s (~20 per 10 s) | CC BY-SA: credit TVmaze where shown. |
+| Wikidata | ID links between IMDb, TMDB, TVDB, MusicBrainz, AniDB | none | 1/s | CC0. Needs a descriptive User-Agent. |
+| MusicBrainz | Artists, albums, editions, tracks | none | 1/s, serialised | CC0. Needs a meaningful User-Agent. The feed uses a mirror. |
+| Cover Art Archive | Album art | none | 5/s | |
+| AcoustID | Match audio files by fingerprint | `ACOUSTID_KEY`, and `fpcalc` on PATH or at `FPCALC` | 3/s | Without both, music matches by track numbers only. |
+| anime-offline-database | Anime ID mapping | none | file | ODbL: attribute and share alike. |
+| JustWatch (via TMDB) | Where to watch | none | | Credit "Streaming data from JustWatch". |
+
+Users' own keys are set at `PUT /api/settings/metadata-keys` and override the env vars.
+
+## Indexers (`packages/acquire/src/indexers`)
+
+| Kind | Notes |
+|---|---|
+| Newznab | Usenet indexers. `settings: { url, apiKey, ... }`. Searches by words, season and episode. |
+| Torznab | Torrent indexers, same protocol. Seeders, peers and freeleech flags are read. |
+| Prowlarr | Not an indexer itself: `POST /api/indexers/prowlarr` lists its enabled indexers and adds each as Torznab/Newznab (`{base}/{id}/api`). |
+
+Built by `factory()` in `packages/acquire/src/factory.ts` (`indexerImplementations`).
+
+## Download clients (`packages/acquire/src/clients`)
+
+| Implementation | Protocol |
+|---|---|
+| `qbittorrent` | Torrent (Web API v2) |
+| `transmission` | Torrent (RPC) |
+| `deluge` | Torrent (JSON-RPC) |
+| `rtorrent` | Torrent (XML-RPC) |
+| `sabnzbd` | Usenet |
+| `nzbget` | Usenet (JSON-RPC) |
+
+Each takes `{ url, apiKey? / username? / password?, ... }` and a `category`. When a client sees paths differently from MUSE (Docker), add a path mapping (`/api/path-mappings`). Imports hardlink when they can, otherwise copy, and rename to the naming format.
+
+## Media servers (`packages/mediaserver`)
+
+| Server | What MUSE does |
+|---|---|
+| Plex | Sign-in with a Plex account (PIN flow; the owner becomes admin; people they share with, friends and Plex Home, can sign in; anyone else needs an invite link). Link a Plex account to an existing MUSE account. Import shared users (plex.tv `/api/v2/friends` JSON and `/api/home/users`, which only returns XML). Reads libraries, watched state and watchlists. "Play on Plex" links. Inbound webhook. |
+| Jellyfin | Sign-in with a Jellyfin account. Reads libraries and watched state. Play links. Inbound webhook from jellyfin-plugin-webhook ("Generic" template). |
+| Emby | Same as Jellyfin; it takes `X-Emby-Authorization` and `X-Emby-Token`. |
+
+Plex tokens: each person's Plex token is kept in `identity`, encrypted with AES-256-GCM (as is the owner's `plex.token`). The key comes from `MUSE_SECRET_KEY`, or a key file MUSE writes to `MUSE_CONFIG_DIR` (default `~/.config/muse/secret.key`, mode 600), so a database copy or backup alone doesn't reveal tokens. Tokens from before encryption are sealed at start-up. A daily job (and one after each new token) registers a per-person Ed25519 key with plex.tv (`POST clients.plex.tv/api/v2/auth/jwk`) and swaps the token for a 7-day Plex JWT (`/api/v2/auth/nonce`, then `/api/v2/auth/token` with a signed device JWT), renewed two days before it runs out. If plex.tv refuses the key, or a renewal fails, MUSE keeps (or goes back to) the legacy token and pings it daily (`GET plex.tv/api/v2/ping`). The same key encrypts the keys, tokens and passwords inside media server, indexer, download client and notification channel settings (any field whose name contains token, password, apiKey or secret, at any depth); everything else in those settings stays readable. They are sealed when saved, read back plain, and older plain values are sealed at start-up. **Back up the key file (or keep `MUSE_SECRET_KEY`) with the database: without it the stored keys can't be read and have to be entered again.**
+
+Avatars: plex.tv avatars are fetched once and served from MUSE's image cache (`/api/img`).
+
+Library folders: the Folders panel lists Plex library folders (`/library/sections`) and Jellyfin/Emby ones (`/Library/VirtualFolders`).
+
+Library copy: every movie, show and (Plex) episode on each server is kept in `media_item`, matched to the library by IMDb/TMDB/TVDB IDs or not. Episodes follow their show and match the library episode with the same aired season and episode number. Plex is read with `/library/sections/{id}/all?type=1|2|4&includeGuids=1`, paged 200 at a time. A full sync runs every 6 hours; a quick one every 15 minutes (and a minute after a `library.new` webhook) reads only Plex libraries whose `updatedAt` changed. Items gone from a library that was read are removed; matches made by hand and ignores survive.
+
+New files: after an import MUSE collects the changed folders for 5 seconds, maps them to the server's paths (per-server folder mappings, longest match) and asks for a scan of just those folders (Plex `GET /library/sections/{id}/refresh?path=`, Jellyfin/Emby library refresh by path). On Plex, a folder outside every library folder gets a scan of each movie and TV library instead, plus a Needs attention note.
+
+Plex addresses: a server added from the account keeps its machine ID and every address from plex.tv `/api/v2/resources`. When the saved address stops answering (a network error, not an HTTP error), MUSE gets the current list from plex.tv, sends `GET /identity` to every address at once (5 s timeout, the machine ID must match) and keeps the best-ranked one that answers: local, then remote, https before http, relay last.
+
+Play history (Plex): while the worker runs, MUSE listens to each Plex server's websocket (`/:/websockets/notifications`; a `playing` notification makes it look at once, `timeline` states 5 and 9 queue a quick library sync) and reads `/status/sessions` every 30 s as a backup. It records a moment of each stream when it starts, changes state, jumps more than 30 s from where it should be, every minute while it runs, and when it stops. Plays are worked out from those moments by database views: only time spent playing counts, never more than the clock moved; a stream picked up again within 6 hours, before it was finished, is the same play; reaching the end credits is finished (Plex `/library/metadata/{id}?includeMarkers=1` credits markers, Jellyfin `/MediaSegments/{id}` outro segments, asked once per stream), otherwise 90%. Jellyfin and Emby: `/Sessions?activeWithinSeconds=120` polled every 30 s and whenever a webhook arrives; people are matched by their Jellyfin ID. The owner shows up in sessions as account `1` and is stored under their plex.tv ID. Plex webhook play events make MUSE look straight away. Importing history reads `/status/sessions/history/all` (paged) and `/accounts`, keeps movie and episode views from before the first recorded stream, and counts each as a full watch.
+
+Webhook: `POST /api/webhooks/media?secret=…`. Get the full URL from `GET /api/webhooks/url`. Plex posts multipart form data; Jellyfin/Emby post JSON. Watched state drives retention (`keepDaysAfterWatched`).
+
+## Notifications (`packages/notify`)
+
+Channels (`ChannelConfig` in `packages/notify/src/types.ts`):
+
+| Type | Needs |
+|---|---|
+| `discord` | `webhookUrl` |
+| `telegram` | `botToken`, `chatId` |
+| `ntfy` | `topic`, optional `serverUrl`, token or username/password |
+| `pushover` | `appToken`, `userKey` |
+| `webhook` | `url`, optional `method` and `headers` (JSON body) |
+| `apprise` | `serverUrl`, optional `urls`/`key`/`tag` |
+| `email` | SMTP `host`, `from`, `to`, optional auth and TLS settings (own SMTP client) |
+| `webpush` | Browser push with VAPID; set up through `/api/push/*` |
+
+Events: `grabbed`, `imported`, `upgraded`, `failed`, `request.created`, `request.approved`, `request.declined`, `request.available`, `issue.created`, `issue.resolved`, `health`, `test`. Messages come from editable templates (`/api/notifications/templates`).
+
+## Moving from other apps (`packages/importers`)
+
+| App | Reads | How |
+|---|---|---|
+| Sonarr, Radarr | Library, folders, quality profiles (converted to Quality Targets), tags, indexers, download clients | API (`url` + `apiKey`, sent as `X-Api-Key`), config folder, or database |
+| Lidarr | Artists, albums, the same settings | Same |
+| Overseerr / Seerr | Users, requests, issues, watchlists, blocklist | Config folder (`settings.json` + database) or `databaseUrl` |
+
+The API hides indexer and client secrets; reading the database or a backup fills them in (`secrets.ts`), or the user supplies them (`/api/import/:id/secrets`). Always a dry run first (`/api/import/preview`). An import can keep syncing.
+
+## Sign-in providers
+
+- **Plex** and **Jellyfin/Emby** accounts (above).
+- **OpenID Connect**: authorization code with PKCE. Set `publicUrl` and the provider's issuer, client ID and secret at `PUT /api/settings/auth`.
+
+## Things MUSE serves to other apps
+
+- **API keys** for scripts and apps (`X-Api-Key`), see [API.md](API.md).
+- **iCalendar feed**: `GET /api/calendar.ics?key=…`.
+- **Live events**: `GET /api/events` (Server-Sent Events).
+- **OpenAPI**: `GET /api/openapi.json`.
+
+## Environment variables
+
+| Variable | Used for |
+|---|---|
+| `DATABASE_URL` | Postgres (required) |
+| `PORT` | Server port |
+| `TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY` | Provider keys (optional with the aggregator; settings override) |
+| `ACOUSTID_KEY`, `FPCALC` | Audio fingerprinting |
+| `MUSE_AGGREGATOR_URL`, `MUSE_AGGREGATOR_TOKEN` | Shared cache (`off` to skip); the token replaces the registered one |
+| `FEED_URL` | Change feed, defaults to the aggregator's `/v1` |
+| `MUSE_CACHE_DIR` | Downloaded posters and photos (default `~/.cache/muse`) |
+| `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |
+| `COOKIE_SECURE` | `true` marks the session cookie Secure |
+| `MUSE_SECRET_KEY` | Key for encrypting stored tokens, keys and passwords (otherwise a key file is made) |
+| `MUSE_CONFIG_DIR` | Where that key file lives (default `~/.config/muse`); keep it with your backups, separately from the database |
+| `MUSE_DEV_USERNAME`, `MUSE_DEV_PASSWORD` | Sign-in the local preview creates (see [DEMO.md](DEMO.md)) |

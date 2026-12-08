@@ -65,7 +65,7 @@ Sonarr (TV), Radarr (movies), Lidarr (music) and Seerr (requests, successor of t
 - **Server:** Node 24, Fastify (HTTP + WebSocket/SSE), Kysely (typed SQL, raw-SQL friendly), PostgreSQL 17, `pg-boss` (job queue in Postgres — no Redis), `zod` for API contracts → generated OpenAPI.
 - **Web:** React 19 + Vite SPA with hash routing (works under any subpath — a Seerr pain point), TanStack Router (Query/Virtual added with the API), plain CSS custom-property tokens in `apps/web/src/app.css`, system font stack (SF Pro / Google Sans), living-room TV look (Apple TV / Google TV) with Seerr request flow, PWA + web push later.
 - **Packaging:** one Docker image (server serves the SPA) + `compose.yaml` with Postgres; optional all-in-one image with embedded Postgres for NAS users.
-- **Monorepo:** `apps/server`, `apps/web`, `apps/feed` (metadata service), `packages/parser`, `packages/importers`, `packages/shared` (types/schemas).
+- **Monorepo:** `apps/server`, `apps/web`, `apps/feed` (metadata service, now in the private muse-aggregator repo), `packages/parser`, `packages/importers`, `packages/shared` (types/schemas).
 
 ---
 
