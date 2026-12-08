@@ -11,7 +11,7 @@ import type pg from 'pg';
 import { notifyHook, recycle } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
-import { userPlexToken } from './identity.ts';
+import { plexClientId, userPlexToken } from './identity.ts';
 import { sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
 import { attentionActions } from './routes-core.ts';
@@ -365,6 +365,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     } finally {
       await rm(file, { force: true });
     }
+    await plexClientId(db); // the backup's client ID (or a new one) from now on, not the one read at start-up
     await logActivity(db, { kind: 'restore', message: `Restored a backup. The previous state was saved to ${safety}` });
     return { ok: true, safetyBackup: safety };
   });
