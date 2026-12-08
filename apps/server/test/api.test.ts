@@ -106,3 +106,12 @@ test('the API describes itself as OpenAPI from the route schemas', { skip }, asy
   assert.ok(Object.keys(doc.paths).length > 80);
   await app.close();
 });
+
+test('/api/v1/ is the same API, behind the same sign-in', { skip }, async () => {
+  const app = buildApp({ db });
+  assert.deepEqual((await app.inject({ url: '/api/v1/library/page?type=movie' })).json(), (await app.inject({ url: '/api/library/page?type=movie' })).json());
+  assert.match((await app.inject({ url: '/api/openapi.json' })).json().info.description, /\/api\/v1\//);
+  await app.inject({ method: 'POST', url: '/api/auth/setup', payload: { username: 'v1owner', password: 'correct horse battery' } });
+  assert.equal((await app.inject({ url: '/api/v1/library/page?type=movie' })).statusCode, 401);
+  await app.close();
+});

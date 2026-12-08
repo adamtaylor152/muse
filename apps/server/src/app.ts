@@ -12,7 +12,8 @@ import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
 
 export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch }) {
-  const app = Fastify();
+  // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
+  const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
   // Every route's own validation schema doubles as the public API description at /api/openapi.json.
   const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
@@ -119,7 +120,7 @@ export function openApi(routes: RouteInfo[]) {
   }
   return {
     openapi: '3.1.0',
-    info: { title: 'MUSE API', version: '1', description: 'Everything the MUSE web app does goes through this API. Authenticate with a session cookie or an X-Api-Key header (make a key under Settings → Your account).' },
+    info: { title: 'MUSE API', version: '1', description: 'Everything the MUSE web app does goes through this API. For scripts and integrations, call it under /api/v1/ (for example /api/v1/library/page): those paths stay stable while /api/ follows the newest version. Authenticate with a session cookie or an X-Api-Key header (make a key under Settings → Your account).' },
     components: { securitySchemes: { apiKey: { type: 'apiKey', in: 'header', name: 'X-Api-Key' } } },
     security: [{ apiKey: [] }],
     paths: Object.fromEntries(Object.entries(paths).sort(([a], [b]) => a.localeCompare(b))),
