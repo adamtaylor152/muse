@@ -41,6 +41,7 @@ Things to know:
 - **Watching is made up:** five people with faces (the owner, sam, jordan, riley, alex), about 700 plays over the past year on a stand-in Plex server, titles in the library and some only on Plex, and a year of nightly library snapshots. A few are part-watched (Dune: Part Two by the owner, Oppenheimer by riley, the latest Severance episode by sam), so titles show someone mid-watch. Good pages: Stats (`/#/stats`), History (`/#/history`) and the faces under a title (Dune: Part Two). Nothing shows under Now playing: nothing is streaming.
 - **Watchlists:** the owner has five titles on their watchlist (one came from Seerr) and Sam has two. See them on Home ("Your watchlist"), the Watchlist tab, and the Watchlist button on any film or show. The stand-in Plex has no watchlist, so Plex sync isn't shown here.
 - **Plex has films MUSE doesn't:** the stand-in Plex lists 8 films (Arrival, Interstellar, …) that aren't in the library, so Settings → Plex and Jellyfin and the note on Home offer to add them. Adding them brings them in as not wanted (filter Movies by "Not wanted"). A reseed puts them back outside the library.
+- **Duplicate copies to clean up:** an older 720p Oppenheimer, a second Severance S01E01 and an old Dune: Part Two rip that only the stand-in Plex lists. They show under Needs attention → Library health → Duplicate copies (`/#/attention`). Cleaning moves them to `.recycle`; undo from Activity.
 - No music in the preview yet.
 
 ## Demo from Sonarr/Radarr

@@ -60,6 +60,13 @@ export function toServerPath(path: string, maps: FolderMapping[] = []) {
   return m.to.includes('\\') ? out.replace(/\//g, '\\') : out;
 }
 
+/** A media server path as MUSE sees it: toServerPath backwards. Unmapped paths come back as they are. */
+export function fromServerPath(path: string, maps: FolderMapping[] = []) {
+  const trim = (p: string) => p.replace(/[\\/]+$/, '');
+  const m = maps.filter((x) => path === trim(x.to) || path.startsWith(`${trim(x.to)}/`) || path.startsWith(`${trim(x.to)}\\`)).sort((a, b) => b.to.length - a.to.length)[0];
+  return m ? trim(m.from) + path.slice(trim(m.to).length).replace(/\\/g, '/') : path;
+}
+
 /** The library folder that holds a server path, if any. */
 export const folderFor = (path: string, locations: string[]) =>
   locations.find((l) => { const t = l.replace(/[\\/]+$/, ''); return path === t || path.startsWith(t + (t.includes('\\') ? '\\' : '/')); });
