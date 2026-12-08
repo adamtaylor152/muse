@@ -52,7 +52,7 @@
     }
   ],
   "episodefile?seriesId=1": [
-    { "id": 10, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E01.mkv", "path": "/tv/The Expanse/Season 01/The Expanse - S01E01.mkv", "size": 2147483648, "releaseGroup": "NTb", "sceneName": "The.Expanse.S01E01.1080p.BluRay.x264-NTb", "quality": { "quality": { "id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080 }, "revision": { "version": 1 } } },
+    { "id": 10, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E01.mkv", "path": "/tv/The Expanse/Season 01/The Expanse - S01E01.mkv", "size": 2147483648, "releaseGroup": "NTb", "sceneName": "The.Expanse.S01E01.1080p.BluRay.x264-NTb", "dateAdded": "2021-03-04T05:06:07Z", "quality": { "quality": { "id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080 }, "revision": { "version": 1 } } },
     { "id": 11, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E02.mkv", "size": 2000000000, "releaseGroup": "", "quality": { "quality": { "id": 3, "name": "WEBDL-1080p" } } }
   ],
   "episodefile?seriesId=2": [],

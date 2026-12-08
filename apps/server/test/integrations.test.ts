@@ -15,7 +15,7 @@ after(async () => { if (url) await drop(); });
 const plan: ImportPlan = {
   source: { app: 'sonarr', version: '4.0.0' },
   works: [
-    { kind: 'series', title: 'Night Harbor', year: 2024, monitored: true, path: '/tv/Night Harbor', aliases: [{ provider: 'tvdb', namespace: 'series', value: '1001' }, { provider: 'tmdb', namespace: 'tv', value: '77' }], units: [{ season: 1, monitored: false }, { season: 2, monitored: true }], files: [{ path: '/tv/Night Harbor/Season 01/Night.Harbor.S01E01.1080p.WEB-DL-GRP.mkv', size: 1000 }] },
+    { kind: 'series', title: 'Night Harbor', year: 2024, monitored: true, path: '/tv/Night Harbor', aliases: [{ provider: 'tvdb', namespace: 'series', value: '1001' }, { provider: 'tmdb', namespace: 'tv', value: '77' }], units: [{ season: 1, monitored: false }, { season: 2, monitored: true }], files: [{ path: '/tv/Night Harbor/Season 01/Night.Harbor.S01E01.1080p.WEB-DL-GRP.mkv', size: 1000, addedAt: '2021-03-04T05:06:07Z' }, { path: '/tv/Night Harbor/Season 01/Night.Harbor.S01E02.1080p.WEB-DL-GRP.mkv', size: 1000, addedAt: '0001-01-01T00:00:00Z' }] },
   ],
   rootFolders: [{ path: '/tv/' }],
   indexers: [
@@ -48,6 +48,9 @@ test('applying an import is idempotent and keeps seasons, files, secrets status,
   const { rows: [w] } = await db.query(`select w.path, w.metadata->'importedMonitoring' as m, r.path as root from work w join root_folder r on r.id = w.root_folder_id where w.kind = 'series'`);
   assert.deepEqual(w, { path: '/tv/Night Harbor', m: { 1: false, 2: true }, root: '/tv' });
   assert.equal((await db.query(`select facts->>'resolution' as r from file`)).rows[0].r, '1080p');
+  const dates = (await db.query(`select imported_at from file order by path`)).rows.map((r) => r.imported_at as Date);
+  assert.equal(dates[0]!.toISOString(), '2021-03-04T05:06:07.000Z', 'a file keeps the date the old app got it');
+  assert.ok(Date.now() - dates[1]!.getTime() < 60_000, 'a zero date falls back to now');
   assert.deepEqual((await db.query(`select enabled from indexer`)).rows, [{ enabled: false }], 'masked secret → imported switched off');
   assert.equal((await db.query(`select count(*)::int as n from attention where kind = 'masked-secret'`)).rows[0].n, 1);
   const { rows: [req] } = await db.query(`select r.status, u.username, w.added_at from request r join app_user u on u.id = r.user_id join work w on w.id = r.work_id`);

@@ -34,6 +34,7 @@ test('sonarr: aliases, seasons, files, tags and API key header', async () => {
     quality: 'Bluray-1080p',
     releaseGroup: 'NTb',
     sceneName: 'The.Expanse.S01E01.1080p.BluRay.x264-NTb',
+    addedAt: '2021-03-04T05:06:07Z',
   });
   assert.equal(expanse!.files![1]!.path, '/tv/The Expanse/Season 01/The Expanse - S01E02.mkv', 'path built from relativePath');
   assert.equal(expanse!.files![1]!.releaseGroup, undefined);
@@ -127,7 +128,7 @@ test('radarr: movies, embedded and fetched files, collections, exclusions', asyn
     { provider: 'imdb', namespace: 'movie', value: 'tt1160419' },
   ]);
   assert.equal(dune!.files![0]!.quality, 'Remux-2160p');
-  assert.deepEqual(arrival!.files, [{ path: '/movies/Arrival (2016)/Arrival (2016).mkv', size: 9000000000, quality: 'Bluray-1080p', releaseGroup: undefined, sceneName: undefined }]);
+  assert.deepEqual(arrival!.files, [{ path: '/movies/Arrival (2016)/Arrival (2016).mkv', size: 9000000000, quality: 'Bluray-1080p', releaseGroup: undefined, sceneName: undefined, addedAt: undefined }]);
   assert.deepEqual(dune2!.files, []);
   assert.deepEqual(
     calls.filter((c) => c.path.startsWith('moviefile')).map((c) => c.path),
