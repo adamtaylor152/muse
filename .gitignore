@@ -9,3 +9,4 @@ env.html
 test-results/
 playwright-report/
 e2e/test-results/
+.preview/

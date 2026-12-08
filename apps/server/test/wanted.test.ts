@@ -106,6 +106,16 @@ test('three or more episodes of a season are found with one season search, each 
   assert.equal((await db.query(`select count(*)::int as n from grab where cardinality(unit_ids) = 1`)).rows[0].n, 4);
 });
 
+test('a season pack found for several missing episodes is sent once, for all of them', { skip }, async () => {
+  await integrations();
+  const s = await show('Lantern', 8);
+  for (const e of [1, 2, 3, 4]) await haveFile(s.id, s.units[`1:${e}`]!, `Lantern.S01E0${e}.1080p.WEB-DL.DDP5.1.H.264-GRP`);
+  const { f, added } = fakes(() => feed(item('Lantern.S01.1080p.WEB-DL.DDP5.1.H.264-GRP', 'a'.repeat(40))));
+  await searchWork(db, s.id, f);
+  assert.deepEqual(added, ['a'.repeat(40)], 'one download, not one per episode');
+  assert.equal((await db.query(`select cardinality(unit_ids)::int as n from grab`)).rows[0].n, 8, 'it covers the whole season');
+});
+
 test('a release on a feed is judged on its own (by any of the title’s names) and grabbed without searching every indexer', { skip }, async () => {
   await integrations();
   const { rows: [w] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at, monitored) values ('movie', 'The Lives of Others', 2006, now(), true) returning id`);

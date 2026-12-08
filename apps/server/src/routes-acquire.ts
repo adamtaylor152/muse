@@ -5,7 +5,7 @@ import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, queueSnapshot, renamePlan, type IntegrationRow } from './acquire.ts';
+import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, queueSnapshot, renamePlan, type IntegrationRow , unitsFor as unitsForSeason } from './acquire.ts';
 import { enqueue, getSetting, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
@@ -178,10 +178,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // ---------- Interactive search ----------
   // Results are kept a few minutes, so sorting, filtering or reopening doesn't ask every indexer again.
   const recent = new Map<string, { at: number; body: unknown }>();
-  const unitsFor = async (workId: string, season?: number, episodes?: number[]) => season === undefined ? [] : (await db.query<{ id: string }>(
-    `select id from unit where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and ($3::int[] is null or (numbering->'aired'->>'episode')::int = any ($3))`,
-    [workId, season, episodes?.length ? episodes : null],
-  )).rows.map((r) => r.id);
+  const unitsFor = (workId: string, season?: number, episodes?: number[]) => unitsForSeason(db, workId, season, episodes);
 
   app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string; q?: string; fresh?: string } }>('/api/works/:id/releases', {
     schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string' }, episode: { type: 'string' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' } } } },

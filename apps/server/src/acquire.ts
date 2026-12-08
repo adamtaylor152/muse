@@ -334,8 +334,25 @@ async function activeGrab(db: pg.Pool, workId: string, unitIds: string[], versio
   return Boolean(r.rowCount);
 }
 
-/** Sends a release to the first enabled download client for its protocol. */
+/** Episodes of a season (all of them, or just `episodes`). */
+export async function unitsFor(db: pg.Pool, workId: string, season?: number, episodes?: number[]) {
+  if (season === undefined) return [];
+  const { rows } = await db.query<{ id: string }>(
+    `select id from unit where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and ($3::int[] is null or (numbering->'aired'->>'episode')::int = any ($3))`,
+    [workId, season, episodes?.length ? episodes : null],
+  );
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Sends a release to the first enabled download client for its protocol. A season pack or multi-episode release counts
+ * for every episode it holds, so the other episodes don't send the same release again.
+ */
 export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { release: IndexerRelease; verdict?: string }, f?: Fetch, version: Version = null) {
+  const p = parse(d.release.title);
+  if (p.season !== undefined && (p.seasonPack || (p.episodes?.length ?? 0) > 1)) {
+    unitIds = [...new Set([...unitIds, ...await unitsFor(db, workId, p.season, p.seasonPack ? undefined : p.episodes)])];
+  }
   const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by created_at`);
   // The indexer's chosen client if it has one, else the client with the best priority for this protocol.
   const { rows: [ix] } = await db.query<IntegrationRow>(`select options from indexer where name = $1`, [d.release.indexer]);

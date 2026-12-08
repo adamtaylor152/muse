@@ -38,6 +38,32 @@
         "MUSE_API=http://127.0.0.1:4100 exec pnpm --filter @muse/web exec vite --port 5174 --strictPort --bypass-lock"
       ],
       "port": 5174
+    },
+    {
+      "name": "preview-fakes",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/preview/fakes.ts"
+      ],
+      "port": 4180
+    },
+    {
+      "name": "preview-server",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "set -a; . ./.env; set +a; DATABASE_URL=\"${DATABASE_URL%/*}/muse_preview\" PORT=4110 exec node apps/server/src/main.ts"
+      ],
+      "port": 4110
+    },
+    {
+      "name": "preview-web",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "MUSE_API=http://127.0.0.1:4110 exec pnpm --filter @muse/web exec vite --port 5176 --strictPort --bypass-lock"
+      ],
+      "port": 5176
     }
   ]
 }
