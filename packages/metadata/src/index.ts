@@ -32,4 +32,6 @@ export {
 export type ChangeEvent =
   | { kind: 'updated'; provider: string; namespace: string; value: string; at: number }
   | { kind: 'deleted'; provider: string; namespace: string; value: string; at: number }
-  | { kind: 'redirected'; provider: string; namespace: string; value: string; redirectTo: string; at: number };
+  | { kind: 'redirected'; provider: string; namespace: string; value: string; redirectTo: string; at: number }
+  /** A series' episode numbering changed (a season was added or removed in some ordering): re-sync its episodes. */
+  | { kind: 'reordered'; provider: string; namespace: string; value: string; at: number };

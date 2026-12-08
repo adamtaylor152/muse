@@ -80,6 +80,12 @@ export class Tvdb {
 
 const NAMESPACES: Record<string, string> = { series: 'series', episodes: 'episode', seasons: 'season', movies: 'movie', people: 'person' };
 
+const keepLatest = (latest: Map<string, ChangeEvent>, e: ChangeEvent, tag = '') => {
+  const key = `${tag}${e.namespace}:${e.value}`;
+  const prev = latest.get(key);
+  if (!prev || prev.at <= e.at) latest.set(key, e);
+};
+
 /** Turns /updates rows into change events. A delete carrying mergeToId is a merge, i.e. a redirect, never a plain delete. Keeps the latest event per record. */
 export function tvdbChangeEvents(rows: TvdbEntityUpdate[]): ChangeEvent[] {
   const latest = new Map<string, ChangeEvent>();
@@ -92,9 +98,11 @@ export function tvdbChangeEvents(rows: TvdbEntityUpdate[]): ChangeEvent[] {
           ? { ...base, kind: 'redirected', redirectTo: String(row.mergeToId) }
           : { ...base, kind: 'deleted' }
         : { ...base, kind: 'updated' };
-    const key = `${namespace}:${base.value}`;
-    const prev = latest.get(key);
-    if (!prev || prev.at <= event.at) latest.set(key, event);
+    keepLatest(latest, event);
+    // ponytail: only season adds/removals count as a reorder; renumbered episodes inside a season show up as plain updates.
+    if (row.entityType === 'seasons' && row.methodInt !== 2 && row.seriesId) {
+      keepLatest(latest, { provider: 'tvdb', namespace: 'series', value: String(row.seriesId), at: row.timeStamp, kind: 'reordered' }, 'reordered');
+    }
   }
   return [...latest.values()];
 }

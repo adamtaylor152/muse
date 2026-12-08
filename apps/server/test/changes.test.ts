@@ -80,3 +80,9 @@ test('custom-rule patterns go to the feed only when shared, and each only once',
   await reportRuleTags(db, 'http://feed', feed);
   assert.deepEqual(posts, [['\\bAV1F\\b']]);
 });
+
+test('a reordered series re-syncs its episodes', { skip }, async () => {
+  const id = await work('Reorder Show', ['tvdb', 'series', '3003']);
+  await applyChanges(db, [{ kind: 'reordered', provider: 'tvdb', namespace: 'series', value: '3003', at: 0 }]);
+  assert.equal((await db.query(`select count(*)::int as n from job where kind = 'sync-episodes' and payload->>'workId' = $1`, [id])).rows[0].n, 1);
+});

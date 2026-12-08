@@ -53,6 +53,14 @@ test('TVDB merges become redirects, plain deletes stay deletes, latest event per
   ]);
 });
 
+test('a season added or removed on TVDB also tells clients the series was reordered', () => {
+  const events = tvdbChangeEvents([
+    { entityType: 'seasons', recordId: 5, methodInt: 1, timeStamp: 10, seriesId: 77 },
+    { entityType: 'seasons', recordId: 6, methodInt: 2, timeStamp: 11, seriesId: 88 },
+  ]);
+  assert.deepEqual(events.filter((e) => e.kind === 'reordered'), [{ provider: 'tvdb', namespace: 'series', value: '77', at: 10, kind: 'reordered' }]);
+});
+
 test('TMDB uses query key for v3 keys and Bearer for v4 tokens', async () => {
   const s = stub(() => json({ id: 550 }));
   await new Tmdb({ apiKey: 'abc', fetch: s.fetch }).movie(550);
