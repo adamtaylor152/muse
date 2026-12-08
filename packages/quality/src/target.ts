@@ -49,6 +49,8 @@ export type QualityTarget = {
   indexerFlags?: Rules<IndexerFlag>;
   /** Size budget in MB per hour of runtime; `prefer` breaks ties inside the budget. */
   sizeMbPerHour?: { min?: number; max?: number; prefer?: 'smaller' | 'larger' };
+  /** The size you'd like, in MB: an episode (a pack counts per episode) or a movie. The closest release ranks higher on size. */
+  sizeAround?: { episodeMb?: number; movieMb?: number };
   /** stopAfterDays: 0 turns upgrades off. */
   upgrade?: { until?: UpgradeUntil; stopAfterDays?: number };
   /** Wait this long after a release appears for something better (only this protocol, if set). */
@@ -83,6 +85,8 @@ export type CurrentFile = {
 export type Context = {
   /** Runtime covered by the release (a season pack covers every episode). */
   runtimeMinutes?: number;
+  /** Episodes the release is judged for (a season pack covers all of them). */
+  episodes?: number;
   /** Name ("Japanese") or ISO 639-1 code ("ja"). */
   originalLanguage?: string;
   current?: CurrentFile;

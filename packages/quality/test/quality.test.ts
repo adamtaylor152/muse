@@ -280,3 +280,27 @@ test('install-wide limits: Usenet minimum age and retention, maximum size, minim
   assert.doesNotMatch(perIndexer('Loose'), /seeders/);
   assert.doesNotMatch(perIndexer('Unlisted'), /seeders/);
 });
+
+test('a preferred size: the release closest to it ranks higher, per episode for TV and per movie', () => {
+  const t: QualityTarget = { ...preset('balanced1080p'), sizeAround: { episodeMb: 1000, movieMb: 2000 } };
+  const eps = [0.6, 1.1, 3].map((gb) => cand(FHD_WEB, { sizeBytes: gb * GB, indexer: `${gb}` }));
+  assert.equal(rank(eps, t)[0]!.candidate.indexer, '1.1');
+  const near = evaluate(cand(FHD_WEB, { sizeBytes: 1.1 * GB }), t);
+  assert.ok(near.matches.includes('about the size you prefer (1.1 GB an episode)'), near.matches.join('; '));
+  const far = evaluate(cand(FHD_WEB, { sizeBytes: 3 * GB }), t);
+  assert.ok(far.accepted, 'a preference, never a reason to reject');
+  assert.ok(far.misses.includes('Larger than the size you prefer (3 GB an episode, you prefer about 1 GB)'), far.misses.join('; '));
+
+  const pack = evaluate(cand('Night.Harbor.S01.1080p.WEB-DL.DDP5.1.H.264-NTb', { sizeBytes: 10.5 * GB }), t, { episodes: 10 });
+  assert.ok(pack.matches.some((m) => m.startsWith('about the size you prefer (1.1 GB an episode')), 'a season pack is divided by its episodes');
+  const movie = (gb: number) => cand('Night.Harbor.2019.1080p.BluRay.x264-GRP', { sizeBytes: gb * GB, indexer: `${gb}` });
+  assert.equal(rank([movie(8), movie(2.2), movie(1)], t)[0]!.candidate.indexer, '2.2');
+});
+
+test('H.265 or H.264 first: the order of preferred codecs decides between otherwise equal releases', () => {
+  const x265 = cand('Night.Harbor.S01E01.1080p.WEB-DL.DDP5.1.H.265-GRP');
+  const x264 = cand('Night.Harbor.S01E01.1080p.WEB-DL.DDP5.1.H.264-GRP');
+  const base = preset('balanced1080p');
+  assert.equal(rank([x264, x265], { ...base, videoCodecs: { h265: 'prefer', h264: 'prefer' } })[0]!.candidate, x265);
+  assert.equal(rank([x265, x264], { ...base, videoCodecs: { h264: 'prefer', h265: 'prefer' } })[0]!.candidate, x264);
+});

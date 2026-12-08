@@ -11,6 +11,7 @@ type Config = {
   resolutions?: Rules; sources?: Rules; hdr?: Rules; videoCodecs?: Rules; audio?: Rules; languages?: Rules;
   groups?: { trusted?: string[]; blocked?: string[] };
   sizeMbPerHour?: { min?: number; max?: number; prefer?: 'smaller' | 'larger' };
+  sizeAround?: { episodeMb?: number; movieMb?: number };
   upgrade?: { until?: { resolution?: string; source?: string }; stopAfterDays?: number };
   delay?: { minutes: number };
   criteriaOrder: string[];
@@ -86,11 +87,36 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
     }
   };
   const groups = GROUPS.filter((g) => c.kind !== 'music' || g.music);
+  // H.265 or H.264 first: both stay preferred, and the first one wins between otherwise equal releases.
+  const codecs = Object.entries(c.videoCodecs ?? {});
+  const encoding = codecs.find(([k, r]) => (k === 'h265' || k === 'h264') && (r === 'prefer' || r === 'must'))?.[0] ?? '';
+  const setEncoding = (first: string) => {
+    const rest = codecs.filter(([k]) => k !== 'h265' && k !== 'h264');
+    const keep = (k: string) => (c.videoCodecs?.[k] === 'never' || c.videoCodecs?.[k] === 'must' ? c.videoCodecs[k]! : 'prefer');
+    const pair = first === 'h265' ? [['h265', keep('h265')], ['h264', keep('h264')]] : first === 'h264' ? [['h264', keep('h264')], ['h265', keep('h265')]] : [];
+    setC({ ...c, videoCodecs: Object.fromEntries([...pair, ...rest]) as Rules });
+  };
+  const sizeFirst = c.criteriaOrder.indexOf('size') !== -1 && c.criteriaOrder.indexOf('size') < c.criteriaOrder.indexOf('hdr');
+  const setSizeFirst = (on: boolean) => {
+    const rest = c.criteriaOrder.filter((k) => k !== 'size');
+    const at = on ? rest.indexOf('source') + 1 : rest.length;
+    setC({ ...c, criteriaOrder: [...rest.slice(0, at), 'size', ...rest.slice(at)] });
+  };
+  const mb = (v: string) => (v ? Number(v) : undefined);
 
   return (
     <div className="quality-editor">
       <Panel title={id ? `Edit ${initial.name}` : 'New Quality Target'}>
         <label className="field">Name<input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} /></label>
+        {c.kind !== 'music' && (
+          <label className="select-label">Encoding
+            <select value={encoding} onChange={(e) => setEncoding(e.target.value)}>
+              <option value="">No preference</option>
+              <option value="h265">Prefer H.265 (HEVC): smaller files, same picture</option>
+              <option value="h264">Prefer H.264: plays on older devices</option>
+            </select>
+          </label>
+        )}
         {groups.map((g) => {
           // Rows in preference order: ruled keys first (their order matters), then the rest.
           const ruled = Object.keys(c[g.key] ?? {});
@@ -116,6 +142,14 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
             <label className="select-label">Smallest (MB per hour)<input type="number" value={c.sizeMbPerHour?.min ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, min: e.target.value ? Number(e.target.value) : undefined } })} /></label>
             <label className="select-label">Largest (MB per hour)<input type="number" value={c.sizeMbPerHour?.max ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, max: e.target.value ? Number(e.target.value) : undefined } })} /></label>
           </div>
+          {c.kind !== 'music' && <>
+            <div className="inline-form">
+              <label className="select-label">Prefer episodes around (MB)<input type="number" min={0} placeholder="e.g. 1000" value={c.sizeAround?.episodeMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, episodeMb: mb(e.target.value) } })} /></label>
+              <label className="select-label">Prefer movies around (MB)<input type="number" min={0} placeholder="e.g. 2000" value={c.sizeAround?.movieMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, movieMb: mb(e.target.value) } })} /></label>
+            </div>
+            <label className="switch"><input type="checkbox" checked={sizeFirst} onChange={(e) => setSizeFirst(e.target.checked)} /> <span>Size counts more than HDR, audio and encoding</span></label>
+            <small className="muted block">The release closest to your size wins. Season packs count per episode. {sizeFirst ? 'Resolution and source still come first.' : 'Otherwise size only decides between releases that are equally good on everything else.'}</small>
+          </>}
           <div className="inline-form">
             <label className="select-label">Keep upgrading until
               <select value={c.upgrade?.until?.resolution ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, resolution: e.target.value || undefined } } })}>

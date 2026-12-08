@@ -208,12 +208,30 @@ function assess(c: Candidate, t: QualityTarget, ctx: Context): Assessment {
     }
     scores.size = budget?.prefer === 'smaller' ? -Math.round(perHour) : budget?.prefer === 'larger' ? Math.round(perHour) : 0;
   }
+  const around = sizeAround(t, r, ctx);
+  if (c.sizeBytes !== undefined && around) {
+    const each = c.sizeBytes / 1e6 / around.count;
+    // Closest wins: the size key is how far off it is. Within a quarter either way counts as a match.
+    scores.size = -Math.round(Math.abs(each - around.mb));
+    if (Math.abs(each - around.mb) <= around.mb * 0.25) match('size', `about the size you prefer (${formatMb(each)}${around.unit})`);
+    else misses.push(`${each > around.mb ? 'Larger' : 'Smaller'} than the size you prefer (${formatMb(each)}${around.unit}, you prefer about ${formatMb(around.mb)})`);
+  }
 
   // Matches are listed in the user's priority order so verdicts lead with what matters most.
   const rest = (Object.keys(found) as CriterionKey[]).filter((k) => !order.includes(k));
   const matches = [...order, ...rest].flatMap((k) => found[k] ?? []);
   const sortKey = [...order.map((k) => scores[k] ?? 1), ctx.propers === 'doNotPrefer' ? 0 : (r.proper ? 1 : 0) + (r.repack ? 1 : 0)];
   return { rejections, matches, misses, sortKey, facts };
+}
+
+/** The preferred size that applies to this release: per episode for TV (packs divided by their episodes), else per movie. */
+function sizeAround(t: QualityTarget, r: Release, ctx: Context) {
+  const tv = r.season !== undefined || r.seasonPack || Boolean(r.airDate) || Boolean(r.episodes?.length) || Boolean(r.absoluteEpisodes?.length);
+  const mb = tv ? t.sizeAround?.episodeMb : t.sizeAround?.movieMb;
+  if (!mb) return undefined;
+  // ponytail: a pack's episode count comes from what it's judged for; a pack found by an episode search counts as 1.
+  const count = !tv ? 1 : r.seasonPack ? Math.max(1, ctx.episodes ?? 1) : Math.max(1, r.episodes?.length ?? r.absoluteEpisodes?.length ?? 1);
+  return { mb, count, unit: tv ? ' an episode' : '' };
 }
 
 function compareKeys(a: number[], b: number[]): number {

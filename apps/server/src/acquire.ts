@@ -201,7 +201,7 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
     candidates.push({ ...candidateOf(r), r });
   }
   const episodes = wnt.unitIds.length || 1;
-  const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, originalLanguage: w.original_language ?? undefined, current: await currentFile(db, workId, wnt.unitIds, version), ...(await engineOptions(db)) };
+  const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, episodes, originalLanguage: w.original_language ?? undefined, current: await currentFile(db, workId, wnt.unitIds, version), ...(await engineOptions(db)) };
   const decisions = rank(candidates, target, ctx).map((d) => ({ ...d, release: (d.candidate as (typeof candidates)[number]).r }));
   return { work: w, want: wnt, decisions, target };
 }
@@ -315,7 +315,7 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
     const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, r.title));
     if (!want || await activeGrab(db, workId, want.unitIds, version)) continue;
     const current = await currentFile(db, workId, want.unitIds, version);
-    const ctx = { runtimeMinutes: w.runtime ? w.runtime * (want.unitIds.length || 1) : undefined, originalLanguage: w.original_language ?? undefined, current, ...(await engineOptions(db)) };
+    const ctx = { runtimeMinutes: w.runtime ? w.runtime * (want.unitIds.length || 1) : undefined, episodes: want.unitIds.length || 1, originalLanguage: w.original_language ?? undefined, current, ...(await engineOptions(db)) };
     const [d] = rank([candidateOf(r)], target, ctx);
     if (waitingOnly(d) && target.delay) {
       await scheduleAfterDelay(db, workId, want, target, d!.candidate.ageMinutes);
