@@ -1,4 +1,5 @@
 // Activity, Needs attention, Downloads (queue) and Calendar: the live views of what MUSE is doing.
+import { localDay } from './ui.tsx';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { absolute, ago, api, bytes, useApi } from './api.ts';
@@ -222,7 +223,7 @@ export function Calendar() {
   const [offset, setOffset] = useState(0);
   const from = new Date(Date.now() + offset * 7 * 86400000 - 86400000 * new Date().getDay());
   const to = new Date(from.getTime() + 27 * 86400000);
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const iso = localDay;
   const { data } = useApi<CalRow[]>(`/calendar?from=${iso(from)}&to=${iso(to)}`, ['activity']);
   const days = Array.from({ length: 28 }, (_, i) => iso(new Date(from.getTime() + i * 86400000)));
   const byDay = Map.groupBy(data ?? [], (r) => r.airDate.slice(0, 10));

@@ -1,4 +1,5 @@
 // Library side of a title: monitoring, episodes, manual release search, files and renames. Plus artist pages.
+import { localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import type React from 'react';
@@ -49,6 +50,8 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
+  // Episode rows render only for opened seasons: a long-running daily show can have thousands.
+  const [openSeasons, setOpenSeasons] = useState<ReadonlySet<string>>(new Set());
   if (!data) return null;
   const e = data.entry;
 
@@ -161,7 +164,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
           {[...data.seasons].reverse().map((s) => {
             const have = s.episodes.filter((x) => x.hasFile).length;
             return (
-              <details key={s.id} className="season">
+              <details key={s.id} className="season" onToggle={(x) => { const open = x.currentTarget.open; setOpenSeasons((o) => { const n = new Set(o); if (open) n.add(s.id); else n.delete(s.id); return n; }); }}>
                 <summary>
                   <span className="season-name">{s.number === 0 ? 'Specials' : `Season ${s.number}`}</span>
                   <span className="muted">{have} of {s.episodes.length}</span>
@@ -171,20 +174,20 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
                   {admin && <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>}
                   {admin && <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>}
                 </div>
-                <ol className="episodes">
+                {openSeasons.has(s.id) && <ol className="episodes">
                   {s.episodes.map((ep) => (
                     <li key={ep.id} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
                       <span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span>
                       <span className="ep-title">{ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                       <small className="muted">{ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date'}</small>
-                      <span className={ep.hasFile ? 's-available' : ep.monitored ? 's-wanted' : 'muted'}>{ep.hasFile ? 'Have it' : ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > new Date().toISOString().slice(0, 10) ? 'Upcoming' : 'Missing') : 'Skipped'}</span>
+                      <span className={ep.hasFile ? 's-available' : ep.monitored ? 's-wanted' : 'muted'}>{ep.hasFile ? 'Have it' : ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>
                       {admin && <>
                         <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
                         <button className="icon-link" aria-label={`Choose a release for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${s.number} E${ep.number}` })}>Search</button>
                       </>}
                     </li>
                   ))}
-                </ol>
+                </ol>}
               </details>
             );
           })}

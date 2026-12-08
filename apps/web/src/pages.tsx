@@ -5,7 +5,7 @@ import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item, type Status } from './data.ts';
 import { entryToItem, libraryList, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
-import { Art, Badge, detailLink, Icon, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
+import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, WorkPanel } from './work.tsx';
 
 const IMG = 'https://image.tmdb.org/t/p';
@@ -34,7 +34,7 @@ export function Home() {
   const c = useCatalog();
   const lib = useLibrary();
   const admin = canDo(useMe(), 'admin');
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDay();
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
   if (!c) return <div className="hero hero-loading" aria-busy="true" />;

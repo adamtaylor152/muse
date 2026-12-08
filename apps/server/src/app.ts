@@ -1,6 +1,6 @@
 import { HttpError, type Tmdb } from '@muse/metadata';
 import Fastify from 'fastify';
-import type pg from 'pg';
+import pg from 'pg';
 import { addToLibrary, libraryIndex, libraryPage, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
@@ -10,6 +10,10 @@ import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
+
+// Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
+// UTC form lands on the previous day for anyone east of UTC.
+pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 
 export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.

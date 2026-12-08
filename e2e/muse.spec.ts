@@ -140,6 +140,10 @@ test('a 100k-episode library paints within a second and scrolls smoothly', async
                   from work w, generate_series(1, 5) s, generate_series(1, 10) e where w.title like 'Big Show %'`);
   await db.query(`insert into file (work_id, unit_ids, path, size, facts) select work_id, array[id], '/perf/' || id || '.mkv', 1e9, '{}' from unit where kind = 'episode'`);
   await db.query('analyze');
+  const { rows: [show] } = await db.query(`select id from work where title = 'Big Show 1'`);
+  await db.query(`insert into unit (work_id, kind, numbering) select $1, 'season', jsonb_build_object('aired', jsonb_build_object('season', s)) from generate_series(1, 5) s`, [show.id]);
+  await db.query(`update unit e set parent_id = s.id from unit s where s.work_id = $1 and e.work_id = $1 and s.kind = 'season' and e.kind = 'episode'
+                  and e.numbering->'aired'->'season' = s.numbering->'aired'->'season'`, [show.id]);
   await db.end();
 
   await signIn(page);
@@ -167,6 +171,13 @@ test('a 100k-episode library paints within a second and scrolls smoothly', async
   const slow = gaps.filter((g) => g > 1000 / 30).length;
   console.log(`first paint ${paint} ms; ${slow} of ${gaps.length} scroll frames late; worst frame ${Math.max(...gaps).toFixed(0)} ms`);
   expect(slow / gaps.length, `${slow} of ${gaps.length} frames took longer than two frames`).toBeLessThan(0.05);
+
+  // A show's page renders episode rows only for the season that's opened.
+  await page.goto(`/#/work/${show.id}`);
+  await expect(page.locator('details.season')).toHaveCount(5);
+  await expect(page.locator('.episodes li')).toHaveCount(0);
+  await page.locator('details.season summary').first().click();
+  await expect(page.locator('.episodes li')).toHaveCount(10);
 });
 
 async function signIn(page: import('@playwright/test').Page) {

@@ -208,7 +208,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.post<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => ({ renamed: await applyRename(db, req.params.id) }));
 
   // ---------- Calendar ----------
-  const calendar = async (from: string | null, to: string | null) => (await db.query<{ id: string; workId: string; seriesTitle: string; title: string | null; airDate: Date | null; numbering: { aired?: { season: number; episode: number } } }>(
+  const calendar = async (from: string | null, to: string | null) => (await db.query<{ id: string; workId: string; seriesTitle: string; title: string | null; airDate: string | null; numbering: { aired?: { season: number; episode: number } } }>(
     `select u.id, u.work_id as "workId", w.title as "seriesTitle", u.title, u.air_date as "airDate", u.numbering, u.monitored,
             exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile",
             coalesce(s.payload->>'poster_path', null) as "posterPath", coalesce(s.payload->>'backdrop_path', null) as "backdropPath"
@@ -239,9 +239,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
     const rows = (await calendar(d(-30), d(180))) as (Awaited<ReturnType<typeof calendar>>[number] & { monitored: boolean })[];
     const events = rows.filter((r) => r.airDate && (!type || (type === 'tv') === Boolean(r.numbering?.aired)) && (!monitored || r.monitored)).map((r) => {
-      // pg hands DATE columns back as local midnight; format in local time so the day doesn't shift.
-      const a = r.airDate!;
-      const day = `${a.getFullYear()}${String(a.getMonth() + 1).padStart(2, '0')}${String(a.getDate()).padStart(2, '0')}`;
+      const day = r.airDate!.replaceAll('-', '');
       const ep = r.numbering?.aired ? ` S${String(r.numbering.aired.season).padStart(2, '0')}E${String(r.numbering.aired.episode).padStart(2, '0')}` : '';
       return ['BEGIN:VEVENT', `UID:${r.id}@muse`, `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${day}`, `SUMMARY:${esc(r.seriesTitle + ep + (r.title ? ` - ${r.title}` : ''))}`, 'END:VEVENT'].join('\r\n');
     });
