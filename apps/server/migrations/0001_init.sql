@@ -1,5 +1,6 @@
 -- MUSE core schema: one media model for movies, TV and music, with our own stable IDs.
-create extension if not exists pg_trgm;
+-- Always in public: installed into whatever schema comes first on the search path, it would vanish with that schema.
+create extension if not exists pg_trgm schema public;
 
 -- A movie, series, artist or album. Our UUID never changes, whatever upstream does.
 create table work (
