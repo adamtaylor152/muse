@@ -124,7 +124,7 @@ MusicBrainz▶│  stream (Postgres)                       │
 | Open baseline (always on) | Wikidata (CC0) for ID spine + movies; TVmaze (CC BY-SA 4.0, ~92k shows) for TV episodes; Wikipedia (CC BY-SA) for overviews; MusicBrainz (CC0); anime-offline-database (ODbL) for anime ID mapping | Redistributable; feed's open layer published CC BY-SA with attribution | Works with no commercial licenses; fallback if a licensed source is down or revoked |
 | Licensed (applied for, expected) | TheTVDB v4 (project license), TMDB (agreement) | Per agreement terms | Primary TV/movie metadata and artwork once approved; open tier fills gaps and cross-checks IDs |
 
-Every record stores which source supplied each field, so licensed fields can be withheld from the open export and switched off if terms change. IMDb datasets (non-commercial, no redistribution) are never put in the feed.
+Every record stores which source supplied each field, so licensed fields can be withheld from the open export and switched off if terms change. IMDb datasets (non-commercial, no redistribution) are never put in the feed. The aggregator can import them (`IMDB=on`, apps/aggregator/src/imdb.ts) but stays off until IMDb grants permission to serve them to MUSE installs.
 
 - **Ingest**
   - TheTVDB v4 `/updates?since=` every 5–10 min, checkpointed per entity type. Must never fall >90 days behind (API limit) — alert at 7 days; full re-crawl tool exists for recovery.
