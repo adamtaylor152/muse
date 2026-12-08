@@ -404,10 +404,11 @@ export class PlexServer {
   }
 
   /** One page of a section, paged with X-Plex-Container-Start/Size. */
-  async items(sectionKey: string, o: { type?: PlexType; offset?: number; size?: number } = {}): Promise<PlexPage<PlexItem>> {
+  /** `watched`: only what the token's user has watched (Plex's `unwatched=0` filter). */
+  async items(sectionKey: string, o: { type?: PlexType; offset?: number; size?: number; watched?: boolean } = {}): Promise<PlexPage<PlexItem>> {
     const offset = o.offset ?? 0;
     const size = o.size ?? 200;
-    const q = query({ type: o.type ? PLEX_TYPE[o.type] : undefined, includeGuids: 1 });
+    const q = query({ type: o.type ? PLEX_TYPE[o.type] : undefined, includeGuids: 1, unwatched: o.watched ? 0 : undefined });
     const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/all${q}`, {
       'X-Plex-Container-Start': String(offset),
       'X-Plex-Container-Size': String(size),
@@ -417,7 +418,7 @@ export class PlexServer {
   }
 
   /** Every item in a section, page by page. */
-  async *allItems(sectionKey: string, o: { type?: PlexType; size?: number } = {}): AsyncGenerator<PlexItem> {
+  async *allItems(sectionKey: string, o: { type?: PlexType; size?: number; watched?: boolean } = {}): AsyncGenerator<PlexItem> {
     for (let offset = 0; ; ) {
       const page = await this.items(sectionKey, { ...o, offset });
       yield* page.items;

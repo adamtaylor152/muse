@@ -243,7 +243,8 @@ createServer(async (req, res) => {
     // A Plex server with nothing playing and one small Movies library of films MUSE doesn't have (the seeded plays belong to it; the history is made up).
     if (url.pathname === '/plex/library/sections') return json(res, { MediaContainer: { Directory: [{ key: '1', title: 'Movies', type: 'movie', updatedAt: 1, Location: [{ path: '/plex/movies' }] }] } });
     if (url.pathname === '/plex/library/sections/1/all') {
-      const list = Number(req.headers['x-plex-container-start'] ?? qs.get('X-Plex-Container-Start') ?? 0) ? [] : PLEX_FILMS.map(plexFilm);
+      // Asked only for what someone has watched (unwatched=0): nothing, so the seeded history stays as it is.
+      const list = Number(req.headers['x-plex-container-start'] ?? qs.get('X-Plex-Container-Start') ?? 0) || qs.get('unwatched') === '0' ? [] : PLEX_FILMS.map(plexFilm);
       return json(res, { MediaContainer: { totalSize: PLEX_FILMS.length, size: list.length, Metadata: list } });
     }
     if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
