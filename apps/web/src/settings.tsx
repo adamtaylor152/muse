@@ -4,7 +4,7 @@ import { absolute, api, useApi } from './api.ts';
 import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
-import { avatarSrc } from './history.tsx';
+import { Face } from './history.tsx';
 import { QualityTargets } from './quality.tsx';
 
 const SECTIONS = [
@@ -650,64 +650,136 @@ export function BrowserPush({ onDone }: { onDone?: () => void }) {
 
 // ---------- People ----------
 const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
-type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plex: boolean; jellyfin: boolean; sso: boolean; requests: number };
+type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plexId: string | null; jellyfinId: string | null; sso: boolean; password: boolean; requests: number };
+type Account = { id: string; name: string; thumb: string | null };
+type Accounts = { plex: Account[] | null; jellyfin: Account[] | null; jellyfinKind: 'jellyfin' | 'emby' | null };
+
+/** Shrinks a picked image to a 160px square (centre crop), small enough to keep with the account. */
+function squareImage(file: File): Promise<string> {
+  return new Promise((done, fail) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 160;
+      const side = Math.min(img.width, img.height);
+      c.getContext('2d')!.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 160, 160);
+      URL.revokeObjectURL(img.src);
+      done(c.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = () => fail(new Error('That file isn’t an image MUSE can read.'));
+    img.src = URL.createObjectURL(file);
+  });
+}
 
 function People() {
   const { data, reload } = useApi<UserRow[]>('/users');
+  const { data: accounts } = useApi<Accounts>('/users/accounts');
   const me = useMe();
   const [adding, setAdding] = useState(false);
   const patch = async (u: UserRow, body: object) => {
     await api(`/users/${u.id}`, { method: 'PATCH', json: body }).catch((e: Error) => toast(e.message));
     reload();
   };
+  const jfName = accounts?.jellyfinKind === 'emby' ? 'Emby' : 'Jellyfin';
+  const importFrom = async (path: string, from: string) => {
+    try {
+      const r = await api<{ added: number; linked: number }>(path, { method: 'POST' });
+      toast(r.added || r.linked ? `Added ${r.added} and linked ${r.linked} ${r.added + r.linked === 1 ? 'person' : 'people'} from ${from}.` : `Everyone on ${from} is already here.`);
+      reload();
+    } catch (e) { toast((e as Error).message); }
+  };
   return (
-    <Panel title="People" lede="Everyone who can use MUSE. People you share Plex with can sign in with Plex. Invite anyone else with a link; they can use a password or their own Plex account.">
+    <Panel title="People" lede="Everyone who can use MUSE. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them. Invite anyone else with a link.">
       <div className="toolbar">
-        <button className="pill pill-glass" onClick={async () => {
-          try {
-            const r = await api<{ added: number; linked: number }>('/users/import-plex', { method: 'POST' });
-            toast(r.added || r.linked ? `Added ${r.added} and linked ${r.linked} ${r.added + r.linked === 1 ? 'person' : 'people'} from Plex.` : 'Everyone you share Plex with is already here.');
-            reload();
-          } catch (e) { toast((e as Error).message); }
-        }}>Add everyone from Plex</button>
+        {accounts?.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
+        {accounts?.jellyfin && <button className="pill pill-glass" onClick={() => importFrom('/users/import-jellyfin', jfName)}>Add everyone from {jfName}</button>}
+        <button className="pill pill-glass" onClick={() => setAdding((a) => !a)}>Add a person</button>
       </div>
-      <ul className="rows">
-        {data?.map((u) => (
-          <li key={u.id} className="row row-wrap">
-            {u.avatar ? <img className="avatar" src={avatarSrc(u.avatar)} alt="" /> : <span className="avatar" aria-hidden>{u.username.slice(0, 1).toUpperCase()}</span>}
-            <div className="row-main">
-              <span className="row-title">{u.username}{u.id === me?.id && <small className="muted"> (you)</small>}</span>
-              <small className="muted">{[u.email, u.plex && 'Plex', u.jellyfin && 'Jellyfin', u.sso && 'Single sign-on', `${u.requests} requests`].filter(Boolean).join(', ')}</small>
-              <div className="checks inline">
-                {ROLES.map(([r, l]) => (
-                  <label key={r} className="switch small"><input type="checkbox" checked={u.roles.includes(r)} disabled={u.id === me?.id && r === 'admin'} onChange={(e) => patch(u, { roles: e.target.checked ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} /> <span>{l}</span></label>
-                ))}
-              </div>
-              <div className="inline-form">
-                <label className="select-label">Highest rating
-                  <select value={u.ratingCap ?? ''} onChange={(e) => patch(u, { ratingCap: e.target.value || null })}>
-                    <option value="">No limit</option>
-                    {['G', 'PG', 'PG-13', 'R', 'TV-Y7', 'TV-PG', 'TV-14'].map((r) => <option key={r}>{r}</option>)}
-                  </select>
-                </label>
-                <label className="select-label">Movies per week
-                  <input type="number" min={0} style={{ width: 70 }} defaultValue={u.quota.movie?.limit ?? ''} onBlur={(e) => patch(u, { quota: { ...u.quota, movie: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
-                </label>
-                <label className="select-label">Seasons per week
-                  <input type="number" min={0} style={{ width: 70 }} defaultValue={u.quota.tv?.limit ?? ''} onBlur={(e) => patch(u, { quota: { ...u.quota, tv: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
-                </label>
-              </div>
-            </div>
-            {u.id !== me?.id && <button className="pill pill-glass" onClick={() => del(`/users/${u.id}`, u.username, reload)}>Remove</button>}
-          </li>
-        ))}
-      </ul>
-      {adding ? (
-        <Form submit="Add person" fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex.' }]}
+      {adding && (
+        <Form submit="Add person" fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex, Jellyfin or Emby.' }]}
           onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
-      ) : <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a person</button>}
+      )}
+      <ul className="members">
+        {data?.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={reload} />)}
+      </ul>
       <Invites />
     </Panel>
+  );
+}
+
+function Person({ u, you, people, accounts, jfName, patch, reload }: { u: UserRow; you: boolean; people: UserRow[]; accounts?: Accounts; jfName: string; patch: (b: object) => Promise<void>; reload: () => void }) {
+  const signIns = [u.plexId && 'Plex', u.jellyfinId && jfName, u.sso && 'Single sign-on', u.password && 'Password'].filter(Boolean).join(', ') || 'No way to sign in yet';
+  const link = (key: 'plexId' | 'jellyfinId', list: Account[], label: string) => {
+    const owner = (id: string) => people.find((p) => p[key] === id && p.id !== u.id);
+    const current = u[key];
+    return (
+      <label className="select-label">{label}
+        <select value={current ?? ''} onChange={(e) => {
+          const a = list.find((x) => x.id === e.target.value);
+          void patch({ [key]: a?.id ?? null, ...(a?.thumb && !u.avatar ? { avatar: a.thumb } : {}) });
+        }}>
+          <option value="">Not linked</option>
+          {current && !list.some((a) => a.id === current) && <option value={current}>Linked (not found on the server)</option>}
+          {list.map((a) => <option key={a.id} value={a.id} disabled={!!owner(a.id)}>{a.name}{owner(a.id) ? ` (${owner(a.id)!.username})` : ''}</option>)}
+        </select>
+      </label>
+    );
+  };
+  return (
+    <li className="member">
+      <label className="avatar-pick" title="Change picture">
+        <Face name={u.username} avatar={u.avatar} size={56} />
+        <span className="avatar-edit" aria-hidden>Edit</span>
+        <input type="file" accept="image/*" aria-label={`Picture for ${u.username}`} onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) await squareImage(file).then((avatar) => patch({ avatar })).catch((err: Error) => toast(err.message));
+        }} />
+      </label>
+      <div className="member-head">
+        <span className="row-title">{u.username}{you && <small className="muted"> (you)</small>}</span>
+        <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
+        {u.avatar && <button className="link-btn small" onClick={() => patch({ avatar: null })}>Remove picture</button>}
+      </div>
+      {!you && <button className="pill pill-glass member-remove" onClick={() => del(`/users/${u.id}`, u.username, reload)}>Remove</button>}
+
+      <section className="member-section">
+        <h4>Linked accounts</h4>
+        {accounts && (accounts.plex || accounts.jellyfin) ? (
+          <div className="member-fields">
+            {accounts.plex && link('plexId', accounts.plex, 'Plex')}
+            {accounts.jellyfin && link('jellyfinId', accounts.jellyfin, jfName)}
+          </div>
+        ) : <small className="muted">Connect Plex, Jellyfin or Emby under Plex and Jellyfin to link accounts.</small>}
+      </section>
+
+      <section className="member-section">
+        <h4>What they can do</h4>
+        <div className="member-roles">
+          {ROLES.map(([r, l]) => (
+            <label key={r} className="switch small"><input type="checkbox" checked={u.roles.includes(r)} disabled={you && r === 'admin'} onChange={(e) => patch({ roles: e.target.checked ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} /> <span>{l}</span></label>
+          ))}
+        </div>
+      </section>
+
+      <section className="member-section">
+        <h4>Limits</h4>
+        <div className="member-fields">
+          <label className="select-label">Highest rating
+            <select value={u.ratingCap ?? ''} onChange={(e) => patch({ ratingCap: e.target.value || null })}>
+              <option value="">No limit</option>
+              {['G', 'PG', 'PG-13', 'R', 'TV-Y7', 'TV-PG', 'TV-14'].map((r) => <option key={r}>{r}</option>)}
+            </select>
+          </label>
+          <label className="select-label">Movies per week
+            <input type="number" min={0} placeholder="No limit" defaultValue={u.quota.movie?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, movie: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
+          </label>
+          <label className="select-label">Seasons per week
+            <input type="number" min={0} placeholder="No limit" defaultValue={u.quota.tv?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, tv: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
+          </label>
+        </div>
+      </section>
+    </li>
   );
 }
 
