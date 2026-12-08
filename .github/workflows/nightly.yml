@@ -1,0 +1,40 @@
+# Once a night: the live API smoke tests (keys from secrets), the importers against real Sonarr, Radarr, Lidarr,
+# Overseerr and Seerr in Docker, and the performance budgets on a 100k-episode / 5k-series library.
+name: Nightly
+on:
+  schedule: [{ cron: "17 7 * * *" }]
+  workflow_dispatch:
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: muse, POSTGRES_PASSWORD: muse, POSTGRES_DB: muse }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U muse" --health-interval 2s --health-retries 15
+    env:
+      DATABASE_URL: postgres://muse:muse@localhost:5432/muse
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - name: Live API smoke tests
+        run: pnpm test:live
+        env:
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          ACOUSTID_CLIENT_KEY: ${{ secrets.ACOUSTID_CLIENT_KEY }}
+      - name: Importers against the real apps
+        run: pnpm verify:importers
+        if: ${{ !cancelled() }}
+      - name: API performance budget
+        run: pnpm perf
+        if: ${{ !cancelled() }}
+      - name: Scan and import budget
+        run: pnpm perf:scan
+        if: ${{ !cancelled() }}

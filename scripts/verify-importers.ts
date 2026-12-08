@@ -89,7 +89,7 @@ for (const app of apps.filter((a) => !only.length || only.includes(a.name))) {
   const config = await mkdtemp(join(tmpdir(), `muse-${app.name}-`));
   const container = `muse-verify-${app.name}`;
   try {
-    docker('run', '-d', '--rm', '--name', container, '-e', 'PUID=1000', '-e', 'PGID=1000', '-v', `${config}:/config`, '-p', `127.0.0.1::${app.port}`, `lscr.io/linuxserver/${app.name}:latest`);
+    docker('run', '-d', '--rm', '--name', container, '--add-host=host.docker.internal:host-gateway', '-e', 'PUID=1000', '-e', 'PGID=1000', '-v', `${config}:/config`, '-p', `127.0.0.1::${app.port}`, `lscr.io/linuxserver/${app.name}:latest`);
     const url = `http://${docker('port', container, String(app.port)).split('\n')[0]}`;
     let apiKey = '';
     for (let i = 0; i < 120 && !apiKey; i++) {

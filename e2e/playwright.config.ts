@@ -1,9 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { defineConfig } from '@playwright/test';
 
 // Runs the app the way a deployment does: the production web build served by the real server on one port (no metadata
 // keys, so no network), against a throwaway database, with mock indexer, qBittorrent and Plex alongside.
-const env = Object.fromEntries(readFileSync(new URL('../.env', import.meta.url), 'utf8').split('\n').filter((l) => l.includes('=') && !l.startsWith('#')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+// .env is optional (CI sets DATABASE_URL directly).
+const env = Object.fromEntries((existsSync(new URL('../.env', import.meta.url)) ? readFileSync(new URL('../.env', import.meta.url), 'utf8') : '').split('\n').filter((l) => l.includes('=') && !l.startsWith('#')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 const db = new URL(process.env.DATABASE_URL ?? env.DATABASE_URL!);
 db.pathname = '/muse_e2e';
 process.env.E2E_DATABASE_URL = db.href;
