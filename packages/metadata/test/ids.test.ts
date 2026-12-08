@@ -156,3 +156,24 @@ test('findByOrdering locates a unit in any ordering', () => {
   assert.equal(findByOrdering(units, 'absolute', 99), undefined);
   assert.throws(() => findByOrdering(units, 'aired', 3));
 });
+
+test('Wikidata merges: pages through recent redirects and resolves where each now points', async () => {
+  const seen: URLSearchParams[] = [];
+  const fetch: Fetch = async (input) => {
+    const q = new URL(String(input)).searchParams;
+    seen.push(q);
+    if (q.get('list') === 'recentchanges') {
+      return Response.json(q.get('rccontinue')
+        ? { query: { recentchanges: [{ title: 'Q3', timestamp: '2026-12-08T00:20:00Z' }, { title: 'Property:P1', timestamp: '2026-12-08T00:21:00Z' }] } }
+        : { continue: { rccontinue: 'page2' }, query: { recentchanges: [{ title: 'Q1', timestamp: '2026-12-08T00:10:00Z' }, { title: 'Q2', timestamp: '2026-12-08T00:15:00Z' }] } });
+    }
+    // Q2 was merged and later un-merged (no longer a redirect), so only Q1 and Q3 come back.
+    return Response.json({ query: { redirects: [{ from: 'Q1', to: 'Q100' }, { from: 'Q3', to: 'Q300' }] } });
+  };
+  const wd = new Wikidata({ userAgent: 'MUSE-tests/0.0', fetch });
+  const { events, latest } = await wd.merges('2026-12-08T00:00:00Z');
+  assert.deepEqual(events.map((e) => e.kind === 'redirected' && [e.value, e.redirectTo]), [['Q1', 'Q100'], ['Q3', 'Q300']]);
+  assert.equal(latest, '2026-12-08T00:21:00Z');
+  assert.equal(seen[0]!.get('rcstart'), '2026-12-08T00:00:00Z');
+  assert.equal(seen.at(-1)!.get('titles'), 'Q1|Q2|Q3', 'non-item pages are ignored');
+});

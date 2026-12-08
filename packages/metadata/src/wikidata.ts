@@ -168,4 +168,38 @@ export class Wikidata {
         : undefined;
     return { id: target, label: e.labels?.[language]?.value ?? null, description: e.descriptions?.[language]?.value ?? null, redirect };
   }
+
+  /**
+   * Items merged since an ISO time: recent changes that left a redirect behind, resolved to where they point now.
+   * Returns the redirects and the newest change time seen (the next `since`).
+   */
+  async merges(since: string, opts: { maxPages?: number } = {}): Promise<{ events: ChangeEvent[]; latest: string }> {
+    const changed = new Map<string, string>();
+    let latest = since;
+    let next: string | undefined;
+    for (let page = 0; page < (opts.maxPages ?? 10); page++) {
+      const q = new URLSearchParams({
+        action: 'query', list: 'recentchanges', rcnamespace: '0', rcshow: 'redirect', rctype: 'edit', rcprop: 'title|timestamp',
+        rcdir: 'newer', rcstart: since, rclimit: '500', format: 'json', ...(next ? { rccontinue: next } : {}),
+      });
+      const res = await requestJson<{ query?: { recentchanges: { title: string; timestamp: string }[] }; continue?: { rccontinue: string } }>(
+        this.#fetch, `${this.#api}?${q}`, { headers: { 'user-agent': this.#userAgent } });
+      for (const c of res.query?.recentchanges ?? []) {
+        if (QID.test(c.title)) changed.set(c.title, c.timestamp);
+        if (c.timestamp > latest) latest = c.timestamp;
+      }
+      next = res.continue?.rccontinue;
+      if (!next) break;
+    }
+    const events: ChangeEvent[] = [];
+    const titles = [...changed.keys()];
+    for (let i = 0; i < titles.length; i += 50) {
+      const q = new URLSearchParams({ action: 'query', titles: titles.slice(i, i + 50).join('|'), redirects: '1', format: 'json' });
+      const res = await requestJson<{ query?: { redirects?: { from: string; to: string }[] } }>(this.#fetch, `${this.#api}?${q}`, { headers: { 'user-agent': this.#userAgent } });
+      for (const r of res.query?.redirects ?? []) {
+        if (QID.test(r.to) && r.to !== r.from) events.push({ kind: 'redirected', provider: 'wikidata', namespace: 'item', value: r.from, redirectTo: r.to, at: Math.floor(Date.parse(changed.get(r.from)!) / 1000) });
+      }
+    }
+    return { events, latest };
+  }
 }
