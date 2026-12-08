@@ -111,7 +111,8 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     let sectionState: Record<string, number> = {};
     if (row.kind === 'plex') {
       const seen = (await getSetting<Record<string, number>>(db, `media.sections:${row.id}`)) ?? {};
-      items.push(...await withPlex(db, row, opts.fetch, async (plex) => {
+      // Not push(...got): a big library has more episodes than a call can take arguments.
+      for (const it of await withPlex(db, row, opts.fetch, async (plex) => {
         const got: SyncItem[] = [];
         synced.length = 0;
         sectionState = {};
@@ -127,7 +128,7 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
           }
         }
         return got;
-      }));
+      })) items.push(it);
     } else {
       const jf = connect(row, opts.fetch) as JellyfinServer;
       synced.push('all');
