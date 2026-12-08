@@ -11,7 +11,7 @@ import { AddFromServers } from './settings.tsx';
 import { Watchers, WatchHistory } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
-import { ListCardsShelf, ListShelf, useFeaturedLists } from './lists.tsx';
+import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
 import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
 
@@ -81,6 +81,8 @@ export function Home() {
         )}
         {admin && <AttentionBanner />}
         <WatchlistShelf />
+        <SubscriptionShelves skip={ON_HOME} />
+        <TraktShelves />
         {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
           : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {c.popular.length > 0 && <Shelf title="Popular on MUSE this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}

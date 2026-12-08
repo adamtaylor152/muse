@@ -6,11 +6,12 @@ import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
 import { Face } from './history.tsx';
 import { QualityTargets } from './quality.tsx';
+import { MODES, type Subscription } from './lists.tsx';
 
 const SECTIONS = [
   ['folders', 'Library folders'], ['servers', 'Plex and Jellyfin'], ['indexers', 'Indexers'], ['clients', 'Download clients'],
   ['quality', 'Quality'], ['files', 'Naming and files'], ['notifications', 'Notifications'], ['people', 'People'],
-  ['signin', 'Sign-in'], ['cleanup', 'Clean-up and backup'], ['import', 'Move from Sonarr, Radarr, Lidarr or Seerr'], ['account', 'Your account'],
+  ['signin', 'Sign-in'], ['cleanup', 'Clean-up and backup'], ['import', 'Move from Sonarr, Radarr, Lidarr or Seerr'], ['lists', 'Lists'], ['account', 'Your account'],
 ] as const;
 type SectionId = (typeof SECTIONS)[number][0];
 
@@ -26,7 +27,7 @@ export function Settings() {
     setSection(s);
     history.replaceState(null, '', `#/settings?s=${s}`);
   };
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, import: Import, account: Account }[section];
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings">
       <h1 className="page-title">Settings</h1>
@@ -944,6 +945,86 @@ function WatchlistSync() {
     </div>
   );
 }
+/** Trakt for this person: sign in with a code on trakt.tv (MUSE's aggregator holds the app secret, not this server). */
+function TraktConnect() {
+  const { data, reload } = useApi<{ available: boolean; connected: boolean; username: string | null; expired: boolean }>('/me/trakt');
+  const [code, setCode] = useState<{ userCode: string; verificationUrl: string; interval: number }>();
+  useEffect(() => {
+    if (!code) return;
+    const t = setInterval(() => void api<{ state: string; username?: string }>('/me/trakt/device/poll', { method: 'POST' }).then((r) => {
+      if (r.state === 'pending' || r.state === 'slow_down') return;
+      setCode(undefined);
+      if (r.state === 'connected') { toast(`Trakt connected as ${r.username}`); reload(); } else toast(r.state === 'denied' ? 'Trakt sign-in was turned down' : 'The Trakt code ran out: try again');
+    }, (e: Error) => { setCode(undefined); toast(e.message); }), Math.max(code.interval, 5) * 1000);
+    return () => clearInterval(t);
+  }, [code, reload]);
+  if (!data?.available) return null;
+  const start = () => api<{ userCode: string; verificationUrl: string; interval: number }>('/me/trakt/device', { method: 'POST' }).then(setCode, (e: Error) => toast(e.message));
+  return (
+    <div className="form">
+      <h3>Trakt</h3>
+      {data.connected && !data.expired ? (
+        <>
+          <p className="muted">Connected as {data.username}. Your Trakt lists and recommendations show under Lists and on Home, and your watchlist is kept in step with Trakt, both ways.</p>
+          <div className="toolbar"><button className="pill pill-glass" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button></div>
+        </>
+      ) : code ? (
+        <p className="callout">Go to <a href={code.verificationUrl} target="_blank" rel="noreferrer">{code.verificationUrl.replace(/^https?:\/\//, '')}</a> and enter <code className="copy">{code.userCode}</code>. This page notices when you’re done.</p>
+      ) : (
+        <>
+          <p className="muted">{data.expired ? 'Trakt signed you out: connect again to keep your lists and watchlist in step.' : 'Connect Trakt to browse and subscribe to your own lists, see what Trakt recommends, and keep your watchlist in step.'}</p>
+          <div className="toolbar"><button className="pill pill-glass" onClick={() => void start()}>Connect Trakt</button></div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------- Lists ----------
+function ListSettings() {
+  const me = useMe();
+  const admin = !me || me.roles.includes('admin');
+  const { data: subs, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
+  const { data: excluded, reload: reloadEx } = useApi<{ type: 'movie' | 'tv'; tmdbId: number; title: string; reason: string | null; createdAt: string }[]>('/lists/exclusions');
+  const run = (fn: () => Promise<unknown>, then: () => void) => fn().then(then, (e: Error) => toast(e.message));
+  const result = (r: Subscription['result']) => !r ? 'Not checked yet' : r.error ? `Couldn’t check: ${r.error}`
+    : (['added', 'requested', 'watchlisted', 'refused', 'left'] as const).filter((k) => Number(r[k])).map((k) => `${r[k]} ${{ added: 'added', requested: 'asked for', watchlisted: 'put on watchlist', refused: 'not allowed', left: 'left the list' }[k]}`).join(', ') || 'Nothing new';
+  return (
+    <>
+      <Panel title="Your subscriptions" lede="Lists you follow. MUSE checks each one every few hours. Subscribe from a list’s page.">
+        {!me ? <p className="empty">Create an account to subscribe to lists.</p>
+          : !subs ? <p className="empty">Loading…</p>
+          : !subs.length ? <p className="empty">No subscriptions yet. Open a list under <a href="#/lists">Lists</a> and choose Subscribe.</p>
+          : (
+            <ul className="rows">
+              {subs.map((s) => (
+                <li key={s.id} className="row">
+                  <div><a href={`#/lists/${s.listId}`}>{s.title}</a><small className="muted"> {MODES[s.mode]}{s.syncedAt ? ` · last checked ${new Date(s.syncedAt).toLocaleString()}: ${result(s.result)}` : ''}</small></div>
+                  <div className="toolbar">
+                    {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
+                    <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+      </Panel>
+      <Panel title="Excluded titles" lede="Titles removed from the library after a list added them. No list adds them again.">
+        {!excluded ? <p className="empty">Loading…</p> : !excluded.length ? <p className="empty">Nothing excluded.</p> : (
+          <ul className="rows">
+            {excluded.map((x) => (
+              <li key={`${x.type}-${x.tmdbId}`} className="row">
+                <div>{x.title}<small className="muted"> {x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small></div>
+                {admin && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Panel>
+    </>
+  );
+}
+
 // ---------- Account ----------
 function Logins() {
   const { data, reload } = useApi<{ plex: boolean; password: boolean }>('/me/logins');
@@ -989,6 +1070,7 @@ function Account() {
       <BrowserPush />
       <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
       {me && <WatchlistSync />}
+      {me && <TraktConnect />}
       {me && <Logins />}
       {me && <Sharing />}
       {me && (

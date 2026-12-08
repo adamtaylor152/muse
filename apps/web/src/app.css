@@ -896,3 +896,15 @@ span.row-poster { display: block; }
 .lists-search input { flex: 1; max-width: 520px; }
 .list-section { display: grid; gap: 14px; }
 .list-section h2 { font-size: 22px; font-weight: 700; }
+.subscribe { display: grid; gap: 16px; max-width: 1000px; }
+.subscribe-modes { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
+.subscribe-modes legend { font-weight: 600; margin-bottom: 6px; }
+.subscribe-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.subscribe-filters label:not(.switch) { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; }
+.subscribe-filters input[type='number'], .subscribe-filters select { height: 36px; padding: 0 12px; border-radius: 999px; border: 0; background: var(--glass); color: var(--text); font: inherit; }
+.subscribe-filters input[type='number'] { width: 84px; }
+.subscribe-preview p { margin: 0 0 12px; }
+.subscribe-sample { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; }
+.subscribe-sample .card { width: 110px; flex-shrink: 0; }
+.subscribe-bar { align-items: center; }
+.row > div:first-child { flex: 1; min-width: 0; }
