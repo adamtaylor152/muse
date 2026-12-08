@@ -91,8 +91,10 @@ const handlers = coreHandlers(db, tmdb);
 const owner = process.env.MUSE_DEV_USERNAME ?? 'owner';
 await db.query(`insert into app_user (username, password_hash, roles) values ($1, $2, '{admin}')`, [owner, await hashPassword(process.env.MUSE_DEV_PASSWORD ?? 'preview')]);
 const people = new Map<string, string>();
+// The made-up people keep their own accounts even if the owner signs in with one of their names.
+const nm = (who: string) => (who === owner ? `${who}-demo` : who);
 for (const who of ['sam', 'jordan']) {
-  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [who]);
+  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [nm(who)]);
   people.set(who, u!.id);
 }
 
@@ -190,16 +192,16 @@ const rnd = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
 const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)]!;
 const face = (bg: string) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="${bg}"/><circle cx="32" cy="25" r="11" fill="#fff" fill-opacity=".92"/><path d="M11 64c1-14 10-21 21-21s20 7 21 21z" fill="#fff" fill-opacity=".92"/></svg>`)}`;
 for (const who of ['riley', 'alex']) {
-  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [who]);
+  const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [nm(who)]);
   people.set(who, u!.id);
 }
 // How much each person watches, and what: tv (shows in the library), movie, or other (titles on Plex that MUSE doesn't manage).
 const WATCH = [
   { name: owner, account: '9001', color: '#3d7be0', often: 0.55, likes: { tv: 4, movie: 3, other: 3 } },
-  { name: 'sam', account: '9002', color: '#d9534f', often: 0.45, likes: { tv: 2, movie: 5, other: 3 } },
-  { name: 'jordan', account: '9003', color: '#2e9e6b', often: 0.35, likes: { tv: 6, movie: 1, other: 3 } },
-  { name: 'riley', account: '9004', color: '#9b59b6', often: 0.25, likes: { tv: 3, movie: 3, other: 4 } },
-  { name: 'alex', account: '9005', color: '#e08a1e', often: 0.15, likes: { tv: 2, movie: 2, other: 6 } },
+  { name: nm('sam'), account: '9002', color: '#d9534f', often: 0.45, likes: { tv: 2, movie: 5, other: 3 } },
+  { name: nm('jordan'), account: '9003', color: '#2e9e6b', often: 0.35, likes: { tv: 6, movie: 1, other: 3 } },
+  { name: nm('riley'), account: '9004', color: '#9b59b6', often: 0.25, likes: { tv: 3, movie: 3, other: 4 } },
+  { name: nm('alex'), account: '9005', color: '#e08a1e', often: 0.15, likes: { tv: 2, movie: 2, other: 6 } },
 ];
 for (const p of WATCH) {
   await db.query(`update app_user set plex_id = $2, avatar = $3, share_activity = true where username = $1`, [p.name, p.account, face(p.color)]);
@@ -244,6 +246,7 @@ function sit(p: (typeof WATCH)[number], it: Item, daysAgo: number, hour: number,
   const dur = it.minutes * 60_000;
   const pos = Math.round(dur * Math.min(share, 1));
   if (start.getTime() + pos > Date.now()) return;
+  if (start.getTime() < Date.now() - it.since * DAY) return; // not before the file arrived (the day check above ignores the hour)
   const decision = rnd() < 0.7 ? 'direct play' : rnd() < 0.5 ? 'direct stream' : 'transcode';
   const base = { server_id: plex!.id, session: `preview-${n++}`, item_key: it.key, account: p.account, account_name: p.name, media_type: it.show ? 'episode' : 'movie',
     title: it.title, show_title: it.show ?? null, season: it.season ?? null, episode: it.episode ?? null, work_id: it.workId ?? null, unit_id: it.unitId ?? null,
@@ -278,7 +281,7 @@ for (let day = 364; day >= 3; day--) { // the last two days hold the part-watche
   }
 }
 // Part-watched lately, by people who haven't seen it before, so titles show someone in the middle of them.
-const byName = (name: string) => WATCH.find((p) => p.name === name)!;
+const byName = (name: string) => WATCH.find((p) => p.name === nm(name))!;
 const firstTime = (p: (typeof WATCH)[number], it: Item) => events.splice(0, events.length, ...events.filter((e) => !(e.account === p.account && e.item_key === it.key)));
 const movie = (tmdbId: number) => movies.find((m) => m.key === `m${tmdbId}`);
 if (movie(693134)) { firstTime(WATCH[0]!, movie(693134)!); sit(WATCH[0]!, movie(693134)!, 1, 20.5, 0.45); }

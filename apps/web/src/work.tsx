@@ -324,8 +324,8 @@ function FileFacts({ f }: { f: FileRow }) {
 
 /** A download under way for an episode: an arrow, how it's going (the same words as the queue), and a thin bar once it has started. */
 function DownloadState({ q }: { q: QueueRow }) {
-  const pct = Math.round(q.progress * 100);
-  const started = pct > 0 && pct < 100 && q.status !== 'importing';
+  const pct = Math.min(99, Math.round(q.progress * 100)); // 99.9% isn't done: still downloading
+  const started = q.progress > 0 && q.progress < 1 && q.status !== 'importing';
   const label = q.status === 'importing' ? 'Importing'
     : q.state === 'completed' || q.state === 'seeding' ? 'Ready to import'
     : q.state === 'stalled' ? (started ? `Stalled at ${pct}%` : 'Stalled')
