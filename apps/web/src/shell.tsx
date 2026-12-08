@@ -1,4 +1,4 @@
-import { Link, Outlet, useNavigate } from '@tanstack/react-router';
+import { Link, Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -12,10 +12,41 @@ const TABS = [
   { path: '/tv', label: 'TV' },
   { path: '/music', label: 'Music' },
   { path: '/watchlist', label: 'Watchlist' },
+];
+/** The More menu. */
+const MORE = [
   { path: '/lists', label: 'Lists' },
   { path: '/requests', label: 'Requests' },
   { path: '/stats', label: 'Stats' },
-] as const;
+  { path: '/calendar', label: 'Calendar' },
+  { path: '/history', label: 'History' },
+];
+/** Admin pages, shown as one Activity area with tabs. Everyone can open Downloads. */
+const ACTIVITY = [
+  { path: '/downloads', label: 'Downloads' },
+  { path: '/wanted', label: 'Wanted' },
+  { path: '/attention', label: 'Needs attention' },
+  { path: '/blocklist', label: 'Blocklist' },
+  { path: '/import-files', label: 'Import files' },
+  { path: '/activity', label: 'Log' },
+];
+/** A phone's bottom bar fits this many tabs; the rest join the More menu there. */
+const PHONE_TABS = 3;
+
+/** Wraps the Activity pages: admins get tabs between them. */
+export function ActivityHub() {
+  const admin = canDo(useMe(), 'admin');
+  return (
+    <>
+      {admin && (
+        <nav aria-label="Activity" className="chips subtabs">
+          {ACTIVITY.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
+        </nav>
+      )}
+      <Outlet />
+    </>
+  );
+}
 
 const SOURCES = [
   ['TMDB', 'https://www.themoviedb.org', 'Films and TV: details, artwork, discovery and recommendations.', 'This product uses the TMDB API but is not endorsed or certified by TMDB.'],
@@ -52,6 +83,10 @@ export function Shell() {
   const problems = attention?.length ?? 0;
   const [open, setOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const more = useRef<HTMLDetailsElement>(null);
+  const path = useLocation({ select: (l) => l.pathname });
+  const closeMore = () => more.current?.removeAttribute('open');
+  useEffect(closeMore, [path]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -59,12 +94,16 @@ export function Shell() {
         e.preventDefault();
         setOpen(true);
       }
+      if (e.key === 'Escape') closeMore();
     };
+    const onClick = (e: MouseEvent) => { if (!more.current?.contains(e.target as Node)) closeMore(); };
     const onScroll = () => setScrolled(window.scrollY > 24);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('click', onClick);
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('click', onClick);
       window.removeEventListener('scroll', onScroll);
     };
   }, []);
@@ -80,11 +119,20 @@ export function Shell() {
               {t.label}
             </Link>
           ))}
+          <button className="tab-search" onClick={() => setOpen(true)}>Search</button>
+          <details className="more" ref={more}>
+            <summary className={MORE.some((m) => path.startsWith(m.path)) ? 'on' : undefined}>More</summary>
+            <div className="more-menu" onClick={closeMore}>
+              {TABS.slice(PHONE_TABS).map((t) => <Link key={t.path} to={t.path} className="phone-only" activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
+              {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
+              {!admin && <Link to="/downloads" activeProps={{ 'aria-current': 'page' }}>Downloads</Link>}
+            </div>
+          </details>
         </nav>
         <div className="nav-right">
-          <button className="icon-btn" onClick={() => setOpen(true)} aria-label="Search (⌘K)"><Icon.search /></button>
+          <button className="icon-btn nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)"><Icon.search /></button>
           {admin && (
-            <Link to="/attention" className="icon-btn" aria-label={`Needs attention, ${problems} items`}>
+            <Link to={problems ? '/attention' : '/downloads'} className="icon-btn" aria-label={`Activity, ${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>
               <Icon.bell />
               {problems > 0 && <span className="dot" aria-hidden="true">{problems}</span>}
             </Link>
@@ -101,18 +149,6 @@ export function Shell() {
           <a href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a>, <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>,{' '}
           <a href="https://musicbrainz.org" target="_blank" rel="noreferrer">MusicBrainz</a> and <Link to="/credits">others</Link>. This product uses the TMDB API but is not endorsed or certified by TMDB.
         </p>
-        <nav aria-label="More">
-          <Link to="/calendar">Calendar</Link>
-          <Link to="/downloads">Downloads</Link>
-          <Link to="/history">History</Link>
-          {admin && <Link to="/wanted">Wanted</Link>}
-          {admin && <Link to="/import-files">Import files</Link>}
-          {admin && <Link to="/blocklist">Blocklist</Link>}
-          {admin && <Link to="/activity">Activity</Link>}
-          {admin && <Link to="/attention">Needs attention</Link>}
-          <Link to="/settings">Settings</Link>
-          <Link to="/credits">Credits</Link>
-        </nav>
       </footer>
       <Spotlight open={open} onClose={() => setOpen(false)} />
       <Toaster />
@@ -134,6 +170,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const catalog = useCatalog();
   const lib = useLibrary();
+  const admin = canDo(useMe(), 'admin');
   const navigate = useNavigate();
   const [q, setQ] = useState('');
   const [remote, setRemote] = useState<Item[]>([]);
@@ -183,10 +220,14 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const local = needle ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()] : [];
   const hits = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))].slice(0, 8);
 
-  const go = (item: Item | undefined) => {
-    if (!item) return;
+  // Pages by name come first, so every screen is a few keys away.
+  const pages = needle ? [...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }].filter((p) => p.label.toLowerCase().includes(needle)).slice(0, 3) : [];
+  const rows: (Item | (typeof pages)[number])[] = [...pages, ...hits];
+
+  const go = (row: (typeof rows)[number] | undefined) => {
+    if (!row) return;
     onClose();
-    void navigate(detailLink(item));
+    void navigate('path' in row ? { to: row.path } : detailLink(row));
   };
 
   return (
@@ -198,18 +239,23 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
           value={q}
           placeholder="Movies, shows and music"
           aria-controls="spotlight-results"
-          aria-activedescendant={hits[active] ? `hit-${active}` : undefined}
+          aria-activedescendant={rows[active] ? `hit-${active}` : undefined}
           onChange={(e) => { setQ(e.target.value); setActive(0); }}
           onKeyDown={(e) => {
-            if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(a + 1, hits.length - 1)); }
+            if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(a + 1, rows.length - 1)); }
             if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
-            if (e.key === 'Enter') go(hits[active]);
+            if (e.key === 'Enter') go(rows[active]);
           }}
         />
       </div>
       {needle && (
         <ul id="spotlight-results" role="listbox">
-          {hits.map((h, i) => (
+          {rows.map((h, i) => 'path' in h ? (
+            <li key={h.path} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
+              <span className="thumb page-hit" aria-hidden="true"><Icon.right /></span>
+              <span className="hit-text"><span>{h.label}</span><small>Page</small></span>
+            </li>
+          ) : (
             <li key={h.id} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
               <Art item={h} kind="poster" className="thumb" />
               <span className="hit-text">
@@ -219,7 +265,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
               <small className={`hit-status s-${statusOf(h, lib)}`}>{STATUS_LABEL[statusOf(h, lib)]}</small>
             </li>
           ))}
-          {!hits.length && <li className="spotlight-empty">No matches for “{q}”. Try the original title.</li>}
+          {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try the original title.</li>}
         </ul>
       )}
     </dialog>
