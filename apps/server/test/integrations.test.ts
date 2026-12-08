@@ -27,6 +27,7 @@ const plan: ImportPlan = {
   users: [{ sourceId: 5, displayName: 'Sam', email: 'sam@example.test', plexId: 42, roles: ['request', 'auto_approve'], permissions: 0 }],
   requests: [{ sourceId: 9, kind: 'movie', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '550' }], status: 'pending', is4k: false, requestedBy: 5 }],
   issues: [], warnings: [],
+  watchlist: [{ user: 5, kind: 'movie', title: 'Fight Club', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '550' }] }],
 };
 
 test('integration settings map from *arr shapes', () => {
@@ -40,6 +41,8 @@ test('applying an import is idempotent and keeps seasons, files, secrets status,
   assert.equal(first.indexers, 1, 'unsupported implementation skipped');
   const again = await applyPlan(db, structuredClone(plan));
   assert.deepEqual(again.works, { created: 0, matched: 1 });
+  assert.deepEqual([first.watchlist, again.watchlist], [1, 0], 'Seerr watchlist imported once');
+  assert.deepEqual((await db.query(`select title, source from watchlist_item`)).rows, [{ title: 'Fight Club', source: 'seerr' }]);
   assert.equal(again.indexers + again.downloadClients, 0);
 
   const { rows: [w] } = await db.query(`select w.path, w.metadata->'importedMonitoring' as m, r.path as root from work w join root_folder r on r.id = w.root_folder_id where w.kind = 'series'`);

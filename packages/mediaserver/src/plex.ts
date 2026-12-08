@@ -485,6 +485,22 @@ export async function plexWatchlist(token: string, o: TokenOpts & { pageSize?: n
   }
 }
 
+/** Plex's key for a title by its TMDB ID (Plex's discover provider), for adding it to a watchlist. Undefined when Plex doesn't know it. */
+export async function plexMatch(token: string, type: 'movie' | 'tv', tmdbId: number, o: TokenOpts = {}): Promise<string | undefined> {
+  const body = await requestJson<{ MediaContainer?: { Metadata?: { ratingKey?: string }[] } }>(
+    o.fetch ?? fetch, `${DISCOVER}/library/metadata/matches?type=${type === 'movie' ? 1 : 2}&guid=tmdb://${tmdbId}`,
+    { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) },
+  );
+  return body?.MediaContainer?.Metadata?.[0]?.ratingKey ?? undefined;
+}
+
+/** Add to / take off the token owner's Plex watchlist. */
+export async function plexWatchlistSet(token: string, ratingKey: string, on: boolean, o: TokenOpts = {}): Promise<void> {
+  await requestJson(o.fetch ?? fetch, `${DISCOVER}/actions/${on ? 'addToWatchlist' : 'removeFromWatchlist'}?ratingKey=${encodeURIComponent(ratingKey)}`, {
+    method: 'PUT', headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+  });
+}
+
 // --- Webhooks --------------------------------------------------------------
 
 export interface MediaServerEvent {

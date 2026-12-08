@@ -13,6 +13,7 @@ import { Settings } from './settings.tsx';
 import { SeasonPage, WorkPage } from './work.tsx';
 import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
 import { Credits, Shell } from './shell.tsx';
+import { WatchlistPage } from './watchlist.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
 
@@ -30,6 +31,7 @@ const routeTree = root.addChildren([
   page('/work/$id/season/$season', SeasonPage),
   page('/attention', Attention),
   page('/requests', Requests),
+  page('/watchlist', WatchlistPage),
   page('/calendar', Calendar),
   page('/downloads', Queue),
   page('/wanted', Wanted),
