@@ -824,7 +824,7 @@ function Backup() {
 
 // ---------- Account ----------
 function WatchlistSync() {
-  const { data, setData } = useApi<{ available: boolean; enabled: boolean }>('/me/watchlist');
+  const { data, setData } = useApi<{ available: boolean; plex: boolean; enabled: boolean }>('/me/watchlist');
   if (!data) return null;
   const toggle = async (enabled: boolean) => {
     setData({ ...data, enabled });
@@ -832,8 +832,8 @@ function WatchlistSync() {
   };
   return (
     <div className="setting-line">
-      <label className="switch"><input type="checkbox" checked={data.enabled} disabled={!data.available} onChange={(e) => toggle(e.target.checked)} /> <span>Ask for what I add to my Plex watchlist</span></label>
-      <small className="muted">{data.available ? 'Checked every 30 minutes. Each title is asked for once, with your usual approval and limits.' : 'Sign in with Plex once to turn this on.'}</small>
+      <label className="switch"><input type="checkbox" checked={data.enabled} disabled={!data.available} onChange={(e) => toggle(e.target.checked)} /> <span>Ask for what I add to my watchlist</span></label>
+      <small className="muted">Each title is asked for once, with your usual approval and limits.{data.plex ? ' Your watchlist is kept in step with your Plex watchlist, both ways.' : ' Sign in with Plex once to keep it in step with your Plex watchlist.'}</small>
     </div>
   );
 }
