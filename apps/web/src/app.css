@@ -153,6 +153,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .card:focus-visible { outline: none; }
 .card:focus-visible .card-frame { outline: 3px solid #fff; outline-offset: 3px; }
 .poster-card { width: clamp(140px, 12vw, 200px); }
+.person-card { width: clamp(110px, 9vw, 150px); }
+.person-card .card-frame { aspect-ratio: 2 / 3; }
+.person-card .card-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.person-initials { display: grid; place-items: center; width: 100%; height: 100%; font-size: 28px; font-weight: 600; color: var(--muted); }
+.title-shelves { margin-top: 0; padding-top: 24px; }
 .poster-card .card-frame { aspect-ratio: 2 / 3; }
 .poster-card.square .card-frame { aspect-ratio: 1; }
 .card-title { margin-top: 6px; font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

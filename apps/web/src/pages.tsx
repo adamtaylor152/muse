@@ -308,8 +308,28 @@ function LibraryTable({ entries, sort, dir, onSort }: { entries: Entry[]; sort: 
 }
 
 // ---------- Title page (Seerr-style) ----------
+function PersonCard({ person: p }: { person: CastMember }) {
+  const role = p.character ?? p.roles?.map((r) => r.character).filter(Boolean).slice(0, 2).join(', ');
+  return (
+    <div className="card person-card">
+      <div className="card-frame">
+        {p.profile_path
+          ? <img className="art" src={`https://image.tmdb.org/t/p/w185${p.profile_path}`} alt="" loading="lazy" decoding="async" />
+          : <div className="art person-initials" aria-hidden="true">{p.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join('')}</div>}
+      </div>
+      <span className="card-title">{p.name}</span>
+      {role && <span className="card-sub" title={role}>{role}</span>}
+    </div>
+  );
+}
+
 type Season = { season_number: number; name: string; episode_count: number; air_date: string | null };
-type Details = { runtime?: number; genres?: { name: string }[]; tagline?: string; seasons?: Season[]; number_of_seasons?: number; status?: string };
+type CastMember = { id: number; name: string; profile_path: string | null; character?: string; roles?: { character: string }[] };
+type Details = {
+  runtime?: number; genres?: { name: string }[]; tagline?: string; seasons?: Season[]; number_of_seasons?: number; status?: string;
+  credits?: { cast: CastMember[] }; aggregate_credits?: { cast: CastMember[] }; // movies / TV (every season's cast)
+  recommendations?: { results: Parameters<typeof fromTmdb>[0][] }; similar?: { results: Parameters<typeof fromTmdb>[0][] };
+};
 
 export function Title() {
   const me = useMe();
@@ -325,7 +345,8 @@ export function Title() {
   useEffect(() => {
     setDetails(undefined);
     if (!c?.live || !/^\d+$/.test(tmdbId ?? '')) return;
-    tmdb<NonNullable<typeof details>>(`/${type}/${tmdbId}`).then(setDetails).catch(() => undefined);
+    // One call: details plus cast and related titles.
+    tmdb<NonNullable<typeof details>>(`/${type}/${tmdbId}?append_to_response=${type === 'tv' ? 'aggregate_credits' : 'credits'},recommendations,similar`).then(setDetails).catch(() => undefined);
   }, [type, tmdbId, c?.live]);
 
   if (!c || (!item && c.live && !details)) return <div className="hero hero-loading" aria-busy="true" />;
@@ -344,6 +365,9 @@ export function Title() {
   const genres = details?.genres?.map((g) => g.name).slice(0, 2).join(', ');
   const runtime = details?.runtime ? `${Math.floor(details.runtime / 60)} hr ${details.runtime % 60} min` : details?.number_of_seasons ? `${details.number_of_seasons} seasons` : undefined;
   const seasons = entry ? [] : (details?.seasons ?? []).filter((s) => s.season_number > 0);
+  const cast = (details?.aggregate_credits ?? details?.credits)?.cast.slice(0, 20) ?? [];
+  const related = (details?.recommendations?.results.length ? details.recommendations.results : details?.similar?.results ?? [])
+    .map((r) => fromTmdb(r, (r.media_type as 'movie' | 'tv' | undefined) ?? type)).slice(0, 20);
 
   return (
     <article className="title-page">
@@ -379,6 +403,12 @@ export function Title() {
         </section>
       )}
       {entry && <div className="title-library"><WorkPanel workId={entry.id} /></div>}
+      {(cast.length > 0 || related.length > 0) && (
+        <div className="shelves title-shelves">
+          {cast.length > 0 && <Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf>}
+          {related.length > 0 && <Shelf title="More like this">{related.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+        </div>
+      )}
     </article>
   );
 }
