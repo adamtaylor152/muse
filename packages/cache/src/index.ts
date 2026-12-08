@@ -142,11 +142,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     return token ?? Promise.resolve(undefined);
   };
   /** The aggregator's answer, or undefined when it's away (unreachable, an impostor, an error, refusing us): the caller goes direct. */
-  const ask = async (url: string): Promise<Response | undefined> => {
+  const ask = async (url: string, body?: object): Promise<Response | undefined> => {
     if (Date.now() < downUntil) return undefined;
     try {
       const t = await currentToken();
-      const res = await f(url, { signal: timeout(), headers: t ? { authorization: `Bearer ${t}` } : undefined });
+      const headers: Record<string, string> = { ...(t ? { authorization: `Bearer ${t}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) };
+      const res = await f(url, { signal: timeout(), headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       if (res.headers.has(AGGREGATOR_HEADER)) {
         if (res.status === 401 && store) {
           // The aggregator no longer knows this token (its secret changed): drop it and register again.
@@ -165,8 +166,9 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     return undefined;
   };
   return {
-    async json<T>(path: string): Promise<T> {
-      const res = await ask(`${root}${path}`);
+    /** A GET, or with `body` a POST of it as JSON. Throws (with a statusCode) when the aggregator is away or answers an error. */
+    async json<T>(path: string, body?: object): Promise<T> {
+      const res = await ask(`${root}${path}`, body);
       if (!res) throw Object.assign(new Error('The MUSE aggregator is unavailable'), { statusCode: 502 });
       if (!res.ok) throw Object.assign(new Error(res.status === 404 ? 'Not found on TMDB' : `Aggregator answered ${res.status}`), { statusCode: res.status === 404 ? 404 : 502 });
       return (await res.json()) as T;
@@ -219,6 +221,7 @@ export const PROVIDER_RATES: Record<string, number> = {
   'coverartarchive.org': 5,
   'api.tvmaze.com': 2,
   'query.wikidata.org': 1,
+  'api.trakt.tv': 3,
 };
 
 export { assembleTitle, normTitle, sameTitle, type ImdbTitle, type Match, type Resolve, type Sources } from './title.ts';

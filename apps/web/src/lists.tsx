@@ -1,0 +1,228 @@
+// Lists: MUSE's own charts (top rated, trending, coming soon…) and copies of public Trakt and TMDB lists, all served by
+// the MUSE aggregator. Shelves on Home, a page to browse and search them, and a page for each list.
+import { Link, useNavigate, useParams } from '@tanstack/react-router';
+import { useEffect, useState, type CSSProperties, type FormEvent } from 'react';
+import { ago, api, useApi } from './api.ts';
+import { useMe } from './auth.tsx';
+import { fromTmdb, hue, tmdbImg, type Item, type TmdbResult } from './data.ts';
+import { statusOf, toast, useLibrary } from './library.ts';
+import { PosterCard, Shelf } from './ui.tsx';
+
+type ListTitle = TmdbResult & { media_type: 'movie' | 'tv'; rank: number };
+export type ListSummary = { id: string; source: 'muse' | 'trakt' | 'tmdb'; title: string; description: string; url?: string | null; owner?: string | null; count?: number; items?: ListTitle[] };
+type Mode = 'shelf' | 'watchlist' | 'add';
+type Options = { types?: ('movie' | 'tv')[]; minRating?: number; yearFrom?: number; yearTo?: number; perSync?: number; onLeave?: 'keep' | 'unmonitor' };
+export type Subscription = { id: string; listId: string; title: string; mode: Mode; options: Options; syncedAt: string | null; acted: number; result: Record<string, number | string> | null; items?: ListTitle[] };
+type Preview = { total: number; matching: number; owned: number; excluded: number; onWatchlist: number; toAct: number; firstSync: number; perSync: number; sample: ListTitle[] };
+export const MODES: Record<Mode, string> = { shelf: 'Show it on Home', watchlist: 'Put new titles on my watchlist', add: 'Add new titles to the library' };
+type FullList = ListSummary & { items: ListTitle[]; builtAt: string };
+
+const SOURCE = { muse: 'MUSE', trakt: 'Trakt', tmdb: 'TMDB' } as const;
+export const listItems = (l: { items?: ListTitle[] }): Item[] => (l.items ?? []).map((t) => fromTmdb(t, t.media_type));
+
+/** The featured lists, our charts first (undefined while loading). */
+export function useFeaturedLists() {
+  return useApi<{ lists: ListSummary[] }>('/lists').data?.lists;
+}
+
+export function ListShelf({ list, title = list.title }: { list: ListSummary; title?: string }) {
+  if (!list.items?.length) return null;
+  return <Shelf title={title} more={{ to: `/lists/${list.id}`, label: 'See all' }}>{listItems(list).map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>;
+}
+
+/** A list as a card: four posters, its name, where it comes from and how many titles it has. */
+function ListCard({ list }: { list: ListSummary }) {
+  const art = (list.items ?? []).filter((t) => t.poster_path).slice(0, 4);
+  return (
+    <Link to="/lists/$id" params={{ id: list.id }} className="card list-card">
+      <div className="card-frame list-mosaic" style={{ '--hue': hue(list.title) } as CSSProperties}>
+        {art.map((t) => <img key={t.id} className="art" src={tmdbImg('w185', t.poster_path!)} alt="" loading="lazy" decoding="async" />)}
+      </div>
+      <span className="card-title">{list.title}</span>
+      <span className="card-sub">{SOURCE[list.source]}{list.owner ? ` · ${list.owner}` : ''}{list.count != null ? ` · ${list.count} titles` : ''}</span>
+    </Link>
+  );
+}
+
+export function ListCardsShelf({ title, lists }: { title: string; lists: ListSummary[] }) {
+  if (!lists.length) return null;
+  return <Shelf title={title} more={{ to: '/lists', label: 'All lists' }}>{lists.map((l) => <ListCard key={l.id} list={l} />)}</Shelf>;
+}
+
+function ListSection({ title, lists }: { title: string; lists: ListSummary[] }) {
+  if (!lists.length) return null;
+  return (
+    <section className="list-section" aria-label={title}>
+      <h2>{title}</h2>
+      <div className="grid list-grid">{lists.map((l) => <ListCard key={l.id} list={l} />)}</div>
+    </section>
+  );
+}
+
+export function ListsPage() {
+  const featured = useFeaturedLists();
+  const me = useMe();
+  const mine = useApi<{ lists: ListSummary[] }>(me ? '/me/trakt/lists' : null).data?.lists ?? [];
+  const navigate = useNavigate();
+  const [q, setQ] = useState('');
+  const [found, setFound] = useState<ListSummary[]>();
+  const [error, setError] = useState<string>();
+  const link = /^https?:\/\//i.test(q.trim());
+
+  // Typing searches (after a pause); a pasted link opens that list.
+  useEffect(() => {
+    setError(undefined);
+    if (link || q.trim().length < 2) return setFound(undefined);
+    const t = setTimeout(() => void api<{ lists: ListSummary[] }>(`/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => setFound(r.lists), () => setFound([])), 350);
+    return () => clearTimeout(t);
+  }, [q, link]);
+  const open = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!link) return;
+    try {
+      const { id } = await api<{ id: string }>(`/lists/resolve?url=${encodeURIComponent(q.trim())}`);
+      void navigate({ to: '/lists/$id', params: { id } });
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const charts = featured?.filter((l) => l.source === 'muse') ?? [];
+  const others = featured?.filter((l) => l.source !== 'muse') ?? [];
+  return (
+    <div className="page">
+      <h1 className="page-title">Lists</h1>
+      <p className="muted">Charts MUSE works out every few hours, and lists people keep on Trakt and TMDB. Search, or paste a link to a Trakt or TMDB list.</p>
+      <form className="filters lists-search" onSubmit={open}>
+        <input type="search" aria-label="Search lists or paste a link" placeholder="Search lists, or paste a Trakt or TMDB link" value={q} onChange={(e) => setQ(e.target.value)} />
+        {link && <button className="pill pill-glass">Open list</button>}
+      </form>
+      {error && <p className="empty" role="alert">{error}</p>}
+      {found ? (
+        found.length ? <div className="grid list-grid">{found.map((l) => <ListCard key={l.id} list={l} />)}</div> : <p className="empty">No lists match “{q.trim()}”.</p>
+      ) : !featured ? <p className="empty">Loading…</p>
+        : !featured.length ? <p className="empty">No lists yet. Lists come from the MUSE aggregator; they show up once this install can reach it.</p>
+        : (
+          <>
+            <ListSection title="Your Trakt" lists={mine} />
+            <ListSection title="MUSE charts" lists={charts} />
+            <ListSection title="Popular on Trakt" lists={others} />
+          </>
+        )}
+    </div>
+  );
+}
+
+export function ListPage() {
+  const { id } = useParams({ from: '/lists/$id' });
+  const { data: list, error } = useApi<FullList>(`/lists/${id}`);
+  const lib = useLibrary();
+  if (error) return <div className="page"><h1 className="page-title">List not found</h1><p className="empty">{error}</p></div>;
+  if (!list) return <div className="page" aria-busy="true"><p className="empty">Loading…</p></div>;
+  const items = listItems(list);
+  const owned = items.filter((i) => statusOf(i, lib) === 'available').length;
+  return (
+    <div className="page">
+      <h1 className="page-title">{list.title}</h1>
+      <p className="muted">
+        {list.source === 'muse' ? 'A MUSE chart' : <>From {list.url ? <a href={list.url} target="_blank" rel="noreferrer">{SOURCE[list.source]}</a> : SOURCE[list.source]}{list.owner ? `, kept by ${list.owner}` : ''}</>}
+        {' · '}{list.count} titles · {owned} in your library · updated {new Date(list.builtAt).toLocaleDateString()}
+      </p>
+      {list.description && <p className="list-description">{list.description}</p>}
+      <Subscribe list={list} />
+      <div className="grid">{items.map((i, n) => <PosterCard key={i.id} item={i} sub={`${n + 1}${i.year ? ` · ${i.year}` : ''}`} />)}</div>
+    </div>
+  );
+}
+
+/** Subscribing: what to do with the list's titles, filters, and a preview of what would happen before anything does. */
+function Subscribe({ list }: { list: FullList }) {
+  const me = useMe();
+  const { data: subs, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
+  const sub = subs?.find((s) => s.listId === list.id);
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<Mode>('add');
+  const [o, setO] = useState<Options>({});
+  const [pre, setPre] = useState<Preview>();
+  const opts = JSON.stringify(o);
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => void api<Preview>('/lists/subscriptions/preview', { json: { listId: list.id, mode, options: o } }).then(setPre, (e: Error) => toast(e.message)), 250);
+    return () => clearTimeout(t);
+  }, [open, mode, opts]);
+  if (!me || !subs) return null;
+
+  const start = () => { setMode(sub?.mode ?? 'add'); setO(sub?.options ?? {}); setOpen(true); };
+  const run = (fn: () => Promise<unknown>, done: string) => fn().then(() => { toast(done); setOpen(false); reload(); }, (e: Error) => toast(e.message));
+  const save = () => run(() => sub ? api(`/lists/subscriptions/${sub.id}`, { method: 'PATCH', json: { mode, options: o } }) : api('/lists/subscriptions', { json: { listId: list.id, mode, options: o } }), sub ? 'Subscription saved' : `Subscribed to ${list.title}`);
+  const num = (k: 'minRating' | 'yearFrom' | 'yearTo' | 'perSync') => (e: { target: { value: string } }) => setO({ ...o, [k]: e.target.value === '' ? undefined : Number(e.target.value) });
+  const types = o.types ?? ['movie', 'tv'];
+  const toggle = (t: 'movie' | 'tv', on: boolean) => { const next = on ? [...new Set([...types, t])] : types.filter((x) => x !== t); setO({ ...o, types: next.length === 2 ? undefined : next }); };
+  const verb = mode === 'watchlist' ? 'go on your watchlist' : 'be added or asked for';
+
+  if (!open) {
+    return (
+      <div className="toolbar subscribe-bar">
+        {sub ? <span className="muted">Subscribed: {MODES[sub.mode].toLowerCase()}{sub.syncedAt ? `, checked ${ago(sub.syncedAt)}` : ''}{sub.mode !== 'shelf' ? `, ${sub.acted} titles so far` : ''}.</span> : null}
+        <button className="pill pill-glass" onClick={start}>{sub ? 'Change subscription' : 'Subscribe'}</button>
+        {sub && sub.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${sub.id}/sync`, { method: 'POST' }), 'Checked the list')}>Check now</button>}
+        {sub && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${sub.id}`, { method: 'DELETE' }), 'Unsubscribed')}>Unsubscribe</button>}
+      </div>
+    );
+  }
+  return (
+    <section className="panel subscribe" aria-label="Subscribe">
+      <h2>{sub ? 'Change subscription' : `Subscribe to ${list.title}`}</h2>
+      <fieldset className="subscribe-modes">
+        <legend>What to do with it</legend>
+        {(Object.keys(MODES) as Mode[]).map((m) => <label key={m} className="switch"><input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} /> <span>{MODES[m]}</span></label>)}
+        {mode === 'add' && <small className="muted">Titles you can’t add yourself are asked for, with your usual approval and limits. Anything removed from the library after a list added it is never added again by a list.</small>}
+      </fieldset>
+      <div className="subscribe-filters">
+        <label className="switch"><input type="checkbox" checked={types.includes('movie')} onChange={(e) => toggle('movie', e.target.checked)} /> <span>Films</span></label>
+        <label className="switch"><input type="checkbox" checked={types.includes('tv')} onChange={(e) => toggle('tv', e.target.checked)} /> <span>Shows</span></label>
+        <label>Rated at least <input type="number" min={0} max={10} step={0.5} value={o.minRating ?? ''} onChange={num('minRating')} placeholder="any" /></label>
+        <label>From year <input type="number" min={1900} max={2100} value={o.yearFrom ?? ''} onChange={num('yearFrom')} placeholder="any" /></label>
+        <label>To year <input type="number" min={1900} max={2100} value={o.yearTo ?? ''} onChange={num('yearTo')} placeholder="any" /></label>
+        {mode !== 'shelf' && <label>At most each check <input type="number" min={1} max={200} value={o.perSync ?? ''} onChange={num('perSync')} placeholder="25" /></label>}
+        {mode === 'add' && (
+          <label>When a title leaves the list
+            <select value={o.onLeave ?? 'keep'} onChange={(e) => setO({ ...o, onLeave: e.target.value as 'keep' | 'unmonitor' })}>
+              <option value="keep">Keep it as it is</option>
+              <option value="unmonitor">Stop looking for it</option>
+            </select>
+          </label>
+        )}
+      </div>
+      {pre && (
+        <div className="subscribe-preview" aria-live="polite">
+          <p>
+            {pre.matching} of {pre.total} titles pass your filters{pre.owned ? `, ${pre.owned} already in the library` : ''}{pre.onWatchlist && mode === 'watchlist' ? `, ${pre.onWatchlist} on your watchlist` : ''}{pre.excluded ? `, ${pre.excluded} excluded` : ''}.
+            {mode === 'shelf' ? ' Nothing is added: the list shows on Home.' : pre.toAct ? ` ${pre.toAct} would ${verb}: ${pre.firstSync} now, then up to ${pre.perSync} each check (every few hours).` : ` Nothing new would ${verb}.`}
+          </p>
+          {pre.sample.length > 0 && <div className="subscribe-sample">{listItems({ items: pre.sample }).map((i) => <PosterCard key={i.id} item={i} />)}</div>}
+        </div>
+      )}
+      <div className="toolbar">
+        <button className="pill pill-white" onClick={() => void save()}>{sub ? 'Save' : 'Subscribe'}</button>
+        <button className="pill pill-glass" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+    </section>
+  );
+}
+
+/** Home: a shelf for each list someone subscribed to. */
+export function SubscriptionShelves({ skip = [] }: { skip?: string[] }) {
+  const me = useMe();
+  const subs = (useApi<Subscription[]>(me ? '/lists/subscriptions?items=1' : null).data ?? []).filter((s) => !skip.includes(s.listId));
+  return <>{subs.map((s) => <ListShelf key={s.id} list={{ id: s.listId, source: 'trakt', title: s.title, description: '', items: s.items }} />)}</>;
+}
+
+/** Home: what Trakt recommends, once someone has connected Trakt. */
+export function TraktShelves() {
+  const me = useMe();
+  const connected = useApi<{ connected: boolean }>(me ? '/me/trakt' : null).data?.connected;
+  const movies = useApi<FullList>(connected ? '/lists/me-recs-movie' : null).data;
+  const shows = useApi<FullList>(connected ? '/lists/me-recs-tv' : null).data;
+  return <>{movies && <ListShelf list={movies} title="Trakt recommends: films" />}{shows && <ListShelf list={shows} title="Trakt recommends: shows" />}</>;
+}

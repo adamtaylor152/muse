@@ -329,6 +329,13 @@ export async function addToLibrary(db: pg.Pool, tmdb: Tmdb, type: TmdbType, tmdb
 export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolean> {
   const r = await db.query<{ title: string }>(`update work set added_at = null, monitored = false, updated_at = now() where id = $1 and added_at is not null returning title`, [id]);
   if (r.rowCount !== 1) return false;
+  // A list put it there: exclude it, so no list adds it again (people can lift that in Settings → Lists).
+  await db.query(
+    `insert into list_exclusion (type, tmdb_id, title, reason)
+     select e.namespace, e.value::int, $2, 'Removed from the library after a list added it' from external_id e
+     where e.work_id = $1 and e.provider = 'tmdb' and e.status = 'current'
+       and exists (select 1 from list_subscription_item i where i.type = e.namespace and i.tmdb_id::text = e.value and i.acted in ('added', 'requested'))
+     on conflict do nothing`, [id, r.rows[0]!.title]);
   await logActivity(db, { kind: 'removed', workId: id, message: `Removed ${r.rows[0]!.title} from the library`, undo: { action: 'readd', workId: id } });
   return true;
 }
