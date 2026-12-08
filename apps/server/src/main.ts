@@ -36,7 +36,7 @@ await loadAttributePack(db);
 // Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
 const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
 if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
-const key = own.tmdb ?? process.env.TMDB_API_KEY;
+const key = own.tmdb || process.env.TMDB_API_KEY || undefined; // an empty TMDB_API_KEY= (as in .env.example) means none
 // MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
 const aggUrl = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
 // Each install registers once for its own token (kept in settings) so the aggregator can limit it on its own.
