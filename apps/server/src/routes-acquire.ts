@@ -255,13 +255,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   const calendar = async (from: string | null, to: string | null) => (await db.query<{ id: string; workId: string; seriesTitle: string; title: string | null; airDate: string | null; numbering: { aired?: { season: number; episode: number } } }>(
     `select u.id, u.work_id as "workId", w.title as "seriesTitle", u.title, u.air_date as "airDate", u.numbering, u.monitored,
             exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile",
+            (select max(f.imported_at) from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "downloadedAt",
+            exists (select 1 from grab g where g.work_id = u.work_id and u.id = any (g.unit_ids) and g.status in ('grabbed', 'downloading', 'importing')) as "downloading",
             coalesce(s.payload->>'poster_path', null) as "posterPath", coalesce(s.payload->>'backdrop_path', null) as "backdropPath"
      from unit u join work w on w.id = u.work_id
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
      where w.added_at is not null and u.kind = 'episode' and u.air_date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
      union all
-     select w.id, w.id, w.title, null, (s.payload->>'release_date')::date, '{}'::jsonb, w.monitored, exists (select 1 from file where work_id = w.id), s.payload->>'poster_path', s.payload->>'backdrop_path'
+     select w.id, w.id, w.title, null, (s.payload->>'release_date')::date, '{}'::jsonb, w.monitored, exists (select 1 from file where work_id = w.id),
+            (select max(imported_at) from file where work_id = w.id), exists (select 1 from grab where work_id = w.id and status in ('grabbed', 'downloading', 'importing')),
+            s.payload->>'poster_path', s.payload->>'backdrop_path'
      from work w join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current'
      join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = e.value
      where w.added_at is not null and (s.payload->>'release_date')::date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)

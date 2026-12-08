@@ -144,7 +144,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Calendar
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/calendar` | `?from&to`: episodes and releases in a date range. |
+| GET | `/api/calendar` | `?from&to` (`YYYY-MM-DD`, default a week back to 30 days ahead): episodes and film releases in the range, each with `monitored`, `hasFile`, `downloadedAt` (when its newest file was imported) and `downloading` (a grab is in the queue). |
 | GET | `/api/calendar.ics` | `?type&monitored&key`: iCalendar feed. |
 
 ### Requests, issues, notifications (`routes-people.ts`)
