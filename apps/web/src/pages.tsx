@@ -10,6 +10,7 @@ import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
 import { AddFromServers } from './settings.tsx';
 import { Watchers, WatchHistory } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
+import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
 
@@ -74,6 +75,7 @@ export function Home() {
           </Shelf>
         )}
         {admin && <AttentionBanner />}
+        <WatchlistShelf />
         <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
         {c.popular.length > 0 && <Shelf title="Popular on MUSE this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
@@ -448,6 +450,7 @@ export function Title() {
           <div className="hero-actions">
             {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
             <PrimaryAction item={item} large />
+            <WatchlistButton item={item} />
             {about?.trailer && <a className="pill pill-glass pill-lg" href={about.trailer} target="_blank" rel="noreferrer">Watch trailer</a>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}><Icon.search /> Choose a release</button>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove}>Remove from library</button>}

@@ -37,6 +37,7 @@ export async function savePlexToken(db: pg.Pool, userId: string, token: string, 
     [userId, seal(token), account?.uuid ?? null, account?.username ?? null, account?.email ?? null, account?.thumb ?? null],
   );
   await enqueue(db, 'plex-tokens', {}, { dedupeKey: 'plex-tokens' }); // try the JWT upgrade soon, off the sign-in path
+  await enqueue(db, 'sync-watchlists', {}, { dedupeKey: 'sync-watchlists' }); // bring their Plex watchlist in
 }
 
 /** Seal anything stored before encryption (tokens moved over by the migration, an old plex.token). */

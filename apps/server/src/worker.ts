@@ -11,7 +11,8 @@ import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderin
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importPlexHistory, refreshPlays } from './plays.ts';
-import { backupJob, retentionJob, syncWatchlists } from './routes-people.ts';
+import { backupJob, retentionJob } from './routes-people.ts';
+import { syncWatchlists } from './watchlist.ts';
 import { librarySnapshot } from './stats.ts';
 import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
