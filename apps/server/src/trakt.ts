@@ -5,7 +5,7 @@ import { cachedJson } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { getSetting, raise, resolve, setSetting } from './jobs.ts';
+import { enqueue, getSetting, raise, resolve, setSetting } from './jobs.ts';
 import { seal, unseal } from './secrets.ts';
 
 type Fetch = typeof fetch;
@@ -274,6 +274,56 @@ export async function syncTraktWatchlist(db: pg.Pool, t: TraktClient, userId: st
   forgetTrakt(userId);
 }
 
+type Watched = { server_id: string; id: string; media_type: 'movie' | 'episode'; season: number | null; episode: number | null; watched_at: Date; tmdb: number };
+const BATCH = 500;
+
+/**
+ * Sends this person's finished plays (from Plex or Jellyfin, matched to a TMDB title) to their Trakt history, oldest
+ * first, once each. Only for people who turned it on, and only plays since then (or all, if they chose that).
+ */
+export async function sendTraktHistory(db: pg.Pool, t: TraktClient, userId: string) {
+  let sent = 0;
+  for (let round = 0; round < 10; round++) { // ponytail: 5,000 plays a run; a bigger backfill carries on next run
+    const { rows } = await db.query<Watched>(
+      `select h.server_id, h.id, h.media_type, h.season, h.episode, coalesce(h.stopped_at, h.started_at) as watched_at, tmdb.value::int as tmdb
+       from play_history h
+       join app_user u on u.id = $1 and h.account in (u.plex_id, u.jellyfin_id)
+       join identity i on i.user_id = u.id and i.provider = 'trakt' and i.token is not null and i.history_from is not null
+       cross join lateral (select e.value from external_id e where e.work_id = h.work_id and e.provider = 'tmdb'
+                           and e.namespace = case when h.media_type = 'movie' then 'movie' else 'tv' end limit 1) tmdb
+       where h.complete and h.started_at >= i.history_from
+         and (h.media_type = 'movie' or (h.media_type = 'episode' and h.season is not null and h.episode is not null))
+         and not exists (select 1 from trakt_history_sent s where s.user_id = $1 and s.server_id = h.server_id and s.play_id = h.id)
+       order by h.started_at, h.season, h.episode limit ${BATCH}`, [userId]);
+    if (!rows.length) break;
+    const at = (r: Watched) => new Date(r.watched_at).toISOString();
+    const movies = rows.filter((r) => r.media_type === 'movie').map((r) => ({ ids: { tmdb: r.tmdb }, watched_at: at(r) }));
+    const shows = [...Map.groupBy(rows.filter((r) => r.media_type === 'episode'), (r) => r.tmdb)].map(([tmdb, eps]) => ({
+      ids: { tmdb },
+      seasons: [...Map.groupBy(eps, (e) => e.season!)].map(([number, es]) => ({ number, episodes: es.map((e) => ({ number: e.episode!, watched_at: at(e) })) })),
+    }));
+    await t.call(userId, '/sync/history', { method: 'POST', body: { movies, shows } });
+    await db.query(`insert into trakt_history_sent (user_id, server_id, play_id) select $1, unnest($2::uuid[]), unnest($3::text[]) on conflict do nothing`,
+      [userId, rows.map((r) => r.server_id), rows.map((r) => r.id)]);
+    sent += rows.length;
+    if (rows.length < BATCH) break;
+  }
+  return sent;
+}
+
+/** The job: everyone who turned history on. A failure asks for attention and the plays wait for the next run. */
+export async function sendAllTraktHistory(db: pg.Pool, t: TraktClient) {
+  const { rows } = await db.query<{ user_id: string; username: string }>(`select i.user_id, u.username from identity i join app_user u on u.id = i.user_id where i.provider = 'trakt' and i.token is not null and i.history_from is not null`);
+  for (const u of rows) {
+    try {
+      await sendTraktHistory(db, t, u.user_id);
+      await resolve(db, `trakt-history:${u.user_id}`);
+    } catch (err) {
+      await raise(db, { kind: 'watchlist', title: `Can’t send ${u.username}’s plays to Trakt`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt-history:${u.user_id}` });
+    }
+  }
+}
+
 export function traktRoutes(app: FastifyInstance, { db, t }: { db: pg.Pool; t: TraktClient }) {
   const failed = (reply: { code: (n: number) => { send: (b: unknown) => unknown } }, err: unknown) => {
     if (err instanceof TraktError) return reply.code(err.statusCode).send({ error: err.message });
@@ -283,8 +333,19 @@ export function traktRoutes(app: FastifyInstance, { db, t }: { db: pg.Pool; t: T
   /** Whether Trakt sign-in is available here, and who they're signed in as. */
   app.get('/api/me/trakt', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    const row = (await db.query<{ username: string; token: string | null }>(`select username, token from identity where user_id = $1 and provider = 'trakt'`, [req.user.id])).rows[0];
-    return { available: await t.available(), connected: Boolean(row?.token), username: row?.username ?? null, expired: Boolean(row && !row.token) };
+    const row = (await db.query<{ username: string; token: string | null; history_from: Date | null }>(`select username, token, history_from from identity where user_id = $1 and provider = 'trakt'`, [req.user.id])).rows[0];
+    return { available: await t.available(), connected: Boolean(row?.token), username: row?.username ?? null, expired: Boolean(row && !row.token), history: Boolean(row?.history_from) };
+  });
+  /** Send what I watch to Trakt: on (from now, or `past` too) or off. */
+  app.put<{ Body: { enabled: boolean; past?: boolean } }>('/api/me/trakt/history', {
+    schema: { body: { type: 'object', required: ['enabled'], additionalProperties: false, properties: { enabled: { type: 'boolean' }, past: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const from = !req.body.enabled ? null : req.body.past ? '-infinity' : new Date().toISOString();
+    const { rowCount } = await db.query(`update identity set history_from = $2 where user_id = $1 and provider = 'trakt' and token is not null`, [req.user.id, from]);
+    if (!rowCount) return reply.code(409).send({ error: 'Connect Trakt first' });
+    if (from) await enqueue(db, 'trakt-history', {}, { dedupeKey: 'trakt-history' });
+    return { history: Boolean(from) };
   });
   app.post('/api/me/trakt/device', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
