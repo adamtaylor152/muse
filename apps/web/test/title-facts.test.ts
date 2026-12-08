@@ -66,7 +66,7 @@ test('TV facts: next episode while airing, last aired once ended, network and co
 });
 
 test('scores, crew, trailer, streaming services and links', () => {
-  assert.deepEqual(scores(movie, undefined), [{ label: 'TMDB', value: '84%' }]);
+  assert.deepEqual(scores(movie, undefined), [{ source: 'tmdb', label: 'TMDB', value: '84%', n: 84 }]);
   assert.deepEqual(scores(movie, { imdb: 8.8, rottenTomatoes: 79, metacritic: 67 }).map((s) => `${s.label} ${s.value}`), ['TMDB 84%', 'IMDb 8.8', 'Rotten Tomatoes 79%', 'Metacritic 67']);
   assert.deepEqual(crew(movie, 'movie').map((g) => `${g.label}: ${g.people.map((p) => p.name).join(', ')}`), ['Directed by: David Fincher', 'Written by: Jim Uhls']);
   assert.deepEqual(crew({ created_by: [{ id: 66633, name: 'Vince Gilligan' }] }, 'tv')[0]!.people[0]!.name, 'Vince Gilligan');

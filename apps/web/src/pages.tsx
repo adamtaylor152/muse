@@ -7,6 +7,7 @@ import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type 
 import { entryOf, entryToItem, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
+import { RatingIcon } from './rating-icons.tsx';
 import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
 
@@ -439,7 +440,7 @@ export function Title() {
           </div>
           <aside className="facts" aria-label="Details">
             {about.scores.length > 0 && (
-              <ul className="facts-scores">{about.scores.map((r) => <li key={r.label}><strong>{r.value}</strong> {r.label}</li>)}</ul>
+              <ul className="facts-scores">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
             )}
             <dl>{about.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
           </aside>

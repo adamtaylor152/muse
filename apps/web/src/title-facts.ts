@@ -101,12 +101,15 @@ export function facts(d: About, type: 'movie' | 'tv', region: string): Fact[] {
 }
 
 /** Scores as shown: TMDB from the details, the rest from OMDb when a key is set. */
-export function scores(d: About, r: Ratings | undefined): Fact[] {
-  const out: Fact[] = [];
-  if (d.vote_count && d.vote_average) out.push({ label: 'TMDB', value: `${Math.round(d.vote_average * 10)}%` });
-  if (r?.imdb) out.push({ label: 'IMDb', value: r.imdb.toFixed(1) });
-  if (r?.rottenTomatoes !== undefined) out.push({ label: 'Rotten Tomatoes', value: `${r.rottenTomatoes}%` });
-  if (r?.metacritic !== undefined) out.push({ label: 'Metacritic', value: String(r.metacritic) });
+/** A rating, out of 100 (`n`), for its icon's colour: Rotten Tomatoes is fresh from 60, Metacritic green from 61. */
+export type Score = Fact & { source: 'tmdb' | 'imdb' | 'rt' | 'metacritic'; n: number };
+
+export function scores(d: About, r: Ratings | undefined): Score[] {
+  const out: Score[] = [];
+  if (d.vote_count && d.vote_average) out.push({ source: 'tmdb', label: 'TMDB', value: `${Math.round(d.vote_average * 10)}%`, n: Math.round(d.vote_average * 10) });
+  if (r?.imdb) out.push({ source: 'imdb', label: 'IMDb', value: r.imdb.toFixed(1), n: Math.round(r.imdb * 10) });
+  if (r?.rottenTomatoes !== undefined) out.push({ source: 'rt', label: 'Rotten Tomatoes', value: `${r.rottenTomatoes}%`, n: r.rottenTomatoes });
+  if (r?.metacritic !== undefined) out.push({ source: 'metacritic', label: 'Metacritic', value: String(r.metacritic), n: r.metacritic });
   return out;
 }
 
