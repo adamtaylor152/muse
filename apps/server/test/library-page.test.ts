@@ -29,7 +29,8 @@ test('library pages filter, sort and count on the server; the index stays slim',
   assert.deepEqual(first.decades, [2010, 2000, 1990]);
 
   assert.equal((await page('status=available')).total, 3);
-  assert.equal((await page('status=wanted')).total, 22);
+  assert.equal((await page('status=wanted')).total, 11, 'missing and downloading');
+  assert.equal((await page('status=skipped')).total, 11, 'missing and not downloading');
   assert.equal((await page('q=film 1')).total, 10, 'substring match');
   assert.equal((await page('decade=2000')).total, 10);
   assert.equal((await page('monitored=false')).total, 12);
