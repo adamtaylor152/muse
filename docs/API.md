@@ -1,0 +1,182 @@
+# MUSE API reference
+
+The HTTP API the MUSE server (`apps/server`) exposes. The web app uses exactly this API, so anything the UI does, a script can do.
+
+**Keep this file current.** A change that adds, removes or renames a route, changes its body or query, or changes who may call it updates this file in the same commit. Integrations live in [INTEGRATIONS.md](INTEGRATIONS.md).
+
+The machine-readable version is generated from the routes' own validation schemas at `GET /api/openapi.json` (OpenAPI 3.1). This file adds what that can't say: who may call what, and what a route is for.
+
+## Basics
+
+- Base path `/api`. JSON in and out. Responses over 2 KB are gzipped when the client asks.
+- Errors are `{ "error": "<plain-language message>" }` with a 4xx/5xx status.
+- IDs are UUIDs unless noted. TMDB IDs are numbers; `kind`/`type` is `movie` or `tv`.
+
+### Signing in
+
+| How | Use |
+|---|---|
+| `muse_session` cookie | Set by `POST /api/auth/login` (or Plex, Jellyfin, OIDC sign-in). HttpOnly, 30 days. `Secure` when `COOKIE_SECURE=true`. |
+| `X-Api-Key: <key>` header | Scripts and other apps. A user makes their key with `POST /api/me/api-key`; it acts as that user. |
+| `?key=<key>` | Only on `GET /api/calendar.ics`, because calendar apps can't send headers. |
+
+Until the first account exists MUSE runs open (setup mode); after that every call needs a session or key, except the public paths: `/api/auth/*`, `/api/health`, `/api/webhooks/media` (which checks its own secret).
+
+### Who may call what
+
+- **Reads (`GET`)**: any signed-in user. Some routes return less, or refuse, for non-admins.
+- **Writes**: admins only, except these, which every user may write: `/api/requests*`, `/api/issues*`, `/api/me*`, `/api/push/*`.
+- Roles live on the user (`roles: string[]`). `admin` can do everything.
+
+## Routes
+
+### Health and API description
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/health` | Liveness, public. |
+| GET | `/api/openapi.json` | OpenAPI 3.1 description of every route. |
+| GET | `/api/events` | Live updates as Server-Sent Events. Event names: `activity`, `queue`, `attention`. The web app reloads the matching data when one arrives. |
+
+### Accounts and sign-in (`auth.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/auth/status` | Whether setup is needed and which sign-in methods are on. |
+| POST | `/api/auth/setup` | `{ username, password }`: creates the first admin. Only works before any account exists. |
+| POST | `/api/auth/login` | `{ username, password }`: starts a session. |
+| POST | `/api/auth/logout` | Ends the session. |
+| POST | `/api/auth/plex` | Starts Plex PIN sign-in; returns the PIN and the URL to send the user to. |
+| GET | `/api/auth/plex/:id` | Polls the PIN; signs in once approved. |
+| POST | `/api/auth/jellyfin` | `{ username, password }`: sign in with a Jellyfin/Emby account. |
+| GET | `/api/auth/oidc/start` | Redirects to the OpenID Connect provider (authorization code + PKCE). |
+| GET | `/api/auth/oidc/callback` | Where the provider sends the user back. |
+| GET | `/api/me` | The signed-in user. |
+| POST | `/api/me/api-key` | Makes a new API key for the signed-in user (shown once). |
+| GET, PUT | `/api/me/views` | The user's saved library views. |
+| GET | `/api/me/quota` | The user's request allowance and what's left. |
+| GET, PUT | `/api/me/watchlist` | Whether the user's Plex watchlist becomes requests. |
+| GET, POST | `/api/users` | List users; add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
+| PATCH, DELETE | `/api/users/:id` | Change or remove a user. You can't remove your own admin role. |
+| GET, PUT | `/api/settings/auth` | `{ publicUrl?, oidc? }`. |
+
+### Library (`app.ts`, `routes-core.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/library` | Every library entry (movies, shows, artists, albums). |
+| GET | `/api/library/index` | Compact index of the whole library, for big libraries. |
+| POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles are in the library. |
+| GET | `/api/library/search` | `?q&limit`: search the library. |
+| GET | `/api/library/page` | One page of the library with filters and sorting. |
+| GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
+| GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. |
+| GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. |
+| GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
+| PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
+| POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
+| POST | `/api/works/:id/search` | Search indexers for this title now. |
+| POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
+| POST | `/api/works/:id/match` | `{ type, tmdbId }`: identify a title MUSE couldn't match. |
+| PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
+| GET, POST | `/api/root-folders` | List; add `{ path, kind: movie/series/music }`. |
+| DELETE | `/api/root-folders/:id` | Remove a root folder. |
+| POST | `/api/root-folders/:id/scan` | Rescan it. |
+| GET | `/api/activity` | `?before&limit`: history, newest first. |
+| POST | `/api/activity/:id/undo` | Undo an action that can be undone (rename, delete and so on). |
+| GET | `/api/attention` | Things needing attention. |
+| POST | `/api/attention/:id/actions/:index` | Run one of an item's suggested fixes. |
+
+### Music (`music.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/music/search` | `?q`: find artists on MusicBrainz. |
+| POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist and their albums. |
+| GET | `/api/music/artists/:id` | An artist's albums. |
+| GET | `/api/music/albums/:id/editions` | An album's editions (releases). |
+| PUT | `/api/music/albums/:id/edition` | `{ mbid \| null }`: follow this edition's track list, or let MUSE choose. |
+
+### Searching and downloading (`routes-acquire.ts`, `routes-wanted.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, POST | `/api/indexers` | List; add `{ name, implementation, settings, enabled?, priority? }`. |
+| PATCH, DELETE | `/api/indexers/:id` | Change or remove. |
+| POST | `/api/indexers/:id/test` | Check it works. |
+| POST | `/api/indexers/prowlarr` | `{ url, apiKey }`: add every enabled Prowlarr indexer. |
+| GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, enabled?, priority?, category? }`. |
+| PATCH, DELETE | `/api/download-clients/:id` | Change or remove. |
+| POST | `/api/download-clients/:id/test` | Check it works. |
+| GET | `/api/quality/presets`, `/api/quality/group-lists` | Starting points for Quality Targets. |
+| GET, POST | `/api/quality/targets` | List; add `{ name, config, isDefault? }`. |
+| PUT, DELETE | `/api/quality/targets/:id` | Change or remove. |
+| POST | `/api/quality/test` | `{ config }`: try a target against sample release names. |
+| GET | `/api/works/:id/releases` | `?season&episode&version&q&fresh`: every release the indexers have, ranked, with why each fits or not. |
+| POST | `/api/works/:id/grab` | `{ release, unitIds? \| season+episodes?, verdict?, version? }`: download a release. |
+| GET | `/api/queue` | Downloads in progress. |
+| DELETE | `/api/queue/:id` | `?deleteData&blocklist`: cancel a download. |
+| POST | `/api/queue/:id/import` | Import a finished download now. |
+| GET, POST | `/api/works/:id/rename` | Preview / apply renames to the naming format. |
+| GET | `/api/wanted` | `?tab=missing\|upgrades&type&q&limit&offset`. |
+| POST | `/api/search/missing` | Search for everything missing. |
+| GET, POST, DELETE | `/api/search/bulk` | Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
+| GET | `/api/blocklist` | `?limit&offset&q`. |
+| POST | `/api/blocklist/remove` | `{ ids? \| all?, search? }`. |
+| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }`. |
+| DELETE | `/api/path-mappings/:id` | Remove one. |
+| POST | `/api/import-files/scan` | `{ path }`: what's in a folder and what it matches. |
+| POST | `/api/import-files` | `{ mode: keep\|move, items }`: import files by hand. |
+
+### Calendar
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/calendar` | `?from&to`: episodes and releases in a date range. |
+| GET | `/api/calendar.ics` | `?type&monitored&key`: iCalendar feed. |
+
+### Requests, issues, notifications (`routes-people.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, is4k?, note? }`. |
+| POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). |
+| DELETE | `/api/requests/:id` | Withdraw or remove a request. |
+| GET, POST | `/api/issues` | `?status`; report `{ workId, unitId?, kind: video/audio/subtitles/wrong/other, message }`. |
+| GET, POST | `/api/issues/:id/comments` | Read / add `{ message }`. |
+| POST | `/api/issues/:id/resolve` | Close it. |
+| POST | `/api/issues/:id/replace` | Blocklist the file's release and find another. |
+| GET, POST | `/api/notifications` | List channels; add `{ name, config, eventTypes, personal? }`. |
+| DELETE | `/api/notifications/:id` | Remove a channel. |
+| GET | `/api/notifications/events` | The event types (see INTEGRATIONS.md). |
+| POST | `/api/notifications/test` | `{ config }`: send a test. |
+| POST | `/api/notifications/preview` | `{ type, template }`: render a message. |
+| GET, PUT | `/api/notifications/templates` | Message templates per event type. |
+| GET | `/api/push/key` | The VAPID public key for browser push. |
+| POST | `/api/push/subscribe` | `{ subscription }`: this browser gets push notifications. |
+
+### Media servers (`routes-mediaserver.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers. Separate from Plex sign-in. |
+| GET, POST | `/api/media-servers` | List; add `{ kind: plex/jellyfin/emby, name, settings }`. |
+| DELETE | `/api/media-servers/:id` | Remove. |
+| POST | `/api/media-servers/sync` | `{ importMissing? }`: read what's on the servers and what's been watched. |
+| GET | `/api/works/:id/play` | Link to play the title on a connected server. |
+| GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
+| POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
+
+### Moving from Sonarr, Radarr, Lidarr and Seerr (`routes-import.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| POST | `/api/import/preview` | `{ app: sonarr/radarr/lidarr/seerr, url+apiKey \| configDir \| databaseUrl }`: dry run, changes nothing. |
+| POST | `/api/import/:id/secrets` | `{ indexers?, downloadClients? }`: fill secrets the API hid. |
+| POST | `/api/import/:id/apply` | `{ keepSyncing? }`: do the import. |
+| GET | `/api/import/sync` | Apps MUSE keeps syncing from. |
+| DELETE | `/api/import/sync/:id` | Stop syncing one. |
+
+### Settings and backups
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/settings/media` | `{ naming?, hardlinkOnly?, shareRuleTags? }`. |
+| GET, PUT | `/api/settings/config/:section` | One config section (see `config.ts` for sections and defaults). |
+| GET, PUT | `/api/settings/metadata-keys` | `{ tmdb?, tvdb?, omdb? }`: your own provider keys. GET only says which are set, never the values. |
+| GET, PUT | `/api/settings/retention` | `{ keepDaysAfterWatched }`. |
+| GET, PUT | `/api/settings/backup` | `{ dir, keep }`. |
+| GET | `/api/backup` | Download a backup now. |
+| POST | `/api/backup/restore` | Restore from an uploaded backup. |
+
+Everything outside `/api` serves the web app (`web.ts`).

@@ -9,3 +9,4 @@
 - Secrets never logged or included in error messages.
 - Plain-language user-facing strings, sentence case.
 - Checks: `pnpm typecheck` and `pnpm test` from the repo root.
+- Keep the references current in the same commit as the change: [API.md](API.md) for any route added, removed, renamed or with a changed body, query or permission; [INTEGRATIONS.md](INTEGRATIONS.md) for any integration, provider, client, channel, importer, env var, rate or licence rule; [DEMO.md](DEMO.md) when the local demos change.
