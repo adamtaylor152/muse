@@ -6,6 +6,7 @@ import type pg from 'pg';
 import { sendMail, type MailOptions } from '@muse/notify';
 import { getSetting, setSetting } from './jobs.ts';
 import { accountToken, plexClientId as installClientId, savePlexToken, setAccountToken } from './identity.ts';
+import { connect } from './routes-mediaserver.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -51,12 +52,12 @@ type Q = Pick<pg.PoolClient, 'query'>;
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean }) {
+async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
   const { rows: [r] } = await db.query<{ id: string }>(
-    `insert into app_user (username, email, plex_id, avatar, password_hash, roles) values ($1, $2, $3, $4, $5, $6) returning id`,
-    [name, u.email, u.plexId ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles],
+    `insert into app_user (username, email, plex_id, jellyfin_id, avatar, password_hash, roles) values ($1, $2, $3, $4, $5, $6, $7) returning id`,
+    [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles],
   );
   return r!.id;
 }
@@ -349,6 +350,39 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     return { added, linked };
   });
 
+  /** The connected Jellyfin or Emby server, as a client that can list its users. */
+  const jellyfinServer = async () => {
+    const { rows: [srv] } = await db.query<Parameters<typeof connect>[0]>(`select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
+    return srv ? { kind: srv.kind as 'jellyfin' | 'emby', client: connect(srv, f) as JellyfinServer } : undefined;
+  };
+
+  /** Adds everyone with an account on the Jellyfin or Emby server. A MUSE account with the same username and no link gets linked instead. */
+  app.post('/api/users/import-jellyfin', async (_req, reply) => {
+    const srv = await jellyfinServer();
+    if (!srv) return reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
+    let added = 0, linked = 0;
+    for (const ju of await srv.client.users()) {
+      if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) continue;
+      const r = await db.query(`update app_user set jellyfin_id = $2 where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null limit 1)`, [ju.name, ju.id]);
+      if (r.rowCount) { linked++; continue; }
+      await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, roles: ['request', 'create_issues'] });
+      added++;
+    }
+    return { added, linked, kind: srv.kind };
+  });
+
+  /** Accounts on Plex and on Jellyfin or Emby that a MUSE account can be linked to, for the People page. */
+  app.get('/api/users/accounts', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see this' });
+    const ownerToken = await accountToken(db);
+    const srv = await jellyfinServer();
+    const [plex, jellyfin] = await Promise.all([
+      ownerToken ? Promise.all([plexUser(ownerToken, { fetch: f }), plexPeople(ownerToken)]).then(([o, ps]) => [o, ...ps.filter((p) => p.id !== o.id)].map((p) => ({ id: String(p.id), name: p.username, thumb: p.thumb ?? null }))).catch(() => null) : null,
+      srv ? srv.client.users().then((us) => us.map((u) => ({ id: u.id, name: u.name, thumb: null }))).catch(() => null) : null,
+    ]);
+    return { plex, jellyfin, jellyfinKind: srv?.kind ?? null };
+  });
+
   app.post<{ Body: { username: string; password: string } }>('/api/auth/jellyfin', async (req, reply) => {
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(`select kind, settings from media_server where kind in ('jellyfin', 'emby') limit 1`);
     if (!srv) return reply.code(400).send({ error: 'No Jellyfin or Emby server is connected' });
@@ -423,26 +457,44 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
   });
 
   app.get('/api/users', async () => (await db.query(
-    `select ${USER_COLS}, plex_id is not null as plex, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso, password_hash is not null as password, created_at as "createdAt",
+    `select ${USER_COLS}, plex_id as "plexId", jellyfin_id as "jellyfinId", plex_id is not null as plex, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso, password_hash is not null as password, created_at as "createdAt",
             (select count(*) from request r where r.user_id = app_user.id)::int as requests from app_user order by created_at`,
   )).rows);
 
   const userBody = { type: 'object', additionalProperties: false, properties: { username: { type: 'string', minLength: 1 }, email: { type: ['string', 'null'] }, password: { type: 'string', minLength: 8 }, roles: { type: 'array', items: { type: 'string' } }, ratingCap: { type: ['string', 'null'] }, quota: { type: 'object' } } } as const;
+  // Profile pictures: an image the browser has already shrunk (a data URL), or a web address. Linked accounts: their ID there, or null to unlink.
+  const avatar = { type: ['string', 'null'], maxLength: 200_000, pattern: '^(data:image/(png|jpeg|webp);base64,|https://)' } as const;
+  const patchBody = { ...userBody, properties: { ...userBody.properties, avatar, plexId: { type: ['string', 'null'], maxLength: 40 }, jellyfinId: { type: ['string', 'null'], maxLength: 64 } } } as const;
   app.post<{ Body: { username: string; email?: string; password?: string; roles?: string[]; ratingCap?: string; quota?: object } }>('/api/users', { schema: { body: { ...userBody, required: ['username'] } } }, async (req, reply) => {
     const b = req.body;
     const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota) values ($1, $2, $3, $4, $5, $6) returning id`,
       [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}]);
     return reply.code(201).send(u);
   });
-  app.patch<{ Params: { id: string }; Body: { username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object } }>('/api/users/:id', { schema: { body: userBody } }, async (req, reply) => {
+  type UserPatch = { username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
+  app.patch<{ Params: { id: string }; Body: UserPatch }>('/api/users/:id', { schema: { body: patchBody } }, async (req, reply) => {
     const b = req.body;
     if (b.roles && !b.roles.includes('admin') && req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t remove your own admin role' });
-    const r = await db.query(
-      `update app_user set username = coalesce($2, username), email = case when $3 then $4 else email end, password_hash = coalesce($5, password_hash),
-         roles = coalesce($6, roles), rating_cap = case when $7 then $8 else rating_cap end, quota = coalesce($9, quota) where id = $1`,
-      [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null],
-    );
-    return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
+    if (b.plexId === null || b.jellyfinId === null) {
+      const { rows: [u] } = await db.query<{ n: number }>(
+        `select (password_hash is not null)::int + (oidc_sub is not null)::int + (plex_id is not null and not $2)::int + (jellyfin_id is not null and not $3)::int as n from app_user where id = $1`,
+        [req.params.id, b.plexId === null, b.jellyfinId === null]);
+      if (req.user?.id === req.params.id && u && u.n === 0) return reply.code(400).send({ error: 'Set a password first, so you can still sign in.' });
+    }
+    try {
+      const r = await db.query(
+        `update app_user set username = coalesce($2, username), email = case when $3 then $4 else email end, password_hash = coalesce($5, password_hash),
+           roles = coalesce($6, roles), rating_cap = case when $7 then $8 else rating_cap end, quota = coalesce($9, quota),
+           avatar = case when $10 then $11 else avatar end, plex_id = case when $12 then $13 else plex_id end, jellyfin_id = case when $14 then $15 else jellyfin_id end
+         where id = $1`,
+        [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
+          b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
+      );
+      return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });
+      throw e;
+    }
   });
   app.delete<{ Params: { id: string } }>('/api/users/:id', async (req, reply) => {
     if (req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t delete your own account' });

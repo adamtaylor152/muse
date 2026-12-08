@@ -589,7 +589,7 @@ a.row-title:hover { text-decoration: underline; }
 .select-label input[type='search'] { width: 100%; }
 .wanted-tools { margin: 8px 0 4px; }
 .pick-all { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; cursor: pointer; color: var(--text); }
-.rows input[type='checkbox'], .data input[type='checkbox'], .pick-all input { width: 18px; height: 18px; accent-color: #fff; flex-shrink: 0; }
+.rows input[type='checkbox']:not(.switch input), .data input[type='checkbox'], .pick-all input { width: 18px; height: 18px; accent-color: #fff; flex-shrink: 0; }
 .row.picked { box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.5); }
 span.row-poster { display: block; }
 .bulk { margin: 12px 0; max-width: 1000px; }
@@ -822,4 +822,26 @@ span.row-poster { display: block; }
   .episodes.episode-cards li { grid-template-columns: 88px minmax(0, 1fr) auto auto; gap: 10px; }
   .ep-still { width: 88px; }
   .ep-overview, .ep-watchers { display: none; }
+}
+
+/* ---------- People ---------- */
+.members { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; max-width: 1000px; }
+.member { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; column-gap: 16px; row-gap: 20px; align-items: center; padding: 20px 24px; border-radius: 16px; background: rgb(255 255 255 / 0.06); }
+.member-head { display: grid; gap: 2px; justify-items: start; }
+.member-head .row-title { font-size: 17px; }
+.link-btn.small { font-size: 13px; margin-top: 2px; }
+.member-section { grid-column: 2 / -1; display: grid; gap: 10px; padding-top: 18px; border-top: 1px solid var(--hairline); }
+.member-section h4 { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.member-roles { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px 24px; }
+.member-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px 16px; max-width: 640px; }
+.member-fields input, .member-fields select { width: 100%; }
+.avatar-pick { position: relative; width: 56px; height: 56px; border-radius: 50%; cursor: pointer; overflow: hidden; }
+.avatar-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.avatar-edit { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; font-weight: 600; background: rgb(0 0 0 / 0.55); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+.avatar-pick:hover .avatar-edit, .avatar-pick:focus-within .avatar-edit { opacity: 1; }
+.avatar-pick:focus-within { box-shadow: 0 0 0 2px var(--info); }
+@media (max-width: 640px) {
+  .member { grid-template-columns: 56px minmax(0, 1fr); padding: 18px; }
+  .member-remove { grid-column: 1 / -1; justify-self: start; }
+  .member-section { grid-column: 1 / -1; }
 }
