@@ -38,11 +38,14 @@ const EPISODES = `
     from unit u left join (select distinct unnest(f.unit_ids) as id from file f where f.work_id = w.id) h on h.id = u.id
     where w.kind = 'series' and u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date`;
 
-// The same, for every series at once: one pass over units, checked against a hashed set of every file's units. Joined on
-// work_id and grouped by it, so Postgres drops the join entirely when a query doesn't read these columns.
+// The same, for every series at once: one pass over units joined to the set of every file's units. Joined on work_id and
+// grouped by it, so Postgres drops the join entirely when a query doesn't read these columns.
+// ponytail: a join, not `u.id in (select unnest(...))`: that is only hashed while the set fits in work_mem; past ~200k files
+// Postgres re-scans every file for every episode (minutes on a 4M-episode library). A join spills to disk instead.
 const ALL_EPISODES = `
-    select u.work_id, count(*)::int as total, count(*) filter (where u.id in (select unnest(unit_ids) from file))::int as have
-    from unit u where u.kind = 'episode' and u.monitored and u.air_date <= current_date group by u.work_id`;
+    select u.work_id, count(*)::int as total, count(h.id)::int as have
+    from unit u left join (select distinct unnest(unit_ids) as id from file) h on h.id = u.id
+    where u.kind = 'episode' and u.monitored and u.air_date <= current_date group by u.work_id`;
 const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
 
 const SELECT = `

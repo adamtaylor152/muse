@@ -70,9 +70,19 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
   const rootFor = (p?: string) => [...roots].find(([r]) => p && (p === r || p.startsWith(`${r}/`)))?.[1] ?? null;
   const targets = (await importHooks.qualityProfiles?.(db, plan)) ?? new Map<number, string>();
 
+  const sharedFolders: string[] = [];
   for (const w of plan.works) {
     const parentId = w.parent ? await workForAliases(db, [w.parent]) : undefined;
-    const path = w.kind === 'album' ? null : w.path?.replace(/\/+$/, '') ?? null;
+    let path = w.kind === 'album' ? null : w.path?.replace(/\/+$/, '') ?? null;
+    // The old app let two titles share one folder (usually a duplicate entry). MUSE keeps one title per folder: the
+    // later one comes in without a folder instead of stopping the whole import.
+    if (path) {
+      const holder = (await db.query<{ id: string }>(`select id from work where path = $1`, [path])).rows[0]?.id;
+      if (holder && holder !== (await workForAliases(db, w.aliases))) {
+        sharedFolders.push(`${w.title}${w.year ? ` (${w.year})` : ''}: ${path}`);
+        path = null;
+      }
+    }
     const { id, created } = await upsertWork(db, { kind: w.kind, title: w.title, year: w.year, aliases: w.aliases, path, rootFolderId: rootFor(path ?? undefined), monitored: w.monitored, addedAt: w.addedAt });
     created ? result.works.created++ : result.works.matched++;
     const seasons = Object.fromEntries((w.units ?? []).filter((u) => u.episode === undefined).map((u) => [u.season, u.monitored]));
@@ -91,6 +101,11 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
       result.files += files.length;
     }
     if (w.kind === 'movie' || w.kind === 'series') await enqueue(db, 'refresh-metadata', { workId: id }, { dedupeKey: `refresh-metadata:${id}` });
+  }
+
+  if (sharedFolders.length) {
+    plan.warnings.push(...sharedFolders.map((s) => `Shares a folder with another title, imported without one: ${s}`));
+    await raise(db, { kind: 'shared-folder', tone: 'info', title: `${sharedFolders.length} title${sharedFolders.length === 1 ? '' : 's'} from ${plan.source.app} shared a folder with another title`, detail: `They were added without a folder; set one, or remove the duplicate. ${sharedFolders.slice(0, 20).join('; ')}${sharedFolders.length > 20 ? '; …' : ''}`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `shared-folder:${plan.source.app}` });
   }
 
   for (const [table, items] of [['indexer', plan.indexers], ['download_client', plan.downloadClients]] as const) {

@@ -81,3 +81,19 @@ test('webhook needs the secret; media server secrets never reach the browser', {
   assert.deepEqual(servers[0].settings, { url: 'http://plex:32400', token: { set: true } });
   await app.close();
 });
+
+test('two titles sharing one folder in the old app: the second comes in without a folder, the import carries on', { skip }, async () => {
+  const { emptyPlan } = await import('../../../packages/importers/src/types.ts');
+  const plan: ImportPlan = { ...emptyPlan({ app: 'radarr', version: '5' }), works: [
+    { kind: 'movie', title: 'Chaos', year: 2005, monitored: true, path: '/m/Chaos (2005)/', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '5289' }] },
+    { kind: 'movie', title: 'Chaos', year: 2005, monitored: true, path: '/m/Chaos (2005)', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '39914' }] },
+    { kind: 'movie', title: 'After', year: 2010, monitored: true, path: '/m/After (2010)', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '111' }] },
+  ] };
+  const r = await applyPlan(db, plan);
+  assert.equal(r.works.created, 3);
+  const { rows } = await db.query(`select w.path from work w join external_id e on e.work_id = w.id where e.provider = 'tmdb' and e.value = any ($1) order by e.value`, [['111', '39914', '5289']]);
+  assert.deepEqual(rows.map((x) => x.path), ['/m/After (2010)', null, '/m/Chaos (2005)']);
+  assert.equal((await db.query(`select count(*)::int as n from attention where kind = 'shared-folder'`)).rows[0].n, 1);
+  await applyPlan(db, plan);
+  assert.equal((await db.query(`select count(*)::int as n from work where title = 'Chaos'`)).rows[0].n, 2, 're-running matches both by ID, no duplicates');
+});
