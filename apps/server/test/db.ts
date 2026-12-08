@@ -10,6 +10,9 @@ export async function testDb(name: string) {
   const schema = `test_${name}_${process.pid}_${Date.now()}`;
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
+  // Into public first: with only the test schema on the search path, the first migration would put it there, and dropping
+  // that schema would take it from every other test file running at the same time (a fresh database, as in CI).
+  await admin.query(`create extension if not exists pg_trgm schema public`).catch(() => {}); // another file won the race
   await admin.query(`create schema ${schema}`);
   await admin.end();
   const db = new pg.Pool({ connectionString: url, options: `-c search_path=${schema},public` });
