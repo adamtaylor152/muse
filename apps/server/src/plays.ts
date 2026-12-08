@@ -267,7 +267,7 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   app.get('/api/me/sharing', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
-    return (await db.query(`select share_activity as share, plex_id is not null as plex from app_user where id = $1`, [req.user.id])).rows[0];
+    return (await db.query(`select share_activity as share, plex_id is not null as plex, plex_id as account from app_user where id = $1`, [req.user.id])).rows[0];
   });
   app.put<{ Body: { share: boolean } }>('/api/me/sharing', { schema: { body: { type: 'object', required: ['share'], additionalProperties: false, properties: { share: { type: 'boolean' } } } } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });

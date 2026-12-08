@@ -61,6 +61,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
   { kind: 'refresh-plays', everyMs: 5 * 60_000 },
+  { kind: 'library-snapshot', everyMs: 24 * HOUR },
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },

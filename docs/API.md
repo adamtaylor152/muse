@@ -180,7 +180,12 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET | `/api/history` | Plays, newest first. `?workId`, `?userId`, `?account` (Plex account ID), `?before` (ISO time, for paging), `?limit` (1–200, default 50). Each: who, what, `startedAt`, `stoppedAt`, `watchedMs`, `positionMs`, `durationMs`, `complete` (90% watched), `decision` (direct play/direct stream/transcode), `player`, `source` (`live` or `plex_history`), `sessions` (streams merged into the play). |
 | GET | `/api/works/:id/watchers` | Everyone who watched a title: `account, name, avatar, userId, plays, finished, watchedMs, lastAt`. |
 | GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): who, what, state, position, player, decision. |
-| GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also says whether your account has Plex linked (`plex`). |
+| GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also gives `plex` (whether Plex is linked) and `account` (your Plex account ID, for your own stats). |
+
+### Stats (`stats.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/stats` | `?from&to` (ISO times, default the last 30 days), `?account` (one person), `?tz` (IANA time zone for days and hours, default UTC). Plays follow the same privacy as history. Returns `totals` and `previous` (the same length of time before), `daily`, `heatmap` (weekday × hour), `calendar` (the last year) and `streaks`, `titles` (top 12 with posters and watcher faces), `people`, `players`, `decisions`, `peak` (most streams at once), `binge`, `library` (by kind, by resolution, growth from snapshots and file dates), `firstWatch` (median time from download to first watch), `unwatchedRequests` (your own unless admin). Admins also get `disk` (space by when last watched) and `cleanup` (biggest never-watched and not-watched-in-a-year titles); others get `null`. |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 

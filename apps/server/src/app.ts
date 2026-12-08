@@ -10,6 +10,7 @@ import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
 import { authRoutes } from './auth.ts';
 import { playsRoutes } from './plays.ts';
+import { statsRoutes } from './stats.ts';
 import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
@@ -102,6 +103,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   coreRoutes(app, { db, tmdb });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db });
+  statsRoutes(app, { db });
   importRoutes(app, { db, fetch: fetchImpl });
   acquireRoutes(app, { db, fetch: fetchImpl });
   wantedRoutes(app, { db });

@@ -12,6 +12,7 @@ const TABS = [
   { path: '/tv', label: 'TV' },
   { path: '/music', label: 'Music' },
   { path: '/requests', label: 'Requests' },
+  { path: '/stats', label: 'Stats' },
 ] as const;
 
 const SOURCES = [

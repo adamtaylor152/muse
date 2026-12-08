@@ -57,6 +57,8 @@ Built: live recording from the websocket plus a 30 s poll, plays worked out by v
 - Webhooks stay optional (they need Plex Pass) and are deduplicated against the live feed.
 
 ### 5. Analytics page
+Built: a nightly library snapshot, `/api/stats`, and a Stats page (in the top bar) with period-over-period totals, hours per day, weekday × hour heatmap, a year calendar with streaks, a poster wall of the most watched with watcher faces, people, movies vs TV, biggest binge, download-to-first-watch, playback (direct play/stream/transcode, players, peak streams), library composition, resolutions and growth, disk space by last watched with clean-up lists, requested-but-unwatched titles, filters by range and person, and a Rewind story for your year. Charts are hand-built SVG and HTML, so no chart library. Not yet: the request → download → watch flow chart, how similar people's tastes are, and hiding breakdowns of fewer than 3 people (only people who opted in to sharing appear to non-admins).
+
 - **Start a nightly library snapshot early.** Library growth history can't be rebuilt after files are deleted.
 - Daily totals updated as each play ends. Heavy stats (streaks, binges, how similar users' tastes are, Rewind) run nightly. Bucket by day and hour in each viewer's timezone.
 - **Stats only we can show**, because we hold requests, downloads, files and plays:
@@ -69,5 +71,5 @@ Built: live recording from the websocket plus a 30 s poll, plays worked out by v
 - **Privacy:** admins see everything; users see their own history plus server totals. Showing your history to others is opt-in. Breakdowns covering fewer than 3 people are hidden.
 
 ## Open decisions
-- Chart library. The conventions say no new dependencies. Recommendation: visx (~49 kB) for the core charts, with ECharts loaded only on the pages that need the disk usage and flow charts.
-- Whether viewing history is visible to other users by default.
+- Chart library: decided against one. The Stats page draws its charts in SVG and HTML (a few hundred lines), keeping to the no-new-dependencies rule.
+- Whether viewing history is visible to other users by default: decided no. Each person opts in under Settings, Your account.

@@ -9,6 +9,7 @@ import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
 import type { QueueRow } from './activity.tsx';
+import { Watchers, WatchHistory } from './history.tsx';
 
 type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } } };
 type Season = Unit & { episodes: Unit[] };
@@ -35,9 +36,10 @@ export function WorkPage() {
         <div>
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.year].filter(Boolean).join(', ')}</p>
+          <Watchers workId={id} />
         </div>
       </div>
-      <WorkPanel workId={id} standalone />
+      <WorkPanel workId={id} standalone tail={<WatchHistory workId={id} />} />
     </article>
   );
 }

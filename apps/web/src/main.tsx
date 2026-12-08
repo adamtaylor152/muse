@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { Activity, Attention, Calendar, Queue } from './activity.tsx';
 import { AuthGate } from './auth.tsx';
 import { History } from './history.tsx';
+import { StatsPage } from './stats.tsx';
 import { Home, Library, Title } from './pages.tsx';
 import { PersonPage } from './person.tsx';
 import { Requests } from './requests.tsx';
@@ -35,6 +36,7 @@ const routeTree = root.addChildren([
   page('/import-files', ImportFiles),
   page('/activity', Activity),
   page('/history', History),
+  page('/stats', StatsPage),
   page('/settings', Settings),
   page('/credits', Credits),
 ]);
