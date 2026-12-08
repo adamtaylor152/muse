@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
 import { promisify } from 'node:util';
-import { checkPin, createPin, JellyfinServer, plexFriends, plexUser } from '@muse/mediaserver';
+import { checkPin, createPin, JellyfinServer, plexFriends, plexHomeUsers, plexUser } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { getSetting, setSetting } from './jobs.ts';
@@ -41,7 +41,51 @@ async function startSession(db: pg.Pool, reply: FastifyReply, userId: string) {
 
 const userCount = async (db: pg.Pool) => (await db.query<{ n: number }>(`select count(*)::int as n from app_user`)).rows[0]!.n;
 
-export const USER_COLS = `id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
+type Q = Pick<pg.PoolClient, 'query'>;
+const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
+
+/** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
+async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean }) {
+  let name = u.username;
+  for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
+  const { rows: [r] } = await db.query<{ id: string }>(
+    `insert into app_user (username, email, plex_id, avatar, password_hash, roles) values ($1, $2, $3, $4, $5, $6) returning id`,
+    [name, u.email, u.plexId ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles],
+  );
+  return r!.id;
+}
+
+/** Links a Plex account to the existing account with the same email (Plex emails are verified). Returns its id, if any. */
+async function linkByEmail(db: Q, p: { id: number; email?: string; thumb?: string }) {
+  if (!p.email) return undefined;
+  const { rows: [r] } = await db.query<{ id: string }>(
+    `update app_user set plex_id = $2, avatar = coalesce(avatar, $3) where id = (select id from app_user where lower(email) = lower($1) and plex_id is null limit 1) returning id`,
+    [p.email, String(p.id), p.thumb ?? null],
+  );
+  return r?.id;
+}
+
+/** Uses an invite once: locks it, creates the account with `create`, marks it used. Undefined if the invite is expired or used. */
+async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { email: string | null; roles: string[] }) => Promise<string>) {
+  const c = await db.connect();
+  try {
+    await c.query('begin');
+    const { rows: [inv] } = await c.query<{ id: string; email: string | null; roles: string[] }>(
+      `select id, email, roles from invite where token_hash = $1 and used_at is null and expires_at > now() for update`, [hashToken(token)]);
+    if (!inv) { await c.query('rollback'); return undefined; }
+    const id = await create(c, inv);
+    await c.query(`update invite set used_at = now(), used_by = $2 where id = $1`, [inv.id, id]);
+    await c.query('commit');
+    return id;
+  } catch (e) {
+    await c.query('rollback');
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
   // Calendar apps can't send headers, so the read-only ICS feed also takes the key in the URL.
@@ -154,26 +198,130 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
     return { id: pin.id, authUrl: pin.authUrl };
   });
-  app.get<{ Params: { id: string } }>('/api/auth/plex/:id', async (req, reply) => {
+  /** People the owner shares Plex with: friends plus Plex Home members. */
+  const plexPeople = async (ownerToken: string) => {
+    const [friends, home] = await Promise.all([plexFriends(ownerToken, { fetch: f }), plexHomeUsers(ownerToken, { fetch: f })]);
+    return [...friends, ...home.filter((h) => !friends.some((fr) => fr.id === h.id))];
+  };
+  app.get<{ Params: { id: string }; Querystring: { invite?: string } }>('/api/auth/plex/:id', async (req, reply) => {
     const token = await checkPin(Number(req.params.id), { clientId: await plexClientId(), fetch: f });
     if (!token) return { done: false };
     const pu = await plexUser(token, { fetch: f });
-    let { rows: [u] } = await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)]);
-    if (!u) {
+    let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
+    if (!id) {
       const n = await userCount(db);
       const ownerToken = await getSetting<string>(db, 'plex.token');
-      const shared = n > 0 && ownerToken ? (await plexFriends(ownerToken, { fetch: f })).some((fr) => String(fr.id) === String(pu.id)) : false;
-      if (n > 0 && !shared) return reply.code(403).send({ error: 'This Plex account doesn’t have access to the server. Ask the owner to share it with you.' });
-      ({ rows: [u] } = await db.query<{ id: string }>(
-        `insert into app_user (username, email, plex_id, avatar, roles) values ($1, $2, $3, $4, $5) on conflict (username) do update set plex_id = excluded.plex_id returning id`,
-        [pu.username, pu.email, String(pu.id), pu.thumb ?? null, n === 0 ? ['admin'] : ['request', 'create_issues']],
-      ));
-      if (n === 0) await setSetting(db, 'plex.token', token);
+      const plexAccount = { username: pu.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? null };
+      if (n === 0) {
+        id = await addUser(db, { ...plexAccount, roles: ['admin'] });
+        await setSetting(db, 'plex.token', token);
+      } else if (req.query.invite) {
+        id = await redeemInvite(db, req.query.invite, (c, inv) => addUser(c, { ...plexAccount, email: plexAccount.email ?? inv.email, roles: inv.roles }));
+        if (!id) return reply.code(410).send({ error: INVITE_GONE });
+      } else {
+        const shared = ownerToken ? (await plexPeople(ownerToken)).some((p) => p.id === pu.id) : false;
+        if (!shared) return reply.code(403).send({ error: 'This Plex account doesn’t have access to the server. Ask the owner to share it with you, or for an invite link.' });
+        id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'] }));
+      }
     }
     // Kept server-side for watchlist sync (never returned to the browser); refreshed on every Plex sign-in.
-    await setSetting(db, `plex.userToken:${u!.id}`, token);
-    await startSession(db, reply, u!.id);
+    await setSetting(db, `plex.userToken:${id}`, token);
+    await startSession(db, reply, id);
     return { done: true };
+  });
+
+  // ---------- Invites ----------
+  const adminOnly = (req: FastifyRequest, reply: FastifyReply) => (can(req.user, 'admin') ? undefined : reply.code(403).send({ error: 'Only an admin can change this' }));
+  app.get('/api/invites', async (req, reply) => adminOnly(req, reply) ?? (await db.query(
+    `select i.id, i.email, i.note, i.roles, i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
+       from invite i left join app_user u on u.id = i.used_by order by i.created_at desc`,
+  )).rows);
+  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number } }>('/api/invites', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { email: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 200 }, roles: { type: 'array', items: { type: 'string' } }, days: { type: 'integer', minimum: 1, maximum: 90 } } } },
+  }, async (req, reply) => {
+    const token = randomBytes(24).toString('base64url');
+    const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
+      `insert into invite (token_hash, email, note, roles, created_by, expires_at) values ($1, $2, $3, $4, $5, now() + make_interval(days => $6)) returning id, expires_at as "expiresAt"`,
+      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], req.user?.id ?? null, req.body.days ?? 7],
+    );
+    // The token is only ever shown here; the browser turns it into a link.
+    return reply.code(201).send({ ...inv, token });
+  });
+  app.delete<{ Params: { id: string } }>('/api/invites/:id', async (req, reply) => {
+    const r = await db.query(`delete from invite where id = $1`, [req.params.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Invite not found' });
+  });
+  /** Public: what an invite link is for, so the page can greet the person. */
+  app.get<{ Params: { token: string } }>('/api/auth/invite/:token', async (req, reply) => {
+    const { rows: [inv] } = await db.query(`select email, expires_at as "expiresAt" from invite where token_hash = $1 and used_at is null and expires_at > now()`, [hashToken(req.params.token)]);
+    return inv ?? reply.code(410).send({ error: INVITE_GONE });
+  });
+  /** Accept an invite with a new username and password (no Plex needed). */
+  app.post<{ Params: { token: string }; Body: { username: string; password: string } }>('/api/auth/invite/:token', {
+    schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1, maxLength: 60 }, password: { type: 'string', minLength: 8 } } } },
+  }, async (req, reply) => {
+    const taken = (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [req.body.username])).rowCount;
+    if (taken) return reply.code(409).send({ error: 'That username is taken. Pick another.' });
+    const id = await redeemInvite(db, req.params.token, async (c, inv) =>
+      addUser(c, { username: req.body.username, email: inv.email, passwordHash: await hashPassword(req.body.password), roles: inv.roles, exactUsername: true }));
+    if (!id) return reply.code(410).send({ error: INVITE_GONE });
+    await startSession(db, reply, id);
+    return reply.code(201).send({ ok: true });
+  });
+
+  // ---------- Linking Plex to an existing account ----------
+  app.post('/api/me/plex', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
+    return { id: pin.id, authUrl: pin.authUrl };
+  });
+  app.get<{ Params: { id: string } }>('/api/me/plex/:id', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const token = await checkPin(Number(req.params.id), { clientId: await plexClientId(), fetch: f });
+    if (!token) return { done: false };
+    const pu = await plexUser(token, { fetch: f });
+    const other = (await db.query(`select 1 from app_user where plex_id = $1 and id <> $2`, [String(pu.id), req.user.id])).rowCount;
+    if (other) return reply.code(409).send({ error: 'That Plex account is already linked to someone else’s MUSE account.' });
+    await db.query(`update app_user set plex_id = $2, avatar = coalesce(avatar, $3), email = coalesce(email, $4) where id = $1`, [req.user.id, String(pu.id), pu.thumb ?? null, pu.email ?? null]);
+    await setSetting(db, `plex.userToken:${req.user.id}`, token);
+    return { done: true, username: pu.username };
+  });
+  app.delete('/api/me/plex', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const { rows: [u] } = await db.query<{ other: boolean }>(`select (password_hash is not null or jellyfin_id is not null or oidc_sub is not null) as other from app_user where id = $1`, [req.user.id]);
+    if (!u?.other) return reply.code(400).send({ error: 'Set a password first, so you can still sign in without Plex.' });
+    await db.query(`update app_user set plex_id = null where id = $1`, [req.user.id]);
+    await db.query(`delete from setting where key = $1`, [`plex.userToken:${req.user.id}`]);
+    return { ok: true };
+  });
+  /** How the signed-in person can sign in, for their account page. */
+  app.get('/api/me/logins', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    return (await db.query(`select plex_id is not null as plex, password_hash is not null as password, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso from app_user where id = $1`, [req.user.id])).rows[0];
+  });
+  app.post<{ Body: { password: string; current?: string } }>('/api/me/password', {
+    schema: { body: { type: 'object', required: ['password'], properties: { password: { type: 'string', minLength: 8 }, current: { type: 'string' } } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const { rows: [u] } = await db.query<{ password_hash: string | null }>(`select password_hash from app_user where id = $1`, [req.user.id]);
+    if (u?.password_hash && !(await checkPassword(req.body.current ?? '', u.password_hash))) return reply.code(401).send({ error: 'Your current password is wrong' });
+    await db.query(`update app_user set password_hash = $2 where id = $1`, [req.user.id, await hashPassword(req.body.password)]);
+    return { ok: true };
+  });
+
+  /** Adds everyone the owner shares Plex with (friends and Plex Home, managed users too). Matching emails link to existing accounts. */
+  app.post('/api/users/import-plex', async (_req, reply) => {
+    const ownerToken = await getSetting<string>(db, 'plex.token');
+    if (!ownerToken) return reply.code(400).send({ error: 'Connect Plex first (Settings → Servers).' });
+    const owner = await plexUser(ownerToken, { fetch: f });
+    let added = 0, linked = 0;
+    for (const p of await plexPeople(ownerToken)) {
+      if (p.id === owner.id || (await db.query(`select 1 from app_user where plex_id = $1`, [String(p.id)])).rowCount) continue;
+      if (await linkByEmail(db, p)) { linked++; continue; }
+      await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'] });
+      added++;
+    }
+    return { added, linked };
   });
 
   app.post<{ Body: { username: string; password: string } }>('/api/auth/jellyfin', async (req, reply) => {

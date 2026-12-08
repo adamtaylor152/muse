@@ -1,7 +1,7 @@
 // Settings: every connection is set up once and shared by movies, TV and music.
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { absolute, api, useApi } from './api.ts';
-import { signOut, useMe } from './auth.tsx';
+import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
 import { QualityTargets } from './quality.tsx';
@@ -132,14 +132,12 @@ function Servers() {
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
   const signInPlex = async () => {
-    const pin = await api<{ id: number; authUrl: string }>('/plex/pin', { method: 'POST' });
-    const w = window.open(pin.authUrl, 'plex', 'width=600,height=700');
-    for (let i = 0; i < 120; i++) {
-      await new Promise((r) => setTimeout(r, 2000));
-      const r = await api<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>(`/plex/pin/${pin.id}`);
-      if (r.done) { w?.close(); setPlex({ user: r.user!.username, servers: r.servers! }); return; }
+    try {
+      const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
+      setPlex({ user: r.user!.username, servers: r.servers! });
+    } catch (e) {
+      toast((e as Error).message);
     }
-    toast('Plex sign-in timed out. Try again.');
   };
   const addPlex = async (s: PlexServer, uri: string) => {
     try {
@@ -523,7 +521,7 @@ export function BrowserPush({ onDone }: { onDone?: () => void }) {
 
 // ---------- People ----------
 const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
-type UserRow = { id: string; username: string; email: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plex: boolean; jellyfin: boolean; sso: boolean; requests: number };
+type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plex: boolean; jellyfin: boolean; sso: boolean; requests: number };
 
 function People() {
   const { data, reload } = useApi<UserRow[]>('/users');
@@ -534,10 +532,20 @@ function People() {
     reload();
   };
   return (
-    <Panel title="People" lede="Everyone who can use MUSE. People you share Plex with can sign in with Plex and appear here automatically.">
+    <Panel title="People" lede="Everyone who can use MUSE. People you share Plex with can sign in with Plex. Invite anyone else with a link; they can use a password or their own Plex account.">
+      <div className="toolbar">
+        <button className="pill pill-glass" onClick={async () => {
+          try {
+            const r = await api<{ added: number; linked: number }>('/users/import-plex', { method: 'POST' });
+            toast(r.added || r.linked ? `Added ${r.added} and linked ${r.linked} ${r.added + r.linked === 1 ? 'person' : 'people'} from Plex.` : 'Everyone you share Plex with is already here.');
+            reload();
+          } catch (e) { toast((e as Error).message); }
+        }}>Add everyone from Plex</button>
+      </div>
       <ul className="rows">
         {data?.map((u) => (
           <li key={u.id} className="row row-wrap">
+            {u.avatar ? <img className="avatar" src={u.avatar} alt="" /> : <span className="avatar" aria-hidden>{u.username.slice(0, 1).toUpperCase()}</span>}
             <div className="row-main">
               <span className="row-title">{u.username}{u.id === me?.id && <small className="muted"> (you)</small>}</span>
               <small className="muted">{[u.email, u.plex && 'Plex', u.jellyfin && 'Jellyfin', u.sso && 'Single sign-on', `${u.requests} requests`].filter(Boolean).join(', ')}</small>
@@ -569,7 +577,44 @@ function People() {
         <Form submit="Add person" fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex.' }]}
           onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
       ) : <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a person</button>}
+      <Invites />
     </Panel>
+  );
+}
+
+type InviteRow = { id: string; email: string | null; note: string | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
+function Invites() {
+  const { data, reload } = useApi<InviteRow[]>('/invites');
+  const [link, setLink] = useState<string>();
+  const [making, setMaking] = useState(false);
+  const open = data?.filter((i) => !i.usedAt && new Date(i.expiresAt) > new Date()) ?? [];
+  return (
+    <>
+      <h3>Invites</h3>
+      {open.length > 0 && (
+        <ul className="rows">
+          {open.map((i) => (
+            <li key={i.id} className="row">
+              <div className="row-main">
+                <span className="row-title">{i.note || i.email || 'Invite link'}</span>
+                <small className="muted">{[i.email, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(', ')}</small>
+              </div>
+              <button className="pill pill-glass" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {link && <p className="callout">Send this link to the person you’re inviting. It works once and is shown only now. <code className="copy" onClick={() => { void navigator.clipboard?.writeText(link); toast('Copied.'); }}>{link}</code></p>}
+      {making ? (
+        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }]}
+          onSubmit={async (v) => {
+            const r = await api<{ token: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days) } });
+            setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
+            setMaking(false);
+            reload();
+          }} />
+      ) : <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>}
+    </>
   );
 }
 
@@ -662,6 +707,29 @@ function WatchlistSync() {
   );
 }
 // ---------- Account ----------
+function Logins() {
+  const { data, reload } = useApi<{ plex: boolean; password: boolean }>('/me/logins');
+  const [pw, setPw] = useState(false);
+  if (!data) return null;
+  const run = (fn: () => Promise<unknown>) => fn().then(reload, (e: Error) => toast(e.message));
+  return (
+    <div className="form">
+      <h3>Sign-in</h3>
+      <p className="muted">{data.plex ? 'Your Plex account is linked: you can sign in with Plex.' : 'Link your Plex account to sign in with Plex and sync your watchlist.'}</p>
+      <div className="toolbar">
+        {data.plex
+          ? <button className="pill pill-glass" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
+          : <button className="pill pill-glass" onClick={() => run(async () => toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`)).username}.`))}>Link Plex account</button>}
+        {!pw && <button className="pill pill-glass" onClick={() => setPw(true)}>{data.password ? 'Change password' : 'Set a password'}</button>}
+      </div>
+      {pw && (
+        <Form submit="Save password" fields={[...(data.password ? [{ name: 'current', label: 'Current password', type: 'password' as const, required: true }] : []), { name: 'password', label: 'New password', type: 'password', required: true, hint: 'At least 8 characters.' }]}
+          onSubmit={async (v) => { await api('/me/password', { json: clean(v) }); toast('Password saved.'); setPw(false); reload(); }} />
+      )}
+    </div>
+  );
+}
+
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
@@ -676,6 +744,7 @@ function Account() {
       <BrowserPush />
       <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
       {me && <WatchlistSync />}
+      {me && <Logins />}
       {me && (
         <div className="toolbar">
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>

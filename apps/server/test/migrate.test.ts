@@ -13,7 +13,7 @@ test('schema migrates idempotently and models aliases, redirects and quarantine'
     await client.query(`create schema ${schema}`);
     await client.query(`set search_path to ${schema}, public`);
 
-    assert.deepEqual(await migrate(client), ['0001_init.sql', '0002_library.sql', '0003_core.sql', '0004_target_order.sql', '0005_integration_options.sql', '0006_large_libraries.sql', '0007_api_cache.sql']);
+    assert.deepEqual(await migrate(client), ['0001_init.sql', '0002_library.sql', '0003_core.sql', '0004_target_order.sql', '0005_integration_options.sql', '0006_large_libraries.sql', '0007_api_cache.sql', '0008_invites.sql']);
     assert.deepEqual(await migrate(client), [], 'second run applies nothing');
 
     const { rows: [work] } = await client.query(

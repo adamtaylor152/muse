@@ -25,6 +25,8 @@ Research done 2026-12-08. Full reports:
 ## Plan
 
 ### 1. Users and invites (Seerr-style)
+Built: invite links, accepting with a password or Plex, linking and unlinking Plex on your own account, setting your own password, importing Plex friends and Home users, linking by matching email, and Plex sign-in no longer taking over a local account with the same username. Not yet: emailing invites, the JWT sign-in, an identity table (the `plex_id` column on `app_user` covers one Plex account per person), and encrypting stored tokens.
+
 - Invites: a single-use invite link or email. Someone without a Plex account gets a local account with a password.
 - An identity table: user, provider, Plex id/uuid, encrypted token, token kind, expiry. A signed-in user can link their Plex account later. A Plex account already linked to someone else is refused.
 - Import Plex friends and Home users with their avatars, including managed Home users with no email (Seerr drops them). Serve avatars through our own cache.

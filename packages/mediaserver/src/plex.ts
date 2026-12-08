@@ -1,4 +1,4 @@
-import { requestJson, query, trimSlash, type Fetch } from './http.ts';
+import { requestJson, query, trimSlash, HttpError, type Fetch } from './http.ts';
 import { parseGuids, type Alias } from './guids.ts';
 
 const PLEX_TV = 'https://plex.tv';
@@ -87,6 +87,18 @@ export async function plexFriends(token: string, o: TokenOpts = {}): Promise<Ple
     headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
   });
   return list.map(toAccount);
+}
+
+/** Members of the owner's Plex Home, including managed users (who have no email or password of their own). The endpoint only speaks XML. */
+export async function plexHomeUsers(token: string, o: TokenOpts = {}): Promise<(PlexAccount & { managed: boolean })[]> {
+  const url = `${PLEX_TV}/api/home/users`;
+  const res = await (o.fetch ?? fetch)(url, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
+  if (!res.ok) throw new HttpError(res.status, url, await res.text());
+  // ponytail: attribute regex, not an XML parser; the response is a flat list of <User .../> elements.
+  return [...(await res.text()).matchAll(/<User\b([^>]*)>/g)].map(([, attrs]) => {
+    const a = Object.fromEntries([...attrs!.matchAll(/(\w+)="([^"]*)"/g)].map(([, k, v]) => [k!, v!.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')]));
+    return { ...toAccount({ ...a, id: Number(a.id) }), managed: a.restricted === '1' || !a.email };
+  });
 }
 
 export interface PlexConnection {

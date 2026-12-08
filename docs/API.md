@@ -45,7 +45,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/auth/login` | `{ username, password }`: starts a session. |
 | POST | `/api/auth/logout` | Ends the session. |
 | POST | `/api/auth/plex` | Starts Plex PIN sign-in; returns the PIN and the URL to send the user to. |
-| GET | `/api/auth/plex/:id` | Polls the PIN; signs in once approved. |
+| GET | `/api/auth/plex/:id` | `?invite=` optional. Polls the PIN; signs in once approved. A new Plex account gets in if it's the first account, has a valid invite, or the owner shares Plex with it (friends and Plex Home). A shared account whose email matches an existing account is linked to it. A clashing username gets a number added. |
+| GET | `/api/auth/invite/:token` | Public. `{ email, expiresAt }` for a valid invite; 410 if expired or used. |
+| POST | `/api/auth/invite/:token` | Public. `{ username, password }`: accepts the invite with a new account and signs in. 409 if the username is taken, 410 if the invite is gone. |
 | POST | `/api/auth/jellyfin` | `{ username, password }`: sign in with a Jellyfin/Emby account. |
 | GET | `/api/auth/oidc/start` | Redirects to the OpenID Connect provider (authorization code + PKCE). |
 | GET | `/api/auth/oidc/callback` | Where the provider sends the user back. |
@@ -54,6 +56,14 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, PUT | `/api/me/views` | The user's saved library views. |
 | GET | `/api/me/quota` | The user's request allowance and what's left. |
 | GET, PUT | `/api/me/watchlist` | Whether the user's Plex watchlist becomes requests. |
+| GET | `/api/me/logins` | `{ plex, password, jellyfin, sso }`: how the signed-in user can sign in. |
+| POST | `/api/me/password` | `{ password, current? }`: sets or changes the user's password. `current` is required once one is set. |
+| POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |
+| GET | `/api/me/plex/:id` | Polls the PIN; links once approved. 409 if that Plex account belongs to someone else. |
+| DELETE | `/api/me/plex` | Unlinks Plex. 400 unless the user has another way to sign in. |
+| GET, POST | `/api/invites` | Admin. List invites; make one `{ email?, note?, roles?, days? }` (default 7 days, request and report roles). The token comes back once, in the POST response; the link is `<MUSE address>/#/invite/<token>`. |
+| DELETE | `/api/invites/:id` | Admin. Cancels an invite. |
+| POST | `/api/users/import-plex` | Admin. Adds everyone the owner shares Plex with (friends and Plex Home, managed users included); links by matching email. Returns `{ added, linked }`. |
 | GET, POST | `/api/users` | List users; add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
 | PATCH, DELETE | `/api/users/:id` | Change or remove a user. You can't remove your own admin role. |
 | GET, PUT | `/api/settings/auth` | `{ publicUrl?, oidc? }`. |

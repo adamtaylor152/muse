@@ -7,6 +7,7 @@ import {
   parsePlexWebhook,
   plexResources,
   plexUser,
+  plexHomeUsers,
   plexWatchlist,
   PlexServer,
   HttpError,
@@ -243,4 +244,20 @@ test('parsePlexWebhook handles multipart body, JSON string, and object', () => {
   const scrobble = parsePlexWebhook({ ...JSON.parse(json), event: 'media.scrobble' });
   assert.equal(scrobble.event, 'media.scrobble');
   assert.throws(() => parsePlexWebhook('--x\r\nContent-Disposition: form-data; name="other"\r\n\r\nhi\r\n--x--'));
+});
+
+test('plexHomeUsers reads the XML list, keeps managed users and decodes entities', async () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer friendlyName="myPlexAccount" size="2">
+  <User id="11" uuid="u-11" admin="1" restricted="0" title="Owner" username="owner" email="o@example.com" thumb="https://plex.tv/users/u-11/avatar?c=1&amp;x=2"/>
+  <User id="12" uuid="u-12" admin="0" restricted="1" title="Kids &amp; Co" username="" email="" thumb=""/>
+</MediaContainer>`;
+  const calls: string[] = [];
+  const fetch = (async (url: string, init: RequestInit) => { calls.push(new Headers(init.headers).get('x-plex-token')!); return new Response(xml); }) as typeof globalThis.fetch;
+  const users = await plexHomeUsers('owner-token', { fetch });
+  assert.deepEqual(users, [
+    { id: 11, uuid: 'u-11', username: 'owner', email: 'o@example.com', thumb: 'https://plex.tv/users/u-11/avatar?c=1&x=2', managed: false },
+    { id: 12, uuid: 'u-12', username: 'Kids & Co', email: undefined, thumb: undefined, managed: true },
+  ]);
+  assert.deepEqual(calls, ['owner-token']);
 });

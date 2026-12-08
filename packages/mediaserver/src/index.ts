@@ -5,6 +5,7 @@ export {
   checkPin,
   plexUser,
   plexFriends,
+  plexHomeUsers,
   plexResources,
   plexWatchlist,
   parsePlexWebhook,
