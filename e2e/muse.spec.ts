@@ -117,6 +117,18 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   await expect.poll(async () => (await fetch('http://127.0.0.1:4200/plex-refreshes')).json(), { timeout: 20_000 }).toContain(join(movies, 'Quiet Harbour (2003)'));
 });
 
+test('settings search finds a setting, and one bar saves the page', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings');
+  await page.getByLabel('Search settings').fill('stalled');
+  await page.getByRole('button', { name: /Give up on a stalled download/ }).click();
+  await page.getByLabel('Give up on a stalled download after').fill('45');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeHidden();
+  await page.reload();
+  await expect(page.getByLabel('Give up on a stalled download after')).toHaveValue('45');
+});
+
 test('signing out returns to the sign-in screen, and signing back in works', async ({ page }) => {
   await signIn(page);
   await page.goto('/#/settings?s=account');
