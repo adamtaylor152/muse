@@ -11,6 +11,7 @@ import { aggregator, PROVIDER_RATES, throttle } from '../../packages/cache/src/i
 import { Tmdb } from '../../packages/metadata/src/index.ts';
 import { parse } from '../../packages/parser/src/index.ts';
 import { hashPassword } from '../../apps/server/src/auth.ts';
+import { plannedPath } from '../../apps/server/src/acquire.ts';
 import { setConfig } from '../../apps/server/src/config.ts';
 import { enqueue, raise } from '../../apps/server/src/jobs.ts';
 import { addToLibrary, type TmdbType } from '../../apps/server/src/library.ts';
@@ -120,14 +121,17 @@ for (const t of TITLES) {
   await db.query(`update work set path = $2 where id = $1`, [e.id, folder]);
   if (t.type === 'tv') await handlers['sync-episodes']!({ workId: e.id });
   const files: { path: string; name: string; gb: number; days: number }[] = [];
-  if (t.file) files.push({ path: join(folder, `${t.file.name}.mkv`), name: t.file.name, gb: t.file.gb, days: t.file.days });
+  // Files sit where an import would have put them: renamed by the naming format, not the release name.
+  const w = { id: e.id, kind: t.type === 'movie' ? 'movie' : 'series', title: e.title, year: e.year ?? null, path: folder, root_folder_id: null };
+  const named = async (name: string) => (await plannedPath(db, w, parse(name), '.mkv')) ?? join(folder, `${name}.mkv`);
+  if (t.file) files.push({ path: await named(t.file.name), name: t.file.name, gb: t.file.gb, days: t.file.days });
   for (const [s, spec] of Object.entries(t.seasons ?? {})) {
     const { rows } = await db.query<{ n: number }>(
       `select (u.numbering->'aired'->>'episode')::int as n from unit u where u.work_id = $1 and u.kind = 'episode' and (u.numbering->'aired'->>'season')::int = $2 order by 1`, [e.id, Number(s)]);
     for (const { n } of rows) {
       if (spec.episodes !== 'all' && !spec.episodes.includes(n)) continue;
       const name = spec.name.replace('{S}', pad(Number(s))).replace('{E}', pad(n));
-      files.push({ path: join(folder, `Season ${pad(Number(s))}`, `${name}.mkv`), name, gb: spec.gb, days: spec.days - n * 0.2 });
+      files.push({ path: await named(name), name, gb: spec.gb, days: spec.days - n * 0.2 });
     }
   }
   for (const f of files) {

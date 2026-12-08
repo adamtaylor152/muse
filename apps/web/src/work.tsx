@@ -12,7 +12,7 @@ import type { QueueRow } from './activity.tsx';
 
 type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } } };
 type Season = Unit & { episodes: Unit[] };
-type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; releaseGroup?: string; version?: string }; importedAt: string | null };
+type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string }; importedAt: string | null };
 export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[] };
 type Target = { id: string; name: string; isDefault: boolean };
 
@@ -54,6 +54,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
   const [edition, setEdition] = useState(false);
   // Episode rows render only for opened seasons: a long-running daily show can have thousands.
   const [openSeasons, setOpenSeasons] = useState<ReadonlySet<string>>(new Set());
+  const [showHistory, setShowHistory] = useState(false);
   if (!data) return null;
   const e = data.entry;
 
@@ -84,6 +85,13 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
   const downloading = new Set((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds));
   const fileOf = new Map(data.files.flatMap((f) => f.unitIds.map((u) => [u, f] as const)));
   const fileLabel = (f: FileRow) => [f.facts.resolution === '2160p' ? '4K' : f.facts.resolution, SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source, CODEC_LABEL[f.facts.videoCodec ?? '']].filter(Boolean).join(' ') || 'Have it';
+  const fileTags = (f: FileRow) => [
+    f.facts.resolution && (RES_LABEL[f.facts.resolution] ?? f.facts.resolution),
+    SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source,
+    CODEC_LABEL[f.facts.videoCodec ?? ''],
+    ...(f.facts.hdr ?? []).map((h) => HDR_LABEL[h] ?? h),
+    [f.facts.audioCodecs?.[0] && (AUDIO_LABEL[f.facts.audioCodecs[0]] ?? f.facts.audioCodecs[0]), f.facts.audioChannels, f.facts.atmos && 'Atmos'].filter(Boolean).join(' '),
+  ].filter(Boolean) as string[];
   const drop = (unitId: string) => ({
     onDragOver: (ev: React.DragEvent) => { if (ev.dataTransfer.types.includes('application/x-muse-file')) { ev.preventDefault(); ev.currentTarget.classList.add('drop'); } },
     onDragLeave: (ev: React.DragEvent) => ev.currentTarget.classList.remove('drop'),
@@ -95,20 +103,21 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
   };
 
   const defaultName = targets?.find((t) => t.isDefault)?.name ?? 'Balanced 1080p';
-  const single = !data.seasons.length && data.files.length === 1 ? data.files[0] : undefined;
-  const summary = [
-    e.episodes && `${e.episodes.have} of ${e.episodes.total} episodes`,
-    single && fileLabel(single),
-    e.sizeOnDisk > 0 && `${bytes(e.sizeOnDisk)} on disk`,
-  ].filter(Boolean).join(', ') || 'Nothing downloaded yet';
+  const history = data.activity.slice(0, showHistory ? 12 : 3);
+  const series = data.seasons.length > 0;
+  const status = e.episodes
+    ? `${e.episodes.have} of ${e.episodes.total} episodes${e.sizeOnDisk > 0 ? `, ${bytes(e.sizeOnDisk)}` : ''}`
+    : data.files.length ? undefined
+    : e.monitored ? 'Not downloaded yet. MUSE is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
 
   return (
     <section className={standalone ? 'work-panel' : 'work-panel title-section'} aria-label="Your copy">
       <div className="copy-main">
       <header className="copy-head">
         {!standalone && <h2>Your copy</h2>}
-        <p className="copy-summary">{summary}</p>
-        {e.path && <p className="muted fine copy-path" title={e.path}>{e.path}</p>}
+        {status && <p className="copy-summary">{status}</p>}
+        {e.episodes && e.episodes.total > 0 && <div className="meter copy-meter"><span style={{ width: `${(100 * e.episodes.have) / e.episodes.total}%` }} /></div>}
+        {e.path && <p className="muted fine copy-path" title={e.path}>{data.files.length ? "Saved in" : "Will be saved in"} {e.path}</p>}
       </header>
       {admin && unmatched.length > 0 && (
         <div className="callout">
@@ -128,12 +137,28 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
         </div>
       )}
 
-      {data.seasons.length > 0 && (
-        <div className="season-list">
+      {!series && data.files.length > 0 && (
+        <ul className="grouped copies">
+          {data.files.map((f) => (
+            <li key={f.id}>
+              <div className="copy-file-top">
+                <span className="release-facts">{fileTags(f).map((t, i) => <span key={t} className={i === 0 && f.facts.resolution ? 'tag tag-res' : 'tag'}>{t}</span>)}</span>
+                <span className="copy-size">{bytes(f.size)}</span>
+              </div>
+              <span className="file-name">{f.path.split('/').pop()}</span>
+              <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `released by ${f.facts.releaseGroup}`].filter(Boolean).join(', ')}</small>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {series && (
+        <div>
           <div className="section-head">
             <h3>Seasons</h3>
             {admin && <button className="link-btn" onClick={async () => { await api(`/works/${workId}/monitor-future`, { method: 'POST' }); reload(); toast('Only new episodes will be downloaded.'); }}>Only download new episodes</button>}
           </div>
+          <div className="grouped season-list">
           {[...data.seasons].reverse().map((s) => {
             const have = s.episodes.filter((x) => x.hasFile).length;
             return (
@@ -141,10 +166,11 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
                 <summary>
                   <span className="season-name">{s.number === 0 ? 'Specials' : `Season ${s.number}`}</span>
                   {s.episodes.length === 0 ? <>
-                    <span className="muted">No episodes announced yet</span>
+                    <span className="muted season-note">Not announced yet</span>
                     <span className="badge badge-off">Coming</span>
                   </> : <>
-                    <span className="muted">{have} of {s.episodes.length}</span>
+                    <span className="muted season-count">{have} of {s.episodes.length}</span>
+                    <span className="meter"><span style={{ width: `${(100 * have) / s.episodes.length}%` }} /></span>
                     <span className={have === s.episodes.length ? 'badge badge-available' : s.monitored ? 'badge badge-wanted' : 'badge badge-off'}>{have === s.episodes.length ? 'Complete' : s.monitored ? 'Wanted' : 'Skipped'}</span>
                   </>}
                 </summary>
@@ -172,29 +198,18 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
               </details>
             );
           })}
+          </div>
         </div>
       )}
-
-      {data.files.length > (single ? 1 : 0) && !data.seasons.length && (
-        <div>
-          <h3>Files</h3>
-          <ul className="files">
-            {data.files.map((f) => (
-              <li key={f.id}>
-                <span className="file-name">{f.path.split('/').pop()}</span>
-                <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, fileLabel(f), f.facts.releaseGroup, bytes(f.size)].filter(Boolean).join(', ')}</small>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {single && <p className="muted fine file-name">{single.path.split('/').pop()}{single.facts.releaseGroup ? `, released by ${single.facts.releaseGroup}` : ''}</p>}
 
       {data.activity.length > 0 && (
-        <details className="copy-history">
-          <summary><h3>History</h3><span className="muted">{ago(data.activity[0]!.at)}: {data.activity[0]!.message}</span></summary>
-          <ol className="timeline compact">{data.activity.slice(0, 8).map((a) => <li key={a.id}><time dateTime={a.at}>{ago(a.at)}</time><div className="timeline-body"><p>{a.message}</p></div></li>)}</ol>
-        </details>
+        <div className="copy-history">
+          <div className="section-head">
+            <h3>History</h3>
+            {data.activity.length > 3 && <button className="link-btn" onClick={() => setShowHistory(!showHistory)}>{showHistory ? 'Show less' : 'Show more'}</button>}
+          </div>
+          <ol className="grouped history">{history.map((a) => <li key={a.id}><span title={a.message}>{a.message}</span><time className="muted" dateTime={a.at}>{ago(a.at)}</time></li>)}</ol>
+        </div>
       )}
       </div>
 

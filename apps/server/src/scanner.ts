@@ -164,7 +164,9 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     await db.query(
       `insert into file (work_id, path, size, mtime, release_title, facts)
        select $1, p, s, m, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::timestamptz[], $5::text[], $6::text[]) as t(p, s, m, r, f)
-       on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime, facts = excluded.facts`,
+       on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime,
+         -- Same size: the same file (touched, or never stamped). Keep the facts from its release name: a renamed file's name has fewer.
+         facts = case when file.size = excluded.size then file.facts else excluded.facts end`,
       [workId, changed.map((f) => f.path), changed.map((f) => f.size), changed.map((f) => f.mtime), changed.map((f) => basename(f.path)), changed.map((f) => JSON.stringify(f.facts))],
     );
     result.added = changed.length;

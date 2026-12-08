@@ -93,6 +93,12 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   assert.match(att[0].title, /Unknowable Film/);
   assert.equal(att[0].actions[0].action, 'match-folder');
 
+  // A renamed file seen again (no mtime stamped) keeps the facts recorded from its release name.
+  await db.query(`update file set mtime = null, facts = facts || '{"videoCodec":"h265","releaseGroup":"GRP"}' where path like '%Arrival%'`);
+  await scanRoot(db, tmdb, m!);
+  const { rows: kept } = await db.query(`select facts from file where path like '%Arrival%'`);
+  assert.equal(kept[0].facts.releaseGroup, 'GRP');
+
   await rm(join(movies, 'Fight Club (1999) {tmdb-550}'), { recursive: true });
   const again = await scanRoot(db, tmdb, m!);
   assert.equal(again.removed, 1);
