@@ -48,7 +48,7 @@ export function WorkPage() {
 
 /** Everything about a title that only the library knows. */
 /** `season`: show just that season's episodes (the season page) instead of the whole title. */
-export function WorkPanel({ workId, standalone = false, lead, tail, rail, season }: { workId: string; standalone?: boolean; lead?: ReactNode; tail?: ReactNode; rail?: ReactNode; season?: number }) {
+export function WorkPanel({ workId, standalone = false, lead, tail, season }: { workId: string; standalone?: boolean; lead?: ReactNode; tail?: ReactNode; season?: number }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
@@ -277,7 +277,6 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail, season
           {admin && e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
           <ReportProblem workId={workId} title={e.title} />
         </div>
-        {rail}
       </aside>}
       {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}

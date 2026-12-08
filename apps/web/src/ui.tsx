@@ -1,7 +1,8 @@
 import { Link } from '@tanstack/react-router';
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { hue, STATUS_LABEL, type Item, type Status } from './data.ts';
-import { api } from './api.ts';
+import { api, useApi } from './api.ts';
+import type { QueueRow } from './activity.tsx';
 import { canDo, useMe } from './auth.tsx';
 import { addToLibrary, entryOf, reloadLibrary, resolutionOf, statusOf, toast, useLibrary } from './library.ts';
 
@@ -57,6 +58,9 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
   const [busy, setBusy] = useState(false);
   const cls = `pill pill-white${large ? ' pill-lg' : ''}`;
   const entry = item.tmdbId && item.type !== 'music' ? entryOf(item.id, lib) : null;
+  // Only titles still waiting for files ask for the download queue.
+  const { data: queue } = useApi<QueueRow[]>(entry?.status === 'wanted' ? '/queue' : null, ['queue', 'activity']); // an import ends with an activity event
+  const active = (queue ?? []).filter((q) => q.workId === entry?.id && ['grabbed', 'downloading', 'importing'].includes(q.status));
   const run = async (fn: () => Promise<string>) => {
     setBusy(true);
     try {
@@ -80,6 +84,11 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
   const status = statusOf(item, lib);
   if (status === 'available') return <span className={`${cls} pill-static`}><Icon.check /> Ready to watch</span>;
   if (status === 'problem') return <Link to="/attention" className={cls}>Fix problem</Link>;
+  if (active.length) {
+    const q = active[0]!;
+    const text = active.length > 1 ? `Downloading ${active.length} releases` : q.status === 'importing' ? 'Importing…' : q.state === 'stalled' ? 'Download stalled' : q.progress > 0 ? `Downloading ${Math.round(q.progress * 100)}%` : 'Download starting';
+    return <Link to="/downloads" className={`pill pill-glass${large ? ' pill-lg' : ''}`}><Icon.download /> {text}</Link>;
+  }
   if (status === 'wanted' && entry) {
     return canDo(me, 'admin')
       ? <button className={cls} disabled={busy} onClick={() => run(async () => { await api(`/works/${entry.id}/search`, { method: 'POST' }); return `Searching for ${item.title}. Results show up in Activity.`; })}><Icon.search /> Search now</button>

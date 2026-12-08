@@ -279,6 +279,12 @@ await db.query(
 await db.query(`insert into media_item (server_id, key, section_key, type, title, work_id, match)
    select distinct on (x.work) $1::uuid, 's' || x.work, '2', 'show', x.show, x.work, 'matched' from jsonb_to_recordset($2::jsonb) as x(work uuid, show text)`,
   [plex!.id, JSON.stringify(shows.flat().map((it) => ({ work: it.workId, show: it.show })))]);
+// What a real sync records for each title, so "Play on Plex" shows on the films and shows the stand-in has.
+await db.query(
+  `insert into external_id (provider, namespace, value, work_id)
+   select distinct on (work_id) 'plex', $1::text, key, work_id from media_item
+   where server_id = $1::uuid and match = 'matched' and type in ('movie', 'show') and work_id is not null order by work_id, key
+   on conflict do nothing`, [plex!.id]);
 // Shows on Plex that MUSE doesn't manage, there all year.
 for (const [show, minutes, seasons] of [['The Office', 22, 4], ['Ted Lasso', 32, 3], ['Bluey', 8, 3]] as const) {
   shows.push(Array.from({ length: seasons * 10 }, (_, i): Item => ({ key: `${show}-${i}`, title: `Episode ${(i % 10) + 1}`, minutes, show, season: Math.floor(i / 10) + 1, episode: (i % 10) + 1, since: 400 })));
