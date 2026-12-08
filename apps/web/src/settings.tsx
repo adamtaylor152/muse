@@ -288,13 +288,14 @@ function Clients() {
 // ---------- Naming and files ----------
 const NAMING: [string, string][] = [['movieFolder', 'Movie folder'], ['movieFile', 'Movie file'], ['seriesFolder', 'Show folder'], ['seasonFolder', 'Season folder'], ['episodeFile', 'Episode file']];
 function Files() {
-  const { data, reload } = useApi<{ naming: Record<string, string>; hardlinkOnly: boolean }>('/settings/media');
+  const { data, reload } = useApi<{ naming: Record<string, string>; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
   if (!data) return null;
   return (
     <Panel title="Naming and files" lede="How MUSE names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
-      <Form submit="Save" initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '' }}
-        fields={[...NAMING.map(([name, label]) => ({ name, label })), { name: 'hardlinkOnly', label: 'Only hardlink, never copy (keeps seeding without using extra space)', type: 'checkbox' }]}
-        onSubmit={async (v) => { const { hardlinkOnly, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true' } }); toast('Saved.'); reload(); }} />
+      <Form submit="Save" initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '', shareRuleTags: data.shareRuleTags ? 'true' : '' }}
+        fields={[...NAMING.map(([name, label]) => ({ name, label })), { name: 'hardlinkOnly', label: 'Only hardlink, never copy (keeps seeding without using extra space)', type: 'checkbox' },
+          { name: 'shareRuleTags', label: 'Share the patterns of my custom rules so MUSE can learn those tags (only the patterns are sent)', type: 'checkbox' }]}
+        onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
     </Panel>
   );
 }

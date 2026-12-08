@@ -247,10 +247,11 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   // ---------- Acquisition settings ----------
-  app.get('/api/settings/media', async () => ({ naming: { ...DEFAULT_NAMING, ...(await getSetting<Record<string, string>>(db, 'naming')) }, hardlinkOnly: Boolean(await getSetting(db, 'hardlinkOnly')) }));
-  app.put<{ Body: { naming?: Record<string, string>; hardlinkOnly?: boolean } }>('/api/settings/media', async (req) => {
+  app.get('/api/settings/media', async () => ({ naming: { ...DEFAULT_NAMING, ...(await getSetting<Record<string, string>>(db, 'naming')) }, hardlinkOnly: Boolean(await getSetting(db, 'hardlinkOnly')), shareRuleTags: Boolean(await getSetting(db, 'shareRuleTags')) }));
+  app.put<{ Body: { naming?: Record<string, string>; hardlinkOnly?: boolean; shareRuleTags?: boolean } }>('/api/settings/media', async (req) => {
     if (req.body.naming) await setSetting(db, 'naming', req.body.naming);
     if (req.body.hardlinkOnly !== undefined) await setSetting(db, 'hardlinkOnly', req.body.hardlinkOnly);
+    if (req.body.shareRuleTags !== undefined) await setSetting(db, 'shareRuleTags', req.body.shareRuleTags === true);
     return { ok: true };
   });
 

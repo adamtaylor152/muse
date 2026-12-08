@@ -109,7 +109,24 @@ export async function feedSync(db: pg.Pool, feedUrl: string, f: Fetch = fetch) {
     if (!page.more) break;
   }
   await syncAttributePack(db, feedUrl, f);
+  await reportRuleTags(db, feedUrl, f);
   return total;
+}
+
+/**
+ * Opt-in (setting shareRuleTags): sends the patterns of custom rules, the tags the parser lacked, so the attribute pack
+ * can learn them. Only the patterns go, each once per install; nothing about the library.
+ */
+export async function reportRuleTags(db: pg.Pool, feedUrl: string, f: Fetch = fetch) {
+  if (!(await getSetting<boolean>(db, 'shareRuleTags'))) return;
+  const sent = new Set((await getSetting<string[]>(db, 'shareRuleTags.sent')) ?? []);
+  const { rows } = await db.query<{ pattern: string }>(
+    `select distinct r->>'pattern' as pattern from quality_target, json_array_elements(coalesce(config->'customRules', '[]'::json)) r where r->>'pattern' <> ''`,
+  );
+  const patterns = rows.map((r) => r.pattern).filter((p) => !sent.has(p) && p.length <= 200).slice(0, 50);
+  if (!patterns.length) return;
+  const res = await f(`${feedUrl.replace(/\/+$/, '')}/reports/tags`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ patterns }) });
+  if (res.ok) await setSetting(db, 'shareRuleTags.sent', [...sent, ...patterns]);
 }
 
 /** Takes the feed's attribute pack when it is newer than the one this install has, and teaches the parser. */

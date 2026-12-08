@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { parse } from '@muse/parser';
-import { applyChanges, feedSync } from '../src/changes.ts';
+import { applyChanges, feedSync, reportRuleTags } from '../src/changes.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -67,4 +67,16 @@ test('feed sync takes a newer attribute pack, keeps it, and the parser uses it',
   version = 2;
   await feedSync(db, 'http://feed', feed);
   assert.equal((await db.query(`select value->>'version' as v from setting where key = 'pack.attributes'`)).rows[0].v, '3', 'never goes back');
+});
+
+test('custom-rule patterns go to the feed only when shared, and each only once', { skip }, async () => {
+  await db.query(`insert into quality_target (name, config) values ('Rules', $1)`, [{ name: 'Rules', criteriaOrder: [], customRules: [{ pattern: '\\bAV1F\\b', rule: 'prefer' }] }]);
+  const posts: string[][] = [];
+  const feed = (async (_: string, init?: RequestInit) => { posts.push(JSON.parse(String(init!.body)).patterns); return Response.json({ ok: true }); }) as unknown as typeof fetch;
+  await reportRuleTags(db, 'http://feed', feed);
+  assert.equal(posts.length, 0, 'off by default');
+  await db.query(`insert into setting (key, value) values ('shareRuleTags', 'true')`);
+  await reportRuleTags(db, 'http://feed', feed);
+  await reportRuleTags(db, 'http://feed', feed);
+  assert.deepEqual(posts, [['\\bAV1F\\b']]);
 });
