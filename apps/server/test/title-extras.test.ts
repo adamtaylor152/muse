@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { buildApp, parseOmdb } from '../src/app.ts';
+import { parseOmdb } from '@muse/cache';
+import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 

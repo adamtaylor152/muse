@@ -7,7 +7,7 @@ import { after, before, test } from 'node:test';
 import { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { pruneApiCache, ttlFor } from '../src/cache.ts';
+import { pruneApiCache, ttlFor } from '@muse/cache';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;

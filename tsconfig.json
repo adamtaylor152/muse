@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["packages/*/src", "packages/*/test", "apps/server/src", "apps/server/test", "apps/feed/src", "apps/feed/test"]
+  "include": ["packages/*/src", "packages/*/test", "apps/server/src", "apps/server/test", "apps/feed/src", "apps/feed/test", "apps/aggregator/src", "apps/aggregator/test"]
 }

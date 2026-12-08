@@ -1,0 +1,9 @@
+{
+  "name": "@muse/cache",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "devDependencies": {
+    "@types/pg": "^8.15.0"
+  }
+}

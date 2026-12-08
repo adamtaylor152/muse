@@ -18,6 +18,25 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  apps/aggregator:
+    dependencies:
+      '@muse/cache':
+        specifier: workspace:*
+        version: link:../../packages/cache
+      '@muse/metadata':
+        specifier: workspace:*
+        version: link:../../packages/metadata
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.15.0
+        version: 8.23.1
+
   apps/feed:
     dependencies:
       '@muse/metadata':
@@ -39,6 +58,9 @@ importers:
       '@muse/acquire':
         specifier: workspace:*
         version: link:../../packages/acquire
+      '@muse/cache':
+        specifier: workspace:*
+        version: link:../../packages/cache
       '@muse/importers':
         specifier: workspace:*
         version: link:../../packages/importers
@@ -94,6 +116,12 @@ importers:
         version: 8.4.1(@types/node@22.20.7)
 
   packages/acquire: {}
+
+  packages/cache:
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.15.0
+        version: 8.23.1
 
   packages/importers: {}
 

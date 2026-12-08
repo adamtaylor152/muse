@@ -33,7 +33,9 @@ const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
 if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb ?? process.env.TMDB_API_KEY;
 const tmdb = key ? new Tmdb({ apiKey: key }) : undefined;
-const app = buildApp({ db, tmdb });
+// MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
+const agg = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
+const app = buildApp({ db, tmdb, aggregator: agg === 'off' ? undefined : agg, aggregatorToken: process.env.MUSE_AGGREGATOR_TOKEN });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);

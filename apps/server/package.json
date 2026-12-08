@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "@muse/acquire": "workspace:*",
+    "@muse/cache": "workspace:*",
     "@muse/importers": "workspace:*",
     "@muse/mediaserver": "workspace:*",
     "@muse/metadata": "workspace:*",

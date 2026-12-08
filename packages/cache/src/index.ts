@@ -21,7 +21,10 @@ export const pruneApiCache = (db: pg.Pool) =>
   db.query(`delete from api_cache where fetched_at < now() - interval '1 day'
             and (key ~ '^tmdb:/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
 
-// Concurrent asks for the same thing share one upstream request.
+// Concurrent asks for the same thing share one upstream request (per database: a MUSE and an aggregator in one process stay apart).
+const dbIds = new WeakMap<object, number>();
+let dbCount = 0;
+const dbId = (db: object) => dbIds.get(db) ?? (dbIds.set(db, ++dbCount), dbCount);
 const inflight = new Map<string, Promise<unknown>>();
 const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
   let p = inflight.get(key) as Promise<T> | undefined;
@@ -34,7 +37,7 @@ const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
 
 export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, string>, fetchIt: () => Promise<T>, provider = 'tmdb'): Promise<T> {
   const key = `${provider}:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
-  return once(key, async () => {
+  return once(`${dbId(db)}|${key}`, async () => {
     const { rows: [hit] } = await db.query<{ body: T; age: number }>(`select body, extract(epoch from now() - fetched_at)::float8 * 1000 as age from api_cache where key = $1`, [key]);
     if (hit && hit.age < ttlFor(path, hit.body)) return hit.body;
     let body: T;
@@ -85,4 +88,49 @@ export function cachedImage(dir: string, url: string, fetchImpl: typeof fetch): 
     await rename(`${file}.part`, file);
     return serve(body);
   });
+}
+
+export type Omdb = { Response?: string; imdbRating?: string; imdbVotes?: string; Metascore?: string; Ratings?: { Source: string; Value: string }[] };
+const n = (v: string | undefined) => (v && v !== 'N/A' && Number.isFinite(Number(v.replace(/[,%]/g, ''))) ? Number(v.replace(/[,%]/g, '')) : undefined);
+/** OMDb's strings ("8.8", "1,234,567", "79%", "N/A") as numbers; missing scores are left out. */
+export function parseOmdb(o: Omdb): { imdb?: number; imdbVotes?: number; rottenTomatoes?: number; metacritic?: number } {
+  if (o.Response !== 'True') return {};
+  const r = { imdb: n(o.imdbRating), imdbVotes: n(o.imdbVotes), rottenTomatoes: n(o.Ratings?.find((x) => x.Source === 'Rotten Tomatoes')?.Value), metacritic: n(o.Metascore) };
+  return Object.fromEntries(Object.entries(r).filter(([, v]) => v !== undefined));
+}
+
+/** IMDb, Rotten Tomatoes and Metacritic scores for one IMDb ID, from OMDb. */
+export async function fetchOmdb(imdbId: string, key: string, fetchImpl: typeof fetch = fetch) {
+  const res = await fetchImpl(`https://www.omdbapi.com/?i=${imdbId}&apikey=${encodeURIComponent(key)}`);
+  if (!res.ok) throw Object.assign(new Error('OMDb request failed'), { statusCode: 502 });
+  return parseOmdb((await res.json()) as Omdb);
+}
+
+/**
+ * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
+ * callers then go to the provider themselves. A 404 is an answer ("gone upstream"), not a failure.
+ */
+/** Every aggregator answer carries this, so MUSE only trusts the real thing. */
+export const AGGREGATOR_HEADER = 'x-muse-aggregator';
+
+export function aggregator(base: string, opts: { token?: string; fetch?: typeof fetch; timeoutMs?: number } = {}) {
+  const f = opts.fetch ?? fetch;
+  const init = () => ({ signal: AbortSignal.timeout(opts.timeoutMs ?? 8000), headers: opts.token ? { authorization: `Bearer ${opts.token}` } : undefined });
+  const root = base.replace(/\/+$/, '');
+  return {
+    async json<T>(path: string): Promise<T> {
+      const res = await f(`${root}${path}`, init());
+      if (!res.headers.has(AGGREGATOR_HEADER)) throw Object.assign(new Error('Not the MUSE aggregator'), { statusCode: 502 }); // wrong DNS, a proxy's error page
+      if (!res.ok) throw Object.assign(new Error(res.status === 404 ? 'Not found on TMDB' : `Aggregator answered ${res.status}`), { statusCode: res.status === 404 ? 404 : 502 });
+      return (await res.json()) as T;
+    },
+    /** A fetch for provider images: through the aggregator, else straight from the image host. */
+    imageFetch: (async (url: string | URL | Request, fallbackInit?: RequestInit) => {
+      try {
+        const res = await f(`${root}/v1/img?u=${encodeURIComponent(String(url))}`, init());
+        if (res.headers.has(AGGREGATOR_HEADER) && (res.ok || res.status === 404)) return res;
+      } catch { /* unreachable: go direct */ }
+      return f(url, fallbackInit);
+    }) as typeof fetch,
+  };
 }

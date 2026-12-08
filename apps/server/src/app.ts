@@ -12,7 +12,7 @@ import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
-import { cachedImage, cachedJson, imageDir } from './cache.ts';
+import { aggregator, cachedImage, cachedJson, fetchOmdb, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
@@ -20,7 +20,8 @@ import type { MetadataKeys } from './routes-acquire.ts';
 // UTC form lands on the previous day for anyone east of UTC.
 pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 
-export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir() }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string }) {
+/** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
+export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string; aggregatorToken?: string }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
@@ -104,47 +105,49 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir() }: { 
   musicRoutes(app, { db, fetch: fetchImpl });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
 
-  // Read-only TMDB passthrough for discovery; the key stays on the server.
+  // Discovery data: the local cache first, then the shared aggregator, then TMDB itself (if this install has a key).
+  const agg = aggUrl ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : undefined;
+  const viaAggregator = async <T>(path: string, direct: () => Promise<T>): Promise<T> => {
+    if (agg) {
+      try {
+        return await agg.json<T>(path);
+      } catch (err) {
+        if ((err as { statusCode?: number }).statusCode === 404) throw err;
+      }
+    }
+    return direct();
+  };
+
   app.get<{ Params: { '*': string }; Querystring: Record<string, string> }>('/api/tmdb/*', async (req, reply) => {
     const path = req.params['*'];
     if (!/^[a-z0-9_/-]+$/i.test(path) || path.includes('..')) return reply.code(400).send({ error: 'Bad path' });
-    const t = needTmdb();
-    return cachedJson(db, `/${path}`, req.query, () => t.get(`/${path}`, req.query));
+    const qs = new URLSearchParams(req.query).toString();
+    return cachedJson(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
   });
 
-  // IMDb, Rotten Tomatoes and Metacritic scores come from OMDb, with the owner's own key (Settings → Metadata keys). Without one: {}.
+  // IMDb, Rotten Tomatoes and Metacritic scores from OMDb: with the owner's own key (Settings → Metadata keys), else via the
+  // aggregator. Cached apart, so adding a key later isn't hidden behind the aggregator's answers. Neither: {}.
   app.get<{ Params: { imdbId: string } }>('/api/ratings/:imdbId', { schema: { params: { type: 'object', properties: { imdbId: { type: 'string', pattern: '^tt\\d{5,10}$' } } } } }, async (req) => {
-    const key = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
-    if (!key) return {};
     const { imdbId } = req.params;
-    return cachedJson(db, `/${imdbId}`, {}, async () => {
-      const res = await (fetchImpl ?? fetch)(`https://www.omdbapi.com/?i=${imdbId}&apikey=${encodeURIComponent(key)}`);
-      if (!res.ok) throw Object.assign(new Error('OMDb request failed'), { statusCode: 502 });
-      return parseOmdb(await res.json());
-    }, 'omdb');
+    const key = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
+    if (key) return cachedJson(db, `/${imdbId}`, {}, () => fetchOmdb(imdbId, key, fetchImpl), 'omdb');
+    if (agg) return cachedJson(db, `/${imdbId}`, {}, () => agg.json(`/v1/ratings/${imdbId}`), 'omdb-agg').catch(() => ({}));
+    return {};
   });
 
-  // Posters, backdrops and photos: downloaded once, then served from disk. Provider image URLs never change content.
+  // Posters, backdrops and photos: downloaded once (through the aggregator when there is one), then served from disk.
+  const imageFetch = agg?.imageFetch ?? fetchImpl ?? fetch;
   app.get<{ Querystring: { u: string } }>(
     '/api/img',
     { schema: { querystring: { type: 'object', required: ['u'], properties: { u: { type: 'string', maxLength: 500 } } } } },
     async (req, reply) => {
-      const img = await cachedImage(images, req.query.u, fetchImpl ?? fetch);
+      const img = await cachedImage(images, req.query.u, imageFetch);
       if (img.status !== 200) return reply.code(img.status).header('cache-control', img.status === 404 ? 'public, max-age=86400' : 'no-store').send();
       return reply.type(img.type).header('cache-control', 'public, max-age=31536000, immutable').send(img.body);
     },
   );
 
   return app;
-}
-
-type Omdb = { Response?: string; imdbRating?: string; imdbVotes?: string; Metascore?: string; Ratings?: { Source: string; Value: string }[] };
-const n = (v: string | undefined) => (v && v !== 'N/A' && Number.isFinite(Number(v.replace(/[,%]/g, ''))) ? Number(v.replace(/[,%]/g, '')) : undefined);
-/** OMDb's strings ("8.8", "1,234,567", "79%", "N/A") as numbers; missing scores are left out. */
-export function parseOmdb(o: Omdb): { imdb?: number; imdbVotes?: number; rottenTomatoes?: number; metacritic?: number } {
-  if (o.Response !== 'True') return {};
-  const r = { imdb: n(o.imdbRating), imdbVotes: n(o.imdbVotes), rottenTomatoes: n(o.Ratings?.find((x) => x.Source === 'Rotten Tomatoes')?.Value), metacritic: n(o.Metascore) };
-  return Object.fromEntries(Object.entries(r).filter(([, v]) => v !== undefined));
 }
 
 type RouteInfo = { method: string | string[]; url: string; schema?: Record<string, unknown> };

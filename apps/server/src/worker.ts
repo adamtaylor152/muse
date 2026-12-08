@@ -4,7 +4,7 @@ import type pg from 'pg';
 import { activeIndexers, checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
 import { getConfig } from './config.ts';
 import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
-import { pruneApiCache } from './cache.ts';
+import { pruneApiCache } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
