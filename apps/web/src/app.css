@@ -158,6 +158,20 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .person-card .card-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .person-initials { display: grid; place-items: center; width: 100%; height: 100%; font-size: 28px; font-weight: 600; color: var(--muted); }
 .title-shelves { margin-top: 0; padding-top: 24px; }
+.poster-card .card-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- Person page ---------- */
+.person-head { display: grid; grid-template-columns: minmax(140px, 240px) 1fr; gap: 40px; align-items: start; padding: 104px var(--gutter) 8px; }
+.person-photo { border-radius: var(--radius); overflow: hidden; aspect-ratio: 2 / 3; background: #1c1c1e; }
+.person-photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.person-photo .person-initials { font-size: 48px; }
+.person-info { display: grid; gap: 12px; justify-items: start; max-width: 72ch; }
+.person-info h1 { font-size: clamp(2.2rem, 4.5vw, 3.5rem); font-weight: 700; line-height: 1.05; letter-spacing: -0.03em; }
+.person-bio { color: rgb(245 245 247 / 0.85); white-space: pre-line; line-height: 1.55; }
+.person-bio.clamped { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.person-all { padding: 0 var(--gutter) 64px; display: grid; gap: 16px; }
+.person-all h2 { font-size: 22px; font-weight: 700; }
+@media (max-width: 640px) { .person-head { grid-template-columns: 1fr; padding-top: 88px; } .person-photo { max-width: 200px; } }
 .poster-card .card-frame { aspect-ratio: 2 / 3; }
 .poster-card.square .card-frame { aspect-ratio: 1; }
 .card-title { margin-top: 6px; font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

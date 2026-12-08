@@ -87,7 +87,7 @@ export const detailLink = (item: Item) =>
     : { to: '/music' as const };
 
 // ---------- Cards ----------
-export function PosterCard({ item }: { item: Item }) {
+export function PosterCard({ item, sub }: { item: Item; sub?: string }) {
   const status = statusOf(item, useLibrary());
   return (
     <Link {...detailLink(item)} className={`card poster-card${item.type === 'music' ? ' square' : ''}`}>
@@ -96,7 +96,7 @@ export function PosterCard({ item }: { item: Item }) {
         <Badge status={status} />
       </div>
       <span className="card-title">{item.title}</span>
-      <span className="card-sub">{item.year ?? ''}</span>
+      <span className="card-sub" title={sub}>{sub ?? item.year ?? ''}</span>
     </Link>
   );
 }

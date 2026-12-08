@@ -311,7 +311,7 @@ function LibraryTable({ entries, sort, dir, onSort }: { entries: Entry[]; sort: 
 function PersonCard({ person: p }: { person: CastMember }) {
   const role = p.character ?? p.roles?.map((r) => r.character).filter(Boolean).slice(0, 2).join(', ');
   return (
-    <div className="card person-card">
+    <Link to="/person/$id" params={{ id: String(p.id) }} className="card person-card">
       <div className="card-frame">
         {p.profile_path
           ? <img className="art" src={`https://image.tmdb.org/t/p/w185${p.profile_path}`} alt="" loading="lazy" decoding="async" />
@@ -319,7 +319,7 @@ function PersonCard({ person: p }: { person: CastMember }) {
       </div>
       <span className="card-title">{p.name}</span>
       {role && <span className="card-sub" title={role}>{role}</span>}
-    </div>
+    </Link>
   );
 }
 

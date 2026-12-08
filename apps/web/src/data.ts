@@ -57,7 +57,7 @@ const SAMPLE: Omit<Item, 'status'>[] = [
   { id: 'tv-s10', type: 'tv', title: 'Dark Matter Show', year: 2025, overview: 'A late-night science show becomes the only source of truth in a strange new world.', rating: 7.6 },
 ];
 
-type TmdbResult = {
+export type TmdbResult = {
   id: number;
   media_type?: string;
   title?: string;
