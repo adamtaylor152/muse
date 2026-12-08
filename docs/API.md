@@ -100,9 +100,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/lists/subscriptions/:id/sync` | Check it now; returns `{ added, requested, watchlisted, owned, excluded, filtered, waiting, refused, left }`. |
 | GET | `/api/lists/exclusions` | Titles no list adds again: `{ type, tmdbId, title, reason, createdAt }`. A title lands here when it's removed from the library after a list added or asked for it. |
 | PUT, DELETE | `/api/lists/exclusions/:type/:tmdbId` | Exclude one (`{ title }`), or allow it again. Admin only. |
-| GET | `/api/me/trakt` | `{ available, connected, username, expired }`. `available` is false when the aggregator has no Trakt app. |
+| GET | `/api/me/trakt` | `{ available, connected, username, expired, history }`. `available` is false when the aggregator has no Trakt app. |
 | POST | `/api/me/trakt/device` | Starts Trakt sign-in: `{ userCode, verificationUrl, expiresIn, interval }`. The user enters the code at the URL. |
 | POST | `/api/me/trakt/device/poll` | `{ state }`: `pending`, `slow_down`, `connected` (with `username`; the watchlist is synced right away), `expired`, `denied` or `failed`. |
+| PUT | `/api/me/trakt/history` | `{ enabled, past? }`: send the user's finished plays (Plex or Jellyfin, matched to a TMDB title) to their Trakt history, from now on, or with `past` everything already recorded too. Each play is sent once, every 15 minutes. 409 when Trakt isn't connected. Returns `{ history }`. |
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
 | GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
