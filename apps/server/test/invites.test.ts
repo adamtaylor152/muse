@@ -20,6 +20,7 @@ const homeXml = `<MediaContainer><User id="10" uuid="u10" username="owner" email
 const plexFetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
   const u = new URL(String(input));
   const token = new Headers(init.headers).get('x-plex-token') ?? '';
+  if (u.host === 'jf.test' && u.pathname === '/Users') return Response.json([{ Id: 'jf-1', Name: 'Erin' }, { Id: 'jf-2', Name: 'gramps', Policy: { IsAdministrator: true } }]);
   if (u.pathname === '/api/v2/pins') return Response.json({ id: 1, code: 'c' });
   const pin = /^\/api\/v2\/pins\/(\d+)$/.exec(u.pathname)?.[1];
   if (pin) return Response.json({ authToken: `tok-${pin}` });
@@ -134,4 +135,39 @@ test('invites can be emailed through the email channel', { skip }, async () => {
   } finally {
     mail.send = real;
   }
+});
+
+test('people page: link accounts by hand, set a picture, add everyone from Jellyfin or Emby', { skip }, async () => {
+  const admin = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'admin', password: 'correct horse' } }));
+  const list = async () => (await app.inject({ method: 'GET', url: '/api/users', headers: admin })).json() as { id: string; username: string; plexId: string | null; jellyfinId: string | null; avatar: string | null; roles: string[] }[];
+  const patch = (id: string, payload: object) => app.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: admin, payload });
+
+  await db.query(`insert into media_server (kind, name, settings) values ('emby', 'Emby', '{"url":"http://jf.test","apiKey":"k"}')`);
+  const accounts = (await app.inject({ method: 'GET', url: '/api/users/accounts', headers: admin })).json();
+  assert.equal(accounts.jellyfinKind, 'emby');
+  assert.deepEqual(accounts.jellyfin.map((a: { name: string }) => a.name), ['Erin', 'gramps']);
+  assert.ok(accounts.plex.some((a: { name: string }) => a.name === 'owner'), 'the owner can be linked too');
+
+  // "erin" exists from the Plex import (no Jellyfin link yet): linked by name. gramps is new, and gets no admin from Emby.
+  const imp = await app.inject({ method: 'POST', url: '/api/users/import-jellyfin', headers: admin });
+  assert.deepEqual(imp.json(), { added: 1, linked: 1, kind: 'emby' });
+  let people = await list();
+  assert.equal(people.find((p) => p.username === 'erin')!.jellyfinId, 'jf-1');
+  assert.deepEqual(people.find((p) => p.username === 'gramps')!.roles, ['request', 'create_issues']);
+  assert.deepEqual((await app.inject({ method: 'POST', url: '/api/users/import-jellyfin', headers: admin })).json(), { added: 0, linked: 0, kind: 'emby' });
+
+  // By hand: an account linked elsewhere is refused; unlinking and a picture work.
+  const gramps = people.find((p) => p.username === 'gramps')!;
+  assert.equal((await patch(gramps.id, { jellyfinId: 'jf-1' })).statusCode, 409);
+  assert.equal((await patch(gramps.id, { plexId: '99', avatar: 'data:image/jpeg;base64,AAAA' })).statusCode, 200);
+  assert.equal((await patch(gramps.id, { avatar: 'javascript:alert(1)' })).statusCode, 400);
+  people = await list();
+  assert.deepEqual([people.find((p) => p.id === gramps.id)!.plexId, people.find((p) => p.id === gramps.id)!.avatar], ['99', 'data:image/jpeg;base64,AAAA']);
+  assert.equal((await patch(gramps.id, { jellyfinId: null, avatar: null })).statusCode, 200);
+  assert.equal((await list()).find((p) => p.id === gramps.id)!.jellyfinId, null);
+
+  // Members can't link accounts.
+  const member = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'mum', password: 'mumpassword' } }));
+  assert.equal((await app.inject({ method: 'PATCH', url: `/api/users/${gramps.id}`, headers: member, payload: { plexId: '1' } })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/users/accounts', headers: member })).statusCode, 403);
 });
