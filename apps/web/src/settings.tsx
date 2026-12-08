@@ -125,12 +125,14 @@ function Folders() {
 }
 
 // ---------- Media servers ----------
-type PlexServer = { name: string; connections: { uri: string; local: boolean }[] };
+type PlexServer = { name: string; machineId: string; owned: boolean; connections: { uri: string; local: boolean; relay: boolean }[] };
 function Servers() {
   const { data, reload } = useApi<{ id: string; kind: string; name: string; settings: { url: string } }[]>('/media-servers');
   const { data: hook } = useApi<{ path: string }>('/webhooks/url');
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
+  const [manual, setManual] = useState(false);
+  const [folders, setFolders] = useState<string>();
   const signInPlex = async () => {
     try {
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
@@ -139,11 +141,12 @@ function Servers() {
       toast((e as Error).message);
     }
   };
-  const addPlex = async (s: PlexServer, uri: string) => {
+  const addPlex = async (name: string, settings: { machineId: string } | { url: string }) => {
     try {
-      await api('/media-servers', { json: { kind: 'plex', name: s.name, settings: { url: uri } } });
-      toast(`Connected ${s.name}. MUSE is reading what’s already there.`);
+      await api('/media-servers', { json: { kind: 'plex', name, settings } });
+      toast(`Connected ${name}. MUSE is reading what’s already there.`);
       setPlex(undefined);
+      setManual(false);
       reload();
     } catch (e) {
       toast((e as Error).message);
@@ -153,9 +156,11 @@ function Servers() {
     <Panel title="Plex and Jellyfin" lede="MUSE tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
       <ul className="rows">
         {data?.map((s) => (
-          <li key={s.id} className="row">
+          <li key={s.id} className={`row${folders === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
+            <button className="pill pill-glass" aria-expanded={folders === s.id} onClick={() => setFolders(folders === s.id ? undefined : s.id)}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
+            {folders === s.id && <div className="row-detail"><ServerFolders id={s.id} kind={s.kind} /></div>}
           </li>
         ))}
       </ul>
@@ -166,10 +171,16 @@ function Servers() {
       )}
       {plex ? (
         <div className="choice">
-          <p>Signed in to Plex as {plex.user}. Pick the server and address MUSE should use:</p>
-          {plex.servers.map((s) => s.connections.map((c) => (
-            <button key={c.uri} className="pill pill-glass" onClick={() => addPlex(s, c.uri)}>{s.name}: {c.local ? 'on your network' : 'remote'} ({new URL(c.uri).host})</button>
-          )))}
+          <p>Signed in to Plex as {plex.user}. Pick a server. MUSE tries all its addresses and switches if one stops working.</p>
+          {plex.servers.map((s) => (
+            <button key={s.machineId} className="pill pill-glass" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
+          ))}
+          {plex.servers.length === 0 && <p className="muted">No Plex servers on this account.</p>}
+          <button className="pill pill-glass" onClick={() => setManual(!manual)}>Enter an address instead</button>
+          {manual && (
+            <Form submit="Connect" fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'MUSE will only use this address.' }]}
+              onSubmit={(v) => addPlex(v.name!, { url: v.url! })} />
+          )}
         </div>
       ) : (
         <div className="toolbar">
@@ -193,6 +204,52 @@ function Servers() {
         </div>
       )}
     </Panel>
+  );
+}
+
+type FolderInfo = { libraries: { name: string; locations: string[] }[]; mappings: { from: string; to: string }[]; suggestions: { from: string; to: string }[]; roots: { path: string; seenAs: string; covered: boolean }[] };
+/** Where the media server sees MUSE's library folders, so new downloads get scanned in the right place. */
+function ServerFolders({ id, kind }: { id: string; kind: string }) {
+  const { data, reload } = useApi<FolderInfo>(`/media-servers/${id}/folders`);
+  if (!data) return <p className="muted">Asking the server for its library folders…</p>;
+  const save = async (mappings: FolderInfo['mappings']) => {
+    try { await api(`/media-servers/${id}/folders`, { method: 'PUT', json: mappings }); reload(); } catch (e) { toast((e as Error).message); }
+  };
+  const missing = data.roots.filter((r) => !r.covered);
+  return (
+    <div className="form">
+      <p className="muted">When MUSE adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder. If the server sees your files at a different path (Docker, another machine), say where.</p>
+      {data.libraries.length > 0 && <p className="muted">Library folders on the server: {data.libraries.map((l) => `${l.name} (${l.locations.join(', ')})`).join('; ')}</p>}
+      {data.roots.length > 0 && (
+        <ul className="rows">
+          {data.roots.map((r) => (
+            <li key={r.path} className="row">
+              <div className="row-main">
+                <span className="row-title">{r.path}</span>
+                <small className={r.covered ? 'muted' : 's-problem'}>{data.libraries.length === 0 ? `Scans are sent as ${r.seenAs}` : r.covered ? (r.seenAs === r.path ? 'The server sees it at the same path' : `The server sees it as ${r.seenAs}`) : `The server has no library folder for ${r.seenAs}`}</small>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {data.suggestions.map((m) => (
+        <p key={m.from} className="callout">The server probably sees {m.from} as {m.to}. <button className="pill pill-white" onClick={() => save([...data.mappings, m])}>Use this</button></p>
+      ))}
+      {data.mappings.length > 0 && (
+        <ul className="rows">
+          {data.mappings.map((m) => (
+            <li key={m.from} className="row">
+              <div className="row-main"><span className="row-title">{m.from} → {m.to}</span></div>
+              <button className="pill pill-glass" onClick={() => save(data.mappings.filter((x) => x !== m))}>Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(missing.length > 0 || data.mappings.length > 0 || data.libraries.length === 0) && (
+        <Form submit="Add folder mapping" fields={[{ name: 'from', label: 'Folder in MUSE', placeholder: missing[0]?.path ?? '/mnt/media/movies', required: true }, { name: 'to', label: 'Same folder on the server', placeholder: '/data/movies', required: true }]}
+          onSubmit={(v) => save([...data.mappings.filter((x) => x.from !== v.from), { from: v.from!, to: v.to! }])} />
+      )}
+    </div>
   );
 }
 

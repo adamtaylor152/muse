@@ -13,7 +13,7 @@ import { refreshHook } from './acquire.ts';
 import { loadAttributePack } from './changes.ts';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
-import { refreshMediaServers } from './routes-mediaserver.ts';
+import { queueRefresh } from './routes-mediaserver.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -47,7 +47,7 @@ const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmd
 const app = buildApp({ db, tmdb, aggregator: agg });
 
 const HOUR = 3_600_000;
-refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);
+refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
 if (workerOn) startWorker(db, coreHandlers(db, tmdb), [

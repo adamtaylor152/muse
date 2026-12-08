@@ -7,6 +7,7 @@ export {
   plexFriends,
   plexHomeUsers,
   plexResources,
+  findPlexConnection,
   plexWatchlist,
   parsePlexWebhook,
   PlexServer,

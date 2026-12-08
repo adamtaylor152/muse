@@ -161,8 +161,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Media servers (`routes-mediaserver.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers. Separate from Plex sign-in. |
-| GET, POST | `/api/media-servers` | List; add `{ kind: plex/jellyfin/emby, name, settings }`. |
+| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
+| GET, POST | `/api/media-servers` | List; add `{ kind: plex/jellyfin/emby, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
+| GET | `/api/media-servers/:id/folders` | `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
+| PUT | `/api/media-servers/:id/folders` | `[{ from, to }]`: folder mappings, MUSE path → server path. Scans of new files use them. |
 | DELETE | `/api/media-servers/:id` | Remove. |
 | POST | `/api/media-servers/sync` | `{ importMissing? }`: read what's on the servers and what's been watched. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |

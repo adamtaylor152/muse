@@ -33,6 +33,8 @@ Built: invite links, accepting with a password or Plex, linking and unlinking Pl
 - Optional: Plex's newer JWT device sign-in (7-day tokens that refresh themselves), with a daily `/api/v2/ping` keep-alive for legacy tokens.
 
 ### 2. Servers and new-download scans
+Built: Plex servers are added by machine ID with every address kept, failover to the best address that answers (fetching the current list from plex.tv), folder mappings per server with suggestions and a Folders panel, scans collected for 5 s with repeats dropped, and a whole-library scan plus a Needs attention note when a folder is outside every Plex library. Not yet: Jellyfin library folders in the Folders panel (its mappings work, but MUSE doesn't list its folders).
+
 - Store every connection from `/api/v2/resources`, test them in parallel against `/identity`, and fall back to the next one when one fails (local plex.direct HTTPS, then local, then remote, then relay). Allow a manual URL override.
 - **Path mappings** (MUSE path → Plex path), suggested from files we already know about. Match the mapped path to a library location by longest prefix.
 - Combine and slightly delay `refresh?path=` calls per server. If no library location matches, refresh the whole section.

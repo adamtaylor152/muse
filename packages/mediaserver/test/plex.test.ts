@@ -8,6 +8,7 @@ import {
   plexResources,
   plexUser,
   plexHomeUsers,
+  findPlexConnection,
   plexWatchlist,
   PlexServer,
   HttpError,
@@ -260,4 +261,19 @@ test('plexHomeUsers reads the XML list, keeps managed users and decodes entities
     { id: 12, uuid: 'u-12', username: 'Kids & Co', email: undefined, thumb: undefined, managed: true },
   ]);
   assert.deepEqual(calls, ['owner-token']);
+});
+
+test('findPlexConnection tries every address at once and keeps the best-ranked one that answers as this server', async () => {
+  const seen: string[] = [];
+  const fetch = (async (url: string) => {
+    seen.push(url);
+    if (url.startsWith('http://10.0.0.5')) throw new TypeError('fetch failed');
+    if (url.startsWith('http://imposter')) return Response.json({ MediaContainer: { machineIdentifier: 'other' } });
+    await new Promise((r) => setTimeout(r, url.includes('relay') ? 1 : 30)); // the relay answers first but ranks last
+    return Response.json({ MediaContainer: { machineIdentifier: 'm1' } });
+  }) as typeof globalThis.fetch;
+  const uris = ['http://10.0.0.5:32400', 'http://imposter:32400', 'https://remote.plex.direct:32400/', 'https://relay.plex.direct:8443'];
+  assert.equal(await findPlexConnection(uris, 't', { machineId: 'm1', fetch }), 'https://remote.plex.direct:32400');
+  assert.equal(seen.length, 4, 'all at once');
+  assert.equal(await findPlexConnection(uris.slice(0, 2), 't', { machineId: 'm1', fetch }), undefined);
 });

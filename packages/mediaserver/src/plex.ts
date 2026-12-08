@@ -136,6 +136,22 @@ export async function plexResources(token: string, o: TokenOpts = {}): Promise<P
     }));
 }
 
+/**
+ * Tries every address at once and returns the first one, in the given order, that answers as this server
+ * (`machineId`, when given). Undefined if none answer within `timeoutMs`.
+ */
+export async function findPlexConnection(uris: string[], token: string, o: TokenOpts & { machineId?: string; timeoutMs?: number } = {}): Promise<string | undefined> {
+  const answers = await Promise.allSettled(uris.map(async (uri) => {
+    const mc = (await requestJson<{ MediaContainer?: { machineIdentifier?: string } }>(o.fetch ?? fetch, `${trimSlash(uri)}/identity`, {
+      headers: plexHeaders({ clientId: o.clientId, product: o.product ?? 'MUSE', token }),
+      signal: AbortSignal.timeout(o.timeoutMs ?? 5000),
+    }))?.MediaContainer;
+    if (o.machineId && mc?.machineIdentifier !== o.machineId) throw new Error('A different server answered');
+  }));
+  const i = answers.findIndex((a) => a.status === 'fulfilled');
+  return i < 0 ? undefined : trimSlash(uris[i]!);
+}
+
 // --- Plex Media Server -----------------------------------------------------
 
 export interface PlexItem {
