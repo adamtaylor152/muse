@@ -1,5 +1,5 @@
 // Library side of a title: monitoring, episodes, manual release search, files and renames. Plus artist pages.
-import { localDay } from './ui.tsx';
+import { Icon, localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import type React from 'react';
@@ -84,9 +84,8 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { wo
   };
   const unmatched = data.seasons.length ? data.files.filter((f) => !f.unitIds.length) : [];
   // A series shows each file on its episode's row; the flat Files list is for movies and albums.
-  const downloading = new Set((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds));
+  const downloading = new Map((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds.map((u) => [u, q] as const)));
   const fileOf = new Map(data.files.flatMap((f) => f.unitIds.map((u) => [u, f] as const)));
-  const fileLabel = (f: FileRow) => [f.facts.resolution === '2160p' ? '4K' : f.facts.resolution, SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source, CODEC_LABEL[f.facts.videoCodec ?? '']].filter(Boolean).join(' ') || 'Have it';
   const fileTags = (f: FileRow) => [
     f.facts.resolution && (RES_LABEL[f.facts.resolution] ?? f.facts.resolution),
     SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source,
@@ -189,8 +188,8 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { wo
                       <span className="ep-title">{ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                       <small className="muted">{ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date'}</small>
                       {ep.hasFile && fileOf.get(ep.id)
-                        ? <span className="s-available ep-file" title={`${fileOf.get(ep.id)!.path.split('/').pop()}, ${bytes(fileOf.get(ep.id)!.size)}`}>{fileLabel(fileOf.get(ep.id)!)}</span>
-                        : downloading.has(ep.id) ? <span className="s-pending">Downloading</span>
+                        ? <FileFacts f={fileOf.get(ep.id)!} />
+                        : downloading.has(ep.id) ? <DownloadState q={downloading.get(ep.id)!} />
                         : <span className={ep.hasFile ? 's-available' : ep.monitored ? 's-wanted' : 'muted'}>{ep.hasFile ? 'Have it' : ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
                       {admin && <>
                         <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
@@ -303,6 +302,46 @@ const SORTS: Record<SortKey, (a: Decision, b: Decision) => number> = {
 };
 const SORT_LABEL: [SortKey, string][] = [['rank', 'Best'], ['quality', 'Quality'], ['size', 'Size'], ['age', 'Newest'], ['seeders', 'Seeders'], ['indexer', 'Indexer']];
 export const RES_LABEL: Record<string, string> = { '2160p': '4K', '1080p': '1080p', '720p': '720p', '576p': 'SD', '480p': 'SD' };
+/** A file on an episode row: a check, its resolution (and HDR) as chips, an icon for where it came from, and its codec. */
+function FileFacts({ f }: { f: FileRow }) {
+  const res = f.facts.resolution ? RES_LABEL[f.facts.resolution] ?? f.facts.resolution : null;
+  const src = f.facts.source;
+  const hdr = f.facts.hdr?.[0];
+  const codec = CODEC_LABEL[f.facts.videoCodec ?? ''];
+  const said = [res, src && `${SOURCE_SAY[src] ?? SOURCE_LABEL[src] ?? src} (${SOURCE_LABEL[src] ?? src})`, hdr && (HDR_LABEL[hdr] ?? hdr), codec && `${codec} video`, bytes(f.size)].filter(Boolean).join(' · ');
+  const icon = src ? SOURCE_ICON[src] : undefined;
+  return (
+    <span className="ep-file" title={`${said}\n${f.path.split('/').pop()}`}>
+      <span className="sr-only">{said}</span>
+      <span className="ep-have" aria-hidden="true">{Icon.check()}</span>
+      {res && <span className={`q-chip${res === '4K' ? ' q-chip-4k' : ''}`} aria-hidden="true">{res}</span>}
+      {hdr && <span className="q-chip q-chip-hdr" aria-hidden="true">{hdr === 'dv' ? 'DV' : 'HDR'}</span>}
+      {src && <span className="q-src" aria-hidden="true">{icon ? Icon[icon]() : SOURCE_LABEL[src] ?? src}</span>}
+      {codec && <span className="q-codec" aria-hidden="true">{codec}</span>}
+    </span>
+  );
+}
+
+/** A download under way for an episode: an arrow, how it's going (the same words as the queue), and a thin bar once it has started. */
+function DownloadState({ q }: { q: QueueRow }) {
+  const pct = Math.min(99, Math.round(q.progress * 100)); // 99.9% isn't done: still downloading
+  const started = q.progress > 0 && q.progress < 1 && q.status !== 'importing';
+  const label = q.status === 'importing' ? 'Importing'
+    : q.state === 'completed' || q.state === 'seeding' ? 'Ready to import'
+    : q.state === 'stalled' ? (started ? `Stalled at ${pct}%` : 'Stalled')
+    : started ? `${pct}%`
+    : 'Waiting to start';
+  return (
+    <span className={`ep-dl s-pending${q.state === 'stalled' ? ' ep-dl-stalled' : ''}`} title={`${q.release}${q.client ? ` in ${q.client}` : ''}`}>
+      {Icon.download()}
+      <span>{label === `${pct}%` && <span className="sr-only">Downloading, </span>}{label}</span>
+      {started && <span className="ep-dl-bar" aria-hidden="true"><span style={{ width: `${pct}%` }} /></span>}
+    </span>
+  );
+}
+
+const SOURCE_ICON: Record<string, 'web' | 'disc' | 'antenna'> = { webdl: 'web', webrip: 'web', web: 'web', remux: 'disc', bluray: 'disc', dvd: 'disc', hdtv: 'antenna' };
+const SOURCE_SAY: Record<string, string> = { webdl: 'Web download', webrip: 'Recorded from a stream', web: 'From the web', remux: 'Straight from the disc', bluray: 'Blu-ray', dvd: 'DVD', hdtv: 'TV broadcast', telesync: 'Telesync', cam: 'Filmed in a cinema' };
 const SOURCE_LABEL: Record<string, string> = { remux: 'Remux', bluray: 'Blu-ray', webdl: 'WEB-DL', webrip: 'WEBRip', web: 'Web', hdtv: 'HDTV', dvd: 'DVD', telesync: 'Telesync', cam: 'Cam' };
 const CODEC_LABEL: Record<string, string> = { h265: 'H.265', h264: 'H.264', av1: 'AV1', xvid: 'XviD', vc1: 'VC-1', mpeg2: 'MPEG-2' };
 const HDR_LABEL: Record<string, string> = { dv: 'Dolby Vision', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', hlg: 'HLG' };

@@ -93,7 +93,7 @@ export class ServerActivity {
       this.#retry = setTimeout(() => this.#listen(), this.#backoff);
       this.#backoff = Math.min(this.#backoff * 2, 5 * 60_000);
     };
-    ws.onerror = () => ws.close();
+    ws.onerror = () => {}; // a close always follows; calling close() here fires another error, forever
   }
 
   /** One look at what's playing. Concurrent calls share the same look. */
