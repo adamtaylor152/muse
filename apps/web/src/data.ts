@@ -96,20 +96,33 @@ export async function tmdb<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export type Catalog = { live: boolean; trending: Item[]; movies: Item[]; tv: Item[]; upcoming: Item[] };
+export type Catalog = { live: boolean; trending: Item[]; movies: Item[]; tv: Item[]; upcoming: Item[]; popular: Item[] };
+
+/** What MUSE installs read most this week (from the aggregator), movies and shows together, most installs first. Empty when it can't say. */
+async function loadPopular(): Promise<Item[]> {
+  type Popular = { titles: (TmdbResult & { installs: number })[] };
+  const get = (kind: 'movie' | 'tv') => fetch(`api/popular?kind=${kind}`).then((r) => (r.ok ? (r.json() as Promise<Popular>) : { titles: [] })).catch(() => ({ titles: [] }));
+  const [movies, tv] = await Promise.all([get('movie'), get('tv')]);
+  return [...movies.titles.map((t) => ({ t, type: 'movie' as const })), ...tv.titles.map((t) => ({ t, type: 'tv' as const }))]
+    .filter(({ t }) => t.title || t.name)
+    .sort((a, b) => b.t.installs - a.t.installs)
+    .slice(0, 20)
+    .map(({ t, type }) => fromTmdb(t, type));
+}
 
 async function loadCatalog(): Promise<Catalog> {
   try {
     type Page = { results: TmdbResult[] };
-    const [trending, movies, tv, upcoming] = await Promise.all([
+    const [trending, movies, tv, upcoming, popular] = await Promise.all([
       tmdb<Page>('/trending/all/week'),
       tmdb<Page>('/movie/popular'),
       tmdb<Page>('/tv/popular'),
       tmdb<Page>('/movie/upcoming'),
+      loadPopular(),
     ]);
     const typed = (p: Page, t?: 'movie' | 'tv') =>
       p.results.filter((r) => t || r.media_type === 'movie' || r.media_type === 'tv').map((r) => fromTmdb(r, t ?? (r.media_type as 'movie' | 'tv')));
-    return { live: true, trending: typed(trending), movies: typed(movies, 'movie'), tv: typed(tv, 'tv'), upcoming: typed(upcoming, 'movie') };
+    return { live: true, trending: typed(trending), movies: typed(movies, 'movie'), tv: typed(tv, 'tv'), upcoming: typed(upcoming, 'movie'), popular };
   } catch {
     const items = SAMPLE.map((s) => ({ ...s, status: simulatedStatus(s.id) }));
     return {
@@ -118,6 +131,7 @@ async function loadCatalog(): Promise<Catalog> {
       movies: items.filter((i) => i.type === 'movie'),
       tv: items.filter((i) => i.type === 'tv'),
       upcoming: items.slice().reverse(),
+      popular: [],
     };
   }
 }
@@ -138,6 +152,6 @@ export function useCatalog(): Catalog | undefined {
 
 export const allItems = (c: Catalog) => {
   const seen = new Map<string, Item>();
-  for (const i of [...c.trending, ...c.movies, ...c.tv, ...c.upcoming]) if (!seen.has(i.id)) seen.set(i.id, i);
+  for (const i of [...c.trending, ...c.popular, ...c.movies, ...c.tv, ...c.upcoming]) if (!seen.has(i.id)) seen.set(i.id, i);
   return [...seen.values()];
 };
