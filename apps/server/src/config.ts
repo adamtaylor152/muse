@@ -76,3 +76,17 @@ export async function setConfig<S extends Section>(db: pg.Pool, section: S, patc
   await setSetting(db, `config.${section}`, next);
   return next;
 }
+
+/** Per-indexer options (Settings → Indexers → an indexer). Missing keys use these. */
+export const INDEXER_OPTIONS = { enableRss: true, enableAutomaticSearch: true, enableInteractiveSearch: true, minimumSeeders: 1, downloadClientId: null as string | null };
+/** Per-download-client options. Lower priority numbers are tried first among clients for the same protocol. */
+export const CLIENT_OPTIONS = { priority: 1, addPaused: false, removeCompleted: false };
+export type IndexerOptions = typeof INDEXER_OPTIONS;
+export type ClientOptions = typeof CLIENT_OPTIONS;
+
+export const optionsSchema = (table: 'indexer' | 'download_client') => ({
+  type: 'object', additionalProperties: false,
+  properties: table === 'indexer'
+    ? { enableRss: { type: 'boolean' }, enableAutomaticSearch: { type: 'boolean' }, enableInteractiveSearch: { type: 'boolean' }, minimumSeeders: { type: 'integer', minimum: 0, maximum: 100000 }, downloadClientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] } }
+    : { priority: { type: 'integer', minimum: 1, maximum: 50 }, addPaused: { type: 'boolean' }, removeCompleted: { type: 'boolean' } },
+});

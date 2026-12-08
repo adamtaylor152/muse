@@ -275,4 +275,8 @@ test('install-wide limits: Usenet minimum age and retention, maximum size, minim
   assert.equal(r({ protocol: 'torrent', ageMinutes: 10, seeders: 5 }).accepted, true, 'age limits are Usenet only');
   assert.match(r({ sizeBytes: 6e9 }).rejections.join(), /maximum size/);
   assert.match(r({ protocol: 'torrent', seeders: 1 }).rejections.join(), /Too few seeders/);
+  const perIndexer = (indexer: string) => evaluate({ ...cand(FHD_WEB), protocol: 'torrent', seeders: 2, indexer }, t, { limits: { minimumSeeders: { Strict: 5, Loose: 1 } } }).rejections.join();
+  assert.match(perIndexer('Strict'), /Too few seeders \(2, minimum 5\)/);
+  assert.doesNotMatch(perIndexer('Loose'), /seeders/);
+  assert.doesNotMatch(perIndexer('Unlisted'), /seeders/);
 });

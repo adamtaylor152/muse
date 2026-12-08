@@ -199,9 +199,16 @@ function Servers() {
 }
 
 // ---------- Indexers and download clients ----------
-type Integration = { id: string; name: string; implementation: string; settings: { url: string }; enabled: boolean; lastError?: string | null; latencyMs?: number | null; failures?: number; disabledUntil?: string | null; category?: string };
+type Integration = { id: string; name: string; implementation: string; settings: { url: string }; enabled: boolean; lastError?: string | null; latencyMs?: number | null; failures?: number; disabledUntil?: string | null; category?: string; options?: Record<string, unknown> };
 
-function IntegrationList({ base, rows, reload, label }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string }) {
+/** Form strings ⇄ typed values for checkbox / number / select fields ('' in a select means none). */
+const toForm = (fields: Field[], values: Record<string, unknown>) =>
+  Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? (values[f.name] ? 'true' : '') : String(values[f.name] ?? '')]));
+const fromForm = (fields: Field[], v: Record<string, string>) =>
+  Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' ? Number(v[f.name] || 0) : v[f.name] === '' && f.type === 'select' ? null : v[f.name] ?? '']));
+
+function IntegrationList({ base, rows, reload, label, options }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[] }) {
+  const [editing, setEditing] = useState<string>();
   const test = async (r: Integration) => {
     const res = await api<{ ok: boolean; error?: string }>(`${base}/${r.id}/test`, { method: 'POST' });
     toast(res.ok ? `${r.name} is working.` : `${r.name}: ${res.error}`);
@@ -221,10 +228,15 @@ function IntegrationList({ base, rows, reload, label }: { base: string; rows?: I
             {r.disabledUntil && new Date(r.disabledUntil) > new Date() ? <small className="s-problem">Not responding, retrying {new Date(r.disabledUntil).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}{r.lastError ? `: ${r.lastError}` : ''}</small> : r.latencyMs ? <small className="s-available">Answering in {r.latencyMs} ms</small> : null}
           </div>
           <div className="row-actions">
+            {options && <button className="pill pill-glass" aria-expanded={editing === r.id} onClick={() => setEditing(editing === r.id ? undefined : r.id)}>Options</button>}
             <button className="pill pill-glass" onClick={() => test(r)}>Test</button>
             <button className="pill pill-glass" onClick={() => toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
             <button className="pill pill-glass" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
           </div>
+          {options && editing === r.id && (
+            <Form submit="Save options" fields={options} initial={toForm(options, r.options ?? {})}
+              onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(options, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+          )}
         </li>
       ))}
       {rows && !rows.length && <li className="empty">None yet.</li>}
@@ -234,11 +246,19 @@ function IntegrationList({ base, rows, reload, label }: { base: string; rows?: I
 
 function Indexers() {
   const { data, reload } = useApi<Integration[]>('/indexers');
+  const { data: clients } = useApi<Integration[]>('/download-clients');
+  const options: Field[] = [
+    { name: 'enableRss', label: 'Watch its feed for new releases', type: 'checkbox' },
+    { name: 'enableAutomaticSearch', label: 'Use it in automatic searches', type: 'checkbox' },
+    { name: 'enableInteractiveSearch', label: 'Use it when you search by hand', type: 'checkbox' },
+    { name: 'minimumSeeders', label: 'Minimum seeders', type: 'number', hint: 'Torrents with fewer are skipped. 0 accepts any.' },
+    { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
+  ];
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
   return (
     <>
     <Panel title="Indexers" lede="The sites MUSE searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically.">
-      <IntegrationList base="/indexers" rows={data} reload={reload} label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`} />
+      <IntegrationList base="/indexers" rows={data} reload={reload} options={options} label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`} />
       <div className="toolbar">
         <button className="pill pill-white" onClick={() => setMode('prowlarr')}>Bring them in from Prowlarr</button>
         <button className="pill pill-glass" onClick={() => setMode('manual')}>Add one by hand</button>
@@ -261,6 +281,12 @@ function Indexers() {
   );
 }
 
+const CLIENT_OPTION_FIELDS: Field[] = [
+  { name: 'priority', label: 'Priority', type: 'number', hint: '1 is tried first among clients for the same kind of download (1–50).' },
+  { name: 'addPaused', label: 'Add downloads paused', type: 'checkbox' },
+  { name: 'removeCompleted', label: 'Remove downloads once imported and done seeding', type: 'checkbox', hint: 'Also deletes the downloaded files; the library copy stays.' },
+];
+
 const CLIENTS: [string, string, 'user' | 'key' | 'password'][] = [
   ['qbittorrent', 'qBittorrent', 'user'], ['transmission', 'Transmission', 'user'], ['deluge', 'Deluge', 'password'], ['rtorrent', 'rTorrent', 'user'],
   ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'],
@@ -272,7 +298,7 @@ function Clients() {
   return (
     <>
     <Panel title="Download clients" lede="Where downloads happen. MUSE sends torrents and NZBs to the matching client and imports them when they finish.">
-      <IntegrationList base="/download-clients" rows={data} reload={reload} label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`} />
+      <IntegrationList base="/download-clients" rows={data} reload={reload} options={CLIENT_OPTION_FIELDS} label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`} />
       <div className="chips" role="group" aria-label="Add a download client">
         {CLIENTS.map(([id, name]) => <button key={id} aria-pressed={impl === id} onClick={() => setImpl(impl === id ? undefined : id)}>{name}</button>)}
       </div>
@@ -336,11 +362,11 @@ function ConfigPanel({ section }: { section: keyof typeof CONFIG_FIELDS }) {
   const { data, reload } = useApi<{ values: Record<string, string | number | boolean> }>(`/settings/config/${section}`);
   const spec = CONFIG_FIELDS[section];
   if (!data) return null;
-  const initial = Object.fromEntries(spec.fields.map((f) => [f.name, f.type === 'checkbox' ? (data.values[f.name] ? 'true' : '') : String(data.values[f.name] ?? '')]));
+  const initial = toForm(spec.fields, data.values);
   return (
     <Panel title={spec.title} lede={spec.lede}>
       <Form submit="Save" initial={initial} fields={spec.fields} onSubmit={async (v) => {
-        const json = Object.fromEntries(spec.fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' ? Number(v[f.name] || 0) : v[f.name] ?? '']));
+        const json = fromForm(spec.fields, v);
         await api(`/settings/config/${section}`, { method: 'PUT', json });
         toast('Saved.');
         reload();

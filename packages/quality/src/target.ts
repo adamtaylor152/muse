@@ -89,7 +89,7 @@ export type Context = {
   /** Propers and repacks: rank higher and replace a same-quality file (default), only rank higher, or ignore. */
   propers?: 'preferAndUpgrade' | 'doNotUpgrade' | 'doNotPrefer';
   /** Install-wide release limits (0 or missing = no limit). */
-  limits?: { minimumAgeMinutes?: number; retentionDays?: number; maximumSizeMb?: number; minimumSeeders?: number };
+  limits?: { minimumAgeMinutes?: number; retentionDays?: number; maximumSizeMb?: number; minimumSeeders?: number | Record<string, number> };
 };
 
 export type Evaluation = {

@@ -4,15 +4,26 @@ import { createDownloadClient, createIndexer, type DownloadClient, type IndexerR
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, type Candidate, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
-import { getConfig, type Config } from './config.ts';
+import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve } from './jobs.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
 
 type Fetch = typeof fetch;
-export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
+export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
 
 export const indexerFor = (r: IntegrationRow, f?: Fetch) => createIndexer(r.implementation, { ...(r.settings as { url: string; apiKey: string }), name: r.name, fetch: f });
+export const indexerOptions = (r: IntegrationRow): IndexerOptions => ({ ...INDEXER_OPTIONS, ...r.options });
+export const clientOptions = (r: IntegrationRow): ClientOptions => ({ ...CLIENT_OPTIONS, ...r.options });
+export type SearchMode = 'automatic' | 'interactive' | 'rss';
+const MODE_OPTION = { automatic: 'enableAutomaticSearch', interactive: 'enableInteractiveSearch', rss: 'enableRss' } as const;
+
+/** Indexers usable right now for this kind of search (enabled, not backing off, and switched on for it). */
+export async function activeIndexers(db: pg.Pool, mode: SearchMode) {
+  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled from indexer where enabled and (disabled_until is null or disabled_until < now()) order by priority, name`);
+  return rows.filter((r) => indexerOptions(r)[MODE_OPTION[mode]]);
+}
+
 export const clientFor = (r: IntegrationRow, f?: Fetch) => createDownloadClient(r.implementation, { ...(r.settings as { url: string }), fetch: f });
 
 const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
@@ -72,8 +83,8 @@ async function wants(db: pg.Pool, w: WorkInfo, version: Version = null): Promise
 }
 
 // ---------- Search ----------
-async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, f?: Fetch): Promise<IndexerRelease[]> {
-  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from indexer where enabled and (disabled_until is null or disabled_until < now()) order by priority, name`);
+async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: SearchMode, f?: Fetch): Promise<IndexerRelease[]> {
+  const rows = await activeIndexers(db, mode);
   const alias = (p: string) => w.aliases.find((a) => a.provider === p)?.value;
   const out: IndexerRelease[] = [];
   await Promise.all(rows.map(async (row) => {
@@ -118,13 +129,13 @@ function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: st
 export type Decision = Ranked & { release: IndexerRelease };
 
 /** Searches every indexer for one want and ranks what comes back against the work's Quality Target. */
-export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?: Fetch, version: Version = null): Promise<{ work: WorkInfo; want: Want; decisions: Decision[]; target: QualityTarget }> {
+export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?: Fetch, version: Version = null, mode: SearchMode = 'interactive'): Promise<{ work: WorkInfo; want: Want; decisions: Decision[]; target: QualityTarget }> {
   const w = await workInfo(db, workId);
   if (!w) throw Object.assign(new Error('Title not found'), { statusCode: 404 });
   const ws = want ? [want] : await wants(db, w, version);
   const target = await targetFor(db, workId, version);
   const wnt = ws[0] ?? { unitIds: [], label: w.title };
-  const raw = await searchIndexers(db, w, wnt, f);
+  const raw = await searchIndexers(db, w, wnt, mode, f);
   const blocked = new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [workId])).rows.map((r) => r.title));
   const seen = new Set<string>();
   const candidates: (Candidate & { r: IndexerRelease })[] = [];
@@ -153,8 +164,9 @@ async function currentFile(db: pg.Pool, workId: string, unitIds: string[], versi
 
 /** Install-wide settings the decision engine applies to every search. */
 export async function engineOptions(db: pg.Pool) {
-  const [media, indexing] = await Promise.all([getConfig(db, 'media'), getConfig(db, 'indexing')]);
-  return { propers: media.propers, limits: { minimumAgeMinutes: indexing.minimumAgeMinutes, retentionDays: indexing.retentionDays, maximumSizeMb: indexing.maximumSizeMb } };
+  const [media, indexing, { rows: idx }] = await Promise.all([getConfig(db, 'media'), getConfig(db, 'indexing'), db.query<IntegrationRow>(`select name, options from indexer`)]);
+  const minimumSeeders = Object.fromEntries(idx.map((r) => [r.name, indexerOptions(r).minimumSeeders]));
+  return { propers: media.propers, limits: { minimumAgeMinutes: indexing.minimumAgeMinutes, retentionDays: indexing.retentionDays, maximumSizeMb: indexing.maximumSizeMb, minimumSeeders } };
 }
 
 /** Automatic search for everything a work still wants: grab the best acceptable release per want, or wait out the target's delay. */
@@ -179,7 +191,7 @@ async function searchVersion(db: pg.Pool, w: WorkInfo, version: Version, f?: Fet
   // A movie with a file is only searched again for an upgrade.
   for (const want of list) {
     if (await activeGrab(db, workId, want.unitIds, version)) continue;
-    const { decisions } = await findReleases(db, workId, want, f, version);
+    const { decisions } = await findReleases(db, workId, want, f, version, 'automatic');
     const current = await currentFile(db, workId, want.unitIds, version);
     const opts = await engineOptions(db);
     const best = decisions.find((d) => d.accepted && (!current || isUpgrade(current, d.candidate, target, opts)));
@@ -206,13 +218,17 @@ async function activeGrab(db: pg.Pool, workId: string, unitIds: string[], versio
 
 /** Sends a release to the first enabled download client for its protocol. */
 export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { release: IndexerRelease; verdict?: string }, f?: Fetch, version: Version = null) {
-  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled, category from download_client where enabled order by created_at`);
-  const row = rows.find((r) => clientFor(r, f).protocol === d.release.protocol);
+  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by created_at`);
+  // The indexer's chosen client if it has one, else the client with the best priority for this protocol.
+  const { rows: [ix] } = await db.query<IntegrationRow>(`select options from indexer where name = $1`, [d.release.indexer]);
+  const preferred = ix ? indexerOptions(ix).downloadClientId : null;
+  const usable = rows.filter((r) => clientFor(r, f).protocol === d.release.protocol).sort((a, b) => clientOptions(a).priority - clientOptions(b).priority);
+  const row = usable.find((r) => r.id === preferred) ?? usable[0];
   if (!row) {
     await raise(db, { kind: 'no-client', title: `No ${d.release.protocol === 'torrent' ? 'torrent' : 'Usenet'} download client`, detail: `MUSE found ${d.release.title} but has nowhere to send it. Add a download client in Settings.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-client:${d.release.protocol}` });
     return undefined;
   }
-  const { id } = await clientFor(row, f).add({ url: d.release.downloadUrl, category: row.category });
+  const { id } = await clientFor(row, f).add({ url: d.release.downloadUrl, category: row.category, ...(clientOptions(row).addPaused ? { paused: true } : {}) });
   const { rows: [g] } = await db.query<{ id: string }>(
     `insert into grab (work_id, unit_ids, release, verdict, client_id, client_item_id) values ($1, $2, $3, $4, $5, $6) returning id`,
     [workId, unitIds, { ...d.release, publishedAt: d.release.publishedAt ? new Date(d.release.publishedAt).toISOString() : undefined, ...(version ? { version } : {}) }, d.verdict ?? null, row.id, id],
@@ -232,13 +248,15 @@ export const queueSnapshot = () => lastQueue;
 /** Polls download clients: updates progress, imports finished downloads, retries failed or stalled ones with another release. */
 export async function checkQueue(db: pg.Pool, f?: Fetch) {
   const { rows: grabs } = await db.query<{ id: string; work_id: string; title: string; client_id: string; client_item_id: string; status: string; release: IndexerRelease; updated_at: Date }>(
-    `select g.id, g.work_id, w.title, g.client_id, g.client_item_id, g.status, g.release, g.updated_at from grab g join work w on w.id = g.work_id where g.status in ('grabbed', 'downloading')`,
+    `select g.id, g.work_id, w.title, g.client_id, g.client_item_id, g.status, g.release, g.updated_at from grab g join work w on w.id = g.work_id join download_client c on c.id = g.client_id
+     where g.status in ('grabbed', 'downloading')
+        or (g.status = 'imported' and (c.options->>'removeCompleted')::boolean and g.updated_at > now() - interval '30 days')`,
   );
   const handling = await getConfig(db, 'downloads');
   const byClient = Map.groupBy(grabs, (g) => g.client_id);
   const snapshot: typeof lastQueue = [];
   for (const [clientId, gs] of byClient) {
-    const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled, category from download_client where id = $1`, [clientId]);
+    const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where id = $1`, [clientId]);
     if (!row) continue;
     let items: QueueItem[];
     try {
@@ -251,6 +269,11 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
     for (const g of gs) {
       const item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
       if (!item) continue;
+      if (g.status === 'imported') {
+        // Already in the library; the client's "remove when done" option clears it once seeding has stopped.
+        if (item.state === 'completed') await clientFor(row, f).remove(item.id, true).catch(() => undefined);
+        continue;
+      }
       snapshot.push({ ...item, grabId: g.id, workId: g.work_id, title: g.title, client: row.name });
       if ((item.state === 'completed' || item.state === 'seeding') && handling.completedHandling) {
         await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [g.id]);

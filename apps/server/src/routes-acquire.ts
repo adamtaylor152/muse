@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { CONFIG, getConfig, sectionSchema, setConfig, type Config, type Section } from './config.ts';
+import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
 import { prowlarrIndexers, type IndexerRelease } from '@muse/acquire';
 import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
@@ -47,9 +47,10 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       return { ok: false as const, error: (err as Error).message };
     }
   };
-  const cols = table === 'indexer' ? 'id, name, implementation, settings, enabled, priority, last_ok_at as "lastOkAt", last_error as "lastError", latency_ms as "latencyMs", failures, disabled_until as "disabledUntil"' : 'id, name, implementation, settings, enabled, category';
+  const cols = table === 'indexer' ? 'id, name, implementation, settings, options, enabled, priority, last_ok_at as "lastOkAt", last_error as "lastError", latency_ms as "latencyMs", failures, disabled_until as "disabledUntil"' : 'id, name, implementation, settings, options, enabled, category';
+  const defaults = table === 'indexer' ? INDEXER_OPTIONS : CLIENT_OPTIONS;
 
-  app.get(base, async () => (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
+  app.get(base, async () => (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings), options: { ...defaults, ...r.options } })));
 
   app.post<{ Body: { name: string; implementation: string; settings: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(base, {
     schema: { body: { type: 'object', required: ['name', 'implementation', 'settings'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, implementation: { type: 'string' }, settings: { type: 'object', required: ['url'], properties: { url: { type: 'string', pattern: '^https?://' } } }, enabled: { type: 'boolean' }, priority: { type: 'integer' }, category: { type: 'string' } } } },
@@ -69,7 +70,9 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
   });
 
   /** Secrets left out of the body keep their stored value. */
-  app.patch<{ Params: { id: string }; Body: { name?: string; settings?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(`${base}/:id`, { schema: { params: uuidParam } }, async (req, reply) => {
+  app.patch<{ Params: { id: string }; Body: { name?: string; settings?: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(`${base}/:id`, {
+    schema: { params: uuidParam, body: { type: 'object', properties: { options: optionsSchema(table) } } },
+  }, async (req, reply) => {
     const { rows: [cur] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from ${table} where id = $1`, [req.params.id]);
     if (!cur) return reply.code(404).send({ error: 'Not found' });
     const incoming = Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null)))));
@@ -80,9 +83,9 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     }
     await db.query(
       table === 'indexer'
-        ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), failures = 0, disabled_until = null where id = $1`
-        : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category) where id = $1`,
-      [cur.id, next.name, next.settings, next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null],
+        ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), options = options || $6, failures = 0, disabled_until = null where id = $1`
+        : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category), options = options || $6 where id = $1`,
+      [cur.id, next.name, next.settings, next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null, req.body.options ?? {}],
     );
     return { ok: true };
   });

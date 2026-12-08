@@ -145,3 +145,60 @@ test('download handling: with automatic import off a finished download waits for
   await setConfig(db, 'downloads', { completedHandling: true, redownloadFailed: true, removeFailed: true });
   await app.close();
 });
+
+test('per-indexer and per-client options: search kinds, preferred client, priority, paused adds and removal after seeding', { skip }, async () => {
+  const { activeIndexers, checkQueue, grab } = await import('../src/acquire.ts');
+  const app = buildApp({ db });
+  await db.query(`delete from grab`);
+  await db.query(`delete from download_client`);
+  const { rows: [ix] } = await db.query(`insert into indexer (name, implementation, settings) values ('Tracker', 'torznab', '{"url":"http://ix"}') returning id`);
+  const patch = (path: string, options: object) => app.inject({ method: 'PATCH', url: path, payload: { options } });
+
+  assert.equal((await patch(`/api/indexers/${ix.id}`, { enableAutomaticSearch: false, minimumSeeders: 5 })).statusCode, 200);
+  assert.equal((await patch(`/api/indexers/${ix.id}`, { minimumSeeders: -1 })).statusCode, 400);
+  const listed = (await app.inject({ url: '/api/indexers' })).json().find((r: { id: string }) => r.id === ix.id);
+  assert.deepEqual([listed.options.enableAutomaticSearch, listed.options.enableRss, listed.options.minimumSeeders], [false, true, 5], 'saved options merge over the defaults');
+  assert.ok(!(await activeIndexers(db, 'automatic')).some((r) => r.id === ix.id), 'left out of automatic searches');
+  assert.ok((await activeIndexers(db, 'interactive')).some((r) => r.id === ix.id));
+  assert.ok((await activeIndexers(db, 'rss')).some((r) => r.id === ix.id));
+
+  const adds: { host: string; paused: boolean }[] = [];
+  const removed: string[] = [];
+  let state = 'uploading';
+  const hash = 'a'.repeat(40);
+  const qbit = (async (input: string, init?: RequestInit) => {
+    const u = new URL(String(input));
+    if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=x' } });
+    if (u.pathname.endsWith('/torrents/add')) { adds.push({ host: u.host, paused: (init?.body as FormData).get('paused') === 'true' }); return new Response('Ok.'); }
+    if (u.pathname.endsWith('/torrents/info')) return Response.json([{ hash, name: 'X', size: 1, completed: 1, progress: 1, state, save_path: '/dl', category: 'muse' }]);
+    if (u.pathname.endsWith('/torrents/delete')) { removed.push(String(new URLSearchParams(String(init?.body)).get('hashes'))); return new Response(''); }
+    return new Response('', { status: 404 });
+  }) as unknown as typeof fetch;
+  const client = async (name: string, host: string) => (await db.query(`insert into download_client (name, implementation, settings, category) values ($1, 'qbittorrent', $2, 'muse') returning id`, [name, { url: `http://${host}` }])).rows[0].id as string;
+  const first = await client('First', 'one'), second = await client('Second', 'two');
+  const { rows: [w] } = await db.query(`insert into work (kind, title, year) values ('movie', 'Options Test', 2010) returning id`);
+  const release = { title: 'Options.Test.2010.1080p.WEB-DL-GRP', protocol: 'torrent' as const, indexer: 'Tracker', guid: 'g', downloadUrl: `magnet:?xt=urn:btih:${hash}` };
+
+  await grab(db, w.id, [], { release: release as never }, qbit);
+  assert.equal(adds.at(-1)!.host, 'one', 'equal priority: oldest client first');
+  await patch(`/api/download-clients/${second}`, { priority: 1 });
+  await patch(`/api/download-clients/${first}`, { priority: 2 });
+  await grab(db, w.id, [], { release: release as never }, qbit);
+  assert.equal(adds.at(-1)!.host, 'two', 'lower priority number wins');
+  await patch(`/api/indexers/${ix.id}`, { downloadClientId: first });
+  await patch(`/api/download-clients/${first}`, { addPaused: true, removeCompleted: true });
+  const g = await grab(db, w.id, [], { release: release as never }, qbit);
+  assert.deepEqual(adds.at(-1), { host: 'one', paused: true }, "the indexer's chosen client, added paused");
+
+  await db.query(`delete from grab where id <> $1`, [g]);
+  await db.query(`update grab set status = 'imported' where id = $1`, [g]);
+  await checkQueue(db, qbit);
+  assert.deepEqual(removed, [], 'still seeding');
+  state = 'stoppedUP';
+  await checkQueue(db, qbit);
+  assert.deepEqual(removed, [hash], 'removed once seeding stopped');
+  await db.query(`delete from grab`);
+  await db.query(`delete from download_client`);
+  await db.query(`delete from indexer where id = $1`, [ix.id]);
+  await app.close();
+});

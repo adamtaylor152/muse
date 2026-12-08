@@ -1,7 +1,7 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork, type IntegrationRow } from './acquire.ts';
+import { activeIndexers, checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
 import { getConfig } from './config.ts';
 import { enqueue, getSetting, setSetting, type Handler } from './jobs.ts';
 import { parse } from '@muse/parser';
@@ -41,7 +41,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       const last = (await getSetting<number>(db, 'rss.lastRun')) ?? 0;
       if (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000) return;
       await setSetting(db, 'rss.lastRun', Date.now());
-      const { rows: idx } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from indexer where enabled and (disabled_until is null or disabled_until < now())`);
+      const idx = await activeIndexers(db, 'rss');
       const { rows: works } = await db.query<{ id: string; title: string }>(`select id, title from work where added_at is not null and monitored and kind in ('movie', 'series')`);
       const norm = (t: string) => t.toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
       const byTitle = new Map(works.map((w) => [norm(w.title), w.id]));

@@ -269,8 +269,10 @@ export function evaluate(candidate: Candidate, target: QualityTarget, ctx: Conte
   if (l.maximumSizeMb && candidate.sizeBytes !== undefined && candidate.sizeBytes / 1e6 > l.maximumSizeMb) {
     a.rejections.push(`Larger than your maximum size (${formatMb(candidate.sizeBytes / 1e6)}, maximum ${formatMb(l.maximumSizeMb)})`);
   }
-  if (!usenet && l.minimumSeeders && candidate.seeders !== undefined && candidate.seeders < l.minimumSeeders) {
-    a.rejections.push(`Too few seeders (${candidate.seeders}, minimum ${l.minimumSeeders})`);
+  // A number applies to every indexer; a map holds each indexer's own minimum, by name.
+  const minSeeders = typeof l.minimumSeeders === 'number' ? l.minimumSeeders : candidate.indexer ? l.minimumSeeders?.[candidate.indexer] : undefined;
+  if (!usenet && minSeeders && candidate.seeders !== undefined && candidate.seeders < minSeeders) {
+    a.rejections.push(`Too few seeders (${candidate.seeders}, minimum ${minSeeders})`);
   }
   if (d && age !== undefined && age < d.minutes && (!d.protocol || d.protocol === candidate.protocol)
     && !meetsUntil(a.facts, candidate.release.releaseGroup, target)) {
