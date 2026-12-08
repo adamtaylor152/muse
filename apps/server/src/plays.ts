@@ -262,7 +262,7 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   /** Who watched which episodes of a show: one row per person and episode (season cards draw progress rings from these). */
   app.get<{ Params: { id: string } }>('/api/works/:id/episode-watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
-    `select h.unit_id as "unitId", h.account, coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar,
+    `select h.unit_id as "unitId", h.account, u.id as "userId", coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar,
        bool_or(h.complete) as finished, max(h.stopped_at) as "lastAt"
      from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
      where h.work_id = $2 and h.unit_id is not null and ${visibleTo(1)}
