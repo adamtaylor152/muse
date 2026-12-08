@@ -77,6 +77,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-lists', everyMs: 3 * HOUR },
+  { kind: 'trakt-history', everyMs: HOUR / 4 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },
