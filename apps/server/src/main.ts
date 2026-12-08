@@ -12,7 +12,10 @@ import { serveWeb } from './web.ts';
 import { refreshHook } from './acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+// "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
+// Set TZ in containers, e.g. TZ=America/Chicago.
+const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL, options: `-c TimeZone=${timeZone}` });
 const client = await db.connect();
 try {
   await migrate(client);

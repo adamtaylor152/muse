@@ -20,6 +20,7 @@ services:
     depends_on: { db: { condition: service_healthy } }
     environment:
       DATABASE_URL: postgres://muse:muse@db:5432/muse
+      TZ: ${TZ:-UTC} # your time zone, e.g. America/Chicago, so "aired today" means your today
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       TVDB_API_KEY: ${TVDB_API_KEY:-}
       ACOUSTID_KEY: ${ACOUSTID_KEY:-}
