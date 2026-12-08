@@ -127,6 +127,11 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
   // ---------- Quality Targets ----------
   app.get('/api/quality/presets', async () => Object.keys(PRESETS).map((id) => ({ id, ...preset(id as PresetId) })));
+  // Curated release-group lists (attribute pack) a target can copy into its trusted / never-use groups.
+  app.get('/api/quality/group-lists', async () => {
+    const { currentAttributePack } = await import('./changes.ts');
+    return (await currentAttributePack(db))?.groupLists ?? {};
+  });
   app.get('/api/quality/targets', async () => (await db.query(`select id, name, config, is_default as "isDefault", (select count(*) from work where target_id = q.id)::int as titles from quality_target q order by name`)).rows);
 
   const targetSchema = { type: 'object', required: ['name', 'config'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, config: { type: 'object', required: ['criteriaOrder'] }, isDefault: { type: 'boolean' } } } as const;

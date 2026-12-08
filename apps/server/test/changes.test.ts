@@ -86,3 +86,12 @@ test('a reordered series re-syncs its episodes', { skip }, async () => {
   await applyChanges(db, [{ kind: 'reordered', provider: 'tvdb', namespace: 'series', value: '3003', at: 0 }]);
   assert.equal((await db.query(`select count(*)::int as n from job where kind = 'sync-episodes' and payload->>'workId' = $1`, [id])).rows[0].n, 1);
 });
+
+test('installs without a feed use the pack shipped with MUSE, including its group lists', { skip }, async () => {
+  await db.query(`delete from setting where key = 'pack.attributes'`);
+  const app = buildApp({ db });
+  const lists = (await app.inject({ url: '/api/quality/group-lists' })).json();
+  assert.ok(lists.web.trusted.length > 10 && lists['low-quality'].blocked.length > 10);
+  assert.ok(lists.web.trusted.every((g: string) => /^[A-Za-z0-9][A-Za-z0-9._&+-]*$/.test(g)));
+  await app.close();
+});

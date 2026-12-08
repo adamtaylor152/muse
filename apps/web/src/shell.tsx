@@ -22,6 +22,7 @@ const SOURCES = [
   ['MusicBrainz', 'https://musicbrainz.org', 'Artists, albums, editions and tracks.', 'Core data CC0.'],
   ['Cover Art Archive', 'https://coverartarchive.org', 'Album covers.', 'Each image is under the licence its uploader chose.'],
   ['AcoustID', 'https://acoustid.org', 'Recognising music files by their sound.', 'CC BY-SA 3.0.'],
+  ['TRaSH Guides', 'https://trash-guides.info', 'Suggested lists of good and low-quality release groups.', 'MIT licence.'],
 ] as const;
 
 export function Credits() {

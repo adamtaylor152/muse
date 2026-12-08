@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type { ChangeEvent, Tmdb } from '@muse/metadata';
 import { applyAttributePack, type AttributePack } from '@muse/parser';
 import type pg from 'pg';
@@ -136,16 +137,23 @@ export async function syncAttributePack(db: pg.Pool, feedUrl: string, f: Fetch =
   const res = await f(`${feedUrl.replace(/\/+$/, '')}/packs/attributes`);
   if (!res.ok) return;
   const pack = (await res.json()) as AttributePack;
-  const have = await getSetting<AttributePack>(db, 'pack.attributes');
+  const have = await currentAttributePack(db);
   if (!Number.isInteger(pack.version) || (have && have.version >= pack.version)) return;
   await setSetting(db, 'pack.attributes', pack);
   applyAttributePack(pack);
   await logActivity(db, { kind: 'pack', message: `Learned new release tags (attribute pack ${pack.version})` });
 }
 
-/** At startup: the pack stored by the last sync, if any. */
+/** The pack this install uses: the one the feed last sent, or the one shipped with MUSE if that is newer. */
+export async function currentAttributePack(db: pg.Pool) {
+  const stored = await getSetting<AttributePack>(db, 'pack.attributes');
+  const bundled = await readFile(new URL('../../feed/packs/attributes.json', import.meta.url), 'utf8').then((t) => JSON.parse(t) as AttributePack, () => undefined);
+  return !stored || (bundled && bundled.version > stored.version) ? bundled : stored;
+}
+
+/** At startup: teach the parser the current pack. */
 export async function loadAttributePack(db: pg.Pool) {
-  const pack = await getSetting<AttributePack>(db, 'pack.attributes');
+  const pack = await currentAttributePack(db);
   if (pack) applyAttributePack(pack);
 }
 

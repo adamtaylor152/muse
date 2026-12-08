@@ -135,6 +135,10 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
           <legend>Release groups</legend>
           <label className="field">Trusted (comma separated)<input value={c.groups?.trusted?.join(', ') ?? ''} onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} /></label>
           <label className="field">Never use (comma separated)<input value={c.groups?.blocked?.join(', ') ?? ''} onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} /></label>
+          <GroupLists add={(l) => setC({ ...c, groups: {
+            trusted: [...new Set([...(c.groups?.trusted ?? []), ...(l.trusted ?? [])])],
+            blocked: [...new Set([...(c.groups?.blocked ?? []), ...(l.blocked ?? [])])],
+          } })} />
         </fieldset>
         <div className="toolbar">
           <button className="pill pill-white" onClick={save}>Save</button>
@@ -152,6 +156,27 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
           </>
         )}
       </aside>
+    </div>
+  );
+}
+
+type GroupList = { trusted?: string[]; blocked?: string[] };
+const LIST_NAMES: Record<string, string> = { web: 'Good web groups', remux: 'Good remux groups', bluray: 'Good Blu-ray encoders', anime: 'Anime: good groups, and ones to avoid', 'low-quality': 'Low-quality groups to avoid' };
+
+/** Community lists (TRaSH Guides, via MUSE's attribute pack): one click copies them in, to edit like any other entry. */
+function GroupLists({ add }: { add: (l: GroupList) => void }) {
+  const { data } = useApi<Record<string, GroupList>>('/quality/group-lists');
+  const lists = Object.entries(data ?? {}).filter(([, l]) => l.trusted?.length || l.blocked?.length);
+  if (!lists.length) return null;
+  return (
+    <div className="group-lists">
+      <small className="muted">Add a community list (from TRaSH Guides):</small>
+      {lists.map(([name, l]) => (
+        <button key={name} type="button" className="pill pill-glass" onClick={() => { add(l); toast(`Added ${LIST_NAMES[name] ?? name}. Save to keep it.`); }}
+          title={[l.trusted?.length && `${l.trusted.length} trusted`, l.blocked?.length && `${l.blocked.length} to avoid`].filter(Boolean).join(', ')}>
+          {LIST_NAMES[name] ?? name}
+        </button>
+      ))}
     </div>
   );
 }
