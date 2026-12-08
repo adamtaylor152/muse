@@ -169,7 +169,7 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
         const dir = kind === 'movie' && i.files[0] ? dirname(i.files[0]) : null;
         // A folder holds one title in MUSE: films sharing a folder (a flat Movies folder) come in without one, like imports do.
         const path = dir && !(await db.query(`select 1 from work where path = $1`, [dir])).rowCount ? dir : null;
-        const w = await upsertWork(db, { kind, title: i.title, year: i.year, aliases, path });
+        const w = await upsertWork(db, { kind, title: i.title, year: i.year, aliases, path, monitored: false }); // in the library, but nothing to download until someone asks
         await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
         workId = w.id;
         added++;
@@ -189,8 +189,8 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     if (unmatched) {
       await raise(db, {
         kind: 'media-server-unmatched', tone: 'info', title: `${unmatched} ${unmatched === 1 ? 'title' : 'titles'} on ${row.name} aren’t matched to the library`,
-        detail: `Match them by hand in Settings → Plex and Jellyfin → Unmatched, or fix the match in ${row.kind === 'plex' ? 'Plex' : 'your media server'} and sync again.`,
-        actions: [{ label: 'Sync again', action: 'media-sync' }, { label: 'Ignore', action: 'dismiss' }], dedupeKey: `ms-unmatched:${row.id}`,
+        detail: `Add them to the library (as not wanted, so nothing downloads), match them by hand in Settings → Plex and Jellyfin → Unmatched, or fix the match in ${row.kind === 'plex' ? 'Plex' : 'your media server'} and sync again.`,
+        actions: [{ label: 'Add them to the library', action: 'media-import' }, { label: 'Sync again', action: 'media-sync' }, { label: 'Ignore', action: 'dismiss' }], dedupeKey: `ms-unmatched:${row.id}`,
       });
     } else await resolve(db, `ms-unmatched:${row.id}`);
     if (!opts.quick || added || items.length) {
@@ -314,7 +314,12 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return links;
   });
 
-  app.get('/api/media-servers', async () => (await db.query<ServerRow>(`select id, kind, name, settings from media_server order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
+  // With how many of its films and shows aren't in the library yet (so the app can offer to add them).
+  app.get('/api/media-servers', async () => (await db.query<ServerRow & { unmatched: { movie: number; show: number } }>(
+    `select m.id, m.kind, m.name, m.settings, jsonb_build_object(
+       'movie', count(i.key) filter (where i.type = 'movie'), 'show', count(i.key) filter (where i.type = 'show')) as unmatched
+     from media_server m left join media_item i on i.server_id = m.id and i.match = 'unmatched' and i.type <> 'episode'
+     group by m.id order by m.name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
 
   app.post<{ Body: { kind: 'plex' | 'jellyfin' | 'emby'; name: string; settings: ServerRow['settings'] } }>('/api/media-servers', {
     schema: { body: { type: 'object', required: ['kind', 'name', 'settings'], additionalProperties: false, properties: { kind: { enum: ['plex', 'jellyfin', 'emby'] }, name: { type: 'string', minLength: 1 }, settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' }, machineId: { type: 'string' } } } } } },
@@ -397,7 +402,9 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   });
 
   app.post<{ Body: { importMissing?: boolean } }>('/api/media-servers/sync', async (req, reply) => {
-    await enqueue(db, 'media-sync', { importMissing: Boolean(req.body?.importMissing) }, { dedupeKey: 'media-sync' });
+    const importMissing = Boolean(req.body?.importMissing);
+    // Its own key: a plain sync already queued would otherwise swallow the request to add titles.
+    await enqueue(db, 'media-sync', { importMissing }, { dedupeKey: importMissing ? 'media-import' : 'media-sync' });
     return reply.code(202).send({ queued: true });
   });
 
