@@ -68,11 +68,13 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
     const { facts, folder } = factsFor(path);
     const grand = parse(basename(dirname(dirname(path))));
     const tv = facts.season !== undefined || Boolean(facts.episodes?.length);
-    // A file named only "S01E02.mkv" takes its title (and year) from the folders above it.
-    const named = [facts, folder, grand].find((p) => p.title && byTitle.has(norm(p.title)));
-    const year = named?.year ?? facts.year ?? folder.year;
+    // Only a file named without a title ("S01E02.mkv", "01.mkv") takes it (and the year) from the folders above.
+    const own = parse(basename(path, extname(path)));
+    const sources = own.title && /\p{L}/u.test(own.title) ? [own] : [folder, grand];
+    const named = sources.find((p) => p.title && byTitle.has(norm(p.title)));
+    const year = named?.year ?? own.year ?? folder.year;
     const base = { path, size, quality: qualityLabel(facts), inLibrary: known.has(path) };
-    const title = named?.title ?? facts.title ?? folder.title;
+    const title = named?.title ?? sources.find((p) => p.title)?.title;
     const cands = named ? byTitle.get(norm(named.title))! : [];
     const ofKind = cands.filter((w) => (w.kind === 'series') === tv);
     const pick = [...(ofKind.length ? ofKind : cands)].sort((a, b) => Math.abs((a.year ?? 0) - (year ?? 0)) - Math.abs((b.year ?? 0) - (year ?? 0)))[0];

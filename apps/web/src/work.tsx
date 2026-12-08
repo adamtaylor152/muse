@@ -223,8 +223,10 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
 }
 
 // ---------- Manual release search ----------
-type Release = { guid: string; title: string; sizeBytes?: number; seeders?: number; protocol: 'torrent' | 'usenet'; indexer: string; publishedAt?: string };
-type Decision = { release: Release; accepted: boolean; verdict: string; rejections: string[]; unitIds: string[] };
+type Release = { guid: string; title: string; sizeBytes?: number; seeders?: number; peers?: number; protocol: 'torrent' | 'usenet'; indexer: string; publishedAt?: string; flags?: string[] };
+type Facts = { quality: string; resolution: string | null; languages: string[]; group: string | null; season: number | null; episodes: number[] | null; seasonPack: boolean; title: string };
+type Decision = { rank: number; release: Release; accepted: boolean; verdict: string; rejections: string[]; unitIds: string[]; facts: Facts };
+type SortKey = 'rank' | 'quality' | 'size' | 'age' | 'seeders' | 'indexer';
 
 function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   return (
@@ -238,39 +240,129 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   );
 }
 
+const RES_ORDER: Record<string, number> = { '2160p': 4, '1080p': 3, '720p': 2, '576p': 1, '480p': 0 };
+const ageOf = (d: Decision) => (d.release.publishedAt ? Date.now() - new Date(d.release.publishedAt).getTime() : Infinity);
+const SORTS: Record<SortKey, (a: Decision, b: Decision) => number> = {
+  rank: (a, b) => a.rank - b.rank,
+  quality: (a, b) => (RES_ORDER[b.facts.resolution ?? ''] ?? -1) - (RES_ORDER[a.facts.resolution ?? ''] ?? -1) || a.rank - b.rank,
+  size: (a, b) => (b.release.sizeBytes ?? 0) - (a.release.sizeBytes ?? 0),
+  age: (a, b) => ageOf(a) - ageOf(b),
+  seeders: (a, b) => (b.release.seeders ?? -1) - (a.release.seeders ?? -1),
+  indexer: (a, b) => a.release.indexer.localeCompare(b.release.indexer) || a.rank - b.rank,
+};
+const SORT_LABEL: [SortKey, string][] = [['rank', 'Best'], ['quality', 'Quality'], ['size', 'Size'], ['age', 'Newest'], ['seeders', 'Seeders'], ['indexer', 'Indexer']];
+const coverage = (f: Facts) => f.season === null ? '' : f.seasonPack ? `Season ${f.season}` : f.episodes?.length ? `S${String(f.season).padStart(2, '0')}${f.episodes.map((e) => `E${String(e).padStart(2, '0')}`).join('')}` : '';
+
+/**
+ * Every release your indexers have for a title (or an episode), best first: why each one fits or doesn't, sortable and
+ * filterable, with a search in your own words when the name is unusual. Rejected releases ask before downloading.
+ */
 function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: string; season?: number; episode?: number; label: string; onClose: () => void }) {
-  const qs = season === undefined ? '' : `?season=${season}${episode !== undefined ? `&episode=${episode}` : ''}`;
-  const { data, error } = useApi<Decision[]>(`/works/${workId}/releases${qs}`);
+  const [text, setText] = useState('');
+  const [query, setQuery] = useState('');
+  const [fresh, setFresh] = useState(0);
+  const params = new URLSearchParams();
+  if (season !== undefined) params.set('season', String(season));
+  if (episode !== undefined) params.set('episode', String(episode));
+  if (query) params.set('q', query);
+  if (fresh) params.set('fresh', String(fresh));
+  const { data, error } = useApi<Decision[]>(`/works/${workId}/releases?${params}`);
   const [showAll, setShowAll] = useState(false);
+  const [sort, setSort] = useState<SortKey>('rank');
+  const [res, setRes] = useState('');
+  const [indexer, setIndexer] = useState('');
+  const [protocol, setProtocol] = useState('');
+  const [open, setOpen] = useState<string>();
+  const [override, setOverride] = useState<Record<string, { season: string; episodes: string }>>({});
+  // A search in your own words can find anything, so every result shows and you say which episodes it covers.
+  const own = Boolean(query);
+
   const grab = async (d: Decision) => {
+    if (!d.accepted && !confirm(`This release doesn’t fit your Quality Target:\n\n• ${d.rejections.join('\n• ')}\n\nDownload it anyway?`)) return;
+    const o = override[d.release.guid];
+    const eps = (o?.episodes ?? '').split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const body = o && (o.season !== '' || eps.length)
+      ? { release: d.release, verdict: d.verdict, season: Number(o.season || season || 1), episodes: eps.length ? eps : undefined }
+      : { release: d.release, verdict: d.verdict, unitIds: d.unitIds };
     try {
-      await api(`/works/${workId}/grab`, { json: { release: d.release, unitIds: d.unitIds, verdict: d.verdict } });
+      await api(`/works/${workId}/grab`, { json: body });
       toast(`Downloading ${d.release.title}.`);
       onClose();
     } catch (e) {
       toast((e as Error).message);
     }
   };
-  const shown = data?.filter((d) => showAll || d.accepted) ?? [];
+
+  const all = data ?? [];
+  const indexers = [...new Set(all.map((d) => d.release.indexer))].sort();
+  const resolutions = [...new Set(all.map((d) => d.facts.resolution).filter(Boolean) as string[])].sort((a, b) => (RES_ORDER[b] ?? 0) - (RES_ORDER[a] ?? 0));
+  const shown = all
+    .filter((d) => showAll || own || d.accepted)
+    .filter((d) => (!res || d.facts.resolution === res) && (!indexer || d.release.indexer === indexer) && (!protocol || d.release.protocol === protocol))
+    .sort(SORTS[sort]);
+  const fits = all.filter((d) => d.accepted).length;
+  const pickedUnits = season !== undefined;
+
   return (
     <Modal title={`Releases for ${label}`} onClose={onClose}>
+      <form className="inline-form" onSubmit={(e) => { e.preventDefault(); setQuery(text.trim()); }}>
+        <input type="search" value={text} onChange={(e) => setText(e.target.value)} placeholder="Search in your own words, e.g. the original title" aria-label="Search in your own words" />
+        <button className="pill pill-glass">{text.trim() ? 'Search' : 'Back to the usual search'}</button>
+        <button type="button" className="link-btn" onClick={() => setFresh(Date.now())}>Ask the indexers again</button>
+      </form>
       {error ? <p className="form-error">{error}</p> : !data ? <p className="empty">Asking your indexers…</p> : (
         <>
-          <p className="muted">{data.filter((d) => d.accepted).length} of {data.length} releases fit the quality target, best first.
-            {data.some((d) => !d.accepted) && <button className="link-btn" onClick={() => setShowAll(!showAll)}>{showAll ? ' Hide the rest' : ' Show all'}</button>}
+          <div className="toolbar release-tools">
+            <label className="select-label">Sort by
+              <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)}>{SORT_LABEL.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+            </label>
+            {resolutions.length > 1 && <label className="select-label">Quality
+              <select value={res} onChange={(e) => setRes(e.target.value)}><option value="">Any</option>{resolutions.map((r) => <option key={r}>{r}</option>)}</select>
+            </label>}
+            {indexers.length > 1 && <label className="select-label">Indexer
+              <select value={indexer} onChange={(e) => setIndexer(e.target.value)}><option value="">All</option>{indexers.map((r) => <option key={r}>{r}</option>)}</select>
+            </label>}
+            {new Set(all.map((d) => d.release.protocol)).size > 1 && <label className="select-label">Kind
+              <select value={protocol} onChange={(e) => setProtocol(e.target.value)}><option value="">Torrent and Usenet</option><option value="torrent">Torrent</option><option value="usenet">Usenet</option></select>
+            </label>}
+          </div>
+          <p className="muted">
+            {own ? `${all.length} releases for “${query}”. Check each name: say which episodes it covers if it isn’t this title’s usual name.` : `${fits} of ${all.length} releases fit your Quality Target.`}
+            {!own && all.some((d) => !d.accepted) && <button className="link-btn" onClick={() => setShowAll(!showAll)}>{showAll ? ' Hide the ones that don’t fit' : ' Show all'}</button>}
           </p>
           <ul className="releases">
-            {shown.map((d, i) => (
-              <li key={d.release.guid} className={d.accepted ? '' : 'rejected'}>
-                <div className="row-main">
-                  <span className="release-title">{d.release.title}</span>
-                  <small className="muted">{[d.release.indexer, d.release.sizeBytes && bytes(d.release.sizeBytes), d.release.protocol === 'torrent' ? `${d.release.seeders ?? 0} seeders` : 'Usenet', d.release.publishedAt && ago(d.release.publishedAt)].filter(Boolean).join(', ')}</small>
-                  <small className={d.accepted ? 's-available' : 's-problem'}>{d.accepted ? (i === 0 ? `Best match: ${d.verdict}` : d.verdict) : d.rejections.join('; ')}</small>
-                </div>
-                <button className={d.accepted && i === 0 ? 'pill pill-white' : 'pill pill-glass'} onClick={() => grab(d)}>Download</button>
-              </li>
-            ))}
-            {!shown.length && <li className="empty">No releases found. Check that an indexer is connected in Settings.</li>}
+            {shown.map((d) => {
+              const r = d.release;
+              const why = open === r.guid;
+              const o = override[r.guid];
+              return (
+                <li key={r.guid} className={d.accepted ? '' : 'rejected'}>
+                  <div className="row-main">
+                    <span className="release-title">{r.title}</span>
+                    <span className="release-facts">
+                      {d.facts.quality && <span className="tag">{d.facts.quality}</span>}
+                      {coverage(d.facts) && <span className="tag">{coverage(d.facts)}</span>}
+                      {d.facts.languages.filter((l) => l !== 'english').slice(0, 3).map((l) => <span key={l} className="tag">{l[0]!.toUpperCase() + l.slice(1)}</span>)}
+                      {r.flags?.map((f) => <span key={f} className="tag tag-info">{f === 'freeleech' ? 'Freeleech' : f === 'halfleech' ? 'Half leech' : f === 'doubleupload' ? 'Double upload' : f[0]!.toUpperCase() + f.slice(1)}</span>)}
+                    </span>
+                    <small className="muted">{[r.indexer, r.sizeBytes && bytes(r.sizeBytes), r.protocol === 'torrent' ? `${r.seeders ?? 0} seeders${r.peers !== undefined ? `, ${r.peers} peers` : ''}` : 'Usenet', r.publishedAt && ago(r.publishedAt), d.facts.group && `by ${d.facts.group}`].filter(Boolean).join(', ')}</small>
+                    <small className={d.accepted ? 's-available' : 's-problem'}>
+                      {d.accepted ? (d.rank === 1 && !own ? `Best match: ${d.verdict}` : d.verdict) : d.rejections[0]}
+                      {d.rejections.length > 1 && <button className="link-btn" aria-expanded={why} onClick={() => setOpen(why ? undefined : r.guid)}>{why ? ' Less' : ` +${d.rejections.length - 1} more`}</button>}
+                    </small>
+                    {why && <ul className="why">{d.rejections.slice(1).map((x) => <li key={x}>{x}</li>)}</ul>}
+                    {(own || (pickedUnits && !d.unitIds.length)) && (
+                      <span className="episode-pick">
+                        Covers <label>season <input type="number" min={0} value={o?.season ?? String(d.facts.season ?? season ?? '')} onChange={(e) => setOverride({ ...override, [r.guid]: { season: e.target.value, episodes: o?.episodes ?? (d.facts.episodes?.join(', ') ?? '') } })} aria-label="Season" /></label>
+                        <label>episodes <input value={o?.episodes ?? (d.facts.episodes?.join(', ') ?? '')} onChange={(e) => setOverride({ ...override, [r.guid]: { season: o?.season ?? String(d.facts.season ?? season ?? ''), episodes: e.target.value } })} placeholder="all" aria-label="Episodes" /></label>
+                      </span>
+                    )}
+                  </div>
+                  <button className={d.accepted && d.rank === 1 && !own ? 'pill pill-white' : 'pill pill-glass'} onClick={() => grab(d)}>{d.accepted ? 'Download' : 'Download anyway'}</button>
+                </li>
+              );
+            })}
+            {!shown.length && <li className="empty">{all.length ? 'No releases match these filters.' : own ? `Nothing found for “${query}”.` : 'No releases found. Try your own words above, or check that an indexer is connected in Settings.'}</li>}
           </ul>
         </>
       )}

@@ -200,7 +200,7 @@ test('Wanted lists what’s missing and what could be better; a bulk search can 
 
   const missing = (await app.inject({ url: '/api/wanted?tab=missing' })).json();
   assert.deepEqual(missing.rows.map((r: { title: string; labels: string[]; notOutUntil: string | null }) => [r.title, r.labels, Boolean(r.notOutUntil)]),
-    [['Arrival', [], false], ['Harbour', ['S01E03'], false], ['Soon', [], true]]);
+    [['Soon', [], true], ['Arrival', [], false], ['Harbour', ['S01E03'], false]], 'newest first: release date, date added, latest missing episode');
   assert.equal((await app.inject({ url: '/api/wanted?tab=missing&type=tv' })).json().total, 1);
   const better = (await app.inject({ url: '/api/wanted?tab=upgrades' })).json();
   assert.deepEqual(better.rows.map((r: { title: string; labels: string[] }) => [r.title, r.labels]), [['Harbour', ['S01E01: 720p HDTV']]]);
@@ -244,16 +244,18 @@ test('import files from a folder: each file gets a proposed title with how sure 
   await writeFile(join(src, 'Arrival.2016.2160p.BluRay.x265-GRP.mkv'), Buffer.alloc(512));
   await writeFile(join(src, 'Arrival.mkv'), Buffer.alloc(512));
   await writeFile(join(src, 'Unknown.Thing.2001.mkv'), Buffer.alloc(512));
+  await writeFile(join(src, 'Home.Video.2016.mkv'), Buffer.alloc(512)); // its folder is called "incoming", like a film below
   await writeFile(join(src, 'sample.mkv'), Buffer.alloc(8));
   await db.query(`insert into root_folder (path, kind) values ($1, 'series'), ($2, 'movie')`, [tv, movies]);
   const s = await show('Harbour', 3);
-  await db.query(`insert into work (kind, title, year, added_at, monitored) values ('movie', 'Arrival', 2016, now(), true)`);
+  await db.query(`insert into work (kind, title, year, added_at, monitored) values ('movie', 'Arrival', 2016, now(), true), ('movie', 'Incoming', 2016, now(), true)`);
   const app = buildApp({ db });
 
   assert.equal((await app.inject({ method: 'POST', url: '/api/import-files/scan', payload: { path: join(dir, 'nope') } })).statusCode, 400);
   const { files } = (await app.inject({ method: 'POST', url: '/api/import-files/scan', payload: { path: src } })).json();
   const by = (end: string) => files.find((f: { path: string }) => f.path.endsWith(end));
-  assert.equal(files.length, 5, 'samples are skipped');
+  assert.equal(files.length, 6, 'samples are skipped');
+  assert.equal(by('Home.Video.2016.mkv').match, null, 'a file with its own name doesn’t borrow its folder’s');
   assert.equal(by('Arrival.2016.2160p.BluRay.x265-GRP.mkv').confidence, 'high');
   assert.equal(by('/Arrival.mkv').confidence, 'low', 'no year to check');
   assert.equal(by('S01E01.mkv').match.label, 'S01E01');

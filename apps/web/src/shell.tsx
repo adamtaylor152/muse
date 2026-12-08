@@ -100,6 +100,9 @@ export function Shell() {
         <nav aria-label="More">
           <Link to="/calendar">Calendar</Link>
           <Link to="/downloads">Downloads</Link>
+          {admin && <Link to="/wanted">Wanted</Link>}
+          {admin && <Link to="/import-files">Import files</Link>}
+          {admin && <Link to="/blocklist">Blocklist</Link>}
           {admin && <Link to="/activity">Activity</Link>}
           {admin && <Link to="/attention">Needs attention</Link>}
           <Link to="/settings">Settings</Link>

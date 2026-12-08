@@ -9,6 +9,7 @@ import { PersonPage } from './person.tsx';
 import { Requests } from './requests.tsx';
 import { Settings } from './settings.tsx';
 import { WorkPage } from './work.tsx';
+import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
 import { Credits, Shell } from './shell.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
@@ -28,6 +29,9 @@ const routeTree = root.addChildren([
   page('/requests', Requests),
   page('/calendar', Calendar),
   page('/downloads', Queue),
+  page('/wanted', Wanted),
+  page('/blocklist', Blocklist),
+  page('/import-files', ImportFiles),
   page('/activity', Activity),
   page('/settings', Settings),
   page('/credits', Credits),

@@ -1,0 +1,314 @@
+// Wanted (what's missing, what could be better) with bulk search, the blocklist, and importing files from any folder.
+import { Link } from '@tanstack/react-router';
+import { useEffect, useState, type FormEvent } from 'react';
+import { ago, api, bytes, useApi } from './api.ts';
+import { img, tmdbImg } from './data.ts';
+import { toast, type IndexEntry } from './library.ts';
+
+// ---------- Wanted ----------
+type WantedRow = { workId: string; title: string; year: number | null; kind: string; posterPath: string | null; count: number; labels: string[]; lastSearchAt: string | null; notOutUntil: string | null };
+type Bulk = { batch: string; total: number; done: number; left: number; running: boolean; label: string; startedAt: string } | null;
+
+const PAGE = 50;
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/** A bulk search's progress, with a stop button. Shown on Wanted while one runs. */
+function BulkProgress() {
+  const { data, reload } = useApi<Bulk>('/search/bulk', ['activity']);
+  useEffect(() => {
+    if (!data?.running) return;
+    const t = setInterval(reload, 4000);
+    return () => clearInterval(t);
+  }, [data?.running, reload]);
+  if (!data?.running) return null;
+  const stop = async () => {
+    const r = await api<{ stopped: number }>('/search/bulk', { method: 'DELETE' });
+    toast(`Stopped. ${plural(r.stopped, 'title')} won’t be searched.`);
+    reload();
+  };
+  const pct = data.total ? data.done / data.total : 0;
+  return (
+    <div className="callout bulk" role="status">
+      <div className="toolbar">
+        <strong>Searching {data.label}: {data.done.toLocaleString()} of {data.total.toLocaleString()} done</strong>
+        <button className="pill pill-glass" onClick={stop}>Stop</button>
+      </div>
+      <div className="meter" role="progressbar" aria-label="Bulk search progress" aria-valuenow={Math.round(pct * 100)} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${pct * 100}%` }} /></div>
+      <small className="muted">A few seconds between titles, so your indexers don’t limit you. Results show up in Activity.</small>
+    </div>
+  );
+}
+
+export function Wanted() {
+  const [tab, setTab] = useState<'missing' | 'upgrades'>('missing');
+  const [type, setType] = useState<'all' | 'movie' | 'tv'>('all');
+  const [q, setQ] = useState('');
+  const [term, setTerm] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => { const t = setTimeout(() => setTerm(q.trim()), 250); return () => clearTimeout(t); }, [q]);
+  useEffect(() => { setOffset(0); setPicked(new Set()); }, [tab, type, term]);
+  const qs = `tab=${tab}&type=${type}&limit=${PAGE}&offset=${offset}${term ? `&q=${encodeURIComponent(term)}` : ''}`;
+  const { data, reload } = useApi<{ total: number; items: number; rows: WantedRow[] }>(`/wanted?${qs}`, ['activity']);
+  const [bulkKey, setBulkKey] = useState(0);
+
+  const search = async (body: object, what: string) => {
+    try {
+      await api('/search/bulk', { json: body });
+      toast(`Searching ${what}.`);
+      setPicked(new Set());
+      setBulkKey((k) => k + 1);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  const searchable = data?.rows.filter((r) => !r.notOutUntil) ?? [];
+  const allPicked = searchable.length > 0 && searchable.every((r) => picked.has(r.workId));
+  const toggle = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">Wanted</h1>
+          <p className="lede">{tab === 'missing' ? 'Titles and episodes you don’t have yet.' : 'Files below the quality goal you set. MUSE keeps looking for better ones until they reach it.'}</p>
+        </div>
+        <div className="chips" role="tablist" aria-label="Show">
+          <button role="tab" aria-selected={tab === 'missing'} aria-pressed={tab === 'missing'} onClick={() => setTab('missing')}>Missing</button>
+          <button role="tab" aria-selected={tab === 'upgrades'} aria-pressed={tab === 'upgrades'} onClick={() => setTab('upgrades')}>Could be better</button>
+        </div>
+      </div>
+      <BulkProgress key={bulkKey} />
+      <div className="toolbar wanted-tools">
+        <div className="chips" role="group" aria-label="Kind">
+          {([['all', 'Everything'], ['movie', 'Movies'], ['tv', 'TV']] as const).map(([id, label]) => <button key={id} aria-pressed={type === id} onClick={() => setType(id)}>{label}</button>)}
+        </div>
+        <label className="select-label grow">
+          <span className="sr-only">Filter by title</span>
+          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by title" />
+        </label>
+        {picked.size > 0
+          ? <button className="pill pill-white" onClick={() => search({ workIds: [...picked] }, plural(picked.size, 'title'))}>Search {plural(picked.size, 'title')}</button>
+          : data && data.total > 0 && <button className="pill pill-white" onClick={() => confirm(`Search all ${plural(data.total, 'title')}? MUSE spaces the searches out so your indexers don’t limit you.`) && search({ tab, type, q: term || undefined }, `all ${plural(data.total, 'title')}`)}>Search all {data.total.toLocaleString()}</button>}
+      </div>
+      {!data ? <p className="empty">Loading…</p> : !data.rows.length ? (
+        <p className="empty">{term ? `Nothing here matches “${term}”.` : tab === 'missing' ? 'Nothing missing. Every monitored title and aired episode is in your library.' : 'Everything has reached your quality goal.'}</p>
+      ) : (
+        <>
+          <p className="muted">{plural(data.total, 'title')}{tab === 'missing' ? '' : `, ${plural(data.items, 'file')} to improve`}. Newest first.
+            {' '}<label className="pick-all"><input type="checkbox" checked={allPicked} onChange={() => setPicked(allPicked ? new Set() : new Set(searchable.map((r) => r.workId)))} /> Pick everything on this page</label>
+          </p>
+          <ul className="rows">
+            {data.rows.map((r) => (
+              <li key={r.workId} className={`row${picked.has(r.workId) ? ' picked' : ''}`}>
+                <input type="checkbox" aria-label={`Pick ${r.title}`} checked={picked.has(r.workId)} disabled={Boolean(r.notOutUntil)} onChange={() => toggle(r.workId)} />
+                {r.posterPath ? <img className="row-poster" src={r.posterPath.startsWith('http') ? img(r.posterPath) : tmdbImg('w92', r.posterPath)} alt="" loading="lazy" /> : <span className="row-poster" aria-hidden="true" />}
+                <div className="row-main">
+                  <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
+                  <small className="muted row-sub">
+                    {r.kind === 'series' ? `${plural(r.count, 'episode')}${tab === 'missing' && r.count > r.labels.length ? ', latest' : ''}: ${r.labels.join(', ')}${r.count > r.labels.length ? '…' : ''}` : tab === 'upgrades' ? `You have ${r.labels[0]}` : 'Movie'}
+                  </small>
+                  <small className={r.notOutUntil ? 's-wanted' : 'muted'}>
+                    {r.notOutUntil === 'unknown' ? 'No release date yet: MUSE starts looking once there is one.'
+                      : r.notOutUntil ? `Not out yet. MUSE starts looking on ${new Date(r.notOutUntil).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}.`
+                      : r.lastSearchAt ? `Last searched ${ago(r.lastSearchAt)}` : 'Not searched yet'}
+                  </small>
+                </div>
+                {!r.notOutUntil && <button className="pill pill-glass" onClick={() => search({ workIds: [r.workId] }, r.title)}>Search</button>}
+              </li>
+            ))}
+          </ul>
+          {data.total > PAGE && (
+            <div className="toolbar pager">
+              <button className="pill pill-glass" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>Previous</button>
+              <span className="muted">{offset + 1}–{Math.min(offset + PAGE, data.total)} of {data.total.toLocaleString()}</span>
+              <button className="pill pill-glass" disabled={offset + PAGE >= data.total} onClick={() => setOffset(offset + PAGE)}>Next</button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------- Blocklist ----------
+type Blocked = { id: number; workId: string | null; workTitle: string | null; release: string; reason: string; createdAt: string };
+
+export function Blocklist() {
+  const [q, setQ] = useState('');
+  const [term, setTerm] = useState('');
+  useEffect(() => { const t = setTimeout(() => setTerm(q.trim()), 250); return () => clearTimeout(t); }, [q]);
+  const { data, reload } = useApi<{ total: number; rows: Blocked[] }>(`/blocklist?limit=200${term ? `&q=${encodeURIComponent(term)}` : ''}`);
+  const [picked, setPicked] = useState<ReadonlySet<number>>(new Set());
+  const remove = async (body: { ids?: number[]; all?: boolean; search?: boolean }) => {
+    const r = await api<{ removed: number }>('/blocklist/remove', { json: body });
+    toast(`${plural(r.removed, 'release')} can be picked again.${body.search ? ' MUSE is looking for them.' : ''}`);
+    setPicked(new Set());
+    reload();
+  };
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">Blocklist</h1>
+          <p className="lede">Releases MUSE won’t download again, because they failed or you turned them down. Remove one to let MUSE pick it again.</p>
+        </div>
+        {data && data.total > 0 && <button className="pill pill-glass" onClick={() => confirm(`Let MUSE pick all ${plural(data.total, 'release')} again?`) && remove({ all: true })}>Clear the blocklist</button>}
+      </div>
+      <div className="toolbar">
+        <label className="select-label grow"><span className="sr-only">Filter</span><input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by title or release" /></label>
+        {picked.size > 0 && <>
+          <button className="pill pill-white" onClick={() => remove({ ids: [...picked], search: true })}>Remove {picked.size} and search again</button>
+          <button className="pill pill-glass" onClick={() => remove({ ids: [...picked] })}>Just remove</button>
+        </>}
+      </div>
+      {!data ? <p className="empty">Loading…</p> : !data.rows.length ? <p className="empty">{term ? `Nothing matches “${term}”.` : 'Nothing is blocked. When a download fails, its release lands here so MUSE tries a different one.'}</p> : (
+        <ul className="rows">
+          {data.rows.map((b) => (
+            <li key={b.id} className="row">
+              <input type="checkbox" aria-label={`Pick ${b.release}`} checked={picked.has(b.id)} onChange={() => setPicked((p) => { const n = new Set(p); if (n.has(b.id)) n.delete(b.id); else n.add(b.id); return n; })} />
+              <div className="row-main">
+                {b.workId ? <Link to="/work/$id" params={{ id: b.workId }} className="row-title">{b.workTitle}</Link> : <span className="row-title">{b.workTitle ?? 'Removed title'}</span>}
+                <small className="release-title">{b.release}</small>
+                <small className="muted">{b.reason}, {ago(b.createdAt)}</small>
+              </div>
+              <button className="pill pill-glass" onClick={() => remove({ ids: [b.id], search: true })}>Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ---------- Import files from a folder ----------
+type Proposal = {
+  path: string; size: number; quality: string; inLibrary: boolean; confidence: 'high' | 'low' | 'none'; reason: string;
+  match: { workId: string; title: string; year: number | null; kind: string; season?: number; episodes?: number[]; label: string } | null;
+};
+type Choice = { on: boolean; workId?: string; title?: string; kind?: string; season?: number; episodes?: string };
+
+const CONFIDENCE = { high: ['Sure', 's-available'], low: ['Check this', 's-wanted'], none: ['No match', 's-problem'] } as const;
+
+/** Type to find a title in your library. */
+function TitlePicker({ value, onPick }: { value?: string; onPick: (e: IndexEntry) => void }) {
+  const [q, setQ] = useState(value ?? '');
+  const [hits, setHits] = useState<IndexEntry[]>([]);
+  const [open, setOpen] = useState(false);
+  useEffect(() => setQ(value ?? ''), [value]);
+  useEffect(() => {
+    if (!open || q.trim().length < 2) return setHits([]);
+    const t = setTimeout(() => api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(q.trim())}&limit=8`).then((l) => setHits(l.filter((e) => e.type !== 'music')), () => setHits([])), 200);
+    return () => clearTimeout(t);
+  }, [q, open]);
+  return (
+    <div className="picker">
+      <input value={q} aria-label="Title" placeholder="Pick a title" onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)} onChange={(e) => setQ(e.target.value)} />
+      {open && hits.length > 0 && (
+        <ul role="listbox">
+          {hits.map((h) => <li key={h.id} role="option" aria-selected={false} onMouseDown={() => { onPick(h); setQ(`${h.title}${h.year ? ` (${h.year})` : ''}`); setOpen(false); }}>{h.title}{h.year ? ` (${h.year})` : ''} <small className="muted">{h.type === 'tv' ? 'TV' : 'Movie'}</small></li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export function ImportFiles() {
+  const [path, setPath] = useState(() => localStorage.getItem('muse.importPath') ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [result, setResult] = useState<{ files: Proposal[]; truncated: boolean }>();
+  const [choices, setChoices] = useState<Choice[]>([]);
+  const [mode, setMode] = useState<'keep' | 'move'>('keep');
+
+  const scan = async (e?: FormEvent) => {
+    e?.preventDefault();
+    setBusy(true);
+    setError(undefined);
+    try {
+      const r = await api<{ files: Proposal[]; truncated: boolean }>('/import-files/scan', { json: { path: path.trim() } });
+      localStorage.setItem('muse.importPath', path.trim());
+      setResult(r);
+      setChoices(r.files.map((f) => ({
+        on: Boolean(f.match) && f.confidence === 'high' && !f.inLibrary,
+        workId: f.match?.workId, title: f.match ? `${f.match.title}${f.match.year ? ` (${f.match.year})` : ''}` : undefined, kind: f.match?.kind,
+        season: f.match?.season, episodes: f.match?.episodes?.join(', '),
+      })));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const set = (i: number, patch: Partial<Choice>) => setChoices((c) => c.map((x, n) => (n === i ? { ...x, ...patch } : x)));
+  const ready = choices.map((c, i) => ({ c, f: result!.files[i]! })).filter(({ c }) => c.on && c.workId);
+  const go = async () => {
+    const items = ready.map(({ c, f }) => {
+      const eps = (c.episodes ?? '').split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
+      return { path: f.path, workId: c.workId!, ...(c.kind === 'series' && eps.length ? { season: c.season ?? 1, episodes: eps } : {}) };
+    });
+    try {
+      await api('/import-files', { json: { mode, items } });
+      toast(`${mode === 'move' ? 'Moving' : 'Importing'} ${plural(items.length, 'file')}. Progress shows in Activity.`);
+      setResult(undefined);
+    } catch (err) {
+      toast((err as Error).message);
+    }
+  };
+  const allOn = choices.length > 0 && choices.every((c, i) => c.on || !c.workId || result?.files[i]?.inLibrary);
+
+  return (
+    <div className="page">
+      <h1 className="page-title">Import files</h1>
+      <p className="lede">Bring in files you already have from any folder MUSE can see. MUSE suggests which title and episodes each file is; fix anything that’s wrong, then import.</p>
+      <form className="inline-form" onSubmit={scan}>
+        <label className="field grow">Folder
+          <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/downloads/finished" required pattern="/.*" title="A full path, starting with /" />
+        </label>
+        <button className="pill pill-white" disabled={busy} aria-busy={busy}>{busy ? 'Looking…' : 'Look in this folder'}</button>
+      </form>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {result && (
+        !result.files.length ? <p className="empty">No video files in that folder.</p> : (
+          <>
+            <p className="muted">{plural(result.files.length, 'video file')}{result.truncated ? ' (the first 1,000; import these, then look again)' : ''}.
+              {' '}<label className="pick-all"><input type="checkbox" checked={allOn} onChange={() => setChoices((c) => c.map((x, i) => ({ ...x, on: !allOn && Boolean(x.workId) && !result.files[i]!.inLibrary })))} /> Pick every matched file</label>
+            </p>
+            <div className="table-wrap">
+              <table className="data import-table">
+                <thead><tr><th scope="col"><span className="sr-only">Import</span></th><th scope="col">File</th><th scope="col">Title</th><th scope="col">Episodes</th><th scope="col">Match</th></tr></thead>
+                <tbody>
+                  {result.files.map((f, i) => {
+                    const c = choices[i]!;
+                    const [word, cls] = f.inLibrary ? ['Already in your library', 'muted'] as const : CONFIDENCE[c.workId && !f.match ? 'high' : f.confidence];
+                    return (
+                      <tr key={f.path} className={c.on ? '' : 'off'}>
+                        <td><input type="checkbox" aria-label={`Import ${f.path.split('/').pop()}`} checked={c.on} disabled={!c.workId || f.inLibrary} onChange={(e) => set(i, { on: e.target.checked })} /></td>
+                        <td><div className="file-cell"><span className="release-title">{f.path.split('/').pop()}</span><small className="muted">{[f.quality, bytes(f.size)].filter(Boolean).join(', ')}</small></div></td>
+                        <td><TitlePicker value={c.title} onPick={(e) => set(i, { workId: e.id, title: `${e.title}${e.year ? ` (${e.year})` : ''}`, kind: e.type === 'tv' ? 'series' : 'movie', on: !f.inLibrary })} /></td>
+                        <td>{c.kind === 'series' ? (
+                          <span className="episode-pick">
+                            <label>S <input type="number" min={0} value={c.season ?? 1} onChange={(e) => set(i, { season: Number(e.target.value) })} aria-label="Season" /></label>
+                            <label>E <input value={c.episodes ?? ''} onChange={(e) => set(i, { episodes: e.target.value })} placeholder="1, 2" aria-label="Episodes" /></label>
+                          </span>
+                        ) : <span className="muted">—</span>}</td>
+                        <td><span className={cls}>{word}</span>{f.reason && !f.inLibrary && <small className="muted block">{f.reason}</small>}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="chips" role="group" aria-label="What to do with the files">
+              <button aria-pressed={mode === 'keep'} onClick={() => setMode('keep')}>Keep the originals</button>
+              <button aria-pressed={mode === 'move'} onClick={() => setMode('move')}>Move them into the library</button>
+            </div>
+            <small className="muted block">{mode === 'keep' ? 'MUSE hardlinks each file, or copies it when the library is on another drive. The originals stay where they are, so torrents keep seeding.' : 'The files leave this folder. Use this for files you don’t need to keep seeding.'}</small>
+            <button className="pill pill-white" disabled={!ready.length} onClick={go}>{mode === 'move' ? 'Move' : 'Import'} {plural(ready.length, 'file')}</button>
+          </>
+        )
+      )}
+    </div>
+  );
+}

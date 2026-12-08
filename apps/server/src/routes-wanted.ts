@@ -27,58 +27,98 @@ const TMDB_JOIN = `left join external_id e on e.work_id = w.id and e.provider = 
 const MAIN_COPY = `coalesce(f.facts->>'version', '') = ''`;
 const LABEL = `format('S%sE%s', lpad(u.numbering->'aired'->>'season', 2, '0'), lpad(u.numbering->'aired'->>'episode', 2, '0'))`;
 
-// ponytail: both lists are built whole and filtered in memory; fine to tens of thousands of titles. Page in SQL past that.
-async function missing(db: pg.Pool): Promise<WantedRow[]> {
-  const { rows } = await db.query<WantedRow & { release: ReleaseInfo | null }>(
-    `with eps as (
-       select u.work_id, count(*)::int as n, (array_agg(${LABEL} order by (u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int))[1:6] as labels
-       from unit u
-       where u.kind = 'episode' and u.monitored and u.status = 'active' and u.air_date <= current_date
-         and not exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) and ${MAIN_COPY})
-       group by u.work_id)
-     select w.id as "workId", w.title, w.year, w.kind, s.payload->>'poster_path' as "posterPath", coalesce(eps.n, 1) as count, coalesce(eps.labels, '{}') as labels,
-            w.last_search_at as "lastSearchAt",
-            case when w.kind = 'movie' and s.payload is not null then jsonb_build_object('status', s.payload->'status', 'release_date', s.payload->'release_date', 'release_dates', s.payload->'release_dates') end as release
+type Base = { workId: string; title: string; year: number | null; kind: string; count: number; latest: string | null; lastSearchAt: string | null; labels?: string[] };
+
+/** Monitored episodes that have aired, which no main-copy file covers. */
+const MISSING_EPISODES = `select u.id, u.work_id, u.air_date, u.numbering from unit u
+  left join (select distinct unnest(unit_ids) as id from file f where ${MAIN_COPY}) h on h.id = u.id
+  where u.kind = 'episode' and u.monitored and u.status = 'active' and u.air_date <= current_date and h.id is null`;
+
+async function missing(db: pg.Pool): Promise<Base[]> {
+  const { rows } = await db.query<Base>(
+    `with eps as (select work_id, count(*)::int as n, max(air_date) as latest from (${MISSING_EPISODES}) m group by work_id)
+     select w.id as "workId", w.title, w.year, w.kind, coalesce(eps.n, 1) as count, w.last_search_at as "lastSearchAt",
+            coalesce(eps.latest, (s.payload->>'release_date')::date, w.added_at::date)::text as latest
      from work w left join eps on eps.work_id = w.id ${TMDB_JOIN}
      where w.added_at is not null and w.monitored and w.status = 'active'
-       and ((w.kind = 'movie' and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))
-     order by w.title`,
+       and ((w.kind = 'movie' and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))`,
   );
-  const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
-  return rows.map(({ release, ...r }) => {
-    const at = r.kind === 'movie' && release ? availableFrom(release, movieAvailability, availabilityDaysEarly) : new Date(0);
-    return { ...r, notOutUntil: !at ? 'unknown' : at.getTime() > Date.now() ? at.toISOString() : null };
-  });
+  return rows;
 }
 
-async function couldBeBetter(db: pg.Pool): Promise<WantedRow[]> {
-  const { rows } = await db.query<{ workId: string; title: string; year: number | null; kind: string; posterPath: string | null; lastSearchAt: string | null; release_title: string | null; facts: ReturnType<typeof parse>; size: string; imported_at: Date | null; labels: string[]; target: QualityTarget | null; original_language: string | null }>(
-    `select w.id as "workId", w.title, w.year, w.kind, s.payload->>'poster_path' as "posterPath", w.last_search_at as "lastSearchAt",
+async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
+  const { rows } = await db.query<{ workId: string; title: string; year: number | null; kind: string; lastSearchAt: string | null; release_title: string | null; facts: ReturnType<typeof parse>; size: string; imported_at: Date | null; labels: string[]; target: QualityTarget | null; original_language: string | null }>(
+    `select w.id as "workId", w.title, w.year, w.kind, w.last_search_at as "lastSearchAt",
             f.release_title, f.facts, f.size, f.imported_at, s.payload->>'original_language' as original_language,
-            array(select ${LABEL} from unit u where u.id = any (f.unit_ids) order by (u.numbering->'aired'->>'episode')::int) as labels,
+            array(select ${LABEL} from unit u where u.id = any (f.unit_ids) order by (u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int) as labels,
             (select config from quality_target where id = w.target_id) as target
      from file f join work w on w.id = f.work_id ${TMDB_JOIN}
      where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series') and ${MAIN_COPY}
        and (w.kind = 'movie' or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
-     order by w.title`,
+     order by f.imported_at desc`,
   );
   const fallback = (await db.query<{ config: QualityTarget }>(`select config from quality_target where is_default`)).rows[0]?.config ?? preset('balanced1080p');
-  const out = new Map<string, WantedRow>();
+  const out = new Map<string, Base & { labels: string[] }>();
   for (const r of rows) {
     const current = { release: r.facts, title: r.release_title ?? '', sizeBytes: Number(r.size), firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined };
     if (!upgradesWanted(current, r.target ?? fallback, { originalLanguage: r.original_language ?? undefined })) continue;
-    const row = out.get(r.workId) ?? { workId: r.workId, title: r.title, year: r.year, kind: r.kind, posterPath: r.posterPath, count: 0, labels: [], lastSearchAt: r.lastSearchAt, notOutUntil: null };
+    const row = out.get(r.workId) ?? { workId: r.workId, title: r.title, year: r.year, kind: r.kind, count: 0, labels: [], lastSearchAt: r.lastSearchAt, latest: r.imported_at?.toISOString() ?? null };
     row.count += Math.max(1, r.labels.length);
     const q = qualityLabel(r.facts) || 'Unknown quality';
-    if (row.labels.length < 6) row.labels.push(r.kind === 'movie' ? q : `${r.labels.join(', ') || 'Unmatched file'}: ${q}`);
+    const eps = r.labels.length > 2 ? `${r.labels[0]}–${r.labels.at(-1)}` : r.labels.join(', ');
+    if (row.labels.length < 6) row.labels.push(r.kind === 'movie' ? q : `${eps || 'Unmatched file'}: ${q}`);
     out.set(r.workId, row);
   }
   return [...out.values()];
 }
 
-const listFor = (db: pg.Pool, tab: string) => (tab === 'upgrades' ? couldBeBetter(db) : missing(db));
-const filtered = (rows: WantedRow[], type?: string, q?: string) => rows.filter((r) =>
+// ponytail: each list is built whole (about 2 s for a 4.6M-episode library) and kept two minutes, or until a search or
+// import starts, so paging and filtering are instant. Build it incrementally if libraries outgrow that.
+const KEEP_MS = 2 * 60_000;
+const lists = new Map<string, { at: number; rows: Promise<Base[]> }>();
+const listFor = (db: pg.Pool, tab: string) => {
+  const hit = lists.get(tab);
+  if (hit && Date.now() - hit.at < KEEP_MS) return hit.rows;
+  const rows = (tab === 'upgrades' ? couldBeBetter(db) : missing(db))
+    .then((r) => r.sort((a, b) => (b.latest ?? '').localeCompare(a.latest ?? '') || a.title.localeCompare(b.title)));
+  rows.catch(() => lists.delete(tab));
+  lists.set(tab, { at: Date.now(), rows });
+  return rows;
+};
+export const forgetWanted = () => lists.clear();
+
+const filtered = (rows: Base[], type?: string, q?: string) => rows.filter((r) =>
   (!type || type === 'all' || (type === 'movie' ? r.kind === 'movie' : r.kind === 'series')) && (!q || r.title.toLowerCase().includes(q.toLowerCase())));
+
+/** When each movie can be searched for (null: now), by the release-date setting. */
+async function notOutUntil(db: pg.Pool, workIds: string[]) {
+  const { rows } = await db.query<{ id: string; release: ReleaseInfo | null }>(
+    `select w.id, case when s.payload is not null then jsonb_build_object('status', s.payload->'status', 'release_date', s.payload->'release_date', 'release_dates', s.payload->'release_dates') end as release
+     from work w ${TMDB_JOIN} where w.id = any ($1) and w.kind = 'movie'`, [workIds]);
+  const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
+  return new Map(rows.map((r) => {
+    if (!r.release) return [r.id, null];
+    const at = availableFrom(r.release, movieAvailability, availabilityDaysEarly);
+    return [r.id, !at ? 'unknown' : at.getTime() > Date.now() ? at.toISOString() : null];
+  }));
+}
+
+/** Posters, missing-episode labels and release dates for one page of rows. */
+async function enrich(db: pg.Pool, tab: string, page: Base[]): Promise<WantedRow[]> {
+  const ids = page.map((r) => r.workId);
+  const [{ rows: posters }, out, labels] = await Promise.all([
+    db.query<{ id: string; poster: string | null }>(`select w.id, coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster from work w ${TMDB_JOIN} where w.id = any ($1)`, [ids]),
+    notOutUntil(db, ids),
+    tab === 'missing'
+      ? db.query<{ work_id: string; labels: string[] }>(
+        // Newest first, like the list.
+        `select work_id, (array_agg(${LABEL} order by (u.numbering->'aired'->>'season')::int desc, (u.numbering->'aired'->>'episode')::int desc))[1:6] as labels
+         from (${MISSING_EPISODES} and u.work_id = any ($1)) u group by work_id`, [ids]).then((r) => new Map(r.rows.map((x) => [x.work_id, x.labels])))
+      : undefined,
+  ]);
+  const poster = new Map(posters.map((p) => [p.id, p.poster]));
+  return page.map(({ latest: _l, ...r }) => ({ ...r, labels: labels?.get(r.workId) ?? r.labels ?? [], posterPath: poster.get(r.workId) ?? null, notOutUntil: out.get(r.workId) ?? null }));
+}
 
 /** Seconds between titles in a bulk search, so indexers see a trickle, not a flood. */
 const BULK_SPACING_SECONDS = 5;
@@ -89,9 +129,10 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const tabQuery = { type: 'object', properties: { tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv'] }, q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 } } } as const;
 
   app.get<{ Querystring: { tab?: string; type?: string; q?: string; limit?: number; offset?: number } }>('/api/wanted', { schema: { querystring: tabQuery } }, async (req) => {
-    const rows = filtered(await listFor(db, req.query.tab ?? 'missing'), req.query.type, req.query.q);
+    const tab = req.query.tab ?? 'missing';
+    const rows = filtered(await listFor(db, tab), req.query.type, req.query.q);
     const offset = req.query.offset ?? 0;
-    return { total: rows.length, items: rows.reduce((n, r) => n + r.count, 0), rows: rows.slice(offset, offset + (req.query.limit ?? 50)) };
+    return { total: rows.length, items: rows.reduce((n, r) => n + r.count, 0), rows: await enrich(db, tab, rows.slice(offset, offset + (req.query.limit ?? 50))) };
   });
 
   // ---------- Bulk search ----------
@@ -110,7 +151,12 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.post<{ Body: { workIds?: string[]; tab?: 'missing' | 'upgrades'; type?: string; q?: string } }>('/api/search/bulk', {
     schema: { body: { type: 'object', additionalProperties: false, properties: { workIds: { type: 'array', maxItems: 100_000, items: { type: 'string', format: 'uuid' } }, tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv'] }, q: { type: 'string', maxLength: 200 } } } },
   }, async (req, reply) => {
-    const ids = req.body.workIds ?? filtered(await listFor(db, req.body.tab ?? 'missing'), req.body.type, req.body.q).filter((r) => !r.notOutUntil).map((r) => r.workId);
+    let ids = req.body.workIds;
+    if (!ids) {
+      const rows = filtered(await listFor(db, req.body.tab ?? 'missing'), req.body.type, req.body.q);
+      const out = await notOutUntil(db, rows.filter((r) => r.kind === 'movie').map((r) => r.workId));
+      ids = rows.filter((r) => !out.get(r.workId)).map((r) => r.workId);
+    }
     if (!ids.length) return reply.code(400).send({ error: 'Nothing to search for.' });
     const batch = randomUUID();
     // A title already waiting in the queue keeps its place and isn't counted twice.
@@ -123,6 +169,7 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     );
     const label = req.body.workIds ? `${ids.length} picked title${ids.length === 1 ? '' : 's'}` : req.body.tab === 'upgrades' ? 'everything that could be better' : 'everything missing';
     await setSetting(db, 'bulkSearch', { batch, total: rowCount ?? 0, startedAt: new Date().toISOString(), label } satisfies Bulk);
+    forgetWanted();
     return reply.code(202).send(await progress());
   });
 
@@ -211,6 +258,7 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     } } },
   }, async (req, reply) => {
     await enqueue(db, 'import-files', { items: req.body.items, mode: req.body.mode }, { priority: 10 });
+    forgetWanted();
     return reply.code(202).send({ queued: req.body.items.length });
   });
 }

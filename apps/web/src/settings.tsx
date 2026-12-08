@@ -312,8 +312,36 @@ function Clients() {
         ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
       )}
     </Panel>
+    <PathMappings clients={data ?? []} />
     <ConfigPanel section="downloads" />
     </>
+  );
+}
+
+// ---------- Folder names (remote path mappings) ----------
+type Mapping = { id: string; clientId: string | null; remote: string; local: string };
+function PathMappings({ clients }: { clients: { id: string; name: string }[] }) {
+  const { data, reload } = useApi<Mapping[]>('/path-mappings');
+  if (!data) return null;
+  const name = (id: string | null) => (id ? clients.find((c) => c.id === id)?.name ?? 'A removed client' : 'Every client');
+  return (
+    <Panel title="Folder names" lede="When a download client runs in Docker or on another computer, it may call a folder something different from what MUSE sees. Tell MUSE how to read its folder names. MUSE also suggests one in Needs attention when a download can’t be found.">
+      {data.length > 0 && (
+        <ul className="rows">
+          {data.map((m) => (
+            <li key={m.id} className="row">
+              <div className="row-main"><span className="row-title">{name(m.clientId)}: <code>{m.remote}</code> is <code>{m.local}</code> for MUSE</span></div>
+              <button className="pill pill-glass" onClick={async () => { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); }}>Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Form submit="Add" fields={[
+        { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
+        { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true },
+        { name: 'local', label: 'MUSE sees it as', placeholder: '/mnt/data/downloads', required: true },
+      ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); }} />
+    </Panel>
   );
 }
 
@@ -355,6 +383,8 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
       { name: 'retentionDays', label: 'Usenet: your provider keeps posts for (days)', type: 'number', hint: 'Older posts are skipped. 0 means no limit.' },
       { name: 'maximumSizeMb', label: 'Skip releases larger than (MB)', type: 'number', hint: '0 means no limit.' },
       { name: 'backgroundSearchesPerRun', label: 'Titles to search in the background every 6 hours', type: 'number', hint: 'Missing titles first, then upgrades, longest-unsearched first. Keep it low so indexers don’t limit you. 0 turns it off.' },
+      { name: 'movieAvailability', label: 'Start looking for a movie once it’s', type: 'select', options: [['released', 'Out on disc or streaming'], ['inCinemas', 'In cinemas (expect camcorder copies at first)'], ['announced', 'Announced (searches before anything exists)']] },
+      { name: 'availabilityDaysEarly', label: 'Start looking this many days before that', type: 'number', hint: 'Good copies often appear a little before the official date.' },
     ],
   },
 };

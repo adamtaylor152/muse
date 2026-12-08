@@ -203,8 +203,17 @@ export function Queue() {
   };
   return (
     <div className="page">
-      <h1 className="page-title">Downloads</h1>
-      <p className="lede">What MUSE is downloading right now. Progress updates live.</p>
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">Downloads</h1>
+          <p className="lede">What MUSE is downloading right now. Progress updates live.</p>
+        </div>
+        <nav className="chips" aria-label="More about downloads">
+          <Link to="/wanted">Wanted</Link>
+          <Link to="/import-files">Import files</Link>
+          <Link to="/blocklist">Blocklist</Link>
+        </nav>
+      </div>
       {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing downloading. MUSE checks your indexers regularly for wanted titles.</p> : (
         <ul className="rows">
           {data.map((q) => (
