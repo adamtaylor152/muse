@@ -40,6 +40,8 @@ Built: Plex servers are added by machine ID with every address kept, failover to
 - Combine and slightly delay `refresh?path=` calls per server. If no library location matches, refresh the whole section.
 
 ### 3. Copy of each Plex library
+Built: `media_item` with every movie, show and Plex episode, matched or not; episodes matched through their show; full sync every 6 h, quick sync of changed Plex libraries every 15 min and after `library.new`; an Unmatched panel per server to match by hand or ignore. Websocket `timeline` events aren't used yet (phase 4's listener triggers quick syncs instead).
+
 - A `plex_item` table per server: rating key, type, parent, guids → tmdb/tvdb/imdb, `match_status`. Unmatched rows are kept so they can be matched by hand.
 - Sync episodes.
 - A nightly full pass (skip sections whose `updatedAt` hasn't changed), `addedAt`/`updatedAt` checks every few minutes, and live `timeline` events from the websocket.

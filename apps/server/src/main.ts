@@ -58,6 +58,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'prune-jobs', everyMs: 24 * HOUR },
   { kind: 'search-missing', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
+  { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },

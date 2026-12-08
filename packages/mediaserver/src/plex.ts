@@ -166,6 +166,9 @@ export interface PlexItem {
   index?: number;
   parentIndex?: number;
   addedAt?: number;
+  updatedAt?: number;
+  /** Milliseconds. */
+  duration?: number;
   /** Watch state of the token's user. */
   viewCount: number;
   lastViewedAt?: number;
@@ -178,6 +181,8 @@ export interface PlexSection {
   type: string;
   agent?: string;
   locations: string[];
+  /** Unix seconds; changes whenever Plex adds, removes or updates something in the section. */
+  updatedAt?: number;
 }
 
 export interface PlexSession {
@@ -211,6 +216,8 @@ export function toPlexItem(m: Record<string, any>): PlexItem {
     index: m.index,
     parentIndex: m.parentIndex,
     addedAt: m.addedAt,
+    updatedAt: m.updatedAt,
+    duration: m.duration,
     viewCount: Number(m.viewCount ?? 0),
     lastViewedAt: m.lastViewedAt,
     files,
@@ -254,6 +261,7 @@ export class PlexServer {
       type: d.type,
       agent: d.agent,
       locations: ((d.Location ?? []) as { path: string }[]).map((l) => l.path),
+      ...(d.updatedAt ? { updatedAt: d.updatedAt } : {}),
     }));
   }
 

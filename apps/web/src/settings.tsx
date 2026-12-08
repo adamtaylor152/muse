@@ -132,7 +132,8 @@ function Servers() {
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
   const [manual, setManual] = useState(false);
-  const [folders, setFolders] = useState<string>();
+  const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' }>();
+  const toggle = (id: string, what: 'folders' | 'unmatched') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
   const signInPlex = async () => {
     try {
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
@@ -156,11 +157,12 @@ function Servers() {
     <Panel title="Plex and Jellyfin" lede="MUSE tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
       <ul className="rows">
         {data?.map((s) => (
-          <li key={s.id} className={`row${folders === s.id ? ' row-open' : ''}`}>
+          <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
-            <button className="pill pill-glass" aria-expanded={folders === s.id} onClick={() => setFolders(folders === s.id ? undefined : s.id)}>Folders</button>
+            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
+            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
-            {folders === s.id && <div className="row-detail"><ServerFolders id={s.id} kind={s.kind} /></div>}
+            {open?.id === s.id && <div className="row-detail">{open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : <ServerUnmatched id={s.id} />}</div>}
           </li>
         ))}
       </ul>
@@ -204,6 +206,56 @@ function Servers() {
         </div>
       )}
     </Panel>
+  );
+}
+
+type Unmatched = { key: string; type: 'movie' | 'show'; title: string; year: number | null; file: string | null; match: string };
+/** Titles on the server MUSE couldn't match by ID: pick the library title by hand, or ignore them. */
+function ServerUnmatched({ id }: { id: string }) {
+  const [ignored, setIgnored] = useState(false);
+  const { data, reload } = useApi<Unmatched[]>(`/media-servers/${id}/unmatched${ignored ? '?ignored=1' : ''}`);
+  const [picking, setPicking] = useState<string>();
+  const set = async (key: string, body: object) => {
+    try { await api(`/media-servers/${id}/items/${key}`, { json: body }); setPicking(undefined); reload(); } catch (e) { toast((e as Error).message); }
+  };
+  return (
+    <div className="form">
+      <div className="chips" role="group" aria-label="Show">
+        <button type="button" aria-pressed={!ignored} onClick={() => setIgnored(false)}>Not matched</button>
+        <button type="button" aria-pressed={ignored} onClick={() => setIgnored(true)}>Ignored</button>
+      </div>
+      {data?.length === 0 && <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>}
+      <ul className="rows">
+        {data?.map((u) => (
+          <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
+            <div className="row-main">
+              <span className="row-title">{u.title}{u.year ? ` (${u.year})` : ''}</span>
+              <small className="muted row-sub">{u.type === 'movie' ? 'Movie' : 'Show'}{u.file ? `, ${u.file}` : ''}</small>
+            </div>
+            {ignored
+              ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
+              : <>
+                  <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>
+                  <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
+                </>}
+            {picking === u.key && <div className="row-detail"><PickTitle kind={u.type === 'movie' ? 'movie' : 'series'} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function PickTitle({ kind, initial, onPick }: { kind: 'movie' | 'series'; initial: string; onPick: (workId: string) => void }) {
+  const [q, setQ] = useState(initial);
+  const { data } = useApi<{ id: string; kind: string; title: string; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
+  const hits = data?.filter((h) => h.kind === kind) ?? [];
+  return (
+    <div className="form">
+      <label className="field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
+      {data && hits.length === 0 && <p className="muted">No {kind === 'movie' ? 'movie' : 'show'} in the library by that name. Add it first, then match.</p>}
+      <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass" onClick={() => onPick(h.id)}>{h.title}{h.year ? ` (${h.year})` : ''}</button>)}</div>
+    </div>
   );
 }
 

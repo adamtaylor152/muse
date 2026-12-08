@@ -86,6 +86,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'apply-import': async ({ id }) => runImportJob(db, String(id)),
     'sync-imports': async () => syncImportSources(db, f),
     'media-sync': async ({ importMissing }) => syncMediaServers(db, { importMissing: Boolean(importMissing), fetch: f }),
+    'media-sync-quick': async () => syncMediaServers(db, { quick: true, fetch: f }),
     'refresh-metadata': async ({ workId }) => {
       if (!tmdb) return;
       try {

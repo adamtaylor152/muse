@@ -2,11 +2,11 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import {
   checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer,
-  type Alias as MsAlias, type Fetch, type MediaServerEvent,
+  type Alias as MsAlias, type Fetch, type MediaServerEvent, type PlexItem,
 } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
 
 /** "MUSE sees /mnt/media/movies, the media server sees /data/movies." */
@@ -74,63 +74,131 @@ export const normalizeAliases = (aliases: MsAlias[]): Alias[] =>
     .filter((a) => ['tmdb', 'tvdb', 'imdb'].includes(a.provider) && !('season' in a))
     .map((a) => ({ provider: a.provider, namespace: a.provider === 'tmdb' && a.namespace === 'series' ? 'tv' : a.namespace, value: String(a.value) }));
 
-const KIND: Record<string, string> = { movie: 'movie', show: 'series', series: 'series', Movie: 'movie', Series: 'series' };
+type SyncItem = {
+  key: string; section: string; type: 'movie' | 'show' | 'episode'; parentKey?: string; title: string; year?: number; season?: number; episode?: number;
+  durationMs?: number; aliases: MsAlias[]; files: string[]; viewCount: number; lastViewedAt?: number; addedAt?: number;
+};
+const JF_TYPE: Record<string, 'movie' | 'show'> = { Movie: 'movie', Series: 'show' };
 
-/** Matches every movie and show on the media servers to library works; optionally adds the ones MUSE doesn't have yet. */
-export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; fetch?: Fetch } = {}) {
+/** Episodes follow their show: same work, and the library episode with the same season and episode number. */
+export async function matchEpisodes(db: pg.Pool, serverId: string, showKey?: string) {
+  await db.query(
+    `update media_item e set work_id = s.work_id,
+       unit_id = (select u.id from unit u where u.work_id = s.work_id and u.kind = 'episode'
+                  and (u.numbering->'aired'->>'season')::int = e.season and (u.numbering->'aired'->>'episode')::int = e.episode limit 1)
+     from media_item s
+     where e.server_id = $1 and e.type = 'episode' and s.server_id = e.server_id and s.key = e.parent_key and ($2::text is null or e.parent_key = $2)`,
+    [serverId, showKey ?? null],
+  );
+  await db.query(`update media_item set match = case when unit_id is null then 'unmatched' else 'matched' end where server_id = $1 and type = 'episode' and ($2::text is null or parent_key = $2)`, [serverId, showKey ?? null]);
+}
+
+/**
+ * Copies every movie, show and episode on the media servers into media_item and matches them to the library by
+ * IMDb/TMDB/TVDB IDs; optionally adds the titles MUSE doesn't have yet. Items without a match are kept so they can
+ * be matched by hand. `quick` skips Plex libraries that haven't changed since the last sync.
+ */
+export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; quick?: boolean; fetch?: Fetch } = {}) {
   const { rows } = await db.query<ServerRow>(`select id, kind, name, settings from media_server`);
   for (const row of rows) {
-    let matched = 0, added = 0, unmatched = 0;
-    const items: { key: string; type: string; title: string; year?: number; aliases: MsAlias[]; files: string[]; viewCount: number; lastViewedAt?: number }[] = [];
+    if (opts.quick && row.kind !== 'plex') continue; // only Plex says which libraries changed
+    const started = (await db.query<{ now: Date }>(`select now()`)).rows[0]!.now;
+    const items: SyncItem[] = [];
+    const synced: string[] = [];
+    let sectionState: Record<string, number> = {};
     if (row.kind === 'plex') {
+      const seen = (await getSetting<Record<string, number>>(db, `media.sections:${row.id}`)) ?? {};
       items.push(...await withPlex(db, row, opts.fetch, async (plex) => {
-        const got: typeof items = [];
+        const got: SyncItem[] = [];
+        synced.length = 0;
+        sectionState = {};
         for (const section of await plex.sections()) {
           if (section.type !== 'movie' && section.type !== 'show') continue;
-          for await (const i of plex.allItems(section.key, { type: section.type })) got.push({ key: i.ratingKey, type: section.type, title: i.title, year: i.year, aliases: i.aliases, files: i.files, viewCount: i.viewCount, lastViewedAt: i.lastViewedAt });
+          if (section.updatedAt) sectionState[section.key] = section.updatedAt;
+          if (opts.quick && section.updatedAt && seen[section.key] === section.updatedAt) continue;
+          synced.push(section.key);
+          const base = (i: PlexItem) => ({ key: i.ratingKey, section: section.key, title: i.title, year: i.year, durationMs: i.duration, aliases: i.aliases, files: i.files, viewCount: i.viewCount, lastViewedAt: i.lastViewedAt, addedAt: i.addedAt });
+          for await (const i of plex.allItems(section.key, { type: section.type })) got.push({ ...base(i), type: section.type });
+          if (section.type === 'show') {
+            for await (const i of plex.allItems(section.key, { type: 'episode' })) if (i.type === 'episode') got.push({ ...base(i), type: 'episode', parentKey: i.grandparentRatingKey, season: i.parentIndex, episode: i.index });
+          }
         }
         return got;
       }));
     } else {
       const jf = connect(row, opts.fetch) as JellyfinServer;
+      synced.push('all');
       for (let start = 0; ; start += 500) {
         const page = await jf.items({ includeItemTypes: ['Movie', 'Series'], startIndex: start, limit: 500 });
-        for (const i of page.items) items.push({ key: i.id, type: i.type, title: i.name, year: i.year, aliases: i.aliases, files: i.path ? [i.path] : [], viewCount: i.playCount ?? 0, lastViewedAt: i.lastPlayedAt ? Date.parse(i.lastPlayedAt) / 1000 : undefined });
+        for (const i of page.items) {
+          const type = JF_TYPE[i.type];
+          if (type) items.push({ key: i.id, section: 'all', type, title: i.name, year: i.year, aliases: i.aliases, files: i.path ? [i.path] : [], viewCount: i.playCount ?? 0, lastViewedAt: i.lastPlayedAt ? Date.parse(i.lastPlayedAt) / 1000 : undefined, addedAt: i.addedAt ? Date.parse(i.addedAt) / 1000 : undefined });
+        }
         if (page.items.length < 500) break;
       }
     }
+    if (opts.quick && !synced.length) continue;
+
+    // Copy what the server has; a match someone made by hand (or an ignore) survives. One row per key.
+    const unique = [...new Map(items.map((i) => [i.key, i])).values()];
+    for (let i = 0; i < unique.length; i += 500) {
+      await db.query(
+        `insert into media_item (server_id, key, section_key, type, parent_key, title, year, season, episode, duration_ms, guids, files, added_at, seen_at)
+         select $1, x.key, x.section, x.type, x."parentKey", x.title, x.year, x.season, x.episode, x."durationMs", coalesce(x.aliases, '[]'),
+                array(select jsonb_array_elements_text(coalesce(x.files, '[]'))), to_timestamp(x."addedAt"), now()
+         from jsonb_to_recordset($2::jsonb) as x(key text, section text, type text, "parentKey" text, title text, year int, season int, episode int, "durationMs" int, aliases jsonb, files jsonb, "addedAt" bigint)
+         on conflict (server_id, key) do update set section_key = excluded.section_key, type = excluded.type, parent_key = excluded.parent_key, title = excluded.title,
+           year = excluded.year, season = excluded.season, episode = excluded.episode, duration_ms = excluded.duration_ms, guids = excluded.guids, files = excluded.files,
+           added_at = excluded.added_at, seen_at = now()`,
+        [row.id, JSON.stringify(unique.slice(i, i + 500))],
+      );
+    }
+    const kept = new Set((await db.query<{ key: string }>(`select key from media_item where server_id = $1 and match in ('manual', 'ignored')`, [row.id])).rows.map((r) => r.key));
+
+    let matched = 0, added = 0;
     for (const i of items) {
-      const kind = KIND[i.type];
+      if (i.type === 'episode' || kept.has(i.key)) continue;
+      const kind = i.type === 'movie' ? 'movie' : 'series';
       const aliases = normalizeAliases(i.aliases);
-      if (!kind || !aliases.length) {
-        unmatched++;
-        continue;
-      }
-      let workId = await workForAliases(db, aliases);
-      if (!workId && opts.importMissing) {
+      let workId = aliases.length ? await workForAliases(db, aliases) : undefined;
+      if (!workId && aliases.length && opts.importMissing) {
         const path = kind === 'movie' && i.files[0] ? dirname(i.files[0]) : null;
         const w = await upsertWork(db, { kind, title: i.title, year: i.year, aliases, path });
         await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
         workId = w.id;
         added++;
       }
+      await db.query(`update media_item set work_id = $3, match = $4 where server_id = $1 and key = $2`, [row.id, i.key, workId ?? null, workId ? 'matched' : 'unmatched']);
       if (!workId) continue;
       matched++;
-      await db.query(
-        `insert into external_id (provider, namespace, value, work_id) values ($1, $2, $3, $4) on conflict (provider, namespace, value) do update set work_id = excluded.work_id, last_seen = now()`,
-        [row.kind, row.id, i.key, workId],
-      );
+      await linkServerItem(db, row, i.key, workId);
       await db.query(`update work set metadata = metadata || jsonb_build_object('watch', $2::jsonb) where id = $1`, [workId, { viewCount: i.viewCount, lastViewedAt: i.lastViewedAt ?? null }]);
     }
+    await matchEpisodes(db, row.id);
+    // Gone from the server (only in the libraries read this time).
+    await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, synced, started]);
+    if (row.kind === 'plex') await setSetting(db, `media.sections:${row.id}`, sectionState);
+
+    const unmatched = (await db.query<{ n: number }>(`select count(*)::int as n from media_item where server_id = $1 and match = 'unmatched' and type <> 'episode'`, [row.id])).rows[0]!.n;
     if (unmatched) {
       await raise(db, {
-        kind: 'media-server-unmatched', tone: 'info', title: `${unmatched} items on ${row.name} have no IMDb, TMDB or TVDB match`,
-        detail: `Fix the match in ${row.kind === 'plex' ? 'Plex' : 'your media server'} (Fix Match), then sync again.`,
+        kind: 'media-server-unmatched', tone: 'info', title: `${unmatched} ${unmatched === 1 ? 'title' : 'titles'} on ${row.name} aren’t matched to the library`,
+        detail: `Match them by hand in Settings → Plex and Jellyfin → Unmatched, or fix the match in ${row.kind === 'plex' ? 'Plex' : 'your media server'} and sync again.`,
         actions: [{ label: 'Sync again', action: 'media-sync' }, { label: 'Ignore', action: 'dismiss' }], dedupeKey: `ms-unmatched:${row.id}`,
       });
+    } else await resolve(db, `ms-unmatched:${row.id}`);
+    if (!opts.quick || added || items.length) {
+      await logActivity(db, { kind: 'media-sync', message: `Synced ${row.name}: ${matched} matched${added ? `, ${added} added to the library` : ''}${unmatched ? `, ${unmatched} not matched` : ''}`, data: { serverId: row.id, matched, added, unmatched, items: items.length } });
     }
-    await logActivity(db, { kind: 'media-sync', message: `Synced ${row.name}: ${matched} matched${added ? `, ${added} added to the library` : ''}${unmatched ? `, ${unmatched} without IDs` : ''}`, data: { serverId: row.id, matched, added, unmatched } });
   }
+}
+
+/** The server's ID for a title, so "Play on Plex" links and webhooks find it. */
+async function linkServerItem(db: pg.Pool, row: Pick<ServerRow, 'id' | 'kind'>, key: string, workId: string) {
+  await db.query(
+    `insert into external_id (provider, namespace, value, work_id) values ($1, $2, $3, $4) on conflict (provider, namespace, value) do update set work_id = excluded.work_id, last_seen = now()`,
+    [row.kind, row.id, key, workId],
+  );
 }
 
 /**
@@ -188,7 +256,7 @@ export function queueRefresh(db: pg.Pool, paths: string[], opts: { delayMs?: num
 
 async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null) {
   if (!e) return;
-  if (e.event === 'library.new') await enqueue(db, 'media-sync', {}, { dedupeKey: 'media-sync', runAfter: new Date(Date.now() + 60_000) });
+  if (e.event === 'library.new') await enqueue(db, 'media-sync-quick', {}, { dedupeKey: 'media-sync-quick', runAfter: new Date(Date.now() + 60_000) });
   if (e.event === 'media.scrobble') {
     const workId = await workForAliases(db, normalizeAliases(e.guids));
     if (workId) await db.query(`update work set metadata = metadata || jsonb_build_object('watch', jsonb_build_object('viewCount', coalesce((metadata->'watch'->>'viewCount')::int, 0) + 1, 'lastViewedAt', extract(epoch from now())::bigint)) where id = $1`, [workId]);
@@ -293,6 +361,31 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   }, async (req, reply) => {
     const r = await db.query(`update media_server set settings = settings || jsonb_build_object('folders', $2::jsonb) where id = $1`, [req.params.id, JSON.stringify(req.body)]);
     return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'Media server not found' });
+  });
+
+  /** Titles on the server that aren't matched to the library (or were ignored), for matching by hand. */
+  app.get<{ Params: { id: string }; Querystring: { ignored?: string } }>('/api/media-servers/:id/unmatched', async (req) => (await db.query(
+    `select key, type, title, year, files[1] as file, match from media_item
+     where server_id = $1 and type <> 'episode' and match = $2 order by title limit 500`,
+    [req.params.id, req.query.ignored === '1' ? 'ignored' : 'unmatched'],
+  )).rows);
+  /** `{ workId }` matches a title by hand (its episodes follow), `{ ignore: true }` hides it, `{}` undoes either. */
+  app.post<{ Params: { id: string; key: string }; Body: { workId?: string; ignore?: boolean } }>('/api/media-servers/:id/items/:key', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { workId: { type: 'string', format: 'uuid' }, ignore: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    const { rows: [item] } = await db.query<{ type: string; kind: ServerRow['kind'] }>(
+      `select i.type, m.kind from media_item i join media_server m on m.id = i.server_id where i.server_id = $1 and i.key = $2`, [req.params.id, req.params.key]);
+    if (!item) return reply.code(404).send({ error: 'That item isn’t on the server any more' });
+    const { workId, ignore } = req.body;
+    if (workId) {
+      const { rows: [w] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [workId]);
+      if (!w || w.kind !== (item.type === 'movie' ? 'movie' : 'series')) return reply.code(400).send({ error: `Pick a ${item.type === 'movie' ? 'movie' : 'show'} from the library` });
+      await linkServerItem(db, { id: req.params.id, kind: item.kind }, req.params.key, workId);
+    }
+    await db.query(`update media_item set work_id = $3, match = $4 where server_id = $1 and key = $2`,
+      [req.params.id, req.params.key, workId ?? null, workId ? 'manual' : ignore ? 'ignored' : 'unmatched']);
+    if (item.type === 'show') await matchEpisodes(db, req.params.id, req.params.key);
+    return { ok: true };
   });
 
   app.delete<{ Params: { id: string } }>('/api/media-servers/:id', async (req, reply) => {
