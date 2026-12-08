@@ -1,5 +1,5 @@
 // Plex tokens: kept encrypted in `identity`, kept alive (a daily ping), and moved to Plex's 7-day JWTs where plex.tv allows it.
-import { HttpError, plexDeviceKey, plexJwtToken, plexPing, plexRegisterJwk, type Fetch } from '@muse/mediaserver';
+import { HttpError, setPlexClientId, plexDeviceKey, plexJwtToken, plexPing, plexRegisterJwk, type Fetch } from '@muse/mediaserver';
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { enqueue, getSetting, setSetting } from './jobs.ts';
@@ -7,13 +7,12 @@ import { isSealed, seal, sealFields, unseal } from './secrets.ts';
 
 const DAY = 86_400_000;
 
-/** The installation's Plex client ID (one per MUSE; JWT keys are tied to it). */
+/** The installation's Plex client ID (one per MUSE; JWT keys are tied to it). Also made the default for plex.tv calls, so they always send the stored one. */
 export async function plexClientId(db: pg.Pool) {
-  const id = await getSetting<string>(db, 'plex.clientId');
-  if (id) return id;
-  const fresh = randomUUID();
-  await setSetting(db, 'plex.clientId', fresh);
-  return fresh;
+  let id = await getSetting<string>(db, 'plex.clientId');
+  if (!id) await setSetting(db, 'plex.clientId', (id = randomUUID()));
+  setPlexClientId(id);
+  return id;
 }
 
 /** The Plex account MUSE uses for servers and sharing (the owner's). */
