@@ -104,23 +104,62 @@ export function parseOmdb(o: Omdb): { imdb?: number; imdbVotes?: number; rottenT
 export const AGGREGATOR_HEADER = 'x-muse-aggregator';
 
 export type Aggregator = ReturnType<typeof aggregator>;
+/** Where an install keeps the token the aggregator issued it. */
+export type TokenStore = { get(): Promise<string | null | undefined>; set(token: string | null): Promise<void> };
 
 /**
  * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
  * callers then go to the provider themselves, and for a minute after a failure don't wait on it at all.
  * A 404 is an answer ("gone upstream"), not a failure.
+ * With a `store` (and no fixed `token`), the install registers once for its own token and keeps it.
  */
-export function aggregator(base: string, opts: { token?: string; fetch?: typeof fetch; timeoutMs?: number } = {}) {
+export function aggregator(base: string, opts: { token?: string; store?: TokenStore; fetch?: typeof fetch; timeoutMs?: number } = {}) {
   const f = opts.fetch ?? fetch;
-  const init = () => ({ signal: AbortSignal.timeout(opts.timeoutMs ?? 8000), headers: opts.token ? { authorization: `Bearer ${opts.token}` } : undefined });
+  const timeout = () => AbortSignal.timeout(opts.timeoutMs ?? 8000);
   const root = base.replace(/\/+$/, '');
+  const store = opts.token ? undefined : opts.store;
   let downUntil = 0;
-  /** The aggregator's answer, or undefined when it's away (unreachable, an impostor, an error): the caller goes direct. */
+  let token: Promise<string | undefined> | undefined;
+  let registerAfter = 0;
+  /** This install's token: the fixed one, the kept one, or a new one (then kept). Undefined: ask anonymously. */
+  const currentToken = (): Promise<string | undefined> => {
+    if (!store) return Promise.resolve(opts.token);
+    if (!token && Date.now() >= registerAfter) {
+      token = (async () => {
+        const kept = await store.get();
+        if (kept) return kept;
+        const res = await f(`${root}/v1/register`, { method: 'POST', signal: timeout() });
+        if (!res.ok || !res.headers.has(AGGREGATOR_HEADER)) throw new Error(`register answered ${res.status}`);
+        const issued = ((await res.json()) as { token: string }).token;
+        await store.set(issued);
+        return issued;
+      })().catch(() => {
+        registerAfter = Date.now() + 600_000; // anonymous for ten minutes, then try again
+        token = undefined;
+        return undefined;
+      });
+    }
+    return token ?? Promise.resolve(undefined);
+  };
+  /** The aggregator's answer, or undefined when it's away (unreachable, an impostor, an error, refusing us): the caller goes direct. */
   const ask = async (url: string): Promise<Response | undefined> => {
     if (Date.now() < downUntil) return undefined;
     try {
-      const res = await f(url, init());
-      if (res.headers.has(AGGREGATOR_HEADER) && res.status < 500) return res;
+      const t = await currentToken();
+      const res = await f(url, { signal: timeout(), headers: t ? { authorization: `Bearer ${t}` } : undefined });
+      if (res.headers.has(AGGREGATOR_HEADER)) {
+        if (res.status === 401 && store) {
+          // The aggregator no longer knows this token (its secret changed): drop it and register again.
+          await store.set(null);
+          token = undefined;
+          return undefined;
+        }
+        if (res.status === 429 || res.status === 403) {
+          downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
+          return undefined;
+        }
+        if (res.status < 500) return res;
+      }
     } catch { /* unreachable */ }
     downUntil = Date.now() + 60_000;
     return undefined;
