@@ -9,9 +9,11 @@ import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
 import type { QueueRow } from './activity.tsx';
-import { Watchers, WatchHistory } from './history.tsx';
+import { Face, Watchers, WatchHistory } from './history.tsx';
 
-type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } } };
+type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
+/** One person's watching of one episode (GET /works/:id/episode-watchers). */
+type EpisodeWatch = { unitId: string; account: string; name: string; avatar: string | null; finished: boolean; lastAt: string };
 type Season = Unit & { episodes: Unit[] };
 type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string }; importedAt: string | null };
 export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[] };
@@ -45,17 +47,17 @@ export function WorkPage() {
 }
 
 /** Everything about a title that only the library knows. */
-export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { workId: string; standalone?: boolean; lead?: ReactNode; tail?: ReactNode; rail?: ReactNode }) {
+/** `season`: show just that season's episodes (the season page) instead of the whole title. */
+export function WorkPanel({ workId, standalone = false, lead, tail, rail, season }: { workId: string; standalone?: boolean; lead?: ReactNode; tail?: ReactNode; rail?: ReactNode; season?: number }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
   const { data: targets } = useApi<Target[]>(admin ? '/quality/targets' : null);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
+  const { data: watched } = useApi<EpisodeWatch[]>(`/works/${workId}/episode-watchers`);
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
-  // Episode rows render only for opened seasons: a long-running daily show can have thousands.
-  const [openSeasons, setOpenSeasons] = useState<ReadonlySet<string>>(new Set());
   const [showHistory, setShowHistory] = useState(false);
   if (!data) return null;
   const e = data.entry;
@@ -112,16 +114,16 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { wo
     : e.monitored ? 'Not downloaded yet. MUSE is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
 
   return (
-    <div className={standalone ? 'work-panel' : 'work-panel title-section'}>
+    <div className={`${standalone ? 'work-panel' : 'work-panel title-section'}${season !== undefined ? ' work-panel-season' : ''}`}>
       <div className="title-col">
       {lead}
       <section className="copy-main" aria-label="Your copy">
-      <header className="copy-head">
+      {season === undefined && <header className="copy-head">
         {!standalone && <h2>Your copy</h2>}
         {status && <p className="copy-summary">{status}</p>}
         {e.episodes && e.episodes.total > 0 && <div className="meter copy-meter"><span style={{ width: `${(100 * e.episodes.have) / e.episodes.total}%` }} /></div>}
         {e.path && <p className="muted fine copy-path" title={e.path}>{data.files.length ? "Saved in" : "Will be saved in"} {e.path}</p>}
-      </header>
+      </header>}
       {admin && unmatched.length > 0 && (
         <div className="callout">
           <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
@@ -155,57 +157,63 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { wo
         </ul>
       )}
 
-      {series && (
+      {series && season === undefined && (
         <div>
           <div className="section-head">
             <h3>Seasons</h3>
             {admin && <button className="link-btn" onClick={async () => { await api(`/works/${workId}/monitor-future`, { method: 'POST' }); reload(); toast('Only new episodes will be downloaded.'); }}>Only download new episodes</button>}
           </div>
-          <div className="grouped season-list">
-          {[...data.seasons].reverse().map((s) => {
-            const have = s.episodes.filter((x) => x.hasFile).length;
-            return (
-              <details key={s.id} className="season" onToggle={(x) => { const open = x.currentTarget.open; setOpenSeasons((o) => { const n = new Set(o); if (open) n.add(s.id); else n.delete(s.id); return n; }); }}>
-                <summary>
-                  <span className="season-name">{s.number === 0 ? 'Specials' : `Season ${s.number}`}</span>
-                  {s.episodes.length === 0 ? <>
-                    <span className="muted season-note">Not announced yet</span>
-                    <span className="badge badge-off">Coming</span>
-                  </> : <>
-                    <span className="muted season-count">{have} of {s.episodes.length}</span>
-                    <span className="meter"><span style={{ width: `${(100 * have) / s.episodes.length}%` }} /></span>
-                    <span className={have === s.episodes.length ? 'badge badge-available' : s.monitored ? 'badge badge-wanted' : 'badge badge-off'}>{have === s.episodes.length ? 'Complete' : s.monitored ? 'Wanted' : 'Skipped'}</span>
-                  </>}
-                </summary>
-                <div className="season-tools">
-                  {admin && <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>}
-                  {admin && <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>}
-                </div>
-                {openSeasons.has(s.id) && <ol className="episodes">
-                  {s.episodes.map((ep) => (
-                    <li key={ep.id} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
-                      <span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span>
-                      <span className="ep-title">{ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
-                      <small className="muted">{ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date'}</small>
+          <ul className="season-cards">
+            {seasonOrder(data.seasons).map((s) => <SeasonCard key={s.id} workId={workId} show={e.title} s={s} watched={watched ?? []} />)}
+          </ul>
+        </div>
+      )}
+
+      {series && season !== undefined && (() => {
+        const s = data.seasons.find((x) => x.number === season);
+        if (!s) return <p className="empty">There’s no season {season}.</p>;
+        return (
+          <div>
+            {admin && (
+              <div className="season-tools">
+                <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>
+                <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
+              </div>
+            )}
+            {s.episodes.length === 0 ? <p className="empty">No episodes announced yet.</p> : (
+              <ol className="episodes episode-cards">
+                {s.episodes.map((ep) => {
+                  const who = (watched ?? []).filter((w) => w.unitId === ep.id);
+                  return (
+                    <li key={ep.id} id={`episode-${ep.number}`} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
+                      {ep.still ? <img className="ep-still" src={tmdbImg('w300', ep.still)} alt="" loading="lazy" /> : <span className="ep-still ep-still-none" aria-hidden="true">{ep.number}</span>}
+                      <div className="ep-main">
+                        <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
+                        <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
+                        {ep.overview && <p className="ep-overview">{ep.overview}</p>}
+                      </div>
+                      <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
+                        {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
+                        {who.length > 3 && <span className="ep-watchers-more">+{who.length - 3}</span>}
+                      </span>
                       {ep.hasFile && fileOf.get(ep.id)
                         ? <FileFacts f={fileOf.get(ep.id)!} />
                         : downloading.has(ep.id) ? <DownloadState q={downloading.get(ep.id)!} />
-                        : <span className={ep.hasFile ? 's-available' : ep.monitored ? 's-wanted' : 'muted'}>{ep.hasFile ? 'Have it' : ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
+                        : <span className={ep.monitored ? 's-wanted' : 'muted'}>{ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
                       {admin && <>
                         <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
                         <button className="icon-link" aria-label={`Choose a release for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${s.number} E${ep.number}` })}>Search</button>
                       </>}
                     </li>
-                  ))}
-                </ol>}
-              </details>
-            );
-          })}
+                  );
+                })}
+              </ol>
+            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
-      {data.activity.length > 0 && (
+      {season === undefined && data.activity.length > 0 && (
         <div className="copy-history">
           <div className="section-head">
             <h3>History</h3>
@@ -218,7 +226,7 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { wo
       {tail}
       </div>
 
-      <aside className="copy-side">
+      {season === undefined && <aside className="copy-side">
         {admin && (
           <ul className="grouped" aria-label="Download settings">
             <li><label className="setting switch"><span>Download new releases</span><input type="checkbox" checked={e.monitored} onChange={(x) => patch({ monitored: x.target.checked })} /></label></li>
@@ -264,11 +272,129 @@ export function WorkPanel({ workId, standalone = false, lead, tail, rail }: { wo
           <ReportProblem workId={workId} title={e.title} />
         </div>
         {rail}
-      </aside>
+      </aside>}
       {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
     </div>
+  );
+}
+
+// ---------- Seasons as cards, and a page for each ----------
+const seasonLabel = (n: number) => (n === 0 ? 'Specials' : `Season ${n}`);
+/** Season 1 first, specials last. */
+const seasonOrder = (seasons: Season[]) => [...seasons].sort((a, b) => (a.number === 0 ? 1 : b.number === 0 ? -1 : a.number - b.number));
+
+/**
+ * Each person who watched any of a season: episodes finished and started, and how far round their ring goes
+ * (an episode they're partway through counts as half). Most watched first.
+ */
+function seasonPeople(s: Season, watched: EpisodeWatch[]) {
+  const ids = new Set(s.episodes.map((e) => e.id));
+  const by = new Map<string, EpisodeWatch & { done: number; started: number }>();
+  for (const w of watched) {
+    if (!ids.has(w.unitId)) continue;
+    const p = by.get(w.account) ?? { ...w, done: 0, started: 0 };
+    if (w.finished) p.done++; else p.started++;
+    by.set(w.account, p);
+  }
+  const total = s.episodes.length || 1;
+  return [...by.values()].map((p) => ({ ...p, share: (p.done + p.started / 2) / total, said: p.done === s.episodes.length ? 'All watched' : p.done ? `${p.done} of ${s.episodes.length} watched` : 'Started' }))
+    .sort((a, b) => b.share - a.share || a.name.localeCompare(b.name));
+}
+
+/** A face with a ring around it, filled to `share` (0–1). */
+export function Ring({ name, avatar, share, size = 32 }: { name: string; avatar: string | null; share: number; size?: number }) {
+  const box = size + 8;
+  const r = box / 2 - 1.5;
+  const c = 2 * Math.PI * r;
+  return (
+    <span className="ring" style={{ width: box, height: box }}>
+      <svg viewBox={`0 0 ${box} ${box}`} aria-hidden="true">
+        <circle className="ring-track" cx={box / 2} cy={box / 2} r={r} />
+        {share > 0 && <circle className={share >= 1 ? 'ring-fill ring-done' : 'ring-fill'} cx={box / 2} cy={box / 2} r={r} strokeDasharray={`${c * Math.min(share, 1)} ${c}`} transform={`rotate(-90 ${box / 2} ${box / 2})`} />}
+      </svg>
+      <Face name={name} avatar={avatar} size={size} />
+    </span>
+  );
+}
+
+function SeasonCard({ workId, show, s, watched }: { workId: string; show: string; s: Season; watched: EpisodeWatch[] }) {
+  const total = s.episodes.length;
+  const have = s.episodes.filter((x) => x.hasFile).length;
+  const missing = s.episodes.filter((x) => !x.hasFile && x.monitored && x.airDate && x.airDate.slice(0, 10) <= localDay()).length;
+  const [badge, tone] = total === 0 ? ['Coming', 'badge-off'] : have === total ? ['Complete', 'badge-available'] : s.monitored ? ['Wanted', 'badge-wanted'] : ['Skipped', 'badge-off'];
+  const people = seasonPeople(s, watched);
+  return (
+    <li className="season-card">
+      <Link to="/work/$id/season/$season" params={{ id: workId, season: String(s.number) }} className="season-card-link">
+        <div className="season-poster">
+          {s.poster ? <img src={tmdbImg('w342', s.poster)} alt="" loading="lazy" /> : <div className="art-fallback" style={{ '--h': hue(show) } as CSSProperties}><span>{seasonLabel(s.number)}</span></div>}
+          <span className={`badge ${tone} season-badge`}>{badge}</span>
+        </div>
+        <span className="season-card-name">{seasonLabel(s.number)}</span>
+        <span className="season-card-count muted">{total ? `${have} of ${total} ${total === 1 ? 'episode' : 'episodes'}` : 'Not announced yet'}</span>
+        {missing > 0 && <span className="season-card-count s-wanted">{missing} missing</span>}
+        {total > 0 && <span className="meter season-card-meter"><span style={{ width: `${(100 * have) / total}%` }} /></span>}
+      </Link>
+      {people.length > 0 && (
+        <ul className="season-rings" aria-label={`Watched by ${people.map((p) => `${p.name} (${p.said})`).join(', ')}`}>
+          {people.slice(0, 4).map((p) => <li key={p.account} title={`${p.name}: ${p.said}`}><Ring name={p.name} avatar={p.avatar} share={p.share} size={26} /></li>)}
+          {people.length > 4 && <li className="ring-more">+{people.length - 4}</li>}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+/** /work/:id/season/:season: one season, its artwork, who's watching it, and every episode. */
+export function SeasonPage() {
+  const { id, season } = useParams({ from: '/work/$id/season/$season' });
+  const n = Number(season);
+  const { data, error } = useApi<WorkDetail>(`/works/${id}`, ['activity', 'queue']);
+  const { data: watched } = useApi<EpisodeWatch[]>(`/works/${id}/episode-watchers`);
+  if (error) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">{error}</p></div>;
+  if (!data) return <div className="hero hero-loading" aria-busy="true" />;
+  const e = data.entry;
+  const s = data.seasons.find((x) => x.number === n);
+  const total = s?.episodes.length ?? 0;
+  const have = s?.episodes.filter((x) => x.hasFile).length ?? 0;
+  const people = s ? seasonPeople(s, watched ?? []) : [];
+  const title = e.tmdbId && e.type !== 'music' ? `${e.type}-${e.tmdbId}` : null;
+  return (
+    <article className="page season-page">
+      {title ? <Link to="/title/$id" params={{ id: title }} className="back-link">‹ {e.title}</Link> : <Link to="/work/$id" params={{ id }} className="back-link">‹ {e.title}</Link>}
+      <div className="season-head">
+        <div className="season-poster">
+          {s?.poster ? <img src={tmdbImg('w342', s.poster)} alt="" /> : <div className="art-fallback" style={{ '--h': hue(e.title) } as CSSProperties}><span>{seasonLabel(n)}</span></div>}
+        </div>
+        <div className="season-info">
+          <h1 className="page-title">{seasonLabel(n)}</h1>
+          <p className="muted">{[e.title, s?.airDate?.slice(0, 4), total ? `${total} ${total === 1 ? 'episode' : 'episodes'}` : null].filter(Boolean).join(' · ')}</p>
+          {s?.overview && <p className="season-overview">{s.overview}</p>}
+          {total > 0 && <>
+            <p className="season-have">{have} of {total} in your library</p>
+            <span className="meter"><span style={{ width: `${(100 * have) / total}%` }} /></span>
+          </>}
+          {people.length > 0 && (
+            <ul className="season-people" aria-label="Who's watched this season">
+              {people.map((p) => (
+                <li key={p.account}>
+                  <Ring name={p.name} avatar={p.avatar} share={p.share} size={36} />
+                  <span>{p.name}<small className="muted">{p.said}</small></span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+      {data.seasons.length > 1 && (
+        <nav className="season-switch" aria-label="Seasons">
+          {seasonOrder(data.seasons).map((x) => <Link key={x.id} to="/work/$id/season/$season" params={{ id, season: String(x.number) }} className={x.number === n ? 'chip chip-on' : 'chip'} aria-current={x.number === n ? 'page' : undefined}>{seasonLabel(x.number)}</Link>)}
+        </nav>
+      )}
+      <WorkPanel workId={id} standalone season={n} />
+    </article>
   );
 }
 
