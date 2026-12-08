@@ -297,6 +297,8 @@ export interface PlexSection {
 export interface PlexSession {
   /** Plex's key for this stream; reused after a restart, so pair it with the item and start time. */
   sessionKey: string;
+  /** What /status/sessions/terminate takes. */
+  sessionId?: string;
   ratingKey: string;
   type: string;
   title: string;
@@ -450,6 +452,7 @@ export class PlexServer {
     const mc = await this.#get('/status/sessions');
     return ((mc.Metadata ?? []) as Record<string, any>[]).map((m) => ({
       sessionKey: String(m.sessionKey ?? m.Session?.id ?? m.ratingKey),
+      ...(m.Session?.id ? { sessionId: String(m.Session.id) } : {}),
       ratingKey: String(m.ratingKey),
       type: m.type,
       title: m.title,
@@ -464,6 +467,11 @@ export class PlexServer {
       decision: streamDecision(m.TranscodeSession),
       player: { title: m.Player?.title, product: m.Player?.product, platform: m.Player?.platform, address: m.Player?.address, local: m.Player?.local === undefined ? undefined : Boolean(m.Player.local) },
     }));
+  }
+
+  /** End a stream; the player shows `reason`. Plex only allows this on servers with Plex Pass. */
+  async terminate(sessionId: string, reason: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/status/sessions/terminate${query({ sessionId, reason })}`, { headers: this.#headers() });
   }
 
   /** Where an item's end credits start (ms), from Plex's credits marker, if it has one. */

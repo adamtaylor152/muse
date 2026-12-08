@@ -975,3 +975,4 @@ span.row-poster { display: block; }
 .watchers-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .watched-btn { padding: 6px 14px; font-size: 13px; }
 .watched-btn[aria-pressed="true"] { color: var(--available); }
+.now-stop { padding: 6px 14px; font-size: 13px; flex: none; }

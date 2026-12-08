@@ -2,7 +2,7 @@
 import { Link } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
 import { ago, announce, api, useApi } from './api.ts';
-import { useMe } from './auth.tsx';
+import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
 import { toast } from './library.ts';
 
@@ -16,7 +16,7 @@ export type Play = {
   positionMs: number; durationMs: number | null; complete: boolean; decision: string | null; player: { title?: string; product?: string; platform?: string; local?: boolean }; source: string; sessions: number;
 };
 type Watcher = { account: string; name: string; avatar: string | null; userId: string | null; plays: number; finished: number; watchedMs: number; lastAt: string };
-type Live = { id: string; account: string; name: string; avatar: string | null; mediaType: string; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string | null; state: string; positionMs: number; durationMs: number | null; decision: string | null; player: Play['player'] };
+type Live = { id: string; serverId: string; serverKind: string; account: string; name: string; avatar: string | null; mediaType: string; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string | null; state: string; positionMs: number; durationMs: number | null; decision: string | null; player: Play['player'] };
 
 export const duration = (ms: number) => {
   const m = Math.round(ms / 60_000);
@@ -139,11 +139,24 @@ export function WatchHistory({ workId }: { workId: string }) {
 
 function NowPlaying() {
   const { data, reload } = useApi<Live[]>('/now-playing');
+  const admin = canDo(useMe(), 'admin');
   useEffect(() => {
     const t = setInterval(reload, 15_000);
     return () => clearInterval(t);
   }, [reload]);
   if (!data?.length) return null;
+  const stop = async (n: Live) => {
+    // ponytail: the browser's own prompt; a sheet if people want saved messages.
+    const reason = prompt(`Stop ${n.name}’s stream? They’ll see this message:`, 'The server needs a break. Please try again later.');
+    if (reason === null) return;
+    try {
+      await api(`/now-playing/${n.serverId}/stop`, { json: { session: n.id, reason } });
+      toast(`Stopped ${n.name}’s stream.`);
+      setTimeout(reload, 2000);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
   return (
     <section aria-labelledby="now-playing">
       <h2 id="now-playing" className="section-title">Playing now</h2>
@@ -158,6 +171,7 @@ function NowPlaying() {
                 <small className="muted">{n.name}{n.player?.title && ` on ${n.player.title}`}{n.decision && ` · ${DECISION[n.decision] ?? n.decision}`}{n.state === 'paused' && ' · Paused'}</small>
                 <div className="progress" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="How far through"><span style={{ width: `${pct}%` }} /></div>
               </div>
+              {admin && n.serverKind === 'plex' && <button className="pill pill-glass now-stop" aria-label={`Stop ${n.name}’s stream`} onClick={() => stop(n)}>Stop</button>}
             </li>
           );
         })}
