@@ -1,5 +1,5 @@
 // Settings: every connection is set up once and shared by movies, TV and music.
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { absolute, api, useApi } from './api.ts';
 import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
@@ -8,34 +8,146 @@ import { Face } from './history.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
 
-const SECTIONS = [
-  ['folders', 'Library folders'], ['servers', 'Plex and Jellyfin'], ['indexers', 'Indexers'], ['clients', 'Download clients'],
-  ['quality', 'Quality'], ['files', 'Naming and files'], ['notifications', 'Notifications'], ['people', 'People'],
-  ['signin', 'Sign-in'], ['cleanup', 'Clean-up and backup'], ['import', 'Move from Sonarr, Radarr, Lidarr or Seerr'], ['lists', 'Lists'], ['account', 'Your account'],
+const GROUPS = [
+  ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
+  ['Downloads', [['indexers', 'Indexers'], ['clients', 'Download clients'], ['lists', 'Lists']]],
+  ['People', [['people', 'People'], ['signin', 'Sign-in'], ['notifications', 'Notifications']]],
+  ['System', [['cleanup', 'Backup and clean-up'], ['keys', 'Metadata keys'], ['import', 'Move from another app']]],
+  ['You', [['account', 'Your account']]],
 ] as const;
-type SectionId = (typeof SECTIONS)[number][0];
+type SectionId = (typeof GROUPS)[number][1][number][0];
+const SECTIONS = GROUPS.flatMap<readonly [SectionId, string]>(([, items]) => items);
+const SECTION_LABEL = Object.fromEntries(SECTIONS) as Record<SectionId, string>;
+/** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
+const PANELS: Partial<Record<SectionId, string[]>> = {
+  files: ['Naming', 'Importing files'], indexers: ['Indexers', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
+  cleanup: ['Clean-up', 'Backup'], lists: ['Your subscriptions', 'Excluded titles'],
+};
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
+/** Settings forms (a Form with no submit button) report here while they have unsaved changes; the page shows one bar for all of them. */
+type Saver = { save: () => Promise<string | undefined>; reset: () => void };
+const SaveContext = createContext<((id: string, s?: Saver) => void) | null>(null);
+
+/** Scrolls to a panel or a setting once it has loaded, and flashes it. */
+function reveal(selector: string) {
+  let tries = 0;
+  const t = setInterval(() => {
+    const el = document.querySelector(`.settings-body ${selector}`);
+    if (!el && ++tries < 20) return;
+    clearInterval(t);
+    el?.scrollIntoView({ block: selector.startsWith('#') ? 'start' : 'center', behavior: 'smooth' });
+    el?.classList.add('flash');
+    setTimeout(() => el?.classList.remove('flash'), 1600);
+  }, 100);
+}
+
+type Status = { text: string; tone?: 'available' | 'wanted' | 'problem' };
+/** The word beside each section in the list: how many, and whether anything needs you. */
+function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
+  const me = useMe();
+  const folders = useApi<unknown[]>('/root-folders');
+  const servers = useApi<ServerCounts[]>('/media-servers');
+  const indexers = useApi<Integration[]>('/indexers');
+  const clients = useApi<Integration[]>('/download-clients');
+  const users = useApi<unknown[]>('/users');
+  const channels = useApi<unknown[]>('/notifications');
+  const subs = useApi<unknown[]>(me ? '/lists/subscriptions' : null);
+  const reloads = [folders, servers, indexers, clients, users, channels, subs].map((a) => a.reload);
+  const first = useRef(true);
+  // ponytail: counts refresh when you change section, not the moment you add something. Share the sections' own fetches if that lag matters.
+  useEffect(() => { if (first.current) first.current = false; else reloads.forEach((r) => r()); }, [refresh]); // eslint-disable-line react-hooks/exhaustive-deps
+  const count = (rows?: unknown[]): Status | undefined => (rows?.length ? { text: String(rows.length) } : undefined);
+  const needed = (rows?: unknown[]): Status | undefined => (rows && !rows.length ? { text: 'Not set up', tone: 'wanted' } : count(rows));
+  const working = (rows?: Integration[]): Status | undefined => {
+    if (!rows?.length) return needed(rows);
+    const failing = rows.filter((r) => r.enabled && r.disabledUntil && new Date(r.disabledUntil) > new Date()).length;
+    return failing ? { text: `${failing} failing`, tone: 'problem' } : { text: `${rows.filter((r) => r.enabled).length} ok`, tone: 'available' };
+  };
+  const toAdd = (servers.data ?? []).reduce((n, s) => n + (s.unmatched?.movie ?? 0) + (s.unmatched?.show ?? 0), 0);
+  return {
+    folders: needed(folders.data), servers: toAdd ? { text: `${toAdd.toLocaleString()} to add`, tone: 'wanted' } : count(servers.data),
+    indexers: working(indexers.data), clients: working(clients.data), lists: count(subs.data), people: count(users.data),
+    notifications: channels.data && !channels.data.length ? { text: 'None yet' } : count(channels.data),
+  };
+}
 
 export function Settings() {
-  const fromHash = () => (location.hash.split('?s=')[1] as SectionId) || 'folders';
-  const [section, setSection] = useState<SectionId>(fromHash);
+  const fromHash = () => { const s = location.hash.split('?s=')[1] as SectionId; return s in SECTION_LABEL ? s : undefined; };
+  // No section in the address: the first one on a wide screen, the list of sections on a phone.
+  const [picked, setPicked] = useState<SectionId | undefined>(fromHash);
+  const section = picked ?? 'folders';
+  const [q, setQ] = useState('');
+  const [savers, setSavers] = useState<Record<string, Saver>>({});
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string>();
+  const register = useCallback((id: string, s?: Saver) => setSavers(({ [id]: _old, ...rest }) => (s ? { ...rest, [id]: s } : rest)), []);
+  const unsaved = Object.values(savers);
+  const status = useNavStatus(picked);
   useEffect(() => {
-    const on = () => setSection(fromHash());
+    const on = () => setPicked(fromHash());
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
   }, []);
-  const go = (s: SectionId) => {
-    setSection(s);
-    history.replaceState(null, '', `#/settings?s=${s}`);
+  const go = (s?: SectionId, show?: string) => {
+    if (s !== picked && unsaved.length && !confirm('Leave without saving your changes?')) return;
+    if (s !== picked) { setSaveError(undefined); window.scrollTo(0, 0); }
+    setPicked(s);
+    setQ('');
+    history.replaceState(null, '', s ? `#/settings?s=${s}` : '#/settings');
+    if (show) reveal(show);
   };
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, import: Import, lists: ListSettings, account: Account }[section];
+  const saveAll = async () => {
+    setSaving(true);
+    const errors = (await Promise.all(unsaved.map((s) => s.save()))).filter(Boolean);
+    setSaveError(errors[0]);
+    setSaving(false);
+  };
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
-    <div className="page settings">
+    <div className="page settings" data-open={picked ? '' : undefined}>
       <h1 className="page-title">Settings</h1>
       <div className="settings-grid">
         <nav aria-label="Settings sections" className="settings-nav">
-          {SECTIONS.map(([id, label]) => <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>{label}</button>)}
+          <input type="search" className="settings-search" placeholder="Search settings" aria-label="Search settings" value={q} onChange={(e) => setQ(e.target.value)} />
+          {hits ? (
+            <>
+              {hits.map((h) => (
+                <button key={`${h.section}/${h.label}`} onClick={() => go(h.section, h.show)}>
+                  <span>{h.label}</span>{h.label !== SECTION_LABEL[h.section] && <small>{SECTION_LABEL[h.section]}</small>}
+                </button>
+              ))}
+              {!hits.length && <p className="muted">No setting matches “{q.trim()}”.</p>}
+            </>
+          ) : GROUPS.map(([group, items]) => (
+            <div key={group} role="group" aria-label={group}>
+              <h2>{group}</h2>
+              {items.map(([id, label]) => (
+                <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>
+                  <span>{label}</span>{status[id] && <small className={status[id]!.tone && `s-${status[id]!.tone}`}>{status[id]!.text}</small>}
+                </button>
+              ))}
+            </div>
+          ))}
         </nav>
-        <div className="settings-body"><Body /></div>
+        <div className="settings-body">
+          <button className="link-btn settings-back" onClick={() => go()}>‹ All settings</button>
+          {PANELS[section] && (
+            <div className="chips" role="group" aria-label="Jump to">
+              {PANELS[section].map((p) => <button key={p} onClick={() => reveal(`#${slug(p)}`)}>{p}</button>)}
+            </div>
+          )}
+          <SaveContext.Provider value={register}><Body /></SaveContext.Provider>
+          {unsaved.length > 0 && (
+            <div className="save-bar" role="region" aria-label="Unsaved changes">
+              <span className={saveError ? 'form-error' : undefined} role={saveError ? 'alert' : undefined}>{saveError ? `Couldn’t save: ${saveError}` : 'Unsaved changes'}</span>
+              <button className="pill pill-glass" disabled={saving} onClick={() => { setSaveError(undefined); unsaved.forEach((s) => s.reset()); }}>Discard</button>
+              <button className="pill pill-white" disabled={saving} onClick={saveAll}>{saving ? 'Saving…' : 'Save changes'}</button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -44,7 +156,7 @@ export function Settings() {
 // ---------- Small building blocks ----------
 export function Panel({ title, lede, children }: { title: string; lede?: string; children: ReactNode }) {
   return (
-    <section className="panel">
+    <section className="panel" id={slug(title)}>
       <h2>{title}</h2>
       {lede && <p className="muted">{lede}</p>}
       {children}
@@ -52,44 +164,80 @@ export function Panel({ title, lede, children }: { title: string; lede?: string;
   );
 }
 
-export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox'; options?: [string, string][]; placeholder?: string; required?: boolean; hint?: string };
+/** `size` is a number of MB shown with an MB/GB picker. `zero` is what an empty number box means (0 is saved). `unit` follows the box. `example` shows what the value gives. */
+export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; example?: (value: string) => string };
 
-/** A form from a field list. Values are strings (checkbox: 'true'/''), shaped by onSubmit. */
-export function Form({ fields, submit, onSubmit, initial = {} }: { fields: Field[]; submit: string; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string> }) {
-  const [v, setV] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? (f.type === 'select' ? f.options![0]![0] : '')])));
+function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange: (mb: string) => void }) {
+  const [gb, setGb] = useState(() => Number(mb) >= 1024 && Number(mb) % 1024 === 0);
+  const per = gb ? 1024 : 1;
+  return (
+    <span className="with-unit">
+      <input type="number" min={0} step="any" placeholder={zero} value={Number(mb) ? String(Number(mb) / per) : ''} onChange={(e) => onChange(e.target.value ? String(Math.round(Number(e.target.value) * per)) : '')} />
+      <select aria-label="Unit" value={gb ? 'GB' : 'MB'} onChange={(e) => { const to = e.target.value === 'GB'; onChange(Number(mb) ? String(Math.round((Number(mb) / per) * (to ? 1024 : 1))) : ''); setGb(to); }}><option>MB</option><option>GB</option></select>
+    </span>
+  );
+}
+
+/**
+ * A form from a field list. Values are strings (checkbox: 'true'/''), shaped by onSubmit.
+ * With `submit` it is an action with its own button. Without, it is a settings form: it saves from the page's "Unsaved changes" bar.
+ */
+export function Form({ fields, submit, onSubmit, initial = {} }: { fields: Field[]; submit?: string; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string> }) {
+  const fill = () => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? (f.type === 'select' ? f.options![0]![0] : '')]));
+  const [v, setV] = useState<Record<string, string>>(fill);
+  const [saved, setSaved] = useState(v);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const send = async (e: FormEvent) => {
-    e.preventDefault();
+  const register = useContext(SaveContext);
+  const id = useId();
+  // What the server holds changed (after a save, usually): show that.
+  const initialKey = JSON.stringify(initial);
+  const mounted = useRef(false);
+  useEffect(() => { if (!mounted.current) { mounted.current = true; return; } const next = fill(); setV(next); setSaved(next); }, [initialKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const send = async (e?: FormEvent) => {
+    e?.preventDefault();
     setBusy(true);
     setError(undefined);
     try {
       await onSubmit(v);
+      if (!submit) {
+        // Secrets are never shown back: empty their boxes once they're saved.
+        const kept = Object.fromEntries(fields.map((f) => [f.name, f.type === 'password' ? '' : v[f.name]!]));
+        setV(kept);
+        setSaved(kept);
+      }
+      return undefined;
     } catch (err) {
       setError((err as Error).message);
+      return (err as Error).message;
     } finally {
       setBusy(false);
     }
   };
+  const dirty = !submit && JSON.stringify(v) !== JSON.stringify(saved);
+  const latest = useRef({ save: send, reset: () => setV(saved) });
+  latest.current = { save: send, reset: () => { setV(saved); setError(undefined); } };
+  useEffect(() => {
+    if (!register || !dirty) return;
+    register(id, { save: () => latest.current.save(), reset: () => latest.current.reset() });
+    return () => register(id);
+  }, [register, id, dirty]);
+  const set = (name: string, value: string) => setV((old) => ({ ...old, [name]: value }));
   return (
     <form className="form" onSubmit={send}>
       {fields.map((f) => (
-        <label key={f.name} className={f.type === 'checkbox' ? 'switch' : 'field'}>
-          {f.type === 'checkbox' ? (
-            <><input type="checkbox" checked={v[f.name] === 'true'} onChange={(e) => setV({ ...v, [f.name]: e.target.checked ? 'true' : '' })} /> <span>{f.label}</span></>
-          ) : (
-            <>
-              {f.label}
-              {f.type === 'select'
-                ? <select value={v[f.name]} onChange={(e) => setV({ ...v, [f.name]: e.target.value })}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
-                : <input type={f.type ?? 'text'} required={f.required} placeholder={f.placeholder} value={v[f.name]} onChange={(e) => setV({ ...v, [f.name]: e.target.value })} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />}
-              {f.hint && <small className="muted">{f.hint}</small>}
-            </>
-          )}
+        <label key={f.name} data-setting={f.name} className={f.type === 'checkbox' ? 'field field-switch switch' : 'field'}>
+          <span className="field-label">{f.label}</span>
+          {f.type === 'checkbox' ? <input type="checkbox" checked={v[f.name] === 'true'} onChange={(e) => set(f.name, e.target.checked ? 'true' : '')} />
+            : f.type === 'select' ? <select value={v[f.name]} onChange={(e) => set(f.name, e.target.value)}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+            : f.type === 'size' ? <SizeInput mb={v[f.name]!} zero={f.zero} onChange={(mb) => set(f.name, mb)} />
+            : f.unit ? <span className="with-unit"><input type={f.type ?? 'text'} min={f.type === 'number' ? 0 : undefined} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete="off" /><span>{f.unit}</span></span>
+            : <input type={f.type ?? 'text'} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />}
+          {(f.hint || f.example) && <small className="muted">{f.example && <code className="example">{f.example(v[f.name]!)}</code>}{f.hint}</small>}
         </label>
       ))}
       {error && <p className="form-error" role="alert">{error}</p>}
-      <button className="pill pill-white" disabled={busy}>{busy ? 'Checking…' : submit}</button>
+      {submit && <button className="pill pill-white" disabled={busy}>{busy ? 'Checking…' : submit}</button>}
     </form>
   );
 }
@@ -331,9 +479,9 @@ type Integration = { id: string; name: string; implementation: string; settings:
 
 /** Form strings ⇄ typed values for checkbox / number / select fields ('' in a select means none). */
 const toForm = (fields: Field[], values: Record<string, unknown>) =>
-  Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? (values[f.name] ? 'true' : '') : String(values[f.name] ?? '')]));
+  Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? (values[f.name] ? 'true' : '') : f.zero && !values[f.name] ? '' : String(values[f.name] ?? '')]));
 const fromForm = (fields: Field[], v: Record<string, string>) =>
-  Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' ? Number(v[f.name] || 0) : v[f.name] === '' && f.type === 'select' ? null : v[f.name] ?? '']));
+  Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' || f.type === 'size' ? Number(v[f.name] || 0) : v[f.name] === '' && f.type === 'select' ? null : v[f.name] ?? '']));
 
 function IntegrationList({ base, rows, reload, label, options }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[] }) {
   const [editing, setEditing] = useState<string>();
@@ -349,7 +497,7 @@ function IntegrationList({ base, rows, reload, label, options }: { base: string;
   return (
     <ul className="rows">
       {rows?.map((r) => (
-        <li key={r.id} className="row">
+        <li key={r.id} className={`row${editing === r.id ? ' row-open' : ''}`}>
           <div className="row-main">
             <span className="row-title">{r.name}{!r.enabled && <small className="muted"> (paused)</small>}</span>
             <small className="muted">{label(r)}</small>
@@ -362,8 +510,10 @@ function IntegrationList({ base, rows, reload, label, options }: { base: string;
             <button className="pill pill-glass" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
           </div>
           {options && editing === r.id && (
-            <Form submit="Save options" fields={options} initial={toForm(options, r.options ?? {})}
-              onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(options, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+            <div className="row-detail">
+              <Form submit="Save options" fields={options} initial={toForm(options, r.options ?? {})}
+                onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(options, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+            </div>
           )}
         </li>
       ))}
@@ -379,7 +529,7 @@ function Indexers() {
     { name: 'enableRss', label: 'Watch its feed for new releases', type: 'checkbox' },
     { name: 'enableAutomaticSearch', label: 'Use it in automatic searches', type: 'checkbox' },
     { name: 'enableInteractiveSearch', label: 'Use it when you search by hand', type: 'checkbox' },
-    { name: 'minimumSeeders', label: 'Minimum seeders', type: 'number', hint: 'Torrents with fewer are skipped. 0 accepts any.' },
+    { name: 'minimumSeeders', label: 'Minimum seeders', type: 'number', zero: 'Any', hint: 'Torrents with fewer are skipped.' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
   ];
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
@@ -480,39 +630,39 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
     title: 'Importing files',
     lede: 'What MUSE does with a file once it’s downloaded.',
     fields: [
-      { name: 'renameOnImport', label: 'Rename files using the naming format above (off keeps the original name, still in the title’s folder)', type: 'checkbox' },
+      { name: 'renameOnImport', label: 'Rename files on import', type: 'checkbox', hint: 'Uses the naming format above. Off keeps the original name, still in the title’s folder.' },
       { name: 'colonReplacement', label: 'Colons in titles become', type: 'select', options: [['delete', 'Nothing (Mission Impossible)'], ['dash', 'A dash (Mission- Impossible)'], ['spaceDash', 'Space and dash (Mission - Impossible)'], ['smart', 'Smart: “ - ” between words, “-” in numbers like 12-30']] },
       { name: 'multiEpisodeStyle', label: 'Files with several episodes are named', type: 'select', options: [['prefixedRange', 'S01E01-E03'], ['range', 'S01E01-03'], ['repeat', 'S01E01E02E03'], ['duplicate', 'S01E01.S01E02.S01E03']] },
-      { name: 'importExtraFiles', label: 'Bring extra files along (subtitles and the like)', type: 'checkbox' },
+      { name: 'importExtraFiles', label: 'Bring extra files along', type: 'checkbox', hint: 'Subtitles and the like.' },
       { name: 'extraFileExtensions', label: 'Extra file types', placeholder: 'srt,ass,nfo', hint: 'Comma separated. Only files named like the video come along.' },
-      { name: 'propers', label: 'Propers and repacks (fixed re-releases)', type: 'select', options: [['preferAndUpgrade', 'Prefer them, and replace a file of the same quality'], ['doNotUpgrade', 'Prefer them, but don’t replace a file I have'], ['doNotPrefer', 'Treat them like any other release']] },
-      { name: 'minFreeSpaceMb', label: 'Keep at least this much free on the library drive (MB)', type: 'number', hint: 'Only checked when a file has to be copied; hardlinks take no space. 0 turns the check off.' },
-      { name: 'deleteEmptyFolders', label: 'Remove folders left empty after a rename, upgrade or removal', type: 'checkbox' },
+      { name: 'propers', label: 'Propers and repacks', type: 'select', hint: 'Fixed re-releases of the same file.', options: [['preferAndUpgrade', 'Prefer them, and replace a file of the same quality'], ['doNotUpgrade', 'Prefer them, but don’t replace a file I have'], ['doNotPrefer', 'Treat them like any other release']] },
+      { name: 'minFreeSpaceMb', label: 'Free space to keep on the library drive', type: 'size', zero: 'No check', hint: 'Only checked when a file has to be copied; hardlinks take no space.' },
+      { name: 'deleteEmptyFolders', label: 'Remove empty folders', type: 'checkbox', hint: 'Those left behind after a rename, upgrade or removal.' },
       { name: 'recycleBinPath', label: 'Recycle bin folder', placeholder: 'A .recycle folder in each library folder', hint: 'Replaced and removed files go here, so you can undo.' },
-      { name: 'recycleBinDays', label: 'Empty the recycle bin after (days)', type: 'number', hint: '0 keeps files until you empty it yourself.' },
+      { name: 'recycleBinDays', label: 'Empty the recycle bin after', type: 'number', unit: 'days', zero: 'Never', hint: 'Leave empty to keep files until you empty it yourself.' },
     ],
   },
   downloads: {
     title: 'Download handling',
     lede: 'What happens when a download finishes, fails or stalls.',
     fields: [
-      { name: 'completedHandling', label: 'Import finished downloads automatically (off: they wait for you under Downloads)', type: 'checkbox' },
+      { name: 'completedHandling', label: 'Import finished downloads automatically', type: 'checkbox', hint: 'Off: they wait for you under Downloads.' },
       { name: 'redownloadFailed', label: 'When a download fails, look for another release', type: 'checkbox' },
-      { name: 'removeFailed', label: 'Remove failed downloads and their data from the client', type: 'checkbox' },
-      { name: 'stallMinutes', label: 'Give up on a stalled download after (minutes)', type: 'number', hint: '0 waits forever.' },
+      { name: 'removeFailed', label: 'Remove failed downloads from the client', type: 'checkbox', hint: 'Their data goes too.' },
+      { name: 'stallMinutes', label: 'Give up on a stalled download after', type: 'number', unit: 'minutes', zero: 'Never' },
     ],
   },
   indexing: {
     title: 'Release searching',
     lede: 'Limits that apply to every indexer.',
     fields: [
-      { name: 'rssIntervalMinutes', label: 'Check indexers for new releases every (minutes)', type: 'number', hint: '0 turns this off; searches still run when you add a title.' },
-      { name: 'minimumAgeMinutes', label: 'Usenet: wait until a post is at least this old (minutes)', type: 'number', hint: 'Gives new posts time to reach every server.' },
-      { name: 'retentionDays', label: 'Usenet: your provider keeps posts for (days)', type: 'number', hint: 'Older posts are skipped. 0 means no limit.' },
-      { name: 'maximumSizeMb', label: 'Skip releases larger than (MB)', type: 'number', hint: '0 means no limit.' },
-      { name: 'backgroundSearchesPerRun', label: 'Titles to search in the background every 6 hours', type: 'number', hint: 'Missing titles first, then upgrades, longest-unsearched first. Keep it low so indexers don’t limit you. 0 turns it off.' },
+      { name: 'rssIntervalMinutes', label: 'Check indexers for new releases every', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Searches still run when you add a title.' },
+      { name: 'minimumAgeMinutes', label: 'Usenet: wait until a post is this old', type: 'number', unit: 'minutes', zero: 'No wait', hint: 'Gives new posts time to reach every server.' },
+      { name: 'retentionDays', label: 'Usenet: your provider keeps posts for', type: 'number', unit: 'days', zero: 'No limit', hint: 'Older posts are skipped.' },
+      { name: 'maximumSizeMb', label: 'Skip releases larger than', type: 'size', zero: 'No limit' },
+      { name: 'backgroundSearchesPerRun', label: 'Titles to search in the background every 6 hours', type: 'number', zero: 'Off', hint: 'Missing titles first, then upgrades, longest-unsearched first. Keep it low so indexers don’t limit you.' },
       { name: 'movieAvailability', label: 'Start looking for a movie once it’s', type: 'select', options: [['released', 'Out on disc or streaming'], ['inCinemas', 'In cinemas (expect camcorder copies at first)'], ['announced', 'Announced (searches before anything exists)']] },
-      { name: 'availabilityDaysEarly', label: 'Start looking this many days before that', type: 'number', hint: 'Good copies often appear a little before the official date.' },
+      { name: 'availabilityDaysEarly', label: 'Start looking this early', type: 'number', unit: 'days before', zero: '0', hint: 'Good copies often appear a little before the official date.' },
     ],
   },
 };
@@ -521,12 +671,10 @@ function ConfigPanel({ section }: { section: keyof typeof CONFIG_FIELDS }) {
   const { data, reload } = useApi<{ values: Record<string, string | number | boolean> }>(`/settings/config/${section}`);
   const spec = CONFIG_FIELDS[section];
   if (!data) return null;
-  const initial = toForm(spec.fields, data.values);
   return (
     <Panel title={spec.title} lede={spec.lede}>
-      <Form submit="Save" initial={initial} fields={spec.fields} onSubmit={async (v) => {
-        const json = fromForm(spec.fields, v);
-        await api(`/settings/config/${section}`, { method: 'PUT', json });
+      <Form initial={toForm(spec.fields, data.values)} fields={spec.fields} onSubmit={async (v) => {
+        await api(`/settings/config/${section}`, { method: 'PUT', json: fromForm(spec.fields, v) });
         toast('Saved.');
         reload();
       }} />
@@ -543,12 +691,13 @@ function MetadataKeys() {
     toast('Saved. Restart MUSE to use it.');
     reload();
   };
+  const key = (set: boolean) => (set ? 'Yours is set (leave empty to keep it)' : undefined);
   return (
-    <Panel title="Metadata keys" lede="MUSE comes with its own TMDB and TheTVDB keys. To use yours instead, add them here. Leave a box empty to keep what’s set.">
-      <Form submit="Save keys" fields={[
-        { name: 'tmdb', label: data.tmdb ? 'TMDB key (yours is set)' : 'TMDB key', type: 'password', hint: 'themoviedb.org → Settings → API.' },
-        { name: 'tvdb', label: data.tvdb ? 'TheTVDB key (yours is set)' : 'TheTVDB key', type: 'password', hint: 'thetvdb.com → Dashboard → API keys.' },
-        { name: 'omdb', label: data.omdb ? 'OMDb key (yours is set)' : 'OMDb key (optional)', type: 'password', hint: 'Adds IMDb, Rotten Tomatoes and Metacritic scores to title pages. Free at omdbapi.com → API key.' },
+    <Panel title="Metadata keys" lede="MUSE comes with its own TMDB and TheTVDB keys. To use yours instead, add them here.">
+      <Form fields={[
+        { name: 'tmdb', label: 'TMDB key', type: 'password', placeholder: key(data.tmdb), hint: 'themoviedb.org → Settings → API.' },
+        { name: 'tvdb', label: 'TheTVDB key', type: 'password', placeholder: key(data.tvdb), hint: 'thetvdb.com → Dashboard → API keys.' },
+        { name: 'omdb', label: 'OMDb key (optional)', type: 'password', placeholder: key(data.omdb), hint: 'Adds IMDb, Rotten Tomatoes and Metacritic scores to title pages. Free at omdbapi.com → API key.' },
       ]} onSubmit={async (v) => save(Object.fromEntries(Object.entries(v).filter(([, x]) => x)))} />
       {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to MUSE’s keys</button>}
       {data.omdb && <button className="link-btn" onClick={() => save({ omdb: null })}>Remove the OMDb key</button>}
@@ -557,22 +706,58 @@ function MetadataKeys() {
 }
 
 // ---------- Naming and files ----------
-const NAMING: [string, string][] = [['movieFolder', 'Movie folder'], ['movieFile', 'Movie file'], ['seriesFolder', 'Show folder'], ['seasonFolder', 'Season folder'], ['episodeFile', 'Episode file']];
+/** What a naming format gives for a made-up title. Mirrors formatName on the server, without the colon and unsafe-character rules. */
+const SAMPLE: Record<string, string | number> = { year: 2023, quality: '1080p Blu-ray', season: 1, episode: 3, episodeTitle: 'In Perpetuity' };
+const sampleName = (title: string, ext = '') => (fmt: string) =>
+  fmt.replace(/\{(\w+)(?::(0+))?\}/g, (_m, k: string, pad?: string) => {
+    const val = k === 'title' ? title : SAMPLE[k];
+    return val === undefined ? '' : pad && typeof val === 'number' ? String(val).padStart(pad.length, '0') : String(val);
+  }).replace(/\(\s*\)|\[\s*\]/g, '').replace(/(\s+-)+\s*$/, '').trim() + ext;
+const NAMING: Field[] = [
+  { name: 'movieFolder', label: 'Movie folder', example: sampleName('Oppenheimer') },
+  { name: 'movieFile', label: 'Movie file', example: sampleName('Oppenheimer', '.mkv') },
+  { name: 'seriesFolder', label: 'Show folder', example: sampleName('Severance') },
+  { name: 'seasonFolder', label: 'Season folder', example: sampleName('Severance') },
+  { name: 'episodeFile', label: 'Episode file', example: sampleName('Severance', '.mkv') },
+];
 function Files() {
   const { data, reload } = useApi<{ naming: Record<string, string>; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
   if (!data) return null;
   return (
     <>
-    <Panel title="Naming and files" lede="How MUSE names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
-      <Form submit="Save" initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '', shareRuleTags: data.shareRuleTags ? 'true' : '' }}
-        fields={[...NAMING.map(([name, label]) => ({ name, label })), { name: 'hardlinkOnly', label: 'Only hardlink, never copy (keeps seeding without using extra space)', type: 'checkbox' },
-          { name: 'shareRuleTags', label: 'Share the patterns of my custom rules so MUSE can learn those tags (only the patterns are sent)', type: 'checkbox' }]}
+    <Panel title="Naming" lede="How MUSE names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
+      <Form initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '', shareRuleTags: data.shareRuleTags ? 'true' : '' }}
+        fields={[...NAMING, { name: 'hardlinkOnly', label: 'Only hardlink, never copy', type: 'checkbox', hint: 'Keeps seeding without using extra space.' },
+          { name: 'shareRuleTags', label: 'Share the patterns of my custom rules', type: 'checkbox', hint: 'So MUSE can learn those tags. Only the patterns are sent.' }]}
         onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
     </Panel>
     <ConfigPanel section="media" />
-    <MetadataKeys />
     </>
   );
+}
+
+/** Everything the search box can find: sections, panels and single settings. `show` is what to scroll to. */
+type Found = { section: SectionId; label: string; show?: string };
+let found: Found[] | undefined;
+function searchIndex(): Found[] {
+  const fields = (section: SectionId, list: Field[]) => list.map((f): Found => ({ section, label: f.label, show: `[data-setting="${f.name}"]` }));
+  const extra = (section: SectionId, ...labels: string[]) => labels.map((label): Found => ({ section, label }));
+  return found ??= [
+    ...SECTIONS.map(([section, label]): Found => ({ section, label })),
+    ...Object.entries(PANELS).flatMap(([section, panels]) => panels.map((label): Found => ({ section: section as SectionId, label, show: `#${slug(label)}` }))),
+    ...fields('files', NAMING), ...fields('files', CONFIG_FIELDS.media.fields), ...fields('clients', CONFIG_FIELDS.downloads.fields), ...fields('indexers', CONFIG_FIELDS.indexing.fields),
+    { section: 'files', label: 'Only hardlink, never copy', show: '[data-setting="hardlinkOnly"]' },
+    ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)'),
+    ...extra('servers', 'Emby', 'Webhook for instant updates', 'Import watch history', 'Unmatched titles'),
+    ...extra('indexers', 'Prowlarr', 'Torznab and Newznab', 'Minimum seeders'),
+    ...extra('clients', 'qBittorrent, Transmission, Deluge, rTorrent', 'SABnzbd, NZBGet', 'Remote path mappings (Docker)'),
+    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota'),
+    ...extra('signin', 'Single sign-on (OpenID Connect)', 'MUSE’s address'),
+    ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
+    ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
+    ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr'),
+    ...extra('account', 'Password', 'API key', 'Trakt', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account'),
+  ];
 }
 
 // ---------- Notifications ----------
@@ -680,6 +865,7 @@ function People() {
   const { data: sharing, reload: reloadSharing } = useApi<Sharing>('/plex/sharing');
   const me = useMe();
   const [adding, setAdding] = useState(false);
+  const [open, setOpen] = useState<string>();
   const patch = async (u: UserRow, body: object) => {
     await api(`/users/${u.id}`, { method: 'PATCH', json: body }).catch((e: Error) => toast(e.message));
     reload();
@@ -704,7 +890,7 @@ function People() {
           onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
       )}
       <ul className="members">
-        {data?.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={() => { reload(); reloadSharing(); }}
+        {data?.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} open={open === u.id} toggle={() => setOpen(open === u.id ? undefined : u.id)} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={() => { reload(); reloadSharing(); }}
           sharing={sharing?.available ? sharing : undefined} />)}
       </ul>
       <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
@@ -712,7 +898,7 @@ function People() {
   );
 }
 
-function Person({ u, you, people, accounts, jfName, patch, reload, sharing }: { u: UserRow; you: boolean; people: UserRow[]; accounts?: Accounts; jfName: string; patch: (b: object) => Promise<void>; reload: () => void; sharing?: Extract<Sharing, { available: true }> }) {
+function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload, sharing }: { u: UserRow; you: boolean; open: boolean; toggle: () => void; people: UserRow[]; accounts?: Accounts; jfName: string; patch: (b: object) => Promise<void>; reload: () => void; sharing?: Extract<Sharing, { available: true }> }) {
   const share = sharing?.shares.find((s) => s.userId === u.id);
   const setLibraries = async (libraries: string[]) => {
     try { await api(`/users/${u.id}/plex-libraries`, { method: 'PUT', json: { libraries } }); } catch (e) { toast((e as Error).message); }
@@ -742,21 +928,29 @@ function Person({ u, you, people, accounts, jfName, patch, reload, sharing }: { 
   };
   return (
     <li className="member">
-      <label className="avatar-pick" title="Change picture">
-        <Face name={u.username} avatar={u.avatar} size={56} />
-        <span className="avatar-edit" aria-hidden>Edit</span>
-        <input type="file" accept="image/*" aria-label={`Picture for ${u.username}`} onChange={async (e) => {
-          const file = e.target.files?.[0];
-          e.target.value = '';
-          if (file) await squareImage(file).then((avatar) => patch({ avatar })).catch((err: Error) => toast(err.message));
-        }} />
-      </label>
-      <div className="member-head">
-        <span className="row-title">{u.username}{you && <small className="muted"> (you)</small>}</span>
-        <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
-        {u.avatar && <button className="link-btn small" onClick={() => patch({ avatar: null })}>Remove picture</button>}
-      </div>
-      {!you && <button className="pill pill-glass member-remove" onClick={remove}>Remove</button>}
+      <button className="member-toggle" aria-expanded={open} onClick={toggle}>
+        <Face name={u.username} avatar={u.avatar} size={40} />
+        <span className="member-head">
+          <span className="row-title">{u.username}{you && <small className="muted"> (you)</small>}</span>
+          <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
+        </span>
+        <small className="muted member-role">{u.roles.includes('admin') ? 'Full control' : u.roles.length ? ROLES.filter(([r]) => u.roles.includes(r)).map(([, l]) => l).join(', ') : 'Can only browse'}</small>
+        <span className="member-chevron" aria-hidden>›</span>
+      </button>
+      {open && <>
+      <section className="member-section">
+        <h4>Picture</h4>
+        <div className="toolbar">
+          <label className="pill pill-glass file-pick">Change picture
+            <input type="file" accept="image/*" aria-label={`Picture for ${u.username}`} onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file) await squareImage(file).then((avatar) => patch({ avatar })).catch((err: Error) => toast(err.message));
+            }} />
+          </label>
+          {u.avatar && <button className="pill pill-glass" onClick={() => patch({ avatar: null })}>Remove picture</button>}
+        </div>
+      </section>
 
       <section className="member-section">
         <h4>Linked accounts</h4>
@@ -812,6 +1006,9 @@ function Person({ u, you, people, accounts, jfName, patch, reload, sharing }: { 
           </label>
         </div>
       </section>
+
+      {!you && <section className="member-section"><div className="toolbar"><button className="pill pill-glass" onClick={remove}>Remove {u.username}</button></div></section>}
+      </>}
     </li>
   );
 }
@@ -863,7 +1060,7 @@ function SignInSettings() {
   if (!data) return null;
   return (
     <Panel title="Sign-in" lede="Local accounts and Plex always work. Add single sign-on (Authentik, Authelia, Keycloak, Google…) with OpenID Connect.">
-      <Form submit="Save" initial={{ publicUrl: data.publicUrl, issuer: data.oidc?.issuer ?? '', clientId: data.oidc?.clientId ?? '', autoCreate: data.oidc?.autoCreate ? 'true' : '' }} fields={[
+      <Form initial={{ publicUrl: data.publicUrl, issuer: data.oidc?.issuer ?? '', clientId: data.oidc?.clientId ?? '', autoCreate: data.oidc?.autoCreate ? 'true' : '' }} fields={[
         { name: 'publicUrl', label: 'MUSE’s address', type: 'url', placeholder: 'https://muse.example.com', hint: 'Used for sign-in redirects and links in notifications.' },
         { name: 'issuer', label: 'OpenID issuer', type: 'url', placeholder: 'https://auth.example.com/application/o/muse/' },
         { name: 'clientId', label: 'Client ID' },
@@ -886,7 +1083,7 @@ function Cleanup() {
   return (
     <>
       <Panel title="Clean-up" lede="Suggest removing titles everyone has watched. Nothing is deleted without you confirming it in Needs attention.">
-        <Form submit="Save" initial={{ keepDaysAfterWatched: String(data.keepDaysAfterWatched || '') }} fields={[{ name: 'keepDaysAfterWatched', label: 'Suggest removal this many days after everyone has watched', type: 'number', placeholder: 'Off', hint: 'Leave empty to turn this off. Titles someone requested are kept until they watch them.' }]}
+        <Form initial={{ keepDaysAfterWatched: String(data.keepDaysAfterWatched || '') }} fields={[{ name: 'keepDaysAfterWatched', label: 'Suggest removal once everyone has watched, after', type: 'number', unit: 'days', zero: 'Off', hint: 'Leave empty to turn this off. Titles someone requested are kept until they watch them.' }]}
           onSubmit={async (v) => { await api('/settings/retention', { method: 'PUT', json: { keepDaysAfterWatched: Number(v.keepDaysAfterWatched) || 0 } }); toast('Saved.'); reload(); }} />
       </Panel>
       <Backup />
@@ -922,9 +1119,9 @@ function Backup() {
           <input type="file" accept=".dump" disabled={busy} onChange={(e) => e.target.files?.[0] && restore(e.target.files[0])} />
         </label>
       </div>
-      <Form submit="Save" initial={{ dir: data.dir, keep: String(data.keep) }} fields={[
+      <Form initial={{ dir: data.dir, keep: String(data.keep) }} fields={[
         { name: 'dir', label: 'Back up every day to this folder', placeholder: '/backups/muse', hint: 'Leave empty to turn daily backups off.' },
-        { name: 'keep', label: 'Keep this many', type: 'number' },
+        { name: 'keep', label: 'Keep the newest', type: 'number', unit: 'backups' },
       ]} onSubmit={async (v) => { await api('/settings/backup', { method: 'PUT', json: { dir: v.dir, keep: Number(v.keep) || 7 } }); toast('Saved.'); reload(); }} />
     </Panel>
   );
