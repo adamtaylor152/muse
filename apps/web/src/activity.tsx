@@ -293,7 +293,28 @@ export function Queue() {
 }
 
 // ---------- Calendar ----------
-type CalRow = { id: string; workId: string; seriesTitle: string; title: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; monitored: boolean; hasFile: boolean; posterPath: string | null };
+type CalRow = { id: string; workId: string; seriesTitle: string; title: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; monitored: boolean; hasFile: boolean; downloadedAt: string | null; downloading: boolean; posterPath: string | null };
+type CalStatus = 'have' | 'downloading' | 'missing' | 'upcoming' | 'unmonitored';
+const CAL_STATUS: Record<CalStatus, string> = { have: 'Downloaded', downloading: 'Downloading', missing: 'Missing', upcoming: 'Upcoming', unmonitored: 'Not monitored' };
+// Missing only once the day is over: something airing today hasn't had a chance yet.
+const calStatus = (r: CalRow, today: string): CalStatus => r.hasFile ? 'have' : r.downloading ? 'downloading' : !r.monitored ? 'unmonitored' : r.airDate.slice(0, 10) < today ? 'missing' : 'upcoming';
+const shortDate = (d: string | Date, opts: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }) => new Date(typeof d === 'string' && d.length === 10 ? `${d}T12:00` : d).toLocaleDateString(undefined, opts);
+
+function CalItem({ r, today, wide }: { r: CalRow; today: string; wide?: boolean }) {
+  const s = calStatus(r, today);
+  const ep = r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release';
+  const label = s === 'have' && r.downloadedAt ? `Downloaded ${shortDate(r.downloadedAt)}` : CAL_STATUS[s];
+  return (
+    <Link to="/work/$id" params={{ id: r.workId }} className={`cal-item ${s}`} title={`${r.seriesTitle}, ${ep}: ${label}`}>
+      {r.posterPath && <img src={tmdbImg('w92', r.posterPath)} alt="" loading="lazy" />}
+      <span>
+        <strong>{r.seriesTitle}</strong>
+        <small>{ep}</small>
+      </span>
+      {wide ? <span className={`cal-status ${s}`}>{label}</span> : s === 'have' && <span className="cal-have" role="img" aria-label={label}>✓</span>}
+    </Link>
+  );
+}
 
 export function Calendar() {
   const me = useMe();
@@ -305,22 +326,31 @@ export function Calendar() {
     setFeed(absolute(`api/calendar.ics?key=${apiKey}`).replace(/^http/, 'webcal'));
   };
   const feedUrl = feed && feed + (feedFilter.type ? `&type=${feedFilter.type}` : '') + (feedFilter.monitored ? '&monitored=true' : '');
-  const [offset, setOffset] = useState(0);
-  const from = new Date(Date.now() + offset * 7 * 86400000 - 86400000 * new Date().getDay());
-  const to = new Date(from.getTime() + 27 * 86400000);
-  const iso = localDay;
-  const { data } = useApi<CalRow[]>(`/calendar?from=${iso(from)}&to=${iso(to)}`, ['activity']);
-  const days = Array.from({ length: 28 }, (_, i) => iso(new Date(from.getTime() + i * 86400000)));
-  const byDay = Map.groupBy(data ?? [], (r) => r.airDate.slice(0, 10));
-  const today = iso(new Date());
+  const [view, setView] = useState<'month' | 'list'>(() => localStorage.getItem('muse.calendarView') === 'list' ? 'list' : 'month');
+  const pickView = (v: 'month' | 'list') => { setView(v); localStorage.setItem('muse.calendarView', v); };
+  const today = localDay();
+  const [month, setMonth] = useState(today.slice(0, 7)); // YYYY-MM
+  const [type, setType] = useState('');
+  const [y, m] = month.split('-').map(Number) as [number, number];
+  const lead = new Date(y, m - 1, 1).getDay();
+  // Whole weeks around the month. Built from calendar fields, not milliseconds, so daylight saving can't skip a day.
+  const days = Array.from({ length: Math.ceil((lead + new Date(y, m, 0).getDate()) / 7) * 7 }, (_, i) => localDay(new Date(y, m - 1, 1 - lead + i)));
+  const shift = (n: number) => setMonth(localDay(new Date(y, m - 1 + n, 1)).slice(0, 7));
+  const { data } = useApi<CalRow[]>(`/calendar?from=${days[0]}&to=${days.at(-1)}`, ['activity']);
+  const rows = (data ?? []).filter((r) => !type || (type === 'tv') === Boolean(r.numbering.aired));
+  const byDay = Map.groupBy(rows, (r) => r.airDate.slice(0, 10));
+  const inMonth = rows.filter((r) => r.airDate.startsWith(month));
+  const counts = Map.groupBy(inMonth, (r) => calStatus(r, today));
+  const monthName = shortDate(`${month}-01`, { month: 'long', year: 'numeric' });
   return (
     <div className="page">
       <div className="page-head">
         <h1 className="page-title">Calendar</h1>
         <div className="chips">
-          <button onClick={() => setOffset(offset - 4)} aria-label="Previous four weeks">Earlier</button>
-          <button onClick={() => setOffset(0)} aria-pressed={offset === 0}>Today</button>
-          <button onClick={() => setOffset(offset + 4)} aria-label="Next four weeks">Later</button>
+          <div className="chips" role="group" aria-label="View">
+            <button aria-pressed={view === 'month'} onClick={() => pickView('month')}>Month</button>
+            <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
+          </div>
           {me && <button onClick={subscribe}>Add to my calendar app</button>}
         </div>
       </div>
@@ -338,23 +368,43 @@ export function Calendar() {
           <a className="copy" href={feedUrl}>{feedUrl}</a>
         </div>
       )}
-      <ol className="calendar" aria-label="Upcoming releases">
-        {days.map((d) => (
-          <li key={d} className={d === today ? 'day today' : d < today ? 'day past' : 'day'}>
-            <span className="day-date">{new Date(`${d}T12:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: d.endsWith('-01') || d === days[0] ? 'short' : undefined })}</span>
-            {(byDay.get(d) ?? []).map((r) => (
-              <Link key={r.id} to="/work/$id" params={{ id: r.workId }} className={`cal-item${r.hasFile ? ' have' : r.monitored ? '' : ' unmonitored'}`}>
-                {r.posterPath && <img src={tmdbImg('w92', r.posterPath)} alt="" loading="lazy" />}
-                <span>
-                  <strong>{r.seriesTitle}</strong>
-                  <small>{r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release'}</small>
-                </span>
-                {r.hasFile && <span className="cal-have" role="img" aria-label="Have it" title="Have it">✓</span>}
-              </Link>
-            ))}
-          </li>
-        ))}
-      </ol>
+      <div className="filters cal-toolbar">
+        <div className="chips">
+          <button onClick={() => shift(-1)} aria-label="Previous month">‹</button>
+          <button onClick={() => setMonth(today.slice(0, 7))} aria-pressed={month === today.slice(0, 7)}>Today</button>
+          <button onClick={() => shift(1)} aria-label="Next month">›</button>
+        </div>
+        <h2 className="cal-month" aria-live="polite">{monthName}</h2>
+        <input type="month" aria-label="Go to month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} />
+        <select aria-label="Show" value={type} onChange={(e) => setType(e.target.value)}>
+          <option value="">Movies and TV</option><option value="tv">TV</option><option value="movie">Movies</option>
+        </select>
+        <ul className="cal-legend" aria-label={`${monthName} at a glance`}>
+          {(Object.keys(CAL_STATUS) as CalStatus[]).filter((k) => counts.has(k)).map((k) => <li key={k} className={k}>{counts.get(k)!.length} {CAL_STATUS[k].toLowerCase()}</li>)}
+        </ul>
+      </div>
+      {view === 'month' ? (
+        <ol className="cal-grid" aria-label={`Releases in ${monthName}`} aria-busy={!data}>
+          {days.slice(0, 7).map((d) => <li key={`h${d}`} className="cal-weekday" aria-hidden="true">{shortDate(d, { weekday: 'short' })}</li>)}
+          {days.map((d) => (
+            <li key={d} className={['day', d === today && 'today', d < today && 'past', !d.startsWith(month) && 'out'].filter(Boolean).join(' ')}>
+              <span className="day-date">{shortDate(d, { weekday: 'short', day: 'numeric', month: d.endsWith('-01') || d === days[0] ? 'short' : undefined })}</span>
+              {(byDay.get(d) ?? []).map((r) => <CalItem key={r.id} r={r} today={today} />)}
+            </li>
+          ))}
+        </ol>
+      ) : !inMonth.length ? (
+        <p className="empty">{data ? `Nothing aired or released in ${monthName}.` : ''}</p>
+      ) : (
+        <div className="cal-list">
+          {days.filter((d) => d.startsWith(month) && byDay.has(d)).map((d) => (
+            <section key={d} className={d === today ? 'today' : d < today ? 'past' : undefined}>
+              <h3>{shortDate(d, { weekday: 'long', month: 'long', day: 'numeric' })}{d === today && <span className="cal-today">Today</span>}</h3>
+              <div>{byDay.get(d)!.map((r) => <CalItem key={r.id} r={r} today={today} wide />)}</div>
+            </section>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
