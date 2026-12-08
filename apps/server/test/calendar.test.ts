@@ -24,8 +24,8 @@ test('the ICS feed works with a personal key in the URL and nothing else', { ski
   const ics = await app.inject({ url: `/api/calendar.ics?key=${apiKey}` });
   assert.equal(ics.statusCode, 200);
   assert.match(ics.headers['content-type'] as string, /text\/calendar/);
-  const tomorrow = new Date(Date.now() + 86400000);
-  const day = `${tomorrow.getFullYear()}${String(tomorrow.getMonth() + 1).padStart(2, '0')}${String(tomorrow.getDate()).padStart(2, '0')}`;
+  // "Tomorrow" by the database's clock, which may already be a day ahead of this machine's.
+  const { rows: [{ day }] } = await db.query(`select to_char(current_date + 1, 'YYYYMMDD') as day`);
   assert.match(ics.body, new RegExp(`DTSTART;VALUE=DATE:${day}\\r\\nSUMMARY:Night Harbor S02E06 - Low Water`));
   assert.doesNotMatch((await app.inject({ url: `/api/calendar.ics?key=${apiKey}&type=movie` })).body, /Night Harbor/, 'filtered to movies');
   assert.doesNotMatch((await app.inject({ url: `/api/calendar.ics?key=${apiKey}&monitored=true` })).body, /Night Harbor/, 'the episode isn’t monitored');

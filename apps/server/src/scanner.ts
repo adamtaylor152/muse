@@ -146,6 +146,7 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
 
   const { rows: known } = await db.query<{ path: string; size: string; mtime: Date | null }>(`select path, size, mtime from file where work_id = $1`, [workId]);
   const byPath = new Map(known.map((k) => [k.path, k]));
+  const changed: { path: string; size: number; mtime: Date; facts: object }[] = [];
   for (const f of files) {
     const k = byPath.get(f.path);
     byPath.delete(f.path);
@@ -156,12 +157,17 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     // Facts come from the file name, or its folder when the file name says little (e.g. "movie.mkv").
     const own = parse(basename(f.path).replace(/\.[^.]+$/, ''));
     const facts = own.resolution || own.episodes ? own : { ...parse(basename(dirname(f.path))), ...stripEmpty(own) };
+    changed.push({ ...f, facts });
+  }
+  if (changed.length) {
+    // One statement per title folder, however many episodes it holds.
     await db.query(
-      `insert into file (work_id, path, size, mtime, release_title, facts) values ($1, $2, $3, $4, $5, $6)
+      `insert into file (work_id, path, size, mtime, release_title, facts)
+       select $1, p, s, m, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::timestamptz[], $5::text[], $6::text[]) as t(p, s, m, r, f)
        on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime, facts = excluded.facts`,
-      [workId, f.path, f.size, f.mtime, basename(f.path), facts],
+      [workId, changed.map((f) => f.path), changed.map((f) => f.size), changed.map((f) => f.mtime), changed.map((f) => basename(f.path)), changed.map((f) => JSON.stringify(f.facts))],
     );
-    result.added++;
+    result.added = changed.length;
   }
   if (byPath.size) {
     await db.query(`delete from file where path = any ($1::text[])`, [[...byPath.keys()]]);

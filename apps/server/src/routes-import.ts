@@ -80,13 +80,15 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
       `update work set metadata = metadata || $2::jsonb, target_id = coalesce(target_id, $3) where id = $1`,
       [id, { importedMonitoring: seasons, ...(parentId ? { parentWorkId: parentId, artistName: (await db.query<{ title: string }>(`select title from work where id = $1`, [parentId])).rows[0]?.title } : {}) }, (w.qualityProfileSourceId !== undefined && targets.get(w.qualityProfileSourceId)) || null],
     );
-    for (const f of w.files ?? []) {
-      const facts = parse(f.sceneName || basename(f.path).replace(/\.[^.]+$/, ''));
+    const files = w.files ?? [];
+    if (files.length) {
       await db.query(
-        `insert into file (work_id, path, size, release_title, facts) values ($1, $2, $3, $4, $5) on conflict (path) do nothing`,
-        [id, f.path, f.size, f.sceneName ?? basename(f.path), { ...facts, ...(f.releaseGroup ? { releaseGroup: f.releaseGroup } : {}) }],
+        `insert into file (work_id, path, size, release_title, facts)
+         select $1, p, s, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::text[], $5::text[]) as t(p, s, r, f) on conflict (path) do nothing`,
+        [id, files.map((f) => f.path), files.map((f) => f.size), files.map((f) => f.sceneName ?? basename(f.path)),
+          files.map((f) => JSON.stringify({ ...parse(f.sceneName || basename(f.path).replace(/\.[^.]+$/, '')), ...(f.releaseGroup ? { releaseGroup: f.releaseGroup } : {}) }))],
       );
-      result.files++;
+      result.files += files.length;
     }
     if (w.kind === 'movie' || w.kind === 'series') await enqueue(db, 'refresh-metadata', { workId: id }, { dedupeKey: `refresh-metadata:${id}` });
   }
