@@ -9,8 +9,9 @@ import { plexClientId, userPlexToken } from './identity.ts';
 import { enqueue, getSetting, raise, resolve, setSetting } from './jobs.ts';
 import { saveTmdbRecord, type TmdbType } from './library.ts';
 import { createRequest } from './routes-people.ts';
+import { syncTraktWatchlist, traktWatchlistSet, type TraktClient } from './trakt.ts';
 
-type Row = { type: TmdbType; tmdb_id: number; title: string; plex_key: string | null; removed_at: Date | null };
+type Row = { type: TmdbType; tmdb_id: number; title: string; plex_key: string | null; on_trakt: boolean; removed_at: Date | null };
 type Details = { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string };
 const key = (type: string, tmdbId: number) => `${type}:${tmdbId}`;
 
@@ -36,20 +37,23 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
     const type = it.type === 'movie' ? 'movie' : it.type === 'show' ? 'tv' : undefined;
     if (type && tmdbId) onPlex.set(key(type, tmdbId), { ratingKey: it.ratingKey, title: it.title, year: it.year, type, tmdbId }); // ponytail: titles without a TMDB ID stay on Plex only
   }
-  const rows = (await db.query<Row>(`select type, tmdb_id, title, plex_key, removed_at from watchlist_item where user_id = $1`, [userId])).rows;
+  const rows = (await db.query<Row>(`select type, tmdb_id, title, plex_key, on_trakt, removed_at from watchlist_item where user_id = $1`, [userId])).rows;
   const where = `user_id = $1 and type = $2 and tmdb_id = $3`;
   for (const r of rows) {
     const k = key(r.type, r.tmdb_id);
     const there = onPlex.get(k);
     onPlex.delete(k);
     if (r.removed_at) {
-      // Removed in MUSE: take it off Plex too, then forget it.
+      // Removed in MUSE: take it off Plex too, then forget it (once Trakt has let it go as well).
       if (there) await plexWatchlistSet(token, there.ratingKey, false, o);
-      await db.query(`delete from watchlist_item where ${where}`, [userId, r.type, r.tmdb_id]);
+      if (r.on_trakt) await db.query(`update watchlist_item set plex_key = null where ${where}`, [userId, r.type, r.tmdb_id]);
+      else await db.query(`delete from watchlist_item where ${where}`, [userId, r.type, r.tmdb_id]);
     } else if (there) {
       if (r.plex_key !== there.ratingKey) await db.query(`update watchlist_item set plex_key = $4 where ${where}`, [userId, r.type, r.tmdb_id, there.ratingKey]);
     } else if (r.plex_key) {
-      await db.query(`delete from watchlist_item where ${where}`, [userId, r.type, r.tmdb_id]); // it was on Plex and isn't now: removed there
+      // It was on Plex and isn't now: removed there. Off Trakt too (its sync deletes it), else gone.
+      if (r.on_trakt) await db.query(`update watchlist_item set removed_at = now(), plex_key = null where ${where}`, [userId, r.type, r.tmdb_id]);
+      else await db.query(`delete from watchlist_item where ${where}`, [userId, r.type, r.tmdb_id]);
     } else {
       // Only in MUSE so far: put it on Plex.
       const rk = await plexMatch(token, r.type, r.tmdb_id, o);
@@ -74,7 +78,19 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
  * turned it on, anything on their watchlist not asked for yet becomes a request with their own permissions, quota and
  * rating cap. Each title is tried once, unless the quota was full.
  */
-export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fetch) {
+export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fetch, t?: TraktClient) {
+  // Trakt first, for everyone connected to it.
+  if (t) {
+    const { rows } = await db.query<{ user_id: string; username: string }>(`select i.user_id, u.username from identity i join app_user u on u.id = i.user_id where i.provider = 'trakt' and i.token is not null`);
+    for (const u of rows) {
+      try {
+        await syncTraktWatchlist(db, t, u.user_id);
+        await resolve(db, `watchlist-trakt:${u.user_id}`);
+      } catch (err) {
+        await raise(db, { kind: 'watchlist', title: `Can’t reach ${u.username}’s Trakt watchlist`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist-trakt:${u.user_id}` });
+      }
+    }
+  }
   const { rows: linked } = await db.query<{ id: string; username: string }>(
     `select u.id, u.username from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null`);
   for (const u of linked) {
@@ -105,7 +121,7 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
 
 const SYNC_EVERY = 5 * 60_000;
 
-export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
+export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f, t }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch; t?: TraktClient }) {
   const params = { type: 'object', required: ['type', 'tmdbId'], properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer', minimum: 1 } } } as const;
 
   /** Your watchlist, newest first, with TMDB artwork where MUSE has it. Opening it pulls in Plex changes (at most every 5 minutes). */
@@ -118,7 +134,7 @@ export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { 
     }
     return (await db.query(
       `select w.type, w.tmdb_id as "tmdbId", coalesce(s.payload->>'title', s.payload->>'name', w.title) as title, w.year, w.added_at as "addedAt", w.source,
-              w.plex_key is not null as "onPlex", s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath", s.payload->>'overview' as overview
+              w.plex_key is not null as "onPlex", w.on_trakt as "onTrakt", s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath", s.payload->>'overview' as overview
        from watchlist_item w left join source_record s on s.provider = 'tmdb' and s.namespace = w.type and s.value = w.tmdb_id::text
        where w.user_id = $1 and w.removed_at is null order by w.added_at desc`, [req.user.id])).rows;
   });
@@ -152,6 +168,12 @@ export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { 
         }
       } catch { /* the sync retries */ }
     }
+    if (t && (await t.token(req.user.id).catch(() => undefined))) {
+      try {
+        await traktWatchlistSet(t, req.user.id, [{ type, tmdbId }], true);
+        await db.query(`update watchlist_item set on_trakt = true where user_id = $1 and type = $2 and tmdb_id = $3`, [req.user.id, type, tmdbId]);
+      } catch { /* the sync retries */ }
+    }
     if (await getSetting<boolean>(db, `watchlist:${req.user.id}`)) await enqueue(db, 'sync-watchlists', {}, { dedupeKey: 'sync-watchlists' });
     return { type, tmdbId, title, onPlex };
   });
@@ -161,18 +183,26 @@ export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { 
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const { type, tmdbId } = req.params;
     const where = `user_id = $1 and type = $2 and tmdb_id = $3`;
-    const r = (await db.query<{ plex_key: string | null }>(`select plex_key from watchlist_item where ${where} and removed_at is null`, [req.user.id, type, tmdbId])).rows[0];
+    const r = (await db.query<{ plex_key: string | null; on_trakt: boolean }>(`select plex_key, on_trakt from watchlist_item where ${where} and removed_at is null`, [req.user.id, type, tmdbId])).rows[0];
     if (!r) return reply.code(404).send({ error: 'It isn’t on your watchlist' });
+    // Off Plex and Trakt too. Whichever doesn't answer, the next sync takes it off there (the row waits until then).
+    let plexKey = r.plex_key;
+    let onTrakt = r.on_trakt;
     const token = r.plex_key ? await userPlexToken(db, req.user.id) : undefined;
     if (token && r.plex_key) {
       try {
         await plexWatchlistSet(token, r.plex_key, false, { clientId: await plexClientId(db), fetch: f });
-      } catch {
-        await db.query(`update watchlist_item set removed_at = now() where ${where}`, [req.user.id, type, tmdbId]); // Plex didn't answer: the next sync takes it off
-        return reply.code(204).send();
-      }
-    }
-    await db.query(`delete from watchlist_item where ${where}`, [req.user.id, type, tmdbId]);
+        plexKey = null;
+      } catch { /* the sync retries */ }
+    } else plexKey = null;
+    if (onTrakt && t) {
+      try {
+        await traktWatchlistSet(t, req.user.id, [{ type, tmdbId }], false);
+        onTrakt = false;
+      } catch { /* the sync retries */ }
+    } else onTrakt = false;
+    if (plexKey || onTrakt) await db.query(`update watchlist_item set removed_at = now(), plex_key = $4, on_trakt = $5 where ${where}`, [req.user.id, type, tmdbId, plexKey, onTrakt]);
+    else await db.query(`delete from watchlist_item where ${where}`, [req.user.id, type, tmdbId]);
     return reply.code(204).send();
   });
 }

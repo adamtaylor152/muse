@@ -67,11 +67,12 @@ export function WatchlistShelf() {
 export function WatchlistPage() {
   const list = useWatchlist();
   const { data: sync } = useApi<{ plex: boolean; enabled: boolean }>('/me/watchlist');
+  const trakt = useApi<{ connected: boolean }>(useMe() ? '/me/trakt' : null).data?.connected;
   return (
     <div className="page">
       <h1 className="page-title">Watchlist</h1>
       <p className="muted">
-        {sync?.plex ? 'Kept in step with your Plex watchlist. ' : ''}
+        {sync?.plex || trakt ? `Kept in step with your ${[sync?.plex && 'Plex', trakt && 'Trakt'].filter(Boolean).join(' and ')} watchlist. ` : ''}
         {sync?.enabled ? <>What you add is asked for, with your usual approval and limits (<Link to="/settings">Settings</Link>).</>
           : <>To have what you add asked for, turn it on in <Link to="/settings">Settings</Link>.</>}
       </p>

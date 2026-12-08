@@ -15,8 +15,11 @@ MUSE's shared cloud cache. Every install asks it before TMDB, TVDB, OMDb and the
 - **Install tokens.** On its first call each install does `POST /v1/register` and keeps the token it gets in the `aggregator.token` setting, then sends it as `Authorization: Bearer`. A refused token (401) is dropped and the install registers again. While it has none it asks anonymously.
 - **Limits.** Over a limit the answer is `429` with `Retry-After`, and MUSE goes to the provider itself for a minute. A revoked install gets `403` and MUSE stays off the aggregator for an hour.
 - **Popularity.** Title reads by registered installs are counted once per install per day, stored only as a hash keyed by the day. MUSE shows the result on Discover as "Popular on MUSE this week" (`/api/popular`).
-- Endpoints MUSE uses: `POST /v1/register`, `GET /v1/popular`, `GET /v1/tmdb/*`, `GET /v1/title/:kind/:id`, `GET /v1/img?u=`, plus the change feed under `/v1`.
+- Endpoints MUSE uses: `POST /v1/register`, `GET /v1/popular`, `GET /v1/lists`, `GET /v1/lists/search?q=`, `GET /v1/lists/resolve?url=`, `GET /v1/lists/:id` (sends an `ETag`), `GET /v1/trakt/client`, `POST /v1/trakt/device/code`, `POST /v1/trakt/device/token`, `POST /v1/trakt/token`, `POST /v1/trakt/revoke`, `GET /v1/tmdb/*`, `GET /v1/title/:kind/:id`, `GET /v1/img?u=`, plus the change feed under `/v1`.
 - Client: `aggregator()` in `packages/cache/src/index.ts`, 8 s timeout. When it's away, MUSE falls back to the provider.
+- **Lists** come only from the aggregator: its own charts and copies of public Trakt and TMDB lists. Without it, Home falls back to TMDB's trending and upcoming shelves and the Lists page is empty. Trakt is credited on the Credits page.
+- **Trakt for each person.** Sign-in is Trakt's device code flow, brokered by the aggregator, which holds the Trakt app secret; MUSE never has it. MUSE calls `api.trakt.tv` itself with the app's client ID (from `/v1/trakt/client`) and the user's token. Tokens are sealed in `identity` (provider `trakt`), refreshed through the aggregator when under an hour is left, and a refused refresh asks the user to connect again. The watchlist syncs both ways with each sync (Plex first, then Trakt); a title leaves MUSE when both Plex and Trakt have dropped it. Client: `apps/server/src/trakt.ts`.
+- **List subscriptions** run as the `sync-lists` job every 3 hours (`apps/server/src/lists.ts`).
 - Licence rule: provider data and images are **kept for good, never pruned**, and every upstream call goes through one pacer.
 
 ### Change feed
