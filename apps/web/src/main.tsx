@@ -12,7 +12,7 @@ import { Requests } from './requests.tsx';
 import { Settings } from './settings.tsx';
 import { SeasonPage, WorkPage } from './work.tsx';
 import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
-import { Credits, Shell } from './shell.tsx';
+import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
 
@@ -20,6 +20,9 @@ document.documentElement.dataset.palette = localStorage.getItem('muse.palette') 
 
 const root = createRootRoute({ component: Shell });
 const page = (path: string, component: () => JSX.Element) => createRoute({ getParentRoute: () => root, path, component });
+
+const hub = createRoute({ getParentRoute: () => root, id: 'activity-hub', component: ActivityHub });
+const hubPage = (path: string, component: () => JSX.Element) => createRoute({ getParentRoute: () => hub, path, component });
 
 const routeTree = root.addChildren([
   page('/', Home),
@@ -30,21 +33,23 @@ const routeTree = root.addChildren([
   page('/person/$id', PersonPage),
   page('/work/$id', WorkPage),
   page('/work/$id/season/$season', SeasonPage),
-  page('/attention', Attention),
   page('/requests', Requests),
   page('/watchlist', WatchlistPage),
   page('/lists', ListsPage),
   page('/lists/$id', ListPage),
   page('/calendar', Calendar),
-  page('/downloads', Queue),
-  page('/wanted', Wanted),
-  page('/blocklist', Blocklist),
-  page('/import-files', ImportFiles),
-  page('/activity', Activity),
   page('/history', History),
   page('/stats', StatsPage),
   page('/settings', Settings),
   page('/credits', Credits),
+  hub.addChildren([
+    hubPage('/downloads', Queue),
+    hubPage('/wanted', Wanted),
+    hubPage('/attention', Attention),
+    hubPage('/blocklist', Blocklist),
+    hubPage('/import-files', ImportFiles),
+    hubPage('/activity', Activity),
+  ]),
 ]);
 
 // Hash history keeps deep links working under any subpath without server rewrites.

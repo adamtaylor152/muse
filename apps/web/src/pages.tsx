@@ -12,7 +12,7 @@ import { Watchers, WatchHistory } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
-import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
+import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
 
 const typeLabel = (i: Item) => (i.type === 'tv' ? 'TV show' : i.type === 'movie' ? 'Movie' : i.kind === 'artist' ? 'Artist' : 'Album');
@@ -437,6 +437,22 @@ export function Title() {
   const related = (details?.recommendations?.results.length ? details.recommendations.results : details?.similar?.results ?? [])
     .map((r) => fromTmdb(r, (r.media_type as 'movie' | 'tv' | undefined) ?? type)).slice(0, 20);
 
+  // Reference facts sit in About at the foot of the page. Where to watch leads only while there is nothing here to play.
+  const info = about && showAbout ? about : undefined;
+  const watch = (H: 'h2' | 'h3') => info?.watch && (
+    <section className="watch" aria-label="Where to watch">
+      <H>Where to watch</H>
+      {info.watch.services.length > 0 && (
+        <ul className="providers">
+          {info.watch.services.map((p) => (
+            <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
+          ))}
+        </ul>
+      )}
+      <p className="muted fine">{info.watch.services.length ? 'Included with these services. ' : ''}{info.watch.link && <a href={info.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
+    </section>
+  );
+
   return (
     <article className="title-page">
       <div className="title-bg"><Art item={item} kind="backdrop" /></div>
@@ -446,7 +462,7 @@ export function Title() {
         <div className="title-info">
           <Badge status={status} resolution={resolutionOf(item, lib)} />
           <h1>{item.title}</h1>
-          <Meta item={item} extra={[genres, runtime]} />
+          <Meta item={item} extra={[details && certification(details, region), genres, runtime]} />
           {entry && <Watchers workId={entry.id} movie={type === 'movie'} />}
           {about && about.scores.length > 0 && (
             <ul className="hero-scores" aria-label="Ratings">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
@@ -461,11 +477,12 @@ export function Title() {
           ))}
           <div className="hero-actions">
             {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
-            <PrimaryAction item={item} large />
+            {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
+            {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}
             <WatchlistButton item={item} />
             {about?.trailer && <button className="pill pill-glass pill-lg" onClick={() => setWatching(true)}><Icon.play /> Watch trailer</button>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}><Icon.search /> Choose a release</button>}
-            {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove}>Remove from library</button>}
+            {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove} title="Remove from library">Remove</button>}
           </div>
         </div>
       </div>
@@ -476,36 +493,9 @@ export function Title() {
         </dialog>
       )}
       {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
-      {(() => {
-        const info = about && showAbout ? about : undefined;
-        const watch = info?.watch && (
-          <section className="watch" aria-label="Where to watch">
-            <h2>Where to watch</h2>
-            {info.watch.services.length > 0 && (
-              <ul className="providers">
-                {info.watch.services.map((p) => (
-                  <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
-                ))}
-              </ul>
-            )}
-            <p className="muted fine">{info.watch.services.length ? 'Included with these services. ' : ''}{info.watch.link && <a href={info.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
-          </section>
-        );
-        const links = info && (
-          <section className="title-links" aria-label="Links">
-            <h2>Links</h2>
-            <ul>{info.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
-          </section>
-        );
-        const facts = info && <div className="facts grouped" role="group" aria-label="Details"><dl>{info.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl></div>;
-        // One body grid: the left column reads top to bottom, the right rail holds settings then details.
-        return entry ? <WorkPanel workId={entry.id} lead={watch} tail={<><WatchHistory workId={entry.id} />{links}</>} rail={facts} /> : info && (
-          <div className="title-section">
-            <div className="title-col">{watch}{links}</div>
-            <aside className="copy-side">{facts}</aside>
-          </div>
-        );
-      })()}
+      {entry
+        ? <WorkPanel workId={entry.id} lead={status !== 'available' && watch('h2')} tail={<WatchHistory workId={entry.id} />} />
+        : info?.watch && <div className="title-section"><div className="title-col">{watch('h2')}</div></div>}
       {seasons.length > 0 && (
         <section className="title-section seasons" aria-labelledby="seasons-title">
           <h2 id="seasons-title">Seasons</h2>
@@ -526,6 +516,18 @@ export function Title() {
           {cast.length > 0 && <Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf>}
           {related.length > 0 && <Shelf title="More like this">{related.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         </div>
+      )}
+      {info && (
+        <section className="title-section about" aria-labelledby="about-title">
+          <h2 id="about-title">About</h2>
+          {/* Runtime and age rating are in the header already. */}
+          <dl className="about-facts">{info.facts.filter((f) => f.label !== 'Runtime' && f.label !== 'Age rating').map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
+          {status === 'available' && watch('h3')}
+          <div className="title-links">
+            <h3>Links</h3>
+            <ul>{info.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
+          </div>
+        </section>
       )}
     </article>
   );
