@@ -4,12 +4,12 @@ There are two local demos. Both use their own throwaway database next to your de
 
 | | Preview (design prototype) | Demo from Sonarr/Radarr |
 |---|---|---|
-| What it shows | A small, fully populated library: files at different qualities, seasons, history, requests, things needing attention, searches and downloads in progress | Your real library, imported from copies of `sonarr.db` and `radarr.db` |
+| What it shows | A small, fully populated library: files at different qualities, seasons, history, requests, things needing attention, searches and downloads in progress, and a year of watching by five people | Your real library, imported from copies of `sonarr.db` and `radarr.db` |
 | Database | `muse_preview` | `muse_demo` |
 | Files | `.preview/` in the repo (git-ignored, empty sparse files) | None; read-only, nothing is searched or downloaded |
 | Web | http://localhost:5176 | http://localhost:5174 |
 | API server | 4110 | 4100 (`MUSE_WORKER=off`) |
-| Extra | Fake indexer and download clients on 4180 | None |
+| Extra | Fake indexer, download clients and Plex server on 4180 | None |
 
 Use the preview for design and UI work. It is the one to reach for unless you need the real library.
 
@@ -38,6 +38,7 @@ Things to know:
 - **Server code changes need a `preview-server` restart.** Web changes reload on their own (Vite).
 - Files sit where an import would put them, named by the naming format (e.g. `Oppenheimer (2023) [1080p Blu-ray].mkv`). The release name and its facts (codec, audio, group) are kept in the database, as a real import does.
 - The fakes never touch the internet: releases are made up from the search words, and finished downloads are empty files in `.preview/downloads`. State is in `.preview/fakes.json`.
+- **Watching is made up:** five people with faces (the owner, sam, jordan, riley, alex), about 700 plays over the past year on a stand-in Plex server, titles in the library and some only on Plex, and a year of nightly library snapshots. A few are part-watched (Dune: Part Two by the owner, Oppenheimer by riley, the latest Severance episode by sam), so titles show someone mid-watch. Good pages: Stats (`/#/stats`), History (`/#/history`) and the faces under a title (Dune: Part Two). Nothing shows under Now playing: nothing is streaming.
 - No music in the preview yet.
 
 ## Demo from Sonarr/Radarr
