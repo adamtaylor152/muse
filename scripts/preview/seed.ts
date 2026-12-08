@@ -15,7 +15,7 @@ import { hashPassword } from '../../apps/server/src/auth.ts';
 import { plannedPath } from '../../apps/server/src/acquire.ts';
 import { setConfig } from '../../apps/server/src/config.ts';
 import { enqueue, raise, setSetting } from '../../apps/server/src/jobs.ts';
-import { setAccountToken } from '../../apps/server/src/identity.ts';
+import { savePlexToken, setAccountToken } from '../../apps/server/src/identity.ts';
 import { refreshPlays } from '../../apps/server/src/plays.ts';
 import { librarySnapshot } from '../../apps/server/src/stats.ts';
 import { addToLibrary, saveTmdbRecord, type TmdbType } from '../../apps/server/src/library.ts';
@@ -226,6 +226,7 @@ for (const p of WATCH) {
 }
 await setSetting(db, 'plex.ownerId', '9001');
 await setAccountToken(db, 'preview-owner'); // the owner's plex.tv account, answered by the stand-in (sharing on the People screen)
+await savePlexToken(db, (await db.query<{ id: string }>(`select id from app_user where username = $1`, [owner])).rows[0]!.id, 'preview-owner'); // so Mark watched reaches the stand-in Plex
 const { rows: [plex] } = await db.query<{ id: string }>(`insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', $1) returning id`,
   [{ url: `${FAKES}/plex`, token: 'preview', machineId: 'preview' }]);
 
@@ -266,6 +267,18 @@ const { rows: eps } = await db.query<{ work_id: string; show: string; unit_id: s
    group by w.id, u.id order by w.title, s, e`);
 const shows = [...Map.groupBy(eps, (x) => x.work_id).values()].map((list) => list.map((x): Item => ({
   key: `e${x.unit_id}`, title: x.title ?? `Episode ${x.e}`, minutes: x.minutes ?? 45, workId: x.work_id, unitId: x.unit_id, show: x.show, season: x.s, episode: x.e, since: x.since })));
+// Plex's copy of the library's films and episodes (same keys as the plays), so Mark watched has something to mark on Plex.
+// Their libraries (4 and 2) aren't in the stand-in's section list, so a library sync leaves them alone.
+const onPlex = [...movies, ...shows.flat()];
+await db.query(
+  `insert into media_item (server_id, key, section_key, type, parent_key, title, season, episode, work_id, unit_id, match)
+   select $1, x.key, case when x.unit is null then '4' else '2' end, case when x.unit is null then 'movie' else 'episode' end, case when x.unit is null then null else 's' || x.work end,
+     x.title, x.season, x.episode, x.work, x.unit, 'matched'
+   from jsonb_to_recordset($2::jsonb) as x(key text, title text, season int, episode int, work uuid, unit uuid)`,
+  [plex!.id, JSON.stringify(onPlex.map((it) => ({ key: it.key, title: it.title, season: it.season, episode: it.episode, work: it.workId, unit: it.unitId })))]);
+await db.query(`insert into media_item (server_id, key, section_key, type, title, work_id, match)
+   select distinct on (x.work) $1::uuid, 's' || x.work, '2', 'show', x.show, x.work, 'matched' from jsonb_to_recordset($2::jsonb) as x(work uuid, show text)`,
+  [plex!.id, JSON.stringify(shows.flat().map((it) => ({ work: it.workId, show: it.show })))]);
 // Shows on Plex that MUSE doesn't manage, there all year.
 for (const [show, minutes, seasons] of [['The Office', 22, 4], ['Ted Lasso', 32, 3], ['Bluey', 8, 3]] as const) {
   shows.push(Array.from({ length: seasons * 10 }, (_, i): Item => ({ key: `${show}-${i}`, title: `Episode ${(i % 10) + 1}`, minutes, show, season: Math.floor(i / 10) + 1, episode: (i % 10) + 1, since: 400 })));

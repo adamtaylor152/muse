@@ -1,8 +1,10 @@
 // What people watch: faces on each title, a title's watch history, and the History page with what's playing now.
 import { Link } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
-import { ago, api, useApi } from './api.ts';
+import { ago, announce, api, useApi } from './api.ts';
+import { useMe } from './auth.tsx';
 import { img } from './data.ts';
+import { toast } from './library.ts';
 
 /** Plex avatars through MUSE's image cache (plex.tv isn't asked again, and the browser never calls it). */
 export const avatarSrc = (url: string) => (url.startsWith('https://plex.tv/') ? img(url) : url);
@@ -33,17 +35,34 @@ export function Face({ name, avatar, size = 32 }: { name: string; avatar: string
     : <span className="avatar" style={style} aria-hidden="true">{name.slice(0, 1).toUpperCase()}</span>;
 }
 
-/** Everyone who watched this title, as a row of faces. */
-export function Watchers({ workId }: { workId: string }) {
-  const { data } = useApi<Watcher[]>(`/works/${workId}/watchers`);
-  if (!data?.length) return null;
+/** Mark a movie, a season or one episode watched (or not) for yourself, here and on Plex. Says what happened, and everything showing who watched what reloads. */
+export async function markWatched(workId: string, body: { watched: boolean; season?: number; unitId?: string }) {
+  try {
+    const r = await api<{ marked: number; onPlex: boolean; note?: string }>(`/works/${workId}/watched`, { method: 'PUT', json: body });
+    toast(r.note ?? `Marked ${body.watched ? 'watched' : 'unwatched'}, here and on Plex.`);
+    announce('watched');
+  } catch (e) {
+    toast((e as Error).message);
+  }
+}
+
+/** Everyone who watched this title, as a row of faces. `movie`: also a button to mark it watched yourself. */
+export function Watchers({ workId, movie = false }: { workId: string; movie?: boolean }) {
+  const me = useMe();
+  const { data } = useApi<Watcher[]>(`/works/${workId}/watchers`, ['watched']);
+  const seen = Boolean(data?.some((w) => w.userId === me?.id && w.finished > 0));
+  const mark = movie && me && <button className="pill pill-glass watched-btn" aria-pressed={seen} onClick={() => markWatched(workId, { watched: !seen })}>{seen ? 'Watched ✓' : 'Mark watched'}</button>;
+  if (!data?.length) return mark || null;
   const shown = data.slice(0, 8);
   const label = (w: Watcher) => `${w.name}: ${w.finished ? 'watched' : 'started'}${w.plays > 1 ? ` ${w.plays} times` : ''}, ${ago(w.lastAt)}`;
   return (
-    <ul className="watchers" aria-label={`Watched by ${data.map((w) => w.name).join(', ')}`}>
-      {shown.map((w) => <li key={w.account} title={label(w)}><Face name={w.name} avatar={w.avatar} />{!w.finished && <span className="watcher-part" aria-hidden="true" />}</li>)}
-      {data.length > shown.length && <li className="watchers-more">+{data.length - shown.length}</li>}
-    </ul>
+    <div className="watchers-row">
+      <ul className="watchers" aria-label={`Watched by ${data.map((w) => w.name).join(', ')}`}>
+        {shown.map((w) => <li key={w.account} title={label(w)}><Face name={w.name} avatar={w.avatar} />{!w.finished && <span className="watcher-part" aria-hidden="true" />}</li>)}
+        {data.length > shown.length && <li className="watchers-more">+{data.length - shown.length}</li>}
+      </ul>
+      {mark}
+    </div>
   );
 }
 

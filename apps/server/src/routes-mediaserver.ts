@@ -14,7 +14,7 @@ import { pokeActivity } from './plays.ts';
 
 /** "MUSE sees /mnt/media/movies, the media server sees /data/movies." */
 export type FolderMapping = { from: string; to: string };
-type ServerRow = {
+export type ServerRow = {
   id: string; kind: 'plex' | 'jellyfin' | 'emby'; name: string;
   settings: { url: string; token?: string; apiKey?: string; username?: string; password?: string; machineId?: string; connections?: string[]; folders?: FolderMapping[] };
 };
