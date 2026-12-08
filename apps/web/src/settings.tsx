@@ -653,6 +653,8 @@ const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can a
 type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plexId: string | null; jellyfinId: string | null; sso: boolean; password: boolean; requests: number };
 type Account = { id: string; name: string; thumb: string | null };
 type Accounts = { plex: Account[] | null; jellyfin: Account[] | null; jellyfinKind: 'jellyfin' | 'emby' | null };
+type PlexShareRow = { userId: string | null; plexId: string | null; username: string; email: string | null; pending: boolean; libraries: string[] };
+type Sharing = { available: false } | { available: true; server: string; libraries: { key: string; title: string; type: string }[]; shares: PlexShareRow[] };
 
 /** Shrinks a picked image to a 160px square (centre crop), small enough to keep with the account. */
 function squareImage(file: File): Promise<string> {
@@ -674,6 +676,7 @@ function squareImage(file: File): Promise<string> {
 function People() {
   const { data, reload } = useApi<UserRow[]>('/users');
   const { data: accounts } = useApi<Accounts>('/users/accounts');
+  const { data: sharing, reload: reloadSharing } = useApi<Sharing>('/plex/sharing');
   const me = useMe();
   const [adding, setAdding] = useState(false);
   const patch = async (u: UserRow, body: object) => {
@@ -700,14 +703,25 @@ function People() {
           onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
       )}
       <ul className="members">
-        {data?.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={reload} />)}
+        {data?.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={() => { reload(); reloadSharing(); }}
+          sharing={sharing?.available ? sharing : undefined} />)}
       </ul>
-      <Invites />
+      <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
     </Panel>
   );
 }
 
-function Person({ u, you, people, accounts, jfName, patch, reload }: { u: UserRow; you: boolean; people: UserRow[]; accounts?: Accounts; jfName: string; patch: (b: object) => Promise<void>; reload: () => void }) {
+function Person({ u, you, people, accounts, jfName, patch, reload, sharing }: { u: UserRow; you: boolean; people: UserRow[]; accounts?: Accounts; jfName: string; patch: (b: object) => Promise<void>; reload: () => void; sharing?: Extract<Sharing, { available: true }> }) {
+  const share = sharing?.shares.find((s) => s.userId === u.id);
+  const setLibraries = async (libraries: string[]) => {
+    try { await api(`/users/${u.id}/plex-libraries`, { method: 'PUT', json: { libraries } }); } catch (e) { toast((e as Error).message); }
+    reload();
+  };
+  const remove = async () => {
+    if (!share) return del(`/users/${u.id}`, u.username, reload);
+    if (!confirm(`Remove ${u.username}? They’ll also lose access to ${sharing!.server} on Plex.`)) return;
+    try { await api(`/users/${u.id}?plex=unshare`, { method: 'DELETE' }); reload(); } catch (e) { toast((e as Error).message); }
+  };
   const signIns = [u.plexId && 'Plex', u.jellyfinId && jfName, u.sso && 'Single sign-on', u.password && 'Password'].filter(Boolean).join(', ') || 'No way to sign in yet';
   const link = (key: 'plexId' | 'jellyfinId', list: Account[], label: string) => {
     const owner = (id: string) => people.find((p) => p[key] === id && p.id !== u.id);
@@ -741,7 +755,7 @@ function Person({ u, you, people, accounts, jfName, patch, reload }: { u: UserRo
         <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
         {u.avatar && <button className="link-btn small" onClick={() => patch({ avatar: null })}>Remove picture</button>}
       </div>
-      {!you && <button className="pill pill-glass member-remove" onClick={() => del(`/users/${u.id}`, u.username, reload)}>Remove</button>}
+      {!you && <button className="pill pill-glass member-remove" onClick={remove}>Remove</button>}
 
       <section className="member-section">
         <h4>Linked accounts</h4>
@@ -752,6 +766,24 @@ function Person({ u, you, people, accounts, jfName, patch, reload }: { u: UserRo
           </div>
         ) : <small className="muted">Connect Plex, Jellyfin or Emby under Plex and Jellyfin to link accounts.</small>}
       </section>
+
+      {sharing && !you && (
+        <section className="member-section">
+          <h4>Plex libraries</h4>
+          <div className="member-roles">
+            {sharing.libraries.map((l) => (
+              <label key={l.key} className="switch small"><input type="checkbox" checked={!!share?.libraries.includes(l.key)} disabled={!share && !u.plexId && !u.email}
+                onChange={(e) => setLibraries(e.target.checked ? [...(share?.libraries ?? []), l.key] : (share?.libraries ?? []).filter((k) => k !== l.key))} /> <span>{l.title}</span></label>
+            ))}
+          </div>
+          <small className="muted">
+            {share?.pending ? `Invited to ${sharing.server}; they haven’t accepted on Plex yet.`
+              : share ? `Can see these on ${sharing.server}.`
+              : u.plexId || u.email ? `${sharing.server} isn’t shared with them. Tick a library to share it.`
+              : 'Link their Plex account or add their email to share your Plex server with them.'}
+          </small>
+        </section>
+      )}
 
       <section className="member-section">
         <h4>What they can do</h4>
@@ -784,7 +816,7 @@ function Person({ u, you, people, accounts, jfName, patch, reload }: { u: UserRo
 }
 
 type InviteRow = { id: string; email: string | null; note: string | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
-function Invites() {
+function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: true }>; onDone: () => void }) {
   const { data, reload } = useApi<InviteRow[]>('/invites');
   const [link, setLink] = useState<string>();
   const [making, setMaking] = useState(false);
@@ -807,10 +839,13 @@ function Invites() {
       )}
       {link && <p className="callout">Send this link to the person you’re inviting. It works once and is shown only now. <code className="copy" onClick={() => { void navigator.clipboard?.writeText(link); toast('Copied.'); }}>{link}</code></p>}
       {making ? (
-        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }, { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' }]}
+        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: sharing ? 'Optional, unless you share Plex libraries below: Plex sends its invite there.' : 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }, { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
+          ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? [])]}
           onSubmit={async (v) => {
             const send = v.send === 'true';
-            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}) } });
+            const plexLibraries = Object.keys(v).filter((k) => k.startsWith('plex:') && v[k] === 'true').map((k) => k.slice(5));
+            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
+            if (plexLibraries.length) onDone();
             if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
             else toast(`Invite emailed to ${v.email}.`);
             setMaking(false);
