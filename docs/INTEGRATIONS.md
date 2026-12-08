@@ -70,7 +70,7 @@ Each takes `{ url, apiKey? / username? / password?, ... }` and a `category`. Whe
 
 | Server | What MUSE does |
 |---|---|
-| Plex | Sign-in with a Plex account (PIN flow; the owner becomes admin; people they share with, friends and Plex Home, can sign in; anyone else needs an invite link). Link a Plex account to an existing MUSE account. Import shared users (plex.tv `/api/v2/friends` JSON and `/api/home/users`, which only returns XML). Reads libraries and watched state. Watchlists are kept in step both ways for each person who signed in with or linked Plex (discover.provider.plex.tv: `library/sections/watchlist/all`, `library/metadata/matches` to find a title's Plex key from its TMDB ID, `actions/addToWatchlist` and `actions/removeFromWatchlist`), every 30 minutes, after a Plex sign-in and straight away when someone adds or removes in MUSE. Titles without a TMDB ID stay on Plex only. "Play on Plex" links. Inbound webhook. |
+| Plex | Sign-in with a Plex account (PIN flow; the owner becomes admin; people they share with, friends and Plex Home, can sign in; anyone else needs an invite link). Link a Plex account to an existing MUSE account. Import shared users (plex.tv `/api/v2/friends` JSON and `/api/home/users`, which only returns XML). Reads libraries and watched state. Watchlists are kept in step both ways for each person who signed in with or linked Plex (discover.provider.plex.tv: `library/sections/watchlist/all`, `library/metadata/matches` to find a title's Plex key from its TMDB ID, `actions/addToWatchlist` and `actions/removeFromWatchlist`), every 30 minutes, after a Plex sign-in and straight away when someone adds or removes in MUSE. Titles without a TMDB ID stay on Plex only. "Play on Plex" links. Inbound webhook. Sharing the owner's server from the People screen and invites (plex.tv's undocumented `/api/servers/{machineId}` for library IDs, and `/api/servers/{machineId}/shared_servers` to list, share by Plex account or email, change libraries and unshare; friendships are never touched). |
 | Jellyfin | Sign-in with a Jellyfin account. Reads libraries and watched state. Play links. Inbound webhook from jellyfin-plugin-webhook ("Generic" template). |
 | Emby | Same as Jellyfin; it takes `X-Emby-Authorization` and `X-Emby-Token`. |
 
@@ -143,5 +143,6 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |
 | `COOKIE_SECURE` | `true` marks the session cookie Secure |
 | `MUSE_SECRET_KEY` | Key for encrypting stored tokens, keys and passwords (otherwise a key file is made) |
+| `MUSE_PLEX_TV_URL` | Demo only: send plex.tv calls to a stand-in (docs/DEMO.md) |
 | `MUSE_CONFIG_DIR` | Where that key file lives (default `~/.config/muse`); keep it with your backups, separately from the database |
 | `MUSE_DEV_USERNAME`, `MUSE_DEV_PASSWORD` | Sign-in the local preview creates (see [DEMO.md](DEMO.md)) |

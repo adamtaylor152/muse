@@ -7,6 +7,7 @@ import { sendMail, type MailOptions } from '@muse/notify';
 import { getSetting, setSetting } from './jobs.ts';
 import { accountToken, plexClientId as installClientId, savePlexToken, setAccountToken } from './identity.ts';
 import { connect } from './routes-mediaserver.ts';
+import { setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -243,21 +244,34 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     `select i.id, i.email, i.note, i.roles, i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
        from invite i left join app_user u on u.id = i.used_by order by i.created_at desc`,
   )).rows);
-  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; send?: boolean; baseUrl?: string } }>('/api/invites', {
+  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; send?: boolean; baseUrl?: string; plexLibraries?: string[] } }>('/api/invites', {
     schema: { body: { type: 'object', additionalProperties: false, properties: {
       email: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 200 }, roles: { type: 'array', items: { type: 'string' } }, days: { type: 'integer', minimum: 1, maximum: 90 },
       send: { type: 'boolean' }, baseUrl: { type: 'string', maxLength: 500, pattern: '^https?://' },
+      plexLibraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 20 } },
     } } },
   }, async (req, reply) => {
     // Emailing it goes through an email channel set up under Notifications.
     const mailer = req.body.send ? (await db.query<{ config: MailConfig }>(`select config from notification_channel where kind = 'email' and enabled and user_id is null order by name limit 1`)).rows[0]?.config : undefined;
     if (req.body.send && !req.body.email) return reply.code(400).send({ error: 'Add their email address to send the invite.' });
     if (req.body.send && !mailer) return reply.code(400).send({ error: 'Set up an email channel under Notifications first, so MUSE can send email.' });
+    const plexLibraries = [...new Set(req.body.plexLibraries ?? [])];
+    if (plexLibraries.length && !req.body.email) return reply.code(400).send({ error: 'Add their email address: Plex sends its invite there.' });
     const token = randomBytes(24).toString('base64url');
     const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
       `insert into invite (token_hash, email, note, roles, created_by, expires_at) values ($1, $2, $3, $4, $5, now() + make_interval(days => $6)) returning id, expires_at as "expiresAt"`,
       [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], req.user?.id ?? null, req.body.days ?? 7],
     );
+    // Plex access with the invite: plex.tv emails them its own invite to the server, for these libraries.
+    if (plexLibraries.length) {
+      try {
+        await setPlexLibraries(db, fx, { plexId: null, email: req.body.email! }, plexLibraries);
+      } catch (e) {
+        await db.query(`delete from invite where id = $1`, [inv!.id]);
+        if (e instanceof SharingError) return reply.code(e.code).send({ error: e.message });
+        throw e;
+      }
+    }
     if (mailer) {
       const base = ((await getSetting<string>(db, 'publicUrl')) || req.body.baseUrl || '').replace(/\/+$/, '').replace(/#.*$/, '');
       const link = `${base}/#/invite/${token}`;
@@ -496,8 +510,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
       throw e;
     }
   });
-  app.delete<{ Params: { id: string } }>('/api/users/:id', async (req, reply) => {
+  /** `?plex=unshare` also takes away their access to the owner's Plex server; if Plex says no, the account stays too. */
+  app.delete<{ Params: { id: string }; Querystring: { plex?: 'unshare' } }>('/api/users/:id', async (req, reply) => {
     if (req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t delete your own account' });
+    if (req.query.plex === 'unshare') {
+      const { rows: [u] } = await db.query<{ plexId: string | null; email: string | null }>(`select plex_id as "plexId", email from app_user where id = $1`, [req.params.id]);
+      if (!u) return reply.code(404).send({ error: 'User not found' });
+      try {
+        await unsharePlex(db, fx, u);
+      } catch (e) {
+        if (e instanceof SharingError) return reply.code(e.code).send({ error: e.message });
+        throw e;
+      }
+    }
     const r = await db.query(`delete from app_user where id = $1`, [req.params.id]);
     return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'User not found' });
   });
