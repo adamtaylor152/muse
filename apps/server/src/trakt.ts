@@ -1,4 +1,4 @@
-// Trakt for each person: signing in (Trakt's device code, through the MUSE aggregator, which holds our app's secret), their
+// Trakt for each person: signing in (Trakt's device code, through the MUSE aggregator, which holds our Trakt app), their
 // own lists, watchlist and recommendations read straight from Trakt with their token, and their watchlist kept in step.
 import type { Aggregator } from '@muse/cache';
 import { cachedJson } from '@muse/cache';
