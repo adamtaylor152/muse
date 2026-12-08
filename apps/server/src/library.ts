@@ -101,14 +101,14 @@ export async function listLibrary(db: Db): Promise<LibraryEntry[]> {
 }
 
 export type LibraryQuery = {
-  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted'; decade?: number; monitored?: boolean;
+  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted'; decade?: number; genre?: string; monitored?: boolean;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
 };
 
 const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 'size' } as const;
 const AVAILABLE = `(files > 0 and coalesce(total, 0) = coalesce(have, 0))`;
 
-/** One page of a library tab, filtered and sorted in Postgres, with the total and the decades present. */
+/** One page of a library tab, filtered and sorted in Postgres, with the total and the decades and genres present. */
 export async function libraryPage(db: Db, q: LibraryQuery) {
   const kinds = q.type === 'music' ? ['artist'] : [q.type === 'movie' ? 'movie' : 'series'];
   const args: unknown[] = [kinds];
@@ -117,6 +117,7 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
   const text = q.q?.trim();
   if (text) where.push(`strpos(lower(w.title), lower(${arg(text)})) > 0`);
   if (q.decade) where.push(`w.year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
+  if (q.genre) where.push(`w.genres @> array[${arg(q.genre)}::text]`); // @>, not = any: only @> uses the GIN index
   if (q.monitored !== undefined) where.push(`w.monitored = ${arg(q.monitored)}`);
   const sort = q.sort ?? 'added';
   const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
@@ -140,8 +141,11 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
   const { rows: d } = await db.query<{ decade: number }>(
     `select distinct (year / 10 * 10)::int as decade from work where added_at is not null and status = 'active' and kind = any ($1) and year is not null order by 1 desc`, [kinds],
   );
+  const { rows: g } = await db.query<{ genre: string }>(
+    `select distinct unnest(genres) as genre from work where added_at is not null and status = 'active' and kind = any ($1) order by 1`, [kinds],
+  );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
-  return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade) };
+  return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre) };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
