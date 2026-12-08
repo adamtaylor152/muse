@@ -14,6 +14,7 @@ import { loadAttributePack } from './changes.ts';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
+import { PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
 // Set TZ in containers, e.g. TZ=America/Chicago.
@@ -32,7 +33,8 @@ await loadAttributePack(db);
 const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
 if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb ?? process.env.TMDB_API_KEY;
-const tmdb = key ? new Tmdb({ apiKey: key }) : undefined;
+// The licensed keys ask us not to hammer the APIs: direct TMDB calls (bulk refreshes included) are paced.
+const tmdb = key ? new Tmdb({ apiKey: key, fetch: throttle(fetch, PROVIDER_RATES) }) : undefined;
 // MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
 const agg = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
 const app = buildApp({ db, tmdb, aggregator: agg === 'off' ? undefined : agg, aggregatorToken: process.env.MUSE_AGGREGATOR_TOKEN });

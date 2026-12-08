@@ -7,7 +7,7 @@ import { after, before, test } from 'node:test';
 import { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { pruneApiCache, ttlFor } from '@muse/cache';
+import { pruneApiCache, throttle, ttlFor } from '@muse/cache';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -101,4 +101,19 @@ test('images are downloaded once and served from disk; missing ones are remember
   assert.equal((await img('not a url')).statusCode, 400);
   assert.equal(asked.length, 2);
   await app.close();
+});
+
+test('provider calls are paced per host, so a burst never hammers one API', async () => {
+  const at: Record<string, number[]> = {};
+  const start = Date.now();
+  const f = throttle((async (u: string) => {
+    const host = new URL(u).hostname;
+    (at[host] ??= []).push(Date.now() - start);
+    return new Response('{}');
+  }) as typeof fetch, { 'slow.example': 20 }, 1000);
+  await Promise.all([...Array(4)].map((_, i) => f(`https://slow.example/${i}`)).concat([f('https://fast.example/x')]));
+  const slow = at['slow.example']!;
+  assert.equal(slow.length, 4);
+  for (let i = 1; i < slow.length; i++) assert.ok(slow[i]! - slow[i - 1]! >= 45, `spaced ~50ms apart: ${slow}`);
+  assert.ok(at['fast.example']![0]! < 30, 'another host isn’t held up');
 });

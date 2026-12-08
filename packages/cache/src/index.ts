@@ -134,3 +134,30 @@ export function aggregator(base: string, opts: { token?: string; fetch?: typeof 
     }) as typeof fetch,
   };
 }
+
+/**
+ * Paces requests per host, at most `perSecond[host]` (else `fallback`) a second, queueing the rest: the providers'
+ * licences ask us not to hammer their APIs. Shared by everything that uses the returned fetch in this process.
+ */
+export function throttle(f: typeof fetch, perSecond: Record<string, number>, fallback = 10): typeof fetch {
+  const next = new Map<string, number>();
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+    const gap = 1000 / (perSecond[host] ?? fallback);
+    const now = Date.now();
+    const at = Math.max(now, next.get(host) ?? 0);
+    next.set(host, at + gap);
+    if (at > now) await new Promise((r) => setTimeout(r, at - now));
+    return f(input, init);
+  }) as typeof fetch;
+}
+
+/** How fast MUSE and the aggregator may call each provider (requests a second). Well under each one's published limit. */
+export const PROVIDER_RATES: Record<string, number> = {
+  'api.themoviedb.org': 10,
+  'image.tmdb.org': 20,
+  'www.omdbapi.com': 2,
+  'api4.thetvdb.com': 5,
+  'artworks.thetvdb.com': 10,
+  'coverartarchive.org': 5,
+};
