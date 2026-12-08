@@ -47,7 +47,7 @@ export function Watchers({ workId }: { workId: string }) {
   );
 }
 
-function PlayRow({ p, withTitle }: { p: Play; withTitle: boolean }) {
+function PlayRow({ p }: { p: Play }) {
   const name = p.username ?? p.accountName ?? 'Someone';
   const pct = p.durationMs ? Math.min(100, Math.round((p.positionMs / p.durationMs) * 100)) : null;
   return (
@@ -55,8 +55,7 @@ function PlayRow({ p, withTitle }: { p: Play; withTitle: boolean }) {
       <Face name={name} avatar={p.avatar ?? p.accountThumb} size={36} />
       <div className="row-main">
         <span className="row-title">
-          {name}{withTitle && <> · {p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{episodeLabel(p)}</Link> : episodeLabel(p)}</>}
-          {!withTitle && p.showTitle && <> · S{p.season} E{p.episode} · {p.title}</>}
+          {name} · {p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{episodeLabel(p)}</Link> : episodeLabel(p)}
         </span>
         <small className="muted row-sub">
           {p.complete ? 'Finished' : pct !== null ? `Stopped at ${pct}%` : 'Watched'}
@@ -71,14 +70,50 @@ function PlayRow({ p, withTitle }: { p: Play; withTitle: boolean }) {
   );
 }
 
+/** One play on a title's page: what was watched leads (the episode, or the person for a movie), then who, where and how. */
+function TitlePlay({ p }: { p: Play }) {
+  const name = p.username ?? p.accountName ?? 'Someone';
+  const pct = !p.complete && p.durationMs ? Math.min(100, Math.round((p.positionMs / p.durationMs) * 100)) : null;
+  const sub = [
+    p.showTitle && name,
+    p.player?.title,
+    p.decision && (DECISION[p.decision] ?? p.decision),
+    p.source === 'live' && p.watchedMs > 0 && duration(p.watchedMs),
+    p.source === 'plex_history' && 'From Plex history',
+  ].filter(Boolean).join(' · ');
+  return (
+    <li className="title-play">
+      <Face name={name} avatar={p.avatar ?? p.accountThumb} size={30} />
+      <div className="row-main">
+        <span className="row-title">
+          {p.showTitle ? <><span className="ep-code">S{p.season} E{p.episode}</span>{p.title}</> : name}
+        </span>
+        {sub && <small className="muted row-sub">{sub}</small>}
+      </div>
+      <div className="title-play-end">
+        <time className="muted" dateTime={p.startedAt} title={new Date(p.startedAt).toLocaleString()}>{ago(p.startedAt)}</time>
+        {pct !== null && <span className="play-pct" role="img" aria-label={`Stopped at ${pct}%`}><span className="progress"><span style={{ width: `${pct}%` }} /></span>{pct}%</span>}
+      </div>
+    </li>
+  );
+}
+
+const SHOWN = 5;
 /** The plays of one title, on its page. */
 export function WatchHistory({ workId }: { workId: string }) {
   const { data } = useApi<Play[]>(`/history?workId=${workId}&limit=20`);
+  const [all, setAll] = useState(false);
   if (!data?.length) return null;
+  const people = new Set(data.map((p) => p.account)).size;
+  // ponytail: counts what the last 20 plays hold; a server-side total if anyone needs the true count.
+  const summary = `${data.length}${data.length === 20 ? '+' : ''} play${data.length > 1 ? 's' : ''}${people > 1 ? ` by ${people} people` : ''}`;
   return (
-    <section aria-labelledby="watch-history">
-      <h2 id="watch-history">Watch history</h2>
-      <ol className="grouped plays">{data.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} withTitle={false} />)}</ol>
+    <section className="watch-history" aria-labelledby="watch-history">
+      <div className="section-head">
+        <h2 id="watch-history">Watch history <small className="muted">{summary}</small></h2>
+        {data.length > SHOWN && <button className="link-btn" aria-expanded={all} onClick={() => setAll(!all)}>{all ? 'Show less' : 'Show more'}</button>}
+      </div>
+      <ol className="grouped">{(all ? data : data.slice(0, SHOWN)).map((p) => <TitlePlay key={`${p.serverId}:${p.id}`} p={p} />)}</ol>
     </section>
   );
 }
@@ -147,7 +182,7 @@ export function History() {
       )}
       {error && <p className="empty">{error}</p>}
       {plays && !plays.length && <p className="empty">Nothing watched yet. Plays show up here as people watch on your Plex servers; you can also bring in Plex’s own history from Settings, Plex and Jellyfin.</p>}
-      {plays && plays.length > 0 && <ol className="grouped plays">{plays.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} withTitle />)}</ol>}
+      {plays && plays.length > 0 && <ol className="grouped plays">{plays.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} />)}</ol>}
       {more && <div className="toolbar"><button className="pill pill-glass" onClick={() => void load(plays?.at(-1)?.startedAt)}>Show more</button></div>}
     </div>
   );
