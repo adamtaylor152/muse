@@ -6,8 +6,8 @@ import { absolute, ago, api, bytes, useApi } from './api.ts';
 import { useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { Identify } from './work.tsx';
+import { tmdbImg } from './data.ts';
 
-const IMG = 'https://image.tmdb.org/t/p';
 
 // ---------- Activity ----------
 type ActivityRow = { id: string; at: string; kind: string; workId: string | null; title: string | null; message: string; data: { top?: { title: string; verdict?: string; accepted?: boolean }[] } | null; undoable: boolean };
@@ -284,7 +284,7 @@ export function Calendar() {
             <span className="day-date">{new Date(`${d}T12:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: d.endsWith('-01') || d === days[0] ? 'short' : undefined })}</span>
             {(byDay.get(d) ?? []).map((r) => (
               <Link key={r.id} to="/work/$id" params={{ id: r.workId }} className={`cal-item${r.hasFile ? ' have' : r.monitored ? '' : ' unmonitored'}`}>
-                {r.posterPath && <img src={`${IMG}/w92${r.posterPath}`} alt="" loading="lazy" />}
+                {r.posterPath && <img src={tmdbImg('w92', r.posterPath)} alt="" loading="lazy" />}
                 <span>
                   <strong>{r.seriesTitle}</strong>
                   <small>{r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release'}</small>

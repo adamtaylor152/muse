@@ -43,7 +43,10 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
          limit $1`, [n]);
       for (const r of rows) await enqueue(db, 'search-work', { workId: r.id }, { dedupeKey: `search-work:${r.id}`, priority: -5 });
     },
-    'prune-jobs': async () => { await pruneJobs(db); },
+    'prune-jobs': async () => {
+      await pruneJobs(db);
+      await db.query(`delete from api_cache where fetched_at < now() - interval '30 days'`); // well past any TTL
+    },
     // RSS: new releases on any indexer that look like a monitored title trigger a search for that title.
     'rss-sync': async () => {
       // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed.

@@ -4,8 +4,8 @@ import { useState } from 'react';
 import { ago, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
+import { tmdbImg } from './data.ts';
 
-const IMG = 'https://image.tmdb.org/t/p';
 
 type RequestRow = { id: string; status: 'pending' | 'approved' | 'declined' | 'available'; seasons: number[]; is4k: boolean; note: string | null; createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null; username: string | null; decidedBy: string | null };
 const REQ_LABEL = { pending: 'Waiting for approval', approved: 'Approved, downloading', declined: 'Declined', available: 'Ready to watch' };
@@ -47,7 +47,7 @@ export function Requests() {
             <ul className="rows">
               {data.map((r) => (
                 <li key={r.id} className="row">
-                  {r.posterPath ? <img className="row-poster" src={`${IMG}/w154${r.posterPath}`} alt="" loading="lazy" /> : <span className="row-poster" />}
+                  {r.posterPath ? <img className="row-poster" src={tmdbImg('w154', r.posterPath)} alt="" loading="lazy" /> : <span className="row-poster" />}
                   <div className="row-main">
                     <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
                     <small className="muted row-sub">

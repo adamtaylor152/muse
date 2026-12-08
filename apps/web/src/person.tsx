@@ -1,7 +1,7 @@
 // A person's page: who they are, what they're known for, which of their titles are in the library, and everything else.
 import { useParams } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
-import { tmdb, useCatalog, type Item } from './data.ts';
+import { tmdb, tmdbImg, useCatalog, type Item } from './data.ts';
 import { personTitles, type Person } from './credits.ts';
 import { statusOf, useLibrary } from './library.ts';
 import { PosterCard, Shelf } from './ui.tsx';
@@ -38,7 +38,7 @@ export function PersonPage() {
       <header className="person-head">
         <div className="person-photo">
           {person.profile_path
-            ? <img src={`https://image.tmdb.org/t/p/h632${person.profile_path}`} alt="" />
+            ? <img src={tmdbImg('h632', person.profile_path)} alt="" />
             : <div className="person-initials" aria-hidden="true">{person.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join('')}</div>}
         </div>
         <div className="person-info">

@@ -3,12 +3,11 @@ import { useEffect, useRef, useState } from 'react';
 import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item, type Status } from './data.ts';
+import { allItems, fromTmdb, STATUS_LABEL, tmdb, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
 import { entryOf, entryToItem, remember, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, WorkPanel } from './work.tsx';
 
-const IMG = 'https://image.tmdb.org/t/p';
 
 const typeLabel = (i: Item) => (i.type === 'tv' ? 'TV show' : i.type === 'movie' ? 'Movie' : i.kind === 'artist' ? 'Artist' : 'Album');
 
@@ -45,7 +44,7 @@ export function Home() {
   const library = (recent ?? []).map(entryToItem);
   const upNext = (calendar ?? []).filter((r) => !r.hasFile).slice(0, 10);
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));
-  const asItem = (title: string, workId: string, backdrop: string | null): Item => ({ id: workId, workId, type: 'tv', title, overview: '', status: 'wanted', backdrop: backdrop ? `${IMG}/w780${backdrop}` : undefined });
+  const asItem = (title: string, workId: string, backdrop: string | null): Item => ({ id: workId, workId, type: 'tv', title, overview: '', status: 'wanted', backdrop: backdrop ? tmdbImg('w780', backdrop) : undefined });
 
   return (
     <>
@@ -317,7 +316,7 @@ function PersonCard({ person: p }: { person: CastMember }) {
     <Link to="/person/$id" params={{ id: String(p.id) }} className="card person-card">
       <div className="card-frame">
         {p.profile_path
-          ? <img className="art" src={`https://image.tmdb.org/t/p/w185${p.profile_path}`} alt="" loading="lazy" decoding="async" />
+          ? <img className="art" src={tmdbImg('w185', p.profile_path)} alt="" loading="lazy" decoding="async" />
           : <div className="art person-initials" aria-hidden="true">{p.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join('')}</div>}
       </div>
       <span className="card-title">{p.name}</span>

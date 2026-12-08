@@ -12,12 +12,13 @@ import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
+import { cachedImage, cachedJson, imageDir } from './cache.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
 pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 
-export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch }) {
+export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir() }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
@@ -105,8 +106,20 @@ export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: T
   app.get<{ Params: { '*': string }; Querystring: Record<string, string> }>('/api/tmdb/*', async (req, reply) => {
     const path = req.params['*'];
     if (!/^[a-z0-9_/-]+$/i.test(path) || path.includes('..')) return reply.code(400).send({ error: 'Bad path' });
-    return needTmdb().get(`/${path}`, req.query);
+    const t = needTmdb();
+    return cachedJson(db, `/${path}`, req.query, () => t.get(`/${path}`, req.query));
   });
+
+  // Posters, backdrops and photos: downloaded once, then served from disk. Provider image URLs never change content.
+  app.get<{ Querystring: { u: string } }>(
+    '/api/img',
+    { schema: { querystring: { type: 'object', required: ['u'], properties: { u: { type: 'string', maxLength: 500 } } } } },
+    async (req, reply) => {
+      const img = await cachedImage(images, req.query.u, fetchImpl ?? fetch);
+      if (img.status !== 200) return reply.code(img.status).header('cache-control', img.status === 404 ? 'public, max-age=86400' : 'no-store').send();
+      return reply.type(img.type).header('cache-control', 'public, max-age=31536000, immutable').send(img.body);
+    },
+  );
 
   return app;
 }

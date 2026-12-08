@@ -1,6 +1,6 @@
 // Client-side view of the MUSE server's library, shared by every component.
 import { useSyncExternalStore } from 'react';
-import type { Item, Status } from './data.ts';
+import { img, tmdbImg, type Item, type Status } from './data.ts';
 import { api, onLive } from './api.ts';
 
 /** Slim library entry from /library/index: enough for status badges, quick search and posters. */
@@ -147,7 +147,6 @@ export async function removeFromLibrary(item: Item): Promise<void> {
   set({ entries });
 }
 
-const IMG = 'https://image.tmdb.org/t/p';
 export const reloadLibrary = load;
 /** TVDB serves full-size art (680px, ~100KB) at the plain URL and a 340px thumbnail with _t, plenty for a poster card. */
 const tvdbThumb = (url: string) => url.replace(/^(https:\/\/artworks\.thetvdb\.com\/banners\/.+?)(\.(?:jpe?g|png))$/i, '$1_t$2');
@@ -160,8 +159,8 @@ export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
   title: e.title,
   year: e.year ?? undefined,
   overview: e.overview ?? '',
-  poster: e.posterPath ? (e.posterPath.startsWith('http') ? tvdbThumb(e.posterPath) : `${IMG}/w500${e.posterPath}`) : undefined,
-  backdrop: e.backdropPath ? `${IMG}/w1280${e.backdropPath}` : undefined,
+  poster: e.posterPath ? (e.posterPath.startsWith('http') ? img(tvdbThumb(e.posterPath)) : tmdbImg('w500', e.posterPath)) : undefined,
+  backdrop: e.backdropPath ? tmdbImg('w1280', e.backdropPath) : undefined,
   status: e.status,
 });
 

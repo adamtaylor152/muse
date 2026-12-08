@@ -5,7 +5,7 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import type React from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { hue } from './data.ts';
+import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
 
@@ -30,7 +30,7 @@ export function WorkPage() {
   return (
     <article className="page">
       <div className="work-head">
-        {e.posterPath ? <img className={e.type === 'music' ? 'work-cover square' : 'work-cover'} src={e.posterPath.startsWith('http') ? e.posterPath : `https://image.tmdb.org/t/p/w342${e.posterPath}`} alt="" /> : <div className="work-cover art-fallback" style={{ '--h': hue(e.title) } as CSSProperties}><span>{e.title}</span></div>}
+        {e.posterPath ? <img className={e.type === 'music' ? 'work-cover square' : 'work-cover'} src={e.posterPath.startsWith('http') ? img(e.posterPath) : tmdbImg('w342', e.posterPath)} alt="" /> : <div className="work-cover art-fallback" style={{ '--h': hue(e.title) } as CSSProperties}><span>{e.title}</span></div>}
         <div>
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.year].filter(Boolean).join(', ')}</p>
@@ -350,7 +350,7 @@ function Artist({ entry }: { entry: Entry }) {
         {data?.albums.map((a) => (
           <div key={a.id} className="card poster-card square">
             <Link to="/work/$id" params={{ id: a.id }} className="card-frame">
-              {a.cover ? <img className="art" src={a.cover} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.visibility = 'hidden')} /> : null}
+              {a.cover ? <img className="art" src={img(a.cover)} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.visibility = 'hidden')} /> : null}
               <span className={`badge badge-${a.have && a.have >= a.tracks ? 'available' : a.monitored ? 'wanted' : 'off'}`}>{a.have && a.have >= a.tracks ? 'Have it' : a.have ? `${a.have} of ${a.tracks}` : a.monitored ? 'Wanted' : 'Skipped'}</span>
             </Link>
             <span className="card-title">{a.title}</span>

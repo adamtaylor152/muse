@@ -29,6 +29,9 @@ export const STATUS_LABEL: Record<Status, string> = {
 };
 
 const IMG = 'https://image.tmdb.org/t/p';
+/** Provider art, downloaded once by the MUSE server and served from its disk cache after that. */
+export const img = (url: string) => `api/img?u=${encodeURIComponent(url)}`;
+export const tmdbImg = (size: string, path: string) => img(`${IMG}/${size}${path}`);
 
 function hash(s: string): number {
   let h = 2166136261;
@@ -81,8 +84,8 @@ export function fromTmdb(r: TmdbResult, type: 'movie' | 'tv'): Item {
     year: date ? Number(date.slice(0, 4)) : undefined,
     overview: r.overview,
     rating: r.vote_average,
-    poster: r.poster_path ? `${IMG}/w500${r.poster_path}` : undefined,
-    backdrop: r.backdrop_path ? `${IMG}/w1280${r.backdrop_path}` : undefined,
+    poster: r.poster_path ? tmdbImg('w500', r.poster_path) : undefined,
+    backdrop: r.backdrop_path ? tmdbImg('w1280', r.backdrop_path) : undefined,
     status: 'none', // real status comes from the library (library.ts statusOf)
   };
 }
