@@ -498,6 +498,13 @@ export class PlexServer {
   }
 
   /** Watch state of the token's user for one item. */
+  /** Mark an item watched or unwatched for the token's owner (a show or season marks every episode in it). */
+  async setWatched(ratingKey: string, watched: boolean): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/:/${watched ? 'scrobble' : 'unscrobble'}${query({ identifier: 'com.plexapp.plugins.library', key: ratingKey })}`, {
+      headers: this.#headers(),
+    });
+  }
+
   async watchState(ratingKey: string): Promise<{ viewCount: number; lastViewedAt?: number } | null> {
     const it = await this.item(ratingKey);
     return it ? { viewCount: it.viewCount, lastViewedAt: it.lastViewedAt } : null;
