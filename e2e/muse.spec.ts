@@ -113,8 +113,8 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   }).toPass({ timeout: 90_000, intervals: [3000] });
   await page.goto('/#/activity');
   await expect(page.getByText('Imported Quiet.Harbour.2003.1080p.WEB-DL.DDP5.1.H.264-GRP')).toBeVisible();
-  const refreshes: string[] = await (await fetch('http://127.0.0.1:4200/plex-refreshes')).json();
-  expect(refreshes).toContain(join(movies, 'Quiet Harbour (2003)'));
+  // Imports are gathered for a few seconds before the media server is asked to scan.
+  await expect.poll(async () => (await fetch('http://127.0.0.1:4200/plex-refreshes')).json(), { timeout: 20_000 }).toContain(join(movies, 'Quiet Harbour (2003)'));
 });
 
 test('signing out returns to the sign-in screen, and signing back in works', async ({ page }) => {
@@ -172,11 +172,11 @@ test('a 100k-episode library paints within a second and scrolls smoothly', async
   console.log(`first paint ${paint} ms; ${slow} of ${gaps.length} scroll frames late; worst frame ${Math.max(...gaps).toFixed(0)} ms`);
   expect(slow / gaps.length, `${slow} of ${gaps.length} frames took longer than two frames`).toBeLessThan(0.05);
 
-  // A show's page renders episode rows only for the season that's opened.
+  // A show's page shows its seasons as cards and no episode rows; a season's own page lists just its episodes.
   await page.goto(`/#/work/${show.id}`);
-  await expect(page.locator('details.season')).toHaveCount(5);
+  await expect(page.locator('.season-card')).toHaveCount(5);
   await expect(page.locator('.episodes li')).toHaveCount(0);
-  await page.locator('details.season summary').first().click();
+  await page.locator('.season-card-link').first().click();
   await expect(page.locator('.episodes li')).toHaveCount(10);
 });
 
