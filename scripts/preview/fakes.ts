@@ -187,6 +187,36 @@ async function qbt(path: string, req: IncomingMessage, body: Buffer, res: Server
 
 const json = (res: ServerResponse, v: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(v));
 
+// plex.tv for the owner's account (9001): four friends, and the "preview" server shared with three of them.
+// Sharing changes last until the stand-in restarts.
+const FRIENDS = [[9002, 'sam'], [9003, 'jordan'], [9004, 'riley'], [9005, 'alex']] as const;
+const PLEX_LIBS = [['101', '1', 'Movies', 'movie'], ['102', '2', 'TV Shows', 'show'], ['103', '3', 'Kids', 'movie']] as const;
+let plexShares = [{ id: '1', userID: 9002, ids: ['101', '102'] }, { id: '2', userID: 9003, ids: ['101', '102', '103'] }, { id: '3', userID: 9004, ids: ['102'] }] as { id: string; userID: number; email?: string; ids: string[] }[];
+function plexTv(path: string, method: string, body: string, res: ServerResponse) {
+  const xml = (inner: string) => res.writeHead(200, { 'content-type': 'application/xml' }).end(`<?xml version="1.0" encoding="UTF-8"?><MediaContainer>${inner}</MediaContainer>`);
+  const friend = (id: number) => FRIENDS.find(([f]) => f === id);
+  if (path === '/api/v2/user') return json(res, { id: 9001, uuid: 'preview-owner', username: 'owner' });
+  if (path === '/api/v2/friends') return json(res, FRIENDS.map(([id, username]) => ({ id, uuid: `u${id}`, username, email: `${username}@example.test` })));
+  if (path === '/api/home/users') return xml('');
+  if (path === '/api/servers/preview') return xml(`<Server name="Living Room Plex" machineIdentifier="preview">${PLEX_LIBS.map(([id, key, title, type]) => `<Section id="${id}" key="${key}" title="${title}" type="${type}"/>`).join('')}</Server>`);
+  if (path === '/api/servers/preview/shared_servers' && method === 'GET') {
+    return xml(plexShares.map((s) => {
+      const f = friend(s.userID);
+      return `<SharedServer id="${s.id}" userID="${s.userID}" username="${f?.[1] ?? ''}" email="${f ? `${f[1]}@example.test` : ''}" invitedEmail="${s.email ?? ''}" acceptedAt="${f ? 1700000000 : 0}">${
+        PLEX_LIBS.map(([id, key, title]) => `<Section id="${id}" key="${key}" title="${title}" shared="${s.ids.includes(id) ? 1 : 0}"/>`).join('')}</SharedServer>`;
+    }).join(''));
+  }
+  const b = body ? JSON.parse(body) : {};
+  if (path === '/api/servers/preview/shared_servers' && method === 'POST') {
+    plexShares.push({ id: String(Date.now()), userID: b.shared_server.invited_id ?? 0, email: b.shared_server.invited_email, ids: b.shared_server.library_section_ids.map(String) });
+    return xml('');
+  }
+  const id = /^\/api\/servers\/preview\/shared_servers\/(\w+)$/.exec(path)?.[1];
+  if (id && method === 'PUT') { plexShares.find((s) => s.id === id)!.ids = b.shared_server.library_section_ids.map(String); return xml(''); }
+  if (id && method === 'DELETE') { plexShares = plexShares.filter((s) => s.id !== id); return xml(''); }
+  res.writeHead(404).end();
+}
+
 mkdirSync(DOWNLOADS, { recursive: true });
 const plexFilm = ([key, title, year, tmdb]: (typeof PLEX_FILMS)[number]) => ({
   ratingKey: key, type: 'movie', title, year, duration: 7_200_000, Guid: [{ id: `tmdb://${tmdb}` }], Media: [{ Part: [{ file: filmFile(title, year) }] }],
@@ -215,6 +245,7 @@ createServer(async (req, res) => {
       return json(res, { MediaContainer: { totalSize: PLEX_FILMS.length, size: list.length, Metadata: list } });
     }
     if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
+    if (url.pathname.startsWith('/plextv/')) return plexTv(url.pathname.slice('/plextv'.length), req.method ?? 'GET', Buffer.concat(chunks).toString(), res);
     if (url.pathname.startsWith('/qbt/api/v2/')) return await qbt(url.pathname.slice('/qbt/api/v2/'.length), req, Buffer.concat(chunks), res);
     res.writeHead(404).end();
   } catch (e) {

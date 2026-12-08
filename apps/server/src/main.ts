@@ -52,7 +52,11 @@ if (agg && !process.env.FEED_URL) process.env.FEED_URL = `${aggUrl.replace(/\/+$
 // MUSE works without a TMDB key of its own.
 const paced = throttle(fetch, PROVIDER_RATES);
 const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmdbFetch(paced) : paced }) : undefined;
-const app = buildApp({ db, tmdb, aggregator: agg });
+// Demo only (docs/DEMO.md): plex.tv calls go to the stand-in in scripts/preview/fakes.ts.
+const plexTv = process.env.MUSE_PLEX_TV_URL;
+const standIn = plexTv ? (((input: string | URL | Request, init?: RequestInit) =>
+  fetch(input instanceof Request ? input : String(input).replace(/^https:\/\/plex\.tv(?=\/)/, plexTv), init)) as typeof fetch) : undefined;
+const app = buildApp({ db, tmdb, aggregator: agg, fetch: standIn });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);

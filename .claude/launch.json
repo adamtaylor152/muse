@@ -52,7 +52,7 @@
       "runtimeExecutable": "sh",
       "runtimeArgs": [
         "-c",
-        "set -a; . ./.env; set +a; DATABASE_URL=\"${DATABASE_URL%/*}/muse_preview\" PORT=4110 exec node apps/server/src/main.ts"
+        "set -a; . ./.env; set +a; DATABASE_URL=\"${DATABASE_URL%/*}/muse_preview\" MUSE_PLEX_TV_URL=http://127.0.0.1:4180/plextv PORT=4110 exec node apps/server/src/main.ts"
       ],
       "port": 4110
     },

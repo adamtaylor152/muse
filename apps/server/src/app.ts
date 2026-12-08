@@ -13,6 +13,7 @@ import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
 import { peopleRoutes } from './routes-people.ts';
 import { watchlistRoutes } from './watchlist.ts';
+import { plexSharingRoutes } from './plex-sharing.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
@@ -113,6 +114,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   wantedRoutes(app, { db });
   peopleRoutes(app, { db, tmdb, fetch: fetchImpl });
   watchlistRoutes(app, { db, tmdb, fetch: fetchImpl });
+  plexSharingRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
