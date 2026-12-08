@@ -14,7 +14,7 @@ import { importPlexHistory, refreshPlays } from './plays.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
 import { syncLists, syncSubscription } from './lists.ts';
-import { trakt as traktClient } from './trakt.ts';
+import { sendAllTraktHistory, trakt as traktClient } from './trakt.ts';
 import type { Aggregator } from '@muse/cache';
 import { librarySnapshot } from './stats.ts';
 import { refreshPlexTokens } from './identity.ts';
@@ -91,6 +91,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
     // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
     'sync-lists': async () => syncLists(lists),
+    'trakt-history': async () => sendAllTraktHistory(db, t),
     'sync-list': async ({ id }) => { await syncSubscription(lists, String(id)); },
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),

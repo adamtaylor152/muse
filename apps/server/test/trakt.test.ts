@@ -7,8 +7,9 @@ import { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { unseal } from '../src/secrets.ts';
-import { trakt } from '../src/trakt.ts';
+import { refreshPlays } from '../src/plays.ts';
+import { seal, unseal } from '../src/secrets.ts';
+import { sendAllTraktHistory, trakt } from '../src/trakt.ts';
 import { syncWatchlists } from '../src/watchlist.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -34,6 +35,7 @@ let listKeys = ['movie/862', 'movie/603', 'tv/1399', 'movie/13'];
 let deviceChecks = 0;
 let access = 'acc-1';
 let refreshWorks = true;
+const historyPosts: { movies: { ids: { tmdb: number }; watched_at: string }[]; shows: { ids: { tmdb: number }; seasons: { number: number; episodes: { number: number }[] }[] }[] }[] = [];
 const traktWatch = new Map<string, { kind: 'movie' | 'tv'; id: number; title: string }>([['movie:13', { kind: 'movie', id: 13, title: 'Forgettable' }]]);
 const f = (async (input: string | URL, init?: RequestInit) => {
   const u = new URL(String(input));
@@ -68,6 +70,7 @@ const f = (async (input: string | URL, init?: RequestInit) => {
       }
       return json({});
     }
+    if (p === '/sync/history') { historyPosts.push(body as typeof historyPosts[number]); return json({ added: {} }, 201); }
     if (p === '/users/me/lists') return json([{ name: 'Mine', description: null, item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } }]);
     if (p === '/users/likes/lists') return json([{ list: { name: 'Shared with me', item_count: 3, privacy: 'public', ids: { trakt: 9, slug: 'picks' }, user: { username: 'Sam', ids: { slug: 'sam' } } } }]);
     if (p === '/users/me/lists/77') return json({ name: 'Mine', item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } });
@@ -146,7 +149,7 @@ test('Trakt: sign in with a code, their lists and recommendations, tokens refres
 
   await db.query(`delete from watchlist_item`);
   assert.equal((await as('PUT', '/api/watchlist/movie/862')).statusCode, 200, 'on the watchlist before Trakt is connected');
-  assert.deepEqual((await as('GET', '/api/me/trakt')).json(), { available: true, connected: false, username: null, expired: false });
+  assert.deepEqual((await as('GET', '/api/me/trakt')).json(), { available: true, connected: false, username: null, expired: false, history: false });
   const start = (await as('POST', '/api/me/trakt/device')).json();
   assert.deepEqual([start.userCode, start.verificationUrl], ['ABCD1234', 'https://trakt.tv/activate']);
   assert.equal((await as('POST', '/api/me/trakt/device/poll')).json().state, 'pending');
@@ -188,5 +191,57 @@ test('Trakt: sign in with a code, their lists and recommendations, tokens refres
 
   assert.equal((await as('DELETE', '/api/me/trakt')).statusCode, 204);
   assert.equal((await db.query(`select count(*)::int as n from identity where user_id = $1 and provider = 'trakt'`, [kidId])).rows[0].n, 0);
+  await app.close();
+});
+
+test('Trakt history: opted in, finished plays go to Trakt once each; from now on, or the past too', { skip }, async () => {
+  const app = buildApp({ db, tmdb, fetch: f, aggregator: 'http://agg.test', aggregatorToken: 't' });
+  const login = async (username: string, password: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password } })).headers['set-cookie']).split(';')[0]! });
+  const kid = await login('kid', 'kid password');
+  const as = (method: string, u: string, payload?: object) => app.inject({ method: method as 'GET', url: u, headers: kid, ...(payload ? { payload } : {}) });
+  const { rows: [{ id: kidId }] } = await db.query(`update app_user set plex_id = 'p-kid' where username = 'kid' returning id`);
+  const t = trakt(db, aggregator('http://agg.test', { token: 't', fetch: f }), f);
+  assert.equal((await as('PUT', '/api/me/trakt/history', { enabled: true })).statusCode, 409, 'Trakt first');
+
+  await db.query(`insert into identity (user_id, provider, external_id, username, token, refresh_token, expires_at) values ($1, 'trakt', 'kid', 'Kid', $2, $3, now() + interval '1 day')`, [kidId, seal(access), seal('ref-x')]);
+  const server = (await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Home', '{}') returning id`)).rows[0].id;
+  const work = async (kind: string, title: string, ns: string, tmdbId: string) => {
+    const id = (await db.query(`insert into work (kind, title, added_at) values ($1, $2, now()) returning id`, [kind, title])).rows[0].id;
+    await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3)`, [ns, tmdbId, id]);
+    return id;
+  };
+  const fight = await work('movie', 'Fight Club', 'movie', '550');
+  const bad = await work('series', 'Breaking Bad', 'tv', '1396');
+  const play = (session: string, account: string, type: string, workId: string, at: string, o: { season?: number; episode?: number; position?: number; source?: string } = {}) => db.query(
+    `insert into play_event (server_id, session, item_key, account, media_type, title, season, episode, work_id, state, position_ms, duration_ms, source, at)
+     values ($1, $2, $2, $3, $4, 'x', $5, $6, $7, 'stopped', $8, 1000, $9, $10)`,
+    [server, session, account, type, o.season ?? null, o.episode ?? null, workId, o.position ?? 1000, o.source ?? 'live', at]);
+
+  assert.deepEqual((await as('PUT', '/api/me/trakt/history', { enabled: true })).json(), { history: true });
+  assert.equal((await as('GET', '/api/me/trakt')).json().history, true);
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  await play('old', 'p-kid', 'movie', fight, '2020-01-01T20:00:00Z', { source: 'plex_history' });
+  await play('e1', 'p-kid', 'episode', bad, soon, { season: 1, episode: 1 });
+  await play('e2', 'p-kid', 'episode', bad, soon, { season: 1, episode: 2 });
+  await play('half', 'p-kid', 'movie', fight, soon, { position: 100 });
+  await play('theirs', 'p-other', 'movie', fight, soon);
+  await refreshPlays(db);
+
+  await sendAllTraktHistory(db, t);
+  assert.equal(historyPosts.length, 1);
+  assert.deepEqual(historyPosts[0]!.movies, [], 'half-watched, someone else’s and from before turning it on: not sent');
+  assert.deepEqual(historyPosts[0]!.shows.map((s) => [s.ids.tmdb, s.seasons.map((x) => [x.number, x.episodes.map((e) => e.number)])]), [[1396, [[1, [1, 2]]]]]);
+  await sendAllTraktHistory(db, t);
+  assert.equal(historyPosts.length, 1, 'sent once');
+
+  await as('PUT', '/api/me/trakt/history', { enabled: true, past: true });
+  await sendAllTraktHistory(db, t);
+  assert.deepEqual(historyPosts[1]!.movies, [{ ids: { tmdb: 550 }, watched_at: '2020-01-01T20:00:00.000Z' }], 'the past too, when asked');
+
+  assert.deepEqual((await as('PUT', '/api/me/trakt/history', { enabled: false })).json(), { history: false });
+  await play('later', 'p-kid', 'movie', fight, new Date(Date.now() + 120_000).toISOString(), { source: 'plex_history' });
+  await refreshPlays(db);
+  await sendAllTraktHistory(db, t);
+  assert.equal(historyPosts.length, 2, 'off: nothing more is sent');
   await app.close();
 });
