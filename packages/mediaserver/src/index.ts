@@ -11,6 +11,7 @@ export {
   plexRegisterJwk,
   plexJwtToken,
   plexResources,
+  setPlexClientId,
   findPlexConnection,
   plexWatchlist,
   parsePlexWebhook,
