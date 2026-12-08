@@ -384,6 +384,7 @@ export function Title() {
   const lang = navigator.language.slice(0, 2);
   const [details, setDetails] = useState<Details & About & Parameters<typeof fromTmdb>[0]>();
   const [choosing, setChoosing] = useState(false);
+  const [watching, setWatching] = useState(false);
   const [type, tmdbId] = id.split('-') as ['movie' | 'tv', string];
   // Titles found through search may not be in the catalog: build them from the details call.
   const entry = entryOf(id, lib) ?? undefined;
@@ -451,12 +452,18 @@ export function Title() {
             {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
             <PrimaryAction item={item} large />
             <WatchlistButton item={item} />
-            {about?.trailer && <a className="pill pill-glass pill-lg" href={about.trailer} target="_blank" rel="noreferrer">Watch trailer</a>}
+            {about?.trailer && <button className="pill pill-glass pill-lg" onClick={() => setWatching(true)}><Icon.play /> Watch trailer</button>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}><Icon.search /> Choose a release</button>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove}>Remove from library</button>}
           </div>
         </div>
       </div>
+      {watching && about?.trailer && (
+        <dialog ref={(d) => { if (d && !d.open) d.showModal(); }} className="trailer" aria-label={`${item.title} trailer`} onClose={() => setWatching(false)} onClick={(e) => e.target === e.currentTarget && setWatching(false)}>
+          <button className="trailer-close" onClick={() => setWatching(false)} aria-label="Close trailer">×</button>
+          <iframe src={about.trailer} title={`${item.title} trailer`} allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowFullScreen />
+        </dialog>
+      )}
       {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
       {(() => {
         const info = about && showAbout ? about : undefined;
