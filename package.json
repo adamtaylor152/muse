@@ -16,7 +16,8 @@
     "e2e": "playwright test -c e2e/playwright.config.ts",
     "perf": "node --env-file-if-exists=.env scripts/perf.ts",
     "perf:scan": "node --env-file-if-exists=.env scripts/perf-scan.ts",
-    "verify:importers": "node scripts/verify-importers.ts"
+    "verify:importers": "node scripts/verify-importers.ts",
+    "test:live": "LIVE=1 node --env-file-if-exists=.env --test packages/metadata/test/live*.test.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
