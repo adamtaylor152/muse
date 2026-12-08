@@ -26,14 +26,22 @@ export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, moni
 }
 
 /** Creates or updates album works for an artist's discography (official albums and EPs; no live/compilation by default). */
-export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string) {
+export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string): Promise<number> {
   const { rows: [a] } = await db.query<{ title: string; mbid: string; monitor: MonitorAlbums | null }>(
     `select w.title, e.value as mbid, w.metadata->>'monitorAlbums' as monitor from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' where w.id = $1`, [artistId],
   );
   if (!a) return 0;
+  // MusicBrainz answers a merged MBID with the surviving one: re-point (or merge) and sync that artist instead.
+  const current = await mb.artist(a.mbid).catch(() => undefined);
+  if (current && current.mbid !== a.mbid) {
+    const into = await followRedirect(db, 'artist', a.mbid, current.mbid);
+    return into ? syncAlbums(db, mb, into) : 0;
+  }
   const today = new Date().toISOString().slice(0, 10);
   let n = 0;
+  const seen = new Set<string>();
   for (const rg of await mb.releaseGroups(a.mbid, { types: ['album', 'ep'] })) {
+    seen.add(rg.mbid);
     if (rg.secondaryTypes.some((t) => ['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack'].includes(t))) continue;
     const year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
     const monitored = a.monitor === 'none' ? false : a.monitor === 'future' ? !rg.firstReleaseDate || rg.firstReleaseDate > today : true;
@@ -42,7 +50,26 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string)
     if (created && monitored) await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
     n++;
   }
+  // Albums no longer in the discography under their MBID may have been merged into one that is.
+  const { rows: missing } = await db.query<{ value: string }>(
+    `select e.value from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+     where w.kind = 'album' and w.status = 'active' and w.metadata->>'parentWorkId' = $1 and not (e.value = any ($2::text[]))`, [artistId, [...seen]]);
+  for (const { value } of missing) {
+    const rg = await mb.releaseGroup(value).catch(() => undefined);
+    if (rg && rg.mbid !== value) {
+      const into = await followRedirect(db, 'release_group', value, rg.mbid);
+      if (into) await enqueue(db, 'sync-album-tracks', { workId: into }, { dedupeKey: `sync-album-tracks:${into}` });
+    }
+  }
   return n;
+}
+
+/** Applies a MusicBrainz merge like a feed redirect (re-point, or merge two library titles, undoable). Returns the work now holding the new MBID. */
+async function followRedirect(db: pg.Pool, namespace: string, from: string, to: string) {
+  const { applyChanges } = await import('./changes.ts'); // changes.ts → routes-core.ts → scanner.ts → this module
+  await applyChanges(db, [{ kind: 'redirected', provider: 'musicbrainz', namespace, value: from, redirectTo: to, at: Date.now() / 1000 }]);
+  const { rows: [w] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'musicbrainz' and namespace = $1 and value = $2`, [namespace, to]);
+  return w?.work_id ?? undefined;
 }
 
 /** Track list from the most common edition (official, most tracks win ties). Tracks are units; files map to them by track number. */

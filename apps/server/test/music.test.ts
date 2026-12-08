@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { mapMusicFiles, musicBrainz, parseCue, syncAlbumTracks } from '../src/music.ts';
+import { mapMusicFiles, musicBrainz, parseCue, syncAlbums, syncAlbumTracks } from '../src/music.ts';
 import { scanRoot } from '../src/scanner.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -110,4 +110,28 @@ test('a single-file album with a cue sheet covers every track the sheet lists', 
   await mapMusicFiles(db, album.id, null);
   const row = (await db.query(`select unit_ids, jsonb_array_length(facts->'cue') as n from file where id = $1`, [file.id])).rows[0];
   assert.deepEqual([[...row.unit_ids].sort(), row.n], [ids.slice(0, 3).sort(), 3]);
+});
+
+test('MusicBrainz merges: an artist and an album asked for by old MBIDs follow to the new ones, without duplicate albums', { skip }, async () => {
+  const OLD_A = 'aaaaaaaa-0000-0000-0000-000000000001', NEW_A = 'aaaaaaaa-0000-0000-0000-000000000002';
+  const OLD_RG = 'bbbbbbbb-0000-0000-0000-000000000001', NEW_RG = 'bbbbbbbb-0000-0000-0000-000000000002';
+  const merged = (async (input: string | URL) => {
+    const u = new URL(String(input));
+    if (u.pathname.startsWith('/ws/2/artist/')) return Response.json({ id: NEW_A, name: 'Tin Lantern', 'sort-name': 'Tin Lantern' });
+    if (u.pathname === `/ws/2/release-group/${OLD_RG}`) return Response.json({ id: NEW_RG, title: 'Salt Roads', 'primary-type': 'Album' });
+    if (u.pathname === '/ws/2/release-group') return Response.json({ 'release-group-count': 1, 'release-groups': [{ id: NEW_RG, title: 'Salt Roads', 'primary-type': 'Album', 'first-release-date': '2018-01-01' }] });
+    return new Response('not found', { status: 404 });
+  }) as unknown as typeof fetch;
+  const { rows: [artist] } = await db.query(`insert into work (kind, title, added_at) values ('artist', 'Tin Lantern', now()) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'artist', $1, $2)`, [OLD_A, artist.id]);
+  const { rows: [album] } = await db.query(`insert into work (kind, title, added_at, metadata) values ('album', 'Salt Roads', now(), $1) returning id`, [{ parentWorkId: artist.id }]);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'release_group', $1, $2)`, [OLD_RG, album.id]);
+  await db.query(`insert into file (work_id, path, size, facts) values ($1, '/music/salt.flac', 1, '{}')`, [album.id]);
+
+  await syncAlbums(db, musicBrainz(merged), artist.id);
+  const { rows: ids } = await db.query(`select namespace, value, status, work_id from external_id where provider = 'musicbrainz' order by namespace, value`);
+  assert.deepEqual(ids.filter((r) => r.value === OLD_A || r.value === NEW_A).map((r) => [r.value, r.status, r.work_id]), [[OLD_A, 'redirected', artist.id], [NEW_A, 'current', artist.id]]);
+  const { rows: albums } = await db.query(`select id, (select count(*)::int from file f where f.work_id = w.id) as files from work w where kind = 'album' and status = 'active' and metadata->>'parentWorkId' = $1`, [artist.id]);
+  assert.equal(albums.length, 1, 'one album card');
+  assert.equal(albums[0].files, 1, 'the file followed the merge');
 });
