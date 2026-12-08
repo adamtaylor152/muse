@@ -3,9 +3,9 @@ import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
 import { activeIndexers, checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
 import { getConfig } from './config.ts';
-import { enqueue, getSetting, setSetting, type Handler } from './jobs.ts';
+import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
 import { parse } from '@muse/parser';
-import { refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
+import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { backupJob, retentionJob, syncWatchlists } from './routes-people.ts';
@@ -30,10 +30,20 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       for (const r of (await db.query<RootFolder>(`select id, path, kind from root_folder`)).rows) await scanRoot(db, tmdb, r);
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
+    // A few titles per run, so indexers aren't flooded: missing ones first, then upgrades, longest-unsearched first.
     'search-missing': async () => {
-      const { rows } = await db.query<{ id: string }>(`select id from work where added_at is not null and monitored and kind in ('movie', 'series') and status = 'active'`);
-      for (const r of rows) await enqueue(db, 'search-work', { workId: r.id }, { dedupeKey: `search-work:${r.id}` });
+      const { backgroundSearchesPerRun: n } = await getConfig(db, 'indexing');
+      if (!n) return;
+      const { rows } = await db.query<{ id: string }>(
+        `select w.id from work w
+         left join (${ALL_FILES}) fs on fs.work_id = w.id
+         left join (${ALL_EPISODES}) ep on ep.work_id = w.id
+         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series') and w.status = 'active'
+         order by (coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0)), w.last_search_at nulls first, w.added_at desc
+         limit $1`, [n]);
+      for (const r of rows) await enqueue(db, 'search-work', { workId: r.id }, { dedupeKey: `search-work:${r.id}`, priority: -5 });
     },
+    'prune-jobs': async () => { await pruneJobs(db); },
     // RSS: new releases on any indexer that look like a monitored title trigger a search for that title.
     'rss-sync': async () => {
       // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed.

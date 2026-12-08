@@ -180,8 +180,7 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
     await setSetting(db, `import:${id}`, plan);
     await setSetting(db, `import-src:${id}`, b);
     // How many titles MUSE already has: these are matched, not duplicated.
-    let existing = 0;
-    for (const w of plan.works) if (await workForAliases(db, w.aliases)) existing++;
+    const existing = await countKnown(db, plan);
     const summary = summarize(plan);
     return { id, ...summary, existing, unsupported: [...plan.indexers, ...plan.downloadClients].filter((p) => !IMPL[p.implementation]).map((p) => `${p.name} (${p.implementation})`) };
   });
@@ -214,6 +213,18 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
   });
 }
 
+/** How many of the plan's titles MUSE already has (by any alias), in one query however large the plan. */
+async function countKnown(db: pg.Pool, plan: ImportPlan) {
+  const rows = plan.works.flatMap((w, i) => w.aliases.map((a) => [i, a.provider, a.namespace, a.value] as const));
+  if (!rows.length) return 0;
+  const { rows: [r] } = await db.query<{ n: number }>(
+    `select count(distinct a.i)::int as n from unnest($1::int[], $2::text[], $3::text[], $4::text[]) as a(i, p, ns, v)
+     join external_id e on e.provider = a.p and e.namespace = a.ns and e.value = a.v and e.work_id is not null`,
+    [rows.map((x) => x[0]), rows.map((x) => x[1]), rows.map((x) => x[2]), rows.map((x) => x[3])],
+  );
+  return r!.n;
+}
+
 type SyncSource = PreviewBody & { id: string; lastSyncAt: string | null; lastError: string | null };
 
 async function readSource(b: PreviewBody, fetchImpl?: Fetch): Promise<ImportPlan> {
@@ -223,7 +234,8 @@ async function readSource(b: PreviewBody, fetchImpl?: Fetch): Promise<ImportPlan
   }
   if (!b.url || !b.apiKey) throw new Error('Give the address and API key (Settings → General in the old app)');
   const read = { sonarr: readSonarr, radarr: readRadarr, lidarr: readLidarr }[b.app];
-  return read({ url: b.url, apiKey: b.apiKey, fetch: fetchImpl, includeEpisodes: true } as Parameters<typeof readSonarr>[0]);
+  return read({ url: b.url, apiKey: b.apiKey, fetch: fetchImpl } as Parameters<typeof readSonarr>[0]);
+  // ponytail: no per-episode fetch: applyPlan keeps season monitoring only, and a 4M-episode plan won't fit in one setting.
 }
 
 /** Side-by-side mode: re-read each old app (read-only) and bring over anything new, until the user stops it. */

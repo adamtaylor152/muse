@@ -44,6 +44,8 @@ export const CONFIG = {
     retentionDays: 0,
     /** Skip releases larger than this (MB); 0 = no limit. */
     maximumSizeMb: 0,
+    /** Titles searched in the background each run (every 6 hours), missing ones first, longest-unsearched first; 0 turns it off. */
+    backgroundSearchesPerRun: 25,
   },
 };
 

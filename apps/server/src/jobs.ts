@@ -11,11 +11,25 @@ export const publish = (type: string, data: unknown) => events.emit('event', { t
 
 // ---------- Jobs: a small Postgres queue (SKIP LOCKED) ----------
 // ponytail: single-process worker; pg-boss or LISTEN/NOTIFY if several MUSE instances ever share a database.
-export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string } = {}) {
+/** Higher runs first. Urgent: what a person is waiting on (downloads, imports). Bulk: work that can take hours after a big import. */
+const PRIORITY: Record<string, number> = {
+  'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
+  'refresh-metadata': -10, 'sync-episodes': -10, 'sync-album-tracks': -10, 'identify-artist': -10,
+};
+
+export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {
+  // Already queued: keep it, but a more urgent request (a click after a background search was queued) moves it up.
   await db.query(
-    `insert into job (kind, payload, run_after, dedupe_key) values ($1, $2, coalesce($3, now()), $4) on conflict do nothing`,
-    [kind, payload, opts.runAfter ?? null, opts.dedupeKey ?? null],
+    `insert into job (kind, payload, run_after, dedupe_key, priority) values ($1, $2, coalesce($3, now()), $4, $5)
+     on conflict (dedupe_key) where dedupe_key is not null and status in ('queued', 'running')
+     do update set priority = greatest(job.priority, excluded.priority)`,
+    [kind, payload, opts.runAfter ?? null, opts.dedupeKey ?? null, opts.priority ?? PRIORITY[kind] ?? 0],
   );
+}
+
+/** Finished jobs are kept a week for troubleshooting, then dropped. */
+export async function pruneJobs(db: Db) {
+  return (await db.query(`delete from job where status in ('done', 'failed') and finished_at < now() - interval '7 days'`)).rowCount ?? 0;
 }
 
 const MAX_ATTEMPTS = 5;
@@ -24,7 +38,7 @@ const MAX_ATTEMPTS = 5;
 export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Promise<boolean> {
   const { rows: [job] } = await db.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
     `update job set status = 'running', attempts = attempts + 1
-     where id = (select id from job where status = 'queued' and run_after <= now() order by run_after, id for update skip locked limit 1)
+     where id = (select id from job where status = 'queued' and run_after <= now() order by priority desc, run_after, id for update skip locked limit 1)
      returning id, kind, payload, attempts`,
   );
   if (!job) return false;

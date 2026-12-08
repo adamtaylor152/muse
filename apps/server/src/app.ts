@@ -1,6 +1,8 @@
 import { HttpError, type Tmdb } from '@muse/metadata';
 import Fastify from 'fastify';
 import pg from 'pg';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { addToLibrary, libraryIndex, libraryPage, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
@@ -23,6 +25,17 @@ export function buildApp({ db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: T
   const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
   app.addHook('onRoute', (r) => { if (r.url.startsWith('/api/')) routes.push({ method: r.method, url: r.url, schema: r.schema as Record<string, unknown> | undefined }); });
   app.get('/api/openapi.json', async () => openApi(routes));
+
+  // Gzip larger JSON/text bodies (a big library's index is tens of MB; JSON shrinks ~8x). Streams (live events) pass through.
+  const zip = promisify(gzip);
+  app.addHook('onSend', async (req, reply, payload) => {
+    if ((typeof payload !== 'string' && !Buffer.isBuffer(payload)) || payload.length < 2048 || reply.getHeader('content-encoding')
+      || !/json|text|javascript|xml|svg/.test(String(reply.getHeader('content-type') ?? ''))) return payload;
+    reply.header('vary', 'accept-encoding');
+    if (!/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) return payload;
+    reply.header('content-encoding', 'gzip').removeHeader('content-length');
+    return zip(payload, { level: 5 });
+  });
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof HttpError) {

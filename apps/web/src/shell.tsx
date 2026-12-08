@@ -155,7 +155,11 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   }, [q, catalog?.live]);
 
   const needle = q.trim().toLowerCase();
-  const local = needle ? [...new Map([...libraryList(lib), ...(catalog ? allItems(catalog) : [])].map((i) => [i.id, i])).values()].filter((i) => i.title.toLowerCase().includes(needle)) : [];
+  const match = (i: Item) => i.title.toLowerCase().includes(needle);
+  // Exact title first, then titles starting with the words typed, then the rest (newest first within each).
+  const rank = (i: Item) => { const t = i.title.toLowerCase(); return t === needle ? 0 : t.startsWith(needle) ? 1 : 2; };
+  const local = needle ? [...new Map([...libraryList(lib).filter(match), ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()]
+    .map((i, n) => [rank(i), n, i] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, , i]) => i) : [];
   const hits = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))].slice(0, 8);
 
   const go = (item: Item | undefined) => {

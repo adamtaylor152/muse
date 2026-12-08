@@ -42,11 +42,13 @@ const EPISODES = `
 // grouped by it, so Postgres drops the join entirely when a query doesn't read these columns.
 // ponytail: a join, not `u.id in (select unnest(...))`: that is only hashed while the set fits in work_mem; past ~200k files
 // Postgres re-scans every file for every episode (minutes on a 4M-episode library). A join spills to disk instead.
-const ALL_EPISODES = `
+export const ALL_EPISODES = `
     select u.work_id, count(*)::int as total, count(h.id)::int as have
     from unit u left join (select distinct unnest(unit_ids) as id from file) h on h.id = u.id
-    where u.kind = 'episode' and u.monitored and u.air_date <= current_date group by u.work_id`;
-const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
+    where u.kind = 'episode' and u.monitored and u.air_date <= current_date
+      and u.work_id in (select work_id from file) -- a series with no files is wanted whatever its episodes say
+    group by u.work_id`;
+export const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
 
 const SELECT = `
   select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, e.value as tmdb_id,

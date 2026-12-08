@@ -354,6 +354,7 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
       { name: 'minimumAgeMinutes', label: 'Usenet: wait until a post is at least this old (minutes)', type: 'number', hint: 'Gives new posts time to reach every server.' },
       { name: 'retentionDays', label: 'Usenet: your provider keeps posts for (days)', type: 'number', hint: 'Older posts are skipped. 0 means no limit.' },
       { name: 'maximumSizeMb', label: 'Skip releases larger than (MB)', type: 'number', hint: '0 means no limit.' },
+      { name: 'backgroundSearchesPerRun', label: 'Titles to search in the background every 6 hours', type: 'number', hint: 'Missing titles first, then upgrades, longest-unsearched first. Keep it low so indexers don’t limit you. 0 turns it off.' },
     ],
   },
 };

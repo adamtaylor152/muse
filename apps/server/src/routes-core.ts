@@ -1,5 +1,5 @@
-import { mkdir, rename, stat } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdir, readdir, rename, stat } from 'node:fs/promises';
+import { basename, dirname } from 'node:path';
 import { isAbsolute } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
@@ -169,8 +169,14 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
                 exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current') as identified
                 from work w where w.added_at is not null and w.status = 'active' order by w.added_at`),
     ]);
-    const missing = [];
-    for (const w of folders.rows) if (!(await stat(w.path).catch(() => undefined))) missing.push(w);
+    // One directory listing per parent folder (a few per library), not a stat per title: 100k stats on a NAS take minutes.
+    const missing: typeof folders.rows = [];
+    for (const [dir, ws] of Map.groupBy(folders.rows, (w) => dirname(w.path))) {
+      const names = await readdir(dir).then((n) => new Set(n)).catch(() => undefined);
+      if (!names) { missing.push(...ws); continue; }
+      // Not listed under that exact name: confirm with stat (case-insensitive drives).
+      for (const w of ws) if (!names.has(basename(w.path)) && !(await stat(w.path).catch(() => undefined))) missing.push(w);
+    }
     return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200), duplicates: possibleDuplicates(duplicates.rows).slice(0, 200).map((g) => g.map(({ kind: _, ...w }) => w)) };
   });
 

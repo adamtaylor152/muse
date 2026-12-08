@@ -44,6 +44,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching
   { kind: 'empty-recycle-bin', everyMs: 24 * HOUR },
+  { kind: 'prune-jobs', everyMs: 24 * HOUR },
   { kind: 'search-missing', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'retention', everyMs: 24 * HOUR },

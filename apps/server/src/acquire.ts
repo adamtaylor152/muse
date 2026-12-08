@@ -175,6 +175,7 @@ export async function searchWork(db: pg.Pool, workId: string, f?: Fetch) {
   if (!w || w.kind === 'artist') return;
   const { rows: [{ monitored, added } = { monitored: false, added: false }] } = await db.query(`select monitored, added_at is not null as added from work where id = $1`, [workId]);
   if (!monitored || !added) return;
+  await db.query(`update work set last_search_at = now() where id = $1`, [workId]);
   for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, workId)]) await searchVersion(db, w, version, f);
 }
 

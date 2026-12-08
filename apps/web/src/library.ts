@@ -95,9 +95,18 @@ export async function removeFromLibrary(item: Item): Promise<void> {
 const IMG = 'https://image.tmdb.org/t/p';
 export const reloadLibrary = load;
 /** Library entries, newest first, de-duplicated (a merged TMDB ID maps to the same entry twice). */
-export const libraryList = (s: State) => [...new Map([...s.entries.values()].map((e) => [e.id, e])).values()]
-  .sort((a, b) => b.addedAt.localeCompare(a.addedAt))
-  .map(entryToItem);
+/** Built once per library load and shared: a large library is 100k+ entries, too many to rebuild on every render. */
+const lists = new WeakMap<State['entries'], Item[]>();
+export const libraryList = (s: State) => {
+  let list = lists.get(s.entries);
+  if (!list) {
+    list = [...new Map([...s.entries.values()].map((e) => [e.id, e])).values()].sort((a, b) => b.addedAt.localeCompare(a.addedAt)).map(entryToItem);
+    lists.set(s.entries, list);
+  }
+  return list;
+};
+/** TVDB serves full-size art (680px, ~100KB) at the plain URL and a 340px thumbnail with _t, plenty for a poster card. */
+const tvdbThumb = (url: string) => url.replace(/^(https:\/\/artworks\.thetvdb\.com\/banners\/.+?)(\.(?:jpe?g|png))$/i, '$1_t$2');
 export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
   id: e.tmdbId ? key(e.type, e.tmdbId) : e.id,
   workId: e.id,
@@ -107,7 +116,7 @@ export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
   title: e.title,
   year: e.year ?? undefined,
   overview: e.overview ?? '',
-  poster: e.posterPath ? (e.posterPath.startsWith('http') ? e.posterPath : `${IMG}/w500${e.posterPath}`) : undefined,
+  poster: e.posterPath ? (e.posterPath.startsWith('http') ? tvdbThumb(e.posterPath) : `${IMG}/w500${e.posterPath}`) : undefined,
   backdrop: e.backdropPath ? `${IMG}/w1280${e.backdropPath}` : undefined,
   status: e.status,
 });
