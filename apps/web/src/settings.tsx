@@ -945,9 +945,10 @@ function WatchlistSync() {
     </div>
   );
 }
-/** Trakt for this person: sign in with a code on trakt.tv (MUSE's aggregator holds the app secret, not this server). */
+/** Trakt for this person: sign in with a code on trakt.tv (through MUSE's aggregator, which holds the Trakt app). */
 function TraktConnect() {
-  const { data, reload } = useApi<{ available: boolean; connected: boolean; username: string | null; expired: boolean }>('/me/trakt');
+  const { data, reload, setData } = useApi<{ available: boolean; connected: boolean; username: string | null; expired: boolean; history: boolean }>('/me/trakt');
+  const [asking, setAsking] = useState(false);
   const [code, setCode] = useState<{ userCode: string; verificationUrl: string; interval: number }>();
   useEffect(() => {
     if (!code) return;
@@ -959,6 +960,8 @@ function TraktConnect() {
     return () => clearInterval(t);
   }, [code, reload]);
   if (!data?.available) return null;
+  const setHistory = (enabled: boolean, past = false) => api<{ history: boolean }>('/me/trakt/history', { method: 'PUT', json: { enabled, past } })
+    .then((r) => { setAsking(false); setData({ ...data, history: r.history }); if (r.history) toast(past ? 'Sending everything you’ve watched to Trakt' : 'What you watch from now on goes to Trakt'); }, (e: Error) => toast(e.message));
   const start = () => api<{ userCode: string; verificationUrl: string; interval: number }>('/me/trakt/device', { method: 'POST' }).then(setCode, (e: Error) => toast(e.message));
   return (
     <div className="form">
@@ -966,6 +969,17 @@ function TraktConnect() {
       {data.connected && !data.expired ? (
         <>
           <p className="muted">Connected as {data.username}. Your Trakt lists and recommendations show under Lists and on Home, and your watchlist is kept in step with Trakt, both ways.</p>
+          <div className="setting-line">
+            <label className="switch"><input type="checkbox" checked={data.history || asking} onChange={(e) => e.target.checked ? setAsking(true) : void setHistory(false)} /> <span>Send what I watch to Trakt</span></label>
+            <small className="muted">Films and episodes you finish on Plex or Jellyfin are added to your Trakt history, each once.</small>
+            {asking && !data.history && (
+              <div className="toolbar">
+                <button className="pill pill-white" onClick={() => void setHistory(true, false)}>From now on</button>
+                <button className="pill pill-glass" onClick={() => void setHistory(true, true)}>Everything I’ve watched too</button>
+                <button className="pill pill-glass" onClick={() => setAsking(false)}>Cancel</button>
+              </div>
+            )}
+          </div>
           <div className="toolbar"><button className="pill pill-glass" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button></div>
         </>
       ) : code ? (
