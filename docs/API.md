@@ -25,7 +25,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Who may call what
 
 - **Reads (`GET`)**: any signed-in user. Some routes return less, or refuse, for non-admins.
-- **Writes**: admins only, except these, which every user may write: `/api/requests*`, `/api/issues*`, `/api/me*`, `/api/push/*`.
+- **Writes**: admins only, except these, which every user may write: `/api/requests*`, `/api/issues*`, `/api/me*`, `/api/watchlist*`, `/api/lists/subscriptions*`, `/api/push/*`.
 - Roles live on the user (`roles: string[]`). `admin` can do everything.
 
 ## Routes
@@ -56,9 +56,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, PUT | `/api/me/views` | The user's saved library views. |
 | GET | `/api/me/quota` | The user's request allowance and what's left. |
 | GET, PUT | `/api/me/watchlist` | `{ available, plex, enabled }`: whether what the user adds to their watchlist becomes requests (`enabled`, the only field PUT takes) and whether Plex is linked (`plex`). |
-| GET | `/api/watchlist` | The signed-in user's watchlist, newest first: `type`, `tmdbId`, `title`, `year`, `addedAt`, `source` (`muse`, `plex` or `seerr`), `onPlex`, `posterPath`, `backdropPath`, `overview`. With Plex linked, opening it also pulls in Plex changes (at most every 5 minutes). |
-| PUT | `/api/watchlist/:type/:tmdbId` | Adds a `movie` or `tv` title. Optional `{ title, year }` for titles TMDB can't be asked about. Also adds it to the user's Plex watchlist when Plex is linked. Returns `{ type, tmdbId, title, onPlex }`; 404 if the title isn't known. |
-| DELETE | `/api/watchlist/:type/:tmdbId` | Takes it off (and off Plex). 404 if it isn't on the list. If Plex doesn't answer, it's gone from MUSE at once and the next sync takes it off Plex. |
+| GET | `/api/watchlist` | The signed-in user's watchlist, newest first: `type`, `tmdbId`, `title`, `year`, `addedAt`, `source` (`muse`, `plex`, `seerr`, `trakt` or `list`), `onPlex`, `onTrakt`, `posterPath`, `backdropPath`, `overview`. With Plex linked, opening it also pulls in Plex changes (at most every 5 minutes). |
+| PUT | `/api/watchlist/:type/:tmdbId` | Adds a `movie` or `tv` title. Optional `{ title, year }` for titles TMDB can't be asked about. Also adds it to the user's Plex and Trakt watchlists when they're linked. Returns `{ type, tmdbId, title, onPlex }`; 404 if the title isn't known. |
+| DELETE | `/api/watchlist/:type/:tmdbId` | Takes it off (and off Plex and Trakt). 404 if it isn't on the list. If Plex doesn't answer, it's gone from MUSE at once and the next sync takes it off Plex. |
 | GET | `/api/me/logins` | `{ plex, password, jellyfin, sso }`: how the signed-in user can sign in. |
 | POST | `/api/me/password` | `{ password, current? }`: sets or changes the user's password. `current` is required once one is set. |
 | POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |
@@ -92,7 +92,19 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/lists` | MUSE's featured lists, from the aggregator: its own charts first (trending, top 250, coming soon, popular on MUSE, best of the year; IDs `muse-…`), then featured copies of Trakt lists (`trakt-…`). `{ lists: [{ id, source (muse, trakt or tmdb), title, description, url, owner, count, etag, builtAt, items }] }`, each with its first 20 titles. A title is `{ media_type, id (TMDB), rank, title or name, overview, release_date or first_air_date, vote_average, poster_path, backdrop_path }`. Empty without an aggregator. |
 | GET | `/api/lists/search?q=` | Lists whose title matches (`q` 2–100 characters): ours first, then public Trakt lists not copied yet (opening one copies it). `{ lists: [...] }` without `items`. |
 | GET | `/api/lists/resolve?url=` | A pasted Trakt (`trakt.tv/users/<user>/lists/<slug>`, `trakt.tv/lists/<id>`) or TMDB (`themoviedb.org/list/<id>`) link as `{ id }`. 404 for anything else, with its own message for IMDb links (IMDb's pages turn away servers). |
-| GET | `/api/lists/:id` | One list with every title, plus `count` and `builtAt` (when its titles last changed). A Trakt or TMDB list nobody has opened yet is copied first. 404 if there's no such list; 503 without an aggregator. |
+| GET | `/api/lists/:id` | One list with every title (also the signed-in user's Trakt lists: `me-watchlist`, `me-recs-movie`, `me-recs-tv`, `me-list-<id>`, 401 for others), plus `count` and `builtAt` (when its titles last changed). A Trakt or TMDB list nobody has opened yet is copied first. 404 if there's no such list; 503 without an aggregator. |
+| GET | `/api/lists/subscriptions` | The user's subscriptions: `{ id, listId, title, mode, options, syncedAt, result, acted, createdAt }`. With `?items=1` each also has its list's first 20 titles (for Home). |
+| POST | `/api/lists/subscriptions/preview` | `{ listId, mode, options? }` → what subscribing would do, without doing it: `{ total, matching, owned, excluded, onWatchlist, toAct, firstSync, perSync, sample }`. |
+| POST | `/api/lists/subscriptions` | Subscribe `{ listId, mode, options? }` (subscribing again replaces it). `mode`: `shelf` (shown on Home), `watchlist` (new titles go on the user's watchlist) or `add` (added, or asked for under the user's own permissions, quota and rating cap). `options`: `types` (`movie`, `tv`), `minRating`, `yearFrom`, `yearTo`, `perSync` (default 25 a check), `onLeave` (`keep` or `unmonitor`: stop searching for a title once it leaves the list). Checked every 3 hours. |
+| PATCH, DELETE | `/api/lists/subscriptions/:id` | Change `{ mode?, options? }`, or unsubscribe (what it added stays). 404 for someone else's. |
+| POST | `/api/lists/subscriptions/:id/sync` | Check it now; returns `{ added, requested, watchlisted, owned, excluded, filtered, waiting, refused, left }`. |
+| GET | `/api/lists/exclusions` | Titles no list adds again: `{ type, tmdbId, title, reason, createdAt }`. A title lands here when it's removed from the library after a list added or asked for it. |
+| PUT, DELETE | `/api/lists/exclusions/:type/:tmdbId` | Exclude one (`{ title }`), or allow it again. Admin only. |
+| GET | `/api/me/trakt` | `{ available, connected, username, expired }`. `available` is false when the aggregator has no Trakt app. |
+| POST | `/api/me/trakt/device` | Starts Trakt sign-in: `{ userCode, verificationUrl, expiresIn, interval }`. The user enters the code at the URL. |
+| POST | `/api/me/trakt/device/poll` | `{ state }`: `pending`, `slow_down`, `connected` (with `username`; the watchlist is synced right away), `expired`, `denied` or `failed`. |
+| DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
+| GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
 | GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |

@@ -1,0 +1,192 @@
+// Subscribing to lists (preview, adding or asking under each person's own rules, exclusions, titles leaving) and Trakt
+// for each person (sign-in through the aggregator, refreshing tokens, their own lists, the watchlist kept in step).
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { aggregator, AGGREGATOR_HEADER } from '@muse/cache';
+import { Tmdb } from '@muse/metadata';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
+import { unseal } from '../src/secrets.ts';
+import { trakt } from '../src/trakt.ts';
+import { syncWatchlists } from '../src/watchlist.ts';
+import { skip, testDb, url } from './db.ts';
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+before(async () => { if (url) ({ db, drop } = await testDb('trakt')); });
+after(async () => { if (url) await drop(); });
+
+const TITLES: Record<string, Record<string, unknown>> = {
+  'movie/862': { id: 862, title: 'Toy Story', release_date: '1995-11-22', vote_average: 8, poster_path: '/toy.jpg', external_ids: {}, release_dates: { results: [] } },
+  'movie/603': { id: 603, title: 'The Matrix', release_date: '1999-03-31', vote_average: 8.2, poster_path: '/matrix.jpg', external_ids: {}, release_dates: { results: [] } },
+  'movie/13': { id: 13, title: 'Forgettable', release_date: '2001-01-01', vote_average: 5, external_ids: {}, release_dates: { results: [] } },
+  'tv/1399': { id: 1399, name: 'Game of Thrones', first_air_date: '2011-04-17', vote_average: 8.4, external_ids: {}, content_ratings: { results: [{ iso_3166_1: 'US', rating: 'TV-MA' }] } },
+};
+const card = (key: string, rank: number) => {
+  const [kind, id] = key.split('/');
+  const { external_ids: _, release_dates: __, content_ratings: ___, ...t } = TITLES[key]!;
+  return { media_type: kind, ...t, id: Number(id), rank };
+};
+
+// A pretend aggregator, Trakt and TMDB.
+let listKeys = ['movie/862', 'movie/603', 'tv/1399', 'movie/13'];
+let deviceChecks = 0;
+let access = 'acc-1';
+let refreshWorks = true;
+const traktWatch = new Map<string, { kind: 'movie' | 'tv'; id: number; title: string }>([['movie:13', { kind: 'movie', id: 13, title: 'Forgettable' }]]);
+const f = (async (input: string | URL, init?: RequestInit) => {
+  const u = new URL(String(input));
+  const json = (b: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json', ...headers } });
+  const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+  if (u.host === 'agg.test') {
+    const a = (b: unknown) => json(b, 200, { [AGGREGATOR_HEADER]: '1' });
+    if (u.pathname === '/v1/lists/trakt-9') return a({ id: 'trakt-9', source: 'trakt', title: 'Picks', description: '', count: listKeys.length, builtAt: new Date().toISOString(), items: listKeys.map((k, i) => card(k, i + 1)) });
+    if (u.pathname === '/v1/trakt/client') return a({ clientId: 'cid' });
+    if (u.pathname === '/v1/trakt/device/code') return a({ device_code: 'dev-123', user_code: 'ABCD1234', verification_url: 'https://trakt.tv/activate', expires_in: 600, interval: 5 });
+    if (u.pathname === '/v1/trakt/device/token') return a(++deviceChecks === 1 ? { state: 'pending' } : { state: 'ok', access_token: 'acc-1', refresh_token: 'ref-1', expires_in: 86400, created_at: Math.floor(Date.now() / 1000) });
+    if (u.pathname === '/v1/trakt/token') {
+      if (!refreshWorks || body.refresh_token !== 'ref-1') return a({ state: 'failed' });
+      access = 'acc-2';
+      return a({ state: 'ok', access_token: 'acc-2', refresh_token: 'ref-2', expires_in: 86400, created_at: Math.floor(Date.now() / 1000) });
+    }
+    if (u.pathname === '/v1/trakt/revoke') return a({ state: 'ok' });
+    return json({ error: 'nope' }, 404, { [AGGREGATOR_HEADER]: '1' });
+  }
+  if (u.host === 'api.trakt.tv') {
+    const h = new Headers(init?.headers);
+    assert.equal(h.get('trakt-api-key'), 'cid');
+    if (h.get('authorization') !== `Bearer ${access}`) return json({}, 401);
+    const p = u.pathname;
+    if (p === '/users/settings') return json({ user: { username: 'Kid', ids: { slug: 'kid' } } });
+    if (p === '/sync/watchlist/movies,shows' || p === '/sync/watchlist/movies,shows/rank') return json([...traktWatch.values()].map((w) => (w.kind === 'movie' ? { movie: { title: w.title, ids: { trakt: 1, slug: 's', tmdb: w.id } } } : { show: { title: w.title, ids: { trakt: 1, slug: 's', tmdb: w.id } } })));
+    if (p === '/sync/watchlist' || p === '/sync/watchlist/remove') {
+      const items = [...((body.movies as { ids: { tmdb: number } }[]) ?? []).map((m) => ['movie', m.ids.tmdb] as const), ...((body.shows as { ids: { tmdb: number } }[]) ?? []).map((s) => ['tv', s.ids.tmdb] as const)];
+      for (const [kind, id] of items) {
+        if (p === '/sync/watchlist') traktWatch.set(`${kind}:${id}`, { kind, id, title: String(TITLES[`${kind}/${id}`]?.title ?? TITLES[`${kind}/${id}`]?.name) });
+        else traktWatch.delete(`${kind}:${id}`);
+      }
+      return json({});
+    }
+    if (p === '/users/me/lists') return json([{ name: 'Mine', description: null, item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } }]);
+    if (p === '/users/likes/lists') return json([{ list: { name: 'Shared with me', item_count: 3, privacy: 'public', ids: { trakt: 9, slug: 'picks' }, user: { username: 'Sam', ids: { slug: 'sam' } } } }]);
+    if (p === '/users/me/lists/77') return json({ name: 'Mine', item_count: 1, privacy: 'private', ids: { trakt: 77, slug: 'mine' }, user: { username: 'Kid', ids: { slug: 'kid' } } });
+    if (p === '/users/me/lists/77/items/movie,show') return json([{ movie: { title: 'Toy Story', year: 1995, ids: { trakt: 1, slug: 'toy', tmdb: 862 } } }, { movie: { title: 'No TMDB', ids: { trakt: 2, slug: 'x' } } }]);
+    if (p === '/recommendations/movies') return json([{ title: 'The Matrix', year: 1999, ids: { trakt: 3, slug: 'm', tmdb: 603 } }]);
+    return json({}, 404);
+  }
+  if (u.host === 'api.themoviedb.org') {
+    const t = TITLES[u.pathname.replace(/^\/3\//, '')];
+    return t ? json(t) : json({}, 404);
+  }
+  return json({}, 404);
+}) as typeof fetch;
+const tmdb = new Tmdb({ apiKey: 'k', fetch: f });
+
+test('subscribing: a preview first, then titles asked for under each person’s rules; exclusions and titles leaving', { skip }, async () => {
+  const app = buildApp({ db, tmdb, fetch: f, aggregator: 'http://agg.test', aggregatorToken: 't' });
+  await db.query(`insert into app_user (username, password_hash, roles) values ('boss', $1, '{admin}')`, [await hashPassword('boss password')]);
+  await db.query(`insert into app_user (username, password_hash, roles, rating_cap) values ('kid', $1, '{request}', 'PG-13')`, [await hashPassword('kid password')]);
+  const login = async (username: string, password: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password } })).headers['set-cookie']).split(';')[0]! });
+  const boss = await login('boss', 'boss password');
+  const kid = await login('kid', 'kid password');
+  const as = (h: { cookie: string }, method: string, u: string, payload?: object) => app.inject({ method: method as 'GET', url: u, headers: h, ...(payload ? { payload } : {}) });
+
+  const pre = (await as(kid, 'POST', '/api/lists/subscriptions/preview', { listId: 'trakt-9', mode: 'add', options: { minRating: 6 } })).json();
+  assert.equal(pre.total, 4);
+  assert.equal(pre.matching, 3, 'rated 5: held back by the filter');
+  assert.equal(pre.toAct, 3);
+  assert.deepEqual(pre.sample.map((s: { id: number }) => s.id), [862, 603, 1399]);
+  assert.equal((await db.query(`select count(*)::int as n from request`)).rows[0].n, 0, 'a preview does nothing');
+
+  const sub = (await as(kid, 'POST', '/api/lists/subscriptions', { listId: 'trakt-9', mode: 'add', options: { minRating: 6, onLeave: 'unmonitor' } })).json();
+  assert.equal(sub.title, 'Picks');
+  const r = (await as(kid, 'POST', `/api/lists/subscriptions/${sub.id}/sync`)).json();
+  assert.deepEqual([r.requested, r.refused, r.filtered, r.added], [2, 1, 1, 0], 'two asked for (awaiting approval), the TV-MA show is over the kid’s cap');
+  assert.equal((await db.query(`select count(*)::int as n from request where status = 'pending'`)).rows[0].n, 2);
+  const again = (await as(kid, 'POST', `/api/lists/subscriptions/${sub.id}/sync`)).json();
+  assert.equal(again.requested + again.refused, 0, 'each title is dealt with once');
+
+  // The admin's own subscription adds straight away; what's asked for already isn't asked again.
+  const mine = (await as(boss, 'POST', '/api/lists/subscriptions', { listId: 'trakt-9', mode: 'add', options: { types: ['tv'] } })).json();
+  const b = (await as(boss, 'POST', `/api/lists/subscriptions/${mine.id}/sync`)).json();
+  assert.deepEqual([b.added, b.filtered], [1, 3]);
+  const { rows: [got] } = await db.query(`select w.id from work w join external_id e on e.work_id = w.id where e.provider = 'tmdb' and e.namespace = 'tv' and e.value = '1399' and w.added_at is not null`);
+  assert.ok(got, 'Game of Thrones is in the library');
+
+  // Removed from the library after a list added it: excluded, and no list adds it again.
+  assert.equal((await as(boss, 'DELETE', `/api/library/${got.id}`)).statusCode, 204);
+  const ex = (await as(boss, 'GET', '/api/lists/exclusions')).json();
+  assert.deepEqual(ex.map((e: { type: string; tmdbId: number }) => [e.type, e.tmdbId]), [['tv', 1399]]);
+  assert.equal((await as(boss, 'POST', '/api/lists/subscriptions/preview', { listId: 'trakt-9', mode: 'add', options: { types: ['tv'] } })).json().excluded, 1);
+  assert.equal((await as(kid, 'DELETE', '/api/lists/exclusions/tv/1399')).statusCode, 403, 'only an admin lifts one');
+
+  // The Matrix leaves the list: marked, and (onLeave: unmonitor) not searched for any more once it's in the library.
+  await db.query(`update work w set added_at = now(), monitored = true from external_id e where e.work_id = w.id and e.provider = 'tmdb' and e.value = '603'`);
+  listKeys = ['movie/862', 'tv/1399', 'movie/13'];
+  assert.equal((await as(kid, 'POST', `/api/lists/subscriptions/${sub.id}/sync`)).json().left, 1);
+  assert.equal((await db.query(`select w.monitored from work w join external_id e on e.work_id = w.id where e.provider = 'tmdb' and e.value = '603'`)).rows[0].monitored, false);
+
+  // Watchlist mode, and someone else's subscription can't be touched.
+  const wl = (await as(kid, 'PATCH', `/api/lists/subscriptions/${sub.id}`, { mode: 'watchlist' })).json();
+  assert.equal(wl.mode, 'watchlist');
+  assert.equal((await as(boss, 'DELETE', `/api/lists/subscriptions/${sub.id}`)).statusCode, 404);
+  const shelves = (await as(kid, 'GET', '/api/lists/subscriptions?items=1')).json();
+  assert.equal(shelves[0].items.length, 3, 'Home gets each subscribed list’s titles');
+  assert.equal((await as(kid, 'DELETE', `/api/lists/subscriptions/${sub.id}`)).statusCode, 204);
+  await app.close();
+});
+
+test('Trakt: sign in with a code, their lists and recommendations, tokens refreshed, the watchlist kept in step both ways', { skip }, async () => {
+  const app = buildApp({ db, tmdb, fetch: f, aggregator: 'http://agg.test', aggregatorToken: 't' });
+  const login = async (username: string, password: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password } })).headers['set-cookie']).split(';')[0]! });
+  const kid = await login('kid', 'kid password');
+  const { rows: [{ id: kidId }] } = await db.query(`select id from app_user where username = 'kid'`);
+  const as = (method: string, u: string, payload?: object) => app.inject({ method: method as 'GET', url: u, headers: kid, ...(payload ? { payload } : {}) });
+
+  await db.query(`delete from watchlist_item`);
+  assert.equal((await as('PUT', '/api/watchlist/movie/862')).statusCode, 200, 'on the watchlist before Trakt is connected');
+  assert.deepEqual((await as('GET', '/api/me/trakt')).json(), { available: true, connected: false, username: null, expired: false });
+  const start = (await as('POST', '/api/me/trakt/device')).json();
+  assert.deepEqual([start.userCode, start.verificationUrl], ['ABCD1234', 'https://trakt.tv/activate']);
+  assert.equal((await as('POST', '/api/me/trakt/device/poll')).json().state, 'pending');
+  assert.deepEqual((await as('POST', '/api/me/trakt/device/poll')).json(), { state: 'connected', username: 'Kid' });
+  const { rows: [idn] } = await db.query(`select token, refresh_token, username from identity where user_id = $1 and provider = 'trakt'`, [kidId]);
+  assert.ok(idn.token.startsWith('v1:') && unseal(idn.token) === 'acc-1', 'tokens are kept sealed');
+
+  // Connecting synced the watchlist: Toy Story went to Trakt, Trakt's Forgettable came here.
+  assert.ok(traktWatch.has('movie:862'));
+  const wl = (await as('GET', '/api/watchlist')).json() as { tmdbId: number; source: string; onTrakt: boolean }[];
+  assert.deepEqual(wl.map((w) => [w.tmdbId, w.source, w.onTrakt]).sort(), [[13, 'trakt', true], [862, 'muse', true]]);
+
+  const lists = (await as('GET', '/api/me/trakt/lists')).json().lists as { id: string }[];
+  assert.deepEqual(lists.map((l) => l.id), ['me-watchlist', 'me-recs-movie', 'me-recs-tv', 'me-list-77', 'trakt-9'], 'a public liked list is read through MUSE’s copy');
+  const own = (await as('GET', '/api/lists/me-list-77')).json();
+  assert.deepEqual(own.items.map((i: { id: number; title: string; poster_path: string }) => [i.id, i.title, i.poster_path]), [[862, 'Toy Story', '/toy.jpg']]);
+
+  // A token about to run out is refreshed before use (the refresh token changes too).
+  await db.query(`update identity set expires_at = now() + interval '10 minutes' where user_id = $1 and provider = 'trakt'`, [kidId]);
+  const recs = (await as('GET', '/api/lists/me-recs-movie')).json();
+  assert.equal(recs.items[0].title, 'The Matrix');
+  const { rows: [after1] } = await db.query(`select token, refresh_token from identity where user_id = $1 and provider = 'trakt'`, [kidId]);
+  assert.deepEqual([unseal(after1.token), unseal(after1.refresh_token)], ['acc-2', 'ref-2']);
+  assert.equal((await app.inject({ url: '/api/lists/me-recs-movie' })).statusCode, 401, 'their lists need them signed in');
+
+  // Removed in MUSE: off Trakt too. Removed on Trakt: gone here at the next sync.
+  assert.equal((await as('DELETE', '/api/watchlist/movie/862')).statusCode, 204);
+  assert.ok(!traktWatch.has('movie:862'));
+  traktWatch.delete('movie:13');
+  await syncWatchlists(db, undefined, f, trakt(db, aggregator('http://agg.test', { token: 't', fetch: f }), f));
+  assert.equal((await as('GET', '/api/watchlist')).json().length, 0);
+
+  // The refresh token stops working: they're asked to connect again, and nothing breaks meanwhile.
+  refreshWorks = false;
+  await db.query(`update identity set expires_at = now() where user_id = $1 and provider = 'trakt'`, [kidId]);
+  assert.deepEqual((await as('GET', '/api/me/trakt/lists')).json(), { lists: [] });
+  assert.equal((await as('GET', '/api/me/trakt')).json().expired, true);
+  assert.equal((await db.query(`select count(*)::int as n from attention where dedupe_key = $1 and resolved_at is null`, [`trakt:${kidId}`])).rows[0].n, 1);
+
+  assert.equal((await as('DELETE', '/api/me/trakt')).statusCode, 204);
+  assert.equal((await db.query(`select count(*)::int as n from identity where user_id = $1 and provider = 'trakt'`, [kidId])).rows[0].n, 0);
+  await app.close();
+});

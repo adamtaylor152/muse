@@ -62,7 +62,7 @@ const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
-if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
+if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching
@@ -76,6 +76,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'plex-tokens', everyMs: 24 * HOUR }, // keep Plex tokens alive; renew Plex JWTs
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
+  { kind: 'sync-lists', everyMs: 3 * HOUR },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },

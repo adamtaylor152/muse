@@ -13,6 +13,9 @@ import { syncMediaServers } from './routes-mediaserver.ts';
 import { importPlexHistory, refreshPlays } from './plays.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
+import { syncLists, syncSubscription } from './lists.ts';
+import { trakt as traktClient } from './trakt.ts';
+import type { Aggregator } from '@muse/cache';
 import { librarySnapshot } from './stats.ts';
 import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
@@ -22,7 +25,9 @@ const root = async (db: pg.Pool, id: unknown) =>
   (await db.query<RootFolder>(`select id, path, kind from root_folder where id = $1`, [id])).rows[0];
 
 /** Job handlers, keyed by job kind. Integrations add theirs in main.ts. */
-export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fetch): Record<string, Handler> {
+export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fetch, agg?: Aggregator): Record<string, Handler> {
+  const t = traktClient(db, agg, f);
+  const lists = { db, tmdb, agg, fetch: f, t };
   return {
     'scan-root': async ({ rootId }) => {
       const r = await root(db, rootId);
@@ -83,7 +88,10 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'import-files': async ({ items, mode }) => { await importFiles(db, items as ImportItem[], mode === 'move' ? 'move' : 'keep'); },
     retention: async () => retentionJob(db),
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
-    'sync-watchlists': async () => syncWatchlists(db, tmdb, f),
+    'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
+    // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
+    'sync-lists': async () => syncLists(lists),
+    'sync-list': async ({ id }) => { await syncSubscription(lists, String(id)); },
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),
     'import-download': async ({ grabId, path, remote }) => importDownload(db, String(grabId), path ? String(path) : null, remote ? String(remote) : null),
