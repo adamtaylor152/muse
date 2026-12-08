@@ -1,4 +1,4 @@
-// One title, assembled from every provider we have: TMDB is the base record; TVDB, TVmaze, Wikidata and OMDb fill its
+// One title, assembled from every provider we have: TMDB is the base record; TVDB, TVmaze, Wikidata, IMDb and OMDb fill its
 // gaps and add scores. A provider's record is only used once it is shown to be the same title: it points back at our
 // TMDB or IMDb ID, or failing that its title and year agree. Anything else is left out and noted in `muse.match`.
 import type pg from 'pg';
@@ -14,7 +14,17 @@ type Wikidata = { idsFor(by: { wikidataId: string }): Promise<{ imdbId: string |
 /** Where an ID stands now, per the change feed: merged into another (`current` with a new value) or deleted upstream. */
 export type Resolve = (provider: string, namespace: string, value: string) => Promise<{ value: string; status: 'current' | 'deleted' }>;
 
-export type Sources = { tmdb: Tmdb; tvdb?: Tvdb; tvmaze?: Tvmaze; wikidata?: Wikidata; omdbKey?: string; fetch?: typeof fetch; resolve?: Resolve };
+/** One title from IMDb's own datasets (the aggregator imports them daily). */
+export type ImdbTitle = {
+  id: string; type: string; title: string; originalTitle: string; adult: boolean; startYear?: number; endYear?: number;
+  runtime?: number; genres: string[]; rating?: number; votes?: number; akas: string[];
+};
+
+export type Sources = {
+  tmdb: Tmdb; tvdb?: Tvdb; tvmaze?: Tvmaze; wikidata?: Wikidata; omdbKey?: string; fetch?: typeof fetch; resolve?: Resolve;
+  /** IMDb's record for an IMDb ID, from our imported copy of its datasets; undefined when it has none. */
+  imdb?: (id: string) => Promise<ImdbTitle | undefined>;
+};
 
 /** How each provider's record was tied to this title. `id`: it names our TMDB/IMDb ID. `title`: title and year agree. */
 export type Match = { source: string; id?: string | number; how: 'id' | 'title' | 'mismatch' | 'unavailable' | 'redirected' };
@@ -141,7 +151,7 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, requested: number, 
   }
 
   // OMDb by IMDb ID; its title and year guard against TMDB linking the wrong IMDb page.
-  let scores = {};
+  let scores: Record<string, number> = {};
   let omdbRuntime: number | undefined;
   const imdb = ext.imdb_id;
   if (imdb && src.omdbKey) {
@@ -157,14 +167,35 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, requested: number, 
     }
   }
 
+  // IMDb's datasets, checked the same way. IMDb is where OMDb gets its IMDb rating, so the two are one score: IMDb's own
+  // (fresher, from today's file) wins, and OMDb still supplies Rotten Tomatoes and Metacritic. Both full copies are kept.
+  let imdbRec: ImdbTitle | undefined;
+  if (imdb && src.imdb) {
+    const r = await ask('imdb', () => src.imdb!(imdb));
+    if (r) {
+      const ok = sameTitle(me, { titles: [r.title, r.originalTitle, ...r.akas], year: r.startYear });
+      match.push({ source: 'imdb', id: imdb, how: ok ? 'id' : 'mismatch' });
+      if (ok) imdbRec = r;
+    }
+  }
+  const scoreSources: Record<string, string> = Object.fromEntries(Object.keys(scores).map((k) => [k, 'omdb']));
+  if (imdbRec?.rating !== undefined) {
+    scores = { ...scores, imdb: imdbRec.rating, ...(imdbRec.votes !== undefined && { imdbVotes: imdbRec.votes }) };
+    scoreSources.imdb = 'imdb';
+    if (imdbRec.votes !== undefined) scoreSources.imdbVotes = 'imdb';
+  }
+
   // Gaps filled, TMDB kept where it has an answer.
   if (!t.overview && tvdb?.overview) t.overview = tvdb.overview;
-  if (kind === 'movie' && !t.runtime) t.runtime = omdbRuntime ?? tvdb?.runtime ?? t.runtime;
+  if (kind === 'movie' && !t.runtime) t.runtime = imdbRec?.runtime ?? omdbRuntime ?? tvdb?.runtime ?? t.runtime;
   if (kind === 'tv' && !t.episode_run_time?.length && tvdb?.averageRuntime) t.episode_run_time = [tvdb.averageRuntime];
 
   const muse = {
     ids: { tmdb: id, imdb: ext.imdb_id ?? null, tvdb: ext.tvdb_id ?? null, tvmaze: tvmazeId, wikidata: ext.wikidata_id ?? null },
     scores,
+    /** Which provider each score came from. */
+    scoreSources,
+    imdb: imdbRec && (({ akas: _, ...rest }) => rest)(imdbRec),
     tvdb: tvdb && { id: tvdb.id, name: tvdb.name, status: tvdb.status?.name, network: tvdb.originalNetwork?.name, score: tvdb.score, image: tvdb.image },
     match,
     partial,

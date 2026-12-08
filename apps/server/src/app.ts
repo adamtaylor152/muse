@@ -134,6 +134,14 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     return cachedJson(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
   });
 
+  // What's popular across MUSE installs this week, from the aggregator (only it can count installs). Nothing without one.
+  app.get<{ Querystring: { kind: 'movie' | 'tv' } }>('/api/popular', {
+    schema: { querystring: { type: 'object', required: ['kind'], properties: { kind: { enum: ['movie', 'tv'] } } } },
+  }, async (req) => {
+    if (!agg) return { titles: [] };
+    return agg.json<{ titles: unknown[] }>(`/v1/popular?kind=${req.query.kind}&days=7&limit=20`).catch(() => ({ titles: [] }));
+  });
+
   // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
   app.get<{ Params: { kind: 'movie' | 'tv'; id: number }; Querystring: { language?: string; include_video_language?: string } }>('/api/title/:kind/:id', {
     schema: {

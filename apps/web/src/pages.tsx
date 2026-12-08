@@ -72,6 +72,7 @@ export function Home() {
         )}
         {admin && <AttentionBanner />}
         <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
+        {c.popular.length > 0 && <Shelf title="Popular on MUSE this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
       </div>

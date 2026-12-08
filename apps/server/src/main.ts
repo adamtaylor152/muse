@@ -11,7 +11,7 @@ import { coreHandlers } from './worker.ts';
 import { serveWeb } from './web.ts';
 import { refreshHook } from './acquire.ts';
 import { loadAttributePack } from './changes.ts';
-import { getSetting } from './jobs.ts';
+import { getSetting, setSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { queueRefresh } from './routes-mediaserver.ts';
 import { startActivity } from './plays.ts';
@@ -38,7 +38,11 @@ if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb ?? process.env.TMDB_API_KEY;
 // MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
 const aggUrl = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
-const agg = aggUrl === 'off' ? undefined : aggregator(aggUrl, { token: process.env.MUSE_AGGREGATOR_TOKEN });
+// Each install registers once for its own token (kept in settings) so the aggregator can limit it on its own.
+const agg = aggUrl === 'off' ? undefined : aggregator(aggUrl, {
+  token: process.env.MUSE_AGGREGATOR_TOKEN,
+  store: { get: () => getSetting<string>(db, 'aggregator.token'), set: (t) => setSetting(db, 'aggregator.token', t) },
+});
 // The aggregator also publishes the change stream (edits, merged IDs, deletions): every install follows it unless
 // FEED_URL points somewhere else.
 if (agg && !process.env.FEED_URL) process.env.FEED_URL = `${aggUrl.replace(/\/+$/, '')}/v1`;

@@ -79,6 +79,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. |
+| GET | `/api/popular?kind=movie\|tv` | The 20 titles most MUSE installs read this week, from the aggregator: `{ titles: [{ id, installs, title or name, poster_path, … }] }`. Empty without an aggregator. |
 | GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
