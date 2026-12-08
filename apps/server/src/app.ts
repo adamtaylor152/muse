@@ -147,6 +147,35 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     return agg.json<{ titles: unknown[] }>(`/v1/popular?kind=${req.query.kind}&days=7&limit=20`).catch(() => ({ titles: [] }));
   });
 
+  // MUSE's lists, from the aggregator: its own charts (top rated, trending, coming soon…) and copies of public Trakt and
+  // TMDB lists. Without an aggregator there are none.
+  app.get('/api/lists', async () => {
+    if (!agg) return { lists: [] };
+    return agg.json<{ lists: unknown[] }>('/v1/lists').catch(() => ({ lists: [] }));
+  });
+  app.get<{ Querystring: { q: string } }>('/api/lists/search', {
+    schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 2, maxLength: 100 } } } },
+  }, async (req) => {
+    if (!agg) return { lists: [] };
+    return agg.json<{ lists: unknown[] }>(`/v1/lists/search?q=${encodeURIComponent(req.query.q)}`).catch(() => ({ lists: [] }));
+  });
+  /** A pasted link (Trakt, TMDB or IMDb list) as a list ID, or why it can't be one. */
+  app.get<{ Querystring: { url: string } }>('/api/lists/resolve', {
+    schema: { querystring: { type: 'object', required: ['url'], properties: { url: { type: 'string', maxLength: 500 } } } },
+  }, async (req, reply) => {
+    if (/\bimdb\.com\//i.test(req.query.url)) return reply.code(404).send({ error: 'IMDb lists can’t be read yet: IMDb turns away servers. Uploading an IMDb export is coming.' });
+    if (!agg) return reply.code(503).send({ error: 'Lists come from the MUSE aggregator, and this install doesn’t use it' });
+    return agg.json<{ id: string }>(`/v1/lists/resolve?url=${encodeURIComponent(req.query.url)}`).catch((err: { statusCode?: number; message: string }) =>
+      reply.code(err.statusCode === 404 ? 404 : 502).send({ error: err.statusCode === 404 ? 'That isn’t a list MUSE can read' : 'Lists aren’t available right now' }));
+  });
+  app.get<{ Params: { id: string } }>('/api/lists/:id', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: '^(muse|trakt|tmdb)-[a-z0-9-]{1,40}$' } } } },
+  }, async (req, reply) => {
+    if (!agg) return reply.code(503).send({ error: 'Lists come from the MUSE aggregator, and this install doesn’t use it' });
+    return agg.json(`/v1/lists/${req.params.id}`).catch((err: { statusCode?: number }) =>
+      reply.code(err.statusCode === 404 ? 404 : 502).send({ error: err.statusCode === 404 ? 'No such list' : 'Lists aren’t available right now' }));
+  });
+
   // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
   app.get<{ Params: { kind: 'movie' | 'tv'; id: number }; Querystring: { language?: string; include_video_language?: string } }>('/api/title/:kind/:id', {
     schema: {
