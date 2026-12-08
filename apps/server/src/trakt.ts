@@ -274,7 +274,8 @@ export async function syncTraktWatchlist(db: pg.Pool, t: TraktClient, userId: st
   forgetTrakt(userId);
 }
 
-type Watched = { server_id: string; id: string; media_type: 'movie' | 'episode'; season: number | null; episode: number | null; watched_at: Date; tmdb: number };
+type Watched = { server_id: string; key: string; title: string; media_type: 'movie' | 'episode'; season: number | null; episode: number | null; watched_at: Date; tmdb: number };
+type NotFound = { movies?: { ids?: { tmdb?: number } }[]; shows?: { ids?: { tmdb?: number } }[] };
 const BATCH = 500;
 
 /**
@@ -283,17 +284,21 @@ const BATCH = 500;
  */
 export async function sendTraktHistory(db: pg.Pool, t: TraktClient, userId: string) {
   let sent = 0;
+  const missing: string[] = [];
   for (let round = 0; round < 10; round++) { // ponytail: 5,000 plays a run; a bigger backfill carries on next run
     const { rows } = await db.query<Watched>(
-      `select h.server_id, h.id, h.media_type, h.season, h.episode, coalesce(h.stopped_at, h.started_at) as watched_at, tmdb.value::int as tmdb
+      // A play's key is who, what and when it started: its id (the smallest session) can change when a later session
+      // merges into it, its start can't.
+      `select h.server_id, h.account || ':' || h.item_key || ':' || (extract(epoch from h.started_at) * 1000000)::bigint as key,
+         coalesce(h.show_title, h.title, '') as title, h.media_type, h.season, h.episode, coalesce(h.stopped_at, h.started_at) as watched_at, tmdb.value::int as tmdb
        from play_history h
        join app_user u on u.id = $1 and h.account in (u.plex_id, u.jellyfin_id)
        join identity i on i.user_id = u.id and i.provider = 'trakt' and i.token is not null and i.history_from is not null
-       cross join lateral (select e.value from external_id e where e.work_id = h.work_id and e.provider = 'tmdb'
+       cross join lateral (select e.value from external_id e where e.work_id = h.work_id and e.provider = 'tmdb' and e.status = 'current'
                            and e.namespace = case when h.media_type = 'movie' then 'movie' else 'tv' end limit 1) tmdb
        where h.complete and h.started_at >= i.history_from
          and (h.media_type = 'movie' or (h.media_type = 'episode' and h.season is not null and h.episode is not null))
-         and not exists (select 1 from trakt_history_sent s where s.user_id = $1 and s.server_id = h.server_id and s.play_id = h.id)
+         and not exists (select 1 from trakt_history_sent s where s.user_id = $1 and s.server_id = h.server_id and s.play_id = h.account || ':' || h.item_key || ':' || (extract(epoch from h.started_at) * 1000000)::bigint)
        order by h.started_at, h.season, h.episode limit ${BATCH}`, [userId]);
     if (!rows.length) break;
     const at = (r: Watched) => new Date(r.watched_at).toISOString();
@@ -302,13 +307,19 @@ export async function sendTraktHistory(db: pg.Pool, t: TraktClient, userId: stri
       ids: { tmdb },
       seasons: [...Map.groupBy(eps, (e) => e.season!)].map(([number, es]) => ({ number, episodes: es.map((e) => ({ number: e.episode!, watched_at: at(e) })) })),
     }));
-    await t.call(userId, '/sync/history', { method: 'POST', body: { movies, shows } });
-    await db.query(`insert into trakt_history_sent (user_id, server_id, play_id) select $1, unnest($2::uuid[]), unnest($3::text[]) on conflict do nothing`,
-      [userId, rows.map((r) => r.server_id), rows.map((r) => r.id)]);
-    sent += rows.length;
+    const res = await t.call<{ not_found?: NotFound } | undefined>(userId, '/sync/history', { method: 'POST', body: { movies, shows } });
+    // Titles Trakt doesn't know are kept as not found (so they aren't sent again every run) and reported.
+    // ponytail: matched by film or show; an unknown episode of a known show isn't told apart (Trakt adds the rest).
+    const unknownMovies = new Set((res?.not_found?.movies ?? []).map((m) => m.ids?.tmdb));
+    const unknownShows = new Set((res?.not_found?.shows ?? []).map((m) => m.ids?.tmdb));
+    const found = rows.map((r) => !(r.media_type === 'movie' ? unknownMovies : unknownShows).has(r.tmdb));
+    await db.query(`insert into trakt_history_sent (user_id, server_id, play_id, found) select $1, unnest($2::uuid[]), unnest($3::text[]), unnest($4::boolean[]) on conflict do nothing`,
+      [userId, rows.map((r) => r.server_id), rows.map((r) => r.key), found]);
+    rows.forEach((r, i) => { if (!found[i]) missing.push(r.title); });
+    sent += found.filter(Boolean).length;
     if (rows.length < BATCH) break;
   }
-  return sent;
+  return { sent, missing };
 }
 
 /** The job: everyone who turned history on. A failure asks for attention and the plays wait for the next run. */
@@ -316,8 +327,12 @@ export async function sendAllTraktHistory(db: pg.Pool, t: TraktClient) {
   const { rows } = await db.query<{ user_id: string; username: string }>(`select i.user_id, u.username from identity i join app_user u on u.id = i.user_id where i.provider = 'trakt' and i.token is not null and i.history_from is not null`);
   for (const u of rows) {
     try {
-      await sendTraktHistory(db, t, u.user_id);
+      const { missing } = await sendTraktHistory(db, t, u.user_id);
       await resolve(db, `trakt-history:${u.user_id}`);
+      if (missing.length) {
+        const names = [...new Set(missing)];
+        await raise(db, { kind: 'watchlist', title: `Trakt didn’t recognise ${missing.length} of ${u.username}’s plays`, detail: `Not added to their Trakt history: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt-history-missing:${u.user_id}` });
+      }
     } catch (err) {
       await raise(db, { kind: 'watchlist', title: `Can’t send ${u.username}’s plays to Trakt`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt-history:${u.user_id}` });
     }
@@ -341,11 +356,13 @@ export function traktRoutes(app: FastifyInstance, { db, t }: { db: pg.Pool; t: T
     schema: { body: { type: 'object', required: ['enabled'], additionalProperties: false, properties: { enabled: { type: 'boolean' }, past: { type: 'boolean' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    const from = !req.body.enabled ? null : req.body.past ? '-infinity' : new Date().toISOString();
-    const { rowCount } = await db.query(`update identity set history_from = $2 where user_id = $1 and provider = 'trakt' and token is not null`, [req.user.id, from]);
-    if (!rowCount) return reply.code(409).send({ error: 'Connect Trakt first' });
-    if (from) await enqueue(db, 'trakt-history', {}, { dedupeKey: 'trakt-history' });
-    return { history: Boolean(from) };
+    // Turning it on again keeps the cutoff it already has (a retried request doesn't skip plays); `past` widens it.
+    const { rows: [row] } = await db.query<{ history_from: Date | null }>(
+      `update identity set history_from = case when not $2 then null when $3 then '-infinity'::timestamptz else coalesce(history_from, now()) end
+       where user_id = $1 and provider = 'trakt' and token is not null returning history_from`, [req.user.id, req.body.enabled, Boolean(req.body.past)]);
+    if (!row) return reply.code(409).send({ error: 'Connect Trakt first' });
+    if (row.history_from) await enqueue(db, 'trakt-history', {}, { dedupeKey: 'trakt-history' });
+    return { history: Boolean(row.history_from) };
   });
   app.post('/api/me/trakt/device', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
