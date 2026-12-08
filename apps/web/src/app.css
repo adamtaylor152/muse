@@ -12,6 +12,8 @@
   --wanted: #ffd60a;
   --problem: #ff453a;
   --info: #64d2ff;
+  --on-available: #00230b;
+  --on-wanted: #2b2300;
 
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Google Sans Text', 'Segoe UI', Roboto, system-ui, sans-serif;
   --font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Google Sans', 'Segoe UI', Roboto, system-ui, sans-serif;
@@ -19,6 +21,15 @@
   --radius: 12px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   color-scheme: dark;
+}
+/* Colour-blind friendly: blue, yellow and vermillion (after Okabe and Ito) stay apart with red-green colour blindness. */
+:root[data-palette='cvd'] {
+  --available: #56b4e9;
+  --pending: #cc79a7;
+  --wanted: #f0e442;
+  --problem: #ff7a33;
+  --on-available: #002338;
+  --on-wanted: #2b2700;
 }
 
 * { box-sizing: border-box; }
@@ -86,10 +97,10 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 
 /* ---------- Status badges (Seerr-style) ---------- */
 .badge { display: inline-flex; align-items: center; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #fff; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
-.badge-available { background: rgb(48 209 88 / 0.85); color: #00230b; }
-.badge-pending { background: rgb(125 122 255 / 0.9); }
-.badge-wanted { background: rgb(255 214 10 / 0.9); color: #2b2300; }
-.badge-problem { background: rgb(255 69 58 / 0.9); }
+.badge-available { background: color-mix(in srgb, var(--available) 85%, transparent); color: var(--on-available); }
+.badge-pending { background: color-mix(in srgb, var(--pending) 90%, transparent); }
+.badge-wanted { background: color-mix(in srgb, var(--wanted) 90%, transparent); color: var(--on-wanted); }
+.badge-problem { background: color-mix(in srgb, var(--problem) 90%, transparent); }
 .card-frame .badge { position: absolute; top: 8px; right: 8px; }
 
 /* ---------- Hero carousel ---------- */
@@ -167,7 +178,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 .banner:hover { background: rgb(255 255 255 / 0.12); }
 .banner > span:nth-child(2) { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.banner-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: rgb(255 69 58 / 0.2); color: var(--problem); flex-shrink: 0; }
+.banner-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: color-mix(in srgb, var(--problem) 20%, transparent); color: var(--problem); flex-shrink: 0; }
 
 /* ---------- Pages ---------- */
 .page { padding: 104px var(--gutter) 64px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
@@ -345,6 +356,7 @@ a.row-title:hover { text-decoration: underline; }
 .day-date { font-size: 13px; color: var(--muted); font-weight: 600; }
 .cal-item { display: flex; gap: 8px; align-items: center; padding: 6px; border-radius: 8px; background: rgb(0 0 0 / 0.35); border-left: 3px solid var(--wanted); font-size: 12px; }
 .cal-item.have { border-color: var(--available); }
+.cal-have { margin-left: auto; color: var(--available); font-weight: 700; }
 .cal-item.unmonitored { border-color: var(--muted); opacity: 0.7; }
 .cal-item img { width: 28px; aspect-ratio: 2 / 3; border-radius: 4px; object-fit: cover; }
 .cal-item span { display: grid; min-width: 0; }
@@ -456,7 +468,7 @@ a.row-title:hover { text-decoration: underline; }
 .unmatched { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .unmatched li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-radius: 10px; background: rgb(0 0 0 / 0.3); cursor: grab; }
 .unmatched select { height: 34px; border-radius: 8px; background: rgb(255 255 255 / 0.08); color: var(--text); border: 1px solid var(--hairline); }
-.episodes li.drop { background: rgb(48 209 88 / 0.2); box-shadow: inset 0 0 0 2px var(--available); }
+.episodes li.drop { background: color-mix(in srgb, var(--available) 20%, transparent); box-shadow: inset 0 0 0 2px var(--available); }
 .health { display: grid; gap: 14px; margin-top: 24px; }
 .health > h2 { font-size: 24px; }
 .health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }

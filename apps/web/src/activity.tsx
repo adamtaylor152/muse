@@ -263,6 +263,7 @@ export function Calendar() {
                   <strong>{r.seriesTitle}</strong>
                   <small>{r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release'}</small>
                 </span>
+                {r.hasFile && <span className="cal-have" role="img" aria-label="Have it" title="Have it">✓</span>}
               </Link>
             ))}
           </li>

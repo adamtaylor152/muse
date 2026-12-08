@@ -517,9 +517,16 @@ function WatchlistSync() {
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
+  const [cvd, setCvdState] = useState(() => document.documentElement.dataset.palette === 'cvd');
+  const setCvd = (on: boolean) => {
+    setCvdState(on);
+    localStorage.setItem('muse.palette', on ? 'cvd' : '');
+    document.documentElement.dataset.palette = on ? 'cvd' : '';
+  };
   return (
     <Panel title="Your account" lede={me ? `Signed in as ${me.username}.` : 'No accounts yet: MUSE is open to anyone on your network until you create one.'}>
       <BrowserPush />
+      <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
       {me && <WatchlistSync />}
       {me && (
         <div className="toolbar">

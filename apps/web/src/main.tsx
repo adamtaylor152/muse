@@ -10,6 +10,8 @@ import { Settings } from './settings.tsx';
 import { WorkPage } from './work.tsx';
 import { Shell } from './shell.tsx';
 
+document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
+
 const root = createRootRoute({ component: Shell });
 const page = (path: string, component: () => JSX.Element) => createRoute({ getParentRoute: () => root, path, component });
 
