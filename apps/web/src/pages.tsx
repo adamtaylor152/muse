@@ -399,6 +399,9 @@ export function Title() {
           <Badge status={status} resolution={resolutionOf(item, lib)} />
           <h1>{item.title}</h1>
           <Meta item={item} extra={[genres, runtime]} />
+          {about && about.scores.length > 0 && (
+            <ul className="hero-scores" aria-label="Ratings">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
+          )}
           {details?.tagline && <p className="tagline">{details.tagline}</p>}
           <p className="overview">{item.overview}</p>
           {about?.crew.map((g) => (
@@ -416,8 +419,10 @@ export function Title() {
           </div>
         </div>
       </div>
+      {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
+      {entry && <WorkPanel workId={entry.id} />}
       {about && showAbout && (
-        <section className="title-about">
+        <section className="title-section title-about" aria-label="About">
           <div className="title-about-main">
             {about.watch && (
               <div className="watch">
@@ -436,18 +441,14 @@ export function Title() {
               <h2>Links</h2>
               <ul>{about.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
             </div>
-            {entry && <WorkPanel workId={entry.id} />}
           </div>
-          <aside className="facts" aria-label="Details">
-            {about.scores.length > 0 && (
-              <ul className="facts-scores">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
-            )}
+          <aside className="facts grouped" aria-label="Details">
             <dl>{about.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
           </aside>
         </section>
       )}
       {seasons.length > 0 && (
-        <section className="seasons" aria-labelledby="seasons-title">
+        <section className="title-section seasons" aria-labelledby="seasons-title">
           <h2 id="seasons-title">Seasons</h2>
           <ul>
             {seasons.map((s) => {
@@ -461,8 +462,6 @@ export function Title() {
           </ul>
         </section>
       )}
-      {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
-      {entry && !showAbout && <div className="title-library"><WorkPanel workId={entry.id} /></div>}
       {(cast.length > 0 || related.length > 0) && (
         <div className="shelves title-shelves">
           {cast.length > 0 && <Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf>}

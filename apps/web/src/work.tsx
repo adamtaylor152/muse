@@ -94,55 +94,22 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
     toast(`Searching for ${e.title}. Results show up in Activity.`);
   };
 
-  return (
-    <section className="work-panel" aria-label="In your library">
-      {admin && (
-        <div className="toolbar">
-          <label className="switch"><input type="checkbox" checked={e.monitored} onChange={(x) => patch({ monitored: x.target.checked })} /> <span>Download new releases</span></label>
-          {targets && (
-            <label className="select-label">Quality
-              <select value={e.targetId ?? ''} onChange={(x) => patch({ targetId: x.target.value || null })}>
-                <option value="">Default ({targets.find((t) => t.isDefault)?.name ?? 'Balanced 1080p'})</option>
-                {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-            </label>
-          )}
-          {targets && e.kind !== 'album' && (
-            <div className="select-label" role="group" aria-label="Also keep">Also keep
-              <div className="versions">
-              {(e.versions ?? []).map((v) => (
-                <span key={v} className="chip">{targets.find((t) => t.id === v)?.name ?? 'Unknown'}
-                  <button aria-label={`Stop keeping the ${targets.find((t) => t.id === v)?.name} copy`} onClick={() => patch({ versions: (e.versions ?? []).filter((x) => x !== v) })}>×</button>
-                </span>
-              ))}
-              <select aria-label="Add another version" value="" onChange={(x) => x.target.value && patch({ versions: [...(e.versions ?? []), x.target.value] })}>
-                <option value="">Add a version…</option>
-                {targets.filter((t) => t.id !== (e.targetId ?? targets.find((d) => d.isDefault)?.id) && !(e.versions ?? []).includes(t.id)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-              </div>
-            </div>
-          )}
-          {e.kind === 'series' && (
-            <label className="select-label">Episode order
-              <select value={e.ordering ?? 'aired'} onChange={(x) => patch({ ordering: x.target.value })}>
-                <option value="aired">As aired</option>
-                <option value="dvd">DVD</option>
-                <option value="absolute">Absolute (anime)</option>
-              </select>
-            </label>
-          )}
-          {standalone && <button className="pill pill-glass" onClick={searchNow}>Search now</button>}
-          {standalone && <button className="pill pill-glass" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
-          {data.files.length > 0 && <button className="pill pill-glass" onClick={() => setRename(true)}>Rename files</button>}
-          {e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
-        </div>
-      )}
-      <div className="work-facts muted">
-        {e.path && <span>Folder: {e.path}</span>}
-        {e.sizeOnDisk > 0 && <span>{bytes(e.sizeOnDisk)} on disk</span>}
-        {e.episodes && <span>{e.episodes.have} of {e.episodes.total} episodes</span>}
-      </div>
+  const defaultName = targets?.find((t) => t.isDefault)?.name ?? 'Balanced 1080p';
+  const single = !data.seasons.length && data.files.length === 1 ? data.files[0] : undefined;
+  const summary = [
+    e.episodes && `${e.episodes.have} of ${e.episodes.total} episodes`,
+    single && fileLabel(single),
+    e.sizeOnDisk > 0 && `${bytes(e.sizeOnDisk)} on disk`,
+  ].filter(Boolean).join(', ') || 'Nothing downloaded yet';
 
+  return (
+    <section className={standalone ? 'work-panel' : 'work-panel title-section'} aria-label="Your copy">
+      <div className="copy-main">
+      <header className="copy-head">
+        {!standalone && <h2>Your copy</h2>}
+        <p className="copy-summary">{summary}</p>
+        {e.path && <p className="muted fine copy-path" title={e.path}>{e.path}</p>}
+      </header>
       {admin && unmatched.length > 0 && (
         <div className="callout">
           <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
@@ -164,7 +131,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
       {data.seasons.length > 0 && (
         <div className="season-list">
           <div className="section-head">
-            <h2>Seasons</h2>
+            <h3>Seasons</h3>
             {admin && <button className="link-btn" onClick={async () => { await api(`/works/${workId}/monitor-future`, { method: 'POST' }); reload(); toast('Only new episodes will be downloaded.'); }}>Only download new episodes</button>}
           </div>
           {[...data.seasons].reverse().map((s) => {
@@ -208,27 +175,75 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
         </div>
       )}
 
-      {data.files.length > 0 && !data.seasons.length && (
+      {data.files.length > (single ? 1 : 0) && !data.seasons.length && (
         <div>
-          <h2>Files</h2>
+          <h3>Files</h3>
           <ul className="files">
             {data.files.map((f) => (
               <li key={f.id}>
                 <span className="file-name">{f.path.split('/').pop()}</span>
-                <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.facts.resolution, f.facts.source, f.facts.videoCodec, f.facts.releaseGroup, bytes(f.size)].filter(Boolean).join(', ')}</small>
+                <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, fileLabel(f), f.facts.releaseGroup, bytes(f.size)].filter(Boolean).join(', ')}</small>
               </li>
             ))}
           </ul>
         </div>
       )}
+      {single && <p className="muted fine file-name">{single.path.split('/').pop()}{single.facts.releaseGroup ? `, released by ${single.facts.releaseGroup}` : ''}</p>}
 
       {data.activity.length > 0 && (
-        <div>
-          <h2>History</h2>
+        <details className="copy-history">
+          <summary><h3>History</h3><span className="muted">{ago(data.activity[0]!.at)}: {data.activity[0]!.message}</span></summary>
           <ol className="timeline compact">{data.activity.slice(0, 8).map((a) => <li key={a.id}><time dateTime={a.at}>{ago(a.at)}</time><div className="timeline-body"><p>{a.message}</p></div></li>)}</ol>
-        </div>
+        </details>
       )}
-      <div><ReportProblem workId={workId} title={e.title} /></div>
+      </div>
+
+      <aside className="copy-side" aria-label="Download settings">
+        {admin && (
+          <ul className="grouped">
+            <li><label className="setting switch"><span>Download new releases</span><input type="checkbox" checked={e.monitored} onChange={(x) => patch({ monitored: x.target.checked })} /></label></li>
+            {targets && (
+              <li><label className="setting"><span>Quality</span>
+                <select value={e.targetId ?? ''} onChange={(x) => patch({ targetId: x.target.value || null })}>
+                  <option value="">{defaultName} (default)</option>
+                  {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              </label></li>
+            )}
+            {targets && e.kind !== 'album' && (
+              <li><div className="setting" role="group" aria-label="Also keep"><span>Also keep</span>
+                <div className="versions">
+                  {(e.versions ?? []).map((v) => (
+                    <span key={v} className="chip">{targets.find((t) => t.id === v)?.name ?? 'Unknown'}
+                      <button aria-label={`Stop keeping the ${targets.find((t) => t.id === v)?.name} copy`} onClick={() => patch({ versions: (e.versions ?? []).filter((x) => x !== v) })}>×</button>
+                    </span>
+                  ))}
+                  <select aria-label="Add another version" value="" onChange={(x) => x.target.value && patch({ versions: [...(e.versions ?? []), x.target.value] })}>
+                    <option value="">{e.versions?.length ? 'Add another…' : 'Only one copy'}</option>
+                    {targets.filter((t) => t.id !== (e.targetId ?? targets.find((d) => d.isDefault)?.id) && !(e.versions ?? []).includes(t.id)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                </div>
+              </div></li>
+            )}
+            {e.kind === 'series' && (
+              <li><label className="setting"><span>Episode order</span>
+                <select value={e.ordering ?? 'aired'} onChange={(x) => patch({ ordering: x.target.value })}>
+                  <option value="aired">As aired</option>
+                  <option value="dvd">DVD</option>
+                  <option value="absolute">Absolute (anime)</option>
+                </select>
+              </label></li>
+            )}
+          </ul>
+        )}
+        <div className="copy-actions">
+          {admin && standalone && <button className="pill pill-glass" onClick={searchNow}>Search now</button>}
+          {admin && standalone && <button className="pill pill-glass" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
+          {admin && data.files.length > 0 && <button className="pill pill-glass" onClick={() => setRename(true)}>Rename files</button>}
+          {admin && e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
+          <ReportProblem workId={workId} title={e.title} />
+        </div>
+      </aside>
       {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}

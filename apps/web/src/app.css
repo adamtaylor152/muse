@@ -157,7 +157,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .person-card .card-frame { aspect-ratio: 2 / 3; }
 .person-card .card-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .person-initials { display: grid; place-items: center; width: 100%; height: 100%; font-size: 28px; font-weight: 600; color: var(--muted); }
-.title-shelves { margin-top: 0; padding-top: 24px; }
+.title-shelves { margin-top: 0; padding-top: 48px; }
 .poster-card .card-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- Person page ---------- */
@@ -223,9 +223,17 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .crew { color: var(--muted); font-size: 15px; }
 .crew a { color: var(--text); }
 .crew a:hover { text-decoration: underline; }
-.title-about { position: relative; display: grid; grid-template-columns: 1fr minmax(280px, 360px); gap: 40px; align-items: start; padding: 40px var(--gutter) 0; }
-.title-about h2 { font-size: 20px; margin-bottom: 12px; }
-.title-about-main { display: grid; gap: 32px; align-content: start; }
+/* Below the hero: each section is a main column plus a 360px side list, on one shared grid. */
+.title-section, .work-panel { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 24px 56px; align-items: start; }
+.title-section { padding: 56px var(--gutter) 0; }
+.title-section h2, .work-panel h2 { font-size: 22px; margin-bottom: 12px; }
+.title-section h3, .work-panel h3 { font-size: 17px; margin: 0 0 10px; }
+.title-about-main { display: grid; gap: 36px; align-content: start; }
+.hero-scores { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 14px; }
+.hero-scores li { display: inline-flex; align-items: center; gap: 7px; }
+.hero-scores strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+.grouped { list-style: none; margin: 0; padding: 0; border: 1px solid var(--hairline); border-radius: var(--radius); background: rgb(255 255 255 / 0.04); overflow: hidden; }
+.grouped > li + li { border-top: 1px solid var(--hairline); }
 .providers { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-wrap: wrap; gap: 10px; }
 .providers li { display: flex; align-items: center; gap: 10px; padding: 6px 14px 6px 6px; border-radius: 999px; background: rgb(255 255 255 / 0.07); font-size: 15px; }
 .providers img { width: 32px; height: 32px; border-radius: 8px; }
@@ -233,17 +241,13 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .fine a { color: var(--text); text-decoration: underline; }
 .title-links ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .title-links .pill { height: 36px; padding: 0 16px; font-size: 14px; }
-.facts { border: 1px solid var(--hairline); border-radius: var(--radius); background: rgb(255 255 255 / 0.04); overflow: hidden; }
-.facts-scores { list-style: none; margin: 0; padding: 14px 18px; display: flex; flex-wrap: wrap; gap: 6px 18px; border-bottom: 1px solid var(--hairline); font-size: 14px; color: var(--muted); }
-.facts-scores strong { color: var(--text); font-size: 17px; font-variant-numeric: tabular-nums; }
-.facts-scores li { display: inline-flex; align-items: center; gap: 7px; }
 .rating-icon { flex: none; display: block; }
 .facts dl { margin: 0; }
 .facts dl > div { display: flex; justify-content: space-between; gap: 16px; padding: 11px 18px; font-size: 15px; }
 .facts dl > div + div { border-top: 1px solid var(--hairline); }
 .facts dt { font-weight: 600; }
 .facts dd { margin: 0; color: var(--muted); text-align: right; }
-.seasons { padding: 48px var(--gutter) 64px; display: grid; gap: 16px; }
+.title-section.seasons { grid-template-columns: 1fr; gap: 16px; }
 .seasons h2 { font-size: 22px; }
 .seasons ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-width: 900px; }
 .seasons li { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 16px; padding: 14px 20px; border-radius: 14px; background: rgb(255 255 255 / 0.07); }
@@ -301,8 +305,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   .title-body { grid-template-columns: 120px 1fr; gap: 20px; padding-top: 30vh; }
   .seasons li { grid-template-columns: 1fr auto; }
   .seasons li .muted { grid-column: 1; grid-row: 2; }
-  .title-about { grid-template-columns: 1fr; }
-  .facts { order: -1; }
+  .title-section, .work-panel { grid-template-columns: minmax(0, 1fr); }
+  .title-section { padding-top: 40px; }
   .issue { flex-direction: column; align-items: flex-start; }
 }
 @media (max-width: 520px) {
@@ -409,10 +413,27 @@ a.row-title:hover { text-decoration: underline; }
 @media (max-width: 820px) { .calendar { grid-template-columns: 1fr; } .day { min-height: 0; } .day:not(:has(.cal-item)):not(.today) { display: none; } }
 
 /* ---------- Library panel on title pages ---------- */
-.title-library { padding: 32px var(--gutter) 64px; }
-.work-panel { display: grid; gap: 28px; max-width: 1000px; }
-.work-panel h2 { font-size: 22px; margin-bottom: 12px; }
-.work-facts { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 14px; }
+.copy-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; min-width: 0; }
+.copy-head { display: grid; gap: 4px; }
+.copy-summary { font-size: 20px; font-weight: 500; }
+.copy-path { overflow-wrap: anywhere; }
+.copy-side { display: grid; gap: 16px; }
+.copy-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.setting { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-height: 52px; padding: 8px 18px; font-size: 15px; }
+.setting.switch { display: flex; }
+.setting > span { flex: none; }
+.setting select { min-width: 0; height: 36px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-size: 15px; text-align: right; cursor: pointer; }
+.setting .versions { justify-content: flex-end; }
+.setting select:hover { color: var(--text); background: var(--glass); }
+.setting select:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.copy-history summary { display: flex; align-items: baseline; gap: 14px; cursor: pointer; list-style: none; min-width: 0; }
+.copy-history summary::-webkit-details-marker { display: none; }
+.copy-history summary h3 { margin: 0; flex-shrink: 0; }
+.copy-history summary h3::after { content: ' ›'; color: var(--muted); }
+.copy-history[open] summary h3::after { content: ' ⌄'; }
+.copy-history summary .muted { min-width: 0; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy-history[open] summary .muted { display: none; }
+.copy-history .timeline { margin-top: 10px; }
 .work-head { display: flex; align-items: end; gap: 24px; }
 .work-cover { width: 160px; aspect-ratio: 2 / 3; border-radius: var(--radius); object-fit: cover; }
 .work-cover.square { aspect-ratio: 1; }

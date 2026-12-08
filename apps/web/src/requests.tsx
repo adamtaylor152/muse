@@ -152,7 +152,7 @@ export function ReportProblem({ workId, title }: { workId: string; title: string
       toast((e as Error).message);
     }
   };
-  if (!open) return <button className="pill pill-glass pill-lg" onClick={() => setOpen(true)}>Report a problem</button>;
+  if (!open) return <button className="pill pill-glass" onClick={() => setOpen(true)}>Report a problem</button>;
   return (
     <div className="report">
       <select aria-label="What’s wrong" value={kind} onChange={(e) => setKind(e.target.value)}>
