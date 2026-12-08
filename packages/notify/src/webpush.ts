@@ -10,8 +10,11 @@ const hkdf = (salt: Uint8Array, ikm: Uint8Array, info: Uint8Array, len: number) 
 export function generateVapidKeys(): VapidKeys {
   const ecdh = createECDH('prime256v1');
   ecdh.generateKeys();
-  return { publicKey: b64u(ecdh.getPublicKey()), privateKey: b64u(ecdh.getPrivateKey()) };
+  return { publicKey: b64u(ecdh.getPublicKey()), privateKey: b64u(pad32(ecdh.getPrivateKey())) };
 }
+
+// getPrivateKey() drops leading zero bytes (1 key in 256); keys are stored and signed at the full 32 bytes JWK specifies.
+const pad32 = (b: Buffer) => (b.length >= 32 ? b : Buffer.concat([Buffer.alloc(32 - b.length), b]));
 
 /**
  * RFC 8291 message encryption with the RFC 8188 aes128gcm content coding (single record).
@@ -49,7 +52,7 @@ export function encryptPayload(
 export function vapidJwt(audience: string, subject: string, keys: VapidKeys, now: Date = new Date()): string {
   const pub = fromB64u(keys.publicKey);
   const key = createPrivateKey({
-    key: { kty: 'EC', crv: 'P-256', d: keys.privateKey, x: b64u(pub.subarray(1, 33)), y: b64u(pub.subarray(33, 65)) },
+    key: { kty: 'EC', crv: 'P-256', d: b64u(pad32(fromB64u(keys.privateKey))), x: b64u(pub.subarray(1, 33)), y: b64u(pub.subarray(33, 65)) },
     format: 'jwk',
   });
   const enc = (o: unknown) => b64u(Buffer.from(JSON.stringify(o)));
