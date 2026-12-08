@@ -26,6 +26,8 @@ export type LibraryEntry = {
   versions: string[];
   sizeOnDisk: number;
   episodes: { have: number; total: number } | null;
+  /** The resolution most of its files have (best wins a tie), for the badge beside "In library". */
+  resolution: string | null;
 };
 
 const KIND = { movie: 'movie', tv: 'series' } as const;
@@ -57,7 +59,9 @@ const SELECT = `
          coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
          coalesce((select sum(f.size) from file f where f.work_id = w.id), 0)::float8 as size,
          (select count(*) from file f where f.work_id = w.id)::int as files,
-         ep.total, ep.have
+         ep.total, ep.have,
+         (select f.facts->>'resolution' from file f where f.work_id = w.id and f.facts ? 'resolution'
+          group by 1 order by count(*) desc, array_position(array['2160p','1080p','720p','576p','480p'], f.facts->>'resolution') limit 1) as resolution
   from work w
   left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
   left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
@@ -66,7 +70,7 @@ const SELECT = `
 
 type Row = {
   id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tmdb_id: string | null;
-  overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null;
+  overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null; resolution: string | null;
 };
 
 const toEntry = (r: Row): LibraryEntry => ({
@@ -89,6 +93,7 @@ const toEntry = (r: Row): LibraryEntry => ({
   versions: r.versions,
   sizeOnDisk: r.size,
   episodes: r.kind === 'series' ? { have: r.have ?? 0, total: r.total ?? 0 } : null,
+  resolution: r.resolution,
 });
 
 export async function listLibrary(db: Db): Promise<LibraryEntry[]> {

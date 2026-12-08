@@ -126,7 +126,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
             </label>
           )}
           {standalone && <button className="pill pill-glass" onClick={searchNow}>Search now</button>}
-          <button className="pill pill-glass" onClick={() => setSearch({ label: e.title })}>Choose a release</button>
+          {standalone && <button className="pill pill-glass" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
           {data.files.length > 0 && <button className="pill pill-glass" onClick={() => setRename(true)}>Rename files</button>}
           {e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
         </div>
@@ -224,7 +224,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
 
 // ---------- Manual release search ----------
 type Release = { guid: string; title: string; sizeBytes?: number; seeders?: number; peers?: number; protocol: 'torrent' | 'usenet'; indexer: string; publishedAt?: string; flags?: string[] };
-type Facts = { quality: string; resolution: string | null; languages: string[]; group: string | null; season: number | null; episodes: number[] | null; seasonPack: boolean; title: string };
+type Facts = { quality: string; resolution: string | null; source: string | null; codec: string | null; hdr: string[]; audio: string[]; edition: string | null; service: string | null; proper: boolean; languages: string[]; group: string | null; season: number | null; episodes: number[] | null; seasonPack: boolean; title: string };
 type Decision = { rank: number; release: Release; accepted: boolean; verdict: string; rejections: string[]; unitIds: string[]; facts: Facts };
 type SortKey = 'rank' | 'quality' | 'size' | 'age' | 'seeders' | 'indexer';
 
@@ -251,13 +251,20 @@ const SORTS: Record<SortKey, (a: Decision, b: Decision) => number> = {
   indexer: (a, b) => a.release.indexer.localeCompare(b.release.indexer) || a.rank - b.rank,
 };
 const SORT_LABEL: [SortKey, string][] = [['rank', 'Best'], ['quality', 'Quality'], ['size', 'Size'], ['age', 'Newest'], ['seeders', 'Seeders'], ['indexer', 'Indexer']];
+export const RES_LABEL: Record<string, string> = { '2160p': '4K', '1080p': '1080p', '720p': '720p', '576p': 'SD', '480p': 'SD' };
+const SOURCE_LABEL: Record<string, string> = { remux: 'Remux', bluray: 'Blu-ray', webdl: 'WEB-DL', webrip: 'WEBRip', web: 'Web', hdtv: 'HDTV', dvd: 'DVD', telesync: 'Telesync', cam: 'Cam' };
+const CODEC_LABEL: Record<string, string> = { h265: 'H.265', h264: 'H.264', av1: 'AV1', xvid: 'XviD', vc1: 'VC-1', mpeg2: 'MPEG-2' };
+const HDR_LABEL: Record<string, string> = { dv: 'Dolby Vision', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', hlg: 'HLG' };
+const AUDIO_LABEL: Record<string, string> = { truehd: 'TrueHD', 'dts-hd-ma': 'DTS-HD MA', 'dts-x': 'DTS:X', 'dts-hd': 'DTS-HD', dts: 'DTS', ddp: 'DD+', dd: 'DD', aac: 'AAC', flac: 'FLAC', opus: 'Opus', pcm: 'PCM', mp3: 'MP3', atmos: 'Atmos' };
+const SERVICE_LABEL: Record<string, string> = { AMZN: 'Amazon', NF: 'Netflix', DSNP: 'Disney+', ATVP: 'Apple TV+', HMAX: 'Max', MAX: 'Max', HULU: 'Hulu', PCOK: 'Peacock', PMTP: 'Paramount+', CRAV: 'Crave', STAN: 'Stan', CR: 'Crunchyroll', iT: 'iTunes', ROKU: 'Roku', VUDU: 'Vudu' };
+const audioOf = (f: Facts) => f.audio.map((a) => AUDIO_LABEL[a] ?? a).join(' ');
 const coverage = (f: Facts) => f.season === null ? '' : f.seasonPack ? `Season ${f.season}` : f.episodes?.length ? `S${String(f.season).padStart(2, '0')}${f.episodes.map((e) => `E${String(e).padStart(2, '0')}`).join('')}` : '';
 
 /**
  * Every release your indexers have for a title (or an episode), best first: why each one fits or doesn't, sortable and
  * filterable, with a search in your own words when the name is unusual. Rejected releases ask before downloading.
  */
-function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: string; season?: number; episode?: number; label: string; onClose: () => void }) {
+export function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: string; season?: number; episode?: number; label: string; onClose: () => void }) {
   const [text, setText] = useState('');
   const [query, setQuery] = useState('');
   const [fresh, setFresh] = useState(0);
@@ -272,6 +279,8 @@ function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: st
   const [res, setRes] = useState('');
   const [indexer, setIndexer] = useState('');
   const [protocol, setProtocol] = useState('');
+  const [codec, setCodec] = useState('');
+  const [hdr, setHdr] = useState('');
   const [open, setOpen] = useState<string>();
   const [override, setOverride] = useState<Record<string, { season: string; episodes: string }>>({});
   // A search in your own words can find anything, so every result shows and you say which episodes it covers.
@@ -296,9 +305,12 @@ function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: st
   const all = data ?? [];
   const indexers = [...new Set(all.map((d) => d.release.indexer))].sort();
   const resolutions = [...new Set(all.map((d) => d.facts.resolution).filter(Boolean) as string[])].sort((a, b) => (RES_ORDER[b] ?? 0) - (RES_ORDER[a] ?? 0));
+  const codecs = [...new Set(all.map((d) => d.facts.codec).filter(Boolean) as string[])].sort();
+  const hasHdr = all.some((d) => d.facts.hdr.length) && all.some((d) => !d.facts.hdr.length);
   const shown = all
     .filter((d) => showAll || own || d.accepted)
-    .filter((d) => (!res || d.facts.resolution === res) && (!indexer || d.release.indexer === indexer) && (!protocol || d.release.protocol === protocol))
+    .filter((d) => (!res || d.facts.resolution === res) && (!indexer || d.release.indexer === indexer) && (!protocol || d.release.protocol === protocol)
+      && (!codec || d.facts.codec === codec) && (!hdr || (hdr === 'hdr') === d.facts.hdr.length > 0))
     .sort(SORTS[sort]);
   const fits = all.filter((d) => d.accepted).length;
   const pickedUnits = season !== undefined;
@@ -318,6 +330,12 @@ function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: st
             </label>
             {resolutions.length > 1 && <label className="select-label">Quality
               <select value={res} onChange={(e) => setRes(e.target.value)}><option value="">Any</option>{resolutions.map((r) => <option key={r}>{r}</option>)}</select>
+            </label>}
+            {codecs.length > 1 && <label className="select-label">Encoding
+              <select value={codec} onChange={(e) => setCodec(e.target.value)}><option value="">Any</option>{codecs.map((c) => <option key={c} value={c}>{CODEC_LABEL[c] ?? c}</option>)}</select>
+            </label>}
+            {hasHdr && <label className="select-label">HDR
+              <select value={hdr} onChange={(e) => setHdr(e.target.value)}><option value="">Either</option><option value="hdr">HDR or Dolby Vision</option><option value="sdr">Not HDR</option></select>
             </label>}
             {indexers.length > 1 && <label className="select-label">Indexer
               <select value={indexer} onChange={(e) => setIndexer(e.target.value)}><option value="">All</option>{indexers.map((r) => <option key={r}>{r}</option>)}</select>
@@ -340,7 +358,14 @@ function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: st
                   <div className="row-main">
                     <span className="release-title">{r.title}</span>
                     <span className="release-facts">
-                      {d.facts.quality && <span className="tag">{d.facts.quality}</span>}
+                      {d.facts.resolution && <span className="tag tag-res">{RES_LABEL[d.facts.resolution] ?? d.facts.resolution}</span>}
+                      {d.facts.source && <span className="tag">{SOURCE_LABEL[d.facts.source] ?? d.facts.source}</span>}
+                      {d.facts.codec && <span className="tag">{CODEC_LABEL[d.facts.codec] ?? d.facts.codec}</span>}
+                      {d.facts.hdr.map((h) => <span key={h} className="tag">{HDR_LABEL[h] ?? h}</span>)}
+                      {d.facts.audio.length > 0 && <span className="tag">{audioOf(d.facts)}</span>}
+                      {d.facts.edition && <span className="tag">{d.facts.edition}</span>}
+                      {d.facts.service && <span className="tag">{SERVICE_LABEL[d.facts.service] ?? d.facts.service}</span>}
+                      {d.facts.proper && <span className="tag">Proper</span>}
                       {coverage(d.facts) && <span className="tag">{coverage(d.facts)}</span>}
                       {d.facts.languages.filter((l) => l !== 'english').slice(0, 3).map((l) => <span key={l} className="tag">{l[0]!.toUpperCase() + l.slice(1)}</span>)}
                       {r.flags?.map((f) => <span key={f} className="tag tag-info">{f === 'freeleech' ? 'Freeleech' : f === 'halfleech' ? 'Half leech' : f === 'doubleupload' ? 'Double upload' : f[0]!.toUpperCase() + f.slice(1)}</span>)}

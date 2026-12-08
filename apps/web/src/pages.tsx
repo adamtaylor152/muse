@@ -4,9 +4,9 @@ import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
-import { entryOf, entryToItem, remember, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
+import { entryOf, entryToItem, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
-import { AddArtist, WorkPanel } from './work.tsx';
+import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
 import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
 
@@ -101,7 +101,7 @@ function Hero({ items }: { items: Item[] }) {
         <div className="hero-actions">
           <PrimaryAction item={item} large />
           <Link to="/title/$id" params={{ id: item.id }} className="round-btn" aria-label={`More about ${item.title}`}><Icon.info /></Link>
-          <Badge status={statusOf(item, lib)} />
+          <Badge status={statusOf(item, lib)} resolution={resolutionOf(item, lib)} />
         </div>
       </div>
       <div className="hero-dots" role="tablist" aria-label="Featured titles">
@@ -299,7 +299,7 @@ function LibraryTable({ entries, sort, dir, onSort }: { entries: Entry[]; sort: 
           <tr key={e.id}>
             <td><Link {...detailLink(entryToItem(e))}>{e.title}</Link></td>
             <td>{e.year ?? ''}</td>
-            <td><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span></td>
+            <td><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>{e.status === 'available' && e.resolution && <span className="tag tag-res">{e.resolution === '2160p' ? '4K' : e.resolution}</span>}</td>
             <td>{e.episodes ? `${e.episodes.have} of ${e.episodes.total}` : ''}</td>
             <td>{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
             <td>{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
@@ -342,6 +342,7 @@ export function Title() {
   const region = viewerRegion();
   const lang = navigator.language.slice(0, 2);
   const [details, setDetails] = useState<Details & About & Parameters<typeof fromTmdb>[0]>();
+  const [choosing, setChoosing] = useState(false);
   const [type, tmdbId] = id.split('-') as ['movie' | 'tv', string];
   // Titles found through search may not be in the catalog: build them from the details call.
   const entry = entryOf(id, lib) ?? undefined;
@@ -390,7 +391,7 @@ export function Title() {
       <div className="title-body">
         <div className="title-poster"><Art item={item} kind="poster" /></div>
         <div className="title-info">
-          <Badge status={status} />
+          <Badge status={status} resolution={resolutionOf(item, lib)} />
           <h1>{item.title}</h1>
           <Meta item={item} extra={[genres, runtime]} />
           {details?.tagline && <p className="tagline">{details.tagline}</p>}
@@ -405,6 +406,7 @@ export function Title() {
             {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
             <PrimaryAction item={item} large />
             {about?.trailer && <a className="pill pill-glass pill-lg" href={about.trailer} target="_blank" rel="noreferrer">Watch trailer</a>}
+            {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}><Icon.search /> Choose a release</button>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove}>Remove from library</button>}
           </div>
         </div>
@@ -454,6 +456,7 @@ export function Title() {
           </ul>
         </section>
       )}
+      {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
       {entry && !showAbout && <div className="title-library"><WorkPanel workId={entry.id} /></div>}
       {(cast.length > 0 || related.length > 0) && (
         <div className="shelves title-shelves">

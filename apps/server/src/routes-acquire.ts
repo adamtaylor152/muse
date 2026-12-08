@@ -200,7 +200,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       return {
         rank: i + 1, release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
         // What the name says, for the sortable columns and for which episodes a release covers.
-        facts: { quality: [r.resolution, r.source].filter(Boolean).join(' '), resolution: r.resolution ?? null, languages: r.languages, group: r.releaseGroup ?? null, season: r.season ?? r.seasons?.[0] ?? null, episodes: r.episodes ?? null, seasonPack: Boolean(r.seasonPack), title: r.title },
+        facts: {
+          quality: [r.resolution, r.source].filter(Boolean).join(' '), resolution: r.resolution ?? null, source: r.source ?? null, codec: r.videoCodec ?? null,
+          hdr: r.hdr, audio: [...r.audioCodecs.slice(0, 1), r.audioChannels, r.atmos && 'atmos'].filter(Boolean), edition: r.edition ?? null,
+          service: r.streamingService ?? null, proper: r.proper || r.repack, languages: r.languages, group: r.releaseGroup ?? null, season: r.season ?? r.seasons?.[0] ?? null, episodes: r.episodes ?? null, seasonPack: Boolean(r.seasonPack), title: r.title },
       };
     });
     recent.set(key, { at: Date.now(), body });

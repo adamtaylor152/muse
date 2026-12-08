@@ -3,7 +3,7 @@ import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { hue, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { api } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { addToLibrary, entryOf, reloadLibrary, statusOf, toast, useLibrary } from './library.ts';
+import { addToLibrary, entryOf, reloadLibrary, resolutionOf, statusOf, toast, useLibrary } from './library.ts';
 
 // ---------- Icons (inline, 20px, currentColor) ----------
 const svg = (d: ReactNode, size = 20) => (
@@ -34,9 +34,14 @@ export function Art({ item, kind, className = '' }: { item: Item; kind: 'poster'
   );
 }
 
-export function Badge({ status }: { status: Status }) {
+const RES_BADGE: Record<string, string> = { '2160p': '4K', '1080p': '1080p', '720p': '720p', '576p': 'SD', '480p': 'SD' };
+
+/** Library status, plus the resolution on disk beside "In library". */
+export function Badge({ status, resolution }: { status: Status; resolution?: string | null }) {
   if (status === 'none') return null;
-  return <span className={`badge badge-${status}`}>{STATUS_LABEL[status]}</span>;
+  const res = status === 'available' && resolution ? RES_BADGE[resolution] ?? resolution : null;
+  const badge = <span className={`badge badge-${status}`}>{STATUS_LABEL[status]}</span>;
+  return res ? <span className="badges">{badge}<span className="badge badge-res" title={`Your copy is ${res}`}>{res}</span></span> : badge;
 }
 
 // ---------- Primary action, by library state and role ----------
@@ -89,12 +94,13 @@ export const detailLink = (item: Item) =>
 
 // ---------- Cards ----------
 export function PosterCard({ item, sub }: { item: Item; sub?: string }) {
-  const status = statusOf(item, useLibrary());
+  const lib = useLibrary();
+  const status = statusOf(item, lib);
   return (
     <Link {...detailLink(item)} className={`card poster-card${item.type === 'music' ? ' square' : ''}`}>
       <div className="card-frame">
         <Art item={item} kind="poster" />
-        <Badge status={status} />
+        <Badge status={status} resolution={resolutionOf(item, lib)} />
       </div>
       <span className="card-title">{item.title}</span>
       <span className="card-sub" title={sub}>{sub ?? item.year ?? ''}</span>

@@ -582,3 +582,10 @@ span.row-poster { display: block; }
 .tag { font-size: 12px; padding: 2px 8px; border-radius: 6px; background: var(--glass-strong); }
 .tag-info { background: rgb(100 210 255 / 0.18); color: var(--info); }
 .why { margin: 0; padding-left: 18px; font-size: 13px; color: var(--problem); }
+
+/* Resolution beside "In library", and in release results */
+.badges { display: inline-flex; gap: 6px; align-items: center; }
+.card-frame .badges { position: absolute; top: 8px; right: 8px; }
+.card-frame .badges .badge { position: static; }
+.badge-res { background: rgb(0 0 0 / 0.55); border: 1px solid rgb(255 255 255 / 0.35); letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
+.tag-res { font-weight: 700; }

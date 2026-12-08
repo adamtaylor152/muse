@@ -53,6 +53,7 @@ test('root folder → scan job → work detail with seasons, monitoring, activit
   assert.equal(detail.files[0].facts.resolution, '720p');
   assert.deepEqual(detail.seasons[0].episodes.map((e: { number: number; hasFile: boolean }) => [e.number, e.hasFile]), [[1, true], [2, false]]);
   assert.equal(detail.entry.status, 'available', 'only aired episodes count');
+  assert.equal(detail.entry.resolution, '720p', 'the badge beside In library');
 
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/units/${season.id}`, payload: { monitored: false } })).statusCode, 204);
   assert.deepEqual((await db.query(`select bool_or(monitored) as any from unit where work_id = $1`, [entry.id])).rows[0], { any: false }, 'season toggle cascades');

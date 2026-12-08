@@ -52,7 +52,7 @@ test('add to library, idempotent re-add, list, remove', { skip }, async () => {
   const add = await app.inject({ method: 'POST', url: '/api/library', payload: { type: 'movie', tmdbId: 550 } });
   assert.equal(add.statusCode, 201);
   const entry = add.json();
-  assert.deepEqual({ ...entry, id: 'x', addedAt: 'x' }, { id: 'x', addedAt: 'x', type: 'movie', kind: 'movie', tmdbId: 550, title: 'Fight Club', year: 1999, monitored: true, status: 'wanted', overview: null, posterPath: null, backdropPath: null, path: null, targetId: null, ordering: 'aired', versions: [], sizeOnDisk: 0, episodes: null });
+  assert.deepEqual({ ...entry, id: 'x', addedAt: 'x' }, { id: 'x', addedAt: 'x', type: 'movie', kind: 'movie', tmdbId: 550, title: 'Fight Club', year: 1999, monitored: true, status: 'wanted', overview: null, posterPath: null, backdropPath: null, path: null, targetId: null, ordering: 'aired', versions: [], sizeOnDisk: 0, episodes: null, resolution: null });
 
   const calls = tmdbCalls;
   const again = await app.inject({ method: 'POST', url: '/api/library', payload: { type: 'movie', tmdbId: 550 } });

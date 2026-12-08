@@ -27,6 +27,8 @@ export type Entry = IndexEntry & {
   episodes: { have: number; total: number } | null;
   overview: string | null;
   backdropPath: string | null;
+  /** What most of its files are, e.g. 1080p. */
+  resolution: string | null;
 };
 
 /** What the screens have asked about so far: an entry, or null for "not in the library". Missing keys aren't known yet. */
@@ -128,6 +130,13 @@ export function entryOf(id: string, s: State): Entry | null | undefined {
 export function statusOf(item: Item, s: State): Status {
   if (!item.tmdbId || item.type === 'music') return item.status;
   return entryOf(item.id, s)?.status ?? 'none';
+}
+
+/** The resolution of what's on disk, for titles in the library that have files. */
+export function resolutionOf(item: Item, s: State): string | null {
+  if (!item.tmdbId || item.type === 'music') return null;
+  const e = s.entries.get(item.id);
+  return e && e.status === 'available' ? e.resolution ?? null : null;
 }
 
 export async function addToLibrary(item: Item): Promise<Entry> {

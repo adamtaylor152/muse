@@ -88,6 +88,7 @@ test('search → decide → grab → download completes → hardlinked import �
   const releases = (await app.inject({ method: 'GET', url: `/api/works/${w.id}/releases` })).json();
   assert.equal(releases.length, 3, 'the sequel is filtered out as a different title');
   assert.equal(releases[0].release.title, 'Fight.Club.1999.1080p.WEB-DL.DDP5.1.H.264-GRP');
+  assert.deepEqual([releases[0].facts.resolution, releases[0].facts.source, releases[0].facts.codec, releases[0].facts.audio], ['1080p', 'webdl', 'h264', ['ddp', '5.1']]);
   assert.ok(releases.find((r: { release: { title: string }; accepted: boolean; rejections: string[] }) => r.release.title.includes('CAM') && !r.accepted && r.rejections.length));
 
   await searchWork(db, w.id, fake);
