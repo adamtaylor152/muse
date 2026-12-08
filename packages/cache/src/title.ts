@@ -6,7 +6,7 @@ import { cachedJson, parseOmdb, type Omdb } from './index.ts';
 
 type Kind = 'movie' | 'tv';
 type Tmdb = { get<T>(path: string, params?: Record<string, string>): Promise<T> };
-type Tvdb = { full(kind: 'series' | 'movies', id: number): Promise<Record<string, unknown>> };
+type Tvdb = { full(kind: 'series' | 'movies', id: number): Promise<Record<string, unknown>>; remoteId(id: string): Promise<{ movie?: { id: number } }[]> };
 type TvmazeShow = { id: number; name: string; premiered: string | null; externals: { thetvdb: number | null; imdb: string | null } };
 type Tvmaze = { lookup(by: { thetvdb: number } | { imdb: string }): Promise<TvmazeShow>; full(id: number): Promise<TvmazeShow> };
 type Wikidata = { idsFor(by: { wikidataId: string }): Promise<{ imdbId: string | null; tmdbMovieId: number | null; tmdbTvId: number | null; tvdbId: number | null }[]> };
@@ -102,7 +102,12 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
     }
   }
 
-  // TVDB: shows by the TVDB ID; films by the TVDB ID Wikidata gave, if any.
+  // TVDB: shows by the TVDB ID; films (which TMDB doesn't link) found by their IMDb ID. Either way checked below.
+  if (kind === 'movie' && !ext.tvdb_id && ext.imdb_id && src.tvdb) {
+    const imdb = ext.imdb_id;
+    const hits = await ask('tvdb', () => cachedJson(db, `/search/remoteid/${imdb}`, {}, () => src.tvdb!.remoteId(imdb), 'tvdb'));
+    ext.tvdb_id = hits?.find((h) => h.movie)?.movie?.id ?? null;
+  }
   let tvdb: TvdbTitle | undefined;
   const tvdbId = ext.tvdb_id;
   if (tvdbId && src.tvdb) {

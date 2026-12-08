@@ -147,7 +147,7 @@ export function links(d: About, type: 'movie' | 'tv', tmdbId: string): { label: 
     d.homepage ? { label: 'Official site', url: d.homepage } : undefined,
     { label: 'TMDB', url: `https://www.themoviedb.org/${type}/${tmdbId}` },
     ids.imdb_id ? { label: 'IMDb', url: `https://www.imdb.com/title/${ids.imdb_id}/` } : undefined,
-    type === 'tv' && ids.tvdb_id ? { label: 'TheTVDB', url: `https://www.thetvdb.com/dereferrer/series/${ids.tvdb_id}` } : undefined,
+    ids.tvdb_id ? { label: 'TheTVDB', url: `https://www.thetvdb.com/dereferrer/${type === 'tv' ? 'series' : 'movie'}/${ids.tvdb_id}` } : undefined,
     { label: 'Trakt', url: `https://trakt.tv/search/tmdb/${tmdbId}?id_type=${type === 'tv' ? 'show' : 'movie'}` },
     type === 'movie' ? { label: 'Letterboxd', url: `https://letterboxd.com/tmdb/${tmdbId}` } : undefined,
   ].filter((l): l is { label: string; url: string } => Boolean(l));

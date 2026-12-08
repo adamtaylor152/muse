@@ -69,6 +69,16 @@ export class Tvdb {
     return (await this.#get<Record<string, unknown>>(`/${kind}/${id}/extended?meta=translations`)).data;
   }
 
+  /** Series, films and episodes that carry another site's ID (IMDb "tt…", TMDB…). None found: an empty list. */
+  async remoteId(id: string) {
+    try {
+      return (await this.#get<{ series?: { id: number }; movie?: { id: number } }[] | null>(`/search/remoteid/${encodeURIComponent(id)}`)).data ?? [];
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) return [];
+      throw err;
+    }
+  }
+
   async movie(id: number) {
     return (await this.#get<Record<string, unknown>>(`/movies/${id}/extended?short=true`)).data;
   }
