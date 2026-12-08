@@ -6,8 +6,9 @@ import { cachedJson, parseOmdb, type Omdb } from './index.ts';
 
 type Kind = 'movie' | 'tv';
 type Tmdb = { get<T>(path: string, params?: Record<string, string>): Promise<T> };
-type Tvdb = { series(id: number): Promise<Record<string, unknown>>; movie(id: number): Promise<Record<string, unknown>> };
-type Tvmaze = { lookup(by: { imdb: string }): Promise<{ id: number; name: string; premiered: string | null; externals: { thetvdb: number | null; imdb: string | null } }> };
+type Tvdb = { full(kind: 'series' | 'movies', id: number): Promise<Record<string, unknown>> };
+type TvmazeShow = { id: number; name: string; premiered: string | null; externals: { thetvdb: number | null; imdb: string | null } };
+type Tvmaze = { lookup(by: { thetvdb: number } | { imdb: string }): Promise<TvmazeShow>; full(id: number): Promise<TvmazeShow> };
 type Wikidata = { idsFor(by: { wikidataId: string }): Promise<{ imdbId: string | null; tmdbMovieId: number | null; tmdbTvId: number | null; tvdbId: number | null }[]> };
 
 export type Sources = { tmdb: Tmdb; tvdb?: Tvdb; tvmaze?: Tvmaze; wikidata?: Wikidata; omdbKey?: string; fetch?: typeof fetch };
@@ -42,12 +43,18 @@ export function sameTitle(a: { titles: (string | undefined)[]; year?: number }, 
 const DETAILS = { movie: 'credits,release_dates', tv: 'aggregate_credits,content_ratings' };
 
 /**
- * The assembled record: the TMDB details (with credits, related titles, IDs, trailers, age ratings and streaming
- * services appended) plus a `muse` block with every ID, the scores and TVDB's facts. Gaps in TMDB are filled, never
- * overwritten. Each provider answer is cached on its own, so assembling again is cheap.
+ * The assembled record: the TMDB details (with credits, related titles, IDs, trailers, age ratings, streaming services,
+ * images, keywords, other titles and translations appended) plus a `muse` block with every ID, the scores and TVDB's
+ * facts. Gaps in TMDB are filled, never overwritten. Every provider's full answer is kept on its own (api_cache), matched
+ * or not, so we hold a complete copy and assembling again asks nobody.
  */
 export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: Record<string, string>, src: Sources) {
-  const params = { ...query, append_to_response: `${DETAILS[kind]},recommendations,similar,external_ids,videos,watch/providers` };
+  // We keep a full copy of what every provider has on the title, so each one is asked for its fullest record.
+  const params = {
+    include_image_language: 'en,null',
+    ...query,
+    append_to_response: `${DETAILS[kind]},recommendations,similar,external_ids,videos,watch/providers,images,keywords,alternative_titles,translations`,
+  };
   const path = `/${kind}/${id}`;
   const t = await cachedJson(db, path, params, () => src.tmdb.get<TmdbTitle>(path, params)); // a 404 here is the answer
   const ext = (t.external_ids ??= {});
@@ -64,30 +71,43 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
     }
   };
 
-  // IDs TMDB doesn't have: TVmaze knows TVDB IDs for shows, Wikidata links everything. Only taken when they point back at us.
-  if (kind === 'tv' && !ext.tvdb_id && ext.imdb_id && src.tvmaze) {
-    const imdb = ext.imdb_id;
-    const m = await ask('tvmaze', () => cachedJson(db, `/lookup/imdb/${imdb}`, {}, () => src.tvmaze!.lookup({ imdb }), 'tvmaze'));
-    if (m?.externals.thetvdb && sameTitle(me, { titles: [m.name], year: yearOf(m.premiered) })) {
-      ext.tvdb_id = m.externals.thetvdb;
-      match.push({ source: 'tvmaze', id: m.id, how: 'id' });
-    } else if (m) match.push({ source: 'tvmaze', id: m.id, how: 'mismatch' });
+  // TVmaze (shows) and Wikidata, side by side. Both can supply IDs TMDB lacks; only taken when they are the same title.
+  const tvdbOrImdb = ext.tvdb_id ? { thetvdb: ext.tvdb_id } : ext.imdb_id ? { imdb: ext.imdb_id } : undefined;
+  const qid = ext.wikidata_id;
+  const [maze, [wiki] = []] = await Promise.all([
+    kind === 'tv' && tvdbOrImdb && src.tvmaze
+      ? ask('tvmaze', async () => {
+          const found = await cachedJson(db, `/lookup/${Object.entries(tvdbOrImdb)[0]!.join('/')}`, {}, () => src.tvmaze!.lookup(tvdbOrImdb), 'tvmaze');
+          return cachedJson(db, `/shows/${found.id}`, {}, () => src.tvmaze!.full(found.id), 'tvmaze');
+        })
+      : undefined,
+    qid && src.wikidata ? ask('wikidata', () => cachedJson(db, `/${qid}`, {}, () => src.wikidata!.idsFor({ wikidataId: qid }), 'wikidata')).then((r) => r ?? []) : [],
+  ]);
+  let tvmazeId: number | null = null;
+  if (maze) {
+    const ok = sameTitle(me, { titles: [maze.name], year: yearOf(maze.premiered) });
+    match.push({ source: 'tvmaze', id: maze.id, how: ok ? 'id' : 'mismatch' });
+    if (ok) {
+      tvmazeId = maze.id;
+      ext.tvdb_id ||= maze.externals.thetvdb;
+      ext.imdb_id ||= maze.externals.imdb;
+    }
   }
-  if ((!ext.imdb_id || (kind === 'tv' && !ext.tvdb_id)) && ext.wikidata_id && src.wikidata) {
-    const qid = ext.wikidata_id;
-    const [w] = (await ask('wikidata', () => cachedJson(db, `/${qid}`, {}, () => src.wikidata!.idsFor({ wikidataId: qid }), 'wikidata'))) ?? [];
-    if (w && (kind === 'movie' ? w.tmdbMovieId : w.tmdbTvId) === id) {
-      ext.imdb_id ||= w.imdbId;
-      if (kind === 'tv') ext.tvdb_id ||= w.tvdbId;
-      match.push({ source: 'wikidata', id: qid, how: 'id' });
-    } else if (w) match.push({ source: 'wikidata', id: qid, how: 'mismatch' });
+  if (wiki) {
+    const ok = (kind === 'movie' ? wiki.tmdbMovieId : wiki.tmdbTvId) === id;
+    match.push({ source: 'wikidata', id: qid!, how: ok ? 'id' : 'mismatch' });
+    if (ok) {
+      ext.imdb_id ||= wiki.imdbId;
+      if (kind === 'tv') ext.tvdb_id ||= wiki.tvdbId;
+    }
   }
 
   // TVDB: shows by the TVDB ID; films by the TVDB ID Wikidata gave, if any.
   let tvdb: TvdbTitle | undefined;
   const tvdbId = ext.tvdb_id;
   if (tvdbId && src.tvdb) {
-    const r = await ask('tvdb', () => cachedJson(db, `/${kind === 'tv' ? 'series' : 'movies'}/${tvdbId}`, {}, () => (kind === 'tv' ? src.tvdb!.series(tvdbId) : src.tvdb!.movie(tvdbId)), 'tvdb') as Promise<TvdbTitle>);
+    const tvdbKind = kind === 'tv' ? 'series' : 'movies';
+    const r = await ask('tvdb', () => cachedJson(db, `/${tvdbKind}/${tvdbId}/full`, {}, () => src.tvdb!.full(tvdbKind, tvdbId), 'tvdb') as Promise<TvdbTitle>);
     if (r) {
       const back = (name: string) => r.remoteIds?.find((x) => x.sourceName === name)?.id;
       const how = back('TheMovieDB.com') === String(id) || (ext.imdb_id && back('IMDB') === ext.imdb_id) ? 'id'
@@ -106,7 +126,7 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
   const imdb = ext.imdb_id;
   if (imdb && src.omdbKey) {
     const key = src.omdbKey;
-    const o = await ask('omdb', () => cachedJson(db, `/${imdb}`, {}, () => rawOmdb(imdb, key, src.fetch ?? fetch), 'omdb-raw'));
+    const o = await ask('omdb', () => cachedJson(db, `/${imdb}`, {}, () => rawOmdb(imdb, key, src.fetch ?? fetch), 'omdb-full'));
     if (o?.Response === 'True') {
       const ok = sameTitle(me, { titles: [o.Title], year: yearOf(o.Year) });
       match.push({ source: 'omdb', id: imdb, how: ok ? 'id' : 'mismatch' });
@@ -123,7 +143,7 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
   if (kind === 'tv' && !t.episode_run_time?.length && tvdb?.averageRuntime) t.episode_run_time = [tvdb.averageRuntime];
 
   const muse = {
-    ids: { tmdb: id, imdb: ext.imdb_id ?? null, tvdb: ext.tvdb_id ?? null, wikidata: ext.wikidata_id ?? null },
+    ids: { tmdb: id, imdb: ext.imdb_id ?? null, tvdb: ext.tvdb_id ?? null, tvmaze: tvmazeId, wikidata: ext.wikidata_id ?? null },
     scores,
     tvdb: tvdb && { id: tvdb.id, name: tvdb.name, status: tvdb.status?.name, network: tvdb.originalNetwork?.name, score: tvdb.score, image: tvdb.image },
     match,
@@ -134,7 +154,7 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, id: number, query: 
 }
 
 async function rawOmdb(imdbId: string, key: string, f: typeof fetch): Promise<Omdb & { Title?: string; Year?: string; Runtime?: string }> {
-  const res = await f(`https://www.omdbapi.com/?i=${imdbId}&apikey=${encodeURIComponent(key)}`);
+  const res = await f(`https://www.omdbapi.com/?i=${imdbId}&plot=full&apikey=${encodeURIComponent(key)}`);
   if (!res.ok) throw Object.assign(new Error('OMDb request failed'), { status: res.status });
   return res.json();
 }

@@ -64,6 +64,11 @@ export class Tvdb {
     return { episodes: res.data.episodes, hasMore: Boolean(res.links?.next) };
   }
 
+  /** Everything TVDB has on a series or film: characters, artwork, seasons, companies, lists, trailers and every translation. */
+  async full(kind: 'series' | 'movies', id: number) {
+    return (await this.#get<Record<string, unknown>>(`/${kind}/${id}/extended?meta=translations`)).data;
+  }
+
   async movie(id: number) {
     return (await this.#get<Record<string, unknown>>(`/movies/${id}/extended?short=true`)).data;
   }

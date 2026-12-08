@@ -27,6 +27,11 @@ export class Tvmaze {
     return requestJson<TvmazeShow>(this.#fetch, `${this.#base}/shows/${id}?embed=episodes`);
   }
 
+  /** The show with its cast, crew, seasons, episodes and other names. */
+  full(id: number) {
+    return requestJson<TvmazeShow & { _embedded?: Record<string, unknown> }>(this.#fetch, `${this.#base}/shows/${id}?${['cast', 'crew', 'seasons', 'episodes', 'akas'].map((e) => `embed[]=${e}`).join('&')}`);
+  }
+
   lookup(by: { thetvdb: number } | { imdb: string }) {
     return requestJson<TvmazeShow>(this.#fetch, `${this.#base}/lookup/shows?${new URLSearchParams(Object.entries(by).map(([k, v]) => [k, String(v)]))}`);
   }
