@@ -20,6 +20,8 @@ export type WantedRow = {
   lastSearchAt: string | null;
   /** A movie that isn't out yet by the release-date setting: when MUSE starts looking. */
   notOutUntil: string | null;
+  /** How many of them are downloading now (for a movie, 1 when it is). */
+  downloading: number;
 };
 
 const TMDB_JOIN = `left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
@@ -106,7 +108,7 @@ async function notOutUntil(db: pg.Pool, workIds: string[]) {
 /** Posters, missing-episode labels and release dates for one page of rows. */
 async function enrich(db: pg.Pool, tab: string, page: Base[]): Promise<WantedRow[]> {
   const ids = page.map((r) => r.workId);
-  const [{ rows: posters }, out, labels] = await Promise.all([
+  const [{ rows: posters }, out, labels, { rows: active }] = await Promise.all([
     db.query<{ id: string; poster: string | null }>(`select w.id, coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster from work w ${TMDB_JOIN} where w.id = any ($1)`, [ids]),
     notOutUntil(db, ids),
     tab === 'missing'
@@ -115,9 +117,15 @@ async function enrich(db: pg.Pool, tab: string, page: Base[]): Promise<WantedRow
         `select work_id, (array_agg(${LABEL} order by (u.numbering->'aired'->>'season')::int desc, (u.numbering->'aired'->>'episode')::int desc))[1:6] as labels
          from (${MISSING_EPISODES} and u.work_id = any ($1)) u group by work_id`, [ids]).then((r) => new Map(r.rows.map((x) => [x.work_id, x.labels])))
       : undefined,
+    // Active downloads, and for a series which of its missing episodes they hold.
+    db.query<{ work_id: string; n: number }>(
+      `select g.work_id, count(distinct m.id)::int as n from grab g
+       left join (${MISSING_EPISODES} and u.work_id = any ($1)) m on m.id = any (g.unit_ids)
+       where g.work_id = any ($1) and g.status in ('grabbed', 'downloading', 'importing') group by g.work_id`, [ids]),
   ]);
   const poster = new Map(posters.map((p) => [p.id, p.poster]));
-  return page.map(({ latest: _l, ...r }) => ({ ...r, labels: labels?.get(r.workId) ?? r.labels ?? [], posterPath: poster.get(r.workId) ?? null, notOutUntil: out.get(r.workId) ?? null }));
+  const downloading = new Map(active.map((a) => [a.work_id, a.n]));
+  return page.map(({ latest: _l, ...r }) => ({ ...r, labels: labels?.get(r.workId) ?? r.labels ?? [], posterPath: poster.get(r.workId) ?? null, notOutUntil: out.get(r.workId) ?? null, downloading: !downloading.has(r.workId) ? 0 : r.kind === 'series' && tab === 'missing' ? downloading.get(r.workId)! : 1 }));
 }
 
 /** Seconds between titles in a bulk search, so indexers see a trickle, not a flood. */

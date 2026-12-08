@@ -219,7 +219,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.get('/api/queue', async () => {
     const live = new Map(queueSnapshot().map((q) => [q.grabId, q]));
     const { rows } = await db.query(
-      `select g.id, g.work_id as "workId", w.title, g.release->>'title' as release, g.status, g.error, g.verdict, g.grabbed_at as "grabbedAt", c.name as client
+      `select g.id, g.work_id as "workId", g.unit_ids as "unitIds", w.title, g.release->>'title' as release, g.status, g.error, g.verdict, g.grabbed_at as "grabbedAt", c.name as client
        from grab g join work w on w.id = g.work_id left join download_client c on c.id = g.client_id
        where g.status in ('grabbed', 'downloading', 'importing') or g.updated_at > now() - interval '1 day' order by g.grabbed_at desc`,
     );

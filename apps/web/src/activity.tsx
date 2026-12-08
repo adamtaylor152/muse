@@ -178,7 +178,7 @@ function LibraryHealth() {
 }
 
 // ---------- Downloads ----------
-export type QueueRow = { id: string; workId: string; title: string; release: string; status: string; error: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
+export type QueueRow = { id: string; workId: string; unitIds: string[]; title: string; release: string; status: string; error: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
 
 export const queueLabel = (q: QueueRow) =>
   q.status === 'failed' ? `Failed: ${q.error ?? 'unknown error'}`

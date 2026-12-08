@@ -6,7 +6,7 @@ import { img, tmdbImg } from './data.ts';
 import { toast, type IndexEntry } from './library.ts';
 
 // ---------- Wanted ----------
-type WantedRow = { workId: string; title: string; year: number | null; kind: string; posterPath: string | null; count: number; labels: string[]; lastSearchAt: string | null; notOutUntil: string | null };
+type WantedRow = { workId: string; title: string; year: number | null; kind: string; posterPath: string | null; count: number; labels: string[]; lastSearchAt: string | null; notOutUntil: string | null; downloading: number };
 type Bulk = { batch: string; total: number; done: number; left: number; running: boolean; label: string; startedAt: string } | null;
 
 const PAGE = 50;
@@ -109,13 +109,15 @@ export function Wanted() {
                   <small className="muted row-sub">
                     {r.kind === 'series' ? `${plural(r.count, 'episode')}${tab === 'missing' && r.count > r.labels.length ? ', latest' : ''}: ${r.labels.join(', ')}${r.count > r.labels.length ? '…' : ''}` : tab === 'upgrades' ? `You have ${r.labels[0]}` : 'Movie'}
                   </small>
-                  <small className={r.notOutUntil ? 's-wanted' : 'muted'}>
-                    {r.notOutUntil === 'unknown' ? 'No release date yet: MUSE starts looking once there is one.'
+                  <small className={r.notOutUntil ? 's-wanted' : r.downloading ? 's-available' : 'muted'}>
+                    {r.downloading ? (r.kind === 'series' && tab === 'missing' ? (r.downloading >= r.count ? 'Downloading all of them now' : `Downloading ${r.downloading} of them now`) : 'Downloading now')
+                      : r.notOutUntil === 'unknown' ? 'No release date yet: MUSE starts looking once there is one.'
                       : r.notOutUntil ? `Not out yet. MUSE starts looking on ${new Date(r.notOutUntil).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}.`
                       : r.lastSearchAt ? `Last searched ${ago(r.lastSearchAt)}` : 'Not searched yet'}
                   </small>
                 </div>
-                {!r.notOutUntil && <button className="pill pill-glass" onClick={() => search({ workIds: [r.workId] }, r.title)}>Search</button>}
+                {r.downloading > 0 && r.downloading >= r.count ? <Link to="/downloads" className="pill pill-glass">See download</Link>
+                  : !r.notOutUntil && <button className="pill pill-glass" onClick={() => search({ workIds: [r.workId] }, r.title)}>Search</button>}
               </li>
             ))}
           </ul>

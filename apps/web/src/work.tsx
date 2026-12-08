@@ -8,6 +8,7 @@ import { canDo, useMe } from './auth.tsx';
 import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
+import type { QueueRow } from './activity.tsx';
 
 type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } } };
 type Season = Unit & { episodes: Unit[] };
@@ -47,6 +48,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
   const admin = canDo(me, 'admin');
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
   const { data: targets } = useApi<Target[]>(admin ? '/quality/targets' : null);
+  const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
@@ -78,6 +80,10 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
     }
   };
   const unmatched = data.seasons.length ? data.files.filter((f) => !f.unitIds.length) : [];
+  // A series shows each file on its episode's row; the flat Files list is for movies and albums.
+  const downloading = new Set((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds));
+  const fileOf = new Map(data.files.flatMap((f) => f.unitIds.map((u) => [u, f] as const)));
+  const fileLabel = (f: FileRow) => [f.facts.resolution === '2160p' ? '4K' : f.facts.resolution, SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source, CODEC_LABEL[f.facts.videoCodec ?? '']].filter(Boolean).join(' ') || 'Have it';
   const drop = (unitId: string) => ({
     onDragOver: (ev: React.DragEvent) => { if (ev.dataTransfer.types.includes('application/x-muse-file')) { ev.preventDefault(); ev.currentTarget.classList.add('drop'); } },
     onDragLeave: (ev: React.DragEvent) => ev.currentTarget.classList.remove('drop'),
@@ -167,8 +173,13 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
               <details key={s.id} className="season" onToggle={(x) => { const open = x.currentTarget.open; setOpenSeasons((o) => { const n = new Set(o); if (open) n.add(s.id); else n.delete(s.id); return n; }); }}>
                 <summary>
                   <span className="season-name">{s.number === 0 ? 'Specials' : `Season ${s.number}`}</span>
-                  <span className="muted">{have} of {s.episodes.length}</span>
-                  <span className={have === s.episodes.length && have ? 'badge badge-available' : s.monitored ? 'badge badge-wanted' : 'badge badge-off'}>{have === s.episodes.length && have ? 'Complete' : s.monitored ? 'Wanted' : 'Skipped'}</span>
+                  {s.episodes.length === 0 ? <>
+                    <span className="muted">No episodes announced yet</span>
+                    <span className="badge badge-off">Coming</span>
+                  </> : <>
+                    <span className="muted">{have} of {s.episodes.length}</span>
+                    <span className={have === s.episodes.length ? 'badge badge-available' : s.monitored ? 'badge badge-wanted' : 'badge badge-off'}>{have === s.episodes.length ? 'Complete' : s.monitored ? 'Wanted' : 'Skipped'}</span>
+                  </>}
                 </summary>
                 <div className="season-tools">
                   {admin && <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>}
@@ -180,7 +191,10 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
                       <span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span>
                       <span className="ep-title">{ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                       <small className="muted">{ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date'}</small>
-                      <span className={ep.hasFile ? 's-available' : ep.monitored ? 's-wanted' : 'muted'}>{ep.hasFile ? 'Have it' : ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>
+                      {ep.hasFile && fileOf.get(ep.id)
+                        ? <span className="s-available ep-file" title={`${fileOf.get(ep.id)!.path.split('/').pop()}, ${bytes(fileOf.get(ep.id)!.size)}`}>{fileLabel(fileOf.get(ep.id)!)}</span>
+                        : downloading.has(ep.id) ? <span className="s-pending">Downloading</span>
+                        : <span className={ep.hasFile ? 's-available' : ep.monitored ? 's-wanted' : 'muted'}>{ep.hasFile ? 'Have it' : ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
                       {admin && <>
                         <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
                         <button className="icon-link" aria-label={`Choose a release for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${s.number} E${ep.number}` })}>Search</button>
@@ -194,7 +208,7 @@ export function WorkPanel({ workId, standalone = false }: { workId: string; stan
         </div>
       )}
 
-      {data.files.length > 0 && (
+      {data.files.length > 0 && !data.seasons.length && (
         <div>
           <h2>Files</h2>
           <ul className="files">

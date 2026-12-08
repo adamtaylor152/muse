@@ -211,7 +211,12 @@ test('Wanted lists what’s missing and what could be better; a bulk search can 
   const missing = (await app.inject({ url: '/api/wanted?tab=missing' })).json();
   assert.deepEqual(missing.rows.map((r: { title: string; labels: string[]; notOutUntil: string | null }) => [r.title, r.labels, Boolean(r.notOutUntil)]),
     [['Soon', [], true], ['Arrival', [], false], ['Harbour', ['S01E03'], false]], 'newest first: release date, date added, latest missing episode');
-  assert.equal((await app.inject({ url: '/api/wanted?tab=missing&type=tv' })).json().total, 1);
+  assert.deepEqual(missing.rows.map((r: { downloading: number }) => r.downloading), [0, 0, 0]);
+  await db.query(`insert into grab (work_id, unit_ids, release, status) values ($1, $2, '{"title": "Harbour.S01.1080p"}', 'downloading')`, [s.id, Object.values(s.units)]);
+  const now = (await app.inject({ url: '/api/wanted?tab=missing&type=tv' })).json();
+  assert.equal(now.total, 1);
+  assert.equal(now.rows[0].downloading, 1, 'the missing episode the season pack holds');
+  await db.query(`delete from grab`);
   const better = (await app.inject({ url: '/api/wanted?tab=upgrades' })).json();
   assert.deepEqual(better.rows.map((r: { title: string; labels: string[] }) => [r.title, r.labels]), [['Harbour', ['S01E01: 720p HDTV']]]);
 

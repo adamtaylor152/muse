@@ -43,7 +43,8 @@ export function Home() {
 
   const heroItems = c.trending.filter((i) => i.backdrop || !c.live).slice(0, 5);
   const library = (recent ?? []).map(entryToItem);
-  const upNext = (calendar ?? []).filter((r) => !r.hasFile).slice(0, 10);
+  // One card per show: its next episode, and how many more are coming after it.
+  const upNext = [...Map.groupBy((calendar ?? []).filter((r) => !r.hasFile), (r) => r.workId).values()].slice(0, 10);
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));
   const asItem = (title: string, workId: string, backdrop: string | null): Item => ({ id: workId, workId, type: 'tv', title, overview: '', status: 'wanted', backdrop: backdrop ? tmdbImg('w780', backdrop) : undefined });
 
@@ -53,7 +54,10 @@ export function Home() {
       <div className="shelves">
         {upNext.length > 0 && (
           <Shelf title="Up next" more={{ to: '/calendar', label: 'Calendar' }}>
-            {upNext.map((r) => <WideCard key={r.id} item={asItem(r.seriesTitle, r.workId, r.backdropPath)} label={r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}, ${when(r.airDate)}` : `Out ${when(r.airDate)}`} />)}
+            {upNext.map(([r, ...rest]) => {
+              const next = r!.numbering.aired ? `S${r!.numbering.aired.season} E${r!.numbering.aired.episode}, ${when(r!.airDate)}` : `Out ${when(r!.airDate)}`;
+              return <WideCard key={r!.id} item={asItem(r!.seriesTitle, r!.workId, r!.backdropPath)} label={rest.length ? `${next}, then ${rest.length} more` : next} />;
+            })}
           </Shelf>
         )}
         {downloading.length > 0 && (
