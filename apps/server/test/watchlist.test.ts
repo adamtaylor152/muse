@@ -4,6 +4,7 @@ import { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { setSetting } from '../src/jobs.ts';
 import { syncWatchlists } from '../src/routes-people.ts';
+import { savePlexToken } from '../src/identity.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -36,10 +37,11 @@ test('a Plex watchlist turns into requests under the user’s own rules, once pe
     return new Response('not found', { status: 404 });
   }) as unknown as typeof fetch;
 
-  const { rows: [kid] } = await db.query(`insert into app_user (username, roles, rating_cap) values ('kid', '{request}', 'PG-13') returning id`);
-  const { rows: [off] } = await db.query(`insert into app_user (username, roles) values ('off', '{request}') returning id`);
-  await setSetting(db, `plex.userToken:${kid.id}`, 'kid-token');
-  await setSetting(db, `plex.userToken:${off.id}`, 'off-token');
+  const { rows: [kid] } = await db.query(`insert into app_user (username, roles, rating_cap, plex_id) values ('kid', '{request}', 'PG-13', '501') returning id`);
+  const { rows: [off] } = await db.query(`insert into app_user (username, roles, plex_id) values ('off', '{request}', '502') returning id`);
+  await savePlexToken(db, kid.id, 'kid-token');
+  await savePlexToken(db, off.id, 'off-token');
+  assert.match((await db.query(`select token from identity where user_id = $1`, [kid.id])).rows[0].token, /^v1:/, 'stored encrypted');
   await setSetting(db, `watchlist:${kid.id}`, true);
 
   await syncWatchlists(db, tmdb, plex);

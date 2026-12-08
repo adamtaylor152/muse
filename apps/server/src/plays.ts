@@ -1,20 +1,21 @@
 // Play history: recording what people watch on Plex, importing Plex's own history, and reading it back.
-import { plexUser, type Fetch, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
+import { plexUser, type Fetch, type JellyfinServer, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
-import { withPlex } from './routes-mediaserver.ts';
+import { accountToken } from './identity.ts';
+import { connect, withPlex } from './routes-mediaserver.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
-type Live = { session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number; last: PlexSession };
+type Live = { session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number; credits?: number; last: PlexSession };
 
 const RECORD_EVERY_MS = 60_000;
 
 /** The plex.tv ID of the server owner: Plex calls the owner account "1" on their own server. */
 async function ownerAccount(db: pg.Pool, f?: Fetch) {
   let id = await getSetting<string>(db, 'plex.ownerId');
-  const token = id ? undefined : await getSetting<string>(db, 'plex.token');
+  const token = id ? undefined : await accountToken(db);
   if (!id && token) await setSetting(db, 'plex.ownerId', (id = String((await plexUser(token, { fetch: f })).id)));
   return id;
 }
@@ -25,11 +26,12 @@ export const refreshPlaysSoon = (db: pg.Pool) => enqueue(db, 'refresh-plays', {}
 export const refreshPlays = (db: pg.Pool) => db.query(`refresh materialized view concurrently play_history`);
 
 /**
- * Watches one Plex server: its live notifications say when something starts, pauses or stops, and a poll every
- * 30 seconds backs them up. Each poll reads /status/sessions and saves a moment of each stream when its state changes,
- * it jumps, or a minute has passed; a stream that's gone gets its last position saved as stopped.
+ * Watches one media server. Plex: its live notifications say when something starts, pauses or stops, and a poll every
+ * 30 seconds backs them up. Jellyfin and Emby: the poll (and their webhooks) alone. Each poll reads what's playing and
+ * saves a moment of each stream when its state changes, it jumps, or a minute has passed; a stream that's gone gets its
+ * last position saved as stopped.
  */
-export class PlexActivity {
+export class ServerActivity {
   readonly db: pg.Pool;
   row: ServerRow;
   readonly f?: Fetch;
@@ -50,7 +52,7 @@ export class PlexActivity {
 
   start() {
     this.#timer = setInterval(() => void this.poll().catch(() => {}), 30_000);
-    this.#listen();
+    if (this.row.kind === 'plex') this.#listen();
     void this.poll().catch(() => {});
   }
 
@@ -101,64 +103,68 @@ export class PlexActivity {
   }
 
   async #poll(now: number) {
-    const sessions = await withPlex(this.db, this.row, this.f, (p) => p.sessions());
-    const owner = await ownerAccount(this.db, this.f).catch(() => undefined);
+    const plex = this.row.kind === 'plex';
+    const jf = plex ? undefined : (connect(this.row, this.f) as JellyfinServer);
+    const sessions = jf ? await jf.sessions() : await withPlex(this.db, this.row, this.f, (p) => p.sessions());
+    const owner = plex ? await ownerAccount(this.db, this.f).catch(() => undefined) : undefined;
+    // Where the end credits start: reaching them counts as finished. Asked once per stream.
+    const creditsAt = (key: string) => (jf ? jf.creditsAt(key) : withPlex(this.db, this.row, this.f, (p) => p.creditsAt(key))).catch(() => undefined);
     const seen = new Set<string>();
     let stopped = false;
     for (const s of sessions) {
       seen.add(s.sessionKey);
       let live = this.active.get(s.sessionKey);
       if (live && live.ratingKey !== s.ratingKey) { // same session, next episode: the last one stopped
-        await this.#record(live.last, live.session, 'stopped', live.pos, owner, now);
+        await this.#record(live.last, live.session, 'stopped', live.pos, owner, now, live.credits);
         stopped = true;
         live = undefined;
       }
       const state = ['playing', 'paused', 'buffering'].includes(s.state ?? '') ? s.state! : 'playing';
       const pos = s.viewOffset ?? 0;
       if (!live) {
-        live = { session: `${s.sessionKey}:${s.ratingKey}:${now}`, ratingKey: s.ratingKey, state, pos, recordedAt: now, seenAt: now, last: s };
+        live = { session: `${s.sessionKey}:${s.ratingKey}:${now}`, ratingKey: s.ratingKey, state, pos, recordedAt: now, seenAt: now, credits: await creditsAt(s.ratingKey), last: s };
         this.active.set(s.sessionKey, live);
-        await this.#record(s, live.session, state, pos, owner, now);
+        await this.#record(s, live.session, state, pos, owner, now, live.credits);
         continue;
       }
       const expected = live.pos + (live.state === 'playing' ? now - live.seenAt : 0);
       if (state !== live.state || Math.abs(pos - expected) > 30_000 || now - live.recordedAt >= RECORD_EVERY_MS) {
-        await this.#record(s, live.session, state, pos, owner, now);
+        await this.#record(s, live.session, state, pos, owner, now, live.credits);
         live.recordedAt = now;
       }
       Object.assign(live, { state, pos, seenAt: now, last: s });
     }
     for (const [key, live] of this.active) {
       if (seen.has(key)) continue;
-      await this.#record(live.last, live.session, 'stopped', live.pos, owner, now);
+      await this.#record(live.last, live.session, 'stopped', live.pos, owner, now, live.credits);
       this.active.delete(key);
       stopped = true;
     }
     if (stopped) await refreshPlaysSoon(this.db);
   }
 
-  async #record(s: PlexSession, session: string, state: string, pos: number, owner: string | undefined, now: number) {
+  async #record(s: PlexSession, session: string, state: string, pos: number, owner: string | undefined, now: number, credits?: number) {
     await this.db.query(
       `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, season, episode,
-         work_id, unit_id, state, position_ms, duration_ms, decision, player, at)
-       select $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, mi.work_id, mi.unit_id, $12, $13, $14, $15, $16, to_timestamp($17::double precision / 1000)
+         work_id, unit_id, state, position_ms, duration_ms, decision, player, at, credits_ms)
+       select $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, mi.work_id, mi.unit_id, $12, $13, $14, $15, $16, to_timestamp($17::double precision / 1000), $18
        from (select 1) one left join media_item mi on mi.server_id = $1 and mi.key = $3`,
       [this.row.id, session, s.ratingKey, accountOf(s.user?.id, owner), s.user?.title ?? null, s.user?.thumb ?? null, s.type, s.title, s.showTitle ?? null,
-        s.season ?? null, s.episode ?? null, state, Math.round(pos), s.duration ?? null, s.decision, s.player, now],
+        s.season ?? null, s.episode ?? null, state, Math.round(pos), s.duration ?? null, s.decision, s.player, now, credits ?? null],
     );
   }
 }
 
-const watchers = new Map<string, PlexActivity>();
+const watchers = new Map<string, ServerActivity>();
 
-/** Starts a watcher for every Plex server and keeps the list current (servers added, removed or moved). */
+/** Starts a watcher for every media server and keeps the list current (servers added, removed or moved). */
 export function startActivity(db: pg.Pool, f?: Fetch) {
   const sync = async () => {
-    const { rows } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind = 'plex'`);
+    const { rows } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('plex', 'jellyfin', 'emby')`);
     for (const [id, w] of watchers) if (!rows.some((r) => r.id === id)) { w.stop(); watchers.delete(id); }
     for (const row of rows) {
       const w = watchers.get(row.id);
-      if (!w) { const n = new PlexActivity(db, row, f); watchers.set(row.id, n); n.start(); } else w.row = row;
+      if (!w) { const n = new ServerActivity(db, row, f); watchers.set(row.id, n); n.start(); } else w.row = row;
     }
   };
   void sync().catch(() => {});
@@ -219,7 +225,7 @@ export async function importPlexHistory(db: pg.Pool, serverId: string, f?: Fetch
  * someone without a MUSE account are admin-only. `$n` is the viewer's user ID (or null for admins).
  */
 export const visibleTo = (n: number) =>
-  `($${n}::uuid is null or h.account in (select plex_id from app_user where plex_id is not null and (id = $${n}::uuid or share_activity)))`;
+  `($${n}::uuid is null or h.account in (select a from app_user, unnest(array[plex_id, jellyfin_id]) a where a is not null and (id = $${n}::uuid or share_activity)))`;
 const viewer = (req: FastifyRequest) => (can(req.user, 'admin') ? null : req.user!.id);
 
 export const HISTORY_COLS = `h.server_id as "serverId", h.id, h.account, h.account_name as "accountName", h.account_thumb as "accountThumb",
@@ -236,7 +242,7 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   }, async (req) => {
     const q = req.query;
     return (await db.query(
-      `select ${HISTORY_COLS} from play_history h left join app_user u on u.plex_id = h.account
+      `select ${HISTORY_COLS} from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
        where ${visibleTo(1)} and ($2::uuid is null or h.work_id = $2) and ($3::uuid is null or u.id = $3) and ($4::text is null or h.account = $4)
          and ($5::timestamptz is null or h.started_at < $5)
        order by h.started_at desc limit $6`,
@@ -248,7 +254,7 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.get<{ Params: { id: string } }>('/api/works/:id/watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
     `select h.account, coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar, u.id as "userId",
        count(*)::int as plays, count(*) filter (where h.complete)::int as finished, sum(h.watched_ms)::float8 as "watchedMs", max(h.stopped_at) as "lastAt"
-     from play_history h left join app_user u on u.plex_id = h.account
+     from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
      where h.work_id = $2 and ${visibleTo(1)}
      group by h.account, u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
     [viewer(req), req.params.id],
@@ -260,14 +266,14 @@ export function playsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
        h.title, h.show_title as "showTitle", h.season, h.episode, h.work_id as "workId", h.state, h.position_ms as "positionMs", h.duration_ms as "durationMs",
        h.decision, h.player, h.at
      from (select distinct on (server_id, session) * from play_event where source = 'live' and at > now() - interval '2 minutes' order by server_id, session, at desc, id desc) h
-     left join app_user u on u.plex_id = h.account
+     left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
      where h.state <> 'stopped' and ${visibleTo(1)} order by h.at desc`,
     [viewer(req)],
   )).rows);
 
   app.get('/api/me/sharing', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
-    return (await db.query(`select share_activity as share, plex_id is not null as plex, plex_id as account from app_user where id = $1`, [req.user.id])).rows[0];
+    return (await db.query(`select share_activity as share, coalesce(plex_id, jellyfin_id) is not null as plex, coalesce(plex_id, jellyfin_id) as account from app_user where id = $1`, [req.user.id])).rows[0];
   });
   app.put<{ Body: { share: boolean } }>('/api/me/sharing', { schema: { body: { type: 'object', required: ['share'], additionalProperties: false, properties: { share: { type: 'boolean' } } } } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });

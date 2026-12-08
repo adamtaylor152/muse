@@ -100,6 +100,7 @@ test('images are downloaded once and served from disk; missing ones are remember
   assert.equal((await img('http://image.tmdb.org/t/p/w500/abc.jpg')).statusCode, 400, 'https only');
   assert.equal((await img('not a url')).statusCode, 400);
   assert.equal(asked.length, 2);
+  assert.equal((await img('https://plex.tv/users/u22/avatar?c=1')).statusCode, 200, 'Plex avatars are cached too');
   await app.close();
 });
 

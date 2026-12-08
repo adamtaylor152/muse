@@ -155,7 +155,8 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     '/api/img',
     { schema: { querystring: { type: 'object', required: ['u'], properties: { u: { type: 'string', maxLength: 500 } } } } },
     async (req, reply) => {
-      const img = await cachedImage(images, req.query.u, imageFetch);
+      // Plex avatars come straight from plex.tv (the aggregator only fetches artwork).
+      const img = await cachedImage(images, req.query.u, req.query.u.startsWith('https://plex.tv/') ? fetchImpl ?? fetch : imageFetch);
       if (img.status !== 200) return reply.code(img.status).header('cache-control', img.status === 404 ? 'public, max-age=86400' : 'no-store').send();
       return reply.type(img.type).header('cache-control', 'public, max-age=31536000, immutable').send(img.body);
     },

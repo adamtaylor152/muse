@@ -61,7 +61,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |
 | GET | `/api/me/plex/:id` | Polls the PIN; links once approved. 409 if that Plex account belongs to someone else. |
 | DELETE | `/api/me/plex` | Unlinks Plex. 400 unless the user has another way to sign in. |
-| GET, POST | `/api/invites` | Admin. List invites; make one `{ email?, note?, roles?, days? }` (default 7 days, request and report roles). The token comes back once, in the POST response; the link is `<MUSE address>/#/invite/<token>`. |
+| GET, POST | `/api/invites` | Admin. List invites; make one `{ email?, note?, roles?, days?, send?, baseUrl? }` (default 7 days, request and report roles). The token comes back once, in the POST response; the link is `<MUSE address>/#/invite/<token>`. With `send: true` the link is emailed to `email` through the first shared email channel instead (the address is the Public URL setting, else `baseUrl`) and no token is returned: 400 without an email channel, 502 if sending fails (no invite is kept). |
 | DELETE | `/api/invites/:id` | Admin. Cancels an invite. |
 | POST | `/api/users/import-plex` | Admin. Adds everyone the owner shares Plex with (friends and Plex Home, managed users included); links by matching email. Returns `{ added, linked }`. |
 | GET, POST | `/api/users` | List users; add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
@@ -173,7 +173,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
 
 ### Play history (`plays.ts`)
-Admins see everyone's plays. Everyone else sees their own, plus people who turned on sharing. Plex accounts not linked to a MUSE user are visible to admins only.
+Admins see everyone's plays. Everyone else sees their own, plus people who turned on sharing. Plex or Jellyfin accounts not linked to a MUSE user are visible to admins only; `account` is the Plex account ID or the Jellyfin user ID.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -185,7 +185,7 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 ### Stats (`stats.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/stats` | `?from&to` (ISO times, default the last 30 days), `?account` (one person), `?tz` (IANA time zone for days and hours, default UTC). Plays follow the same privacy as history. Returns `totals` and `previous` (the same length of time before), `daily`, `heatmap` (weekday × hour), `calendar` (the last year) and `streaks`, `titles` (top 12 with posters and watcher faces), `people`, `players`, `decisions`, `peak` (most streams at once), `binge`, `library` (by kind, by resolution, growth from snapshots and file dates), `firstWatch` (median time from download to first watch), `unwatchedRequests` (your own unless admin). Admins also get `disk` (space by when last watched) and `cleanup` (biggest never-watched and not-watched-in-a-year titles); others get `null`. |
+| GET | `/api/stats` | `?from&to` (ISO times, default the last 30 days), `?account` (one person), `?tz` (IANA time zone for days and hours, default UTC). Plays follow the same privacy as history. Returns `totals` and `previous` (the same length of time before), `daily`, `heatmap` (weekday × hour), `calendar` (the last year) and `streaks`, `titles` (top 12 with posters and watcher faces), `people`, `players`, `decisions`, `peak` (most streams at once), `binge`, `library` (by kind, by resolution, growth from snapshots and file dates), `firstWatch` (median time from download to first watch), `unwatchedRequests` (your own unless admin), `flow` (requests made in the range: asked, approved, downloaded, watched by whoever asked), `taste` (pairs of people by titles in common over titles either watched), and `profile` (with `?account`: name, avatar, all-time plays and hours, first and last play). For non-admins, when fewer than 3 people are visible, `people` and `taste` are empty, titles have no watcher faces, and `hidden` is true. Admins also get `disk` (space by when last watched) and `cleanup` (biggest never-watched and not-watched-in-a-year titles); others get `null`. |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 

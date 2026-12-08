@@ -732,3 +732,15 @@ span.row-poster { display: block; }
 .rw-nav { display: flex; justify-content: space-between; }
 @media (max-width: 860px) { .stats-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (prefers-reduced-motion: reduce) { .rw-slide, .stat-card.skeleton { animation: none; } }
+.profile { display: flex; align-items: center; gap: 20px; padding: 24px; border-radius: 20px; background: linear-gradient(120deg, rgb(231 102 36 / 0.18), rgb(255 255 255 / 0.04) 60%); }
+.profile h2 { font-size: 28px; }
+.funnel { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.funnel li { position: relative; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 14px; font-size: 15px; }
+.funnel-bar { position: absolute; inset: 0 auto 0 0; border-radius: 8px; background: rgb(51 140 237 / 0.35); }
+.funnel li > :not(.funnel-bar) { position: relative; }
+.funnel-label { flex: 1; }
+.taste { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.taste li { display: flex; align-items: center; gap: 12px; }
+.taste .pair { display: flex; }
+.taste .pair > :last-child { margin-left: -8px; box-shadow: 0 0 0 2px #111; }
+.taste strong { font-variant-numeric: tabular-nums; }

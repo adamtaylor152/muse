@@ -3,6 +3,7 @@ import pg from 'pg';
 import { migrate } from '../src/migrate.ts';
 
 export const url = process.env.DATABASE_URL;
+process.env.MUSE_SECRET_KEY ??= 'muse-tests-only'; // tests never touch the real key file
 export const skip = !url && 'DATABASE_URL not set';
 
 export async function testDb(name: string) {

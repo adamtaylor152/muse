@@ -81,6 +81,49 @@ export async function plexUser(token: string, o: TokenOpts = {}): Promise<PlexAc
   return toAccount(u);
 }
 
+/** Tell plex.tv a legacy token is still in use (Plex may drop device tokens that go quiet). */
+export async function plexPing(token: string, o: TokenOpts = {}): Promise<void> {
+  await requestJson(o.fetch ?? fetch, `${PLEX_TV}/api/v2/ping`, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
+}
+
+// --- JWT device sign-in ------------------------------------------------------
+// A per-person Ed25519 key is registered with plex.tv once (using a legacy token); after that MUSE signs a short device
+// JWT whenever it needs a fresh 7-day Plex token. Plex: developer.plex.tv, "JWT authentication".
+const PLEX_CLIENTS = 'https://clients.plex.tv';
+const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
+
+/** A new Ed25519 key: the private key as PEM, and the public JWK to register. */
+export async function plexDeviceKey(kid: string): Promise<{ privateKeyPem: string; jwk: Record<string, string> }> {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const pub = publicKey.export({ format: 'jwk' }) as Record<string, string>;
+  return { privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(), jwk: { ...pub, kid, alg: 'EdDSA', use: 'sig' } };
+}
+
+export async function plexRegisterJwk(token: string, jwk: Record<string, string>, o: TokenOpts & { clientId: string }): Promise<void> {
+  await requestJson(o.fetch ?? fetch, `${PLEX_CLIENTS}/api/v2/auth/jwk`, {
+    method: 'POST', headers: { ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }), 'content-type': 'application/json' }, body: JSON.stringify({ jwk }),
+  });
+}
+
+/** A fresh Plex token (a JWT, good for 7 days) from a device JWT signed with the registered key. */
+export async function plexJwtToken(o: TokenOpts & { clientId: string; privateKeyPem: string; kid: string }): Promise<{ token: string; expiresAt: Date }> {
+  const f = o.fetch ?? fetch;
+  const headers = plexHeaders({ ...o, product: o.product ?? 'MUSE' });
+  const { nonce } = await requestJson<{ nonce: string }>(f, `${PLEX_CLIENTS}/api/v2/auth/nonce`, { headers });
+  const { sign } = await import('node:crypto');
+  const now = Math.floor(Date.now() / 1000);
+  const head = b64url(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: o.kid }));
+  const body = b64url(JSON.stringify({ nonce, scope: 'username,email,friendly_name,restricted,anonymous,joinedAt', aud: 'plex.tv', iss: o.clientId, iat: now, exp: now + 300 }));
+  const jwt = `${head}.${body}.${b64url(sign(null, Buffer.from(`${head}.${body}`), o.privateKeyPem))}`;
+  const r = await requestJson<{ auth_token?: string; authToken?: string }>(f, `${PLEX_CLIENTS}/api/v2/auth/token`, {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ jwt }),
+  });
+  const token = r.auth_token ?? r.authToken;
+  if (!token) throw new Error('Plex gave no token');
+  return { token, expiresAt: new Date(Date.now() + 7 * 86_400_000) };
+}
+
 /** Users the token's owner shares with (plex.tv friends). */
 export async function plexFriends(token: string, o: TokenOpts = {}): Promise<PlexAccount[]> {
   const list = await requestJson<Record<string, any>[]>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/friends`, {
@@ -354,6 +397,13 @@ export class PlexServer {
       decision: streamDecision(m.TranscodeSession),
       player: { title: m.Player?.title, product: m.Player?.product, platform: m.Player?.platform, address: m.Player?.address, local: m.Player?.local === undefined ? undefined : Boolean(m.Player.local) },
     }));
+  }
+
+  /** Where an item's end credits start (ms), from Plex's credits marker, if it has one. */
+  async creditsAt(ratingKey: string): Promise<number | undefined> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeMarkers=1`);
+    const markers = ((mc.Metadata?.[0]?.Marker ?? []) as { type?: string; startTimeOffset?: number }[]).filter((m) => m.type === 'credits' && typeof m.startTimeOffset === 'number');
+    return markers.length ? Math.min(...markers.map((m) => m.startTimeOffset!)) : undefined;
   }
 
   /** Plex's own history of finished views, every account, oldest first, from `since` (Unix seconds). */

@@ -15,6 +15,7 @@ import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { queueRefresh } from './routes-mediaserver.ts';
 import { startActivity } from './plays.ts';
+import { sealStoredTokens } from './identity.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -28,6 +29,7 @@ try {
   client.release();
 }
 
+await sealStoredTokens(db); // tokens saved before encryption
 await loadAttributePack(db);
 
 // Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
@@ -62,6 +64,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
   { kind: 'refresh-plays', everyMs: 5 * 60_000 },
   { kind: 'library-snapshot', everyMs: 24 * HOUR },
+  { kind: 'plex-tokens', everyMs: 24 * HOUR }, // keep Plex tokens alive; renew Plex JWTs
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },

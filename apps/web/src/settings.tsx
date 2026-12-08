@@ -4,6 +4,7 @@ import { absolute, api, useApi } from './api.ts';
 import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
+import { avatarSrc } from './history.tsx';
 import { QualityTargets } from './quality.tsx';
 
 const SECTIONS = [
@@ -655,7 +656,7 @@ function People() {
       <ul className="rows">
         {data?.map((u) => (
           <li key={u.id} className="row row-wrap">
-            {u.avatar ? <img className="avatar" src={u.avatar} alt="" /> : <span className="avatar" aria-hidden>{u.username.slice(0, 1).toUpperCase()}</span>}
+            {u.avatar ? <img className="avatar" src={avatarSrc(u.avatar)} alt="" /> : <span className="avatar" aria-hidden>{u.username.slice(0, 1).toUpperCase()}</span>}
             <div className="row-main">
               <span className="row-title">{u.username}{u.id === me?.id && <small className="muted"> (you)</small>}</span>
               <small className="muted">{[u.email, u.plex && 'Plex', u.jellyfin && 'Jellyfin', u.sso && 'Single sign-on', `${u.requests} requests`].filter(Boolean).join(', ')}</small>
@@ -716,10 +717,12 @@ function Invites() {
       )}
       {link && <p className="callout">Send this link to the person you’re inviting. It works once and is shown only now. <code className="copy" onClick={() => { void navigator.clipboard?.writeText(link); toast('Copied.'); }}>{link}</code></p>}
       {making ? (
-        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }]}
+        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }, { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' }]}
           onSubmit={async (v) => {
-            const r = await api<{ token: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days) } });
-            setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
+            const send = v.send === 'true';
+            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}) } });
+            if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
+            else toast(`Invite emailed to ${v.email}.`);
             setMaking(false);
             reload();
           }} />

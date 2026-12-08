@@ -1,7 +1,7 @@
 // The Stats page: what people watch and what the library holds. Charts are plain SVG and HTML, no chart library.
 import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { api, bytes, useApi } from './api.ts';
+import { ago, api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { Face } from './history.tsx';
 
@@ -24,6 +24,10 @@ type Stats = {
   disk: { bucket: string; kind: string; titles: number; bytes: number }[] | null;
   cleanup: { neverWatched: Clean[]; stale: Clean[] } | null;
   firstWatch: { seconds: number | null; titles: number };
+  flow: { requested: number; approved: number; downloaded: number; watched: number };
+  taste: { a: string; aAvatar: string | null; b: string; bAvatar: string | null; shared: number; score: number }[];
+  profile: { name: string; avatar: string | null; joined: string | null; firstAt: string; lastAt: string; plays: number; watchedMs: number } | null;
+  hidden: boolean;
   unwatchedRequests: { total: number; items: { workId: string; title: string; username: string; requestedAt: string }[] };
 };
 type Clean = { workId: string; kind: string; title: string; bytes: number; addedAt?: string; lastAt?: string };
@@ -160,6 +164,23 @@ function Split({ parts, format }: { parts: { label: string; value: number; color
   );
 }
 
+/** Steps that each keep part of the one before: bars shrink, with what share carried on. */
+function Funnel({ steps }: { steps: [string, number][] }) {
+  const top = Math.max(steps[0]?.[1] ?? 0, 1);
+  return (
+    <ol className="funnel">
+      {steps.map(([label, n], i) => (
+        <li key={label}>
+          <span className="funnel-bar" style={{ width: `${Math.max((n / top) * 100, 2)}%` }} />
+          <span className="funnel-label">{label}</span>
+          <strong>{n.toLocaleString()}</strong>
+          {i > 0 && <span className="muted">{steps[i - 1]![1] ? `${Math.round((n / steps[i - 1]![1]) * 100)}%` : '–'}</span>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 /** A ranked list with bars. */
 function Bars({ rows }: { rows: { key: string; label: ReactNode; value: number; text: string; lead?: ReactNode }[] }) {
   const max = Math.max(...rows.map((r) => r.value), 1);
@@ -237,6 +258,16 @@ export function StatsPage() {
       {error && <p className="empty">{error}</p>}
       {!s ? !error && <div className="stats-grid" aria-busy="true">{[1, 2, 3, 4].map((i) => <div key={i} className="stat-card skeleton" />)}</div> : (
         <div className="stats-grid">
+          {s.profile && (
+            <section className="profile wide">
+              <Face name={s.profile.name} avatar={s.profile.avatar} size={72} />
+              <div>
+                <h2>{s.profile.name}</h2>
+                <p className="muted">{fmtHours(s.profile.watchedMs)} hours over {s.profile.plays.toLocaleString()} plays, all time. Watching since {dayLabel(s.profile.firstAt.slice(0, 10), { month: 'long', year: 'numeric' })}{s.profile.joined ? `, here since ${dayLabel(s.profile.joined.slice(0, 10), { month: 'long', year: 'numeric' })}` : ''}. Last watched {ago(s.profile.lastAt)}.</p>
+              </div>
+            </section>
+          )}
+          {s.hidden && <p className="muted wide">Breakdowns by person show once at least three people share what they watch.</p>}
           <div className="tiles wide">
             <Tile label="Hours watched" value={fmtHours(s.totals.watchedMs)} now={s.totals.watchedMs} before={s.previous.watchedMs} />
             <Tile label="Plays" value={s.totals.plays.toLocaleString()} now={s.totals.plays} before={s.previous.plays} />
@@ -311,6 +342,23 @@ export function StatsPage() {
                   ))}
                 </div>
               )}
+            </Card>
+          )}
+
+          {s.flow.requested > 0 && (
+            <Card title="From request to watched">
+              <Funnel steps={[['Asked for', s.flow.requested], ['Approved', s.flow.approved], ['Downloaded', s.flow.downloaded], ['Watched by whoever asked', s.flow.watched]]} />
+            </Card>
+          )}
+          {s.taste.length > 0 && (
+            <Card title="Whose tastes match">
+              <ol className="taste">{s.taste.map((t) => (
+                <li key={t.a + t.b}>
+                  <span className="pair"><Face name={t.a} avatar={t.aAvatar} size={30} /><Face name={t.b} avatar={t.bAvatar} size={30} /></span>
+                  <span className="row-main"><span>{t.a} and {t.b}</span><small className="muted">{t.shared} {t.shared === 1 ? 'title' : 'titles'} in common</small></span>
+                  <strong>{Math.round(t.score * 100)}%</strong>
+                </li>
+              ))}</ol>
             </Card>
           )}
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import { mail } from '../src/auth.ts';
 import { setSetting } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -108,4 +109,29 @@ test('invites, Plex sign-in rules, linking and importing Plex users', { skip }, 
   assert.equal((await userByName('erin')).plex_id, '24');
   assert.equal((await userByName('Kids')).plex_id, '25');
   assert.deepEqual((await app.inject({ method: 'POST', url: '/api/users/import-plex', headers: admin })).json(), { added: 0, linked: 0 });
+});
+
+test('invites can be emailed through the email channel', { skip }, async () => {
+  const admin = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'admin', password: 'correct horse' } }));
+  const post = (payload: object) => app.inject({ method: 'POST', url: '/api/invites', headers: admin, payload });
+  assert.equal((await post({ email: 'gran@example.com', send: true })).statusCode, 400, 'no email channel yet');
+  await db.query(`insert into notification_channel (name, kind, config) values ('Mail', 'email', '{"type":"email","host":"smtp.example.com","from":"muse@example.com","to":["admin@example.com"]}')`);
+  const sent: { to: string[]; subject: string; text: string; host: string }[] = [];
+  const real = mail.send;
+  mail.send = async (o) => { sent.push(o as never); };
+  try {
+    const r = await post({ email: 'gran@example.com', send: true, baseUrl: 'http://muse.local:4000/sub/' });
+    assert.equal(r.statusCode, 201);
+    assert.equal(r.json().token, undefined, 'the link only goes in the email');
+    assert.deepEqual([sent[0]!.to, sent[0]!.host], [['gran@example.com'], 'smtp.example.com']);
+    const token = /#\/invite\/([\w-]+)/.exec(sent[0]!.text)![1]!;
+    assert.match(sent[0]!.text, /http:\/\/muse\.local:4000\/sub\/#\/invite\//);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/auth/invite/${token}` })).json().email, 'gran@example.com');
+    mail.send = async () => { throw new Error('mail server said no'); };
+    const before = (await db.query(`select count(*)::int as n from invite`)).rows[0].n;
+    assert.equal((await post({ email: 'x@example.com', send: true })).statusCode, 502);
+    assert.equal((await db.query(`select count(*)::int as n from invite`)).rows[0].n, before, 'a failed email leaves no invite behind');
+  } finally {
+    mail.send = real;
+  }
 });

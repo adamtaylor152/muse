@@ -26,6 +26,7 @@ let addresses = ['http://10.0.0.5:32400', 'https://remote.plex.direct:32400'];
 const scans: string[] = [];
 const fakePlex = (async (input: string | URL | Request) => {
   const u = new URL(String(input));
+  if (u.pathname === '/Library/VirtualFolders') return Response.json([{ ItemId: 'f1', Name: 'Films', CollectionType: 'movies', Locations: ['/media/films'] }]);
   if (u.host === 'plex.tv' && u.pathname === '/api/v2/resources') {
     return Response.json([{ name: 'Home', provides: 'server', clientIdentifier: 'm1', owned: true, accessToken: 'srv-tok', connections: addresses.map((a) => ({ uri: a, protocol: a.split(':')[0], local: a.includes('10.0.0'), relay: false })) }]);
   }
@@ -96,4 +97,10 @@ test('a Plex server keeps all its addresses, maps folders, scans in the right li
   queueRefresh(db, ['/mnt/media/movies/Up (2009)'], { delayMs: 30, fetch: fakePlex });
   await new Promise((r) => setTimeout(r, 200));
   assert.deepEqual(scans.splice(0).sort(), ['new.plex.direct:32400 1 /data/movies/Up (2009)', 'new.plex.direct:32400 2 /data/tv/Severance']);
+});
+
+test('a Jellyfin server lists its library folders', { skip }, async () => {
+  const id = (await db.query(`insert into media_server (kind, name, settings) values ('jellyfin', 'JF', '{"url":"http://jf:8096","apiKey":"k"}') returning id`)).rows[0].id;
+  const r = (await app.inject({ method: 'GET', url: `/api/media-servers/${id}/folders` })).json();
+  assert.deepEqual(r.libraries, [{ name: 'Films', locations: ['/media/films'] }]);
 });

@@ -13,6 +13,7 @@ import { syncMediaServers } from './routes-mediaserver.ts';
 import { importPlexHistory, refreshPlays } from './plays.ts';
 import { backupJob, retentionJob, syncWatchlists } from './routes-people.ts';
 import { librarySnapshot } from './stats.ts';
+import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
@@ -91,6 +92,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'media-sync-quick': async () => syncMediaServers(db, { quick: true, fetch: f }),
     'refresh-plays': async () => { await refreshPlays(db); },
     'library-snapshot': async () => librarySnapshot(db),
+    'plex-tokens': async () => { await refreshPlexTokens(db, f); },
     'import-plex-history': async ({ serverId }) => { await importPlexHistory(db, String(serverId), f); },
     'refresh-metadata': async ({ workId }) => {
       if (!tmdb) return;

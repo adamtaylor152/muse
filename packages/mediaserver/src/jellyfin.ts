@@ -1,6 +1,6 @@
 import { requestJson, query, trimSlash, type Fetch } from './http.ts';
 import { providerIdsToAliases, type Alias } from './guids.ts';
-import type { MediaServerEvent } from './plex.ts';
+import type { MediaServerEvent, PlexSession } from './plex.ts';
 
 export type JellyfinFlavor = 'jellyfin' | 'emby';
 
@@ -127,6 +127,33 @@ export class JellyfinServer {
     if (!this.#token && this.#o.username !== undefined) await this.authenticateByName(this.#o.username, this.#o.password ?? '');
     const headers: Record<string, string> = { ...this.#headers(), ...(init.body ? { 'content-type': 'application/json' } : {}) };
     return requestJson<T>(this.#fetch, this.url + path, { ...init, headers });
+  }
+
+  /** What's playing now, in the same shape as Plex sessions (Jellyfin times are in 100 ns ticks). */
+  async sessions(): Promise<PlexSession[]> {
+    const list = await this.#req<Record<string, any>[]>('/Sessions?activeWithinSeconds=120');
+    const method: Record<string, PlexSession['decision']> = { DirectPlay: 'direct play', DirectStream: 'direct stream', Transcode: 'transcode' };
+    return list.filter((s) => s.NowPlayingItem && ['Movie', 'Episode'].includes(s.NowPlayingItem.Type)).map((s) => {
+      const i = s.NowPlayingItem;
+      return {
+        sessionKey: String(s.Id), ratingKey: String(i.Id), type: i.Type === 'Movie' ? 'movie' : 'episode', title: i.Name,
+        ...(i.SeriesName ? { showTitle: i.SeriesName, season: i.ParentIndexNumber, episode: i.IndexNumber } : {}),
+        aliases: providerIdsToAliases(i.ProviderIds ?? {}, i.Type),
+        user: { id: String(s.UserId), title: s.UserName },
+        state: s.PlayState?.IsPaused ? 'paused' : 'playing',
+        viewOffset: Math.round((s.PlayState?.PositionTicks ?? 0) / 10_000),
+        ...(i.RunTimeTicks ? { duration: Math.round(i.RunTimeTicks / 10_000) } : {}),
+        decision: method[s.PlayState?.PlayMethod] ?? 'direct play',
+        player: { title: s.DeviceName, product: s.Client, address: s.RemoteEndPoint },
+      };
+    });
+  }
+
+  /** Where an item's end credits start (ms), from its Outro media segment (Jellyfin 10.10+), if it has one. */
+  async creditsAt(itemId: string): Promise<number | undefined> {
+    const r = await this.#req<{ Items?: { Type?: string; StartTicks?: number }[] }>(`/MediaSegments/${encodeURIComponent(itemId)}?includeSegmentTypes=Outro`);
+    const outro = (r.Items ?? []).filter((s) => s.Type === 'Outro' && typeof s.StartTicks === 'number');
+    return outro.length ? Math.round(Math.min(...outro.map((s) => s.StartTicks!)) / 10_000) : undefined;
   }
 
   async system(): Promise<{ id: string; name: string; version: string }> {

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import {
   checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer,
@@ -7,6 +7,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
+import { accountToken, plexClientId, setAccountToken } from './identity.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
 import { pokeActivity } from './plays.ts';
 
@@ -37,7 +38,7 @@ export async function withPlex<T>(db: pg.Pool, row: ServerRow, fetchImpl: Fetch 
   } catch (err) {
     if (err instanceof HttpError || !row.settings.machineId) throw err; // it answered: another address won't help
     const s = row.settings;
-    const account = await getSetting<string>(db, 'plex.token');
+    const account = await accountToken(db);
     const fresh = account ? await plexResources(account, { fetch: fetchImpl }).then((rs) => rs.find((r) => r.clientIdentifier === s.machineId)?.connections.map((c) => c.uri), () => undefined) : undefined;
     const connections = fresh?.length ? fresh : s.connections ?? [];
     const url = await findPlexConnection(connections, s.token ?? '', { machineId: s.machineId, fetch: fetchImpl });
@@ -266,11 +267,7 @@ async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null) {
 }
 
 export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { db: pg.Pool; fetch?: Fetch }) {
-  const clientId = async () => {
-    let id = await getSetting<string>(db, 'plex.clientId');
-    if (!id) await setSetting(db, 'plex.clientId', (id = randomUUID()));
-    return id;
-  };
+  const clientId = () => plexClientId(db);
   const webhookSecret = async () => {
     let s = await getSetting<string>(db, 'webhook.secret');
     if (!s) await setSetting(db, 'webhook.secret', (s = randomBytes(18).toString('base64url')));
@@ -286,7 +283,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   app.get<{ Params: { id: string } }>('/api/plex/pin/:id', async (req) => {
     const token = await checkPin(Number(req.params.id), { clientId: await clientId(), fetch: fetchImpl });
     if (!token) return { done: false };
-    await setSetting(db, 'plex.token', token);
+    await setAccountToken(db, token);
     const [user, servers] = await Promise.all([plexUser(token, { fetch: fetchImpl }), plexResources(token, { fetch: fetchImpl })]);
     return { done: true, user: { username: user.username, email: user.email, thumb: user.thumb }, servers: servers.map((s) => ({ name: s.name, machineId: s.clientIdentifier, owned: s.owned, connections: s.connections.map((c) => ({ uri: c.uri, local: c.local, relay: c.relay })) })) };
   });
@@ -319,7 +316,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     schema: { body: { type: 'object', required: ['kind', 'name', 'settings'], additionalProperties: false, properties: { kind: { enum: ['plex', 'jellyfin', 'emby'] }, name: { type: 'string', minLength: 1 }, settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' }, machineId: { type: 'string' } } } } } },
   }, async (req, reply) => {
     const settings = { ...req.body.settings };
-    if (req.body.kind === 'plex' && !settings.token) settings.token = await getSetting<string>(db, 'plex.token');
+    if (req.body.kind === 'plex' && !settings.token) settings.token = await accountToken(db);
     // Plex picked from the account: keep every address and use the best one that answers now.
     if (req.body.kind === 'plex' && settings.machineId) {
       const res = settings.token ? (await plexResources(settings.token, { fetch: fetchImpl })).find((r) => r.clientIdentifier === settings.machineId) : undefined;
@@ -350,7 +347,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     const roots = (await db.query<{ path: string }>(`select path from root_folder order by path`)).rows.map((r) => r.path);
     const libraries = row.kind === 'plex'
       ? (await withPlex(db, row, fetchImpl, (p) => p.sections())).map((s) => ({ name: s.title, locations: s.locations }))
-      : [];
+      : (await (connect(row, fetchImpl) as JellyfinServer).libraries()).map((l) => ({ name: l.name, locations: l.locations }));
     const locations = libraries.flatMap((l) => l.locations);
     const maps = row.settings.folders ?? [];
     return {

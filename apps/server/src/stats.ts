@@ -82,11 +82,11 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
                from p group by k order by plays desc, "watchedMs" desc limit 12)
          select t.work_id as "workId", coalesce(w.title, t.title) as title, w.year, t."mediaType", t.plays, t."watchedMs", t.people, ${POSTER_PATH} as "posterPath",
            (select jsonb_agg(f) from (select coalesce(max(u.username), max(p.account_name)) as name, coalesce(max(u.avatar), max(p.account_thumb)) as avatar
-              from p left join app_user u on u.plex_id = p.account where p.k = t.k group by p.account order by count(*) desc limit 6) f) as watchers
+              from p left join app_user u on p.account in (u.plex_id, u.jellyfin_id) where p.k = t.k group by p.account order by count(*) desc limit 6) f) as watchers
          from t left join work w on w.id = t.work_id ${POSTER} order by t.plays desc, t."watchedMs" desc`),
       q(`select p.account, coalesce(max(u.username), max(p.account_name)) as name, coalesce(max(u.avatar), max(p.account_thumb)) as avatar, (array_agg(u.id))[1] as "userId",
            count(*)::int as plays, sum(p.watched_ms)::float8 as "watchedMs", max(p.started_at) as "lastAt"
-         from (${plays}) p left join app_user u on u.plex_id = p.account group by p.account order by "watchedMs" desc limit 20`),
+         from (${plays}) p left join app_user u on p.account in (u.plex_id, u.jellyfin_id) group by p.account order by "watchedMs" desc limit 20`),
       q(`select coalesce(player->>'product', 'Unknown') as product, coalesce(player->>'platform', '') as platform, count(*)::int as plays, sum(watched_ms)::float8 as "watchedMs"
          from (${plays}) p where source = 'live' group by 1, 2 order by plays desc limit 8`),
       q(`select decision, count(*)::int as plays from (${plays}) p where source = 'live' and decision is not null group by 1 order by plays desc`),
@@ -96,7 +96,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
          select coalesce(max(c), 0)::int as streams, (array_agg(t order by c desc, t))[1] as at from r`),
       // The longest binge: most episodes of one show watched by one person in one day.
       q(`select max(show_title) as show, coalesce(max(u.username), max(p.account_name)) as name, to_char(${local('p.started_at')}::date, 'YYYY-MM-DD') as day, count(*)::int as episodes
-         from (${plays}) p left join app_user u on u.plex_id = p.account where media_type = 'episode' and show_title is not null
+         from (${plays}) p left join app_user u on p.account in (u.plex_id, u.jellyfin_id) where media_type = 'episode' and show_title is not null
          group by p.account, show_title, ${local('p.started_at')}::date order by episodes desc limit 1`, withTz),
       q(`select w.kind, count(distinct w.id)::int as titles, count(f.id)::int as files, coalesce(sum(f.size), 0)::float8 as bytes
          from work w left join file f on f.work_id = w.id where w.added_at is not null and w.status = 'active' group by 1 order by bytes desc`, []),
@@ -113,8 +113,8 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
          from ff join fw on fw.work_id = ff.work_id where fw.at > ff.at`, [viewer, account]),
       q(`select w.id as "workId", w.title, u.username, r.created_at as "requestedAt", count(*) over ()::int as total
          from request r join work w on w.id = r.work_id join app_user u on u.id = r.user_id
-         where r.status = 'available' and u.plex_id is not null and ($1::uuid is null or u.id = $1)
-           and not exists (select 1 from play_history h where h.work_id = r.work_id and h.account = u.plex_id)
+         where r.status = 'available' and coalesce(u.plex_id, u.jellyfin_id) is not null and ($1::uuid is null or u.id = $1)
+           and not exists (select 1 from play_history h where h.work_id = r.work_id and h.account in (u.plex_id, u.jellyfin_id))
          order by r.created_at desc limit 8`, [viewer]),
     ]);
 
@@ -135,6 +135,34 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       current++;
     }
 
+    const [flow, taste, profile] = await Promise.all([
+      // Requests made in the range, step by step: asked, approved, downloaded, watched by whoever asked.
+      q(`with r as (select r.*, u.plex_id, u.jellyfin_id, r.status in ('approved', 'available') as ok,
+             exists (select 1 from file f where f.work_id = r.work_id) as got
+           from request r left join app_user u on u.id = r.user_id
+           where r.created_at >= $2 and r.created_at < $3 and ($1::uuid is null or r.user_id = $1) and ($4::text is null or $4 in (u.plex_id, u.jellyfin_id)))
+         select count(*)::int as requested, count(*) filter (where ok)::int as approved, count(*) filter (where ok and got)::int as downloaded,
+           count(*) filter (where ok and got and exists (select 1 from play_history h where h.work_id = r.work_id and h.account in (r.plex_id, r.jellyfin_id) and h.started_at >= r.created_at))::int as watched
+         from r`, [viewer, from, to, account]),
+      // Whose tastes match: titles both watched, over titles either watched (Jaccard).
+      q(`with t as (select distinct account, work_id from (${plays}) p where work_id is not null),
+           n as (select account, count(*) as c from t group by 1),
+           nm as (select h.account, coalesce(max(u.username), max(h.account_name)) as name, coalesce(max(u.avatar), max(h.account_thumb)) as avatar
+                  from (${plays}) h left join app_user u on h.account in (u.plex_id, u.jellyfin_id) group by 1)
+         select na.name as a, na.avatar as "aAvatar", nb.name as b, nb.avatar as "bAvatar", count(*)::int as shared,
+           (count(*)::float8 / (ca.c + cb.c - count(*))) as score
+         from t x join t y on x.work_id = y.work_id and x.account < y.account
+         join n ca on ca.account = x.account join n cb on cb.account = y.account
+         join nm na on na.account = x.account join nm nb on nb.account = y.account
+         group by x.account, y.account, ca.c, cb.c, na.name, na.avatar, nb.name, nb.avatar order by score desc, shared desc limit 6`),
+      // One person: who they are and their all-time numbers.
+      account ? q(`select coalesce(max(u.username), max(h.account_name)) as name, coalesce(max(u.avatar), max(h.account_thumb)) as avatar, min(u.created_at) as joined,
+           min(h.started_at) as "firstAt", max(h.started_at) as "lastAt", count(*)::int as plays, sum(h.watched_ms)::float8 as "watchedMs"
+         from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id) where ${who}`, [viewer, account]) : Promise.resolve([]),
+    ]);
+    // Breakdowns by person need at least 3 people before non-admins see them, so no one is singled out.
+    const small = !admin && !account && (now!.people as number) < 3;
+
     const cleanup = admin ? await Promise.all([
       q(`select id as "workId", kind, title, bytes, added_at as "addedAt" from (${LAST_WATCHED}) l where last is null and added_at < now() - interval '30 days' order by bytes desc limit 10`, []),
       q(`select id as "workId", kind, title, bytes, last as "lastAt" from (${LAST_WATCHED}) l where last < now() - interval '1 year' order by bytes desc limit 10`, []),
@@ -143,11 +171,11 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return {
       range: { from, to, tz },
       totals: now, previous: before, daily, heatmap, calendar, streaks: { current, longest },
-      titles, people, players, decisions, peak: peak[0], binge: binge[0] ?? null,
+      titles: small ? titles.map((t) => ({ ...t, watchers: null })) : titles, people: small ? [] : people, players, decisions, peak: peak[0], binge: binge[0] ?? null,
       library: { composition, resolutions, growth: { snapshots, imports } },
       disk: admin ? disk : null,
       cleanup: cleanup ? { neverWatched: cleanup[0], stale: cleanup[1] } : null,
-      firstWatch: firstWatch[0],
+      firstWatch: firstWatch[0], flow: flow[0], taste: small ? [] : taste, profile: profile[0]?.plays ? profile[0] : null, hidden: small,
       unwatchedRequests: { total: (unwatchedRequests[0]?.total as number | undefined) ?? 0, items: unwatchedRequests.map(({ total: _, ...r }) => r) },
     };
   });

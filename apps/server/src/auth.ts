@@ -3,7 +3,13 @@ import { promisify } from 'node:util';
 import { checkPin, createPin, JellyfinServer, plexFriends, plexHomeUsers, plexUser } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import { sendMail, type MailOptions } from '@muse/notify';
 import { getSetting, setSetting } from './jobs.ts';
+import { accountToken, plexClientId as installClientId, savePlexToken, setAccountToken } from './identity.ts';
+
+type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
+/** How invites are emailed (tests swap it). */
+export const mail = { send: (o: MailOptions) => sendMail(o) };
 
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) => Promise<Buffer>;
 type Fetch = typeof fetch;
@@ -193,7 +199,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
   });
 
   // Plex sign-in: the owner becomes admin on first run; afterwards, people the owner shares their server with can sign in.
-  const plexClientId = async () => (await getSetting<string>(db, 'plex.clientId')) ?? (await (async () => { const id = crypto.randomUUID(); await setSetting(db, 'plex.clientId', id); return id; })());
+  const plexClientId = () => installClientId(db);
   app.post('/api/auth/plex', async () => {
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
     return { id: pin.id, authUrl: pin.authUrl };
@@ -210,11 +216,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
     if (!id) {
       const n = await userCount(db);
-      const ownerToken = await getSetting<string>(db, 'plex.token');
+      const ownerToken = await accountToken(db);
       const plexAccount = { username: pu.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? null };
       if (n === 0) {
         id = await addUser(db, { ...plexAccount, roles: ['admin'] });
-        await setSetting(db, 'plex.token', token);
+        await setAccountToken(db, token);
       } else if (req.query.invite) {
         id = await redeemInvite(db, req.query.invite, (c, inv) => addUser(c, { ...plexAccount, email: plexAccount.email ?? inv.email, roles: inv.roles }));
         if (!id) return reply.code(410).send({ error: INVITE_GONE });
@@ -224,8 +230,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
         id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'] }));
       }
     }
-    // Kept server-side for watchlist sync (never returned to the browser); refreshed on every Plex sign-in.
-    await setSetting(db, `plex.userToken:${id}`, token);
+    // Kept server-side, encrypted, for watchlist sync (never returned to the browser); refreshed on every Plex sign-in.
+    await savePlexToken(db, id, token, pu);
     await startSession(db, reply, id);
     return { done: true };
   });
@@ -236,14 +242,34 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     `select i.id, i.email, i.note, i.roles, i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
        from invite i left join app_user u on u.id = i.used_by order by i.created_at desc`,
   )).rows);
-  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number } }>('/api/invites', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { email: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 200 }, roles: { type: 'array', items: { type: 'string' } }, days: { type: 'integer', minimum: 1, maximum: 90 } } } },
+  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; send?: boolean; baseUrl?: string } }>('/api/invites', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: {
+      email: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 200 }, roles: { type: 'array', items: { type: 'string' } }, days: { type: 'integer', minimum: 1, maximum: 90 },
+      send: { type: 'boolean' }, baseUrl: { type: 'string', maxLength: 500, pattern: '^https?://' },
+    } } },
   }, async (req, reply) => {
+    // Emailing it goes through an email channel set up under Notifications.
+    const mailer = req.body.send ? (await db.query<{ config: MailConfig }>(`select config from notification_channel where kind = 'email' and enabled and user_id is null order by name limit 1`)).rows[0]?.config : undefined;
+    if (req.body.send && !req.body.email) return reply.code(400).send({ error: 'Add their email address to send the invite.' });
+    if (req.body.send && !mailer) return reply.code(400).send({ error: 'Set up an email channel under Notifications first, so MUSE can send email.' });
     const token = randomBytes(24).toString('base64url');
     const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
       `insert into invite (token_hash, email, note, roles, created_by, expires_at) values ($1, $2, $3, $4, $5, now() + make_interval(days => $6)) returning id, expires_at as "expiresAt"`,
       [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], req.user?.id ?? null, req.body.days ?? 7],
     );
+    if (mailer) {
+      const base = ((await getSetting<string>(db, 'publicUrl')) || req.body.baseUrl || '').replace(/\/+$/, '').replace(/#.*$/, '');
+      const link = `${base}/#/invite/${token}`;
+      const until = new Date(inv!.expiresAt).toLocaleDateString('en', { month: 'long', day: 'numeric' });
+      try {
+        await mail.send({ ...mailer, to: [req.body.email!], subject: 'You’re invited to MUSE',
+          text: `${req.user?.username ?? 'Someone'} invited you to MUSE, where you can ask for movies and shows and see what’s on.\n\nOpen this link to make your account (or sign in with Plex):\n${link}\n\nIt works once, until ${until}.` });
+      } catch (e) {
+        await db.query(`delete from invite where id = $1`, [inv!.id]);
+        return reply.code(502).send({ error: `The invite couldn’t be emailed: ${(e as Error).message}` });
+      }
+      return reply.code(201).send({ ...inv, emailed: true });
+    }
     // The token is only ever shown here; the browser turns it into a link.
     return reply.code(201).send({ ...inv, token });
   });
@@ -283,15 +309,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     const other = (await db.query(`select 1 from app_user where plex_id = $1 and id <> $2`, [String(pu.id), req.user.id])).rowCount;
     if (other) return reply.code(409).send({ error: 'That Plex account is already linked to someone else’s MUSE account.' });
     await db.query(`update app_user set plex_id = $2, avatar = coalesce(avatar, $3), email = coalesce(email, $4) where id = $1`, [req.user.id, String(pu.id), pu.thumb ?? null, pu.email ?? null]);
-    await setSetting(db, `plex.userToken:${req.user.id}`, token);
+    await savePlexToken(db, req.user.id, token, pu);
     return { done: true, username: pu.username };
   });
   app.delete('/api/me/plex', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     const { rows: [u] } = await db.query<{ other: boolean }>(`select (password_hash is not null or jellyfin_id is not null or oidc_sub is not null) as other from app_user where id = $1`, [req.user.id]);
     if (!u?.other) return reply.code(400).send({ error: 'Set a password first, so you can still sign in without Plex.' });
-    await db.query(`update app_user set plex_id = null where id = $1`, [req.user.id]);
-    await db.query(`delete from setting where key = $1`, [`plex.userToken:${req.user.id}`]);
+    await db.query(`update app_user set plex_id = null where id = $1`, [req.user.id]); // its identity row and token go with it
     return { ok: true };
   });
   /** How the signed-in person can sign in, for their account page. */
@@ -311,7 +336,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
 
   /** Adds everyone the owner shares Plex with (friends and Plex Home, managed users too). Matching emails link to existing accounts. */
   app.post('/api/users/import-plex', async (_req, reply) => {
-    const ownerToken = await getSetting<string>(db, 'plex.token');
+    const ownerToken = await accountToken(db);
     if (!ownerToken) return reply.code(400).send({ error: 'Connect Plex first (Settings → Servers).' });
     const owner = await plexUser(ownerToken, { fetch: f });
     let added = 0, linked = 0;

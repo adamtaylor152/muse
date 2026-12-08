@@ -277,3 +277,13 @@ test('findPlexConnection tries every address at once and keeps the best-ranked o
   assert.equal(seen.length, 4, 'all at once');
   assert.equal(await findPlexConnection(uris.slice(0, 2), 't', { machineId: 'm1', fetch }), undefined);
 });
+
+test('creditsAt reads the earliest credits marker', async () => {
+  const { fetch } = stubFetch({
+    '/library/metadata/77': { MediaContainer: { Metadata: [{ ratingKey: '77', Marker: [{ type: 'intro', startTimeOffset: 1000 }, { type: 'credits', startTimeOffset: 5_400_000 }, { type: 'credits', startTimeOffset: 5_900_000 }] }] } },
+    '/library/metadata/78': { MediaContainer: { Metadata: [{ ratingKey: '78' }] } },
+  });
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch });
+  assert.equal(await s.creditsAt('77'), 5_400_000);
+  assert.equal(await s.creditsAt('78'), undefined);
+});

@@ -11,6 +11,7 @@ import type pg from 'pg';
 import { notifyHook, recycle } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { userPlexToken } from './identity.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
 import { attentionActions } from './routes-core.ts';
 import { redact } from './routes-mediaserver.ts';
@@ -141,10 +142,10 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
   if (!tmdb) return;
   const { rows: users } = await db.query<User>(
     `select ${USER_COLS} from app_user u where exists (select 1 from setting where key = 'watchlist:' || u.id and value = 'true'::jsonb)
-       and exists (select 1 from setting where key = 'plex.userToken:' || u.id)`,
+       and exists (select 1 from identity i where i.user_id = u.id and i.provider = 'plex' and i.token is not null)`,
   );
   for (const u of users) {
-    const token = await getSetting<string>(db, `plex.userToken:${u.id}`);
+    const token = await userPlexToken(db, u.id);
     if (!token) continue;
     let items;
     try {
@@ -172,7 +173,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
 
   /** Whether this user's Plex watchlist turns into requests. Needs a Plex sign-in at least once. */
   app.get('/api/me/watchlist', async (req) => ({
-    available: Boolean(req.user && (await getSetting<string>(db, `plex.userToken:${req.user.id}`))),
+    available: Boolean(req.user && (await userPlexToken(db, req.user.id))),
     enabled: Boolean(req.user && (await getSetting<boolean>(db, `watchlist:${req.user.id}`))),
   }));
   app.put<{ Body: { enabled: boolean } }>('/api/me/watchlist', {

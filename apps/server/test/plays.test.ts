@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
-import { importPlexHistory, PlexActivity, refreshPlays } from '../src/plays.ts';
+import { importPlexHistory, ServerActivity, refreshPlays } from '../src/plays.ts';
 import { skip, testDb, url } from './db.ts';
 
 const MOVIE_MS = 2 * 3_600_000;
@@ -54,7 +54,7 @@ after(async () => { if (url) { await app.close(); await drop(); } });
 const cookieOf = (res: { headers: Record<string, unknown> }) => ({ cookie: String(res.headers['set-cookie']).split(';')[0]! });
 
 test('live streams become plays; Plex history fills in before; people only see what they may', { skip }, async () => {
-  const w = new PlexActivity(db, row, fakePlex);
+  const w = new ServerActivity(db, row, fakePlex);
   const at = (s: number) => T0 + s * 1000;
 
   // Alice watches Dune; the owner (account "1" on their own server) watches an episode, transcoded, then pauses and stops.
@@ -119,4 +119,32 @@ test('live streams become plays; Plex history fills in before; people only see w
   sessions = [];
   await w.poll();
   assert.deepEqual((await app.inject({ method: 'GET', url: '/api/now-playing', headers: admin })).json(), []);
+});
+
+test('Jellyfin streams are recorded too; reaching the end credits counts as finished', { skip }, async () => {
+  const TICKS = 10_000; // Jellyfin counts 100 ns ticks
+  let pos = 0;
+  let playing = true;
+  const jf = (async (input: string | URL | Request) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/Sessions') {
+      return Response.json(playing ? [{ Id: 'js1', UserId: 'jf-bob', UserName: 'bob', DeviceName: 'Lounge TV', Client: 'Jellyfin Android TV',
+        PlayState: { PositionTicks: pos * TICKS, IsPaused: false, PlayMethod: 'Transcode' },
+        NowPlayingItem: { Id: 'jm1', Type: 'Movie', Name: 'Arrival', RunTimeTicks: 6_000_000 * TICKS, ProviderIds: { Tmdb: '329865' } } }] : []);
+    }
+    if (u.pathname === '/MediaSegments/jm1') return Response.json({ Items: [{ Type: 'Outro', StartTicks: 5_100_000 * TICKS }] }); // credits at 85%
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+  const id = (await db.query(`insert into media_server (kind, name, settings) values ('jellyfin', 'JF', '{"url":"http://jf:8096","apiKey":"k"}') returning id`)).rows[0].id;
+  await db.query(`insert into app_user (username, jellyfin_id, share_activity) values ('bob', 'jf-bob', true)`);
+  const w = new ServerActivity(db, { id, kind: 'jellyfin', name: 'JF', settings: { url: 'http://jf:8096', apiKey: 'k' } } as never, jf);
+  const t = Date.now() - 7_200_000;
+  for (const [s, p] of [[0, 0], [60, 60_000], [5_200, 5_200_000]] as const) { pos = p; await w.poll(t + s * 1000); }
+  playing = false;
+  await w.poll(t + 5_230_000);
+  await refreshPlays(db);
+  const p = (await db.query(`select account, account_name, decision, complete, player->>'title' as device from play_history where server_id = $1`, [id])).rows;
+  assert.deepEqual(p, [{ account: 'jf-bob', account_name: 'bob', decision: 'transcode', complete: true, device: 'Lounge TV' }], 'stopped at 87%, past the credits');
+  const hist = (await app.inject({ method: 'GET', url: '/api/history?account=jf-bob', headers: cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'owner', password: 'correct horse' } })) })).json();
+  assert.equal(hist[0].username, 'bob', 'matched to the MUSE account by Jellyfin ID');
 });

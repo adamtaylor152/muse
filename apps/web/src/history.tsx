@@ -2,6 +2,10 @@
 import { Link } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
 import { ago, api, useApi } from './api.ts';
+import { img } from './data.ts';
+
+/** Plex avatars through MUSE's image cache (plex.tv isn't asked again, and the browser never calls it). */
+export const avatarSrc = (url: string) => (url.startsWith('https://plex.tv/') ? img(url) : url);
 
 export type Play = {
   serverId: string; id: string; account: string; accountName: string | null; accountThumb: string | null;
@@ -25,7 +29,7 @@ export function Face({ name, avatar, size = 32 }: { name: string; avatar: string
   const [broken, setBroken] = useState(false);
   const style = { width: size, height: size, fontSize: size * 0.44 };
   return avatar && !broken
-    ? <img className="avatar" src={avatar} alt="" style={style} onError={() => setBroken(true)} referrerPolicy="no-referrer" />
+    ? <img className="avatar" src={avatarSrc(avatar)} alt="" style={style} onError={() => setBroken(true)} referrerPolicy="no-referrer" />
     : <span className="avatar" style={style} aria-hidden="true">{name.slice(0, 1).toUpperCase()}</span>;
 }
 

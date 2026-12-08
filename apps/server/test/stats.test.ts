@@ -84,13 +84,26 @@ test('stats: totals, trends, top titles, binge, disk by last watched, clean-up l
   assert.equal(s.library.composition.find((c: { kind: string }) => c.kind === 'movie').bytes, 60 * GB);
   assert.equal(s.library.growth.imports.at(-1).bytes, 12 * GB);
 
+  assert.deepEqual(s.flow, { requested: 2, approved: 2, downloaded: 2, watched: 0 }, 'alice watched Dune before she asked for it');
+  assert.deepEqual(s.taste, [], 'no title in common');
+  assert.equal(s.hidden, false);
+
   // One person's profile.
-  assert.equal((await stats(admin, '&account=21')).totals.plays, 1);
+  const one = await stats(admin, '&account=21');
+  assert.equal(one.totals.plays, 1);
+  assert.deepEqual([one.profile.name, one.profile.plays], ['alice', 1]);
 
   // Alice sees her own plays, no disk or clean-up lists; her own unwatched request.
   const a = await stats(alice);
   assert.deepEqual([a.totals.plays, a.disk, a.cleanup, a.unwatchedRequests.total], [1, null, null, 1]);
   assert.deepEqual(a.titles.map((t: { title: string }) => t.title), ['Dune']);
+  assert.deepEqual([a.hidden, a.people, a.titles[0].watchers], [true, [], null], 'fewer than 3 people: no breakdown by person');
+
+  // Taste: once the owner watches Dune too, they share it.
+  await play('t1', '10', dune, 'movie', 'Dune', base + 2 * 3_600_000, 150);
+  await refreshPlays(db);
+  const t = (await stats(admin)).taste;
+  assert.deepEqual(t.map((x: { a: string; b: string; shared: number; score: number }) => [x.a, x.b, x.shared, x.score]), [['owner', 'alice', 1, 0.5]]);
 
   // Snapshots: one row a day, however often it runs.
   await librarySnapshot(db);
