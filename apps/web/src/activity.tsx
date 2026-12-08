@@ -184,6 +184,7 @@ export const queueLabel = (q: QueueRow) =>
   q.status === 'failed' ? `Failed: ${q.error ?? 'unknown error'}`
     : q.status === 'imported' ? 'Imported'
     : q.status === 'importing' ? 'Importing…'
+    : q.state === 'completed' || q.state === 'seeding' ? 'Finished, ready to import'
     : q.state === 'stalled' ? 'Stalled, waiting for peers'
     : q.state === 'queued' || q.status === 'grabbed' ? 'Waiting to start'
     : `${Math.round(q.progress * 100)}%${q.etaSeconds ? `, ${q.etaSeconds > 3600 ? `${Math.round(q.etaSeconds / 3600)} hr` : `${Math.max(1, Math.round(q.etaSeconds / 60))} min`} left` : ''}`;
@@ -204,7 +205,7 @@ export function Queue() {
     <div className="page">
       <h1 className="page-title">Downloads</h1>
       <p className="lede">What MUSE is downloading right now. Progress updates live.</p>
-      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing downloading. MUSE checks your indexers every 15 minutes for wanted titles.</p> : (
+      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing downloading. MUSE checks your indexers regularly for wanted titles.</p> : (
         <ul className="rows">
           {data.map((q) => (
             <li key={q.id} className="row">
@@ -218,6 +219,7 @@ export function Queue() {
               </div>
               {['grabbed', 'downloading'].includes(q.status) && (
                 <div className="row-actions">
+                  {(q.state === 'completed' || q.state === 'seeding') && <button className="pill pill-white" onClick={() => api(`/queue/${q.id}/import`, { method: 'POST' }).then(reload, (e: Error) => toast(e.message))}>Import</button>}
                   <button className="pill pill-glass" onClick={() => remove(q, true)}>Try another release</button>
                   <button className="pill pill-glass" onClick={() => remove(q, false)}>Cancel</button>
                 </div>

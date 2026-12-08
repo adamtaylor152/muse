@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { CONFIG, getConfig, sectionSchema, setConfig, type Config, type Section } from './config.ts';
 import { prowlarrIndexers, type IndexerRelease } from '@muse/acquire';
 import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
@@ -210,6 +212,15 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return reply.code(204).send();
   });
 
+  /** Import a finished download by hand (for when automatic import is off in Settings → Download handling). */
+  app.post<{ Params: { id: string } }>('/api/queue/:id/import', { schema: { params: uuidParam } }, async (req, reply) => {
+    const item = queueSnapshot().find((q) => q.grabId === req.params.id);
+    if (!item || !['completed', 'seeding'].includes(item.state)) return reply.code(409).send({ error: 'That download hasn’t finished yet' });
+    await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [req.params.id]);
+    await enqueue(db, 'import-download', { grabId: req.params.id, path: item.savePath ? join(item.savePath, item.name) : null }, { dedupeKey: `import-download:${req.params.id}` });
+    return reply.code(202).send({ queued: true });
+  });
+
   // ---------- Rename ----------
   app.get<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => renamePlan(db, req.params.id));
   app.post<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => ({ renamed: await applyRename(db, req.params.id) }));
@@ -261,6 +272,15 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (req.body.shareRuleTags !== undefined) await setSetting(db, 'shareRuleTags', req.body.shareRuleTags === true);
     return { ok: true };
   });
+
+  // Behaviour settings by section (Files and import, Download handling, Release searching).
+  app.get<{ Params: { section: Section } }>('/api/settings/config/:section', {
+    schema: { params: { type: 'object', properties: { section: { enum: Object.keys(CONFIG) } } } },
+  }, async (req) => ({ values: await getConfig(db, req.params.section), defaults: CONFIG[req.params.section] }));
+  for (const section of Object.keys(CONFIG) as Section[]) {
+    app.put<{ Body: Partial<Config[typeof section]> }>(`/api/settings/config/${section}`, { schema: { body: sectionSchema(section) } },
+      async (req) => ({ values: await setConfig(db, section, req.body), defaults: CONFIG[section] }));
+  }
 
   // Owner's own metadata keys. Never sent back; only whether each is set. Used from the next start.
   app.get('/api/settings/metadata-keys', async () => {

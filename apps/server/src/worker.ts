@@ -1,8 +1,9 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { checkQueue, importDownload, indexerFor, searchWork, type IntegrationRow } from './acquire.ts';
-import { enqueue, type Handler } from './jobs.ts';
+import { checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork, type IntegrationRow } from './acquire.ts';
+import { getConfig } from './config.ts';
+import { enqueue, getSetting, setSetting, type Handler } from './jobs.ts';
 import { parse } from '@muse/parser';
 import { refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
@@ -35,6 +36,11 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     // RSS: new releases on any indexer that look like a monitored title trigger a search for that title.
     'rss-sync': async () => {
+      // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed.
+      const { rssIntervalMinutes } = await getConfig(db, 'indexing');
+      const last = (await getSetting<number>(db, 'rss.lastRun')) ?? 0;
+      if (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000) return;
+      await setSetting(db, 'rss.lastRun', Date.now());
       const { rows: idx } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from indexer where enabled and (disabled_until is null or disabled_until < now())`);
       const { rows: works } = await db.query<{ id: string; title: string }>(`select id, title from work where added_at is not null and monitored and kind in ('movie', 'series')`);
       const norm = (t: string) => t.toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
@@ -48,6 +54,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       }
     },
     retention: async () => retentionJob(db),
+    'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f),
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),

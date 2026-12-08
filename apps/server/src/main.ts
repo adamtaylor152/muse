@@ -40,7 +40,8 @@ refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);
 startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
-  { kind: 'rss-sync', everyMs: HOUR / 4 },
+  { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching
+  { kind: 'empty-recycle-bin', everyMs: 24 * HOUR },
   { kind: 'search-missing', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'retention', everyMs: 24 * HOUR },

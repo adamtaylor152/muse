@@ -1,0 +1,78 @@
+// Global behaviour settings, grouped like the *arr apps' Media Management / Download Handling / Indexer options.
+// Each section is one setting row; unset keys fall back to these defaults, so older installs keep today's behaviour.
+import type pg from 'pg';
+import { getSetting, setSetting } from './jobs.ts';
+
+export const CONFIG = {
+  media: {
+    /** Rename files on import using the naming format; off keeps the original file name inside the title's folder. */
+    renameOnImport: true,
+    /** What a colon in a title becomes in file names. */
+    colonReplacement: 'delete' as 'delete' | 'dash' | 'spaceDash' | 'smart',
+    /** How a file holding several episodes is named. */
+    multiEpisodeStyle: 'prefixedRange' as 'prefixedRange' | 'range' | 'repeat' | 'duplicate',
+    /** Bring side files (subtitles, cue sheets, ...) along with the media file they belong to. */
+    importExtraFiles: true,
+    extraFileExtensions: 'srt,ass,ssa,sub,idx,vtt,cue',
+    /** Where replaced and deleted files go; empty means a .recycle folder in the title's library folder. */
+    recycleBinPath: '',
+    /** Days a file stays in the recycle bin; 0 keeps it until you empty the bin yourself. */
+    recycleBinDays: 7,
+    /** Refuse to import when the library drive would drop below this (MB); 0 turns the check off. */
+    minFreeSpaceMb: 100,
+    /** Remove folders left empty by a rename, upgrade or delete. */
+    deleteEmptyFolders: true,
+    /** Propers and repacks: replace a file with one of the same quality, only rank them higher, or ignore them. */
+    propers: 'preferAndUpgrade' as 'preferAndUpgrade' | 'doNotUpgrade' | 'doNotPrefer',
+  },
+  downloads: {
+    /** Import finished downloads automatically. Off leaves them in the client for a manual import. */
+    completedHandling: true,
+    /** After a download fails, search for another release. */
+    redownloadFailed: true,
+    /** Remove a failed download (and its data) from the client. */
+    removeFailed: true,
+    /** Minutes without progress before a stalled download counts as failed; 0 waits forever. */
+    stallMinutes: 60,
+  },
+  indexing: {
+    /** How often new releases are checked from indexer feeds (minutes); 0 turns RSS off. */
+    rssIntervalMinutes: 15,
+    /** Usenet: wait until a post is this old (minutes) so it has spread across servers. */
+    minimumAgeMinutes: 0,
+    /** Usenet: skip posts older than your provider keeps (days); 0 = no limit. */
+    retentionDays: 0,
+    /** Skip releases larger than this (MB); 0 = no limit. */
+    maximumSizeMb: 0,
+  },
+};
+
+export type Config = typeof CONFIG;
+export type Section = keyof Config;
+
+const ENUMS: Record<string, readonly string[]> = {
+  colonReplacement: ['delete', 'dash', 'spaceDash', 'smart'],
+  multiEpisodeStyle: ['prefixedRange', 'range', 'repeat', 'duplicate'],
+  propers: ['preferAndUpgrade', 'doNotUpgrade', 'doNotPrefer'],
+};
+
+/** Request-body schema for one section, derived from its defaults (types, enums, non-negative numbers). */
+export const sectionSchema = (section: Section) => ({
+  type: 'object',
+  additionalProperties: false,
+  properties: Object.fromEntries(Object.entries(CONFIG[section]).map(([k, v]) => [k,
+    ENUMS[k] ? { enum: ENUMS[k] }
+      : typeof v === 'boolean' ? { type: 'boolean' }
+      : typeof v === 'number' ? { type: 'integer', minimum: 0, maximum: 10_000_000 }
+      : { type: 'string', maxLength: 500 }])),
+});
+
+export async function getConfig<S extends Section>(db: pg.Pool | pg.ClientBase, section: S): Promise<Config[S]> {
+  return { ...CONFIG[section], ...(await getSetting<Partial<Config[S]>>(db, `config.${section}`)) };
+}
+
+export async function setConfig<S extends Section>(db: pg.Pool, section: S, patch: Partial<Config[S]>) {
+  const next = { ...(await getConfig(db, section)), ...patch };
+  await setSetting(db, `config.${section}`, next);
+  return next;
+}

@@ -1,14 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
 import { plexWatchlist, retentionCandidates } from '@muse/mediaserver';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { notifyHook } from './acquire.ts';
+import { notifyHook, recycle } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
@@ -265,9 +265,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
       `select i.work_id, i.file_id, f.path, f.release_title, r.path as root from issue i left join file f on f.id = i.file_id left join work w on w.id = i.work_id left join root_folder r on r.id = w.root_folder_id where i.id = $1`, [req.params.id]);
     if (!i?.path) return reply.code(400).send({ error: 'There’s no file linked to this issue' });
     if (i.release_title) await db.query(`insert into blocklist (work_id, title, reason) values ($1, $2, 'Replaced after an issue report')`, [i.work_id, i.release_title]);
-    const bin = join(i.root ?? dirname(i.path), '.recycle', basename(i.path));
-    await mkdir(dirname(bin), { recursive: true });
-    await rename(i.path, bin).catch(() => undefined);
+    const bin = await recycle(db, i.path, i.root);
     await db.query(`delete from file where id = $1`, [i.file_id]);
     await logActivity(db, { kind: 'replaced', workId: i.work_id, message: `Moved ${basename(i.path)} to the recycle folder and searching for a replacement`, undo: { action: 'restore-file', from: bin, to: i.path } });
     await enqueue(db, 'search-work', { workId: i.work_id }, { dedupeKey: `search-work:${i.work_id}` });
@@ -323,9 +321,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     for (const id of ids) {
       const { rows } = await d.query<{ path: string; root: string | null }>(`select f.path, r.path as root from file f join work w on w.id = f.work_id left join root_folder r on r.id = w.root_folder_id where f.work_id = $1`, [id]);
       for (const f of rows) {
-        const bin = join(f.root ?? dirname(f.path), '.recycle', basename(f.path));
-        await mkdir(dirname(bin), { recursive: true });
-        await rename(f.path, bin).catch(() => undefined);
+        await recycle(d, f.path, f.root);
       }
       await d.query(`delete from file where work_id = $1`, [id]);
       await d.query(`update work set added_at = null, monitored = false where id = $1`, [id]);

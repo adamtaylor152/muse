@@ -212,7 +212,7 @@ function assess(c: Candidate, t: QualityTarget, ctx: Context): Assessment {
   // Matches are listed in the user's priority order so verdicts lead with what matters most.
   const rest = (Object.keys(found) as CriterionKey[]).filter((k) => !order.includes(k));
   const matches = [...order, ...rest].flatMap((k) => found[k] ?? []);
-  const sortKey = [...order.map((k) => scores[k] ?? 1), (r.proper ? 1 : 0) + (r.repack ? 1 : 0)];
+  const sortKey = [...order.map((k) => scores[k] ?? 1), ctx.propers === 'doNotPrefer' ? 0 : (r.proper ? 1 : 0) + (r.repack ? 1 : 0)];
   return { rejections, matches, misses, sortKey, facts };
 }
 
@@ -229,14 +229,17 @@ function upgradeBlocker(current: CurrentFile, cand: Candidate, candKey: number[]
   const c = cand.release;
   const f = current.release;
   const sameQuality = c.resolution === f.resolution && c.source === f.source;
-  if (sameQuality && (c.proper || c.repack) && !(f.proper || f.repack)) return undefined;
+  const propers = ctx.propers ?? 'preferAndUpgrade';
+  if (propers === 'preferAndUpgrade' && sameQuality && (c.proper || c.repack) && !(f.proper || f.repack)) return undefined;
   const stop = t.upgrade?.stopAfterDays;
   if (stop === 0) return 'Upgrades are off for this target';
   if (stop !== undefined && current.firstImportedDaysAgo !== undefined && current.firstImportedDaysAgo >= stop) {
     return `Upgrades stopped ${stop} days after the first download`;
   }
   if (meetsUntil(cur.facts, f.releaseGroup, t)) return 'The file you have already meets your upgrade goal';
-  if (compareKeys(candKey, cur.sortKey) <= 0) return 'Not better than the file you already have';
+  // The last key is the proper/repack bonus: with doNotUpgrade it ranks releases but never justifies a replacement.
+  const [a, b] = propers === 'doNotUpgrade' ? [candKey.slice(0, -1), cur.sortKey.slice(0, -1)] : [candKey, cur.sortKey];
+  if (compareKeys(a, b) <= 0) return 'Not better than the file you already have';
   return undefined;
 }
 
@@ -257,6 +260,18 @@ export function evaluate(candidate: Candidate, target: QualityTarget, ctx: Conte
   }
   const d = target.delay;
   const age = candidate.ageMinutes;
+  const l = ctx.limits ?? {};
+  const usenet = candidate.protocol === 'usenet';
+  if (usenet && l.minimumAgeMinutes && age !== undefined && age < l.minimumAgeMinutes) {
+    a.rejections.push(`Too new to download from Usenet yet (posted ${formatMinutes(age)} ago, minimum ${formatMinutes(l.minimumAgeMinutes)})`);
+  }
+  if (usenet && l.retentionDays && age !== undefined && age > l.retentionDays * 1440) a.rejections.push(`Older than your Usenet retention (${l.retentionDays} days)`);
+  if (l.maximumSizeMb && candidate.sizeBytes !== undefined && candidate.sizeBytes / 1e6 > l.maximumSizeMb) {
+    a.rejections.push(`Larger than your maximum size (${formatMb(candidate.sizeBytes / 1e6)}, maximum ${formatMb(l.maximumSizeMb)})`);
+  }
+  if (!usenet && l.minimumSeeders && candidate.seeders !== undefined && candidate.seeders < l.minimumSeeders) {
+    a.rejections.push(`Too few seeders (${candidate.seeders}, minimum ${l.minimumSeeders})`);
+  }
   if (d && age !== undefined && age < d.minutes && (!d.protocol || d.protocol === candidate.protocol)
     && !meetsUntil(a.facts, candidate.release.releaseGroup, target)) {
     a.rejections.push(`Waiting up to ${formatMinutes(d.minutes)} for a better release (this one appeared ${formatMinutes(age)} ago)`);

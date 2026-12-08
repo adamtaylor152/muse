@@ -236,6 +236,7 @@ function Indexers() {
   const { data, reload } = useApi<Integration[]>('/indexers');
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
   return (
+    <>
     <Panel title="Indexers" lede="The sites MUSE searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically.">
       <IntegrationList base="/indexers" rows={data} reload={reload} label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`} />
       <div className="toolbar">
@@ -255,6 +256,8 @@ function Indexers() {
         ]} onSubmit={async (v) => { await api('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } }); setMode(undefined); reload(); }} />
       )}
     </Panel>
+    <ConfigPanel section="indexing" />
+    </>
   );
 }
 
@@ -267,6 +270,7 @@ function Clients() {
   const [impl, setImpl] = useState<string>();
   const auth = CLIENTS.find((c) => c[0] === impl)?.[2];
   return (
+    <>
     <Panel title="Download clients" lede="Where downloads happen. MUSE sends torrents and NZBs to the matching client and imports them when they finish.">
       <IntegrationList base="/download-clients" rows={data} reload={reload} label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`} />
       <div className="chips" role="group" aria-label="Add a download client">
@@ -281,6 +285,66 @@ function Clients() {
           { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps MUSE’s downloads apart from everything else.' },
         ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
       )}
+    </Panel>
+    <ConfigPanel section="downloads" />
+    </>
+  );
+}
+
+// ---------- Behaviour settings (Files and import, Download handling, Release searching) ----------
+type ConfigField = Field & { name: string };
+const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string; lede: string; fields: ConfigField[] }> = {
+  media: {
+    title: 'Importing files',
+    lede: 'What MUSE does with a file once it’s downloaded.',
+    fields: [
+      { name: 'renameOnImport', label: 'Rename files using the naming format above (off keeps the original name, still in the title’s folder)', type: 'checkbox' },
+      { name: 'colonReplacement', label: 'Colons in titles become', type: 'select', options: [['delete', 'Nothing (Mission Impossible)'], ['dash', 'A dash (Mission- Impossible)'], ['spaceDash', 'Space and dash (Mission - Impossible)'], ['smart', 'Smart: “ - ” between words, “-” in numbers like 12-30']] },
+      { name: 'multiEpisodeStyle', label: 'Files with several episodes are named', type: 'select', options: [['prefixedRange', 'S01E01-E03'], ['range', 'S01E01-03'], ['repeat', 'S01E01E02E03'], ['duplicate', 'S01E01.S01E02.S01E03']] },
+      { name: 'importExtraFiles', label: 'Bring extra files along (subtitles and the like)', type: 'checkbox' },
+      { name: 'extraFileExtensions', label: 'Extra file types', placeholder: 'srt,ass,nfo', hint: 'Comma separated. Only files named like the video come along.' },
+      { name: 'propers', label: 'Propers and repacks (fixed re-releases)', type: 'select', options: [['preferAndUpgrade', 'Prefer them, and replace a file of the same quality'], ['doNotUpgrade', 'Prefer them, but don’t replace a file I have'], ['doNotPrefer', 'Treat them like any other release']] },
+      { name: 'minFreeSpaceMb', label: 'Keep at least this much free on the library drive (MB)', type: 'number', hint: 'Only checked when a file has to be copied; hardlinks take no space. 0 turns the check off.' },
+      { name: 'deleteEmptyFolders', label: 'Remove folders left empty after a rename, upgrade or removal', type: 'checkbox' },
+      { name: 'recycleBinPath', label: 'Recycle bin folder', placeholder: 'A .recycle folder in each library folder', hint: 'Replaced and removed files go here, so you can undo.' },
+      { name: 'recycleBinDays', label: 'Empty the recycle bin after (days)', type: 'number', hint: '0 keeps files until you empty it yourself.' },
+    ],
+  },
+  downloads: {
+    title: 'Download handling',
+    lede: 'What happens when a download finishes, fails or stalls.',
+    fields: [
+      { name: 'completedHandling', label: 'Import finished downloads automatically (off: they wait for you under Downloads)', type: 'checkbox' },
+      { name: 'redownloadFailed', label: 'When a download fails, look for another release', type: 'checkbox' },
+      { name: 'removeFailed', label: 'Remove failed downloads and their data from the client', type: 'checkbox' },
+      { name: 'stallMinutes', label: 'Give up on a stalled download after (minutes)', type: 'number', hint: '0 waits forever.' },
+    ],
+  },
+  indexing: {
+    title: 'Release searching',
+    lede: 'Limits that apply to every indexer.',
+    fields: [
+      { name: 'rssIntervalMinutes', label: 'Check indexers for new releases every (minutes)', type: 'number', hint: '0 turns this off; searches still run when you add a title.' },
+      { name: 'minimumAgeMinutes', label: 'Usenet: wait until a post is at least this old (minutes)', type: 'number', hint: 'Gives new posts time to reach every server.' },
+      { name: 'retentionDays', label: 'Usenet: your provider keeps posts for (days)', type: 'number', hint: 'Older posts are skipped. 0 means no limit.' },
+      { name: 'maximumSizeMb', label: 'Skip releases larger than (MB)', type: 'number', hint: '0 means no limit.' },
+    ],
+  },
+};
+
+function ConfigPanel({ section }: { section: keyof typeof CONFIG_FIELDS }) {
+  const { data, reload } = useApi<{ values: Record<string, string | number | boolean> }>(`/settings/config/${section}`);
+  const spec = CONFIG_FIELDS[section];
+  if (!data) return null;
+  const initial = Object.fromEntries(spec.fields.map((f) => [f.name, f.type === 'checkbox' ? (data.values[f.name] ? 'true' : '') : String(data.values[f.name] ?? '')]));
+  return (
+    <Panel title={spec.title} lede={spec.lede}>
+      <Form submit="Save" initial={initial} fields={spec.fields} onSubmit={async (v) => {
+        const json = Object.fromEntries(spec.fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' ? Number(v[f.name] || 0) : v[f.name] ?? '']));
+        await api(`/settings/config/${section}`, { method: 'PUT', json });
+        toast('Saved.');
+        reload();
+      }} />
     </Panel>
   );
 }
@@ -318,6 +382,7 @@ function Files() {
           { name: 'shareRuleTags', label: 'Share the patterns of my custom rules so MUSE can learn those tags (only the patterns are sent)', type: 'checkbox' }]}
         onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
     </Panel>
+    <ConfigPanel section="media" />
     <MetadataKeys />
     </>
   );

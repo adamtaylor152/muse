@@ -172,6 +172,10 @@ test('upgrades honour the goal, propers, stop-after and current file', () => {
   assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.1080p.BluRay.x264-GRP'), t), false, 'goal reached');
   assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.PROPER.1080p.WEB-DL.DDP5.1.H.264-NTb'), t), true, 'proper of same quality');
   assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.REPACK.720p.WEB-DL.H.264-NTb'), t), false, 'repack of a lower quality');
+  const proper = cand('Night.Harbor.S01E01.PROPER.1080p.WEB-DL.DDP5.1.H.264-NTb');
+  assert.equal(isUpgrade(atGoal, proper, t, { propers: 'doNotUpgrade' }), false, 'propers set not to upgrade');
+  assert.equal(isUpgrade(file(HD_HDTV, { firstImportedDaysAgo: 2 }), cand(HD_HDTV.replace('KILLERS', 'OTHER').replace('720p', 'PROPER.720p')), t, { propers: 'doNotUpgrade' }), false, 'a same-quality proper is not better on its own');
+  assert.equal(isUpgrade(atGoal, proper, t, { propers: 'doNotPrefer' }), false, 'propers ignored');
 
   assert.equal(isUpgrade(file(HD_HDTV, { firstImportedDaysAgo: 31 }), cand(FHD_WEB), t), false, 'stopped after 30 days');
   assert.equal(isUpgrade(hdtv, cand(FHD_WEB), { ...t, upgrade: { stopAfterDays: 0 } }), false, 'upgrades off');
@@ -261,4 +265,14 @@ test('testTarget summarises a replay', () => {
   ]);
   assert.equal(summary.results[0]!.verdict, 'Chosen: 1080p, WEB-DL, original language');
   summary.results.forEach((r) => noScores(r.verdict));
+});
+
+test('install-wide limits: Usenet minimum age and retention, maximum size, minimum seeders', () => {
+  const t = preset('balanced1080p');
+  const r = (over: Partial<Candidate>) => evaluate({ ...cand(FHD_WEB), ...over }, t, { limits: { minimumAgeMinutes: 60, retentionDays: 1000, maximumSizeMb: 5000, minimumSeeders: 3 } });
+  assert.match(r({ protocol: 'usenet', ageMinutes: 10 }).rejections.join(), /Too new/);
+  assert.match(r({ protocol: 'usenet', ageMinutes: 1001 * 1440 }).rejections.join(), /retention/);
+  assert.equal(r({ protocol: 'torrent', ageMinutes: 10, seeders: 5 }).accepted, true, 'age limits are Usenet only');
+  assert.match(r({ sizeBytes: 6e9 }).rejections.join(), /maximum size/);
+  assert.match(r({ protocol: 'torrent', seeders: 1 }).rejections.join(), /Too few seeders/);
 });
