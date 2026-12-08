@@ -125,12 +125,12 @@ export function crew(d: About, type: 'movie' | 'tv'): { label: string; people: N
   return groups.filter((g) => g.people.length);
 }
 
-/** The official trailer on YouTube, preferring one in the viewer's language. */
+/** The official trailer on YouTube as an embeddable player URL, preferring one in the viewer's language. */
 export function trailer(d: About, lang = 'en'): string | undefined {
   const vids = (d.videos?.results ?? []).filter((v) => v.site === 'YouTube' && (v.type === 'Trailer' || v.type === 'Teaser'));
   const rank = (v: Video) => (v.type === 'Trailer' ? 0 : 4) + (v.official ? 0 : 2) + (v.iso_639_1 === lang ? 0 : 1);
   const best = vids.sort((a, b) => rank(a) - rank(b))[0];
-  return best && `https://www.youtube.com/watch?v=${encodeURIComponent(best.key)}`;
+  return best && `https://www.youtube-nocookie.com/embed/${encodeURIComponent(best.key)}?autoplay=1&rel=0`;
 }
 
 /** Streaming services in the viewer's country (subscription, then free), plus TMDB's page listing rent and buy options. */
