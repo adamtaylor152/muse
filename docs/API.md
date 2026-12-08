@@ -75,7 +75,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/library/index` | Compact index of the whole library, for big libraries. |
 | POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles are in the library. |
 | GET | `/api/library/search` | `?q&limit`: search the library. |
-| GET | `/api/library/page` | One page of the library with filters and sorting. |
+| GET | `/api/library/page` | One page of the library with filters and sorting: `type`, `q`, `status`, `decade`, `genre`, `monitored`, `sort`, `dir`, `offset`, `limit`. Returns `{ total, items, decades, genres }`; genres come from TMDB, else from imported metadata, kept in the indexed `work.genres` column. |
 | GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. |
