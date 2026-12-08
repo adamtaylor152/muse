@@ -96,4 +96,4 @@ if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(
 
 const port = Number(process.env.PORT ?? 4000);
 await app.listen({ port, host: process.env.HOST ?? '127.0.0.1' });
-console.log(`MUSE server on http://localhost:${port}${key ? '' : ' (no TMDB_API_KEY: discovery and adding are disabled)'}`);
+console.log(`MUSE server on http://localhost:${port}${tmdb ? '' : ' (no TMDB_API_KEY and the metadata cache is off: discovery and adding are disabled)'}`);
