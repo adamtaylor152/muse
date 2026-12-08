@@ -142,11 +142,72 @@ export async function plexHomeUsers(token: string, o: TokenOpts = {}): Promise<(
   const url = `${PLEX_TV}/api/home/users`;
   const res = await (o.fetch ?? fetch)(url, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
   if (!res.ok) throw new HttpError(res.status, url, await res.text());
-  // ponytail: attribute regex, not an XML parser; the response is a flat list of <User .../> elements.
   return [...(await res.text()).matchAll(/<User\b([^>]*)>/g)].map(([, attrs]) => {
-    const a = Object.fromEntries([...attrs!.matchAll(/(\w+)="([^"]*)"/g)].map(([, k, v]) => [k!, v!.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')]));
+    const a = xmlAttrs(attrs!);
     return { ...toAccount({ ...a, id: Number(a.id) }), managed: a.restricted === '1' || !a.email };
   });
+}
+
+// ponytail: attribute regexes, not an XML parser; plex.tv's old /api endpoints answer in flat, predictable XML.
+const xmlAttrs = (attrs: string): Record<string, string> =>
+  Object.fromEntries([...attrs.matchAll(/(\w+)="([^"]*)"/g)].map(([, k, v]) => [k!, v!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')]));
+
+/** A call to one of plex.tv's old /api endpoints, which answer in XML: the reply's text. */
+async function plexTvXml(token: string, path: string, o: TokenOpts, method = 'GET', body?: unknown) {
+  const url = `${PLEX_TV}${path}`;
+  const headers = { ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }), accept: 'application/xml', ...(body ? { 'content-type': 'application/json' } : {}) };
+  const res = await (o.fetch ?? fetch)(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  if (!res.ok) throw new HttpError(res.status, url, await res.text());
+  return res.text();
+}
+
+// --- Sharing the owner's server ------------------------------------------------
+// plex.tv's sharing API (undocumented; the shapes python-plexapi uses). Library IDs here are plex.tv's own, not the
+// server's section keys: plexServerLibraries maps one to the other.
+
+export interface PlexServerLibrary { id: string; key: string; title: string; type: string }
+export interface PlexShare { id: string; userId: number; username: string; email?: string; pending: boolean; libraryKeys: string[] }
+
+/** The libraries on one of the owner's servers, with the plex.tv ID each is shared by. */
+export async function plexServerLibraries(token: string, machineId: string, o: TokenOpts = {}): Promise<PlexServerLibrary[]> {
+  const xml = await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}`, o);
+  return [...xml.matchAll(/<Section\b([^>]*?)\/?>/g)].map(([, attrs]) => {
+    const a = xmlAttrs(attrs!);
+    return { id: a.id!, key: a.key!, title: a.title ?? '', type: a.type ?? '' };
+  });
+}
+
+/** Everyone the server is shared with (accepted or still invited), and which libraries (by section key) each can see. */
+export async function plexShares(token: string, machineId: string, o: TokenOpts = {}): Promise<PlexShare[]> {
+  const xml = await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers`, o);
+  return [...xml.matchAll(/<SharedServer\b([^>]*)>([\s\S]*?)<\/SharedServer>|<SharedServer\b([^>]*?)\/>/g)].map((m) => {
+    const a = xmlAttrs(m[1] ?? m[3]!);
+    const sections = [...(m[2] ?? '').matchAll(/<Section\b([^>]*?)\/?>/g)].map(([, s]) => xmlAttrs(s!));
+    return {
+      id: a.id!, userId: Number(a.userID), username: a.username || a.invitedEmail || a.email || '', email: a.email || a.invitedEmail || undefined,
+      pending: !Number(a.acceptedAt), libraryKeys: sections.filter((s) => s.shared === '1').map((s) => s.key!),
+    };
+  });
+}
+
+/** Share the server: with a Plex account already known (its user ID) or by email (plex.tv emails them an invite). */
+export async function plexShare(token: string, machineId: string, to: { userId: number } | { email: string }, libraryIds: string[], o: TokenOpts = {}): Promise<void> {
+  await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers`, o, 'POST', {
+    server_id: machineId,
+    shared_server: { library_section_ids: libraryIds.map(Number), ...('userId' in to ? { invited_id: to.userId } : { invited_email: to.email }) },
+    sharing_settings: {},
+  });
+}
+
+/** Change which libraries a share includes. */
+export async function plexUpdateShare(token: string, machineId: string, shareId: string, libraryIds: string[], o: TokenOpts = {}): Promise<void> {
+  await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers/${encodeURIComponent(shareId)}`, o, 'PUT',
+    { server_id: machineId, shared_server: { library_section_ids: libraryIds.map(Number) } });
+}
+
+/** Stop sharing the server with them (or withdraw the invite). Their Plex account and friendship are left alone. */
+export async function plexUnshare(token: string, machineId: string, shareId: string, o: TokenOpts = {}): Promise<void> {
+  await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers/${encodeURIComponent(shareId)}`, o, 'DELETE');
 }
 
 export interface PlexConnection {

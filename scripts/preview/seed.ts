@@ -15,6 +15,7 @@ import { hashPassword } from '../../apps/server/src/auth.ts';
 import { plannedPath } from '../../apps/server/src/acquire.ts';
 import { setConfig } from '../../apps/server/src/config.ts';
 import { enqueue, raise, setSetting } from '../../apps/server/src/jobs.ts';
+import { setAccountToken } from '../../apps/server/src/identity.ts';
 import { refreshPlays } from '../../apps/server/src/plays.ts';
 import { librarySnapshot } from '../../apps/server/src/stats.ts';
 import { addToLibrary, saveTmdbRecord, type TmdbType } from '../../apps/server/src/library.ts';
@@ -224,6 +225,7 @@ for (const p of WATCH) {
   await db.query(`update app_user set plex_id = $2, avatar = $3, share_activity = true where username = $1`, [p.name, p.account, face(p.color)]);
 }
 await setSetting(db, 'plex.ownerId', '9001');
+await setAccountToken(db, 'preview-owner'); // the owner's plex.tv account, answered by the stand-in (sharing on the People screen)
 const { rows: [plex] } = await db.query<{ id: string }>(`insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', $1) returning id`,
   [{ url: `${FAKES}/plex`, token: 'preview', machineId: 'preview' }]);
 
