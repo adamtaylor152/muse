@@ -14,7 +14,8 @@
     "dev": "pnpm --parallel --filter \"./apps/*\" dev",
     "build": "pnpm --filter @muse/web build",
     "e2e": "playwright test -c e2e/playwright.config.ts",
-    "perf": "node --env-file-if-exists=.env scripts/perf.ts"
+    "perf": "node --env-file-if-exists=.env scripts/perf.ts",
+    "perf:scan": "node --env-file-if-exists=.env scripts/perf-scan.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",

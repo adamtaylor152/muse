@@ -123,6 +123,45 @@ test('signing out returns to the sign-in screen, and signing back in works', asy
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeHidden();
 });
 
+test('a 100k-episode library paints within a second and scrolls smoothly', async ({ page }) => {
+  test.setTimeout(120_000);
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  await db.query(`insert into work (kind, title, year, added_at, monitored) select 'series', 'Big Show ' || g, 1960 + g % 65, now() - make_interval(mins => g), true from generate_series(1, 2000) g`);
+  await db.query(`insert into unit (work_id, kind, air_date, numbering) select w.id, 'episode', current_date - s * 365 - e * 7, jsonb_build_object('aired', jsonb_build_object('season', s, 'episode', e))
+                  from work w, generate_series(1, 5) s, generate_series(1, 10) e where w.title like 'Big Show %'`);
+  await db.query(`insert into file (work_id, unit_ids, path, size, facts) select work_id, array[id], '/perf/' || id || '.mkv', 1e9, '{}' from unit where kind = 'episode'`);
+  await db.query('analyze');
+  await db.end();
+
+  await signIn(page);
+  await page.evaluate(() => localStorage.setItem('muse.view', 'posters'));
+  await page.goto('/#/settings');
+  const start = Date.now();
+  await page.goto('/#/tv');
+  await expect(page.locator('.grid > *').first()).toBeVisible();
+  const paint = Date.now() - start;
+  expect(paint, `first paint took ${paint} ms`).toBeLessThan(1000);
+
+  // Scroll through ~2 seconds of frames and count the ones that missed a 60 Hz deadline by a whole frame.
+  const gaps: number[] = await page.evaluate(() => new Promise((done) => {
+    const out: number[] = [];
+    let last = performance.now();
+    const step = (now: number) => {
+      out.push(now - last);
+      last = now;
+      window.scrollBy(0, 120);
+      if (out.length < 120) requestAnimationFrame(step);
+      else done(out.slice(1));
+    };
+    requestAnimationFrame(step);
+  }));
+  const slow = gaps.filter((g) => g > 1000 / 30).length;
+  console.log(`first paint ${paint} ms; ${slow} of ${gaps.length} scroll frames late; worst frame ${Math.max(...gaps).toFixed(0)} ms`);
+  expect(slow / gaps.length, `${slow} of ${gaps.length} frames took longer than two frames`).toBeLessThan(0.05);
+});
+
 async function signIn(page: import('@playwright/test').Page) {
   await page.goto('/');
   const heading = page.getByRole('heading', { name: 'Sign in' });
