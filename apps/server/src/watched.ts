@@ -1,9 +1,10 @@
 // Marking things watched or unwatched in MUSE: kept as plays in MUSE (so rings, history and stats show it) and sent to
-// the person's own Plex account, with their own token, so Plex agrees.
+// the person's own Plex account, with their own token, so Plex agrees. And the other way: what people mark on Plex comes in.
 import { HttpError, plexResources, type Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
+import { raise, resolve } from './jobs.ts';
 import { refreshPlays } from './plays.ts';
 import { withPlex, type ServerRow } from './routes-mediaserver.ts';
 
@@ -85,4 +86,62 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     }
     return { marked: items.length, onPlex: true };
   });
+}
+
+/**
+ * Bring in what each person has watched on Plex (marked there, or watched before MUSE was listening), as their own
+ * account sees it. A mark is the same play Mark watched adds; marks for things Plex now says are unwatched go.
+ * Real plays are never touched. ponytail: reads every watched item each run; Plex has no "changed since" for watch state.
+ */
+export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
+  const { rows: people } = await db.query<{ id: string; username: string; plexId: string }>(
+    `select u.id, u.username, u.plex_id as "plexId" from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null where u.plex_id is not null`);
+  const { rows: servers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind = 'plex'`);
+  let changed = false;
+  for (const u of people) {
+    const token = await userPlexToken(db, u.id);
+    if (!token) continue;
+    let failed: { server: string; err: Error } | undefined;
+    for (const row of servers) {
+      try {
+        const access = await serverToken(token, row.settings.machineId, f);
+        if (!access) continue; // not shared with them
+        let seen = new Map<string, number | undefined>();
+        let read: string[] = [];
+        await withPlex(db, { ...row, settings: { ...row.settings, token: access } }, f, async (plex) => {
+          seen = new Map(); // withPlex retries on another address: start the read over
+          const sections = (await plex.sections()).filter((x) => x.type === 'movie' || x.type === 'show');
+          for (const sec of sections) {
+            for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'episode', watched: true })) seen.set(it.ratingKey, it.lastViewedAt);
+          }
+          read = sections.map((x) => x.key);
+        });
+        const keys = [...seen.keys()];
+        // `play`, not the play_history snapshot: a stream that finished since the last refresh already counts.
+        const added = await db.query(
+          `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, season, episode, work_id, unit_id, state, source, at)
+           select mi.server_id, 'manual:' || $2 || ':' || mi.key, mi.key, $3, $4, mi.type, mi.title, sh.title, mi.season, mi.episode, mi.work_id, mi.unit_id, 'stopped', 'plex_history',
+             coalesce(to_timestamp(x.at), now())
+           from unnest($5::text[], $6::float8[]) as x(key, at) join media_item mi on mi.server_id = $1 and mi.key = x.key and mi.type in ('movie', 'episode')
+             left join media_item sh on sh.server_id = mi.server_id and sh.key = mi.parent_key
+           where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
+           on conflict do nothing`,
+          [row.id, u.id, u.plexId, u.username, keys, keys.map((k) => seen.get(k) ?? null)]);
+        const gone = await db.query(
+          `delete from play_event e using media_item mi where e.server_id = $1 and e.session = 'manual:' || $2 || ':' || e.item_key
+             and mi.server_id = e.server_id and mi.key = e.item_key and mi.section_key = any($3) and not (e.item_key = any($4))`,
+          [row.id, u.id, read, keys]);
+        changed ||= Boolean(added.rowCount || gone.rowCount);
+      } catch (err) {
+        if (!(err instanceof HttpError) && !(err instanceof TypeError)) throw err;
+        failed = { server: row.name, err }; // the other servers still get read
+      }
+    }
+    if (!failed) await resolve(db, `plex-watched:${u.id}`);
+    else {
+      const { server, err } = failed;
+      await raise(db, { kind: 'watchlist', title: `Can’t read what ${u.username} watched on ${server}`, detail: err instanceof TypeError ? `It couldn’t be reached (${err.message}). MUSE tries again in 30 minutes.` : `${err.message}. Signing in with Plex again usually fixes this.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `plex-watched:${u.id}` });
+    }
+  }
+  if (changed) await refreshPlays(db);
 }
