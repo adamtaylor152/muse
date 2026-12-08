@@ -166,7 +166,9 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
       const aliases = normalizeAliases(i.aliases);
       let workId = aliases.length ? await workForAliases(db, aliases) : undefined;
       if (!workId && aliases.length && opts.importMissing) {
-        const path = kind === 'movie' && i.files[0] ? dirname(i.files[0]) : null;
+        const dir = kind === 'movie' && i.files[0] ? dirname(i.files[0]) : null;
+        // A folder holds one title in MUSE: films sharing a folder (a flat Movies folder) come in without one, like imports do.
+        const path = dir && !(await db.query(`select 1 from work where path = $1`, [dir])).rowCount ? dir : null;
         const w = await upsertWork(db, { kind, title: i.title, year: i.year, aliases, path });
         await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
         workId = w.id;

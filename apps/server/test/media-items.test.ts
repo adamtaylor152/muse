@@ -107,3 +107,13 @@ test('every item on the server is kept, matched or not; episodes follow their sh
   assert.equal((await db.query(`select count(*)::int as n from media_item where key = '209'`)).rows[0].n, 0);
   assert.equal((await db.query(`select count(*)::int as n from media_item where key = '10'`)).rows[0].n, 1, 'movies weren’t read, so they stay');
 });
+
+test('adding everything from the server: films sharing one folder each come in, only the first keeps the folder', { skip }, async () => {
+  const flat = (key: string, title: string, tmdb: string) => ({ ratingKey: key, type: 'movie', title, year: 2020, duration: 6_000_000, Guid: [{ id: `tmdb://${tmdb}` }], Media: [{ Part: [{ file: `/data/flat/${title}.mkv` }] }] });
+  library.movies.push(flat('12', 'Tenet', '577922'), flat('13', 'Soul', '508442'));
+  sectionUpdated['1'] = 101;
+  await syncMediaServers(db, { importMissing: true, fetch: fakePlex });
+  const rows = (await db.query(`select title, path from work where title in ('Tenet', 'Soul') order by title`)).rows;
+  assert.equal(rows.length, 2, 'both added; the sync did not stop at the second');
+  assert.deepEqual(rows.map((r) => r.path).sort(), ['/data/flat', null].sort());
+});
