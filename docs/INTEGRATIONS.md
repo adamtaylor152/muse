@@ -70,7 +70,7 @@ Each takes `{ url, apiKey? / username? / password?, ... }` and a `category`. Whe
 
 | Server | What MUSE does |
 |---|---|
-| Plex | Sign-in with a Plex account (PIN flow; the owner becomes admin; people they share with, friends and Plex Home, can sign in; anyone else needs an invite link). Link a Plex account to an existing MUSE account. Import shared users (plex.tv `/api/v2/friends` JSON and `/api/home/users`, which only returns XML). Reads libraries, watched state and watchlists. "Play on Plex" links. Inbound webhook. |
+| Plex | Sign-in with a Plex account (PIN flow; the owner becomes admin; people they share with, friends and Plex Home, can sign in; anyone else needs an invite link). Link a Plex account to an existing MUSE account. Import shared users (plex.tv `/api/v2/friends` JSON and `/api/home/users`, which only returns XML). Reads libraries and watched state. Watchlists are kept in step both ways for each person who signed in with or linked Plex (discover.provider.plex.tv: `library/sections/watchlist/all`, `library/metadata/matches` to find a title's Plex key from its TMDB ID, `actions/addToWatchlist` and `actions/removeFromWatchlist`), every 30 minutes, after a Plex sign-in and straight away when someone adds or removes in MUSE. Titles without a TMDB ID stay on Plex only. "Play on Plex" links. Inbound webhook. |
 | Jellyfin | Sign-in with a Jellyfin account. Reads libraries and watched state. Play links. Inbound webhook from jellyfin-plugin-webhook ("Generic" template). |
 | Emby | Same as Jellyfin; it takes `X-Emby-Authorization` and `X-Emby-Token`. |
 

@@ -17,7 +17,7 @@ import { setConfig } from '../../apps/server/src/config.ts';
 import { enqueue, raise, setSetting } from '../../apps/server/src/jobs.ts';
 import { refreshPlays } from '../../apps/server/src/plays.ts';
 import { librarySnapshot } from '../../apps/server/src/stats.ts';
-import { addToLibrary, type TmdbType } from '../../apps/server/src/library.ts';
+import { addToLibrary, saveTmdbRecord, type TmdbType } from '../../apps/server/src/library.ts';
 import { migrate } from '../../apps/server/src/migrate.ts';
 import { createRequest } from '../../apps/server/src/routes-people.ts';
 import { mapFileUnits } from '../../apps/server/src/scanner.ts';
@@ -333,6 +333,22 @@ await db.query(`
       select coalesce(facts->>'resolution', 'unknown') as res, count(*) as n, sum(size) as bytes from file where imported_at < d + interval '1 day' group by 1) r), '{}')
   from generate_series(current_date - 364, current_date - 1, interval '1 day') d`);
 await librarySnapshot(db);
+
+// ---------- Watchlists ----------
+// What the owner and Sam mean to watch; one came over from Seerr. Posters come from TMDB like any other title.
+const WATCHLISTS: [string, TmdbType, number, 'muse' | 'seerr', number][] = [
+  [owner, 'movie', 872585, 'muse', 1], [owner, 'tv', 100088, 'muse', 3], [owner, 'movie', 346698, 'seerr', 20], [owner, 'tv', 94997, 'muse', 6], [owner, 'movie', 1022789, 'muse', 9],
+  [nm('sam'), 'movie', 872585, 'muse', 2], [nm('sam'), 'tv', 94997, 'muse', 4],
+];
+for (const [who, type, id, source, daysAgo] of WATCHLISTS) {
+  const d = await tmdb.get<{ id: number; title?: string; name?: string; release_date?: string; first_air_date?: string }>(`/${type}/${id}`).catch(() => undefined);
+  if (!d) continue;
+  await saveTmdbRecord(db, type, d as Parameters<typeof saveTmdbRecord>[2]);
+  const date = d.release_date || d.first_air_date;
+  await db.query(
+    `insert into watchlist_item (user_id, type, tmdb_id, title, year, source, added_at) select id, $2, $3, $4, $5, $6, now() - $7 * interval '1 day' from app_user where username = $1`,
+    [who, type, id, d.title ?? d.name, date ? Number(date.slice(0, 4)) : null, source, daysAgo]);
+}
 
 // ---------- Downloads in progress ----------
 // The server's worker picks these up when it starts: real searches against the stand-in indexer, sent to the stand-in clients.
