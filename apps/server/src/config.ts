@@ -46,6 +46,10 @@ export const CONFIG = {
     maximumSizeMb: 0,
     /** Titles searched in the background each run (every 6 hours), missing ones first, longest-unsearched first; 0 turns it off. */
     backgroundSearchesPerRun: 25,
+    /** When to start looking for a movie: once it's out on disc or streaming, once it's in cinemas, or as soon as it's announced. */
+    movieAvailability: 'released' as 'released' | 'inCinemas' | 'announced',
+    /** Start looking this many days before that date. */
+    availabilityDaysEarly: 14,
   },
 };
 
@@ -56,6 +60,7 @@ const ENUMS: Record<string, readonly string[]> = {
   colonReplacement: ['delete', 'dash', 'spaceDash', 'smart'],
   multiEpisodeStyle: ['prefixedRange', 'range', 'repeat', 'duplicate'],
   propers: ['preferAndUpgrade', 'doNotUpgrade', 'doNotPrefer'],
+  movieAvailability: ['released', 'inCinemas', 'announced'],
 };
 
 /** Request-body schema for one section, derived from its defaults (types, enums, non-negative numbers). */

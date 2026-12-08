@@ -6,6 +6,7 @@ import { gzip } from 'node:zlib';
 import { addToLibrary, libraryIndex, libraryLookup, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
+import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
 import { authRoutes } from './auth.ts';
 import { peopleRoutes } from './routes-people.ts';
@@ -101,6 +102,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   importRoutes(app, { db, fetch: fetchImpl });
   acquireRoutes(app, { db, fetch: fetchImpl });
+  wantedRoutes(app, { db });
   peopleRoutes(app, { db, tmdb, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));

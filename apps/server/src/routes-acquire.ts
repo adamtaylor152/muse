@@ -5,7 +5,7 @@ import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, queueSnapshot, renamePlan, type IntegrationRow } from './acquire.ts';
+import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, queueSnapshot, renamePlan, type IntegrationRow } from './acquire.ts';
 import { enqueue, getSetting, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
@@ -176,22 +176,42 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   // ---------- Interactive search ----------
-  app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string } }>('/api/works/:id/releases', { schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string' }, episode: { type: 'string' }, version: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+  // Results are kept a few minutes, so sorting, filtering or reopening doesn't ask every indexer again.
+  const recent = new Map<string, { at: number; body: unknown }>();
+  const unitsFor = async (workId: string, season?: number, episodes?: number[]) => season === undefined ? [] : (await db.query<{ id: string }>(
+    `select id from unit where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and ($3::int[] is null or (numbering->'aired'->>'episode')::int = any ($3))`,
+    [workId, season, episodes?.length ? episodes : null],
+  )).rows.map((r) => r.id);
+
+  app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string; q?: string; fresh?: string } }>('/api/works/:id/releases', {
+    schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string' }, episode: { type: 'string' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' } } } },
+  }, async (req) => {
+    const key = JSON.stringify([req.params.id, req.query.season, req.query.episode, req.query.version, req.query.q?.trim()]);
+    const hit = recent.get(key);
+    if (hit && !req.query.fresh && Date.now() - hit.at < 5 * 60_000) return hit.body;
     const season = req.query.season !== undefined ? Number(req.query.season) : undefined;
     const episode = req.query.episode !== undefined ? Number(req.query.episode) : undefined;
-    const unitIds = season === undefined ? [] : (await db.query<{ id: string }>(
-      `select id from unit where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and ($3::int is null or (numbering->'aired'->>'episode')::int = $3)`,
-      [req.params.id, season, episode ?? null],
-    )).rows.map((r) => r.id);
+    const unitIds = await unitsFor(req.params.id, season, episode !== undefined ? [episode] : undefined);
     const want = season === undefined ? undefined : { season, episodes: episode !== undefined ? [episode] : undefined, unitIds, label: '' };
-    const { decisions } = await findReleases(db, req.params.id, want, f, req.query.version ?? null);
-    return decisions.map((d) => ({
-      release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
-    }));
+    const text = req.query.q?.trim();
+    const { decisions } = await findReleases(db, req.params.id, want, f, req.query.version ?? null, 'interactive', text ? { text, anyTitle: true } : {});
+    const body = decisions.map((d, i) => {
+      const r = d.candidate.release;
+      return {
+        rank: i + 1, release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
+        // What the name says, for the sortable columns and for which episodes a release covers.
+        facts: { quality: [r.resolution, r.source].filter(Boolean).join(' '), resolution: r.resolution ?? null, languages: r.languages, group: r.releaseGroup ?? null, season: r.season ?? r.seasons?.[0] ?? null, episodes: r.episodes ?? null, seasonPack: Boolean(r.seasonPack), title: r.title },
+      };
+    });
+    recent.set(key, { at: Date.now(), body });
+    if (recent.size > 200) recent.delete(recent.keys().next().value!);
+    return body;
   });
 
-  app.post<{ Params: { id: string }; Body: { release: IndexerRelease; unitIds?: string[]; verdict?: string; version?: string | null } }>('/api/works/:id/grab', { schema: { params: uuidParam } }, async (req, reply) => {
-    const id = await grab(db, req.params.id, req.body.unitIds ?? [], { release: req.body.release, verdict: req.body.verdict }, f, req.body.version ?? null);
+  /** Grabs a release. `season`/`episodes` say which episodes it covers when the name doesn't (or says it wrong). */
+  app.post<{ Params: { id: string }; Body: { release: IndexerRelease; unitIds?: string[]; season?: number; episodes?: number[]; verdict?: string; version?: string | null } }>('/api/works/:id/grab', { schema: { params: uuidParam } }, async (req, reply) => {
+    const unitIds = req.body.season !== undefined ? await unitsFor(req.params.id, req.body.season, req.body.episodes) : req.body.unitIds ?? [];
+    const id = await grab(db, req.params.id, unitIds, { release: req.body.release, verdict: req.body.verdict }, f, req.body.version ?? null);
     return id ? reply.code(201).send({ grabId: id }) : reply.code(409).send({ error: 'No download client for this kind of release. Add one in Settings.' });
   });
 
@@ -220,7 +240,9 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const item = queueSnapshot().find((q) => q.grabId === req.params.id);
     if (!item || !['completed', 'seeding'].includes(item.state)) return reply.code(409).send({ error: 'That download hasn’t finished yet' });
     await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [req.params.id]);
-    await enqueue(db, 'import-download', { grabId: req.params.id, path: item.savePath ? join(item.savePath, item.name) : null }, { dedupeKey: `import-download:${req.params.id}` });
+    const { rows: [g] } = await db.query<{ client_id: string }>(`select client_id from grab where id = $1`, [req.params.id]);
+    const remote = item.savePath ? join(item.savePath, item.name) : null;
+    await enqueue(db, 'import-download', { grabId: req.params.id, path: remote && g ? await localPath(db, g.client_id, remote) : remote, remote }, { dedupeKey: `import-download:${req.params.id}` });
     return reply.code(202).send({ queued: true });
   });
 

@@ -149,3 +149,11 @@ test('prowlarr lists enabled indexers as torznab/newznab endpoints', async () =>
   const bad = stubFetch(() => new Response('', { status: 401 }));
   await assert.rejects(prowlarrIndexers({ url: 'http://p', apiKey: 'x', fetch: bad.fetch }), { message: 'API key rejected' });
 });
+
+test('tracker flags come from torznab volume factors and tags', async () => {
+  const { flagsOf } = await import('../src/indexers/newznab.ts');
+  const m = (o: Record<string, string[]>) => new Map(Object.entries(o));
+  assert.deepEqual(flagsOf(m({ downloadvolumefactor: ['0'], uploadvolumefactor: ['2'] })), ['freeleech', 'doubleupload']);
+  assert.deepEqual(flagsOf(m({ downloadvolumefactor: ['0.5'], tag: ['Internal'] })), ['halfleech', 'internal']);
+  assert.equal(flagsOf(m({ downloadvolumefactor: ['1'], uploadvolumefactor: ['1'] })), undefined);
+});

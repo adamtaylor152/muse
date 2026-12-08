@@ -1,0 +1,216 @@
+// What's missing and what could be better (the Wanted page), bulk searches you can watch and stop, the blocklist,
+// folder names between MUSE and download clients, and importing files from any folder.
+import { randomUUID } from 'node:crypto';
+import { parse } from '@muse/parser';
+import { preset, upgradesWanted, type QualityTarget } from '@muse/quality';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { availableFrom, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
+import { getConfig } from './config.ts';
+import { proposeImports, type ImportItem } from './folder-import.ts';
+import { enqueue, getSetting, resolve, setSetting } from './jobs.ts';
+import { attentionActions } from './routes-core.ts';
+
+export type WantedRow = {
+  workId: string; title: string; year: number | null; kind: string; posterPath: string | null;
+  /** Episodes (or 1 for a movie) missing, or files below the goal. */
+  count: number;
+  /** A few of them: S01E03, or the quality of the file you have. */
+  labels: string[];
+  lastSearchAt: string | null;
+  /** A movie that isn't out yet by the release-date setting: when MUSE starts looking. */
+  notOutUntil: string | null;
+};
+
+const TMDB_JOIN = `left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+  left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value`;
+const MAIN_COPY = `coalesce(f.facts->>'version', '') = ''`;
+const LABEL = `format('S%sE%s', lpad(u.numbering->'aired'->>'season', 2, '0'), lpad(u.numbering->'aired'->>'episode', 2, '0'))`;
+
+// ponytail: both lists are built whole and filtered in memory; fine to tens of thousands of titles. Page in SQL past that.
+async function missing(db: pg.Pool): Promise<WantedRow[]> {
+  const { rows } = await db.query<WantedRow & { release: ReleaseInfo | null }>(
+    `with eps as (
+       select u.work_id, count(*)::int as n, (array_agg(${LABEL} order by (u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int))[1:6] as labels
+       from unit u
+       where u.kind = 'episode' and u.monitored and u.status = 'active' and u.air_date <= current_date
+         and not exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) and ${MAIN_COPY})
+       group by u.work_id)
+     select w.id as "workId", w.title, w.year, w.kind, s.payload->>'poster_path' as "posterPath", coalesce(eps.n, 1) as count, coalesce(eps.labels, '{}') as labels,
+            w.last_search_at as "lastSearchAt",
+            case when w.kind = 'movie' and s.payload is not null then jsonb_build_object('status', s.payload->'status', 'release_date', s.payload->'release_date', 'release_dates', s.payload->'release_dates') end as release
+     from work w left join eps on eps.work_id = w.id ${TMDB_JOIN}
+     where w.added_at is not null and w.monitored and w.status = 'active'
+       and ((w.kind = 'movie' and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))
+     order by w.title`,
+  );
+  const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
+  return rows.map(({ release, ...r }) => {
+    const at = r.kind === 'movie' && release ? availableFrom(release, movieAvailability, availabilityDaysEarly) : new Date(0);
+    return { ...r, notOutUntil: !at ? 'unknown' : at.getTime() > Date.now() ? at.toISOString() : null };
+  });
+}
+
+async function couldBeBetter(db: pg.Pool): Promise<WantedRow[]> {
+  const { rows } = await db.query<{ workId: string; title: string; year: number | null; kind: string; posterPath: string | null; lastSearchAt: string | null; release_title: string | null; facts: ReturnType<typeof parse>; size: string; imported_at: Date | null; labels: string[]; target: QualityTarget | null; original_language: string | null }>(
+    `select w.id as "workId", w.title, w.year, w.kind, s.payload->>'poster_path' as "posterPath", w.last_search_at as "lastSearchAt",
+            f.release_title, f.facts, f.size, f.imported_at, s.payload->>'original_language' as original_language,
+            array(select ${LABEL} from unit u where u.id = any (f.unit_ids) order by (u.numbering->'aired'->>'episode')::int) as labels,
+            (select config from quality_target where id = w.target_id) as target
+     from file f join work w on w.id = f.work_id ${TMDB_JOIN}
+     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series') and ${MAIN_COPY}
+       and (w.kind = 'movie' or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
+     order by w.title`,
+  );
+  const fallback = (await db.query<{ config: QualityTarget }>(`select config from quality_target where is_default`)).rows[0]?.config ?? preset('balanced1080p');
+  const out = new Map<string, WantedRow>();
+  for (const r of rows) {
+    const current = { release: r.facts, title: r.release_title ?? '', sizeBytes: Number(r.size), firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined };
+    if (!upgradesWanted(current, r.target ?? fallback, { originalLanguage: r.original_language ?? undefined })) continue;
+    const row = out.get(r.workId) ?? { workId: r.workId, title: r.title, year: r.year, kind: r.kind, posterPath: r.posterPath, count: 0, labels: [], lastSearchAt: r.lastSearchAt, notOutUntil: null };
+    row.count += Math.max(1, r.labels.length);
+    const q = qualityLabel(r.facts) || 'Unknown quality';
+    if (row.labels.length < 6) row.labels.push(r.kind === 'movie' ? q : `${r.labels.join(', ') || 'Unmatched file'}: ${q}`);
+    out.set(r.workId, row);
+  }
+  return [...out.values()];
+}
+
+const listFor = (db: pg.Pool, tab: string) => (tab === 'upgrades' ? couldBeBetter(db) : missing(db));
+const filtered = (rows: WantedRow[], type?: string, q?: string) => rows.filter((r) =>
+  (!type || type === 'all' || (type === 'movie' ? r.kind === 'movie' : r.kind === 'series')) && (!q || r.title.toLowerCase().includes(q.toLowerCase())));
+
+/** Seconds between titles in a bulk search, so indexers see a trickle, not a flood. */
+const BULK_SPACING_SECONDS = 5;
+
+type Bulk = { batch: string; total: number; startedAt: string; label: string };
+
+export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const tabQuery = { type: 'object', properties: { tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv'] }, q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 } } } as const;
+
+  app.get<{ Querystring: { tab?: string; type?: string; q?: string; limit?: number; offset?: number } }>('/api/wanted', { schema: { querystring: tabQuery } }, async (req) => {
+    const rows = filtered(await listFor(db, req.query.tab ?? 'missing'), req.query.type, req.query.q);
+    const offset = req.query.offset ?? 0;
+    return { total: rows.length, items: rows.reduce((n, r) => n + r.count, 0), rows: rows.slice(offset, offset + (req.query.limit ?? 50)) };
+  });
+
+  // ---------- Bulk search ----------
+  const progress = async () => {
+    const b = await getSetting<Bulk | null>(db, 'bulkSearch');
+    if (!b) return null;
+    const { rows } = await db.query<{ status: string; n: number }>(`select status, count(*)::int as n from job where kind = 'search-work' and payload->>'batch' = $1 group by status`, [b.batch]);
+    const n = (s: string) => rows.find((r) => r.status === s)?.n ?? 0;
+    const left = n('queued') + n('running');
+    return { ...b, done: n('done') + n('failed'), left, running: left > 0 };
+  };
+
+  app.get('/api/search/bulk', async () => progress());
+
+  /** Search many titles: the ones picked, or every title on a Wanted tab (movies not out yet are left out). */
+  app.post<{ Body: { workIds?: string[]; tab?: 'missing' | 'upgrades'; type?: string; q?: string } }>('/api/search/bulk', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { workIds: { type: 'array', maxItems: 100_000, items: { type: 'string', format: 'uuid' } }, tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv'] }, q: { type: 'string', maxLength: 200 } } } },
+  }, async (req, reply) => {
+    const ids = req.body.workIds ?? filtered(await listFor(db, req.body.tab ?? 'missing'), req.body.type, req.body.q).filter((r) => !r.notOutUntil).map((r) => r.workId);
+    if (!ids.length) return reply.code(400).send({ error: 'Nothing to search for.' });
+    const batch = randomUUID();
+    // A title already waiting in the queue keeps its place and isn't counted twice.
+    const { rowCount } = await db.query(
+      `insert into job (kind, payload, run_after, dedupe_key, priority)
+       select 'search-work', jsonb_build_object('workId', id, 'batch', $2::text), now() + make_interval(secs => (n - 1) * $3), 'search-work:' || id, -5
+       from unnest($1::uuid[]) with ordinality as t(id, n)
+       on conflict (dedupe_key) where dedupe_key is not null and status in ('queued', 'running') do nothing`,
+      [ids, batch, BULK_SPACING_SECONDS],
+    );
+    const label = req.body.workIds ? `${ids.length} picked title${ids.length === 1 ? '' : 's'}` : req.body.tab === 'upgrades' ? 'everything that could be better' : 'everything missing';
+    await setSetting(db, 'bulkSearch', { batch, total: rowCount ?? 0, startedAt: new Date().toISOString(), label } satisfies Bulk);
+    return reply.code(202).send(await progress());
+  });
+
+  app.delete('/api/search/bulk', async () => {
+    const b = await getSetting<Bulk | null>(db, 'bulkSearch');
+    const { rowCount } = b ? await db.query(`delete from job where kind = 'search-work' and status = 'queued' and payload->>'batch' = $1`, [b.batch]) : { rowCount: 0 };
+    return { stopped: rowCount ?? 0, ...(await progress()) };
+  });
+
+  // ---------- Blocklist ----------
+  app.get<{ Querystring: { limit?: number; offset?: number; q?: string } }>('/api/blocklist', {
+    schema: { querystring: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 }, q: { type: 'string', maxLength: 200 } } } },
+  }, async (req) => {
+    const where = `where ($1::text is null or b.title ilike '%' || $1 || '%' or w.title ilike '%' || $1 || '%')`;
+    const [{ rows }, { rows: [c] }] = await Promise.all([
+      db.query(`select b.id, b.work_id as "workId", w.title as "workTitle", b.title as release, b.reason, b.created_at as "createdAt"
+                from blocklist b left join work w on w.id = b.work_id ${where} order by b.created_at desc limit $2 offset $3`, [req.query.q || null, req.query.limit ?? 100, req.query.offset ?? 0]),
+      db.query<{ n: number }>(`select count(*)::int as n from blocklist b left join work w on w.id = b.work_id ${where}`, [req.query.q || null]),
+    ]);
+    return { total: c!.n, rows };
+  });
+
+  /** Lets MUSE pick these releases again. With `search`, looks for each title straight away. */
+  app.post<{ Body: { ids?: number[]; all?: boolean; search?: boolean } }>('/api/blocklist/remove', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: { type: 'integer' }, maxItems: 10_000 }, all: { type: 'boolean' }, search: { type: 'boolean' } } } },
+  }, async (req) => {
+    const { rows } = req.body.all
+      ? await db.query<{ work_id: string | null }>(`delete from blocklist returning work_id`)
+      : await db.query<{ work_id: string | null }>(`delete from blocklist where id = any ($1) returning work_id`, [req.body.ids ?? []]);
+    if (req.body.search) for (const id of new Set(rows.map((r) => r.work_id).filter(Boolean))) await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+    return { removed: rows.length };
+  });
+
+  // ---------- Folder names (remote path mappings) ----------
+  app.get('/api/path-mappings', async () => pathMappings(db));
+
+  const addMapping = async (m: Omit<PathMapping, 'id'>) => {
+    const list = (await pathMappings(db)).filter((x) => !(x.clientId === m.clientId && x.remote === m.remote));
+    const row = { id: randomUUID(), clientId: m.clientId, remote: m.remote.trim(), local: m.local.trim() };
+    await setSetting(db, 'pathMappings', [...list, row]);
+    return row;
+  };
+  app.post<{ Body: { clientId?: string | null; remote: string; local: string } }>('/api/path-mappings', {
+    schema: { body: { type: 'object', required: ['remote', 'local'], additionalProperties: false, properties: { clientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] }, remote: { type: 'string', minLength: 1, maxLength: 1000 }, local: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^/' } } } },
+  }, async (req, reply) => {
+    const { access } = await import('node:fs/promises');
+    if (!(await access(req.body.local).then(() => true, () => false))) return reply.code(400).send({ error: `MUSE can’t see a folder at ${req.body.local}.` });
+    return reply.code(201).send(await addMapping({ clientId: req.body.clientId ?? null, remote: req.body.remote, local: req.body.local }));
+  });
+  app.delete<{ Params: { id: string } }>('/api/path-mappings/:id', async (req, reply) => {
+    const list = await pathMappings(db);
+    await setSetting(db, 'pathMappings', list.filter((x) => x.id !== req.params.id));
+    return reply.code(204).send();
+  });
+
+  /** From Needs attention: save the mapping MUSE found, then import the download that tripped over it. */
+  attentionActions['path-mapping-add'] = async (d, p) => {
+    const clientId = (p.clientId as string | null) ?? null;
+    const saved = await addMapping({ clientId, remote: String(p.remote), local: String(p.local) });
+    await resolve(d, `path-mismatch:${clientId ?? 'none'}`);
+    if (p.grabId && p.remotePath) {
+      const path = mapPath([saved], clientId ?? '', String(p.remotePath));
+      await d.query(`update grab set status = 'importing', error = null, updated_at = now() where id = $1`, [p.grabId]);
+      await enqueue(d, 'import-download', { grabId: p.grabId, path, remote: p.remotePath }, { dedupeKey: `import-download:${p.grabId}` });
+    }
+    return `Saved. MUSE now reads ${saved.remote} as ${saved.local}${p.grabId ? ' and is importing the download' : ''}.`;
+  };
+
+  // ---------- Import files from a folder ----------
+  // A POST, so only admins can look around the server's folders.
+  app.post<{ Body: { path: string } }>('/api/import-files/scan', {
+    schema: { body: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^/' } } } },
+  }, async (req, reply) => {
+    try {
+      return await proposeImports(db, req.body.path);
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 500).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post<{ Body: { mode: 'keep' | 'move'; items: ImportItem[] } }>('/api/import-files', {
+    schema: { body: { type: 'object', required: ['mode', 'items'], additionalProperties: false, properties: {
+      mode: { enum: ['keep', 'move'] },
+      items: { type: 'array', minItems: 1, maxItems: 1000, items: { type: 'object', required: ['path', 'workId'], additionalProperties: false, properties: {
+        path: { type: 'string', pattern: '^/' }, workId: { type: 'string', format: 'uuid' }, season: { type: 'integer', minimum: 0 }, episodes: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 50 } } } },
+    } } },
+  }, async (req, reply) => {
+    await enqueue(db, 'import-files', { items: req.body.items, mode: req.body.mode }, { priority: 10 });
+    return reply.code(202).send({ queued: req.body.items.length });
+  });
+}

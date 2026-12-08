@@ -8,6 +8,6 @@ export { parseMusic } from './music.ts';
 export type { PresetId } from './presets.ts';
 export { PRESETS, preset } from './presets.ts';
 export type { Ranked, TargetTest } from './engine.ts';
-export { compilePattern, evaluate, isUpgrade, label, rank, testTarget, whatWouldBeatThis } from './engine.ts';
+export { compilePattern, evaluate, isUpgrade, label, rank, testTarget, upgradesWanted, whatWouldBeatThis } from './engine.ts';
 export type { ArrApp, ArrCustomFormat, ArrImport, ArrProfileItem, ArrQualityDefinition, ArrQualityProfile, ArrSpecification } from './arr.ts';
 export { fromArrProfile } from './arr.ts';

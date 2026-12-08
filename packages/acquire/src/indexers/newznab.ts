@@ -144,9 +144,27 @@ function parseItem(item: XmlElement, protocol: Protocol, indexer: string): Index
     infoHash: hash || undefined,
     imdbId: normalizeImdb(attr('imdbid') ?? attr('imdb')),
     tvdbId: num(attr('tvdbid')) || undefined,
+    flags: flagsOf(attrs),
   };
   for (const [k, v] of Object.entries(optional)) if (v !== undefined) (release as unknown as Record<string, unknown>)[k] = v;
   return release;
+}
+
+const FLAG_TAGS = new Set(['freeleech', 'halfleech', 'doubleupload', 'internal', 'scene', 'golden', 'approved']);
+
+/** Torznab download/upload factors (0 = freeleech, 0.5 = half, upload 2 = double) and flag tags, as flag names. */
+export function flagsOf(attrs: Map<string, string[]>): string[] | undefined {
+  const out = new Set<string>();
+  const down = num(attrs.get('downloadvolumefactor')?.[0]);
+  const up = num(attrs.get('uploadvolumefactor')?.[0]);
+  if (down === 0) out.add('freeleech');
+  else if (down !== undefined && down > 0 && down < 1) out.add('halfleech');
+  if (up !== undefined && up >= 2) out.add('doubleupload');
+  for (const tag of [...(attrs.get('tag') ?? []), ...(attrs.get('tags') ?? []).flatMap((t) => t.split(','))]) {
+    const t = tag.trim().toLowerCase().replace(/[^a-z]/g, '');
+    if (FLAG_TAGS.has(t)) out.add(t);
+  }
+  return out.size ? [...out] : undefined;
 }
 
 function episodeSuffix(season?: number, episode?: number): string {

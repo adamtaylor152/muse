@@ -29,11 +29,11 @@ export class Tmdb {
   }
 
   movie(id: number) {
-    return this.#get<{ id: number } & Record<string, unknown>>(`/movie/${id}`, { append_to_response: 'external_ids,release_dates' });
+    return this.#get<{ id: number } & Record<string, unknown>>(`/movie/${id}`, { append_to_response: 'external_ids,release_dates,alternative_titles' });
   }
 
   tv(id: number) {
-    return this.#get<{ id: number } & Record<string, unknown>>(`/tv/${id}`, { append_to_response: 'external_ids' });
+    return this.#get<{ id: number } & Record<string, unknown>>(`/tv/${id}`, { append_to_response: 'external_ids,alternative_titles' });
   }
 
   find(externalId: string, source: 'imdb_id' | 'tvdb_id') {

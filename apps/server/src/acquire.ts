@@ -1,8 +1,8 @@
-import { copyFile, link, mkdir, readdir, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import { access, copyFile, link, mkdir, readdir, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { createDownloadClient, createIndexer, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { parse } from '@muse/parser';
-import { evaluate, isUpgrade, label, preset, rank, type Candidate, type QualityTarget, type Ranked } from '@muse/quality';
+import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type IndexerFlag, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve } from './jobs.ts';
@@ -41,16 +41,26 @@ export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, ver
   return t?.config ?? preset('balanced1080p');
 }
 
-type WorkInfo = {
+export type WorkInfo = {
   id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null; artist: string | null;
   aliases: { provider: string; value: string }[]; runtime: number | null; original_language: string | null;
+  /** Other names the title is released under (TMDB alternative and original titles). */
+  alt_titles: string[];
+  release: ReleaseInfo | null;
 };
+export type ReleaseInfo = { status?: string; release_date?: string; release_dates?: { results?: { release_dates: { type: number; release_date: string }[] }[] } };
 
-async function workInfo(db: pg.Pool, workId: string): Promise<WorkInfo | undefined> {
+/** TMDB's alternative and original titles, as SQL over a source_record payload `s`. */
+export const ALT_TITLES_SQL = `array(select t->>'title' from jsonb_array_elements(coalesce(s.payload->'alternative_titles'->'titles', s.payload->'alternative_titles'->'results', '[]')) t)
+  || array_remove(array[s.payload->>'original_title', s.payload->>'original_name'], null)`;
+
+export async function workInfo(db: pg.Pool, workId: string): Promise<WorkInfo | undefined> {
   const { rows: [w] } = await db.query<WorkInfo>(
     `select w.id, w.kind, w.title, w.year, w.path, w.root_folder_id, w.metadata->>'artistName' as artist,
             coalesce((select json_agg(json_build_object('provider', provider, 'value', value)) from external_id where work_id = w.id and status = 'current'), '[]') as aliases,
-            coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime, s.payload->>'original_language' as original_language
+            coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime, s.payload->>'original_language' as original_language,
+            ${ALT_TITLES_SQL} as alt_titles,
+            case when w.kind = 'movie' and s.payload is not null then jsonb_build_object('status', s.payload->'status', 'release_date', s.payload->'release_date', 'release_dates', s.payload->'release_dates') end as release
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
@@ -60,37 +70,78 @@ async function workInfo(db: pg.Pool, workId: string): Promise<WorkInfo | undefin
   return w;
 }
 
-type Want = { season?: number; episodes?: number[]; unitIds: string[]; label: string };
+export type Want = { season?: number; episodes?: number[]; unitIds: string[]; label: string; upgrade?: boolean };
 
-/** What a work still needs: the movie, or missing aired monitored episodes grouped into season packs where a whole season is missing. */
-async function wants(db: pg.Pool, w: WorkInfo, version: Version = null): Promise<Want[]> {
-  if (w.kind === 'movie') return [{ unitIds: [], label: w.title }];
+const sxe = (season: number, episode: number) => `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+
+/**
+ * What a work still needs: missing aired monitored episodes, and files the Quality Target would still upgrade. A season
+ * needing every episode becomes one season-pack want; the rest are one want per episode (searchVersion batches them).
+ */
+export async function wants(db: pg.Pool, w: WorkInfo, version: Version = null, target?: QualityTarget): Promise<Want[]> {
   if (w.kind === 'album') return (await db.query(`select 1 from file where work_id = $1 limit 1`, [w.id])).rowCount ? [] : [{ unitIds: [], label: `${w.artist} – ${w.title}` }];
-  const { rows } = await db.query<{ id: string; season: number; episode: number; has_file: boolean; season_total: number }>(
+  target ??= await targetFor(db, w.id, version);
+  const ctx = { originalLanguage: w.original_language ?? undefined };
+  if (w.kind === 'movie') {
+    const cur = await currentFile(db, w.id, [], version);
+    if (cur && !upgradesWanted(cur, target, ctx)) return [];
+    return [{ unitIds: [], label: w.title, upgrade: Boolean(cur) }];
+  }
+  const { rows } = await db.query<{ id: string; season: number; episode: number; season_total: number; release_title: string | null; facts: ReturnType<typeof parse> | null; size: string | null; imported_at: Date | null }>(
     `select u.id, (u.numbering->'aired'->>'season')::int as season, (u.numbering->'aired'->>'episode')::int as episode,
-            exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) and ${sameVersion('f.facts', 2)}) as has_file,
-            count(*) over (partition by u.numbering->'aired'->>'season')::int as season_total
-     from unit u where u.work_id = $1 and u.kind = 'episode' and u.monitored and u.status = 'active' and u.air_date <= current_date`,
+            count(*) over (partition by u.numbering->'aired'->>'season')::int as season_total, f.release_title, f.facts, f.size, f.imported_at
+     from unit u
+     left join lateral (select release_title, facts, size, imported_at from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) and ${sameVersion('f.facts', 2)} order by imported_at desc limit 1) f on true
+     where u.work_id = $1 and u.kind = 'episode' and u.monitored and u.status = 'active' and u.air_date <= current_date
+     order by 2, 3`,
     [w.id, version],
   );
+  const needed = rows.filter((r) => !r.facts || upgradesWanted(
+    { release: r.facts, title: r.release_title ?? '', sizeBytes: Number(r.size), firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined }, target!, ctx));
   const out: Want[] = [];
-  const bySeason = Map.groupBy(rows.filter((r) => !r.has_file), (r) => r.season);
-  for (const [season, missing] of bySeason) {
-    if (missing.length === missing[0]!.season_total && missing.length > 1) out.push({ season, unitIds: missing.map((m) => m.id), label: `Season ${season}` });
-    else for (const m of missing.slice(0, 10)) out.push({ season, episodes: [m.episode], unitIds: [m.id], label: `S${String(season).padStart(2, '0')}E${String(m.episode).padStart(2, '0')}` });
+  for (const [season, need] of Map.groupBy(needed, (r) => r.season)) {
+    const upgrade = need.some((n) => n.facts);
+    if (need.length === need[0]!.season_total && need.length > 1) out.push({ season, unitIds: need.map((m) => m.id), label: `Season ${season}`, upgrade });
+    else for (const m of need) out.push({ season, episodes: [m.episode], unitIds: [m.id], label: sxe(season, m.episode), upgrade: Boolean(m.facts) });
   }
   return out;
 }
 
+/**
+ * When a movie can be found: on disc or streaming (or 90 days after cinemas when no such date is known), in cinemas, or
+ * as soon as it's announced, less the days early. Undefined: no date known and not marked released.
+ */
+export function availableFrom(r: ReleaseInfo | null, mode: Config['indexing']['movieAvailability'], daysEarly: number): Date | undefined {
+  if (mode === 'announced') return new Date(0);
+  const DAY = 86_400_000;
+  const dates = (r?.release_dates?.results ?? []).flatMap((c) => c.release_dates);
+  const first = (types: number[]) => {
+    const t = dates.filter((d) => types.includes(d.type)).map((d) => Date.parse(d.release_date)).filter(Number.isFinite);
+    return t.length ? Math.min(...t) : undefined;
+  };
+  const cinema = first([1, 2, 3]) ?? (r?.release_date ? Date.parse(r.release_date) : undefined);
+  const at = mode === 'inCinemas' ? cinema : first([4, 5, 6]) ?? (cinema !== undefined ? cinema + 90 * DAY : undefined);
+  if (at === undefined || !Number.isFinite(at)) return r?.status === 'Released' ? new Date(0) : undefined;
+  return new Date(at - daysEarly * DAY);
+}
+
+async function movieAvailable(db: pg.Pool, w: WorkInfo) {
+  if (w.kind !== 'movie' || !w.release) return true; // no TMDB record: nothing to go on, so search
+  const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
+  const at = availableFrom(w.release, movieAvailability, availabilityDaysEarly);
+  return Boolean(at && at.getTime() <= Date.now());
+}
+
 // ---------- Search ----------
-async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: SearchMode, f?: Fetch): Promise<IndexerRelease[]> {
+async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: SearchMode, f?: Fetch, text?: string): Promise<IndexerRelease[]> {
   const rows = await activeIndexers(db, mode);
   const alias = (p: string) => w.aliases.find((a) => a.provider === p)?.value;
   const out: IndexerRelease[] = [];
   await Promise.all(rows.map(async (row) => {
     const idx = indexerFor(row, f);
     try {
-      const q = w.kind === 'album'
+      const q = text ? { type: 'search' as const, q: text }
+        : w.kind === 'album'
         ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, album: w.title }
         : w.kind === 'movie'
         ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined }
@@ -115,7 +166,7 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
 function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string): boolean {
   // Music releases are "Artist - Album (Year) [Format]": both names must appear.
   if (w.kind === 'album') return norm(raw).includes(norm(w.title)) && (!w.artist || norm(raw).includes(norm(w.artist)));
-  if (norm(rel.title) !== norm(w.title)) return false;
+  if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
   if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
   if (want.season !== undefined) {
     const seasons = rel.seasons ?? (rel.season !== undefined ? [rel.season] : []);
@@ -129,13 +180,14 @@ function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: st
 export type Decision = Ranked & { release: IndexerRelease };
 
 /** Searches every indexer for one want and ranks what comes back against the work's Quality Target. */
-export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?: Fetch, version: Version = null, mode: SearchMode = 'interactive'): Promise<{ work: WorkInfo; want: Want; decisions: Decision[]; target: QualityTarget }> {
+export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?: Fetch, version: Version = null, mode: SearchMode = 'interactive',
+  opts: { raw?: IndexerRelease[]; text?: string; anyTitle?: boolean } = {}): Promise<{ work: WorkInfo; want: Want; decisions: Decision[]; target: QualityTarget }> {
   const w = await workInfo(db, workId);
   if (!w) throw Object.assign(new Error('Title not found'), { statusCode: 404 });
   const ws = want ? [want] : await wants(db, w, version);
   const target = await targetFor(db, workId, version);
   const wnt = ws[0] ?? { unitIds: [], label: w.title };
-  const raw = await searchIndexers(db, w, wnt, mode, f);
+  const raw = opts.raw ?? await searchIndexers(db, w, wnt, mode, f, opts.text);
   const blocked = new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [workId])).rows.map((r) => r.title));
   const seen = new Set<string>();
   const candidates: (Candidate & { r: IndexerRelease })[] = [];
@@ -144,8 +196,9 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
     if (seen.has(key) || blocked.has(r.title)) continue;
     seen.add(key);
     const release = parse(r.title);
-    if (!matches(w, wnt, release, r.title)) continue;
-    candidates.push({ r, release, title: r.title, sizeBytes: r.sizeBytes, indexer: r.indexer, protocol: r.protocol, seeders: r.seeders, ageMinutes: r.publishedAt ? (Date.now() - r.publishedAt.getTime()) / 60000 : undefined });
+    // A search in your own words shows everything it finds; you pick which episodes a release covers.
+    if (!opts.anyTitle && !matches(w, wnt, release, r.title)) continue;
+    candidates.push({ ...candidateOf(r), r });
   }
   const episodes = wnt.unitIds.length || 1;
   const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, originalLanguage: w.original_language ?? undefined, current: await currentFile(db, workId, wnt.unitIds, version), ...(await engineOptions(db)) };
@@ -153,9 +206,15 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   return { work: w, want: wnt, decisions, target };
 }
 
+const candidateOf = (r: IndexerRelease): Candidate => ({
+  release: parse(r.title), title: r.title, sizeBytes: r.sizeBytes, indexer: r.indexer, protocol: r.protocol, seeders: r.seeders,
+  ageMinutes: r.publishedAt ? (Date.now() - new Date(r.publishedAt).getTime()) / 60000 : undefined, flags: r.flags as IndexerFlag[] | undefined,
+});
+
 async function currentFile(db: pg.Pool, workId: string, unitIds: string[], version: Version = null) {
   const { rows: [f] } = await db.query<{ release_title: string; facts: ReturnType<typeof parse>; size: string; first: Date }>(
-    `select release_title, facts, size, (select min(imported_at) from file where work_id = $1) as first from file
+    // The upgrade window runs from the first file for these episodes (or the movie), not the series' oldest file.
+    `select release_title, facts, size, (select min(imported_at) from file where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first from file
      where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)} order by imported_at desc limit 1`,
     [workId, unitIds, version],
   );
@@ -169,12 +228,20 @@ export async function engineOptions(db: pg.Pool) {
   return { propers: media.propers, limits: { minimumAgeMinutes: indexing.minimumAgeMinutes, retentionDays: indexing.retentionDays, maximumSizeMb: indexing.maximumSizeMb, minimumSeeders } };
 }
 
+/** Monitored, in the library, and (movies) out by the release-date setting. Unreleased movies count as searched. */
+async function searchable(db: pg.Pool, w: WorkInfo): Promise<boolean> {
+  if (w.kind === 'artist') return false;
+  const { rows: [{ monitored, added } = { monitored: false, added: false }] } = await db.query(`select monitored, added_at is not null as added from work where id = $1`, [w.id]);
+  if (!monitored || !added) return false;
+  if (await movieAvailable(db, w)) return true;
+  await db.query(`update work set last_search_at = now() where id = $1`, [w.id]);
+  return false;
+}
+
 /** Automatic search for everything a work still wants: grab the best acceptable release per want, or wait out the target's delay. */
 export async function searchWork(db: pg.Pool, workId: string, f?: Fetch) {
   const w = await workInfo(db, workId);
-  if (!w || w.kind === 'artist') return;
-  const { rows: [{ monitored, added } = { monitored: false, added: false }] } = await db.query(`select monitored, added_at is not null as added from work where id = $1`, [workId]);
-  if (!monitored || !added) return;
+  if (!w || !(await searchable(db, w))) return;
   await db.query(`update work set last_search_at = now() where id = $1`, [workId]);
   for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, workId)]) await searchVersion(db, w, version, f);
 }
@@ -185,31 +252,81 @@ export async function versionsOf(db: pg.Pool | pg.ClientBase, workId: string): P
   return r?.v ?? [];
 }
 
+/** Episodes searched one by one per run when a season search didn't turn them up. */
+const EPISODE_FALLBACK = 10;
+
 async function searchVersion(db: pg.Pool, w: WorkInfo, version: Version, f?: Fetch) {
+  const target = await targetFor(db, w.id, version);
+  const list = await wants(db, w, version, target);
+  // Three or more episodes of one season: one season search serves them all, instead of one search per episode.
+  const singles = [...Map.groupBy(list.filter((x) => x.episodes?.length === 1), (x) => x.season!)].filter(([, eps]) => eps.length >= 3);
+  const batched = new Set(singles.flatMap(([, eps]) => eps));
+  const fallback: Want[] = [];
+  for (const [season, eps] of singles) {
+    const raw = await searchIndexers(db, w, { season, unitIds: [], label: `Season ${season}` }, 'automatic', f);
+    for (const want of eps) if (!(await decideWant(db, w, want, target, version, f, raw))) fallback.push(want);
+  }
+  // ponytail: the fallback takes the first episodes each run; the rest get theirs on later runs once those are found.
+  for (const want of [...list.filter((x) => !batched.has(x)), ...fallback.slice(0, EPISODE_FALLBACK)]) await decideWant(db, w, want, target, version, f);
+}
+
+const waitingOnly = (d: Ranked | undefined) => d && !d.accepted && d.rejections.length === 1 && d.rejections[0]!.startsWith('Waiting up to');
+
+/** Searches (or reuses `raw` results) for one want and grabs the best acceptable release. False when nothing matched. */
+async function decideWant(db: pg.Pool, w: WorkInfo, want: Want, target: QualityTarget, version: Version, f?: Fetch, raw?: IndexerRelease[]) {
   const workId = w.id;
-  const list = await wants(db, w, version);
-  const target = await targetFor(db, workId, version);
-  // A movie with a file is only searched again for an upgrade.
-  for (const want of list) {
-    if (await activeGrab(db, workId, want.unitIds, version)) continue;
-    const { decisions } = await findReleases(db, workId, want, f, version, 'automatic');
+  if (await activeGrab(db, workId, want.unitIds, version)) return true;
+  const { decisions } = await findReleases(db, workId, want, f, version, 'automatic', { raw });
+  if (raw && !decisions.length) return false; // not in the season results: searched on its own instead
+  const current = await currentFile(db, workId, want.unitIds, version);
+  const opts = await engineOptions(db);
+  const best = decisions.find((d) => d.accepted && (!current || isUpgrade(current, d.candidate, target, opts)));
+  await logActivity(db, {
+    kind: 'search', workId,
+    message: best ? `Searched for ${want.label}: chose ${best.release.title}` : decisions.length ? `Searched for ${want.label}: nothing met your Quality Target` : `Searched for ${want.label}: no releases found`,
+    data: { considered: decisions.length, accepted: decisions.filter((d) => d.accepted).length, top: decisions.slice(0, 10).map((d) => ({ title: d.release.title, indexer: d.release.indexer, verdict: d.verdict, rejections: d.rejections, accepted: d.accepted })) },
+  });
+  if (!best) {
+    // The best release is only held back by the target's delay: look again when it's over.
+    if (waitingOnly(decisions[0]) && target.delay) await scheduleAfterDelay(db, workId, want, target, decisions[0]!.candidate.ageMinutes);
+    return decisions.length > 0;
+  }
+  await grab(db, workId, want.unitIds, best, f, version);
+  return true;
+}
+
+async function scheduleAfterDelay(db: pg.Pool, workId: string, want: Want, target: QualityTarget, ageMinutes = 0) {
+  const waitMin = Math.max(1, Math.ceil(target.delay!.minutes - ageMinutes));
+  await enqueue(db, 'search-work', { workId }, { runAfter: new Date(Date.now() + waitMin * 60000), dedupeKey: `search-work:${workId}:delay` });
+  await logActivity(db, { kind: 'delay', workId, message: `Waiting ${waitMin} min for a better release of ${want.label}` });
+}
+
+/**
+ * A release seen on an indexer's feed, judged on its own: grabbed when a monitored title wants it and it fits the
+ * Quality Target, without searching every indexer again. Returns whether it was grabbed.
+ */
+export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRelease, f?: Fetch) {
+  const w = await workInfo(db, workId);
+  if (!w || !(await searchable(db, w))) return false;
+  if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [workId, r.title])).rowCount) return false;
+  const parsed = parse(r.title);
+  for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, workId)]) {
+    const target = await targetFor(db, workId, version);
+    const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, r.title));
+    if (!want || await activeGrab(db, workId, want.unitIds, version)) continue;
     const current = await currentFile(db, workId, want.unitIds, version);
-    const opts = await engineOptions(db);
-    const best = decisions.find((d) => d.accepted && (!current || isUpgrade(current, d.candidate, target, opts)));
-    await logActivity(db, {
-      kind: 'search', workId,
-      message: best ? `Searched for ${want.label}: chose ${best.release.title}` : decisions.length ? `Searched for ${want.label}: nothing met your Quality Target` : `Searched for ${want.label}: no releases found`,
-      data: { considered: decisions.length, accepted: decisions.filter((d) => d.accepted).length, top: decisions.slice(0, 10).map((d) => ({ title: d.release.title, indexer: d.release.indexer, verdict: d.verdict, rejections: d.rejections })) },
-    });
-    if (!best) continue;
-    if (target.delay && (best.candidate.ageMinutes ?? Infinity) < target.delay.minutes && (!target.delay.protocol || target.delay.protocol === best.release.protocol)) {
-      const waitMin = Math.ceil(target.delay.minutes - (best.candidate.ageMinutes ?? 0));
-      await enqueue(db, 'search-work', { workId }, { runAfter: new Date(Date.now() + waitMin * 60000), dedupeKey: `search-work:${workId}:delay` });
-      await logActivity(db, { kind: 'delay', workId, message: `Waiting ${waitMin} min for a better release of ${want.label}` });
+    const ctx = { runtimeMinutes: w.runtime ? w.runtime * (want.unitIds.length || 1) : undefined, originalLanguage: w.original_language ?? undefined, current, ...(await engineOptions(db)) };
+    const [d] = rank([candidateOf(r)], target, ctx);
+    if (waitingOnly(d) && target.delay) {
+      await scheduleAfterDelay(db, workId, want, target, d!.candidate.ageMinutes);
       continue;
     }
-    await grab(db, workId, want.unitIds, best, f, version);
+    if (!d?.accepted) continue;
+    await logActivity(db, { kind: 'search', workId, message: `Spotted ${r.title} on ${r.indexer}’s feed: it fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: r.title, indexer: r.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
+    await grab(db, workId, want.unitIds, { release: r, verdict: d.verdict }, f, version);
+    return true;
   }
+  return false;
 }
 
 async function activeGrab(db: pg.Pool, workId: string, unitIds: string[], version: Version = null) {
@@ -278,7 +395,8 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
       snapshot.push({ ...item, grabId: g.id, workId: g.work_id, title: g.title, client: row.name });
       if ((item.state === 'completed' || item.state === 'seeding') && handling.completedHandling) {
         await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [g.id]);
-        await enqueue(db, 'import-download', { grabId: g.id, path: item.savePath ? join(item.savePath, item.name) : null }, { dedupeKey: `import-download:${g.id}` });
+        const remote = item.savePath ? join(item.savePath, item.name) : null;
+        await enqueue(db, 'import-download', { grabId: g.id, path: remote && await localPath(db, row.id, remote), remote }, { dedupeKey: `import-download:${g.id}` });
       } else if (item.state === 'completed' || item.state === 'seeding') {
         // Automatic import is off: leave it for an import by hand (Activity → Downloads).
         if (g.status !== 'downloading') await db.query(`update grab set status = 'downloading', updated_at = now() where id = $1`, [g.id]);
@@ -302,8 +420,50 @@ async function failGrab(db: pg.Pool, g: { id: string; work_id: string; client_it
   if (handling.redownloadFailed) await enqueue(db, 'search-work', { workId: g.work_id }, { dedupeKey: `search-work:${g.work_id}` });
 }
 
+// ---------- Remote path mappings ----------
+/** "The download client says /downloads, MUSE sees /mnt/data/downloads." A null client applies to every client. */
+export type PathMapping = { id: string; clientId: string | null; remote: string; local: string };
+
+export const pathMappings = async (db: pg.Pool) => (await getSetting<PathMapping[]>(db, 'pathMappings')) ?? [];
+
+const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
+/** The client's path as MUSE sees it: the longest matching mapping wins. Windows clients' backslashes become slashes. */
+export function mapPath(mappings: PathMapping[], clientId: string, remote: string) {
+  const m = mappings.filter((x) => (!x.clientId || x.clientId === clientId))
+    .filter((x) => remote === trimSlash(x.remote) || remote.startsWith(trimSlash(x.remote) + (x.remote.includes('\\') ? '\\' : '/')))
+    .sort((a, b) => b.remote.length - a.remote.length)[0];
+  if (!m) return remote;
+  return join(m.local, remote.slice(trimSlash(m.remote).length).replace(/\\/g, '/'));
+}
+
+export const localPath = async (db: pg.Pool, clientId: string, remote: string) => mapPath(await pathMappings(db), clientId, remote);
+
+const exists = (p: string) => access(p).then(() => true, () => false);
+
+/**
+ * Where a download MUSE can't see probably is: the same trailing folders under a folder MUSE can see (the library
+ * folders' parents, or the usual Docker mounts). Returns the mapping that would fix it.
+ */
+export async function guessMapping(db: pg.Pool, remote: string, extra: string[] = []): Promise<{ remote: string; local: string } | undefined> {
+  const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => r.path);
+  const bases = [...new Set([...extra, ...roots.flatMap((r) => [dirname(r), dirname(dirname(r))]), '/downloads', '/data', '/mnt', '/media', '/srv', '/share', '/volume1'])]
+    .filter((b) => b && b !== '/' && b !== '.');
+  const parts = remote.replace(/\\/g, '/').split('/').filter(Boolean);
+  // Longest tail first: /downloads/complete/Show → complete/Show, then Show.
+  for (let i = 1; i < parts.length; i++) {
+    const tail = parts.slice(i).join('/');
+    for (const base of bases) {
+      if (await exists(join(base, tail))) {
+        const prefix = remote.replace(/\\/g, '/').split('/').slice(0, remote.replace(/\\/g, '/').split('/').length - (parts.length - i)).join('/') || '/';
+        return { remote: remote.includes('\\') ? prefix.replace(/\//g, '\\') : prefix, local: base };
+      }
+    }
+  }
+  return undefined;
+}
+
 // ---------- Import and rename ----------
-const VIDEO = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov)$/i;
+export const VIDEO = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov)$/i;
 const AUDIO = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf)$/i;
 /** Side files that travel with a media file of the same name (Settings → Files and import → extra files). */
 const sideFiles = (m: Config['media']) => {
@@ -349,7 +509,7 @@ export function formatName(fmt: string, v: Record<string, string | number | unde
   return unsafe(replaceColons(out, colons).replace(/\(\s*\)|\[\s*\]/g, '')).replace(/(\s+-)+\s*$/, '').replace(/ - (?=- )/g, '').replace(/ - (?=\[)/g, ' ');
 }
 
-const qualityLabel = (r: ReturnType<typeof parse>) => [r.resolution, r.source && label(r.source), r.hdr[0] && label(r.hdr[0])].filter(Boolean).join(' ');
+export const qualityLabel = (r: ReturnType<typeof parse>) => [r.resolution, r.source && label(r.source), r.hdr[0] && label(r.hdr[0])].filter(Boolean).join(' ');
 
 /** Where a file for this work should live, following the naming format. */
 export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null }, facts: ReturnType<typeof parse>, ext: string): Promise<string | undefined> {
@@ -386,8 +546,17 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
   return join(folder, name(naming.seasonFolder, { season }), file + ext);
 }
 
-async function place(from: string, to: string, hardlinkOnly: boolean, minFreeSpaceMb = 0) {
+async function place(from: string, to: string, hardlinkOnly: boolean, minFreeSpaceMb = 0, move = false) {
   await mkdir(dirname(to), { recursive: true });
+  if (move) {
+    if (await exists(to)) return;
+    // Same drive: an instant rename. Another drive: copy (space checked), then remove the original.
+    const moved = await rename(from, to).then(() => true, (err: NodeJS.ErrnoException) => { if (err.code !== 'EXDEV') throw err; return false; });
+    if (moved) return;
+    await place(from, to, false, minFreeSpaceMb);
+    await unlink(from);
+    return;
+  }
   try {
     await link(from, to);
   } catch (err) {
@@ -467,15 +636,46 @@ async function mediaFiles(p: string, media = VIDEO): Promise<string[]> {
   return out;
 }
 
+export type ImportMode = 'keep' | 'move';
+
+/**
+ * Puts one file into the library under the naming format and records it: hardlinked or copied (keep), or moved. Side
+ * files (subtitles) travel with it. Worse files for the same episodes go to the recycle bin. Throws with a plain reason.
+ */
+export async function importFile(db: pg.Pool, w: WorkInfo, file: string, releaseTitle: string, facts: ReturnType<typeof parse> & { file?: string; version?: string; manual?: boolean }, mode: ImportMode = 'keep') {
+  const media = await getConfig(db, 'media');
+  const hardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
+  const extras = sideFiles(media);
+  const planned = await plannedPath(db, w, facts, extname(file));
+  // Rename off: same folder layout, original file name (albums are always named by track).
+  const to = planned && !media.renameOnImport && w.kind !== 'album' ? join(dirname(planned), basename(file)) : planned;
+  if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : w.kind === 'album' ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
+  const subs = extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : [];
+  await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
+  for (const sub of subs) {
+    await place(join(dirname(file), sub), to.replace(/\.[^.]+$/, '') + sub.slice(basename(file, extname(file)).length), hardlinkOnly, 0, mode === 'move').catch(() => undefined);
+  }
+  const s = await stat(to);
+  const { rows: [nf] } = await db.query<{ id: string }>(
+    `insert into file (work_id, path, size, mtime, release_title, facts) values ($1, $2, $3, $4, $5, $6)
+     on conflict (path) do update set size = excluded.size, mtime = excluded.mtime, release_title = excluded.release_title, facts = excluded.facts returning id`,
+    [w.id, to, s.size, s.mtime, releaseTitle, facts],
+  );
+  if (w.kind !== 'album') {
+    await mapFileUnits(db, w.id);
+    await replaceOlder(db, w, nf!.id, to);
+  }
+  return to;
+}
+
 /** Imports a finished download: hardlinks (or copies) into the library under the naming format, records facts from the release name, replaces worse files. */
-export async function importDownload(db: pg.Pool, grabId: string, path: string | null) {
-  const { rows: [g] } = await db.query<{ work_id: string; release: IndexerRelease & { version?: string }; unit_ids: string[] }>(`select work_id, release, unit_ids from grab where id = $1`, [grabId]);
+export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path) {
+  const { rows: [g] } = await db.query<{ work_id: string; release: IndexerRelease & { version?: string }; unit_ids: string[]; client_id: string | null; client: string | null }>(
+    `select g.work_id, g.release, g.unit_ids, g.client_id, c.name as client from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [grabId]);
   if (!g) return;
   const w = await workInfo(db, g.work_id);
   if (!w || !path) return;
-  const hardlinkOnly = Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
-  const media = await getConfig(db, 'media');
-  const extras = sideFiles(media);
+  if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
   const files = await mediaFiles(path, w.kind === 'album' ? AUDIO : VIDEO);
   if (!files.length) {
     await db.query(`update grab set status = 'failed', error = 'No video files in the download' where id = $1`, [grabId]);
@@ -488,33 +688,17 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     // Facts come from the release name (richest), with the file name filling episode numbers for season packs.
     const own = parse(basename(file, extname(file)));
     const facts = { ...releaseFacts, ...(own.episodes ? { season: own.season, episodes: own.episodes } : {}), ...(w.kind === 'album' ? { file: basename(file, extname(file)) } : {}), ...(g.release.version ? { version: g.release.version } : {}) };
-    const planned = await plannedPath(db, w, facts, extname(file));
-    // Rename off: same folder layout, original file name (albums are always named by track).
-    const to = planned && !media.renameOnImport && w.kind !== 'album' ? join(dirname(planned), basename(file)) : planned;
-    if (!to) {
-      await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
-      return;
-    }
     try {
-      await place(file, to, hardlinkOnly, media.minFreeSpaceMb);
+      imported.push(await importFile(db, w, file, g.release.title, facts));
     } catch (err) {
+      if ((err as { code?: string }).code === 'no-root') {
+        await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
+        return;
+      }
       await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, (err as Error).message]);
       await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
       return;
     }
-    for (const sub of extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : []) {
-      await place(join(dirname(file), sub), to.replace(/\.[^.]+$/, '') + sub.slice(basename(file, extname(file)).length), hardlinkOnly).catch(() => undefined);
-    }
-    const s = await stat(to);
-    const { rows: [nf] } = await db.query<{ id: string }>(
-      `insert into file (work_id, path, size, mtime, release_title, facts) values ($1, $2, $3, $4, $5, $6)
-       on conflict (path) do update set size = excluded.size, mtime = excluded.mtime, release_title = excluded.release_title, facts = excluded.facts returning id`,
-      [w.id, to, s.size, s.mtime, g.release.title, facts],
-    );
-    imported.push(to);
-    if (w.kind === 'album') continue;
-    await mapFileUnits(db, w.id);
-    await replaceOlder(db, w, nf!.id, to);
   }
   if (w.kind === 'album') await mapMusicFiles(db, w.id);
   await db.query(`update grab set status = 'imported', updated_at = now() where id = $1`, [grabId]);
@@ -522,6 +706,27 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
   await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
   await db.query(`update request set status = 'available' where work_id = $1 and status = 'approved'`, [w.id]);
+}
+
+/**
+ * The client finished a download in a folder MUSE can't see (Docker, or the client on another machine). Says so in
+ * Needs attention with the mapping that would fix it, when MUSE can find the download somewhere it can see.
+ */
+async function cantSeeDownload(db: pg.Pool, grabId: string, g: { client_id: string | null; client: string | null; release: IndexerRelease }, w: WorkInfo, path: string, remote: string) {
+  const client = g.client ?? 'Your download client';
+  const guess = await guessMapping(db, remote);
+  await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, `MUSE can’t see ${path}`]);
+  await raise(db, {
+    kind: 'path-mismatch', workId: w.id,
+    title: `MUSE can’t see where ${client} saves downloads`,
+    detail: `${client} finished ${g.release.title} in ${dirname(remote)}, but that folder doesn’t exist for MUSE. This usually means ${client} runs in Docker or on another computer, so it names folders differently.`
+      + (guess ? ` MUSE found the download under ${guess.local}.` : ' Tell MUSE where that folder is in Settings → Download clients → Folder names.'),
+    actions: [
+      ...(guess ? [{ label: `Use ${guess.local} for ${guess.remote}`, action: 'path-mapping-add', payload: { clientId: g.client_id, ...guess, grabId, remotePath: remote } }] : []),
+      { label: 'Open settings', action: 'open', payload: { to: '/settings' } },
+    ],
+    dedupeKey: `path-mismatch:${g.client_id ?? 'none'}`,
+  });
 }
 
 /** Set by the media server module. */

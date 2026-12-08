@@ -1,7 +1,8 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
+import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
+import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
@@ -48,7 +49,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       await pruneJobs(db);
       await pruneApiCache(db);
     },
-    // RSS: new releases on any indexer that look like a monitored title trigger a search for that title.
+    // RSS: each new release on an indexer's feed is judged on its own against the title it names (any of its names).
     'rss-sync': async () => {
       // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed.
       const { rssIntervalMinutes } = await getConfig(db, 'indexing');
@@ -56,23 +57,32 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       if (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000) return;
       await setSetting(db, 'rss.lastRun', Date.now());
       const idx = await activeIndexers(db, 'rss');
-      const { rows: works } = await db.query<{ id: string; title: string }>(`select id, title from work where added_at is not null and monitored and kind in ('movie', 'series')`);
-      const norm = (t: string) => t.toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
-      const byTitle = new Map(works.map((w) => [norm(w.title), w.id]));
+      const { rows: works } = await db.query<{ id: string; titles: string[] }>(
+        `select w.id, array[w.title] || ${ALT_TITLES_SQL} as titles from work w
+         left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series')`);
+      const norm = (t: string) => t.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
+      // A title can belong to several works (remakes): each is asked, and the year decides.
+      const byTitle = new Map<string, Set<string>>();
+      for (const w of works) for (const t of w.titles) if (t) byTitle.set(norm(t), (byTitle.get(norm(t)) ?? new Set()).add(w.id));
       for (const row of idx) {
         const releases = await indexerFor(row, f).rss({ limit: 100 }).catch(() => []);
         for (const r of releases) {
-          const id = byTitle.get(norm(parse(r.title).title));
-          if (id) await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+          for (const id of byTitle.get(norm(parse(r.title).title)) ?? []) {
+            if (await considerRelease(db, id, r, f).catch(() => false)) break;
+          }
         }
       }
     },
+    // Files picked on the Import files page, linked, copied or moved into the library.
+    'import-files': async ({ items, mode }) => { await importFiles(db, items as ImportItem[], mode === 'move' ? 'move' : 'keep'); },
     retention: async () => retentionJob(db),
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f),
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),
-    'import-download': async ({ grabId, path }) => importDownload(db, String(grabId), path ? String(path) : null),
+    'import-download': async ({ grabId, path, remote }) => importDownload(db, String(grabId), path ? String(path) : null, remote ? String(remote) : null),
     'apply-import': async ({ id }) => runImportJob(db, String(id)),
     'sync-imports': async () => syncImportSources(db, f),
     'media-sync': async ({ importMissing }) => syncMediaServers(db, { importMissing: Boolean(importMissing), fetch: f }),

@@ -281,6 +281,17 @@ export function evaluate(candidate: Candidate, target: QualityTarget, ctx: Conte
   return finish(a);
 }
 
+/**
+ * Is MUSE still looking for something better than this file? No once upgrades are off or stopped, or the file meets the
+ * upgrade goal. A target without a goal keeps upgrading to anything that ranks higher.
+ */
+export function upgradesWanted(current: CurrentFile, target: QualityTarget, ctx: Context = {}): boolean {
+  const stop = target.upgrade?.stopAfterDays;
+  if (stop === 0) return false;
+  if (stop !== undefined && current.firstImportedDaysAgo !== undefined && current.firstImportedDaysAgo >= stop) return false;
+  return !meetsUntil(factsOf(current.release, current.title, ctx), current.release.releaseGroup, target);
+}
+
 /** Would `candidate` replace `current`? Ignores the delay; honours the upgrade policy. */
 export function isUpgrade(current: CurrentFile, candidate: Candidate, target: QualityTarget, ctx: Context = {}): boolean {
   const { current: _ignored, ...rest } = ctx;

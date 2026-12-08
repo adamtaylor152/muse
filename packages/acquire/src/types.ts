@@ -18,6 +18,8 @@ export interface IndexerRelease {
   indexer: string;
   imdbId?: string;
   tvdbId?: number;
+  /** Tracker flags: freeleech, halfleech, doubleupload, internal, scene, ... */
+  flags?: string[];
 }
 
 export type QueueState = 'queued' | 'downloading' | 'paused' | 'seeding' | 'completed' | 'failed' | 'stalled';
