@@ -70,7 +70,7 @@ test('big libraries load a page at a time and filter on the server', async ({ pa
   await expect(page.locator('.lib-table tbody tr').first()).toContainText('Paging 149');
 });
 
-test('connect an indexer and a client, pick a release, and it downloads and lands in the library', async ({ page }) => {
+test('connect an indexer, a client and Plex; pick a release, and it downloads, lands in the library and Plex rescans it', async ({ page }) => {
   test.setTimeout(120_000);
   await signIn(page);
   await page.goto('/#/settings?s=indexers');
@@ -87,6 +87,11 @@ test('connect an indexer and a client, pick a release, and it downloads and land
   await page.getByLabel('Username').fill('admin');
   await page.getByRole('button', { name: 'Test and add' }).click();
   await expect(page.getByText('qBittorrent, 127.0.0.1:4200')).toBeVisible();
+
+  // Plex sign-in goes through plex.tv, so connect the mock server the way the Plex picker does once signed in.
+  expect((await page.request.post('/api/media-servers', { data: { kind: 'plex', name: 'Mock Plex', settings: { url: 'http://127.0.0.1:4200/plex', token: 'e2e' } } })).status()).toBe(201);
+  await page.goto('/#/settings?s=servers');
+  await expect(page.getByText('Plex, http://127.0.0.1:4200/plex')).toBeVisible();
 
   const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
   const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
@@ -108,6 +113,8 @@ test('connect an indexer and a client, pick a release, and it downloads and land
   }).toPass({ timeout: 90_000, intervals: [3000] });
   await page.goto('/#/activity');
   await expect(page.getByText('Imported Quiet.Harbour.2003.1080p.WEB-DL.DDP5.1.H.264-GRP')).toBeVisible();
+  const refreshes: string[] = await (await fetch('http://127.0.0.1:4200/plex-refreshes')).json();
+  expect(refreshes).toContain(join(movies, 'Quiet Harbour (2003)'));
 });
 
 test('signing out returns to the sign-in screen, and signing back in works', async ({ page }) => {
