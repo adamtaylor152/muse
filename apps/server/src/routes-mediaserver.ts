@@ -8,6 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
 import { accountToken, plexClientId, setAccountToken } from './identity.ts';
+import { SECRET_KEYS, sealFields } from './secrets.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
 import { pokeActivity } from './plays.ts';
 
@@ -18,7 +19,7 @@ type ServerRow = {
   settings: { url: string; token?: string; apiKey?: string; username?: string; password?: string; machineId?: string; connections?: string[]; folders?: FolderMapping[] };
 };
 
-export const SECRET_KEYS = /token|password|apikey|api_key|secret/i;
+export { SECRET_KEYS } from './secrets.ts';
 /** Settings as the browser sees them: secrets replaced by a flag. */
 export const redact = (s: Record<string, unknown>) => Object.fromEntries(Object.entries(s).map(([k, v]) => (SECRET_KEYS.test(k) && v ? [k, { set: true }] : [k, v])));
 
@@ -335,7 +336,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     } catch (err) {
       return reply.code(400).send({ error: `Couldn’t connect to ${req.body.name}: ${(err as Error).message.replace(/X-Plex-Token=[^&\s]+/g, '').slice(0, 160)}` });
     }
-    const { rows: [saved] } = await db.query(`insert into media_server (kind, name, settings) values ($1, $2, $3) returning id, kind, name`, [row.kind, row.name, settings]);
+    const { rows: [saved] } = await db.query(`insert into media_server (kind, name, settings) values ($1, $2, $3) returning id, kind, name`, [row.kind, row.name, sealFields(settings)]);
     await enqueue(db, 'media-sync', {}, { dedupeKey: 'media-sync' });
     return reply.code(201).send(saved);
   });

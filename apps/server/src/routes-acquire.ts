@@ -10,6 +10,7 @@ import { enqueue, getSetting, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
+import { sealFields } from './secrets.ts';
 
 type Fetch = typeof fetch;
 export type MetadataKeys = { tmdb?: string; tvdb?: string; omdb?: string };
@@ -64,8 +65,8 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     }
     if (!result.ok) return reply.code(400).send({ error: result.error });
     const { rows: [row] } = table === 'indexer'
-      ? await db.query(`insert into indexer (name, implementation, settings, enabled, priority) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), r.settings, r.enabled, req.body.priority ?? 25])
-      : await db.query(`insert into download_client (name, implementation, settings, enabled, category) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), r.settings, r.enabled, req.body.category ?? 'muse']);
+      ? await db.query(`insert into indexer (name, implementation, settings, enabled, priority) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), r.enabled, req.body.priority ?? 25])
+      : await db.query(`insert into download_client (name, implementation, settings, enabled, category) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), r.enabled, req.body.category ?? 'muse']);
     return reply.code(201).send({ id: row.id, ...result });
   });
 
@@ -85,7 +86,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       table === 'indexer'
         ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), options = options || $6, failures = 0, disabled_until = null where id = $1`
         : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category), options = options || $6 where id = $1`,
-      [cur.id, next.name, next.settings, next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null, req.body.options ?? {}],
+      [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null, req.body.options ?? {}],
     );
     return { ok: true };
   });
@@ -124,7 +125,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     for (const i of list) {
       const exists = await db.query(`select 1 from indexer where settings->>'url' = $1`, [i.url]);
       if (exists.rowCount) continue;
-      await db.query(`insert into indexer (name, implementation, settings) values ($1, $2, $3)`, [i.name, i.kind, { url: i.url, apiKey: i.apiKey }]);
+      await db.query(`insert into indexer (name, implementation, settings) values ($1, $2, $3)`, [i.name, i.kind, sealFields({ url: i.url, apiKey: i.apiKey })]);
       added++;
     }
     return { added, total: list.length };

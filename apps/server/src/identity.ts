@@ -3,7 +3,7 @@ import { HttpError, plexDeviceKey, plexJwtToken, plexPing, plexRegisterJwk, type
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { enqueue, getSetting, setSetting } from './jobs.ts';
-import { isSealed, seal, unseal } from './secrets.ts';
+import { isSealed, seal, sealFields, unseal } from './secrets.ts';
 
 const DAY = 86_400_000;
 
@@ -46,6 +46,14 @@ export async function sealStoredTokens(db: pg.Pool) {
   if (acct && !isSealed(acct)) await setAccountToken(db, acct);
   for (const r of (await db.query<{ user_id: string; provider: string; token: string }>(`select user_id, provider, token from identity where token is not null and token not like 'v1:%'`)).rows) {
     await db.query(`update identity set token = $3 where user_id = $1 and provider = $2`, [r.user_id, r.provider, seal(r.token)]);
+  }
+  // Keys and passwords in integration settings. Read as text: the jsonb reader would hand back plain values.
+  for (const [table, col] of [['media_server', 'settings'], ['indexer', 'settings'], ['download_client', 'settings'], ['notification_channel', 'config']]) {
+    for (const r of (await db.query<{ id: string; raw: string }>(`select id, ${col}::text as raw from ${table}`)).rows) {
+      const cur = JSON.parse(r.raw);
+      const next = sealFields(cur);
+      if (JSON.stringify(next) !== JSON.stringify(cur)) await db.query(`update ${table} set ${col} = $2 where id = $1`, [r.id, next]);
+    }
   }
 }
 

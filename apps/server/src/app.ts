@@ -17,11 +17,14 @@ import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
+import { openFields } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
 pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
+// Secrets inside settings are stored sealed and read back plain.
+pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v)));
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string }) {

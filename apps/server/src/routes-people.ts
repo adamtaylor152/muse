@@ -12,6 +12,7 @@ import { notifyHook, recycle } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { userPlexToken } from './identity.ts';
+import { sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
 import { attentionActions } from './routes-core.ts';
 import { redact } from './routes-mediaserver.ts';
@@ -287,7 +288,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     const t = await testChannel(req.body.config, { fetch: f });
     if (!t.ok) return reply.code(400).send({ error: t.error });
     const { rows: [r] } = await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, $2, $3, $4, $5) returning id`,
-      [req.body.name, req.body.config.type, req.body.config, req.body.eventTypes, req.body.personal ? req.user?.id ?? null : null]);
+      [req.body.name, req.body.config.type, sealFields(req.body.config), req.body.eventTypes, req.body.personal ? req.user?.id ?? null : null]);
     return reply.code(201).send(r);
   });
   app.delete<{ Params: { id: string } }>('/api/notifications/:id', { schema: { params: uuidParam } }, async (req, reply) => {
@@ -307,7 +308,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
   app.post<{ Body: { subscription: { endpoint: string; keys: { p256dh: string; auth: string } } } }>('/api/push/subscribe', async (req, reply) => {
     const keys = await vapid(db);
     await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, 'webpush', $2, $3, $4)`,
-      ['This browser', { type: 'webpush', subscription: req.body.subscription, vapid: { ...keys, subject: 'mailto:admin@localhost' } }, ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])], req.user?.id ?? null]);
+      ['This browser', sealFields({ type: 'webpush', subscription: req.body.subscription, vapid: { ...keys, subject: 'mailto:admin@localhost' } }), ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])], req.user?.id ?? null]);
     return reply.code(201).send({ ok: true });
   });
 

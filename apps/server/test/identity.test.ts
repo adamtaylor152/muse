@@ -5,6 +5,7 @@ import type pg from 'pg';
 import { accountToken, refreshPlexTokens, savePlexToken, sealStoredTokens, userPlexToken } from '../src/identity.ts';
 import { getSetting, setSetting } from '../src/jobs.ts';
 import { seal, unseal } from '../src/secrets.ts';
+import '../src/app.ts'; // registers the jsonb reader that opens sealed settings
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -93,4 +94,16 @@ test('identity follows plex_id; tokens are sealed, upgraded to Plex JWTs, renewe
   await refreshPlexTokens(db, f);
   assert.deepEqual(calls, ['/api/v2/auth/jwk', '/api/v2/ping']);
   assert.deepEqual(await row(), { token_kind: 'legacy', jwt_failed: true, fallback: false });
+});
+
+test('keys in integration settings are sealed at rest and read back plain', { skip }, async () => {
+  const id = (await db.query(`insert into indexer (name, implementation, settings) values ('Old', 'torznab', '{"url":"http://i","apiKey":"idx-key"}') returning id`)).rows[0].id;
+  await db.query(`insert into notification_channel (name, kind, config) values ('Mail', 'email', '{"type":"email","smtp":{"host":"h","password":"pw"}}')`);
+  await sealStoredTokens(db);
+  const raw = (await db.query(`select settings::text as s from indexer where id = $1`, [id])).rows[0].s;
+  assert.doesNotMatch(raw, /idx-key/);
+  assert.match(raw, /"url": "http:\/\/i"/, 'only secret fields change');
+  assert.deepEqual((await db.query(`select settings from indexer where id = $1`, [id])).rows[0].settings, { url: 'http://i', apiKey: 'idx-key' });
+  assert.doesNotMatch((await db.query(`select config::text as c from notification_channel`)).rows[0].c, /"pw"/, 'nested passwords too');
+  assert.equal((await db.query(`select config from notification_channel`)).rows[0].config.smtp.password, 'pw');
 });

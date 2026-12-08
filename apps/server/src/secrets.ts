@@ -1,4 +1,4 @@
-// Encrypting what MUSE stores for people (Plex tokens), so a database copy or backup alone doesn't give them away.
+// Encrypting what MUSE stores for people (Plex tokens, and the keys and passwords in integration settings), so a database copy or backup alone doesn't give them away.
 // The key lives outside the database: MUSE_SECRET_KEY, or a key file MUSE makes on first use.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -41,3 +41,16 @@ export function unseal(value: string) {
 }
 
 export const isSealed = (value: string) => value.startsWith(PREFIX);
+
+// Keys and passwords inside integration settings (media servers, indexers, download clients, notification channels).
+export const SECRET_KEYS = /token|password|apikey|api_key|secret/i;
+const walk = (v: unknown, f: (s: string) => string, under = false): unknown =>
+  typeof v === 'string' ? (under ? f(v) : v)
+  : Array.isArray(v) ? v.map((x) => walk(x, f, under))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, f, under || SECRET_KEYS.test(k))]))
+  : v;
+
+/** Seal every secret field (any depth) before saving settings. Already-sealed values stay as they are. */
+export const sealFields = <T>(settings: T): T => walk(settings, (s) => (s && !isSealed(s) ? seal(s) : s)) as T;
+/** The reverse; run on every jsonb value read (app.ts), so code using settings sees plain values. */
+export const openFields = (v: unknown) => walk(v, (s) => (isSealed(s) ? unseal(s) : s));
