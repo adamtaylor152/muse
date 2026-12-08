@@ -3,7 +3,7 @@ import { localDay } from './ui.tsx';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { absolute, ago, api, bytes, useApi } from './api.ts';
-import { useMe } from './auth.tsx';
+import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { Identify } from './work.tsx';
 import { tmdbImg } from './data.ts';
@@ -114,6 +114,7 @@ function LibraryHealth() {
   return (
     <section className="health" aria-labelledby="health-title">
       <h2 id="health-title">Library health</h2>
+      <DuplicateCopies />
       {!total ? <p className="muted">Every title is identified and every file is matched.</p> : (
         <div className="health-grid">
           {data.unidentified.length > 0 && (
@@ -174,6 +175,56 @@ function LibraryHealth() {
         </div>
       )}
     </section>
+  );
+}
+
+type Copy = { path: string; size: number; quality: string; servers: string[]; inLibrary: boolean };
+type DuplicateGroup = { id: string; workId: string; title: string; year: number | null; label: string; keep: Copy; remove: (Copy & { why: string })[] };
+
+const copyLine = (c: Copy) => [c.quality, bytes(c.size), c.servers.length ? `in ${c.servers.join(', ')}` : '', c.inLibrary ? '' : 'not imported by MUSE'].filter(Boolean).join(' · ');
+
+/** Cleanup: the same movie or episode more than once. The best copy stays; the rest go to the recycle folder. */
+function DuplicateCopies() {
+  const { data, reload } = useApi<{ groups: DuplicateGroup[]; freeableBytes: number }>('/library/duplicates', ['activity']);
+  const admin = canDo(useMe(), 'admin');
+  const [busy, setBusy] = useState(false);
+  if (!data?.groups.length) return null;
+  const extras = data.groups.reduce((n, g) => n + g.remove.length, 0);
+  const clean = async (paths?: string[]) => {
+    setBusy(true);
+    try {
+      const r = await api<{ removed: number; freedBytes: number }>('/library/duplicates/clean', { json: paths ? { paths } : {} });
+      toast(`Moved ${r.removed} ${r.removed === 1 ? 'copy' : 'copies'} to the recycle folder, freeing ${bytes(r.freedBytes)}. You can undo this from Activity.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  };
+  return (
+    <div className="panel dupes">
+      <div className="dupes-head">
+        <div>
+          <h3>Duplicate copies ({extras})</h3>
+          <p className="muted">{data.groups.length} {data.groups.length === 1 ? 'title or episode has' : 'titles and episodes have'} more than one copy, on disk or in Plex and Jellyfin. MUSE keeps the best one by each title’s quality target and moves the others to the recycle folder, so you can undo it.</p>
+        </div>
+        {admin && <button className="pill pill-white" disabled={busy} onClick={() => clean()}>Clean up all · free {bytes(data.freeableBytes)}</button>}
+      </div>
+      {data.groups.map((g) => (
+        <div key={g.id} className="health-item">
+          <Link to="/work/$id" params={{ id: g.workId }} className="row-title">{g.title}{g.year ? ` (${g.year})` : ''}{g.label ? ` · ${g.label}` : ''}</Link>
+          <div className="dupe-copy" title={g.keep.path}><span className="keep-tag">Keep</span><span>{g.keep.path.split('/').pop()}</span><small className="muted">{copyLine(g.keep)}</small></div>
+          {g.remove.map((c) => (
+            <div key={c.path} className="dupe-copy" title={c.path}>
+              <span className="remove-tag">Remove</span><span className="muted">{c.path.split('/').pop()}</span>
+              <small className="muted">{copyLine(c)}. {c.why}</small>
+            </div>
+          ))}
+          {admin && <button className="link-btn" disabled={busy} onClick={() => clean(g.remove.map((c) => c.path))}>Remove {g.remove.length === 1 ? 'this copy' : `these ${g.remove.length} copies`}</button>}
+        </div>
+      ))}
+    </div>
   );
 }
 

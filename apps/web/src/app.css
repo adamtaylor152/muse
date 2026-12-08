@@ -555,6 +555,14 @@ a.row-title:hover { text-decoration: underline; }
 .health-item { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--hairline); }
 .group-lists { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
 .dup-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.dupes-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.dupes-head p { max-width: 65ch; margin: 6px 0 0; }
+.dupe-copy { display: grid; grid-template-columns: 64px 1fr; column-gap: 8px; align-items: baseline; font-size: 14px; overflow-wrap: anywhere; }
+.dupe-copy small { grid-column: 2; }
+.dupes .health-item > .link-btn { justify-self: start; }
+.keep-tag, .remove-tag { justify-self: start; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 6px; }
+.keep-tag { background: color-mix(in srgb, var(--ok, #3ecf8e) 22%, transparent); }
+.remove-tag { background: var(--hairline); }
 .identify { display: grid; gap: 8px; }
 .file-pick { position: relative; overflow: hidden; cursor: pointer; }
 .file-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
