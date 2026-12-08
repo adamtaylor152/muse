@@ -1,7 +1,43 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "server", "runtimeExecutable": "pnpm", "runtimeArgs": ["--filter", "@muse/server", "dev"], "port": 4000 },
-    { "name": "web", "runtimeExecutable": "pnpm", "runtimeArgs": ["--filter", "@muse/web", "dev"], "port": 5173 }
+    {
+      "name": "server",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "--filter",
+        "@muse/server",
+        "dev"
+      ],
+      "port": 4000
+    },
+    {
+      "name": "web",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "--filter",
+        "@muse/web",
+        "dev"
+      ],
+      "port": 5173
+    },
+    {
+      "name": "demo-server",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "set -a; . ./.env; set +a; DATABASE_URL=\"${DATABASE_URL%/*}/muse_demo\" PORT=4100 MUSE_WORKER=off exec node apps/server/src/main.ts"
+      ],
+      "port": 4100
+    },
+    {
+      "name": "demo-web",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "MUSE_API=http://127.0.0.1:4100 exec pnpm --filter @muse/web exec vite --port 5174 --strictPort --bypass-lock"
+      ],
+      "port": 5174
+    }
   ]
 }

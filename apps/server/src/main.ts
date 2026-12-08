@@ -37,7 +37,9 @@ const app = buildApp({ db, tmdb });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = (d, paths) => refreshMediaServers(d, paths);
-startWorker(db, coreHandlers(db, tmdb), [
+// MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
+const workerOn = process.env.MUSE_WORKER !== 'off';
+if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching
@@ -60,7 +62,7 @@ app.watchRoots = () => {
     unwatch = watchRoots(db, rows);
   });
 };
-app.watchRoots();
+if (workerOn) app.watchRoots();
 
 // The built web app (pnpm build), served from the same port so one process is all a deployment needs.
 const web = resolve(process.env.WEB_DIR ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));
