@@ -44,7 +44,9 @@ test('MusicBrainz serialises requests at least minIntervalMs apart, even when fi
   let inFlight = 0;
   let maxInFlight = 0;
   const s = stub(() => json({ id: RADIOHEAD, name: 'Radiohead' }));
+  const starts: number[] = []; // when each request starts, as the throttle spaces them: not after the delay, whose timer can run late
   const slow: Fetch = async (input, init) => {
+    starts.push(Date.now());
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
     await new Promise((r) => setTimeout(r, 5));
@@ -56,7 +58,7 @@ test('MusicBrainz serialises requests at least minIntervalMs apart, even when fi
   await Promise.all([mb.artist(RADIOHEAD), mb.artist(RADIOHEAD), mb.artist(RADIOHEAD)]);
   assert.equal(maxInFlight, 1);
   assert.equal(s.calls.length, 3);
-  const gaps = s.calls.slice(1).map((c, i) => c.at - s.calls[i]!.at);
+  const gaps = starts.slice(1).map((at, i) => at - starts[i]!);
   for (const gap of gaps) assert.ok(gap >= 35, `gap ${gap}ms should be about 40ms or more`);
   assert.ok(Date.now() - t0 >= 75);
 });
