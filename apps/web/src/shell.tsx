@@ -14,6 +14,32 @@ const TABS = [
   { path: '/requests', label: 'Requests' },
 ] as const;
 
+const SOURCES = [
+  ['TMDB', 'https://www.themoviedb.org', 'Films and TV: details, artwork, discovery and recommendations.', 'This product uses the TMDB API but is not endorsed or certified by TMDB.'],
+  ['TheTVDB', 'https://thetvdb.com', 'TV episode lists, orderings and changes.', 'Metadata provided by TheTVDB.'],
+  ['TVmaze', 'https://www.tvmaze.com', 'TV schedules and show updates.', 'CC BY-SA 4.0.'],
+  ['Wikidata', 'https://www.wikidata.org', 'Links between IMDb, TMDB, TheTVDB and MusicBrainz IDs, and merged records.', 'CC0.'],
+  ['MusicBrainz', 'https://musicbrainz.org', 'Artists, albums, editions and tracks.', 'Core data CC0.'],
+  ['Cover Art Archive', 'https://coverartarchive.org', 'Album covers.', 'Each image is under the licence its uploader chose.'],
+  ['AcoustID', 'https://acoustid.org', 'Recognising music files by their sound.', 'CC BY-SA 3.0.'],
+] as const;
+
+export function Credits() {
+  return (
+    <div className="page">
+      <h1 className="page-title">Credits</h1>
+      <p className="muted">MUSE builds on these sources. Thank you to everyone who keeps them going.</p>
+      <ul className="rows">
+        {SOURCES.map(([name, url, what, terms]) => (
+          <li key={name} className="row">
+            <div className="row-main"><a className="row-title" href={url} target="_blank" rel="noreferrer">{name}</a><small className="muted">{what} {terms}</small></div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function Shell() {
   const me = useMe();
   const admin = canDo(me, 'admin');
@@ -66,9 +92,9 @@ export function Shell() {
       </main>
       <footer className="footer">
         <p>
-          Metadata and artwork from <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer">TMDB</a>,{' '}
-          <a href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a> and{' '}
-          <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>. This product uses the TMDB API but is not endorsed or certified by TMDB.
+          Metadata provided by <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer">TMDB</a>,{' '}
+          <a href="https://thetvdb.com" target="_blank" rel="noreferrer">TheTVDB</a>, <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>,{' '}
+          <a href="https://musicbrainz.org" target="_blank" rel="noreferrer">MusicBrainz</a> and <Link to="/credits">others</Link>. This product uses the TMDB API but is not endorsed or certified by TMDB.
         </p>
         <nav aria-label="More">
           <Link to="/calendar">Calendar</Link>
@@ -76,6 +102,7 @@ export function Shell() {
           {admin && <Link to="/activity">Activity</Link>}
           {admin && <Link to="/attention">Needs attention</Link>}
           <Link to="/settings">Settings</Link>
+          <Link to="/credits">Credits</Link>
         </nav>
       </footer>
       <Spotlight open={open} onClose={() => setOpen(false)} />

@@ -8,7 +8,7 @@ import { Home, Library, Title } from './pages.tsx';
 import { Requests } from './requests.tsx';
 import { Settings } from './settings.tsx';
 import { WorkPage } from './work.tsx';
-import { Shell } from './shell.tsx';
+import { Credits, Shell } from './shell.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
 
@@ -28,6 +28,7 @@ const routeTree = root.addChildren([
   page('/downloads', Queue),
   page('/activity', Activity),
   page('/settings', Settings),
+  page('/credits', Credits),
 ]);
 
 // Hash history keeps deep links working under any subpath without server rewrites.
