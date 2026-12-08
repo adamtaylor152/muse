@@ -4,6 +4,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { savePlexToken } from '../src/identity.ts';
+import { syncPlexWatched } from '../src/watched.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -14,6 +15,9 @@ after(async () => { if (url) await drop(); });
 // plex.tv gives each account its own token for the server M1; the server records who marked what.
 const marks: string[] = [];
 let pmsDown = false;
+// What the kid's own Plex account says they've watched: rating key → lastViewedAt (seconds).
+const onPlex = new Map<string, number>();
+const reads: string[] = [];
 const fake = (async (input: string | URL, init?: RequestInit) => {
   const u = new URL(String(input));
   const token = new Headers(init?.headers).get('x-plex-token');
@@ -26,6 +30,14 @@ const fake = (async (input: string | URL, init?: RequestInit) => {
     assert.equal(u.searchParams.get('identifier'), 'com.plexapp.plugins.library');
     marks.push(`${token} ${u.pathname.slice(3)} ${u.searchParams.get('key')}`);
     return new Response(null, { status: 200 });
+  }
+  if (u.host === 'pms:32400' && u.pathname === '/library/sections') return Response.json({ MediaContainer: { Directory: [{ key: '1', type: 'movie', title: 'Films' }, { key: '2', type: 'show', title: 'TV' }, { key: '3', type: 'artist', title: 'Music' }] } });
+  const sec = /^\/library\/sections\/(\d)\/all$/.exec(u.pathname);
+  if (u.host === 'pms:32400' && sec) {
+    reads.push(`${token} ${sec[1]} type=${u.searchParams.get('type')} unwatched=${u.searchParams.get('unwatched')}`);
+    const movies = sec[1] === '1';
+    const list = [...onPlex].filter(([k]) => movies ? k === '10' : k !== '10').map(([k, at]) => ({ ratingKey: k, type: movies ? 'movie' : 'episode', title: k, viewCount: 1, lastViewedAt: at }));
+    return Response.json({ MediaContainer: { totalSize: list.length, size: list.length, Metadata: list } });
   }
   return new Response('not found', { status: 404 });
 }) as unknown as typeof fetch;
@@ -93,4 +105,35 @@ test('marking watched: MUSE shows it, Plex gets it with the person’s own token
   assert.equal((await mark(elsewhere.id, { watched: true })).statusCode, 404);
   assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${film.id}/watched`, payload: { watched: true } })).statusCode, 401);
   await app.close();
+});
+
+// Runs after the test above, on what it left: the film unmarked (a real play stays), episodes 1 and 3 marked, episode 2 not.
+test('what people mark on Plex comes into MUSE, as them; marks Plex dropped go; real plays stay', { skip }, async () => {
+  const { rows: [kid] } = await db.query(`select id from app_user where username = 'kid'`);
+  const eps = (await db.query(`select unit_id as id from media_item where type = 'episode' order by key`)).rows.map((r) => r.id as string);
+  onPlex.set('10', 1_700_000_000).set('211', 1_700_000_100).set('212', 1_700_000_200); // episode 3 (221) isn't watched on Plex any more
+  await syncPlexWatched(db, fake);
+  assert.deepEqual(reads.sort(), ['kid-on-m1 1 type=1 unwatched=0', 'kid-on-m1 2 type=4 unwatched=0'], 'their own token, watched only, films and episodes, no music');
+  const marked = (await db.query(`select item_key, extract(epoch from at)::int as at from play_event where session like 'manual:' || $1 || ':%' order by item_key`, [kid.id])).rows;
+  assert.deepEqual(marked.map((m) => m.item_key), ['211', '212'], 'episode 1 stays marked, episode 2 came in, episode 3 went; the film has a real play so needs no mark');
+  assert.equal(marked[1].at, 1_700_000_200, 'at the time Plex has');
+  assert.equal((await db.query(`select count(*)::int as n from play_event where item_key = '10' and session not like 'manual:%'`)).rows[0].n, 1, 'the real play stays');
+  const rings = (await db.query(`select unit_id from play_history where account = '501' and complete and unit_id is not null`)).rows.map((r) => eps.indexOf(r.unit_id)).sort();
+  assert.deepEqual(rings, [0, 1]);
+
+  // Nothing new: nothing changes. Not watched on Plex at all: their marks go, their real plays don't.
+  await syncPlexWatched(db, fake);
+  assert.equal((await db.query(`select count(*)::int as n from play_event where session like 'manual:' || $1 || ':%'`, [kid.id])).rows[0].n, 2);
+  onPlex.clear();
+  await syncPlexWatched(db, fake);
+  assert.equal((await db.query(`select count(*)::int as n from play_event where session like 'manual:' || $1 || ':%'`, [kid.id])).rows[0].n, 0);
+  assert.equal((await db.query(`select count(*)::int as n from play_history where account = '501' and complete`)).rows[0].n, 1);
+
+  // A second server that answers with an error: the healthy one is still read, and the person gets a warning.
+  await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Cabin', '{"url":"http://cabin:32400","token":"owner","machineId":"M1"}')`);
+  onPlex.set('212', 1_700_000_300);
+  await syncPlexWatched(db, fake);
+  assert.equal((await db.query(`select count(*)::int as n from play_event where session = 'manual:' || $1 || ':212'`, [kid.id])).rows[0].n, 1);
+  const { rows: [warn] } = await db.query(`select title from attention where dedupe_key = 'plex-watched:' || $1`, [kid.id]);
+  assert.equal(warn?.title, 'Can’t read what kid watched on Cabin');
 });
