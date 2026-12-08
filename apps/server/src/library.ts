@@ -15,7 +15,7 @@ export type LibraryEntry = {
   year: number | null;
   monitored: boolean;
   addedAt: string;
-  status: 'wanted' | 'available';
+  status: 'wanted' | 'available' | 'skipped'; // skipped: in the library, nothing on disk, and not downloading
   overview: string | null;
   posterPath: string | null;
   backdropPath: string | null;
@@ -83,7 +83,7 @@ const toEntry = (r: Row): LibraryEntry => ({
   monitored: r.monitored,
   addedAt: r.added_at.toISOString(),
   // A series is available once every aired, monitored episode has a file.
-  status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : 'wanted',
+  status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : r.monitored ? 'wanted' : 'skipped',
   overview: r.overview,
   posterPath: r.poster_path,
   backdropPath: r.backdrop_path,
@@ -101,7 +101,7 @@ export async function listLibrary(db: Db): Promise<LibraryEntry[]> {
 }
 
 export type LibraryQuery = {
-  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted'; decade?: number; monitored?: boolean;
+  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; monitored?: boolean;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
 };
 
@@ -126,12 +126,12 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
   // then load artwork and overviews for just the page.
   const { rows: ids } = await db.query<{ id: string; n: number }>(
     `select id, count(*) over ()::int as n from (
-       select w.id, w.title, w.year, w.added_at, coalesce(fs.size, 0) as size, coalesce(fs.files, 0) as files, ep.total, ep.have
+       select w.id, w.title, w.year, w.added_at, w.monitored, coalesce(fs.size, 0) as size, coalesce(fs.files, 0) as files, ep.total, ep.have
        from work w
        left join (${ALL_FILES}) fs on fs.work_id = w.id
        left join (${ALL_EPISODES}) ep on ep.work_id = w.id
        where ${where.join(' and ')}
-     ) x ${q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE}`}` : ''}
+     ) x ${q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE} and ${q.status === 'wanted' ? '' : 'not '}monitored`}` : ''}
      order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit} offset ${offset}`,
     args,
   );
@@ -197,7 +197,7 @@ export async function libraryIndex(db: Db) {
   );
   return rows.map((r) => ({
     id: r.id, type: TYPE[r.kind] ?? 'movie', kind: r.kind, tmdbId: r.tmdb_id ? Number(r.tmdb_id) : null, title: r.title, year: r.year, monitored: r.monitored,
-    addedAt: r.added_at.toISOString(), posterPath: r.poster_path, status: r.available ? ('available' as const) : ('wanted' as const),
+    addedAt: r.added_at.toISOString(), posterPath: r.poster_path, status: r.available ? ('available' as const) : r.monitored ? ('wanted' as const) : ('skipped' as const),
   }));
 }
 

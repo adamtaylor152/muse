@@ -77,7 +77,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/library/index` | Compact index of the whole library, for big libraries. |
 | POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles are in the library. |
 | GET | `/api/library/search` | `?q&limit`: search the library. |
-| GET | `/api/library/page` | One page of the library with filters and sorting. |
+| GET | `/api/library/page` | One page of the library with filters and sorting. `status`: `available` (on disk), `wanted` (missing, downloading) or `skipped` (missing, not downloading); each entry carries the same `status`. |
 | GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. |
@@ -165,13 +165,13 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
-| GET, POST | `/api/media-servers` | List; add `{ kind: plex/jellyfin/emby, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
+| GET, POST | `/api/media-servers` | List, each with `unmatched: { movie, show }` (its titles not in the library yet); add `{ kind: plex/jellyfin/emby, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
 | GET | `/api/media-servers/:id/folders` | `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
 | GET | `/api/media-servers/:id/unmatched` | `?ignored=1` for ignored ones. Movies and shows on the server that aren't matched to the library (up to 500). |
 | POST | `/api/media-servers/:id/items/:key` | `{ workId }` matches a server title to a library title by hand (a show's episodes follow by season and episode number); `{ ignore: true }` hides it; `{}` undoes either. Survives syncs. |
 | PUT | `/api/media-servers/:id/folders` | `[{ from, to }]`: folder mappings, MUSE path → server path. Scans of new files use them. |
 | DELETE | `/api/media-servers/:id` | Remove. |
-| POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows and Plex episodes) and what's been watched. |
+| POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows and Plex episodes) and what's been watched. `importMissing` also adds the titles not in the library yet, as not wanted (nothing downloads for them); it's queued separately, so a plain sync already waiting doesn't swallow it. |
 | POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
 

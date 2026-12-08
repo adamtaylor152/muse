@@ -14,9 +14,14 @@ export interface PlexClientOptions {
 export const PLEX_TYPE = { movie: 1, show: 2, season: 3, episode: 4, artist: 8, album: 9, track: 10 } as const;
 export type PlexType = keyof typeof PLEX_TYPE;
 
+let defaultClientId: string | undefined;
+/** The installation's client ID, sent on every call that doesn't name one: plex.tv refuses some (resources) without it. */
+export const setPlexClientId = (id: string) => { defaultClientId = id; };
+
 function plexHeaders(o: { clientId?: string; product?: string; token?: string }): Record<string, string> {
   const h: Record<string, string> = { accept: 'application/json' };
-  if (o.clientId) h['X-Plex-Client-Identifier'] = o.clientId;
+  const clientId = o.clientId ?? defaultClientId;
+  if (clientId) h['X-Plex-Client-Identifier'] = clientId;
   if (o.product) h['X-Plex-Product'] = o.product;
   if (o.token) h['X-Plex-Token'] = o.token;
   return h;

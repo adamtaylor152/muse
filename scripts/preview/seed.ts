@@ -4,6 +4,7 @@
 // Builds a throwaway database, muse_preview, and a .preview folder. Your own database (muse) is not touched.
 // Usage: node --env-file=.env scripts/preview/seed.ts   then start the "preview-*" launch configs.
 // The owner account uses MUSE_DEV_USERNAME / MUSE_DEV_PASSWORD from .env.
+import { filmFile, PLEX_FILMS } from './plex-films.ts';
 import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
@@ -221,8 +222,16 @@ for (const [tmdbId, minutes] of Object.entries(MOVIE_MINUTES)) {
      join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.value = $1 group by w.id`, [tmdbId]);
   if (m) movies.push({ key: `m${tmdbId}`, title: m.title, minutes, workId: m.id, since: m.since, until: WATCHED_UNTIL[Number(tmdbId)] });
 }
-const OTHER = ['Arrival', 'Paddington 2', 'The Grand Budapest Hotel', 'Spirited Away', 'Mad Max: Fury Road', 'Knives Out', 'Everything Everywhere All at Once', 'Interstellar']
-  .map((title, i) => ({ key: `o${i}`, title, minutes: 100 + ((i * 17) % 60), since: 400 }));
+const OTHER = PLEX_FILMS.map(([key, title], i) => ({ key, title, minutes: 100 + ((i * 17) % 60), since: 400 }));
+// Plex's copy of them, not matched to the library yet, so MUSE offers to add them (Settings, Home's note).
+await db.query(
+  `insert into media_item (server_id, key, section_key, type, title, year, duration_ms, guids, files, match)
+   select $1, x.key, '1', 'movie', x.title, x.year, 7200000, jsonb_build_array(jsonb_build_object('provider', 'tmdb', 'namespace', 'movie', 'value', x.tmdb::text)), array[x.file], 'unmatched'
+   from jsonb_to_recordset($2::jsonb) as x(key text, title text, year int, tmdb int, file text)`,
+  [plex!.id, JSON.stringify(PLEX_FILMS.map(([key, title, year, tmdb]) => ({ key, title, year, tmdb, file: filmFile(title, year) })))]);
+await raise(db, { kind: 'media-server-unmatched', tone: 'info', title: `${PLEX_FILMS.length} titles on Living Room Plex aren’t matched to the library`,
+  detail: 'Add them to the library (as not wanted, so nothing downloads), match them by hand in Settings → Plex and Jellyfin → Unmatched, or fix the match in Plex and sync again.',
+  actions: [{ label: 'Add them to the library', action: 'media-import' }, { label: 'Sync again', action: 'media-sync' }, { label: 'Ignore', action: 'dismiss' }], dedupeKey: `ms-unmatched:${plex!.id}` });
 // Episodes with a file, in order, per show; each person works through them.
 const { rows: eps } = await db.query<{ work_id: string; show: string; unit_id: string; title: string | null; s: number; e: number; minutes: number | null; since: number }>(
   `select w.id as work_id, w.title as show, u.id as unit_id, u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e,

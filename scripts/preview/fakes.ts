@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, ftruncateSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
+import { filmFile, PLEX_FILMS } from './plex-films.ts';
 
 const ROOT = resolve(import.meta.dirname, '../../.preview');
 const DOWNLOADS = join(ROOT, 'downloads');
@@ -187,6 +188,10 @@ async function qbt(path: string, req: IncomingMessage, body: Buffer, res: Server
 const json = (res: ServerResponse, v: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(v));
 
 mkdirSync(DOWNLOADS, { recursive: true });
+const plexFilm = ([key, title, year, tmdb]: (typeof PLEX_FILMS)[number]) => ({
+  ratingKey: key, type: 'movie', title, year, duration: 7_200_000, Guid: [{ id: `tmdb://${tmdb}` }], Media: [{ Part: [{ file: filmFile(title, year) }] }],
+});
+
 createServer(async (req, res) => {
   const chunks: Buffer[] = [];
   for await (const c of req) chunks.push(c as Buffer);
@@ -203,7 +208,12 @@ createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/nzb/')) return res.writeHead(200, { 'content-type': 'application/x-nzb' }).end('<?xml version="1.0"?><nzb/>');
     if (url.pathname === '/sab/api') return json(res, sab(qs));
-    // A Plex server with nothing playing and no libraries: the seeded plays belong to it (the preview's history is made up).
+    // A Plex server with nothing playing and one small Movies library of films MUSE doesn't have (the seeded plays belong to it; the history is made up).
+    if (url.pathname === '/plex/library/sections') return json(res, { MediaContainer: { Directory: [{ key: '1', title: 'Movies', type: 'movie', updatedAt: 1, Location: [{ path: '/plex/movies' }] }] } });
+    if (url.pathname === '/plex/library/sections/1/all') {
+      const list = Number(req.headers['x-plex-container-start'] ?? qs.get('X-Plex-Container-Start') ?? 0) ? [] : PLEX_FILMS.map(plexFilm);
+      return json(res, { MediaContainer: { totalSize: PLEX_FILMS.length, size: list.length, Metadata: list } });
+    }
     if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
     if (url.pathname.startsWith('/qbt/api/v2/')) return await qbt(url.pathname.slice('/qbt/api/v2/'.length), req, Buffer.concat(chunks), res);
     res.writeHead(404).end();

@@ -15,7 +15,7 @@ import { getSetting, setSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { queueRefresh } from './routes-mediaserver.ts';
 import { startActivity } from './plays.ts';
-import { sealStoredTokens } from './identity.ts';
+import { plexClientId, sealStoredTokens } from './identity.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -30,6 +30,7 @@ try {
 }
 
 await sealStoredTokens(db); // tokens saved before encryption
+await plexClientId(db); // plex.tv wants it on every call: this makes it the default
 await loadAttributePack(db);
 
 // Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
