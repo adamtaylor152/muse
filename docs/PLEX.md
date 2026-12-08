@@ -1,0 +1,65 @@
+# Plex integration and analytics: plan
+
+Research done 2026-12-08. Full reports:
+- [research/tautulli.md](research/tautulli.md): how Tautulli records plays, its schema, its stats, and what to avoid.
+- [research/plex-api-and-seerr.md](research/plex-api-and-seerr.md): plex.tv sign-in, servers, Seerr's user model, library sync, partial scans, sources of play history.
+- [research/analytics.md](research/analytics.md): stats worth showing, chart choices, page layout, Postgres performance, chart libraries.
+
+## What already exists
+
+- plex.tv PIN sign-in, server list, friends list: `packages/mediaserver/src/plex.ts`.
+- Plex sign-in limited to the owner and people they share with; the first user becomes admin: `apps/server/src/auth.ts:151`.
+- Library sync every 6 hours, matched to our titles by guid: `syncMediaServers` in `apps/server/src/routes-mediaserver.ts`.
+- Partial scan after every import: `refreshHook` → `refreshMediaServers` → `refreshPath` (`apps/server/src/acquire.ts:724`, `folder-import.ts:129`).
+- Webhook: `library.new` queues a sync; `media.scrobble` adds 1 to `work.metadata.watch`.
+- Already in `PlexServer` but nothing calls them: `sessions()`, `allEpisodes()`, `watchState()`, `users()`.
+
+## Gaps
+
+- No invites; no way to link a Plex account to an existing local user.
+- Play counts are one number per title (`work.metadata.watch`), with no per-user history.
+- Unmatched Plex items are only counted, never stored. Episodes are never synced.
+- No path mapping, so the partial scan only works when Plex sees the same folder paths we do.
+- No charts or chart library in the web app.
+
+## Plan
+
+### 1. Users and invites (Seerr-style)
+- Invites: a single-use invite link or email. Someone without a Plex account gets a local account with a password.
+- An identity table: user, provider, Plex id/uuid, encrypted token, token kind, expiry. A signed-in user can link their Plex account later. A Plex account already linked to someone else is refused.
+- Import Plex friends and Home users with their avatars, including managed Home users with no email (Seerr drops them). Serve avatars through our own cache.
+- Optional: Plex's newer JWT device sign-in (7-day tokens that refresh themselves), with a daily `/api/v2/ping` keep-alive for legacy tokens.
+
+### 2. Servers and new-download scans
+- Store every connection from `/api/v2/resources`, test them in parallel against `/identity`, and fall back to the next one when one fails (local plex.direct HTTPS, then local, then remote, then relay). Allow a manual URL override.
+- **Path mappings** (MUSE path → Plex path), suggested from files we already know about. Match the mapped path to a library location by longest prefix.
+- Combine and slightly delay `refresh?path=` calls per server. If no library location matches, refresh the whole section.
+
+### 3. Copy of each Plex library
+- A `plex_item` table per server: rating key, type, parent, guids → tmdb/tvdb/imdb, `match_status`. Unmatched rows are kept so they can be matched by hand.
+- Sync episodes.
+- A nightly full pass (skip sections whose `updatedAt` hasn't changed), `addedAt`/`updatedAt` checks every few minutes, and live `timeline` events from the websocket.
+
+### 4. Play history
+- Listen to `/:/websockets/notifications` (`playing`, `timeline`, `activity`). Poll `/status/sessions` every 30–60 s as a backup, and on reconnect.
+- Store each state change (state, position, time, transcode details), keyed on **our** title/episode IDs, with `server_id` and user. Work out plays from these at query time with window functions, so changing the merge rules or the watched threshold (default 90%, or the credits marker) needs no rewrite.
+- Close sessions with the last time and position we saw, not the reconnect time.
+- **Day-one import** of `/status/sessions/history/all`, mapping `accountID` through `/accounts`, marked `source = 'plex_history'` with durations as estimates.
+- Watcher profile icons on every title. Replace `work.metadata.watch` in the cleanup rules with real history.
+- Webhooks stay optional (they need Plex Pass) and are deduplicated against the live feed.
+
+### 5. Analytics page
+- **Start a nightly library snapshot early.** Library growth history can't be rebuilt after files are deleted.
+- Daily totals updated as each play ends. Heavy stats (streaks, binges, how similar users' tastes are, Rewind) run nightly. Bucket by day and hour in each viewer's timezone.
+- **Stats only we can show**, because we hold requests, downloads, files and plays:
+  - a disk usage chart coloured by when each item was last watched, with "reclaim N GB"
+  - lists of never-watched and stale titles that go straight to a cleanup rule
+  - download-to-first-watch time
+  - titles requested but never watched by the person who asked
+  - a request → download → watch flow chart
+- **Then:** hours watched over time with comparison to the previous period, watching by hour × weekday, a calendar with streaks, a poster wall of top titles with watcher icons, per-user profiles, playback health (transcodes, devices, peak streams), and a Rewind story mode.
+- **Privacy:** admins see everything; users see their own history plus server totals. Showing your history to others is opt-in. Breakdowns covering fewer than 3 people are hidden.
+
+## Open decisions
+- Chart library. The conventions say no new dependencies. Recommendation: visx (~49 kB) for the core charts, with ECharts loaded only on the pages that need the disk usage and flow charts.
+- Whether viewing history is visible to other users by default.
