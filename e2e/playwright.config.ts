@@ -15,6 +15,6 @@ export default defineConfig({
   use: { baseURL: 'http://127.0.0.1:4100', trace: 'retain-on-failure' },
   webServer: [
     { command: 'node e2e/mocks.ts', cwd: '..', port: 4200, reuseExistingServer: false },
-    { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '' }, reuseExistingServer: false },
+    { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '', MUSE_AGGREGATOR_URL: 'off' }, reuseExistingServer: false },
   ],
 });
