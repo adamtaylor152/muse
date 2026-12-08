@@ -54,8 +54,8 @@ const radarrPath = join(dir, 'radarr.db');
 if (existsSync(radarrPath)) {
   const sq = new DatabaseSync(radarrPath, { readOnly: true });
   const { plan, labels } = common(sq, 'radarr');
-  const files = new Map<number, { RelativePath: string; Size: number; SceneName: string | null; ReleaseGroup: string | null }>();
-  for (const f of sq.prepare(`select Id, RelativePath, Size, SceneName, ReleaseGroup from MovieFiles`).all() as ({ Id: number; RelativePath: string; Size: number; SceneName: string | null; ReleaseGroup: string | null })[]) files.set(f.Id, f);
+  const files = new Map<number, { RelativePath: string; Size: number; SceneName: string | null; ReleaseGroup: string | null; DateAdded: string | null }>();
+  for (const f of sq.prepare(`select Id, RelativePath, Size, SceneName, ReleaseGroup, DateAdded from MovieFiles`).all() as ({ Id: number; RelativePath: string; Size: number; SceneName: string | null; ReleaseGroup: string | null; DateAdded: string | null })[]) files.set(f.Id, f);
   const movies = sq.prepare(`select m.Path, m.Monitored, m.Added, m.Tags, m.MovieFileId, mm.TmdbId, mm.ImdbId, mm.Title, mm.Year, mm.Images, mm.Overview, mm.Genres
     from Movies m join MovieMetadata mm on mm.Id = m.MovieMetadataId`).all() as Record<string, unknown>[];
   plan.works = movies.map((m): PlanWork => {
@@ -68,7 +68,7 @@ if (existsSync(radarrPath)) {
         ...(m.TmdbId ? [{ provider: 'tmdb', namespace: 'movie', value: String(m.TmdbId) }] : []),
         ...(m.ImdbId ? [{ provider: 'imdb', namespace: 'movie', value: String(m.ImdbId) }] : []),
       ],
-      files: f ? [{ path: `${path}/${f.RelativePath}`, size: f.Size, sceneName: f.SceneName ?? undefined, releaseGroup: f.ReleaseGroup ?? undefined }] : [],
+      files: f ? [{ path: `${path}/${f.RelativePath}`, size: f.Size, sceneName: f.SceneName ?? undefined, releaseGroup: f.ReleaseGroup ?? undefined, addedAt: iso(f.DateAdded) }] : [],
       tags: tagsOf(m.Tags, labels),
     };
   });
@@ -83,12 +83,12 @@ const sonarrPath = join(dir, 'sonarr.db');
 if (existsSync(sonarrPath)) {
   const sq = new DatabaseSync(sonarrPath, { readOnly: true });
   const { plan, labels } = common(sq, 'sonarr');
-  const filesBySeries = new Map<number, { path: string; size: number; sceneName?: string; releaseGroup?: string }[]>();
+  const filesBySeries = new Map<number, { path: string; size: number; sceneName?: string; releaseGroup?: string; addedAt?: string }[]>();
   const seriesPath = new Map((sq.prepare(`select Id, Path from Series`).all() as { Id: number; Path: string }[]).map((s) => [s.Id, s.Path.replace(/\/+$/, '')]));
-  for (const f of sq.prepare(`select SeriesId, RelativePath, Size, SceneName, ReleaseGroup from EpisodeFiles`).iterate() as Iterable<Record<string, unknown>>) {
+  for (const f of sq.prepare(`select SeriesId, RelativePath, Size, SceneName, ReleaseGroup, DateAdded from EpisodeFiles`).iterate() as Iterable<Record<string, unknown>>) {
     const sid = Number(f.SeriesId);
     const list = filesBySeries.get(sid) ?? [];
-    list.push({ path: `${seriesPath.get(sid)}/${f.RelativePath}`, size: Number(f.Size), sceneName: (f.SceneName as string) || undefined, releaseGroup: (f.ReleaseGroup as string) || undefined });
+    list.push({ path: `${seriesPath.get(sid)}/${f.RelativePath}`, size: Number(f.Size), sceneName: (f.SceneName as string) || undefined, releaseGroup: (f.ReleaseGroup as string) || undefined, addedAt: iso(f.DateAdded) });
     filesBySeries.set(sid, list);
   }
   const series = sq.prepare(`select Id, Title, Year, TvdbId, TvMazeId, ImdbId, TmdbId, Monitored, Path, Added, Tags, Seasons, Images, Overview, Genres from Series`).all() as Record<string, unknown>[];

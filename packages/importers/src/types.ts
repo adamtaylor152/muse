@@ -12,7 +12,7 @@ export type PlanAlias = {
 };
 
 export type PlanUnit = { season: number; episode?: number; monitored: boolean; hasFile?: boolean };
-export type PlanFile = { path: string; size: number; quality?: string; releaseGroup?: string; sceneName?: string };
+export type PlanFile = { path: string; size: number; quality?: string; releaseGroup?: string; sceneName?: string; /** When the old app got the file; becomes file.imported_at so growth stats keep their history. */ addedAt?: string };
 
 export type PlanWork = {
   kind: WorkKind;
