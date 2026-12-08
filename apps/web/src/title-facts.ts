@@ -18,6 +18,8 @@ export type About = {
   release_dates?: { results: { iso_3166_1: string; release_dates: { certification: string; type: number; release_date: string }[] }[] };
   content_ratings?: { results: { iso_3166_1: string; rating: string }[] };
   'watch/providers'?: { results: Record<string, Providers> };
+  /** Added by the assembled record: scores from OMDb. */
+  muse?: { scores?: Ratings };
 };
 
 export type Fact = { label: string; value: string };

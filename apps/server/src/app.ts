@@ -1,4 +1,4 @@
-import { HttpError, type Tmdb } from '@muse/metadata';
+import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import Fastify from 'fastify';
 import pg from 'pg';
 import { promisify } from 'node:util';
@@ -12,7 +12,7 @@ import { peopleRoutes } from './routes-people.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
-import { aggregator, cachedImage, cachedJson, fetchOmdb, imageDir } from '@muse/cache';
+import { aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
@@ -125,15 +125,23 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     return cachedJson(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
   });
 
-  // IMDb, Rotten Tomatoes and Metacritic scores from OMDb: with the owner's own key (Settings → Metadata keys), else via the
-  // aggregator. Cached apart, so adding a key later isn't hidden behind the aggregator's answers. Neither: {}.
-  app.get<{ Params: { imdbId: string } }>('/api/ratings/:imdbId', { schema: { params: { type: 'object', properties: { imdbId: { type: 'string', pattern: '^tt\\d{5,10}$' } } } } }, async (req) => {
-    const { imdbId } = req.params;
-    const key = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
-    if (key) return cachedJson(db, `/${imdbId}`, {}, () => fetchOmdb(imdbId, key, fetchImpl), 'omdb');
-    if (agg) return cachedJson(db, `/${imdbId}`, {}, () => agg.json(`/v1/ratings/${imdbId}`), 'omdb-agg').catch(() => ({}));
-    return {};
+  // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
+  app.get<{ Params: { kind: 'movie' | 'tv'; id: number }; Querystring: { language?: string; include_video_language?: string } }>('/api/title/:kind/:id', {
+    schema: {
+      params: { type: 'object', properties: { kind: { enum: ['movie', 'tv'] }, id: { type: 'integer', minimum: 1 } } },
+      querystring: { type: 'object', additionalProperties: false, properties: { language: { type: 'string', pattern: '^[a-zA-Z-]{2,10}$' }, include_video_language: { type: 'string', pattern: '^[a-z,]{0,30}$' } } },
+    },
+  }, async (req) => {
+    const { kind, id } = req.params;
+    const query = Object.fromEntries(Object.entries(req.query).filter(([, v]) => v)) as Record<string, string>;
+    const qs = new URLSearchParams(query).toString();
+    return cachedJson(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
+      const omdbKey = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
+      const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
+      return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
+    }), 'title');
   });
+
 
   // Posters, backdrops and photos: downloaded once (through the aggregator when there is one), then served from disk.
   const imageFetch = agg?.imageFetch ?? fetchImpl ?? fetch;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { parseOmdb } from '@muse/cache';
+import { Tmdb } from '@muse/metadata';
 import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
@@ -19,24 +20,26 @@ test('OMDb strings become numbers; N/A and missing scores are left out', () => {
   assert.deepEqual(parseOmdb({ Response: 'False' }), {});
 });
 
-test('ratings need the owner’s OMDb key, and each title is asked for once', { skip }, async () => {
+test('without the aggregator a title is assembled here: scores only with the owner’s OMDb key, each provider asked once', { skip }, async () => {
   const asked: string[] = [];
   const fake = (async (u: string) => {
-    asked.push(u);
-    return new Response(JSON.stringify({ Response: 'True', imdbRating: '8.8', Ratings: [{ Source: 'Rotten Tomatoes', Value: '79%' }] }));
+    asked.push(u.replace(/\?.*/, ''));
+    if (u.startsWith('https://www.omdbapi.com')) return new Response(JSON.stringify({ Response: 'True', Title: 'Fight Club', Year: '1999', imdbRating: '8.8', Ratings: [{ Source: 'Rotten Tomatoes', Value: '79%' }] }));
+    return new Response(JSON.stringify({ id: 550, title: 'Fight Club', release_date: '1999-10-15', external_ids: { imdb_id: 'tt0137523' } }));
   }) as typeof fetch;
-  const app = buildApp({ db, fetch: fake });
+  const app = buildApp({ db, fetch: fake, tmdb: new Tmdb({ apiKey: 'k', fetch: fake }) });
   const prev = process.env.OMDB_API_KEY;
   delete process.env.OMDB_API_KEY;
-  assert.deepEqual((await app.inject({ url: '/api/ratings/tt0137523' })).json(), {}, 'no key: nothing, and OMDb isn’t asked');
-  assert.equal(asked.length, 0);
+  assert.deepEqual((await app.inject({ url: '/api/title/movie/550' })).json().muse.scores, {}, 'no key: no scores');
+  assert.ok(!asked.some((u) => u.includes('omdbapi')), 'and OMDb isn’t asked');
 
   await setSetting(db, 'metadataKeys', { omdb: 'k' });
-  assert.deepEqual((await app.inject({ url: '/api/ratings/tt0137523' })).json(), { imdb: 8.8, rottenTomatoes: 79 });
-  await app.inject({ url: '/api/ratings/tt0137523' });
-  assert.equal(asked.length, 1);
-  assert.match(asked[0]!, /^https:\/\/www\.omdbapi\.com\/\?i=tt0137523&apikey=k$/);
-  assert.equal((await app.inject({ url: '/api/ratings/nm123' })).statusCode, 400);
+  const t = (await app.inject({ url: '/api/title/movie/551' })).json();
+  assert.deepEqual(t.muse.scores, { imdb: 8.8, rottenTomatoes: 79 });
+  assert.equal(t.title, 'Fight Club');
+  await app.inject({ url: '/api/title/movie/551' });
+  assert.equal(asked.filter((u) => u.includes('omdbapi')).length, 1);
+  assert.equal((await app.inject({ url: '/api/title/person/1' })).statusCode, 400);
   await setSetting(db, 'metadataKeys', {});
   if (prev) process.env.OMDB_API_KEY = prev;
   await app.close();

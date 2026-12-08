@@ -3,11 +3,11 @@ import { useEffect, useRef, useState } from 'react';
 import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { allItems, fromTmdb, STATUS_LABEL, tmdb, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
+import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
 import { entryOf, entryToItem, remember, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, WorkPanel } from './work.tsx';
-import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Ratings } from './title-facts.ts';
+import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
 
 const typeLabel = (i: Item) => (i.type === 'tv' ? 'TV show' : i.type === 'movie' ? 'Movie' : i.kind === 'artist' ? 'Artist' : 'Album');
@@ -350,13 +350,11 @@ export function Title() {
   useEffect(() => {
     setDetails(undefined);
     if (!c?.live || !/^\d+$/.test(tmdbId ?? '')) return;
-    // One call: details plus cast, related titles, IDs, trailers, age ratings and streaming services.
-    const extra = type === 'tv' ? 'aggregate_credits,content_ratings' : 'credits,release_dates';
-    tmdb<NonNullable<typeof details>>(`/${type}/${tmdbId}?append_to_response=${extra},recommendations,similar,external_ids,videos,watch/providers&include_video_language=${lang},en,null`).then(setDetails).catch(() => undefined);
+    // One call: the title assembled from every provider (TMDB details, cast, related titles, IDs, trailers, age ratings,
+    // streaming services, plus IMDb / Rotten Tomatoes / Metacritic scores and TVDB's facts).
+    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`).then(setDetails).catch(() => undefined);
   }, [type, tmdbId, c?.live]);
 
-  const imdb = details?.external_ids?.imdb_id;
-  const { data: ratings } = useApi<Ratings>(imdb ? `/ratings/${imdb}` : null);
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
 
   if (!c || (!item && c.live && !details)) return <div className="hero hero-loading" aria-busy="true" />;
@@ -377,7 +375,7 @@ export function Title() {
   const seasons = entry ? [] : (details?.seasons ?? []).filter((s) => s.season_number > 0);
   const cast = (details?.aggregate_credits ?? details?.credits)?.cast.slice(0, 20) ?? [];
   const about = details && {
-    facts: facts(details, type, region), scores: scores(details, ratings), crew: crew(details, type),
+    facts: facts(details, type, region), scores: scores(details, details.muse?.scores), crew: crew(details, type),
     trailer: trailer(details, lang), watch: whereToWatch(details, region), links: links(details, type, tmdbId),
   };
   const showAbout = Boolean(about && (about.facts.length > 0 || about.watch));

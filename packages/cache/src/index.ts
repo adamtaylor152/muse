@@ -11,7 +11,8 @@ const LIST = /^\/(trending|discover|search)\/|\/(popular|upcoming|now_playing|to
 /** How long a copy is used before TMDB is asked again: lists 6 hours, a show still airing a week, anything else a month. */
 export const ttlFor = (path: string, body?: unknown) => {
   if (LIST.test(path)) return 6 * HOUR;
-  const b = body as { in_production?: boolean; status?: string } | undefined;
+  const b = body as { in_production?: boolean; status?: string; muse?: { partial?: boolean } } | undefined;
+  if (b?.muse?.partial) return HOUR; // assembled while a provider was down: try again soon
   if (/^\/tv\/\d+$/.test(path) && (b?.in_production || b?.status === 'Returning Series')) return 7 * DAY;
   return 30 * DAY;
 };
@@ -99,13 +100,6 @@ export function parseOmdb(o: Omdb): { imdb?: number; imdbVotes?: number; rottenT
   return Object.fromEntries(Object.entries(r).filter(([, v]) => v !== undefined));
 }
 
-/** IMDb, Rotten Tomatoes and Metacritic scores for one IMDb ID, from OMDb. */
-export async function fetchOmdb(imdbId: string, key: string, fetchImpl: typeof fetch = fetch) {
-  const res = await fetchImpl(`https://www.omdbapi.com/?i=${imdbId}&apikey=${encodeURIComponent(key)}`);
-  if (!res.ok) throw Object.assign(new Error('OMDb request failed'), { statusCode: 502 });
-  return parseOmdb((await res.json()) as Omdb);
-}
-
 /**
  * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
  * callers then go to the provider themselves. A 404 is an answer ("gone upstream"), not a failure.
@@ -160,4 +154,8 @@ export const PROVIDER_RATES: Record<string, number> = {
   'api4.thetvdb.com': 5,
   'artworks.thetvdb.com': 10,
   'coverartarchive.org': 5,
+  'api.tvmaze.com': 2,
+  'query.wikidata.org': 1,
 };
+
+export { assembleTitle, normTitle, sameTitle, type Match, type Sources } from './title.ts';
