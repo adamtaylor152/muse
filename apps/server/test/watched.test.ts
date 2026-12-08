@@ -128,4 +128,12 @@ test('what people mark on Plex comes into MUSE, as them; marks Plex dropped go; 
   await syncPlexWatched(db, fake);
   assert.equal((await db.query(`select count(*)::int as n from play_event where session like 'manual:' || $1 || ':%'`, [kid.id])).rows[0].n, 0);
   assert.equal((await db.query(`select count(*)::int as n from play_history where account = '501' and complete`)).rows[0].n, 1);
+
+  // A second server that answers with an error: the healthy one is still read, and the person gets a warning.
+  await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Cabin', '{"url":"http://cabin:32400","token":"owner","machineId":"M1"}')`);
+  onPlex.set('212', 1_700_000_300);
+  await syncPlexWatched(db, fake);
+  assert.equal((await db.query(`select count(*)::int as n from play_event where session = 'manual:' || $1 || ':212'`, [kid.id])).rows[0].n, 1);
+  const { rows: [warn] } = await db.query(`select title from attention where dedupe_key = 'plex-watched:' || $1`, [kid.id]);
+  assert.equal(warn?.title, 'Can’t read what kid watched on Cabin');
 });
