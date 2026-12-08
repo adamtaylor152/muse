@@ -11,6 +11,8 @@ import { coreHandlers } from './worker.ts';
 import { serveWeb } from './web.ts';
 import { refreshHook } from './acquire.ts';
 import { loadAttributePack } from './changes.ts';
+import { getSetting } from './jobs.ts';
+import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -26,7 +28,10 @@ try {
 
 await loadAttributePack(db);
 
-const key = process.env.TMDB_API_KEY;
+// Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
+const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
+if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
+const key = own.tmdb ?? process.env.TMDB_API_KEY;
 const tmdb = key ? new Tmdb({ apiKey: key }) : undefined;
 const app = buildApp({ db, tmdb });
 

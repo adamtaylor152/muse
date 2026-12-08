@@ -54,3 +54,17 @@ test('the same title added twice shows as a possible duplicate, and keeping one 
   assert.equal((await app.inject({ url: '/api/library/health' })).json().duplicates.length, 0);
   await app.close();
 });
+
+test('own metadata keys are stored but never sent back, and can be cleared', { skip }, async () => {
+  const app = buildApp({ db });
+  const put = (payload: object) => app.inject({ method: 'PUT', url: '/api/settings/metadata-keys', payload });
+  const r = await put({ tmdb: ' own-tmdb-key ', tvdb: '' });
+  assert.equal(r.statusCode, 200);
+  assert.ok(!r.body.includes('own-tmdb-key'));
+  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: true, tvdb: false });
+  await put({ tvdb: 'own-tvdb' });
+  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: true, tvdb: true }, 'empty keeps the other');
+  await put({ tmdb: null, tvdb: null });
+  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: false, tvdb: false });
+  await app.close();
+});

@@ -10,6 +10,8 @@ import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
 
 type Fetch = typeof fetch;
+export type MetadataKeys = { tmdb?: string; tvdb?: string };
+
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
 /** Imported Sonarr/Radarr quality profiles become Quality Targets; anything the controls can't express is flagged for review. */
@@ -253,6 +255,24 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (req.body.hardlinkOnly !== undefined) await setSetting(db, 'hardlinkOnly', req.body.hardlinkOnly);
     if (req.body.shareRuleTags !== undefined) await setSetting(db, 'shareRuleTags', req.body.shareRuleTags === true);
     return { ok: true };
+  });
+
+  // Owner's own metadata keys. Never sent back; only whether each is set. Used from the next start.
+  app.get('/api/settings/metadata-keys', async () => {
+    const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
+    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb) };
+  });
+  app.put<{ Body: { tmdb?: string | null; tvdb?: string | null } }>('/api/settings/metadata-keys', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { tmdb: { type: ['string', 'null'], maxLength: 500 }, tvdb: { type: ['string', 'null'], maxLength: 500 } } } },
+  }, async (req) => {
+    const own: MetadataKeys = { ...(await getSetting<MetadataKeys>(db, 'metadataKeys')) };
+    for (const k of ['tmdb', 'tvdb'] as const) {
+      const v = req.body[k];
+      if (v === null || v === '') delete own[k];
+      else if (v) own[k] = v.trim();
+    }
+    await setSetting(db, 'metadataKeys', own);
+    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), restart: true };
   });
 
   app.post('/api/search/missing', async (_req, reply) => {

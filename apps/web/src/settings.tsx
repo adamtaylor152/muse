@@ -285,18 +285,41 @@ function Clients() {
   );
 }
 
+// ---------- Own metadata keys ----------
+function MetadataKeys() {
+  const { data, reload } = useApi<{ tmdb: boolean; tvdb: boolean }>('/settings/metadata-keys');
+  if (!data) return null;
+  const save = async (json: Record<string, string | null>) => {
+    await api('/settings/metadata-keys', { method: 'PUT', json });
+    toast('Saved. Restart MUSE to use it.');
+    reload();
+  };
+  return (
+    <Panel title="Metadata keys" lede="MUSE comes with its own TMDB and TheTVDB keys. To use yours instead, add them here. Leave a box empty to keep what’s set.">
+      <Form submit="Save keys" fields={[
+        { name: 'tmdb', label: data.tmdb ? 'TMDB key (yours is set)' : 'TMDB key', type: 'password', hint: 'themoviedb.org → Settings → API.' },
+        { name: 'tvdb', label: data.tvdb ? 'TheTVDB key (yours is set)' : 'TheTVDB key', type: 'password', hint: 'thetvdb.com → Dashboard → API keys.' },
+      ]} onSubmit={async (v) => save(Object.fromEntries(Object.entries(v).filter(([, x]) => x)))} />
+      {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to MUSE’s keys</button>}
+    </Panel>
+  );
+}
+
 // ---------- Naming and files ----------
 const NAMING: [string, string][] = [['movieFolder', 'Movie folder'], ['movieFile', 'Movie file'], ['seriesFolder', 'Show folder'], ['seasonFolder', 'Season folder'], ['episodeFile', 'Episode file']];
 function Files() {
   const { data, reload } = useApi<{ naming: Record<string, string>; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
   if (!data) return null;
   return (
+    <>
     <Panel title="Naming and files" lede="How MUSE names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
       <Form submit="Save" initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '', shareRuleTags: data.shareRuleTags ? 'true' : '' }}
         fields={[...NAMING.map(([name, label]) => ({ name, label })), { name: 'hardlinkOnly', label: 'Only hardlink, never copy (keeps seeding without using extra space)', type: 'checkbox' },
           { name: 'shareRuleTags', label: 'Share the patterns of my custom rules so MUSE can learn those tags (only the patterns are sent)', type: 'checkbox' }]}
         onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
     </Panel>
+    <MetadataKeys />
+    </>
   );
 }
 
