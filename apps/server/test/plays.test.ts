@@ -148,3 +148,10 @@ test('Jellyfin streams are recorded too; reaching the end credits counts as fini
   const hist = (await app.inject({ method: 'GET', url: '/api/history?account=jf-bob', headers: cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'owner', password: 'correct horse' } })) })).json();
   assert.equal(hist[0].username, 'bob', 'matched to the MUSE account by Jellyfin ID');
 });
+
+test('a Plex server that refuses the live-updates connection doesn\'t bring MUSE down', { skip }, async () => {
+  const w = new ServerActivity(db, { ...row, settings: { url: 'http://127.0.0.1:1', token: 't' } }, (async () => Response.json({ MediaContainer: {} })) as typeof fetch);
+  w.start();
+  await new Promise((r) => setTimeout(r, 300));
+  w.stop();
+});
