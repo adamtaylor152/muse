@@ -333,8 +333,9 @@ function SeasonCard({ workId, show, s, watched }: { workId: string; show: string
           <span className={`badge ${tone} season-badge`}>{badge}</span>
         </div>
         <span className="season-card-name">{seasonLabel(s.number)}</span>
-        <span className="season-card-count muted">{total ? `${have} of ${total} ${total === 1 ? 'episode' : 'episodes'}` : 'Not announced yet'}</span>
-        {missing > 0 && <span className="season-card-count s-wanted">{missing} missing</span>}
+        <span className="season-card-count muted">
+          {!total ? 'Not announced yet' : missing > 0 ? <>{have} of {total} · <span className="s-wanted">{missing} missing</span></> : `${have} of ${total} ${total === 1 ? 'episode' : 'episodes'}`}
+        </span>
         {total > 0 && <span className="meter season-card-meter"><span style={{ width: `${(100 * have) / total}%` }} /></span>}
       </Link>
       {people.length > 0 && (
