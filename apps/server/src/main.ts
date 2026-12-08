@@ -14,6 +14,7 @@ import { loadAttributePack } from './changes.ts';
 import { getSetting } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { queueRefresh } from './routes-mediaserver.ts';
+import { startActivity } from './plays.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
@@ -59,6 +60,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb), [
   { kind: 'search-missing', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
+  { kind: 'refresh-plays', everyMs: 5 * 60_000 },
   { kind: 'retention', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
@@ -76,6 +78,8 @@ app.watchRoots = () => {
   });
 };
 if (workerOn) app.watchRoots();
+// Live play recording from every Plex server.
+if (workerOn) startActivity(db);
 
 // The built web app (pnpm build), served from the same port so one process is all a deployment needs.
 const web = resolve(process.env.WEB_DIR ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));

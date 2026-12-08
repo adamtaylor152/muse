@@ -7,6 +7,7 @@ import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type 
 import { entryOf, entryToItem, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
+import { Watchers, WatchHistory } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
 
@@ -399,6 +400,7 @@ export function Title() {
           <Badge status={status} resolution={resolutionOf(item, lib)} />
           <h1>{item.title}</h1>
           <Meta item={item} extra={[genres, runtime]} />
+          {entry && <Watchers workId={entry.id} />}
           {about && about.scores.length > 0 && (
             <ul className="hero-scores" aria-label="Ratings">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
           )}
@@ -443,7 +445,7 @@ export function Title() {
         );
         const facts = info && <div className="facts grouped" role="group" aria-label="Details"><dl>{info.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl></div>;
         // One body grid: the left column reads top to bottom, the right rail holds settings then details.
-        return entry ? <WorkPanel workId={entry.id} lead={watch} tail={links} rail={facts} /> : info && (
+        return entry ? <WorkPanel workId={entry.id} lead={watch} tail={<><WatchHistory workId={entry.id} />{links}</>} rail={facts} /> : info && (
           <div className="title-section">
             <div className="title-col">{watch}{links}</div>
             <aside className="copy-side">{facts}</aside>

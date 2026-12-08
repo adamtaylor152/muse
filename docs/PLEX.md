@@ -47,6 +47,8 @@ Built: `media_item` with every movie, show and Plex episode, matched or not; epi
 - A nightly full pass (skip sections whose `updatedAt` hasn't changed), `addedAt`/`updatedAt` checks every few minutes, and live `timeline` events from the websocket.
 
 ### 4. Play history
+Built: live recording from the websocket plus a 30 s poll, plays worked out by views (merge within 6 h, 90% finished, skips don't count), Plex history import, watcher faces and Watch history on each title, a History page with what's playing now, opt-in sharing, and clean-up rules reading real plays. Not yet: Jellyfin/Emby play recording, credits markers as the finish line.
+
 - Listen to `/:/websockets/notifications` (`playing`, `timeline`, `activity`). Poll `/status/sessions` every 30–60 s as a backup, and on reconnect.
 - Store each state change (state, position, time, transcode details), keyed on **our** title/episode IDs, with `server_id` and user. Work out plays from these at query time with window functions, so changing the merge rules or the watched threshold (default 90%, or the credits marker) needs no rewrite.
 - Close sessions with the last time and position we saw, not the reconnect time.

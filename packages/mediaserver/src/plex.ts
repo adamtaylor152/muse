@@ -186,13 +186,42 @@ export interface PlexSection {
 }
 
 export interface PlexSession {
+  /** Plex's key for this stream; reused after a restart, so pair it with the item and start time. */
+  sessionKey: string;
   ratingKey: string;
   type: string;
   title: string;
+  showTitle?: string;
+  season?: number;
+  episode?: number;
   aliases: Alias[];
-  user?: { id: string; title: string };
+  user?: { id: string; title: string; thumb?: string };
   state?: string;
   viewOffset?: number;
+  duration?: number;
+  /** How the stream reaches the player. */
+  decision: 'direct play' | 'direct stream' | 'transcode';
+  player: { title?: string; product?: string; platform?: string; address?: string; local?: boolean };
+}
+
+/** One finished view in Plex's own history (no length, pauses or player). */
+export interface PlexHistoryEntry {
+  historyKey: string;
+  ratingKey: string;
+  type: string;
+  title: string;
+  showTitle?: string;
+  season?: number;
+  episode?: number;
+  accountId: string;
+  viewedAt: number;
+}
+
+/** Combined decision for a stream: transcode if video or audio is, direct stream if either is copied, else direct play. */
+export function streamDecision(t?: { videoDecision?: string; audioDecision?: string }): PlexSession['decision'] {
+  if (!t) return 'direct play';
+  if (t.videoDecision === 'transcode' || t.audioDecision === 'transcode') return 'transcode';
+  return 'direct stream';
 }
 
 export interface PlexPage<T> {
@@ -310,14 +339,46 @@ export class PlexServer {
   async sessions(): Promise<PlexSession[]> {
     const mc = await this.#get('/status/sessions');
     return ((mc.Metadata ?? []) as Record<string, any>[]).map((m) => ({
+      sessionKey: String(m.sessionKey ?? m.Session?.id ?? m.ratingKey),
       ratingKey: String(m.ratingKey),
       type: m.type,
       title: m.title,
+      showTitle: m.grandparentTitle,
+      season: m.parentIndex,
+      episode: m.index,
       aliases: parseGuids(m),
-      user: m.User ? { id: String(m.User.id), title: m.User.title } : undefined,
+      user: m.User ? { id: String(m.User.id), title: m.User.title, ...(m.User.thumb ? { thumb: m.User.thumb } : {}) } : undefined,
       state: m.Player?.state,
       viewOffset: m.viewOffset,
+      duration: m.duration,
+      decision: streamDecision(m.TranscodeSession),
+      player: { title: m.Player?.title, product: m.Player?.product, platform: m.Player?.platform, address: m.Player?.address, local: m.Player?.local === undefined ? undefined : Boolean(m.Player.local) },
     }));
+  }
+
+  /** Plex's own history of finished views, every account, oldest first, from `since` (Unix seconds). */
+  async *history(o: { since?: number; size?: number } = {}): AsyncGenerator<PlexHistoryEntry> {
+    const size = o.size ?? 200;
+    for (let offset = 0; ; offset += size) {
+      const mc = await this.#get(`/status/sessions/history/all?sort=viewedAt:asc${o.since ? `&viewedAt>=${o.since}` : ''}`, {
+        'X-Plex-Container-Start': String(offset),
+        'X-Plex-Container-Size': String(size),
+      });
+      const rows = (mc.Metadata ?? []) as Record<string, any>[];
+      for (const m of rows) {
+        yield {
+          historyKey: String(m.historyKey ?? `${m.ratingKey}:${m.viewedAt}:${m.accountID}`), ratingKey: String(m.ratingKey), type: m.type, title: m.title,
+          showTitle: m.grandparentTitle, season: m.parentIndex, episode: m.index, accountId: String(m.accountID), viewedAt: Number(m.viewedAt),
+        };
+      }
+      if (rows.length < size) return;
+    }
+  }
+
+  /** Accounts the server knows, by its own account IDs (1 is the owner). */
+  async accounts(): Promise<{ id: string; name: string; thumb?: string }[]> {
+    const mc = await this.#get('/accounts');
+    return ((mc.Account ?? []) as Record<string, any>[]).map((a) => ({ id: String(a.id), name: a.name, thumb: a.thumb || undefined }));
   }
 
   /** Watch state of the token's user for one item. */

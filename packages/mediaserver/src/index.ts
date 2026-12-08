@@ -20,6 +20,8 @@ export {
   type PlexItem,
   type PlexSection,
   type PlexSession,
+  type PlexHistoryEntry,
+  streamDecision,
   type PlexPage,
   type PlexWatchlistItem,
   type MediaServerEvent,

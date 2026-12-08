@@ -8,6 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
+import { pokeActivity } from './plays.ts';
 
 /** "MUSE sees /mnt/media/movies, the media server sees /data/movies." */
 export type FolderMapping = { from: string; to: string };
@@ -257,6 +258,7 @@ export function queueRefresh(db: pg.Pool, paths: string[], opts: { delayMs?: num
 async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null) {
   if (!e) return;
   if (e.event === 'library.new') await enqueue(db, 'media-sync-quick', {}, { dedupeKey: 'media-sync-quick', runAfter: new Date(Date.now() + 60_000) });
+  if (['media.play', 'media.pause', 'media.resume', 'media.stop', 'media.scrobble'].includes(e.event)) pokeActivity();
   if (e.event === 'media.scrobble') {
     const workId = await workForAliases(db, normalizeAliases(e.guids));
     if (workId) await db.query(`update work set metadata = metadata || jsonb_build_object('watch', jsonb_build_object('viewCount', coalesce((metadata->'watch'->>'viewCount')::int, 0) + 1, 'lastViewedAt', extract(epoch from now())::bigint)) where id = $1`, [workId]);

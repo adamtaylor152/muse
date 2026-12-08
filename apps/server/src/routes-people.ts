@@ -409,8 +409,11 @@ export async function retentionJob(db: pg.Pool) {
   const rule = await getSetting<{ keepDaysAfterWatched: number }>(db, 'retention');
   if (!rule?.keepDaysAfterWatched) return;
   const { rows } = await db.query<{ id: string; title: string; watched: number | null; views: number; added: Date }>(
-    `select id, title, (metadata->'watch'->>'lastViewedAt')::bigint as watched, coalesce((metadata->'watch'->>'viewCount')::int, 0) as views, added_at as added
-     from work where added_at is not null and exists (select 1 from file where work_id = work.id)`,
+    // Play history first; the owner's own Plex watched state (from syncs) for titles played before MUSE recorded them.
+    `select w.id, w.title, greatest((w.metadata->'watch'->>'lastViewedAt')::bigint, extract(epoch from p.last)::bigint) as watched,
+       greatest(coalesce((w.metadata->'watch'->>'viewCount')::int, 0), coalesce(p.n, 0)) as views, w.added_at as added
+     from work w left join (select work_id, max(stopped_at) as last, count(*)::int as n from play_history where complete group by work_id) p on p.work_id = w.id
+     where w.added_at is not null and exists (select 1 from file where work_id = w.id)`,
   );
   const picks = retentionCandidates(rows.map((r) => ({ id: r.id, watchedAt: r.watched ? r.watched * 1000 : undefined, viewCount: r.views, addedAt: r.added.getTime() })), { keepDaysAfterWatched: rule.keepDaysAfterWatched }, Date.now());
   if (!picks.length) return;

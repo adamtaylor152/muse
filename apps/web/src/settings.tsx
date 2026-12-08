@@ -160,6 +160,7 @@ function Servers() {
           <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
+            {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before MUSE was watching. It shows up in History.`); }}>Import history</button>}
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
             {open?.id === s.id && <div className="row-detail">{open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : <ServerUnmatched id={s.id} />}</div>}
@@ -839,6 +840,13 @@ function Logins() {
   );
 }
 
+function Sharing() {
+  const { data, setData } = useApi<{ share: boolean; plex: boolean }>('/me/sharing');
+  if (!data?.plex) return null;
+  const set = (share: boolean) => api('/me/sharing', { method: 'PUT', json: { share } }).then(() => setData({ ...data, share }), (e: Error) => toast(e.message));
+  return <label className="switch"><input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} /> <span>Let other people here see what I watch (admins always can)</span></label>;
+}
+
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
@@ -854,6 +862,7 @@ function Account() {
       <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
       {me && <WatchlistSync />}
       {me && <Logins />}
+      {me && <Sharing />}
       {me && (
         <div className="toolbar">
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>

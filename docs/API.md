@@ -169,7 +169,18 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PUT | `/api/media-servers/:id/folders` | `[{ from, to }]`: folder mappings, MUSE path → server path. Scans of new files use them. |
 | DELETE | `/api/media-servers/:id` | Remove. |
 | POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows and Plex episodes) and what's been watched. |
+| POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
+
+### Play history (`plays.ts`)
+Admins see everyone's plays. Everyone else sees their own, plus people who turned on sharing. Plex accounts not linked to a MUSE user are visible to admins only.
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/history` | Plays, newest first. `?workId`, `?userId`, `?account` (Plex account ID), `?before` (ISO time, for paging), `?limit` (1–200, default 50). Each: who, what, `startedAt`, `stoppedAt`, `watchedMs`, `positionMs`, `durationMs`, `complete` (90% watched), `decision` (direct play/direct stream/transcode), `player`, `source` (`live` or `plex_history`), `sessions` (streams merged into the play). |
+| GET | `/api/works/:id/watchers` | Everyone who watched a title: `account, name, avatar, userId, plays, finished, watchedMs, lastAt`. |
+| GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): who, what, state, position, player, decision. |
+| GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also says whether your account has Plex linked (`plex`). |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 
