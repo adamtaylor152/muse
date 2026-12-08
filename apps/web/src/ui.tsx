@@ -133,7 +133,7 @@ export function WideCard({ item, label, progress, stalled }: { item: Item; label
           <span className={stalled ? 'wide-label warn' : 'wide-label'}>{label}</span>
         </div>
         {progress !== undefined && (
-          <div className={stalled ? 'bar bar-stalled' : 'bar'} role="progressbar" aria-label={`${item.title} download`} aria-valuenow={Math.round(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+          <div className={stalled ? 'bar bar-stalled' : 'bar'} role="progressbar" aria-label={`${item.title}: ${label}`} aria-valuenow={Math.round(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
             <span style={{ width: `${progress * 100}%` }} />
           </div>
         )}

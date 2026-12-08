@@ -28,6 +28,15 @@ function Meta({ item, extra = [] }: { item: Item; extra?: (string | undefined)[]
 
 // ---------- Home ----------
 /** Lists Home shows as shelves of their own; the rest appear as cards under "Lists to explore". */
+/** GET /me/continue: something you stopped partway through, or the next episode of a show you're watching. */
+type Continue = { workId: string; kind: 'resume' | 'next'; unitId: string | null; season: number | null; episode: number | null; episodeTitle: string | null; positionMs: number | null; durationMs: number | null };
+function continueLabel(c: Continue) {
+  const ep = c.season !== null && c.episode !== null ? `S${c.season} E${c.episode}` : null;
+  if (c.kind === 'next') return `Next: ${[ep, c.episodeTitle].filter(Boolean).join(' · ')}`;
+  const left = c.durationMs && c.positionMs !== null ? Math.max(1, Math.round((c.durationMs - c.positionMs) / 60_000)) : null;
+  return [ep, left ? `${left} min left` : 'Pick up where you left off'].filter(Boolean).join(' · ');
+}
+
 const ON_HOME = ['muse-trending-movie', 'muse-trending-tv', 'muse-top-movie', 'muse-coming-movie'];
 type CalRow = { id: string; workId: string; seriesTitle: string; title: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; hasFile: boolean; posterPath: string | null; backdropPath: string | null };
 
@@ -40,8 +49,10 @@ const when = (iso: string) => {
 export function Home() {
   const c = useCatalog();
   const lib = useLibrary();
-  const admin = canDo(useMe(), 'admin');
+  const me = useMe();
+  const admin = canDo(me, 'admin');
   const today = localDay();
+  const { data: cont } = useApi<Continue[]>(me ? '/me/continue' : null, ['activity']);
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
   const { data: recent } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
@@ -63,6 +74,14 @@ export function Home() {
     <>
       <Hero items={heroItems} />
       <div className="shelves">
+        {cont?.some((x) => entryOf(x.workId, lib)) && (
+          <Shelf title="Continue watching">
+            {cont.map((x) => {
+              const e = entryOf(x.workId, lib);
+              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} />;
+            })}
+          </Shelf>
+        )}
         {upNext.length > 0 && (
           <Shelf title="Up next" more={{ to: '/calendar', label: 'Calendar' }}>
             {upNext.map(([r, ...rest]) => {
