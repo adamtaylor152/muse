@@ -220,6 +220,27 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .title-info h1 { font-size: clamp(2.2rem, 4.5vw, 4rem); font-weight: 700; line-height: 1.02; letter-spacing: -0.03em; }
 .tagline { font-style: italic; color: var(--muted); }
 .overview { color: rgb(245 245 247 / 0.85); max-width: 65ch; }
+.crew { color: var(--muted); font-size: 15px; }
+.crew a { color: var(--text); }
+.crew a:hover { text-decoration: underline; }
+.title-about { position: relative; display: grid; grid-template-columns: 1fr minmax(280px, 360px); gap: 40px; align-items: start; padding: 40px var(--gutter) 0; }
+.title-about h2 { font-size: 20px; margin-bottom: 12px; }
+.title-about-main { display: grid; gap: 32px; align-content: start; }
+.providers { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-wrap: wrap; gap: 10px; }
+.providers li { display: flex; align-items: center; gap: 10px; padding: 6px 14px 6px 6px; border-radius: 999px; background: rgb(255 255 255 / 0.07); font-size: 15px; }
+.providers img { width: 32px; height: 32px; border-radius: 8px; }
+.fine { font-size: 13px; }
+.fine a { color: var(--text); text-decoration: underline; }
+.title-links ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.title-links .pill { height: 36px; padding: 0 16px; font-size: 14px; }
+.facts { border: 1px solid var(--hairline); border-radius: var(--radius); background: rgb(255 255 255 / 0.04); overflow: hidden; }
+.facts-scores { list-style: none; margin: 0; padding: 14px 18px; display: flex; flex-wrap: wrap; gap: 6px 18px; border-bottom: 1px solid var(--hairline); font-size: 14px; color: var(--muted); }
+.facts-scores strong { color: var(--text); font-size: 17px; font-variant-numeric: tabular-nums; }
+.facts dl { margin: 0; }
+.facts dl > div { display: flex; justify-content: space-between; gap: 16px; padding: 11px 18px; font-size: 15px; }
+.facts dl > div + div { border-top: 1px solid var(--hairline); }
+.facts dt { font-weight: 600; }
+.facts dd { margin: 0; color: var(--muted); text-align: right; }
 .seasons { padding: 48px var(--gutter) 64px; display: grid; gap: 16px; }
 .seasons h2 { font-size: 22px; }
 .seasons ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-width: 900px; }
@@ -278,6 +299,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   .title-body { grid-template-columns: 120px 1fr; gap: 20px; padding-top: 30vh; }
   .seasons li { grid-template-columns: 1fr auto; }
   .seasons li .muted { grid-column: 1; grid-row: 2; }
+  .title-about { grid-template-columns: 1fr; }
+  .facts { order: -1; }
   .issue { flex-direction: column; align-items: flex-start; }
 }
 @media (max-width: 520px) {

@@ -378,7 +378,7 @@ function ConfigPanel({ section }: { section: keyof typeof CONFIG_FIELDS }) {
 
 // ---------- Own metadata keys ----------
 function MetadataKeys() {
-  const { data, reload } = useApi<{ tmdb: boolean; tvdb: boolean }>('/settings/metadata-keys');
+  const { data, reload } = useApi<{ tmdb: boolean; tvdb: boolean; omdb: boolean }>('/settings/metadata-keys');
   if (!data) return null;
   const save = async (json: Record<string, string | null>) => {
     await api('/settings/metadata-keys', { method: 'PUT', json });
@@ -390,8 +390,10 @@ function MetadataKeys() {
       <Form submit="Save keys" fields={[
         { name: 'tmdb', label: data.tmdb ? 'TMDB key (yours is set)' : 'TMDB key', type: 'password', hint: 'themoviedb.org → Settings → API.' },
         { name: 'tvdb', label: data.tvdb ? 'TheTVDB key (yours is set)' : 'TheTVDB key', type: 'password', hint: 'thetvdb.com → Dashboard → API keys.' },
+        { name: 'omdb', label: data.omdb ? 'OMDb key (yours is set)' : 'OMDb key (optional)', type: 'password', hint: 'Adds IMDb, Rotten Tomatoes and Metacritic scores to title pages. Free at omdbapi.com → API key.' },
       ]} onSubmit={async (v) => save(Object.fromEntries(Object.entries(v).filter(([, x]) => x)))} />
       {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to MUSE’s keys</button>}
+      {data.omdb && <button className="link-btn" onClick={() => save({ omdb: null })}>Remove the OMDb key</button>}
     </Panel>
   );
 }

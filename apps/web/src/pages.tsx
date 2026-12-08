@@ -7,6 +7,7 @@ import { allItems, fromTmdb, STATUS_LABEL, tmdb, tmdbImg, useCatalog, type Item,
 import { entryOf, entryToItem, remember, removeFromLibrary, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, WorkPanel } from './work.tsx';
+import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Ratings } from './title-facts.ts';
 
 
 const typeLabel = (i: Item) => (i.type === 'tv' ? 'TV show' : i.type === 'movie' ? 'Movie' : i.kind === 'artist' ? 'Artist' : 'Album');
@@ -338,7 +339,9 @@ export function Title() {
   const { id } = useParams({ from: '/title/$id' });
   const c = useCatalog();
   const lib = useLibrary();
-  const [details, setDetails] = useState<Details & Parameters<typeof fromTmdb>[0]>();
+  const region = viewerRegion();
+  const lang = navigator.language.slice(0, 2);
+  const [details, setDetails] = useState<Details & About & Parameters<typeof fromTmdb>[0]>();
   const [type, tmdbId] = id.split('-') as ['movie' | 'tv', string];
   // Titles found through search may not be in the catalog: build them from the details call.
   const entry = entryOf(id, lib) ?? undefined;
@@ -347,9 +350,14 @@ export function Title() {
   useEffect(() => {
     setDetails(undefined);
     if (!c?.live || !/^\d+$/.test(tmdbId ?? '')) return;
-    // One call: details plus cast and related titles.
-    tmdb<NonNullable<typeof details>>(`/${type}/${tmdbId}?append_to_response=${type === 'tv' ? 'aggregate_credits' : 'credits'},recommendations,similar`).then(setDetails).catch(() => undefined);
+    // One call: details plus cast, related titles, IDs, trailers, age ratings and streaming services.
+    const extra = type === 'tv' ? 'aggregate_credits,content_ratings' : 'credits,release_dates';
+    tmdb<NonNullable<typeof details>>(`/${type}/${tmdbId}?append_to_response=${extra},recommendations,similar,external_ids,videos,watch/providers&include_video_language=${lang},en,null`).then(setDetails).catch(() => undefined);
   }, [type, tmdbId, c?.live]);
+
+  const imdb = details?.external_ids?.imdb_id;
+  const { data: ratings } = useApi<Ratings>(imdb ? `/ratings/${imdb}` : null);
+  const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
 
   if (!c || (!item && c.live && !details)) return <div className="hero hero-loading" aria-busy="true" />;
   if (!item) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">This title isn’t in the catalog any more. Search for it with ⌘K.</p></div>;
@@ -368,6 +376,12 @@ export function Title() {
   const runtime = details?.runtime ? `${Math.floor(details.runtime / 60)} hr ${details.runtime % 60} min` : details?.number_of_seasons ? `${details.number_of_seasons} seasons` : undefined;
   const seasons = entry ? [] : (details?.seasons ?? []).filter((s) => s.season_number > 0);
   const cast = (details?.aggregate_credits ?? details?.credits)?.cast.slice(0, 20) ?? [];
+  const about = details && {
+    facts: facts(details, type, region), scores: scores(details, ratings), crew: crew(details, type),
+    trailer: trailer(details, lang), watch: whereToWatch(details, region), links: links(details, type, tmdbId),
+  };
+  const showAbout = Boolean(about && (about.facts.length > 0 || about.watch));
+  const serverName = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : 'Jellyfin');
   const related = (details?.recommendations?.results.length ? details.recommendations.results : details?.similar?.results ?? [])
     .map((r) => fromTmdb(r, (r.media_type as 'movie' | 'tv' | undefined) ?? type)).slice(0, 20);
 
@@ -383,12 +397,50 @@ export function Title() {
           <Meta item={item} extra={[genres, runtime]} />
           {details?.tagline && <p className="tagline">{details.tagline}</p>}
           <p className="overview">{item.overview}</p>
+          {about?.crew.map((g) => (
+            <p key={g.label} className="crew">
+              {g.label}{' '}
+              {g.people.map((p, i) => <span key={p.id ?? p.name}>{i > 0 && ', '}{p.id ? <Link to="/person/$id" params={{ id: String(p.id) }}>{p.name}</Link> : p.name}</span>)}
+            </p>
+          ))}
           <div className="hero-actions">
+            {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
             <PrimaryAction item={item} large />
+            {about?.trailer && <a className="pill pill-glass pill-lg" href={about.trailer} target="_blank" rel="noreferrer">Watch trailer</a>}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove}>Remove from library</button>}
           </div>
         </div>
       </div>
+      {about && showAbout && (
+        <section className="title-about">
+          <div className="title-about-main">
+            {about.watch && (
+              <div className="watch">
+                <h2>Where to watch</h2>
+                {about.watch.services.length > 0 && (
+                  <ul className="providers">
+                    {about.watch.services.map((p) => (
+                      <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
+                    ))}
+                  </ul>
+                )}
+                <p className="muted fine">{about.watch.services.length ? 'Included with these services. ' : ''}{about.watch.link && <a href={about.watch.link} target="_blank" rel="noreferrer">Rent or buy</a>} Streaming data from JustWatch.</p>
+              </div>
+            )}
+            <div className="title-links">
+              <h2>Links</h2>
+              <ul>{about.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
+            </div>
+            {entry && <WorkPanel workId={entry.id} />}
+          </div>
+          <aside className="facts" aria-label="Details">
+            {about.scores.length > 0 && (
+              <ul className="facts-scores">{about.scores.map((r) => <li key={r.label}><strong>{r.value}</strong> {r.label}</li>)}</ul>
+            )}
+            <dl>{about.facts.map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
+          </aside>
+        </section>
+      )}
       {seasons.length > 0 && (
         <section className="seasons" aria-labelledby="seasons-title">
           <h2 id="seasons-title">Seasons</h2>
@@ -404,7 +456,7 @@ export function Title() {
           </ul>
         </section>
       )}
-      {entry && <div className="title-library"><WorkPanel workId={entry.id} /></div>}
+      {entry && !showAbout && <div className="title-library"><WorkPanel workId={entry.id} /></div>}
       {(cast.length > 0 || related.length > 0) && (
         <div className="shelves title-shelves">
           {cast.length > 0 && <Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf>}

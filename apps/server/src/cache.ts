@@ -32,8 +32,8 @@ const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
   return p;
 };
 
-export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, string>, fetchIt: () => Promise<T>): Promise<T> {
-  const key = `tmdb:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
+export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, string>, fetchIt: () => Promise<T>, provider = 'tmdb'): Promise<T> {
+  const key = `${provider}:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
   return once(key, async () => {
     const { rows: [hit] } = await db.query<{ body: T; age: number }>(`select body, extract(epoch from now() - fetched_at)::float8 * 1000 as age from api_cache where key = $1`, [key]);
     if (hit && hit.age < ttlFor(path, hit.body)) return hit.body;

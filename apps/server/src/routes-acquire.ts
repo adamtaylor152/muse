@@ -12,7 +12,7 @@ import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
 
 type Fetch = typeof fetch;
-export type MetadataKeys = { tmdb?: string; tvdb?: string };
+export type MetadataKeys = { tmdb?: string; tvdb?: string; omdb?: string };
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
@@ -288,19 +288,20 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // Owner's own metadata keys. Never sent back; only whether each is set. Used from the next start.
   app.get('/api/settings/metadata-keys', async () => {
     const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
-    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb) };
+    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb) };
   });
-  app.put<{ Body: { tmdb?: string | null; tvdb?: string | null } }>('/api/settings/metadata-keys', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { tmdb: { type: ['string', 'null'], maxLength: 500 }, tvdb: { type: ['string', 'null'], maxLength: 500 } } } },
+  const keyField = { type: ['string', 'null'], maxLength: 500 };
+  app.put<{ Body: { tmdb?: string | null; tvdb?: string | null; omdb?: string | null } }>('/api/settings/metadata-keys', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { tmdb: keyField, tvdb: keyField, omdb: keyField } } },
   }, async (req) => {
     const own: MetadataKeys = { ...(await getSetting<MetadataKeys>(db, 'metadataKeys')) };
-    for (const k of ['tmdb', 'tvdb'] as const) {
+    for (const k of ['tmdb', 'tvdb', 'omdb'] as const) {
       const v = req.body[k];
       if (v === null || v === '') delete own[k];
       else if (v) own[k] = v.trim();
     }
     await setSetting(db, 'metadataKeys', own);
-    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), restart: true };
+    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb), restart: true };
   });
 
   app.post('/api/search/missing', async (_req, reply) => {

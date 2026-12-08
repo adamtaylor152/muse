@@ -13,6 +13,8 @@ import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { enqueue } from './jobs.ts';
 import { cachedImage, cachedJson, imageDir } from './cache.ts';
+import { getSetting } from './jobs.ts';
+import type { MetadataKeys } from './routes-acquire.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
@@ -110,6 +112,18 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir() }: { 
     return cachedJson(db, `/${path}`, req.query, () => t.get(`/${path}`, req.query));
   });
 
+  // IMDb, Rotten Tomatoes and Metacritic scores come from OMDb, with the owner's own key (Settings → Metadata keys). Without one: {}.
+  app.get<{ Params: { imdbId: string } }>('/api/ratings/:imdbId', { schema: { params: { type: 'object', properties: { imdbId: { type: 'string', pattern: '^tt\\d{5,10}$' } } } } }, async (req) => {
+    const key = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
+    if (!key) return {};
+    const { imdbId } = req.params;
+    return cachedJson(db, `/${imdbId}`, {}, async () => {
+      const res = await (fetchImpl ?? fetch)(`https://www.omdbapi.com/?i=${imdbId}&apikey=${encodeURIComponent(key)}`);
+      if (!res.ok) throw Object.assign(new Error('OMDb request failed'), { statusCode: 502 });
+      return parseOmdb(await res.json());
+    }, 'omdb');
+  });
+
   // Posters, backdrops and photos: downloaded once, then served from disk. Provider image URLs never change content.
   app.get<{ Querystring: { u: string } }>(
     '/api/img',
@@ -122,6 +136,15 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir() }: { 
   );
 
   return app;
+}
+
+type Omdb = { Response?: string; imdbRating?: string; imdbVotes?: string; Metascore?: string; Ratings?: { Source: string; Value: string }[] };
+const n = (v: string | undefined) => (v && v !== 'N/A' && Number.isFinite(Number(v.replace(/[,%]/g, ''))) ? Number(v.replace(/[,%]/g, '')) : undefined);
+/** OMDb's strings ("8.8", "1,234,567", "79%", "N/A") as numbers; missing scores are left out. */
+export function parseOmdb(o: Omdb): { imdb?: number; imdbVotes?: number; rottenTomatoes?: number; metacritic?: number } {
+  if (o.Response !== 'True') return {};
+  const r = { imdb: n(o.imdbRating), imdbVotes: n(o.imdbVotes), rottenTomatoes: n(o.Ratings?.find((x) => x.Source === 'Rotten Tomatoes')?.Value), metacritic: n(o.Metascore) };
+  return Object.fromEntries(Object.entries(r).filter(([, v]) => v !== undefined));
 }
 
 type RouteInfo = { method: string | string[]; url: string; schema?: Record<string, unknown> };

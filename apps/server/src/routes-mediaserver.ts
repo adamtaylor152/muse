@@ -137,6 +137,28 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return { done: true, user: { username: user.username, email: user.email, thumb: user.thumb }, servers: servers.map((s) => ({ name: s.name, connections: s.connections.map((c) => ({ uri: c.uri, local: c.local })) })) };
   });
 
+  // "Play on Plex" / "Play on Jellyfin": a link into each server's own app for a title it has.
+  const machineIds = new Map<string, string>();
+  app.get<{ Params: { id: string } }>('/api/works/:id/play', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+    const { rows } = await db.query<ServerRow & { key: string }>(
+      `select m.id, m.kind, m.name, m.settings, e.value as key from external_id e join media_server m on m.id::text = e.namespace
+       where e.work_id = $1 and e.provider = m.kind order by m.name`, [req.params.id]);
+    const links: { server: string; kind: string; url: string }[] = [];
+    for (const r of rows) {
+      if (r.kind === 'plex') {
+        let mid = machineIds.get(r.id);
+        if (!mid) mid = await (connect(r, fetchImpl) as PlexServer).identity().then((i) => i.machineIdentifier).catch(() => undefined);
+        if (!mid) continue; // server unreachable: no link rather than a broken one
+        machineIds.set(r.id, mid);
+        links.push({ server: r.name, kind: r.kind, url: `https://app.plex.tv/desktop/#!/server/${mid}/details?key=${encodeURIComponent(`/library/metadata/${r.key}`)}` });
+      } else {
+        const base = r.settings.url.replace(/\/+$/, '');
+        links.push({ server: r.name, kind: r.kind, url: r.kind === 'emby' ? `${base}/web/index.html#!/item?id=${r.key}` : `${base}/web/#/details?id=${r.key}` });
+      }
+    }
+    return links;
+  });
+
   app.get('/api/media-servers', async () => (await db.query<ServerRow>(`select id, kind, name, settings from media_server order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
 
   app.post<{ Body: { kind: 'plex' | 'jellyfin' | 'emby'; name: string; settings: ServerRow['settings'] } }>('/api/media-servers', {
