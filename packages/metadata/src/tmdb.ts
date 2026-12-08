@@ -40,6 +40,14 @@ export class Tmdb {
     return this.#get<{ movie_results: { id: number }[]; tv_results: { id: number }[] }>(`/find/${externalId}`, { external_source: source });
   }
 
+  /** Which fields of one title changed in a window of at most 14 days. */
+  async itemChanges(kind: Kind, id: number, opts: { startDate?: string; endDate?: string } = {}) {
+    const p: Record<string, string> = {};
+    if (opts.startDate) p.start_date = opts.startDate;
+    if (opts.endDate) p.end_date = opts.endDate;
+    return (await this.#get<{ changes: { key: string }[] }>(`/${kind}/${id}/changes`, p)).changes.map((c) => c.key);
+  }
+
   /** IDs changed in a window of at most 14 days (dates as YYYY-MM-DD). */
   changes(kind: Kind, opts: { startDate?: string; endDate?: string; page?: number } = {}) {
     const p: Record<string, string> = { page: String(opts.page ?? 1) };
