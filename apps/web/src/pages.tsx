@@ -7,6 +7,7 @@ import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type 
 import { entryOf, entryToItem, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
+import { AddFromServers } from './settings.tsx';
 import { Watchers, WatchHistory } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
@@ -158,7 +159,7 @@ function AttentionBanner() {
 }
 
 // ---------- Library grids ----------
-const FILTERS: (Status | 'all')[] = ['all', 'available', 'wanted'];
+const FILTERS: (Status | 'all')[] = ['all', 'available', 'wanted', 'skipped'];
 const OFFLINE_FILTERS: (Status | 'all')[] = ['all', 'available', 'pending', 'wanted', 'problem'];
 
 type Sort = 'added' | 'title' | 'year' | 'size';
@@ -174,7 +175,7 @@ function useLibraryPages(type: 'movie' | 'tv' | 'music', f: Filters, enabled: bo
   useEffect(() => { const t = setTimeout(() => setQ(f.q), 250); return () => clearTimeout(t); }, [f.q]);
   const qs = new URLSearchParams({
     type, sort: f.sort, ...(f.dir ? { dir: f.dir } : {}), ...(q.trim() ? { q: q.trim() } : {}),
-    ...(f.status === 'available' || f.status === 'wanted' ? { status: f.status } : {}),
+    ...(f.status === 'available' || f.status === 'wanted' || f.status === 'skipped' ? { status: f.status } : {}),
     ...(f.decade ? { decade: f.decade } : {}), ...(f.genre ? { genre: f.genre } : {}), ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
   }).toString();
   const [page, setPage] = useState<LibPage & { qs: string; loading: boolean }>();
@@ -305,7 +306,10 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         )}
       </div>
       {!count ? (
-        <p className="empty">{emptyText}</p>
+        <>
+          <p className="empty">{emptyText}</p>
+          {page && !filtered && type !== 'music' && canDo(me, 'admin') && <AddFromServers kinds={[type === 'movie' ? 'movie' : 'show']} />}
+        </>
       ) : sample ? (
         <div className="grid">{sample.map((i) => <PosterCard key={i.id} item={i} />)}</div>
       ) : view === 'list' && type !== 'music' ? (
