@@ -6,9 +6,14 @@ import { dirname, join } from 'node:path';
 import type pg from 'pg';
 
 const HOUR = 3_600_000;
-/** Lists move daily; a title or person page barely changes. Worker refreshes go straight to TMDB and aren't affected. */
-export const ttlFor = (path: string) =>
-  /^\/(trending|discover|search)\b|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)$/.test(path) ? 6 * HOUR : 7 * 24 * HOUR;
+const LIST = /^\/(trending|discover|search)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)$/;
+/** Lists move daily, so they're kept for 6 hours. Title and person pages are fetched once and kept for good. */
+export const ttlFor = (path: string) => (LIST.test(path) ? 6 * HOUR : null);
+
+/** Drops list copies long past their 6 hours (run daily). Title and person pages are never dropped. */
+export const pruneApiCache = (db: pg.Pool) =>
+  db.query(`delete from api_cache where fetched_at < now() - interval '1 day'
+            and (key ~ '^tmdb:/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
 
 // Concurrent asks for the same thing share one upstream request.
 const inflight = new Map<string, Promise<unknown>>();
@@ -24,7 +29,8 @@ const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
 export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, string>, fetchIt: () => Promise<T>): Promise<T> {
   const key = `tmdb:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
   return once(key, async () => {
-    const { rows } = await db.query<{ body: T }>(`select body from api_cache where key = $1 and fetched_at > now() - make_interval(secs => $2)`, [key, ttlFor(path) / 1000]);
+    const ttl = ttlFor(path);
+    const { rows } = await db.query<{ body: T }>(`select body from api_cache where key = $1 and ($2::float8 is null or fetched_at > now() - make_interval(secs => $2))`, [key, ttl && ttl / 1000]);
     if (rows[0]) return rows[0].body;
     const body = await fetchIt(); // errors aren't cached: the next view asks again
     await db.query(`insert into api_cache (key, body) values ($1, $2) on conflict (key) do update set body = excluded.body, fetched_at = now()`, [key, JSON.stringify(body)]);

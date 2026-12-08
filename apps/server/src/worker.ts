@@ -4,6 +4,7 @@ import type pg from 'pg';
 import { activeIndexers, checkQueue, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
 import { getConfig } from './config.ts';
 import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
+import { pruneApiCache } from './cache.ts';
 import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
@@ -45,7 +46,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'prune-jobs': async () => {
       await pruneJobs(db);
-      await db.query(`delete from api_cache where fetched_at < now() - interval '30 days'`); // well past any TTL
+      await pruneApiCache(db);
     },
     // RSS: new releases on any indexer that look like a monitored title trigger a search for that title.
     'rss-sync': async () => {
