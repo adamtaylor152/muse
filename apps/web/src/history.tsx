@@ -183,9 +183,17 @@ export function useWorkPlays(workId: string) {
 
 /** The plays of one title, on its page (or embedded inside the Library & Activity hub). */
 export function WatchHistory({ workId, embedded = false }: { workId: string; embedded?: boolean }) {
-  const { data } = useWorkPlays(workId);
+  const { data, error, reload } = useWorkPlays(workId);
   const [all, setAll] = useState(false);
   if (embedded) {
+    if (error) {
+      return (
+        <div className="hub-empty">
+          <p className="muted" role="alert">Couldn’t load watch history: {error}</p>
+          <button className="link-btn" onClick={reload}>Try again</button>
+        </div>
+      );
+    }
     if (!data) return <p className="hub-empty muted">Loading…</p>;
     if (!data.length) return <p className="hub-empty muted">No plays recorded yet.</p>;
     const people = new Set(data.map((p) => p.account)).size;

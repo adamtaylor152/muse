@@ -47,8 +47,8 @@ const cleanDesc = (s?: string | null) =>
 function ListCard({ list, featured = false }: { list: ListSummary; featured?: boolean }) {
   const slots = featured ? 5 : 4;
   const [failed, setFailed] = useState<ReadonlySet<number>>(() => new Set());
-  const pool = (list.items ?? []).filter((t) => t.poster_path && !failed.has(t.id));
-  const art = pool.slice(0, slots);
+  const candidates = (list.items ?? []).filter((t) => t.poster_path).slice(0, slots + 4);
+  const art = candidates.filter((t) => !failed.has(t.id)).slice(0, slots);
   const emptySlots = Math.max(0, slots - art.length);
   const desc = cleanDesc(list.description);
   const onFail = (id: number) => setFailed((prev) => {
