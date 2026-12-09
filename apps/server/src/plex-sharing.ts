@@ -5,6 +5,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { accountToken } from './identity.ts';
+import { logActivity, raise } from './jobs.ts';
 
 type Person = { plexId: string | null; email: string | null };
 
@@ -100,4 +101,108 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     }
     return { libraries: req.body.libraries };
   });
+
+  /** Admin: expiring Plex shares and inactive Plex users (haven't watched in N days, default 90). */
+  app.get<{ Querystring: { inactiveDays?: number } }>('/api/plex/lifecycle', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { inactiveDays: { type: 'integer', minimum: 1, maximum: 3650 } } } },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see this' });
+    const inactiveDays = req.query.inactiveDays ?? 90;
+    const [{ rows: expiring }, { rows: inactive }] = await Promise.all([
+      db.query<{ userId: string; username: string; email: string | null; avatar: string | null; expiresAt: string; note: string | null; revokedAt: string | null }>(
+        `select e.user_id as "userId", u.username, u.email, u.avatar, e.expires_at as "expiresAt", e.note, e.revoked_at as "revokedAt"
+         from plex_share_expiry e join app_user u on u.id = e.user_id
+         where e.revoked_at is null order by e.expires_at asc`,
+      ),
+      db.query<{ userId: string; username: string; email: string | null; avatar: string | null; plexId: string | null; createdAt: string; lastWatchedAt: string | null; plays: number }>(
+        `select u.id as "userId", u.username, u.email, u.avatar, u.plex_id as "plexId", u.created_at as "createdAt",
+           p.last_at as "lastWatchedAt", coalesce(p.plays, 0)::int as plays
+         from app_user u
+         left join (select account, max(stopped_at) as last_at, count(*)::int as plays from play_history group by account) p on p.account = u.plex_id
+         where not ('admin' = any(u.roles)) and u.plex_id is not null
+           and ((p.last_at is not null and p.last_at < now() - make_interval(days => $1))
+                or (p.last_at is null and u.created_at < now() - interval '14 days'))
+         order by p.last_at asc nulls first`,
+        [inactiveDays],
+      ),
+    ]);
+    return { inactiveDays, expiring, inactive };
+  });
+
+  /** Admin: set, extend or clear a user's Plex share expiration date. */
+  app.put<{ Params: { id: string }; Body: { expiresAt: string | null; note?: string } }>('/api/users/:id/plex-expiry', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', required: ['expiresAt'], additionalProperties: false, properties: { expiresAt: { type: ['string', 'null'] }, note: { type: 'string', maxLength: 200 } } },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change this' });
+    if (!req.body.expiresAt) {
+      await db.query(`delete from plex_share_expiry where user_id = $1`, [req.params.id]);
+      return { expiresAt: null };
+    }
+    const when = new Date(req.body.expiresAt);
+    if (Number.isNaN(when.getTime())) return reply.code(400).send({ error: 'Invalid expiration date' });
+    await db.query(
+      `insert into plex_share_expiry (user_id, expires_at, note, revoked_at) values ($1, $2, $3, null)
+       on conflict (user_id) do update set expires_at = excluded.expires_at, note = coalesce(excluded.note, plex_share_expiry.note), revoked_at = null`,
+      [req.params.id, when, req.body.note ?? null],
+    );
+    return { expiresAt: when.toISOString() };
+  });
+
+  /** Admin: immediately enforce all expired Plex shares. */
+  app.post('/api/plex/lifecycle/enforce', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can run this' });
+    return enforceShareExpiries(db, f);
+  });
+
+  /** Signed-in user: whether the guided Direct Play onboarding wizard should be shown. */
+  app.get('/api/me/onboarding', async (req) => {
+    if (!req.user) return { needed: false, completedAt: null, serverName: null };
+    const [{ rows: [u] }, { rows: [srv] }] = await Promise.all([
+      db.query<{ onboardedAt: string | null; roles: string[] }>(`select onboarded_at as "onboardedAt", roles from app_user where id = $1`, [req.user.id]),
+      db.query<{ name: string }>(`select name from media_server where kind = 'plex' order by created_at limit 1`),
+    ]);
+    return {
+      needed: Boolean(u && !u.onboardedAt && !u.roles.includes('admin') && srv),
+      completedAt: u?.onboardedAt ?? null,
+      serverName: srv?.name ?? null,
+    };
+  });
+
+  /** Signed-in user: mark the Direct Play onboarding guide completed. */
+  app.post('/api/me/onboarding/complete', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    await db.query(`update app_user set onboarded_at = coalesce(onboarded_at, now()) where id = $1`, [req.user.id]);
+    return { ok: true };
+  });
+}
+
+/** Daily job: revokes Plex shares whose trial/guest expiration date has passed. */
+export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
+  const { rows } = await db.query<{ userId: string; username: string; plexId: string | null; email: string | null }>(
+    `select e.user_id as "userId", u.username, u.plex_id as "plexId", u.email
+     from plex_share_expiry e join app_user u on u.id = e.user_id
+     where e.revoked_at is null and e.expires_at <= now()`,
+  );
+  let revoked = 0;
+  for (const r of rows) {
+    try {
+      await unsharePlex(db, f, { plexId: r.plexId, email: r.email });
+      await db.query(`update plex_share_expiry set revoked_at = now() where user_id = $1`, [r.userId]);
+      await logActivity(db, { kind: 'plex-share-expired', message: `Ended expired Plex access for ${r.username}` });
+      revoked++;
+    } catch (e) {
+      await raise(db, {
+        kind: 'plex-expiry-failed',
+        tone: 'info',
+        title: `Couldn’t end expired Plex access for ${r.username}`,
+        detail: (e as Error).message,
+        actions: [{ label: 'Dismiss', action: 'dismiss' }],
+        dedupeKey: `plex-expiry:${r.userId}`,
+      });
+    }
+  }
+  return { checked: rows.length, revoked };
 }
