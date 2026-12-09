@@ -12,7 +12,8 @@ import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
 import { sealFields } from './secrets.ts';
-import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
+import { addToLibrary, saveTmdbRecord, syncEpisodes, upsertWork, type TmdbType } from './library.ts';
+import { addAlbum, addArtist, musicBrainz } from './music.ts';
 import { getRetentionConfig, recycleWork, rescueFromRetention, runRetention, syncLeavingSoonCollections, type RetentionConfig } from './retention.ts';
 import { attentionActions } from './routes-core.ts';
 import { playUrlFor, redact } from './routes-mediaserver.ts';
@@ -103,17 +104,80 @@ async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: 
   return { left: Math.max(q.limit - n, 0), limit: q.limit, days: q.days || 7 };
 }
 
+export type RequestRule = {
+  id: string;
+  name: string;
+  priority: number;
+  enabled: boolean;
+  mediaType: 'movie' | 'tv' | 'music' | null;
+  is4k: boolean | null;
+  genres: string[];
+  languages: string[];
+  userIds: string[];
+  targetId: string | null;
+  targetName?: string | null;
+  rootFolderId: string | null;
+  rootFolderPath?: string | null;
+  autoApprove: boolean | null;
+  createdAt: string;
+};
+
+type RuleContext = {
+  mediaType: 'movie' | 'tv' | 'music';
+  is4k?: boolean;
+  genres?: string[];
+  language?: string | null;
+  userId?: string | null;
+};
+
+/** Evaluates enabled request override rules in priority order and returns the first match. */
+export async function matchRequestRule(db: pg.Pool, ctx: RuleContext): Promise<RequestRule | undefined> {
+  const { rows } = await db.query<RequestRule>(
+    `select id, name, priority, enabled, media_type as "mediaType", is_4k as "is4k", genres, languages,
+       user_ids as "userIds", target_id as "targetId", root_folder_id as "rootFolderId", auto_approve as "autoApprove",
+       created_at as "createdAt"
+     from request_rule where enabled order by priority asc, created_at asc`,
+  );
+  const genreSet = new Set((ctx.genres ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean));
+  const lang = ctx.language?.trim().toLowerCase() ?? '';
+  for (const r of rows) {
+    if (r.mediaType && r.mediaType !== ctx.mediaType) continue;
+    if (r.is4k !== null && r.is4k !== Boolean(ctx.is4k)) continue;
+    if (r.genres.length && !r.genres.some((g) => genreSet.has(g.trim().toLowerCase()))) continue;
+    if (r.languages.length && (!lang || !r.languages.some((l) => l.trim().toLowerCase() === lang))) continue;
+    if (r.userIds.length && (!ctx.userId || !r.userIds.includes(ctx.userId))) continue;
+    return r;
+  }
+  return undefined;
+}
+
 const REQ_SELECT = `
-  select r.id, r.status, r.seasons, r.is_4k as "is4k", r.note, r.created_at as "createdAt", r.decided_at as "decidedAt",
-         w.id as "workId", w.title, w.year, w.kind, x.value as "tmdbId", s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath",
+  select r.id, r.status, r.seasons, r.episodes, r.is_4k as "is4k", r.note, r.created_at as "createdAt", r.decided_at as "decidedAt",
+         w.id as "workId", w.title, w.year, w.kind, x.value as "tmdbId",
+         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as "posterPath",
+         s.payload->>'backdrop_path' as "backdropPath",
+         w.metadata->>'artistName' as "artistName",
          u.id as "userId", u.username, u.avatar, d.username as "decidedBy"
   from request r join work w on w.id = r.work_id
   left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current'
   left join source_record s on s.provider = 'tmdb' and s.namespace = x.namespace and s.value = x.value
   left join app_user u on u.id = r.user_id left join app_user d on d.id = r.decided_by`;
 
-export type RequestBody = { type: TmdbType; tmdbId: number; seasons?: number[]; is4k?: boolean; note?: string };
+export type RequestBody = { type: TmdbType; tmdbId: number; seasons?: number[]; episodes?: Record<string, number[]>; is4k?: boolean; note?: string };
+export type MusicRequestBody = { type: 'artist' | 'album'; mbid: string; title?: string; artistName?: string; year?: number | null; note?: string };
 const out = (code: number, body: unknown) => ({ code, body });
+
+function normalizeEpisodes(raw?: Record<string, number[]>): Record<string, number[]> {
+  if (!raw) return {};
+  const cleaned: Record<string, number[]> = {};
+  for (const [k, list] of Object.entries(raw)) {
+    const s = Number(k);
+    if (!Number.isInteger(s) || s < 0 || !Array.isArray(list)) continue;
+    const eps = [...new Set(list.map(Number).filter((n) => Number.isInteger(n) && n >= 1))].sort((a, b) => a - b);
+    if (eps.length) cleaned[String(s)] = eps;
+  }
+  return cleaned;
+}
 
 /** One click: auto-approvers get it added straight away; everyone else creates a pending request. Shared by the API and watchlist sync. */
 export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetch | undefined, u: User | undefined, body: RequestBody): Promise<{ code: number; body: unknown }> {
@@ -124,8 +188,16 @@ export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetc
   const details = (type === 'movie' ? await tmdb.get<Record<string, unknown> & { id: number; title?: string; release_date?: string }>(`/movie/${tmdbId}`, { append_to_response: 'external_ids,release_dates' })
     : await tmdb.get<Record<string, unknown> & { id: number; name?: string; first_air_date?: string }>(`/tv/${tmdbId}`, { append_to_response: 'external_ids,content_ratings' }));
   if (u && overCap(certification(details), u.ratingCap)) return out(403, { error: `This is rated ${certification(details)}, above your limit of ${u.ratingCap}` });
-  const auto = !u || can(u, 'auto_approve') || can(u, `auto_approve_${type === 'movie' ? 'movie' : 'tv'}`);
-  const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; external_ids?: { imdb_id?: string; tvdb_id?: number } };
+  const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; original_language?: string; genres?: { name: string }[]; external_ids?: { imdb_id?: string; tvdb_id?: number } };
+  const rule = await matchRequestRule(db, {
+    mediaType: type,
+    is4k: body.is4k,
+    genres: (d.genres ?? []).map((g) => g.name),
+    language: d.original_language ?? null,
+    userId: u?.id ?? null,
+  });
+  const baseAuto = !u || can(u, 'auto_approve') || can(u, `auto_approve_${type === 'movie' ? 'movie' : 'tv'}`);
+  const auto = rule?.autoApprove !== null && rule?.autoApprove !== undefined ? (can(u, 'admin') || rule.autoApprove) : baseAuto;
   const date = d.release_date || d.first_air_date;
   const ns = type === 'movie' ? 'movie' : 'series';
   const aliases = [{ provider: 'tmdb', namespace: type, value: String(d.id) }, ...(d.external_ids?.imdb_id ? [{ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id }] : []), ...(d.external_ids?.tvdb_id ? [{ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) }] : [])];
@@ -137,19 +209,114 @@ export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetc
     const q = await quotaLeft(db, u, type);
     if (q && q.left === 0) return out(429, { error: `You’ve used your ${q.limit} ${type === 'movie' ? 'movie' : 'TV'} requests for the last ${q.days} days` });
   }
+  const episodes = type === 'tv' ? normalizeEpisodes(body.episodes) : {};
+  const seasons = body.seasons?.length
+    ? [...new Set(body.seasons)]
+    : Object.keys(episodes).map(Number).sort((a, b) => a - b);
   const { rows: [r] } = await db.query<{ id: string }>(
-    `insert into request (work_id, user_id, status, seasons, is_4k, note, decided_at) values ($1, $2, $3, $4, $5, $6, case when $3 = 'approved' then now() end) returning id`,
-    [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.seasons ?? [], Boolean(body.is4k), body.note ?? null],
+    `insert into request (work_id, user_id, status, seasons, episodes, is_4k, note, decided_at) values ($1, $2, $3, $4, $5, $6, $7, case when $3 = 'approved' then now() end) returning id`,
+    [workId, u?.id ?? null, auto ? 'approved' : 'pending', seasons, JSON.stringify(episodes), Boolean(body.is4k), body.note ?? null],
   );
-  if (auto) await approveWork(db, tmdb, workId, type, tmdbId, body.seasons);
+  if (auto) await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
   await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${auto ? ' (approved automatically)' : ''}` });
   await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
-async function approveWork(d: pg.Pool, tmdb: Tmdb | undefined, workId: string, type: TmdbType, tmdbId: number, seasons?: number[]) {
+async function applyRuleRouting(d: pg.Pool, workId: string, rule?: RequestRule) {
+  if (!rule) return;
+  if (rule.targetId) await d.query(`update work set target_id = $2 where id = $1`, [workId, rule.targetId]);
+  if (rule.rootFolderId) await d.query(`update work set root_folder_id = $2 where id = $1`, [workId, rule.rootFolderId]);
+}
+
+async function approveWork(
+  d: pg.Pool,
+  tmdb: Tmdb | undefined,
+  workId: string,
+  type: TmdbType,
+  tmdbId: number,
+  seasons?: number[],
+  episodes?: Record<string, number[]>,
+  rule?: RequestRule,
+) {
   await addToLibrary(d, tmdb!, type, tmdbId);
-  if (type === 'tv' && seasons?.length) await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
+  await applyRuleRouting(d, workId, rule);
+  const epMap = normalizeEpisodes(episodes);
+  const epSeasons = Object.keys(epMap);
+  if (type === 'tv' && epSeasons.length) {
+    // Ensure episode rows exist, then monitor ONLY the requested episodes (plus any full seasons without episode overrides).
+    const existing = await d.query<{ n: number }>(`select count(*)::int as n from unit where work_id = $1 and kind = 'episode'`, [workId]);
+    if (!existing.rows[0]?.n && tmdb) await syncEpisodes(d, tmdb, workId);
+    await d.query(`update unit set monitored = false where work_id = $1 and kind = 'episode'`, [workId]);
+    const wholeSeasons = (seasons ?? []).filter((s) => !epMap[String(s)]);
+    if (wholeSeasons.length) {
+      await d.query(`update unit set monitored = true where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = any ($2::int[])`, [workId, wholeSeasons]);
+    }
+    for (const [sStr, eps] of Object.entries(epMap)) {
+      await d.query(
+        `update unit set monitored = true where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and (numbering->'aired'->>'episode')::int = any ($3::int[])`,
+        [workId, Number(sStr), eps],
+      );
+    }
+    await d.query(`update work set metadata = metadata || jsonb_build_object('requestedEpisodes', $2::jsonb) where id = $1`, [workId, JSON.stringify(epMap)]);
+    await enqueue(d, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
+  } else if (type === 'tv' && seasons?.length) {
+    await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
+  }
+}
+
+/** First-class music requests (artists or individual albums via MusicBrainz). */
+export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: User | undefined, body: MusicRequestBody): Promise<{ code: number; body: unknown }> {
+  if (u && !can(u, 'request')) return out(403, { error: 'Your account can’t make requests' });
+  const mb = musicBrainz(f);
+  const kind = body.type;
+  const ns = kind === 'artist' ? 'artist' : 'release_group';
+  let title = body.title?.trim();
+  let artistName = body.artistName?.trim() || null;
+  let year = body.year ?? null;
+  if (!title) {
+    if (kind === 'artist') {
+      const a = await mb.artist(body.mbid);
+      title = a.name;
+    } else {
+      const rg = await mb.releaseGroup(body.mbid);
+      title = rg.title;
+      artistName = rg.artistCredit;
+      year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
+    }
+  }
+  const { id: workId } = await upsertWork(db, {
+    kind,
+    title: title || 'Untitled',
+    year,
+    aliases: [{ provider: 'musicbrainz', namespace: ns, value: body.mbid }],
+    inLibrary: false,
+  });
+  const coverUrl = kind === 'album' ? `https://coverartarchive.org/release-group/${body.mbid}/front-500` : null;
+  await db.query(
+    `update work set metadata = metadata || $2::jsonb where id = $1`,
+    [workId, { ...(artistName ? { artistName } : {}), ...(coverUrl ? { poster_path: coverUrl } : {}) }],
+  );
+  const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved')`, [workId]);
+  if (dupe.rowCount) return out(409, { error: 'Someone already asked for this' });
+
+  const rule = await matchRequestRule(db, { mediaType: 'music', userId: u?.id ?? null });
+  const baseAuto = !u || can(u, 'auto_approve');
+  const auto = rule?.autoApprove !== null && rule?.autoApprove !== undefined ? (can(u, 'admin') || rule.autoApprove) : baseAuto;
+
+  const { rows: [r] } = await db.query<{ id: string }>(
+    `insert into request (work_id, user_id, status, note, decided_at) values ($1, $2, $3, $4, case when $3 = 'approved' then now() end) returning id`,
+    [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.note ?? null],
+  );
+  if (auto) {
+    const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+    const rootId = rule?.rootFolderId ?? root?.id ?? null;
+    const approvedId = kind === 'artist' ? await addArtist(db, mb, body.mbid, 'all', rootId) : await addAlbum(db, mb, body.mbid, rootId);
+    await applyRuleRouting(db, approvedId, rule);
+  }
+  await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
+  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+  return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
 export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
@@ -195,28 +362,179 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     });
   });
 
-  app.post<{ Body: { type: TmdbType; tmdbId: number; seasons?: number[]; is4k?: boolean; note?: string } }>('/api/requests', {
-    schema: { body: { type: 'object', required: ['type', 'tmdbId'], additionalProperties: false, properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer', minimum: 1 }, seasons: { type: 'array', items: { type: 'integer', minimum: 0 } }, is4k: { type: 'boolean' }, note: { type: 'string', maxLength: 500 } } } },
+  app.post<{ Body: RequestBody }>('/api/requests', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['type', 'tmdbId'],
+        additionalProperties: false,
+        properties: {
+          type: { enum: ['movie', 'tv'] },
+          tmdbId: { type: 'integer', minimum: 1 },
+          seasons: { type: 'array', items: { type: 'integer', minimum: 0 } },
+          episodes: { type: 'object', additionalProperties: { type: 'array', items: { type: 'integer', minimum: 1 } } },
+          is4k: { type: 'boolean' },
+          note: { type: 'string', maxLength: 500 },
+        },
+      },
+    },
   }, async (req, reply) => {
     const r = await createRequest(db, tmdb, f, req.user, req.body);
     return reply.code(r.code).send(r.body);
   });
 
+  app.post<{ Body: MusicRequestBody }>('/api/requests/music', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['type', 'mbid'],
+        additionalProperties: false,
+        properties: {
+          type: { enum: ['artist', 'album'] },
+          mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' },
+          title: { type: 'string', maxLength: 300 },
+          artistName: { type: 'string', maxLength: 300 },
+          year: { type: ['integer', 'null'] },
+          note: { type: 'string', maxLength: 500 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const r = await createMusicRequest(db, f, req.user, req.body);
+    return reply.code(r.code).send(r.body);
+  });
 
   app.post<{ Params: { id: string; action: 'approve' | 'decline' }; Body: { note?: string } }>('/api/requests/:id/:action', {
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, action: { enum: ['approve', 'decline'] } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'manage_requests')) return reply.code(403).send({ error: 'Only request managers can do this' });
-    const { rows: [r] } = await db.query<{ work_id: string; user_id: string | null; seasons: number[]; kind: string; tmdb: string; title: string }>(
-      `select r.work_id, r.user_id, r.seasons, w.kind, w.title, x.value as tmdb from request r join work w on w.id = r.work_id
-       left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current' where r.id = $1 and r.status = 'pending'`, [req.params.id]);
+    const { rows: [r] } = await db.query<{
+      work_id: string; user_id: string | null; seasons: number[]; episodes: Record<string, number[]>; is_4k: boolean;
+      kind: string; tmdb: string | null; mbid: string | null; title: string; payload: { genres?: { name: string }[]; original_language?: string } | null;
+    }>(
+      `select r.work_id, r.user_id, r.seasons, r.episodes, r.is_4k, w.kind, w.title,
+         xt.value as tmdb, xm.value as mbid, s.payload
+       from request r join work w on w.id = r.work_id
+       left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
+       left join external_id xm on xm.work_id = w.id and xm.provider = 'musicbrainz' and xm.status = 'current'
+       left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
+       where r.id = $1 and r.status = 'pending'`, [req.params.id]);
     if (!r) return reply.code(404).send({ error: 'That request was already handled' });
     const approve = req.params.action === 'approve';
     await db.query(`update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note) where id = $1`, [req.params.id, approve ? 'approved' : 'declined', req.user?.id ?? null, req.body?.note ?? null]);
-    if (approve && tmdb && r.tmdb) await approveWork(db, tmdb, r.work_id, r.kind === 'movie' ? 'movie' : 'tv', Number(r.tmdb), r.seasons);
+    if (approve) {
+      if ((r.kind === 'artist' || r.kind === 'album') && r.mbid) {
+        const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
+        const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+        const rootId = rule?.rootFolderId ?? root?.id ?? null;
+        const mb = musicBrainz(f);
+        const approvedId = r.kind === 'artist' ? await addArtist(db, mb, r.mbid, 'all', rootId) : await addAlbum(db, mb, r.mbid, rootId);
+        await applyRuleRouting(db, approvedId, rule);
+      } else if (tmdb && r.tmdb) {
+        const mediaType = r.kind === 'movie' ? 'movie' : 'tv';
+        const rule = await matchRequestRule(db, {
+          mediaType,
+          is4k: r.is_4k,
+          genres: (r.payload?.genres ?? []).map((g) => g.name),
+          language: r.payload?.original_language ?? null,
+          userId: r.user_id,
+        });
+        await approveWork(db, tmdb, r.work_id, mediaType, Number(r.tmdb), r.seasons, r.episodes, rule);
+      }
+    }
     await logActivity(db, { kind: 'request', workId: r.work_id, message: `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
     await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: r.work_id, userId: r.user_id ?? undefined, message: req.body?.note }, f);
     return { ok: true };
+  });
+
+  // ---------- Request Override Rules ----------
+  const RULE_SELECT = `
+    select rr.id, rr.name, rr.priority, rr.enabled, rr.media_type as "mediaType", rr.is_4k as "is4k",
+           rr.genres, rr.languages, rr.user_ids as "userIds",
+           rr.target_id as "targetId", qt.name as "targetName",
+           rr.root_folder_id as "rootFolderId", rf.path as "rootFolderPath",
+           rr.auto_approve as "autoApprove", rr.created_at as "createdAt"
+    from request_rule rr
+    left join quality_target qt on qt.id = rr.target_id
+    left join root_folder rf on rf.id = rr.root_folder_id`;
+
+  app.get('/api/request-rules', async () => (await db.query(`${RULE_SELECT} order by rr.priority asc, rr.created_at asc`)).rows);
+
+  const ruleBodySchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 120 },
+      priority: { type: 'integer', minimum: 0, maximum: 10_000 },
+      enabled: { type: 'boolean' },
+      mediaType: { type: ['string', 'null'], enum: ['movie', 'tv', 'music', null] },
+      is4k: { type: ['boolean', 'null'] },
+      genres: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 60 } },
+      languages: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 10 } },
+      userIds: { type: 'array', maxItems: 100, items: { type: 'string', format: 'uuid' } },
+      targetId: { type: ['string', 'null'], format: 'uuid' },
+      rootFolderId: { type: ['string', 'null'], format: 'uuid' },
+      autoApprove: { type: ['boolean', 'null'] },
+    },
+  };
+
+  app.post<{ Body: Partial<RequestRule> & { name: string } }>('/api/request-rules', {
+    schema: { body: { ...ruleBodySchema, required: ['name'] } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can manage request rules' });
+    const b = req.body;
+    const { rows: [created] } = await db.query<{ id: string }>(
+      `insert into request_rule (name, priority, enabled, media_type, is_4k, genres, languages, user_ids, target_id, root_folder_id, auto_approve)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+      [
+        b.name.trim(),
+        b.priority ?? 100,
+        b.enabled ?? true,
+        b.mediaType ?? null,
+        b.is4k ?? null,
+        (b.genres ?? []).map((g) => g.trim()).filter(Boolean),
+        (b.languages ?? []).map((l) => l.trim().toLowerCase()).filter(Boolean),
+        b.userIds ?? [],
+        b.targetId ?? null,
+        b.rootFolderId ?? null,
+        b.autoApprove ?? null,
+      ],
+    );
+    return reply.code(201).send((await db.query(`${RULE_SELECT} where rr.id = $1`, [created!.id])).rows[0]);
+  });
+
+  app.put<{ Params: { id: string }; Body: Partial<RequestRule> }>('/api/request-rules/:id', {
+    schema: { params: uuidParam, body: ruleBodySchema },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can manage request rules' });
+    const { rows: [cur] } = await db.query<RequestRule>(`${RULE_SELECT} where rr.id = $1`, [req.params.id]);
+    if (!cur) return reply.code(404).send({ error: 'Rule not found' });
+    const b = req.body;
+    await db.query(
+      `update request_rule set name = $2, priority = $3, enabled = $4, media_type = $5, is_4k = $6, genres = $7, languages = $8,
+         user_ids = $9, target_id = $10, root_folder_id = $11, auto_approve = $12 where id = $1`,
+      [
+        req.params.id,
+        b.name !== undefined ? b.name.trim() : cur.name,
+        b.priority ?? cur.priority,
+        b.enabled ?? cur.enabled,
+        b.mediaType !== undefined ? b.mediaType : cur.mediaType,
+        b.is4k !== undefined ? b.is4k : cur.is4k,
+        b.genres !== undefined ? b.genres.map((g) => g.trim()).filter(Boolean) : cur.genres,
+        b.languages !== undefined ? b.languages.map((l) => l.trim().toLowerCase()).filter(Boolean) : cur.languages,
+        b.userIds !== undefined ? b.userIds : cur.userIds,
+        b.targetId !== undefined ? b.targetId : cur.targetId,
+        b.rootFolderId !== undefined ? b.rootFolderId : cur.rootFolderId,
+        b.autoApprove !== undefined ? b.autoApprove : cur.autoApprove,
+      ],
+    );
+    return (await db.query(`${RULE_SELECT} where rr.id = $1`, [req.params.id])).rows[0];
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/request-rules/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can manage request rules' });
+    const r = await db.query(`delete from request_rule where id = $1`, [req.params.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Rule not found' });
   });
 
   app.delete<{ Params: { id: string } }>('/api/requests/:id', { schema: { params: uuidParam } }, async (req, reply) => {

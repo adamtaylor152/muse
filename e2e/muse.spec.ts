@@ -19,11 +19,11 @@ test.afterAll(async () => rm(movies, { recursive: true, force: true }));
 
 test('first run creates the owner account', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Welcome to MUSE' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Welcome to Muse 360' })).toBeVisible();
   await page.getByLabel('Username').fill(username);
   await page.getByLabel('Password').fill(password);
   await page.getByRole('button', { name: 'Create account' }).click();
-  await expect(page.getByRole('heading', { name: 'Welcome to MUSE' })).toBeHidden();
+  await expect(page.getByRole('heading', { name: 'Welcome to Muse 360' })).toBeHidden();
 });
 
 test('adding a folder scans it, and an unknown title shows in library health', async ({ page }) => {
@@ -190,6 +190,31 @@ test('a 100k-episode library paints within a second and scrolls smoothly', async
   await expect(page.locator('.episodes li')).toHaveCount(0);
   await page.locator('.season-card-link').first().click();
   await expect(page.locator('.episodes li')).toHaveCount(10);
+});
+
+test('request routing rules, automatic subtitles, retention, and Tautulli import settings work', async ({ page }) => {
+  await signIn(page);
+
+  // Request routing rules under Settings → People
+  await page.goto('/#/settings?s=people');
+  await expect(page.getByRole('heading', { name: 'Request routing rules' })).toBeVisible();
+  await page.getByRole('button', { name: 'Add a routing rule' }).click();
+  await page.getByLabel('Rule name').fill('Anime 1080p');
+  await page.getByRole('button', { name: 'Save rule' }).click();
+  await expect(page.getByText('Anime 1080p')).toBeVisible();
+  await page.getByRole('button', { name: 'Remove' }).last().click();
+
+  // Automatic subtitles under Settings → Naming and files
+  await page.goto('/#/settings?s=files');
+  await expect(page.getByRole('heading', { name: 'Automatic subtitles' })).toBeVisible();
+
+  // Tautulli option under Settings → Move from another app
+  await page.goto('/#/settings?s=import');
+  await expect(page.getByRole('button', { name: 'Tautulli' })).toBeVisible();
+
+  // History media type filter chips (All / Movies / TV / Music)
+  await page.goto('/#/history');
+  await expect(page.getByRole('button', { name: 'Music' })).toBeVisible();
 });
 
 async function signIn(page: import('@playwright/test').Page) {

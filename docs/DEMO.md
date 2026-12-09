@@ -48,7 +48,7 @@ Things to know:
 - **Plex Home profiles:** the stand-in plex.tv has a Plex Home with the owner (PIN 1234), Kids (little kid, no PIN) and Teen (teen, PIN 2222). Settings → Your account → Plex Home profiles switches the browser to one: Kids and Teen become their own people with their own watchlist and history, capped at G and PG-13 for requests. Switch back to the owner with 1234. Settings → People → Add everyone from Plex brings them in too.
 - **Plex has films MUSE doesn't:** the stand-in Plex lists 8 films (Arrival, Interstellar, …) that aren't in the library, so Settings → Plex and Jellyfin and the note on Home offer to add them. Adding them brings them in as not wanted (filter Movies by "Not wanted"). A reseed puts them back outside the library.
 - **Duplicate copies to clean up:** an older 720p Oppenheimer, a second Severance S01E01 and an old Dune: Part Two rip that only the stand-in Plex lists. They show under Needs attention → Library health → Duplicate copies (`/#/attention`). Cleaning moves them to `.recycle`; undo from Activity.
-- No music in the preview yet.
+- **Leaving Soon, stream policies, routing rules & music plays:** the preview seeds a Leaving Soon retention queue (The Batman and Inception), safe dry-run playback policies, a sample Request Override Rule (`Anime → 1080p TV`), and Plexamp track plays for History → Music and Stats.
 
 ## Demo from Sonarr/Radarr
 

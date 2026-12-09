@@ -31,6 +31,7 @@ export type MbAlbum = {
   firstReleaseDate: string | null;
   disambiguation: string;
   artistCredit: string | null;
+  artistMbid?: string | null;
 };
 
 /** A release: one concrete edition of an album (country, label, format, track list). */
@@ -62,7 +63,7 @@ export type MbTrack = {
 
 export type MbRecording = { mbid: string; title: string; lengthMs: number | null; artistCredit: string | null; disambiguation: string };
 
-type RawCredit = { name: string; joinphrase?: string }[] | undefined;
+type RawCredit = { name: string; joinphrase?: string; artist?: { id: string; name?: string } }[] | undefined;
 type RawArtist = {
   id: string;
   name: string;
@@ -106,6 +107,7 @@ const toAlbum = (r: RawReleaseGroup): MbAlbum => ({
   firstReleaseDate: r['first-release-date'] || null,
   disambiguation: r.disambiguation ?? '',
   artistCredit: credit(r['artist-credit']),
+  ...(r['artist-credit']?.[0]?.artist?.id ? { artistMbid: r['artist-credit'][0].artist.id } : {}),
 });
 
 const toArtist = (r: RawArtist): MbArtist => ({
@@ -191,6 +193,11 @@ export class MusicBrainz {
   async searchArtists(query: string, opts: { limit?: number } = {}): Promise<MbArtist[]> {
     const res = await this.#get<{ artists: RawArtist[] }>('/artist', { query, limit: String(opts.limit ?? 25) });
     return res.artists.map(toArtist);
+  }
+
+  async searchReleaseGroups(query: string, opts: { limit?: number } = {}): Promise<MbAlbum[]> {
+    const res = await this.#get<{ 'release-groups': RawReleaseGroup[] }>('/release-group', { query, limit: String(opts.limit ?? 25) });
+    return (res['release-groups'] ?? []).map(toAlbum);
   }
 
   /** Note: inc=release-groups embeds at most 25 release groups; use releaseGroups() for the full discography. */

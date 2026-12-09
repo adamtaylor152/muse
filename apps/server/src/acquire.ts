@@ -723,6 +723,12 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}`, data: { files: imported } });
   await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
   await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
+  if (w.kind === 'movie' || w.kind === 'series') {
+    const subPolicy = await getSetting<{ enabled?: boolean }>(db, 'subtitles.policy');
+    if (subPolicy?.enabled) {
+      await enqueue(db, 'fetch-subtitles', { workId: w.id }, { dedupeKey: `fetch-subtitles:${w.id}`, priority: -3 });
+    }
+  }
   // If a media server is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
   const hasServer = (await db.query(`select 1 from media_server limit 1`)).rowCount! > 0;
   if (hasServer) {
