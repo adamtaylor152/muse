@@ -13,7 +13,7 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   /** Whether your ratings on Plex come into MUSE (off until you turn it on). */
   app.get('/api/me/plex-ratings', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    return (await db.query(`select plex_ratings_in as "in" from app_user where id = $1`, [req.user.id])).rows[0];
+    return (await db.query(`select plex_ratings_in as "in", plex_id is not null as plex from app_user where id = $1`, [req.user.id])).rows[0];
   });
   app.put<{ Body: { in: boolean } }>('/api/me/plex-ratings', { schema: { body: { type: 'object', required: ['in'], additionalProperties: false, properties: { in: { type: 'boolean' } } } } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
