@@ -75,7 +75,7 @@ export function Watchers({ workId, movie = false, rate = false }: { workId: stri
   const mark = (movie || rate) && me && (
     <>
       {movie && <button className="pill pill-glass watched-btn" aria-pressed={seen} onClick={() => markWatched(workId, { watched: !seen })}>{seen ? 'Watched ✓' : 'Mark watched'}</button>}
-      {rate && <Stars workId={workId} />}
+      {rate && <Stars key={workId} workId={workId} />}
     </>
   );
   if (!data?.length) return mark ? <div className="watchers-row">{mark}</div> : null;

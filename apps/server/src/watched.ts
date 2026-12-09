@@ -104,27 +104,26 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
     const token = await userPlexToken(db, u.id);
     if (!token) continue;
     let failed: { server: string; err: Error } | undefined;
-    const rated: { serverId: string; key: string; rating: number }[] = [];
-    const readAll: { serverId: string; section: string }[] = [];
+    const rated: { serverId: string; key: string; rating?: number }[] = []; // every film and show read, rated or not
+    const since = new Date();
     for (const row of servers) {
       try {
         const access = await serverToken(token, row.settings.machineId, f);
         if (!access) continue; // not shared with them
         let seen = new Map<string, number | undefined>();
         let read: string[] = [];
-        let stars = new Map<string, number>();
+        let stars = new Map<string, number | undefined>();
         await withPlex(db, { ...row, settings: { ...row.settings, token: access } }, f, async (plex) => {
           seen = new Map(); // withPlex retries on another address: start the read over
           stars = new Map();
           const sections = (await plex.sections()).filter((x) => x.type === 'movie' || x.type === 'show');
           for (const sec of sections) {
             for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'episode', watched: true })) seen.set(it.ratingKey, it.lastViewedAt);
-            for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) if (it.userRating) stars.set(it.ratingKey, it.userRating);
+            for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) stars.set(it.ratingKey, it.userRating || undefined);
           }
           read = sections.map((x) => x.key);
         });
         for (const [key, rating] of stars) rated.push({ serverId: row.id, key, rating });
-        for (const section of read) readAll.push({ serverId: row.id, section });
         const keys = [...seen.keys()];
         // `play`, not the play_history snapshot: a stream that finished since the last refresh already counts.
         const added = await db.query(
@@ -147,7 +146,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
       }
     }
     if (!failed) {
-      await applyPlexRatings(db, u.id, rated, readAll); // only after every server was read, so a server that's away clears nothing
+      await applyPlexRatings(db, u.id, rated, since); // only after every server was read, so a server that's away clears nothing
       await resolve(db, `plex-watched:${u.id}`);
     }
     else {
