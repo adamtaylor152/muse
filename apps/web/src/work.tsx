@@ -17,7 +17,7 @@ type Unit = { id: string; title: string | null; airDate: string | null; monitore
 type EpisodeWatch = { unitId: string; account: string; userId: string | null; name: string; avatar: string | null; finished: boolean; lastAt: string };
 type Season = Unit & { episodes: Unit[] };
 type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string }; importedAt: string | null };
-export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[] };
+export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[]; upgradeStatus?: { wanted: boolean; summary: string } | null };
 type Target = { id: string; name: string; isDefault: boolean };
 
 /** /work/:id: library titles from TMDB open their discovery page; music and unmatched titles get a plain header. */
@@ -154,6 +154,12 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
               <div className="season-tools">
                 {admin && <>
                   <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>
+                  <button className="pill pill-glass pill-sm" onClick={async () => {
+                    try {
+                      const r = await api<{ grabbed: boolean; release?: string; message?: string }>(`/works/${workId}/season/${s.number}/search`, { method: 'POST' });
+                      toast(r.grabbed ? `Downloading ${r.release}.` : r.message ?? `No matching releases found for Season ${s.number}.`);
+                    } catch (err) { toast((err as Error).message); }
+                  }}>Search season now</button>
                   <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
                 </>}
                 {me && s.episodes.length > 0 && (s.episodes.every((ep) => mine.has(ep.id))
@@ -212,9 +218,31 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
               {e.episodes && e.episodes.total > 0 && <div className="meter band-meter"><span style={{ width: `${(100 * e.episodes.have) / e.episodes.total}%` }} /></div>}
             </div>
             {admin && (
-              <button className="pill pill-glass hub-btn" onClick={async () => { await api(`/works/${workId}/monitor-future`, { method: 'POST' }); reload(); toast('Only new episodes will be downloaded.'); }}>
-                Only download new episodes
-              </button>
+              <label className="select-label">
+                <span className="sr-only">Episode monitoring strategy</span>
+                <select
+                  aria-label="Monitoring strategy"
+                  defaultValue=""
+                  onChange={async (ev) => {
+                    const preset = ev.target.value;
+                    ev.target.value = '';
+                    if (!preset) return;
+                    try {
+                      await api(`/works/${workId}/monitor-preset`, { json: { preset } });
+                      reload();
+                      toast(`Updated monitoring strategy (${preset.replace('-', ' ')}).`);
+                    } catch (err) { toast((err as Error).message); }
+                  }}
+                >
+                  <option value="">Monitor preset…</option>
+                  <option value="all">All episodes</option>
+                  <option value="future">Future episodes only</option>
+                  <option value="missing">Missing episodes only</option>
+                  <option value="latest-season">Latest season only</option>
+                  <option value="first-season">First season only</option>
+                  <option value="none">Unmonitor all</option>
+                </select>
+              </label>
             )}
           </div>
           <ul className="season-cards">
@@ -270,6 +298,13 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
               {activeTab === 'file' && !series && (
                 data.files.length > 0 ? (
                   <ul className="hub-files">
+                    {data.upgradeStatus && (
+                      <li className="hub-file" style={{ padding: '0.6rem 0.85rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
+                        <span className={data.upgradeStatus.wanted ? 's-wanted' : 's-available'}>
+                          {data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`}
+                        </span>
+                      </li>
+                    )}
                     {data.files.map((f) => (
                       <li key={f.id} className="hub-file">
                         <dl className="spec-strip">
@@ -588,10 +623,24 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
   const [protocol, setProtocol] = useState('');
   const [codec, setCodec] = useState('');
   const [hdr, setHdr] = useState('');
+  const [freeleechOnly, setFreeleechOnly] = useState(false);
+  const [packFilter, setPackFilter] = useState<'' | 'pack' | 'single'>('');
+  const [losslessOnly, setLosslessOnly] = useState(false);
+  const [blocked, setBlocked] = useState<ReadonlySet<string>>(new Set());
   const [open, setOpen] = useState<string>();
   const [override, setOverride] = useState<Record<string, { season: string; episodes: string }>>({});
   // A search in your own words can find anything, so every result shows and you say which episodes it covers.
   const own = Boolean(query);
+
+  const blockRelease = async (d: Decision) => {
+    try {
+      await api(`/works/${workId}/blocklist`, { json: { title: d.release.title, guid: d.release.guid } });
+      setBlocked((prev) => new Set([...prev, d.release.guid]));
+      toast(`Blocklisted ${d.release.title}.`);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
 
   const grab = async (d: Decision) => {
     if (!d.accepted && !confirm(`This release doesn’t fit your Quality Target:\n\n• ${d.rejections.join('\n• ')}\n\nDownload it anyway?`)) return;
@@ -609,15 +658,21 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
     }
   };
 
-  const all = data ?? [];
+  const all = (data ?? []).filter((d) => !blocked.has(d.release.guid));
   const indexers = [...new Set(all.map((d) => d.release.indexer))].sort();
   const resolutions = [...new Set(all.map((d) => d.facts.resolution).filter(Boolean) as string[])].sort((a, b) => (RES_ORDER[b] ?? 0) - (RES_ORDER[a] ?? 0));
   const codecs = [...new Set(all.map((d) => d.facts.codec).filter(Boolean) as string[])].sort();
   const hasHdr = all.some((d) => d.facts.hdr.length) && all.some((d) => !d.facts.hdr.length);
+  const hasFreeleech = all.some((d) => d.release.flags?.includes('freeleech'));
+  const hasPacks = all.some((d) => d.facts.seasonPack) && all.some((d) => !d.facts.seasonPack);
+  const hasMusic = all.some((d) => Boolean((d as Decision & { music?: { lossless?: boolean } | null }).music));
   const shown = all
     .filter((d) => showAll || own || d.accepted)
     .filter((d) => (!res || d.facts.resolution === res) && (!indexer || d.release.indexer === indexer) && (!protocol || d.release.protocol === protocol)
-      && (!codec || d.facts.codec === codec) && (!hdr || (hdr === 'hdr') === d.facts.hdr.length > 0))
+      && (!codec || d.facts.codec === codec) && (!hdr || (hdr === 'hdr') === d.facts.hdr.length > 0)
+      && (!freeleechOnly || Boolean(d.release.flags?.includes('freeleech')))
+      && (!packFilter || (packFilter === 'pack' ? d.facts.seasonPack : !d.facts.seasonPack))
+      && (!losslessOnly || Boolean((d as Decision & { music?: { lossless?: boolean } | null }).music?.lossless)))
     .sort(SORTS[sort]);
   const fits = all.filter((d) => d.accepted).length;
   const pickedUnits = season !== undefined;
@@ -650,6 +705,14 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
             {new Set(all.map((d) => d.release.protocol)).size > 1 && <label className="select-label">Kind
               <select value={protocol} onChange={(e) => setProtocol(e.target.value)}><option value="">Torrent and Usenet</option><option value="torrent">Torrent</option><option value="usenet">Usenet</option></select>
             </label>}
+            {(hasFreeleech || hasPacks || hasMusic) && (
+              <div className="chips" role="group" aria-label="Quick filters">
+                {hasFreeleech && <button type="button" aria-pressed={freeleechOnly} onClick={() => setFreeleechOnly((v) => !v)}>Freeleech</button>}
+                {hasPacks && <button type="button" aria-pressed={packFilter === 'pack'} onClick={() => setPackFilter(packFilter === 'pack' ? '' : 'pack')}>Season packs</button>}
+                {hasPacks && <button type="button" aria-pressed={packFilter === 'single'} onClick={() => setPackFilter(packFilter === 'single' ? '' : 'single')}>Single episodes</button>}
+                {hasMusic && <button type="button" aria-pressed={losslessOnly} onClick={() => setLosslessOnly((v) => !v)}>Lossless only</button>}
+              </div>
+            )}
           </div>
           <p className="muted">
             {own ? `${all.length} releases for “${query}”. Check each name: say which episodes it covers if it isn’t this title’s usual name.` : `${fits} of ${all.length} releases fit your Quality Target.`}
@@ -676,6 +739,16 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
                       {coverage(d.facts) && <span className="tag">{coverage(d.facts)}</span>}
                       {d.facts.languages.filter((l) => l !== 'english').slice(0, 3).map((l) => <span key={l} className="tag">{l[0]!.toUpperCase() + l.slice(1)}</span>)}
                       {r.flags?.map((f) => <span key={f} className="tag tag-info">{f === 'freeleech' ? 'Freeleech' : f === 'halfleech' ? 'Half leech' : f === 'doubleupload' ? 'Double upload' : f[0]!.toUpperCase() + f.slice(1)}</span>)}
+                      {(() => {
+                        const m = (d as Decision & { music?: { formats: string[]; lossless: boolean; bitDepth?: number; sampleRateKhz?: number; bitrateKbps?: number } | null }).music;
+                        if (!m) return null;
+                        return (
+                          <>
+                            <span className={`tag ${m.lossless ? 'tag-res' : ''}`}>{m.formats[0]?.toUpperCase()}{m.sampleRateKhz ? ` ${m.sampleRateKhz}kHz` : m.bitrateKbps ? ` ${m.bitrateKbps}kbps` : ''}</span>
+                            {m.lossless && <span className="tag tag-info">Lossless</span>}
+                          </>
+                        );
+                      })()}
                     </span>
                     <small className="muted">{[r.indexer, r.sizeBytes && bytes(r.sizeBytes), r.protocol === 'torrent' ? `${r.seeders ?? 0} seeders${r.peers !== undefined ? `, ${r.peers} peers` : ''}` : 'Usenet', r.publishedAt && ago(r.publishedAt), d.facts.group && `by ${d.facts.group}`].filter(Boolean).join(', ')}</small>
                     <small className={d.accepted ? 's-available' : 's-problem'}>
@@ -690,7 +763,10 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
                       </span>
                     )}
                   </div>
-                  <button className={d.accepted && d.rank === 1 && !own ? 'pill pill-white' : 'pill pill-glass'} onClick={() => grab(d)}>{d.accepted ? 'Download' : 'Download anyway'}</button>
+                  <div className="row-actions">
+                    <button className={d.accepted && d.rank === 1 && !own ? 'pill pill-white' : 'pill pill-glass'} onClick={() => grab(d)}>{d.accepted ? 'Download' : 'Download anyway'}</button>
+                    <button type="button" className="pill pill-glass pill-sm" title="Blocklist this release so Muse 360 never picks it" onClick={() => void blockRelease(d)}>Block</button>
+                  </div>
                 </li>
               );
             })}
@@ -760,16 +836,50 @@ function EditionPicker({ workId, onClose }: { workId: string; onClose: () => voi
 type Album ={ id: string; title: string; year: number | null; monitored: boolean; cover: string | null; type: string | null; tracks: number; have: number; files: number };
 
 function Artist({ entry }: { entry: Entry }) {
-  const { data } = useApi<{ albums: Album[] }>(`/music/artists/${entry.id}`, ['activity']);
+  const { data, reload } = useApi<{ artist?: { metadata?: { monitorAlbums?: 'all' | 'future' | 'none' } }; albums: Album[] }>(`/music/artists/${entry.id}`, ['activity']);
   const admin = canDo(useMe(), 'admin');
+  const [searching, setSearching] = useState(false);
   const monitor = async (a: Album) => {
     await api(`/works/${a.id}`, { method: 'PATCH', json: { monitored: !a.monitored } });
     toast(a.monitored ? `${a.title} won’t be downloaded.` : `Looking for ${a.title}.`);
+    reload();
+  };
+  const setStrategy = async (monitorAlbums: 'all' | 'future' | 'none') => {
+    try {
+      const r = await api<{ albumsUpdated: number }>(`/music/artists/${entry.id}/monitor`, { method: 'PATCH', json: { monitorAlbums, applyToExisting: true } });
+      toast(`Monitoring set to “${monitorAlbums}” (${r.albumsUpdated} albums updated).`);
+      reload();
+    } catch (e) { toast((e as Error).message); }
+  };
+  const searchMissing = async () => {
+    setSearching(true);
+    try {
+      const r = await api<{ queued: number }>(`/music/artists/${entry.id}/search-missing`, { method: 'POST' });
+      toast(r.queued ? `Searching for ${r.queued} missing ${r.queued === 1 ? 'album' : 'albums'}.` : 'All monitored albums already have files.');
+    } catch (e) { toast((e as Error).message); } finally { setSearching(false); }
   };
   return (
     <div className="page">
-      <h1 className="page-title">{entry.title}</h1>
-      <p className="muted">{data ? `${data.albums.length} albums and EPs` : 'Loading…'}</p>
+      <div className="page-head">
+        <div>
+          <span className="page-kicker kicker-music">Music · Artist</span>
+          <h1 className="page-title">{entry.title}</h1>
+          <p className="muted">{data ? `${data.albums.length} albums and EPs` : 'Loading…'}</p>
+        </div>
+        {admin && (
+          <div className="toolbar">
+            <label className="select-label">
+              <span className="sr-only">Monitor albums</span>
+              <select aria-label="Monitor albums" value={data?.artist?.metadata?.monitorAlbums ?? 'all'} onChange={(e) => void setStrategy(e.target.value as 'all' | 'future' | 'none')}>
+                <option value="all">Monitor all albums</option>
+                <option value="future">Monitor future albums only</option>
+                <option value="none">Don’t monitor albums</option>
+              </select>
+            </label>
+            <button className="pill pill-white" disabled={searching} onClick={() => void searchMissing()}>{searching ? 'Searching…' : 'Search missing albums'}</button>
+          </div>
+        )}
+      </div>
       <div className="grid grid-square">
         {data?.albums.map((a) => (
           <div key={a.id} className="card poster-card square">
@@ -778,7 +888,15 @@ function Artist({ entry }: { entry: Entry }) {
               <span className={`badge badge-${a.have && a.have >= a.tracks ? 'available' : a.monitored ? 'wanted' : 'off'}`}>{a.have && a.have >= a.tracks ? 'Have it' : a.have ? `${a.have} of ${a.tracks}` : a.monitored ? 'Wanted' : 'Skipped'}</span>
             </Link>
             <span className="card-title">{a.title}</span>
-            <span className="card-sub">{[a.year, a.type === 'EP' ? 'EP' : null].filter(Boolean).join(', ')}{admin && <button className="link-btn" onClick={() => monitor(a)}>{a.monitored ? 'Skip' : 'Download'}</button>}</span>
+            <span className="card-sub">
+              {[a.year, a.type === 'EP' ? 'EP' : null].filter(Boolean).join(', ')}
+              {admin && (
+                <>
+                  {' · '}<button className="link-btn" onClick={() => void monitor(a)}>{a.monitored ? 'Skip' : 'Monitor'}</button>
+                  {' · '}<button className="link-btn" onClick={async () => { await api(`/works/${a.id}/search`, { method: 'POST' }); toast(`Searching for ${a.title}.`); }}>Search</button>
+                </>
+              )}
+            </span>
           </div>
         ))}
       </div>

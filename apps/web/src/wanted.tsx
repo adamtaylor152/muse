@@ -320,14 +320,15 @@ export function Blocklist() {
 
 // ---------- Import files from a folder ----------
 type Proposal = {
-  path: string; size: number; quality: string; inLibrary: boolean; confidence: 'high' | 'low' | 'none'; reason: string;
+  path: string; size: number; mediaKind?: 'video' | 'audio'; quality: string; existingQuality?: string | null; downgradeWarning?: string | null;
+  inLibrary: boolean; confidence: 'high' | 'low' | 'none'; reason: string;
   match: { workId: string; title: string; year: number | null; kind: string; season?: number; episodes?: number[]; label: string } | null;
 };
 type Choice = { on: boolean; workId?: string; title?: string; kind?: string; season?: number; episodes?: string };
 
 const CONFIDENCE = { high: ['Sure', 's-available'], low: ['Check this', 's-wanted'], none: ['No match', 's-problem'] } as const;
 
-/** Type to find a title in your library. */
+/** Type to find a movie, TV show, or music album in your library. */
 function TitlePicker({ value, onPick }: { value?: string; onPick: (e: IndexEntry) => void }) {
   const [q, setQ] = useState(value ?? '');
   const [hits, setHits] = useState<IndexEntry[]>([]);
@@ -335,15 +336,15 @@ function TitlePicker({ value, onPick }: { value?: string; onPick: (e: IndexEntry
   useEffect(() => setQ(value ?? ''), [value]);
   useEffect(() => {
     if (!open || q.trim().length < 2) return setHits([]);
-    const t = setTimeout(() => api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(q.trim())}&limit=8`).then((l) => setHits(l.filter((e) => e.type !== 'music')), () => setHits([])), 200);
+    const t = setTimeout(() => api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(q.trim())}&limit=8`).then((l) => setHits(l.filter((e) => e.kind !== 'artist')), () => setHits([])), 200);
     return () => clearTimeout(t);
   }, [q, open]);
   return (
     <div className="picker">
-      <input value={q} aria-label="Title" placeholder="Pick a title" onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)} onChange={(e) => setQ(e.target.value)} />
+      <input value={q} aria-label="Title" placeholder="Pick a title or album" onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)} onChange={(e) => setQ(e.target.value)} />
       {open && hits.length > 0 && (
         <ul role="listbox">
-          {hits.map((h) => <li key={h.id} role="option" aria-selected={false} onMouseDown={() => { onPick(h); setQ(`${h.title}${h.year ? ` (${h.year})` : ''}`); setOpen(false); }}>{h.title}{h.year ? ` (${h.year})` : ''} <small className="muted">{h.type === 'tv' ? 'TV' : 'Movie'}</small></li>)}
+          {hits.map((h) => <li key={h.id} role="option" aria-selected={false} onMouseDown={() => { onPick(h); setQ(`${h.title}${h.year ? ` (${h.year})` : ''}`); setOpen(false); }}>{h.title}{h.year ? ` (${h.year})` : ''} <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small></li>)}
         </ul>
       )}
     </div>
@@ -351,23 +352,28 @@ function TitlePicker({ value, onPick }: { value?: string; onPick: (e: IndexEntry
 }
 
 export function ImportFiles() {
+  const { data: quickRoots } = useApi<{ path: string; label: string }[]>('/import-files/roots');
   const [path, setPath] = useState(() => localStorage.getItem('muse.importPath') ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<{ files: Proposal[]; truncated: boolean }>();
   const [choices, setChoices] = useState<Choice[]>([]);
   const [mode, setMode] = useState<'keep' | 'move'>('keep');
+  const [kindFilter, setKindFilter] = useState<'all' | 'video' | 'audio'>('all');
 
-  const scan = async (e?: FormEvent) => {
+  const scan = async (e?: FormEvent, overridePath?: string) => {
     e?.preventDefault();
+    const target = (overridePath ?? path).trim();
+    if (!target) return;
     setBusy(true);
     setError(undefined);
     try {
-      const r = await api<{ files: Proposal[]; truncated: boolean }>('/import-files/scan', { json: { path: path.trim() } });
-      localStorage.setItem('muse.importPath', path.trim());
+      const r = await api<{ files: Proposal[]; truncated: boolean }>('/import-files/scan', { json: { path: target } });
+      localStorage.setItem('muse.importPath', target);
       setResult(r);
+      setKindFilter('all');
       setChoices(r.files.map((f) => ({
-        on: Boolean(f.match) && f.confidence === 'high' && !f.inLibrary,
+        on: Boolean(f.match) && f.confidence === 'high' && !f.inLibrary && !f.downgradeWarning,
         workId: f.match?.workId, title: f.match ? `${f.match.title}${f.match.year ? ` (${f.match.year})` : ''}` : undefined, kind: f.match?.kind,
         season: f.match?.season, episodes: f.match?.episodes?.join(', '),
       })));
@@ -393,6 +399,7 @@ export function ImportFiles() {
     }
   };
   const allOn = choices.length > 0 && choices.every((c, i) => c.on || !c.workId || result?.files[i]?.inLibrary);
+  const hasBothKinds = Boolean(result?.files.some((f) => f.mediaKind === 'audio') && result?.files.some((f) => f.mediaKind !== 'audio'));
 
   return (
     <div className="page">
@@ -400,7 +407,14 @@ export function ImportFiles() {
         <span className="page-kicker">Activity · Import</span>
         <h1 className="page-title">Import files</h1>
       </div>
-      <p className="lede">Bring in files you already have from any folder Muse 360 can see. Muse 360 suggests which title and episodes each file is; fix anything that’s wrong, then import.</p>
+      <p className="lede">Bring in movies, TV episodes, or music albums you already have from any folder Muse 360 can see. Muse 360 flags potential downgrades and maps tracks automatically.</p>
+      {quickRoots && quickRoots.length > 0 && (
+        <div className="chips" role="group" aria-label="Quick-pick folders" style={{ marginBottom: '0.6rem' }}>
+          {quickRoots.map((r) => (
+            <button key={r.path} type="button" onClick={() => { setPath(r.path); void scan(undefined, r.path); }}>{r.label}</button>
+          ))}
+        </div>
+      )}
       <form className="inline-form" onSubmit={scan}>
         <label className="field grow">Folder
           <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/downloads/finished" required pattern="/.*" title="A full path, starting with /" />
@@ -409,30 +423,45 @@ export function ImportFiles() {
       </form>
       {error && <p className="form-error" role="alert">{error}</p>}
       {result && (
-        !result.files.length ? <p className="empty">No video files in that folder.</p> : (
+        !result.files.length ? <p className="empty">No video or audio files in that folder.</p> : (
           <>
-            <p className="muted">{plural(result.files.length, 'video file')}{result.truncated ? ' (the first 1,000; import these, then look again)' : ''}.
-              {' '}<label className="pick-all"><input type="checkbox" checked={allOn} onChange={() => setChoices((c) => c.map((x, i) => ({ ...x, on: !allOn && Boolean(x.workId) && !result.files[i]!.inLibrary })))} /> Pick every matched file</label>
-            </p>
+            <div className="toolbar" style={{ marginTop: '0.6rem' }}>
+              <p className="muted">{plural(result.files.length, 'media file')}{result.truncated ? ' (the first 1,000; import these, then look again)' : ''}.
+                {' '}<label className="pick-all"><input type="checkbox" checked={allOn} onChange={() => setChoices((c) => c.map((x, i) => ({ ...x, on: !allOn && Boolean(x.workId) && !result.files[i]!.inLibrary })))} /> Pick every matched file</label>
+              </p>
+              {hasBothKinds && (
+                <div className="chips" role="group" aria-label="Media kind">
+                  <button aria-pressed={kindFilter === 'all'} onClick={() => setKindFilter('all')}>All</button>
+                  <button aria-pressed={kindFilter === 'video'} onClick={() => setKindFilter('video')}>Video</button>
+                  <button aria-pressed={kindFilter === 'audio'} onClick={() => setKindFilter('audio')}>Music</button>
+                </div>
+              )}
+            </div>
             <div className="table-wrap">
               <table className="data import-table">
-                <thead><tr><th scope="col"><span className="sr-only">Import</span></th><th scope="col">File</th><th scope="col">Title</th><th scope="col">Episodes</th><th scope="col">Match</th></tr></thead>
+                <thead><tr><th scope="col"><span className="sr-only">Import</span></th><th scope="col">File</th><th scope="col">Title / Album</th><th scope="col">Episodes</th><th scope="col">Match</th></tr></thead>
                 <tbody>
                   {result.files.map((f, i) => {
+                    if (kindFilter === 'audio' && f.mediaKind !== 'audio') return null;
+                    if (kindFilter === 'video' && f.mediaKind === 'audio') return null;
                     const c = choices[i]!;
                     const [word, cls] = f.inLibrary ? ['Already in your library', 'muted'] as const : CONFIDENCE[c.workId && !f.match ? 'high' : f.confidence];
                     return (
                       <tr key={f.path} className={c.on ? '' : 'off'}>
                         <td><input type="checkbox" aria-label={`Import ${f.path.split('/').pop()}`} checked={c.on} disabled={!c.workId || f.inLibrary} onChange={(e) => set(i, { on: e.target.checked })} /></td>
-                        <td><div className="file-cell"><span className="release-title">{f.path.split('/').pop()}</span><small className="muted">{[f.quality, bytes(f.size)].filter(Boolean).join(', ')}</small></div></td>
-                        <td><TitlePicker value={c.title} onPick={(e) => set(i, { workId: e.id, title: `${e.title}${e.year ? ` (${e.year})` : ''}`, kind: e.type === 'tv' ? 'series' : 'movie', on: !f.inLibrary })} /></td>
+                        <td><div className="file-cell"><span className="release-title">{f.path.split('/').pop()}</span><small className="muted">{[f.mediaKind === 'audio' ? 'Music' : null, f.quality, bytes(f.size)].filter(Boolean).join(' · ')}</small></div></td>
+                        <td><TitlePicker value={c.title} onPick={(e) => set(i, { workId: e.id, title: `${e.title}${e.year ? ` (${e.year})` : ''}`, kind: e.type === 'tv' ? 'series' : e.type === 'music' ? 'album' : 'movie', on: !f.inLibrary })} /></td>
                         <td>{c.kind === 'series' ? (
                           <span className="episode-pick">
                             <label>S <input type="number" min={0} value={c.season ?? 1} onChange={(e) => set(i, { season: Number(e.target.value) })} aria-label="Season" /></label>
                             <label>E <input value={c.episodes ?? ''} onChange={(e) => set(i, { episodes: e.target.value })} placeholder="1, 2" aria-label="Episodes" /></label>
                           </span>
                         ) : <span className="muted">—</span>}</td>
-                        <td><span className={cls}>{word}</span>{f.reason && !f.inLibrary && <small className="muted block">{f.reason}</small>}</td>
+                        <td>
+                          <span className={cls}>{word}</span>
+                          {f.downgradeWarning && !f.inLibrary && <small className="s-wanted block">⚠ {f.downgradeWarning}</small>}
+                          {f.reason && !f.inLibrary && <small className="muted block">{f.reason}</small>}
+                        </td>
                       </tr>
                     );
                   })}
