@@ -706,7 +706,7 @@ a.row-title:hover { text-decoration: underline; }
   transition: background 0.15s, border-color 0.15s;
 }
 .cal-month-pick:hover { background: var(--surface-2); border-color: var(--hairline-strong); }
-.cal-month-pick:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cal-month-pick:focus-within { outline: 2px solid var(--brand-indigo); outline-offset: 2px; box-shadow: var(--focus-ring); }
 .cal-month { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); white-space: nowrap; }
 .cal-month-pick svg { width: 15px; height: 15px; color: var(--muted); flex: none; }
 .cal-month-pick input[type='month'] {
@@ -1432,7 +1432,7 @@ span.row-poster { display: block; }
   transition: border-color 0.15s, background 0.15s;
 }
 .lists-search-wrap input::placeholder { color: var(--muted); }
-.lists-search-wrap input:focus { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-color: var(--hairline-strong); background: var(--surface-2); }
+.lists-search-wrap input:focus { outline: none; border-color: var(--brand-indigo); background: var(--surface-2); box-shadow: var(--focus-ring); }
 .lists-search .pill { height: 38px; padding: 0 14px; border-radius: 10px; font-size: 13px; }
 .list-section { display: grid; gap: 16px; margin-top: 8px; }
 .list-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
@@ -1449,7 +1449,7 @@ span.row-poster { display: block; }
   transform: translateY(-3px); background: var(--surface-2); border-color: var(--hairline-strong);
   box-shadow: var(--rim-strong), 0 18px 40px rgb(0 0 0 / 0.45);
 }
-.rail .list-card { width: clamp(290px, 26vw, 360px); flex-shrink: 0; scroll-snap-align: start; }
+.shelf-track > .list-card { width: clamp(290px, 26vw, 360px); flex-shrink: 0; scroll-snap-align: start; }
 .list-mosaic {
   position: relative; aspect-ratio: 8 / 3; display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px;
   border-bottom: 1px solid var(--hairline); overflow: hidden;

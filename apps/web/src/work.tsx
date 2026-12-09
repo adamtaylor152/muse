@@ -63,7 +63,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const [edition, setEdition] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [hubTab, setHubTab] = useState<'file' | 'watch' | 'log'>();
-  if (!data) return null;
+  if (!data) return <>{between}</>;
   const e = data.entry;
 
   const patch = async (body: object) => {
@@ -124,11 +124,30 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
     : data.files.length ? undefined
     : e.monitored ? 'Not downloaded yet. Muse 360 is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
 
+  const unmatchedCallout = admin && unmatched.length > 0 && (
+    <div className="callout">
+      <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
+      <p className="muted">{season !== undefined ? 'Drag a file onto its episode below, or pick the episode from the list.' : 'Drag a file onto its episode on its season page, or pick the episode from the list.'}</p>
+      <ul className="unmatched">
+        {unmatched.map((f) => (
+          <li key={f.id} draggable onDragStart={(ev) => { ev.dataTransfer.setData('application/x-muse-file', f.id); ev.dataTransfer.effectAllowed = 'link'; }}>
+            <span className="file-name">{f.path.split('/').pop()}</span>
+            <select aria-label={`Episode for ${f.path.split('/').pop()}`} value="" onChange={(ev) => ev.target.value && matchFile(f.id, [ev.target.value])}>
+              <option value="">Pick an episode…</option>
+              {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
+            </select>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+
   if (season !== undefined) {
     const s = data.seasons.find((x) => x.number === season);
     return (
       <div className="work-panel work-panel-season">
         <div className="title-col">
+          {unmatchedCallout}
           {!s ? <p className="empty">There’s no season {season}.</p> : (
             <div>
               <div className="season-tools">
@@ -220,23 +239,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
           </div>
         </div>
 
-        {admin && unmatched.length > 0 && (
-          <div className="callout">
-            <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
-            <p className="muted">Drag a file onto its episode on its season page, or pick the episode from the list.</p>
-            <ul className="unmatched">
-              {unmatched.map((f) => (
-                <li key={f.id} draggable onDragStart={(ev) => { ev.dataTransfer.setData('application/x-muse-file', f.id); ev.dataTransfer.effectAllowed = 'link'; }}>
-                  <span className="file-name">{f.path.split('/').pop()}</span>
-                  <select aria-label={`Episode for ${f.path.split('/').pop()}`} value="" onChange={(ev) => ev.target.value && matchFile(f.id, [ev.target.value])}>
-                    <option value="">Pick an episode…</option>
-                    {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
-                  </select>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        {unmatchedCallout}
 
         <div className={admin ? 'hub-grid' : 'hub-grid hub-grid-single'}>
           <div className="hub-card hub-main">
