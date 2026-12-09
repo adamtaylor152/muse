@@ -6,6 +6,7 @@ import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
 import { can, USER_COLS, type User } from './auth.ts';
+import { dropCollections, syncCollections } from './collections.ts';
 import { enqueue } from './jobs.ts';
 import { createRequest } from './routes-people.ts';
 import { traktList, TraktError, type ListTitle, type TraktClient } from './trakt.ts';
@@ -14,9 +15,9 @@ type Fetch = typeof fetch;
 export type Ctx = { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator; fetch?: Fetch; t: TraktClient };
 export type List = { id: string; source: string; title: string; description: string; url?: string | null; owner?: string | null; count: number; builtAt: string; items: ListTitle[] };
 export type Mode = 'shelf' | 'watchlist' | 'add';
-export type Options = { types?: ('movie' | 'tv')[]; minRating?: number; yearFrom?: number; yearTo?: number; perSync?: number; onLeave?: 'keep' | 'unmonitor' };
+export type Options = { types?: ('movie' | 'tv')[]; minRating?: number; yearFrom?: number; yearTo?: number; perSync?: number; onLeave?: 'keep' | 'unmonitor'; plexCollection?: boolean };
 type Sub = { id: string; user_id: string; list_id: string; title: string; mode: Mode; options: Options };
-export type Result = { added: number; requested: number; watchlisted: number; owned: number; excluded: number; filtered: number; waiting: number; refused: number; left: number; error?: string };
+export type Result = { added: number; requested: number; watchlisted: number; owned: number; excluded: number; filtered: number; waiting: number; refused: number; left: number; error?: string; plex?: string };
 
 const ID = '^(muse|trakt|tmdb)-[a-z0-9-]{1,40}$|^me-(watchlist|recs-movie|recs-tv|list-[0-9]{1,12})$';
 const unavailable = 'Lists come from the MUSE aggregator, and this install doesn’t use it';
@@ -153,6 +154,8 @@ export async function syncSubscription(ctx: Ctx, subId: string): Promise<Result 
         } else r.waiting++; // TMDB or the aggregator away: next sync
       }
     }
+    // Kept as a collection on Plex (admins turn it on); turned off, MUSE deletes the collections it made.
+    r.plex = await syncCollections(db, ctx.fetch, sub, sub.options.plexCollection ? list.items.filter((i) => matches(i, sub.options)) : []);
   } catch (err) {
     r.error = (err as Error).message;
   }
@@ -162,7 +165,7 @@ export async function syncSubscription(ctx: Ctx, subId: string): Promise<Result 
 
 /** Every subscription, one after another (scheduled, and after a list is subscribed to). */
 export async function syncLists(ctx: Ctx) {
-  for (const { id } of (await ctx.db.query<{ id: string }>(`select id from list_subscription where mode <> 'shelf' order by synced_at nulls first`)).rows) await syncSubscription(ctx, id);
+  for (const { id } of (await ctx.db.query<{ id: string }>(`select id from list_subscription where mode <> 'shelf' or options->>'plexCollection' = 'true' order by synced_at nulls first`)).rows) await syncSubscription(ctx, id);
 }
 
 const OPTIONS = {
@@ -174,6 +177,7 @@ const OPTIONS = {
     yearTo: { type: 'integer', minimum: 1870, maximum: 2200 },
     perSync: { type: 'integer', minimum: 1, maximum: 200 },
     onLeave: { enum: ['keep', 'unmonitor'] },
+    plexCollection: { type: 'boolean' },
   },
 } as const;
 const MODE = { enum: ['shelf', 'watchlist', 'add'] } as const;
@@ -226,30 +230,35 @@ export function listsRoutes(app: FastifyInstance, ctx: Ctx) {
     schema: { body: { type: 'object', required: ['listId', 'mode'], additionalProperties: false, properties: { listId: { type: 'string', pattern: ID }, mode: MODE, options: OPTIONS } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    if (req.body.options?.plexCollection && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can keep a list as a Plex collection' });
     let list: List;
     try { list = await getList(ctx, req.user.id, req.body.listId); } catch (e) { return failed(reply, e); }
     const { rows: [s] } = await db.query<{ id: string }>(
       `insert into list_subscription (user_id, list_id, title, mode, options) values ($1, $2, $3, $4, $5)
        on conflict (user_id, list_id) do update set title = $3, mode = $4, options = $5 returning id`,
       [req.user.id, list.id, list.title, req.body.mode, JSON.stringify(req.body.options ?? {})]);
-    if (req.body.mode !== 'shelf') await enqueue(db, 'sync-list', { id: s!.id }, { dedupeKey: `sync-list:${s!.id}` });
+    if (req.body.mode !== 'shelf' || req.body.options?.plexCollection) await enqueue(db, 'sync-list', { id: s!.id }, { dedupeKey: `sync-list:${s!.id}` });
     return reply.code(201).send((await db.query(`${SUB_SELECT} where id = $1`, [s!.id])).rows[0]);
   });
   app.patch<{ Params: { id: string }; Body: { mode?: Mode; options?: Options } }>('/api/lists/subscriptions/:id', {
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', additionalProperties: false, properties: { mode: MODE, options: OPTIONS } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    if (req.body.options?.plexCollection && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can keep a list as a Plex collection' });
     const { rowCount } = await db.query(`update list_subscription set mode = coalesce($3, mode), options = coalesce($4, options) where id = $1 and user_id = $2`,
       [req.params.id, req.user.id, req.body.mode ?? null, req.body.options ? JSON.stringify(req.body.options) : null]);
     if (!rowCount) return reply.code(404).send({ error: 'No such subscription' });
     await enqueue(db, 'sync-list', { id: req.params.id }, { dedupeKey: `sync-list:${req.params.id}` });
     return (await db.query(`${SUB_SELECT} where id = $1`, [req.params.id])).rows[0];
   });
-  /** Unsubscribes. What it added stays in the library. */
+  /** Unsubscribes. What it added stays in the library; the Plex collections it made are deleted. */
   app.delete<{ Params: { id: string } }>('/api/lists/subscriptions/:id', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    const { rowCount } = await db.query(`delete from list_subscription where id = $1 and user_id = $2`, [req.params.id, req.user.id]);
-    return rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'No such subscription' });
+    if (!(await db.query(`select 1 from list_subscription where id = $1 and user_id = $2`, [req.params.id, req.user.id])).rowCount) return reply.code(404).send({ error: 'No such subscription' });
+    const plex = await dropCollections(db, ctx.fetch, req.params.id);
+    if (plex) return reply.code(502).send({ error: `Couldn’t delete the Plex collection, so you’re still subscribed. ${plex}` });
+    await db.query(`delete from list_subscription where id = $1`, [req.params.id]);
+    return reply.code(204).send();
   });
   app.post<{ Params: { id: string } }>('/api/lists/subscriptions/:id/sync', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
