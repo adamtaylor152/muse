@@ -62,7 +62,7 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   const login = async (username: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password: 'a password' } })).headers['set-cookie']).split(';')[0]! });
   const k = await login('kid');
   const rate = (id: string, rating: number | null, headers = k) => app.inject({ method: 'PUT', url: `/api/works/${id}/rating`, headers, payload: { rating } });
-  const mine = async () => Object.fromEntries((await db.query(`select w.title, r.rating from user_rating r join work w on w.id = r.work_id where r.user_id = $1`, [kid.id])).rows.map((r) => [r.title, r.rating]));
+  const mine = async () => Object.fromEntries((await db.query(`select w.title, r.rating from user_rating r join work w on w.id = r.work_id where r.user_id = $1 and r.rating is not null`, [kid.id])).rows.map((r) => [r.title, r.rating]));
 
   // MUSE → Plex, with the kid's own server token.
   assert.deepEqual((await rate(dune, 8)).json(), { rating: 8, onPlex: true });
@@ -104,6 +104,14 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   // A rating changed in MUSE after a read began isn't overwritten or cleared by that read.
   await applyPlexRatings(db, kid.id, [{ serverId: srv.id, key: '10', rating: 2 }, { serverId: srv.id, key: '20' }], new Date(Date.now() - 3_600_000));
   assert.deepEqual([(await mine()).Dune, (await mine())['The Bear']], [6, 9]);
+  // Nor is one cleared in MUSE after it began brought back by it.
+  await rate(bear, null);
+  await applyPlexRatings(db, kid.id, [{ serverId: srv.id, key: '20', rating: 9 }], new Date(Date.now() - 3_600_000));
+  assert.equal((await mine())['The Bear'], undefined);
+  assert.deepEqual((await app.inject({ url: `/api/works/${bear}/rating`, headers: k })).json(), { rating: null });
+  // A read that began after the clear does bring in a rating made on Plex since.
+  await applyPlexRatings(db, kid.id, [{ serverId: srv.id, key: '20', rating: 8 }], new Date(Date.now() + 1000));
+  assert.equal((await mine())['The Bear'], 8);
 
   // Two servers have it and one fails: the other still gets it, and the answer says which didn't.
   const { rows: [cabin] } = await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Cabin', '{"url":"http://cabin:32400","token":"owner","machineId":"M1"}') returning id`);
@@ -113,5 +121,10 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   assert.deepEqual(sent, ['kid-on-m1 10=7']);
   assert.equal(both.onPlex, true);
   assert.match(both.note, /Cabin didn’t take it/);
+  // A server MUSE has no machine ID for is reported as that, not as unshared.
+  await db.query(`update media_server set settings = settings - 'machineId', name = 'Attic' where id = $1`, [cabin.id]);
+  const attic = (await rate(dune, 6)).json();
+  assert.match(attic.note, /can’t tell which Plex server Attic is/);
+  assert.doesNotMatch(attic.note, /isn’t shared/);
   await app.close();
 });

@@ -24,8 +24,8 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (!me) return reply.code(401).send({ error: 'Sign in first' });
     const { rating } = req.body;
     if (!(await db.query(`select 1 from work where id = $1`, [req.params.id])).rowCount) return reply.code(404).send({ error: 'No such title' });
-    if (rating === null) await db.query(`delete from user_rating where user_id = $1 and work_id = $2`, [me.id, req.params.id]);
-    else await db.query(`insert into user_rating (user_id, work_id, rating) values ($1, $2, $3) on conflict (user_id, work_id) do update set rating = $3, rated_at = now()`, [me.id, req.params.id, rating]);
+    // A clear is kept as a row with no rating, so its time guards it from an older read of Plex (see applyPlexRatings).
+    await db.query(`insert into user_rating (user_id, work_id, rating) values ($1, $2, $3) on conflict (user_id, work_id) do update set rating = $3, rated_at = now()`, [me.id, req.params.id, rating]);
 
     const { rows: items } = await db.query<{ serverId: string; key: string }>(
       `select mi.server_id as "serverId", mi.key from media_item mi join media_server s on s.id = mi.server_id and s.kind = 'plex'
@@ -40,7 +40,7 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
       try {
         const access = await serverToken(token, row!.settings.machineId, f);
-        if (!access) { missed.push(`${row!.name} isn’t shared with your Plex account`); continue; }
+        if (!access) { missed.push(row!.settings.machineId ? `${row!.name} isn’t shared with your Plex account` : `MUSE can’t tell which Plex server ${row!.name} is (no machine ID; add it again from Plex)`); continue; }
         await withPlex(db, { ...row!, settings: { ...row!.settings, token: access } }, f, async (plex) => {
           for (const it of list) await plex.setRating(it.key, rating);
         });
@@ -76,7 +76,7 @@ export async function applyPlexRatings(db: pg.Pool, userId: string, seen: { serv
      )
      insert into user_rating (user_id, work_id, rating) select $1, work_id, least(rating, 10) from plex
      on conflict (user_id, work_id) do update set rating = excluded.rating, rated_at = now()
-       where user_rating.rating <> excluded.rating and user_rating.rated_at < $7`,
+       where user_rating.rating is distinct from excluded.rating and user_rating.rated_at < $7`,
     [userId, rated.map((x) => x.serverId), rated.map((x) => x.key), rated.map((x) => x.rating), seen.map((x) => x.serverId), seen.map((x) => x.key), since]);
   return r.rowCount;
 }
