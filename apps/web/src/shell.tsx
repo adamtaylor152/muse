@@ -4,6 +4,7 @@ import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
 import { entryToItem, remember, statusOf, useLibrary, useToasts, type Entry } from './library.ts';
+import { Logo } from './logo.tsx';
 import { Art, detailLink, Icon } from './ui.tsx';
 
 const TABS = [
@@ -112,7 +113,7 @@ export function Shell() {
     <>
       <a className="skip" href="#main">Skip to content</a>
       <header className={scrolled ? 'nav nav-solid' : 'nav'}>
-        <Link to="/" className="wordmark" aria-label="MUSE home">MUSE</Link>
+        <Link to="/" className="wordmark" aria-label="Muse 360 home"><Logo height={26} /></Link>
         <nav aria-label="Main" className="tabs">
           {TABS.map((t) => (
             <Link key={t.path} to={t.path} activeOptions={{ exact: t.path === '/' }} activeProps={{ 'aria-current': 'page' }}>

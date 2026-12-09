@@ -53,7 +53,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   transition: background 0.3s var(--ease);
 }
 .nav-solid { background: rgb(22 22 24 / 0.72); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 1px 0 var(--hairline); }
-.wordmark { font-family: var(--font-display); font-weight: 700; font-size: 20px; letter-spacing: 0.04em; }
+.wordmark { display: inline-flex; align-items: center; justify-self: start; flex-shrink: 0; }
 .tabs { display: flex; gap: 4px; padding: 4px; border-radius: 999px; background: rgb(255 255 255 / 0.08); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
 .tabs > a, .more > summary, .tab-search { padding: 6px 18px; border-radius: 999px; font-size: 15px; font-weight: 500; color: var(--muted); transition: color 0.2s, background 0.2s; }
 .tabs > a:hover, .more > summary:hover, .tab-search:hover { color: var(--text); }
