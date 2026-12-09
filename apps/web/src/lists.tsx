@@ -7,6 +7,7 @@ import { canDo, useMe } from './auth.tsx';
 import { fromTmdb, hue, tmdbImg, type Item, type TmdbResult } from './data.ts';
 import { statusOf, toast, useLibrary } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { SmartCollectionsPanel } from './smart-collections.tsx';
 import { Icon, PosterCard, Shelf } from './ui.tsx';
 
 type ListTitle = TmdbResult & { media_type: 'movie' | 'tv'; rank: number };
@@ -112,6 +113,7 @@ export function ListsPage() {
   const me = useMe();
   const mine = useApi<{ lists: ListSummary[] }>(me ? '/me/trakt/lists' : null).data?.lists ?? [];
   const navigate = useNavigate();
+  const [tab, setTab] = useState<'lists' | 'smart'>('lists');
   const [q, setQ] = useState('');
   const [found, setFound] = useState<ListSummary[]>();
   const [error, setError] = useState<string>();
@@ -145,18 +147,32 @@ export function ListsPage() {
         <div>
           <div className="page-title-block">
             <span className="page-kicker">Discover · Curated</span>
-            <h1 className="page-title">Lists</h1>
+            <h1 className="page-title">{tab === 'smart' ? 'Smart collections' : 'Lists'}</h1>
           </div>
-          <p className="lede">Charts Muse 360 updates every few hours, plus curated Trakt and TMDB lists.</p>
+          <p className="lede">
+            {tab === 'smart'
+              ? 'Rule-based collections with optional seasonal windows that sync automatically to Plex Collections and Jellyfin/Emby BoxSets.'
+              : 'Charts Muse 360 updates every few hours, plus curated Trakt and TMDB lists.'}
+          </p>
         </div>
-        <form className="lists-search" onSubmit={open}>
-          <div className="lists-search-wrap">
-            <Icon.search />
-            <input type="search" aria-label="Search lists or paste a link" placeholder="Search lists, or paste a Trakt or TMDB link" value={q} onChange={(e) => setQ(e.target.value)} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', alignItems: 'flex-end' }}>
+          <div className="chips" role="tablist" aria-label="Collections view">
+            <button role="tab" aria-selected={tab === 'lists'} aria-pressed={tab === 'lists'} onClick={() => setTab('lists')}>Charts &amp; lists</button>
+            <button role="tab" aria-selected={tab === 'smart'} aria-pressed={tab === 'smart'} onClick={() => setTab('smart')}>Smart collections</button>
           </div>
-          {link && <button className="pill pill-white">Open list</button>}
-        </form>
+          {tab === 'lists' && (
+            <form className="lists-search" onSubmit={open}>
+              <div className="lists-search-wrap">
+                <Icon.search />
+                <input type="search" aria-label="Search lists or paste a link" placeholder="Search lists, or paste a Trakt or TMDB link" value={q} onChange={(e) => setQ(e.target.value)} />
+              </div>
+              {link && <button className="pill pill-white">Open list</button>}
+            </form>
+          )}
+        </div>
       </div>
+      {tab === 'smart' ? <SmartCollectionsPanel /> : (
+        <>
       {error && <p className="empty" role="alert">{error}</p>}
       {found ? (
         found.length ? <div className="grid list-grid">{found.map((l) => <ListCard key={l.id} list={l} />)}</div> : (
@@ -180,6 +196,8 @@ export function ListsPage() {
             <ListSection title="Popular on Trakt" lists={others} />
           </>
         )}
+        </>
+      )}
     </div>
   );
 }

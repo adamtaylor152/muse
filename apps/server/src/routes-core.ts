@@ -4,10 +4,12 @@ import { isAbsolute } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
 import { allowedRatings } from './routes-people.ts';
+import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits } from './scanner.ts';
 
 type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
@@ -156,6 +158,85 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
     await enqueue(db, 'search-work', { workId: req.params.id, manual: true }, { dedupeKey: `search-work:${req.params.id}` });
     return reply.code(202).send({ queued: true });
+  });
+
+  /** Admin bulk operations over selected library works. */
+  app.post<{
+    Body: {
+      workIds: string[];
+      action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection';
+      targetId?: string | null;
+      rootFolderId?: string | null;
+      collectionId?: string;
+    };
+  }>('/api/works/bulk', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['workIds', 'action'],
+        additionalProperties: false,
+        properties: {
+          workIds: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', format: 'uuid' } },
+          action: { enum: ['monitor', 'unmonitor', 'set-target', 'set-root', 'search', 'keep', 'add-collection'] },
+          targetId: { type: ['string', 'null'], format: 'uuid' },
+          rootFolderId: { type: ['string', 'null'], format: 'uuid' },
+          collectionId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run bulk actions' });
+    const ids = [...new Set(req.body.workIds)];
+    const { action } = req.body;
+    let updated = 0;
+
+    if (action === 'monitor' || action === 'unmonitor') {
+      const r = await db.query(`update work set monitored = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, action === 'monitor']);
+      updated = r.rowCount ?? 0;
+    } else if (action === 'set-target') {
+      if (req.body.targetId) {
+        const known = await db.query(`select 1 from quality_target where id = $1`, [req.body.targetId]);
+        if (!known.rowCount) return reply.code(400).send({ error: 'Unknown quality target' });
+      }
+      const r = await db.query(`update work set target_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.targetId ?? null]);
+      updated = r.rowCount ?? 0;
+    } else if (action === 'set-root') {
+      if (req.body.rootFolderId) {
+        const known = await db.query(`select 1 from root_folder where id = $1`, [req.body.rootFolderId]);
+        if (!known.rowCount) return reply.code(400).send({ error: 'Unknown root folder' });
+      }
+      const r = await db.query(`update work set root_folder_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.rootFolderId ?? null]);
+      updated = r.rowCount ?? 0;
+    } else if (action === 'search') {
+      const r = await db.query(
+        `insert into job (kind, payload, run_after, dedupe_key, priority)
+         select 'search-work', jsonb_build_object('workId', id, 'manual', true), now() + make_interval(secs => (n - 1) * 5), 'search-work:' || id, -3
+         from unnest($1::uuid[]) with ordinality as t(id, n)
+         on conflict (dedupe_key) where dedupe_key is not null and status in ('queued', 'running') do nothing`,
+        [ids],
+      );
+      updated = r.rowCount ?? 0;
+    } else if (action === 'keep') {
+      for (const id of ids) {
+        await db.query(
+          `insert into retention_item (work_id, status, expires_at, reason, updated_at) values ($1, 'kept', now(), 'Protected via bulk action', now())
+           on conflict (work_id) do update set status = 'kept', reason = excluded.reason, updated_at = now()`,
+          [id],
+        );
+      }
+      updated = ids.length;
+    } else if (action === 'add-collection') {
+      if (!req.body.collectionId) return reply.code(400).send({ error: 'Pick a smart collection first' });
+      const { rows: [col] } = await db.query<{ rules: { workIds?: string[] } }>(`select rules from smart_collection where id = $1`, [req.body.collectionId]);
+      if (!col) return reply.code(404).send({ error: 'Smart collection not found' });
+      const merged = [...new Set([...(col.rules?.workIds ?? []), ...ids])];
+      await db.query(`update smart_collection set rules = rules || jsonb_build_object('workIds', $2::jsonb) where id = $1`, [req.body.collectionId, JSON.stringify(merged)]);
+      updated = ids.length;
+    }
+
+    forgetWanted();
+    await logActivity(db, { kind: 'bulk-action', message: `Applied “${action}” to ${updated} ${updated === 1 ? 'title' : 'titles'}`, data: { action, count: updated } });
+    return { ok: true, action, updated };
   });
 
   // ---------- Library health: what MUSE can't fully account for ----------

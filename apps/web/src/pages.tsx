@@ -101,6 +101,7 @@ export function Home() {
         )}
         {admin && <AttentionBanner />}
         <WatchlistShelf />
+        {me && <RecommendedShelf />}
         <SubscriptionShelves skip={ON_HOME} />
         <TraktShelves />
         {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
@@ -114,6 +115,35 @@ export function Home() {
         <ListCardsShelf title="Lists to explore" lists={(lists ?? []).filter((l) => !ON_HOME.includes(l.id))} />
       </div>
     </>
+  );
+}
+
+/** Personalized library recommendations driven by the signed-in user's ratings, watch history, and watchlist. */
+function RecommendedShelf() {
+  const { data } = useApi<{ workId: string; type: 'movie' | 'tv'; tmdbId: string | null; title: string; year: number | null; posterPath: string | null; backdropPath: string | null; rating: number | null; reason: string }[]>('/me/recommended', ['activity', 'watched']);
+  if (!data?.length) return null;
+  return (
+    <Shelf title="Picked for you">
+      {data.map((r) => (
+        <PosterCard
+          key={r.workId}
+          sub={r.reason}
+          item={{
+            id: r.tmdbId ? `${r.type}-${r.tmdbId}` : r.workId,
+            workId: r.workId,
+            tmdbId: r.tmdbId ? Number(r.tmdbId) : undefined,
+            type: r.type,
+            title: r.title,
+            year: r.year ?? undefined,
+            rating: r.rating ?? undefined,
+            overview: '',
+            status: 'available',
+            poster: r.posterPath ? tmdbImg('w342', r.posterPath) : undefined,
+            backdrop: r.backdropPath ? tmdbImg('w780', r.backdropPath) : undefined,
+          }}
+        />
+      ))}
+    </Shelf>
   );
 }
 
@@ -252,13 +282,38 @@ function LoadMore({ onVisible }: { onVisible: () => void }) {
 
 export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const me = useMe();
+  const admin = canDo(me, 'admin');
   const c = useCatalog();
   const lib = useLibrary();
   const { genre } = useSearch({ strict: false }) as { genre?: unknown };
   const [f, setF] = useState<Filters>(() => (genre ? { ...NO_FILTERS, genre: String(genre) } : NO_FILTERS));
   const { data: views, setData: setViews } = useApi<SavedView[]>('/me/views');
   const [view, setView] = useState<'posters' | 'list'>(() => (localStorage.getItem('muse.view') as 'list') ?? 'posters');
+  const [selecting, setSelecting] = useState(false);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  const [bulkTarget, setBulkTarget] = useState('');
+  const [bulkRoot, setBulkRoot] = useState('');
+  const [bulkCol, setBulkCol] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const { data: targets } = useApi<{ id: string; name: string }[]>(selecting && admin ? '/quality/targets' : null);
+  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>(selecting && admin ? '/roots' : null);
+  const { data: smartCols } = useApi<{ id: string; name: string }[]>(selecting && admin ? '/smart-collections' : null);
   const pickView = (v: 'posters' | 'list') => { setView(v); localStorage.setItem('muse.view', v); };
+  const togglePick = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const runBulk = async (action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection', extra: Record<string, unknown> = {}) => {
+    if (!picked.size) return;
+    setBulkBusy(true);
+    try {
+      const r = await api<{ updated: number }>('/works/bulk', { json: { workIds: [...picked], action, ...extra } });
+      toast(`Updated ${r.updated} ${r.updated === 1 ? 'title' : 'titles'}.`);
+      setPicked(new Set());
+      void reloadLibrary();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
   // Sample titles only when the MUSE server can't be reached; a server without a TMDB key still shows the real library.
   const offline = !!lib.error;
   const { page, more } = useLibraryPages(type, f, !offline || type === 'music');
@@ -335,6 +390,11 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         {filtered && <button className="link-btn" onClick={() => setF(NO_FILTERS)}>Clear</button>}
         {filtered && !offline && <button className="link-btn" onClick={saveView}>Save this view</button>}
         {!offline && total > 0 && <span className="muted filter-count">{total} {total === 1 ? 'title' : 'titles'}</span>}
+        {!offline && admin && count > 0 && (
+          <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); }}>
+            {selecting ? 'Done selecting' : 'Select'}
+          </button>
+        )}
         {!offline && type !== 'music' && count > 0 && (
           <div className="chips view-toggle" role="group" aria-label="View">
             <button aria-pressed={view === 'posters'} onClick={() => pickView('posters')}>Posters</button>
@@ -342,6 +402,47 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
           </div>
         )}
       </div>
+      {selecting && admin && count > 0 && (
+        <div className="panel" style={{ marginBottom: '1rem', padding: '0.75rem 1rem' }} role="region" aria-label="Bulk actions">
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+            <strong>{picked.size} selected</strong>
+            <button className="link-btn" onClick={() => setPicked(picked.size === entries.length ? new Set() : new Set(entries.map((e) => e.id)))}>
+              {picked.size === entries.length ? 'Clear all' : `Select all ${entries.length}`}
+            </button>
+            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('monitor')}>Monitor</button>
+            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('unmonitor')}>Unmonitor</button>
+            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('search')}>Search now</button>
+            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('keep')}>Keep out of clean-up</button>
+            {targets && targets.length > 0 && (
+              <span className="inline-form" style={{ gap: '0.35rem' }}>
+                <select aria-label="Bulk quality target" value={bulkTarget} onChange={(e) => setBulkTarget(e.target.value)}>
+                  <option value="">Quality target…</option>
+                  {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+                {bulkTarget && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-target', { targetId: bulkTarget })}>Apply</button>}
+              </span>
+            )}
+            {roots && roots.length > 0 && (
+              <span className="inline-form" style={{ gap: '0.35rem' }}>
+                <select aria-label="Bulk root folder" value={bulkRoot} onChange={(e) => setBulkRoot(e.target.value)}>
+                  <option value="">Root folder…</option>
+                  {roots.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
+                </select>
+                {bulkRoot && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-root', { rootFolderId: bulkRoot })}>Move</button>}
+              </span>
+            )}
+            {smartCols && smartCols.length > 0 && (
+              <span className="inline-form" style={{ gap: '0.35rem' }}>
+                <select aria-label="Bulk smart collection" value={bulkCol} onChange={(e) => setBulkCol(e.target.value)}>
+                  <option value="">Smart collection…</option>
+                  {smartCols.map((sc) => <option key={sc.id} value={sc.id}>{sc.name}</option>)}
+                </select>
+                {bulkCol && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('add-collection', { collectionId: bulkCol })}>Add</button>}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
       {loading && !count ? (
         <div className={type === 'music' ? 'grid grid-square grid-skeleton' : 'grid grid-skeleton'} aria-busy="true" aria-label="Loading library">
           {Array.from({ length: 12 }, (_, i) => <div key={i} className="skeleton-card"><div className="skeleton-poster" /><div className="skeleton-line" /><div className="skeleton-line short" /></div>)}
@@ -357,9 +458,24 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
       ) : sample ? (
         <div className="grid">{sample.map((i) => <PosterCard key={i.id} item={i} />)}</div>
       ) : view === 'list' && type !== 'music' ? (
-        <LibraryTable entries={entries} sort={f.sort} dir={f.dir} onSort={(sort, dir) => setF({ ...f, sort, dir })} />
+        <LibraryTable entries={entries} sort={f.sort} dir={f.dir} onSort={(sort, dir) => setF({ ...f, sort, dir })} selecting={selecting} picked={picked} onToggle={togglePick} />
       ) : (
-        <div className={type === 'music' ? 'grid grid-square' : 'grid'}>{entries.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</div>
+        <div className={type === 'music' ? 'grid grid-square' : 'grid'}>
+          {entries.map((e) => selecting ? (
+            <div key={e.id} style={{ position: 'relative' }}>
+              <input
+                type="checkbox"
+                aria-label={`Select ${e.title}`}
+                checked={picked.has(e.id)}
+                onChange={() => togglePick(e.id)}
+                style={{ position: 'absolute', top: 10, left: 10, zIndex: 4, width: 20, height: 20, cursor: 'pointer' }}
+              />
+              <div onClick={(ev) => { ev.preventDefault(); togglePick(e.id); }} style={{ outline: picked.has(e.id) ? '2px solid var(--brand-cyan)' : undefined, borderRadius: 'var(--radius)', cursor: 'pointer' }}>
+                <PosterCard item={entryToItem(e)} />
+              </div>
+            </div>
+          ) : <PosterCard key={e.id} item={entryToItem(e)} />)}
+        </div>
       )}
       {!sample && page && count < total && <LoadMore onVisible={() => void more()} />}
     </div>
@@ -367,7 +483,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
 }
 
 /** Dense list for big libraries; sorting happens on the server. */
-function LibraryTable({ entries, sort, dir, onSort }: { entries: Entry[]; sort: Sort; dir?: 'asc' | 'desc'; onSort: (s: Sort, d: 'asc' | 'desc') => void }) {
+function LibraryTable({ entries, sort, dir, onSort, selecting = false, picked, onToggle }: { entries: Entry[]; sort: Sort; dir?: 'asc' | 'desc'; onSort: (s: Sort, d: 'asc' | 'desc') => void; selecting?: boolean; picked?: ReadonlySet<string>; onToggle?: (id: string) => void }) {
   const current = dir ?? (sort === 'title' ? 'asc' : 'desc');
   const th = (key: Sort, label: string) => (
     <th aria-sort={sort === key ? (current === 'asc' ? 'ascending' : 'descending') : undefined}>
@@ -376,10 +492,11 @@ function LibraryTable({ entries, sort, dir, onSort }: { entries: Entry[]; sort: 
   );
   return (
     <table className="lib-table">
-      <thead><tr>{th('title', 'Title')}{th('year', 'Year')}<th>Status</th><th>Episodes</th>{th('size', 'On disk')}{th('added', 'Added')}</tr></thead>
+      <thead><tr>{selecting && <th />} {th('title', 'Title')}{th('year', 'Year')}<th>Status</th><th>Episodes</th>{th('size', 'On disk')}{th('added', 'Added')}</tr></thead>
       <tbody>
         {entries.map((e) => (
           <tr key={e.id}>
+            {selecting && <td><input type="checkbox" aria-label={`Select ${e.title}`} checked={Boolean(picked?.has(e.id))} onChange={() => onToggle?.(e.id)} /></td>}
             <td><Link {...detailLink(entryToItem(e))}>{e.title}</Link></td>
             <td>{e.year ?? ''}</td>
             <td><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>{e.status === 'available' && e.resolution && <span className="tag tag-res">{e.resolution === '2160p' ? '4K' : e.resolution}</span>}</td>

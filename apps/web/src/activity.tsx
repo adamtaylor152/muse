@@ -336,18 +336,29 @@ function CalItem({ r, today, wide }: { r: CalRow; today: string; wide?: boolean 
   );
 }
 
+type RadarItem = {
+  workId: string | null; tmdbId: string; title: string; year: number | null; posterPath: string | null;
+  inLibrary: boolean; monitored: boolean; hasFile: boolean; onWatchlist: boolean;
+  theatrical: string | null; digital: string | null; physical: string | null;
+  nextDate: string; nextKind: 'theatrical' | 'digital' | 'physical'; daysUntil: number;
+};
+
 export function Calendar() {
   const me = useMe();
   const [feed, setFeed] = useState<string>();
-  const [feedFilter, setFeedFilter] = useState({ type: '', monitored: false });
+  const [feedFilter, setFeedFilter] = useState({ type: '', monitored: false, mine: false });
   const subscribe = async () => {
     if (!confirm('This makes a new personal key for the link and replaces any key you made before. Continue?')) return;
     const { apiKey } = await api<{ apiKey: string }>('/me/api-key', { method: 'POST' });
     setFeed(absolute(`api/calendar.ics?key=${apiKey}`).replace(/^http/, 'webcal'));
   };
-  const feedUrl = feed && feed + (feedFilter.type ? `&type=${feedFilter.type}` : '') + (feedFilter.monitored ? '&monitored=true' : '');
-  const [view, setView] = useState<'month' | 'list'>(() => localStorage.getItem('muse.calendarView') === 'list' ? 'list' : 'month');
-  const pickView = (v: 'month' | 'list') => { setView(v); localStorage.setItem('muse.calendarView', v); };
+  const feedUrl = feed && feed + (feedFilter.type ? `&type=${feedFilter.type}` : '') + (feedFilter.monitored ? '&monitored=true' : '') + (feedFilter.mine ? '&mine=true' : '');
+  const [view, setView] = useState<'month' | 'list' | 'radar'>(() => {
+    const saved = localStorage.getItem('muse.calendarView');
+    return saved === 'list' ? 'list' : saved === 'radar' ? 'radar' : 'month';
+  });
+  const pickView = (v: 'month' | 'list' | 'radar') => { setView(v); localStorage.setItem('muse.calendarView', v); };
+  const [mine, setMine] = useState(false);
   const today = localDay();
   const [month, setMonth] = useState(today.slice(0, 7)); // YYYY-MM
   const [type, setType] = useState('');
@@ -356,7 +367,8 @@ export function Calendar() {
   // Whole weeks around the month. Built from calendar fields, not milliseconds, so daylight saving can't skip a day.
   const days = Array.from({ length: Math.ceil((lead + new Date(y, m, 0).getDate()) / 7) * 7 }, (_, i) => localDay(new Date(y, m - 1, 1 - lead + i)));
   const shift = (n: number) => setMonth(localDay(new Date(y, m - 1 + n, 1)).slice(0, 7));
-  const { data } = useApi<CalRow[]>(`/calendar?from=${days[0]}&to=${days.at(-1)}`, ['activity']);
+  const { data } = useApi<CalRow[]>(view === 'radar' ? null : `/calendar?from=${days[0]}&to=${days.at(-1)}${mine ? '&mine=true' : ''}`, ['activity']);
+  const { data: radar } = useApi<RadarItem[]>(view === 'radar' ? `/release-radar${mine ? '?mine=true' : ''}` : null, ['activity']);
   const rows = (data ?? []).filter((r) => !type || (type === 'tv') === Boolean(r.numbering.aired));
   const byDay = Map.groupBy(rows, (r) => r.airDate.slice(0, 10));
   const inMonth = rows.filter((r) => r.airDate.startsWith(month));
@@ -367,13 +379,15 @@ export function Calendar() {
       <div className="page-head">
         <div className="page-title-block">
           <span className="page-kicker">Schedule · Upcoming</span>
-          <h1 className="page-title">Calendar</h1>
+          <h1 className="page-title">{view === 'radar' ? 'Release radar' : 'Calendar'}</h1>
         </div>
         <div className="chips">
           <div className="chips" role="group" aria-label="View">
             <button aria-pressed={view === 'month'} onClick={() => pickView('month')}>Month</button>
             <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
+            <button aria-pressed={view === 'radar'} onClick={() => pickView('radar')}>Release radar</button>
           </div>
+          {me && <button aria-pressed={mine} onClick={() => setMine((v) => !v)}>My watchlist &amp; shows</button>}
           {me && <button onClick={subscribe}>Add to my calendar app</button>}
         </div>
       </div>
@@ -387,10 +401,15 @@ export function Calendar() {
               </select>
             </label>
             <label className="switch"><input type="checkbox" checked={feedFilter.monitored} onChange={(e) => setFeedFilter({ ...feedFilter, monitored: e.target.checked })} /> <span>Only what Muse 360 will download</span></label>
+            <label className="switch"><input type="checkbox" checked={feedFilter.mine} onChange={(e) => setFeedFilter({ ...feedFilter, mine: e.target.checked })} /> <span>Only my watchlist &amp; watched shows</span></label>
           </div>
           <a className="copy" href={feedUrl}>{feedUrl}</a>
         </div>
       )}
+      {view === 'radar' ? (
+        <ReleaseRadarList items={radar} />
+      ) : (
+      <>
       <div className="filters cal-toolbar">
         <div className="chips">
           <button onClick={() => shift(-1)} aria-label="Previous month">‹</button>
@@ -434,6 +453,41 @@ export function Calendar() {
           ))}
         </div>
       )}
+      </>
+      )}
     </div>
+  );
+}
+
+function ReleaseRadarList({ items }: { items?: RadarItem[] }) {
+  if (!items) return <p className="empty">Loading release dates…</p>;
+  if (!items.length) {
+    return (
+      <div className="empty-card">
+        <LogoMark size={28} />
+        <p className="empty">No upcoming theatrical, digital, or Blu-ray releases in the next 4 months. Add movies to your library or watchlist to track them here.</p>
+      </div>
+    );
+  }
+  const countdown = (d: number) => (d === 0 ? 'Out today' : d === 1 ? 'Tomorrow' : d > 1 ? `In ${d} days` : `${Math.abs(d)}d ago`);
+  return (
+    <ul className="rows">
+      {items.map((r) => (
+        <li key={r.tmdbId} className="row">
+          {r.posterPath ? <img className="row-poster" src={tmdbImg('w154', r.posterPath)} alt="" loading="lazy" /> : <span className="row-poster" />}
+          <div className="row-main">
+            <Link to="/title/$id" params={{ id: `movie-${r.tmdbId}` }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
+            <div className="now-tags" style={{ marginTop: '0.25rem' }}>
+              {r.theatrical && <span className="now-tag">In theaters · {shortDate(r.theatrical, { month: 'short', day: 'numeric' })}</span>}
+              {r.digital && <span className="now-tag now-tag-ok">Digital · {shortDate(r.digital, { month: 'short', day: 'numeric' })}</span>}
+              {r.physical && <span className="now-tag">Blu-ray · {shortDate(r.physical, { month: 'short', day: 'numeric' })}</span>}
+              {r.onWatchlist && <span className="now-tag">Watchlist</span>}
+              {r.hasFile && <span className="now-tag now-tag-ok">In library</span>}
+            </div>
+          </div>
+          <span className={`now-tag ${r.daysUntil <= 0 ? 'now-tag-ok' : 'now-tag-warn'}`}>{countdown(r.daysUntil)}</span>
+        </li>
+      ))}
+    </ul>
   );
 }

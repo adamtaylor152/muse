@@ -18,6 +18,7 @@ import { trakt, traktRoutes } from './trakt.ts';
 import { plexSharingRoutes } from './plex-sharing.ts';
 import { plexOpsRoutes } from './plex-ops.ts';
 import { subtitleRoutes } from './subtitles.ts';
+import { collectionRoutes } from './smart-collections.ts';
 import { watchedRoutes } from './watched.ts';
 import { ratingsRoutes } from './ratings.ts';
 import { musicRoutes } from './music.ts';
@@ -129,6 +130,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   plexSharingRoutes(app, { db, fetch: fetchImpl });
   plexOpsRoutes(app, { db, fetch: fetchImpl });
   subtitleRoutes(app, { db, fetch: fetchImpl });
+  collectionRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });

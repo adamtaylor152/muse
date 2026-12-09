@@ -78,6 +78,8 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
   { kind: 'media-digest', everyMs: 24 * HOUR },
   { kind: 'plex-share-expiry', everyMs: 6 * HOUR },
   { kind: 'fetch-subtitles', everyMs: 6 * HOUR },
+  { kind: 'sync-smart-collections', everyMs: 6 * HOUR },
+  { kind: 'release-radar', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-plex-watched', everyMs: HOUR / 2 },
   { kind: 'sync-lists', everyMs: 3 * HOUR },
