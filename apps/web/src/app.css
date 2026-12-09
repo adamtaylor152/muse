@@ -1204,6 +1204,27 @@ span.row-poster { display: block; }
 .retention-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-radius: 10px; background: linear-gradient(135deg, color-mix(in srgb, var(--brand-cyan) 10%, var(--surface-2)), color-mix(in srgb, var(--brand-violet) 12%, var(--surface-2))); border: 1px solid color-mix(in srgb, var(--brand-violet) 28%, transparent); }
 .retention-banner strong { font-size: 15px; }
 .music-stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; }
+.plex-tab { display: grid; gap: 16px; }
+.plex-streams-wrap, .plex-art-wrap { display: grid; gap: 16px; }
+.plex-srv-block { display: grid; gap: 10px; }
+.plex-part { display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hairline); }
+.plex-tracks { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.plex-tracks li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.callout-bad { border-color: color-mix(in srgb, var(--problem) 42%, transparent); }
+.art-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; margin-top: 8px; }
+.art-grid-wide { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.art-pick { position: relative; border-radius: 10px; overflow: hidden; border: 1px solid var(--hairline); background: var(--surface-2); aspect-ratio: 2 / 3; transition: transform 0.15s var(--ease), border-color 0.15s var(--ease); }
+.art-pick-wide { aspect-ratio: 16 / 9; }
+.art-pick:hover { transform: translateY(-2px); border-color: var(--brand-indigo); }
+.art-pick img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.art-pick span { position: absolute; inset: auto 0 0 0; padding: 6px 8px; font-size: 11px; font-weight: 600; background: linear-gradient(transparent, rgb(5 5 9 / 0.88)); color: var(--text); text-align: center; }
+.health-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+.health-metrics > div { display: grid; gap: 4px; padding: 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hairline); }
+.health-metrics strong { font-size: 15px; }
+.onboard-backdrop { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgb(5 5 9 / 0.78); backdrop-filter: blur(12px); }
+.onboard-card { width: min(600px, 100%); display: grid; gap: 16px; padding: 26px; border-radius: 18px; background: var(--surface-1); border: 1px solid var(--hairline-strong); box-shadow: var(--shadow-card); }
+.onboard-head { display: flex; align-items: center; gap: 14px; }
+.onboard-steps { margin: 0; padding-left: 20px; display: grid; gap: 8px; font-size: 15px; }
 .progress { height: 4px; border-radius: 999px; background: rgb(255 255 255 / 0.14); overflow: hidden; margin-top: 6px; }
 .progress span { display: block; height: 100%; background: var(--brand-grad-h); border-radius: inherit; }
 

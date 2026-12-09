@@ -366,3 +366,72 @@ test('collections lists collections in a library section', async () => {
   const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch });
   assert.deepEqual(await s.collections('1'), [{ ratingKey: '900', title: 'Leaving Soon', subtype: undefined, childCount: 2 }]);
 });
+
+test('mediaInfo parses HDR, audio, burn-risk subtitles, accessibility, and item actions', async () => {
+  const { fetch, calls } = stubFetch({
+    '/library/metadata/101/analyze': {},
+    '/library/metadata/101/refresh': {},
+    '/library/metadata/101': {
+      MediaContainer: {
+        Metadata: [{
+          ratingKey: '101', type: 'movie', title: 'Dune', titleSort: 'Dune', editionTitle: 'IMAX', librarySectionID: '1',
+          Media: [{
+            id: '1', videoResolution: '4k', videoCodec: 'hevc', audioCodec: 'truehd', audioChannels: 8, bitrate: 62000, container: 'mkv',
+            Part: [{
+              id: '2', file: '/movies/Dune.mkv', size: 50_000_000_000, accessible: true, exists: true,
+              Stream: [
+                { id: '10', streamType: 1, codec: 'hevc', DOVIPresent: true, displayTitle: '4K DoVi (HEVC)' },
+                { id: '11', streamType: 2, codec: 'truehd', language: 'English', languageCode: 'eng', channels: 8, default: true },
+                { id: '12', streamType: 3, codec: 'pgs', language: 'English', languageCode: 'eng', forced: false },
+              ],
+            }],
+          }],
+        }],
+      },
+    },
+  });
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch });
+  const info = await s.mediaInfo('101');
+  assert.equal(info?.editionTitle, 'IMAX');
+  assert.equal(info?.unavailable, false);
+  assert.equal(info?.analyzed, true);
+  assert.equal(info?.media[0]!.streams[0]!.hdr, 'Dolby Vision');
+  assert.equal(info?.media[0]!.streams[2]!.burnRisk, true);
+  await s.analyze('101');
+  await s.refreshMetadata('101');
+  assert.equal(calls[1]!.method, 'PUT');
+  assert.ok(calls[1]!.url.endsWith('/library/metadata/101/analyze'));
+  assert.ok(calls[2]!.url.endsWith('/library/metadata/101/refresh'));
+});
+
+test('artwork, metadata curation, server health, bandwidth, and maintenance calls', async () => {
+  const { fetch, calls } = stubFetch({
+    '/library/metadata/101/posters': { MediaContainer: { Metadata: [{ key: '/p1', thumb: '/t1', provider: 'tmdb', selected: true }] } },
+    '/library/metadata/101/arts': { MediaContainer: { Metadata: [{ key: '/a1', thumb: '/at1', selected: false }] } },
+    '/library/sections/1/emptyTrash': {},
+    '/library/sections/1/all': { MediaContainer: { Metadata: [{ ratingKey: '202', type: 'movie', title: 'Missing Film', Media: [{ Part: [{ accessible: false, exists: false, file: '/gone.mkv' }] }] }] } },
+    '/library/clean/bundles': {},
+    '/library/optimize': {},
+    '/statistics/resources': { MediaContainer: { StatisticsResources: [{ at: 1700000000, hostCpuUtilization: 18.5, processCpuUtilization: 4.2, hostMemoryUtilization: 52.1, processMemoryUtilization: 6.4 }] } },
+    '/statistics/bandwidth': { MediaContainer: { StatisticsBandwidth: [{ at: 1700000000, accountID: 1, lan: false, bytes: 120_000_000 }] } },
+    '/updater/status': { MediaContainer: { Release: [{ version: '1.41.5.9522', added: 1700000100 }] } },
+  });
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch });
+  assert.equal((await s.posters('101'))[0]!.selected, true);
+  assert.equal((await s.arts('101')).length, 1);
+  await s.setPoster('101', 'https://image.tmdb.org/t/p/original/p.jpg');
+  await s.setArt('101', 'https://image.tmdb.org/t/p/original/b.jpg');
+  await s.updateMetadata('1', '101', 'movie', { titleSort: 'Dune 2', editionTitle: 'Director Cut' });
+  assert.equal((await s.unavailableItems('1'))[0]!.ratingKey, '202');
+  assert.equal((await s.resources(6))[0]!.hostCpuUtilization, 18.5);
+  assert.equal((await s.bandwidth(4))[0]!.bytes, 120_000_000);
+  assert.equal((await s.checkUpdate()).version, '1.41.5.9522');
+  await s.emptyTrash('1');
+  await s.cleanBundles();
+  await s.optimizeDatabase();
+  assert.ok(calls.some((c) => c.method === 'POST' && c.url.includes('/library/metadata/101/posters?url=')));
+  assert.ok(calls.some((c) => c.method === 'PUT' && c.url.includes('editionTitle.value=Director+Cut') && c.url.includes('editionTitle.locked=1')));
+  assert.ok(calls.some((c) => c.method === 'PUT' && c.url.includes('/library/sections/1/emptyTrash')));
+  assert.ok(calls.some((c) => c.method === 'PUT' && c.url.includes('/library/clean/bundles')));
+  assert.ok(calls.some((c) => c.method === 'PUT' && c.url.includes('/library/optimize?async=1')));
+});

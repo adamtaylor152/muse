@@ -308,6 +308,83 @@ export interface PlexCollection {
   childCount: number;
 }
 
+export interface PlexTrackStream {
+  id: string;
+  streamType: 'video' | 'audio' | 'subtitle';
+  codec?: string;
+  language?: string;
+  languageCode?: string;
+  title?: string;
+  displayTitle?: string;
+  default?: boolean;
+  forced?: boolean;
+  channels?: number;
+  hdr?: string;
+  /** True for image-based subtitle formats (PGS/VOBSUB/DVBSUB) or ASS that frequently trigger video burn-in transcodes. */
+  burnRisk?: boolean;
+}
+
+export interface PlexMediaPart {
+  id: string;
+  file?: string;
+  size?: number;
+  container?: string;
+  duration?: number;
+  videoResolution?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  audioChannels?: number;
+  bitrate?: number;
+  accessible: boolean;
+  exists: boolean;
+  streams: PlexTrackStream[];
+}
+
+export interface PlexMediaInfo {
+  ratingKey: string;
+  type: string;
+  title: string;
+  titleSort?: string;
+  editionTitle?: string;
+  summary?: string;
+  thumb?: string;
+  art?: string;
+  librarySectionID?: string;
+  unavailable: boolean;
+  analyzed: boolean;
+  media: PlexMediaPart[];
+}
+
+export interface PlexArtwork {
+  key: string;
+  ratingKey?: string;
+  thumb: string;
+  provider?: string;
+  selected: boolean;
+}
+
+export interface PlexResourceSample {
+  at: number;
+  hostCpuUtilization: number;
+  processCpuUtilization: number;
+  hostMemoryUtilization: number;
+  processMemoryUtilization: number;
+}
+
+export interface PlexBandwidthSample {
+  at: number;
+  accountId: string;
+  lan: boolean;
+  bytes: number;
+}
+
+export interface PlexUpdateStatus {
+  updateAvailable: boolean;
+  version?: string;
+  releaseDate?: number;
+  extraInfo?: string;
+}
+
 export interface PlexSection {
   key: string;
   title: string;
@@ -670,6 +747,187 @@ export class PlexServer {
   /** Shared users of the server owner (via plex.tv). */
   users(): Promise<PlexAccount[]> {
     return plexFriends(this.#token, { clientId: this.#clientId, product: this.#product, fetch: this.#fetch });
+  }
+
+  // --- Media stream inspection & item actions ---
+
+  /** Full analyzed media/part/stream breakdown for a single item (video HDR, audio, subtitles, accessibility). */
+  async mediaInfo(ratingKey: string): Promise<PlexMediaInfo | null> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeGuids=1`);
+    const m = (mc.Metadata ?? [])[0] as Record<string, any> | undefined;
+    if (!m) return null;
+    const BURN_CODECS = new Set(['pgs', 'hdmv_pgs_subtitle', 'vobsub', 'dvd_subtitle', 'dvb_subtitle', 'ass', 'ssa']);
+    const media: PlexMediaPart[] = [];
+    for (const med of (m.Media ?? []) as Record<string, any>[]) {
+      for (const part of (med.Part ?? []) as Record<string, any>[]) {
+        const streams: PlexTrackStream[] = ((part.Stream ?? []) as Record<string, any>[])
+          .filter((st) => st.streamType === 1 || st.streamType === 2 || st.streamType === 3)
+          .map((st) => {
+            const kind: PlexTrackStream['streamType'] = st.streamType === 1 ? 'video' : st.streamType === 2 ? 'audio' : 'subtitle';
+            const codec = st.codec ? String(st.codec).toLowerCase() : undefined;
+            const hdr = kind === 'video'
+              ? (st.DOVIPresent ? 'Dolby Vision' : st.colorTrc === 'smpte2084' ? 'HDR10' : st.colorTrc === 'arib-std-b67' ? 'HLG' : undefined)
+              : undefined;
+            return {
+              id: String(st.id ?? ''),
+              streamType: kind,
+              codec,
+              language: st.language ? String(st.language) : undefined,
+              languageCode: st.languageCode ? String(st.languageCode) : undefined,
+              title: st.title ? String(st.title) : undefined,
+              displayTitle: st.displayTitle ? String(st.displayTitle) : undefined,
+              default: st.default ? true : undefined,
+              forced: st.forced ? true : undefined,
+              channels: st.channels !== undefined ? Number(st.channels) : undefined,
+              hdr,
+              burnRisk: kind === 'subtitle' && codec ? BURN_CODECS.has(codec) : undefined,
+            };
+          });
+        media.push({
+          id: String(part.id ?? med.id ?? ''),
+          file: part.file ? String(part.file) : undefined,
+          size: part.size !== undefined ? Number(part.size) : undefined,
+          container: part.container ? String(part.container) : (med.container ? String(med.container) : undefined),
+          duration: part.duration !== undefined ? Number(part.duration) : (med.duration !== undefined ? Number(med.duration) : undefined),
+          videoResolution: med.videoResolution ? String(med.videoResolution) : undefined,
+          videoCodec: med.videoCodec ? String(med.videoCodec) : undefined,
+          audioCodec: med.audioCodec ? String(med.audioCodec) : undefined,
+          audioChannels: med.audioChannels !== undefined ? Number(med.audioChannels) : undefined,
+          bitrate: med.bitrate !== undefined ? Number(med.bitrate) : undefined,
+          accessible: part.accessible === undefined ? true : Boolean(part.accessible),
+          exists: part.exists === undefined ? true : Boolean(part.exists),
+          streams,
+        });
+      }
+    }
+    const unavailable = media.length > 0 && media.every((p) => !p.accessible || !p.exists);
+    const analyzed = media.some((p) => p.streams.length > 0);
+    return {
+      ratingKey: String(m.ratingKey),
+      type: String(m.type ?? ''),
+      title: String(m.title ?? ''),
+      titleSort: m.titleSort ? String(m.titleSort) : undefined,
+      editionTitle: m.editionTitle ? String(m.editionTitle) : undefined,
+      summary: m.summary ? String(m.summary) : undefined,
+      thumb: m.thumb ? String(m.thumb) : undefined,
+      art: m.art ? String(m.art) : undefined,
+      librarySectionID: m.librarySectionID !== undefined ? String(m.librarySectionID) : undefined,
+      unavailable,
+      analyzed,
+      media,
+    };
+  }
+
+  /** Ask Plex to analyze an item's media files (codecs, bitrates, chapters, markers). */
+  async analyze(ratingKey: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/analyze`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  /** Ask Plex to refresh metadata for an item. */
+  async refreshMetadata(ratingKey: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/refresh`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  /** Items in a library section whose files Plex reports as unavailable/missing on disk. */
+  async unavailableItems(sectionKey: string): Promise<PlexItem[]> {
+    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/all`);
+    const rows = (mc.Metadata ?? []) as Record<string, any>[];
+    return rows
+      .filter((m) => ((m.Media ?? []) as Record<string, any>[]).some((med) =>
+        ((med.Part ?? []) as Record<string, any>[]).some((p) => p.accessible === false || p.exists === false)))
+      .map(toPlexItem);
+  }
+
+  // --- Artwork & metadata curation ---
+
+  async posters(ratingKey: string): Promise<PlexArtwork[]> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}/posters`);
+    return ((mc.Metadata ?? []) as Record<string, any>[]).map((a) => ({
+      key: String(a.key ?? ''),
+      ratingKey: a.ratingKey ? String(a.ratingKey) : undefined,
+      thumb: String(a.thumb ?? a.key ?? ''),
+      provider: a.provider ? String(a.provider) : undefined,
+      selected: Boolean(a.selected),
+    }));
+  }
+
+  async arts(ratingKey: string): Promise<PlexArtwork[]> {
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}/arts`);
+    return ((mc.Metadata ?? []) as Record<string, any>[]).map((a) => ({
+      key: String(a.key ?? ''),
+      ratingKey: a.ratingKey ? String(a.ratingKey) : undefined,
+      thumb: String(a.thumb ?? a.key ?? ''),
+      provider: a.provider ? String(a.provider) : undefined,
+      selected: Boolean(a.selected),
+    }));
+  }
+
+  /** Upload/select a poster by URL and lock it on Plex. */
+  async setPoster(ratingKey: string, url: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/posters${query({ url })}`, { method: 'POST', headers: this.#headers() });
+  }
+
+  /** Upload/select background artwork by URL and lock it on Plex. */
+  async setArt(ratingKey: string, url: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/arts${query({ url })}`, { method: 'POST', headers: this.#headers() });
+  }
+
+  /** Update and lock sort title, edition title, or summary on a Plex item. */
+  async updateMetadata(sectionKey: string, ratingKey: string, type: PlexType, fields: { titleSort?: string; editionTitle?: string; summary?: string }): Promise<void> {
+    const params: Record<string, string | number | undefined> = { type: PLEX_TYPE[type], id: ratingKey };
+    if (fields.titleSort !== undefined) { params['titleSort.value'] = fields.titleSort; params['titleSort.locked'] = 1; }
+    if (fields.editionTitle !== undefined) { params['editionTitle.value'] = fields.editionTitle; params['editionTitle.locked'] = 1; }
+    if (fields.summary !== undefined) { params['summary.value'] = fields.summary; params['summary.locked'] = 1; }
+    await requestJson(this.#fetch, `${this.url}/library/sections/${encodeURIComponent(sectionKey)}/all${query(params)}`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  // --- Server health, bandwidth & maintenance ---
+
+  /** CPU & memory utilization samples from Plex (/statistics/resources; timespan 6 = last 6 hours). */
+  async resources(timespan = 6): Promise<PlexResourceSample[]> {
+    const mc = await this.#get(`/statistics/resources${query({ timespan })}`);
+    return ((mc.StatisticsResources ?? []) as Record<string, any>[]).map((r) => ({
+      at: Number(r.at ?? 0),
+      hostCpuUtilization: Number(r.hostCpuUtilization ?? 0),
+      processCpuUtilization: Number(r.processCpuUtilization ?? 0),
+      hostMemoryUtilization: Number(r.hostMemoryUtilization ?? 0),
+      processMemoryUtilization: Number(r.processMemoryUtilization ?? 0),
+    }));
+  }
+
+  /** LAN vs WAN bandwidth samples from Plex (/statistics/bandwidth; timespan 4 = last 24h by hour, 3 = 7d, 2 = 30d). */
+  async bandwidth(timespan = 4): Promise<PlexBandwidthSample[]> {
+    const mc = await this.#get(`/statistics/bandwidth${query({ timespan })}`);
+    return ((mc.StatisticsBandwidth ?? []) as Record<string, any>[]).map((b) => ({
+      at: Number(b.at ?? 0),
+      accountId: String(b.accountID ?? '0'),
+      lan: Boolean(b.lan),
+      bytes: Number(b.bytes ?? 0),
+    }));
+  }
+
+  /** Whether Plex Media Server has an update available. */
+  async checkUpdate(): Promise<PlexUpdateStatus> {
+    const mc = await this.#get('/updater/status');
+    const rel = ((mc.Release ?? []) as Record<string, any>[])[0];
+    return {
+      updateAvailable: Boolean(rel?.version),
+      version: rel?.version ? String(rel.version) : undefined,
+      releaseDate: rel?.added ? Number(rel.added) : undefined,
+      extraInfo: rel?.extraInfo ? String(rel.extraInfo) : undefined,
+    };
+  }
+
+  async emptyTrash(sectionKey: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/sections/${encodeURIComponent(sectionKey)}/emptyTrash`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  async cleanBundles(): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/clean/bundles`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  async optimizeDatabase(): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/optimize?async=1`, { method: 'PUT', headers: this.#headers() });
   }
 }
 

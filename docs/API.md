@@ -200,7 +200,15 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows, episodes, and Plex music artists/albums/tracks), confirm available requests, and update watched state. `importMissing` also adds missing movies/shows as not wanted. |
 | POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history (movies, episodes and tracks) from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
 | POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex stream directly by Plex `sessionId` and display `reason` on the player. |
+| GET | `/api/media-servers/:id/health` | Admin. Live Plex server version, update availability, CPU/RAM resource samples, 24h LAN/WAN bandwidth, and unavailable (missing-file) items. |
+| POST | `/api/media-servers/:id/maintenance` | Admin. `{ action: empty-trash \| clean-bundles \| optimize-db, sectionKey? }`: run Plex library/server maintenance. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
+| GET | `/api/works/:id/media-info` | Live analyzed Plex video/audio/subtitle tracks (HDR, burn-in subtitle risk, missing subtitles, accessibility) and `subtitlesConfigured`. |
+| POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze files or refresh metadata for a title. |
+| POST | `/api/works/:id/subtitles/search`, `/download` | Search OpenSubtitles for clean SRT subtitles (`{ language? }`) and save `.srt` next to the library file (`{ fileId, targetFileId, language? }`, admin) with automatic Plex folder refresh. |
+| GET, POST | `/api/works/:id/plex-artwork` | List TMDB & Plex posters/backdrops (`GET`); push & lock a poster or backdrop URL on Plex (`POST { serverId, key, kind: poster \| art, url }`, admin). |
+| PATCH | `/api/works/:id/plex-metadata` | Admin. `{ serverId, key, titleSort?, editionTitle?, summary? }`: update and lock sort title, edition, or summary on Plex. |
+| POST | `/api/collections/:serverId/:key/artwork` | Admin. `{ kind: poster \| art, url }`: push custom artwork onto a Plex collection. |
 
 ### Play history (`plays.ts`)
 Admins see everyone's plays. Everyone else sees their own, plus people who turned on sharing. Plex or Jellyfin accounts not linked to a MUSE user are visible to admins only; `account` is the Plex account ID or the Jellyfin user ID.
@@ -215,7 +223,13 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET, PUT | `/api/me/plex-ratings` | `{ in }`: whether your ratings on Plex come into MUSE. Off by default, because tools like Kometa fill Plex's rating with IMDb or critic scores in bulk. Only whole numbers (what stars give) come in; turning it on reads Plex straight away. |
 | GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): `id`, `serverId`, `serverName`, `serverKind`, `sessionId`, who, what (`albumTitle` for tracks), `workKind`, `versions`, state, position, player, decision, `stream` (bandwidth, LAN/WAN, codecs, resolution, HW transcode, subtitle burn-in). |
 | POST | `/api/now-playing/:serverId/stop` | Admin. `{ session, reason? }` (`session` is the `id` above): end a Plex stream; the player shows `reason` (a default when blank). 404 for a stream that has already ended or a server that isn't Plex; 502 when Plex refuses (stopping streams needs Plex Pass on the server). |
-| GET, PUT | `/api/settings/playback` | `{ concurrentLimit }`: per-person active stream threshold that triggers `playback.concurrent` alerts (default `2`; `0` disables). |
+| GET, PUT | `/api/settings/playback` | `{ concurrentLimit, enforceConcurrent, autoStopPausedMinutes, pausedMessage, guard4kTranscode: off \| alert \| grab1080p \| stop, transcode4kMessage, exemptUserIds, dryRun }`: automated Plex stream policies and alerts. |
+| GET | `/api/stats/bandwidth` | Admin. `?timespan` (`4`=24h, `3`=7d, `2`=30d): aggregated LAN vs WAN Plex bandwidth series across connected servers. |
+| GET | `/api/plex/lifecycle` | Admin. `?inactiveDays` (default 90): expiring Plex guest shares and inactive Plex users. |
+| PUT | `/api/users/:id/plex-expiry` | Admin. `{ expiresAt: ISO \| null, note? }`: set, extend, or clear a user's Plex share expiration date. |
+| POST | `/api/plex/lifecycle/enforce` | Admin. Immediately unshare expired Plex guest shares. |
+| GET | `/api/me/onboarding` | Whether to show the guided Plex Direct Play setup wizard (`{ needed, completedAt, serverName }`). |
+| POST | `/api/me/onboarding/complete` | Mark the Direct Play onboarding guide completed for the signed-in user. |
 | GET | `/api/me/continue` | Continue watching, for you (Home's shelf): one row per title from the last 60 days, newest first, at most 20. `kind` is `resume` (stopped more than a minute in and not finished: `positionMs`, `durationMs`) or `next` (the first episode after your last finished one that's in the library or on a media server and you haven't finished). Also `workId, unitId, season, episode, episodeTitle, at`. |
 | GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also gives `plex` (whether Plex is linked) and `account` (your Plex account ID, for your own stats). |
 
@@ -241,7 +255,7 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 |---|---|---|
 | GET, PUT | `/api/settings/media` | `{ naming?, hardlinkOnly?, shareRuleTags? }`. |
 | GET, PUT | `/api/settings/config/:section` | One config section (see `config.ts` for sections and defaults). |
-| GET, PUT | `/api/settings/metadata-keys` | `{ tmdb?, tvdb?, omdb? }`: your own provider keys. GET only says which are set, never the values. |
+| GET, PUT | `/api/settings/metadata-keys` | `{ tmdb?, tvdb?, omdb?, opensubtitles? }`: your own provider keys. GET only says which are set, never the values. |
 | GET, PUT | `/api/settings/retention` | `{ keepDaysAfterWatched, graceDays, collectionName, pinToHome, rescueOnPlay, autoRecycle }`. |
 | GET | `/api/retention/queue` | Current retention config plus queued (`Leaving Soon`) and `kept` titles with reclaimable bytes and days left. |
 | POST | `/api/retention/:workId/keep`, `/unkeep`, `/recycle` | Protect a title from clean-up, allow clean-up again, or recycle immediately and sync Plex collections. |

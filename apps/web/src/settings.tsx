@@ -6,6 +6,7 @@ import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
 import { Face } from './history.tsx';
+import { OnboardingGuide } from './plex-panel.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
 
@@ -338,8 +339,8 @@ function Servers() {
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
   const [manual, setManual] = useState(false);
-  const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' }>();
-  const toggle = (id: string, what: 'folders' | 'unmatched') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
+  const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' | 'health' }>();
+  const toggle = (id: string, what: 'folders' | 'unmatched' | 'health') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
   const signInPlex = async () => {
     try {
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
@@ -366,10 +367,15 @@ function Servers() {
           <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
+            {s.kind === 'plex' && <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>}
             {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
-            {open?.id === s.id && <div className="row-detail">{open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : <ServerUnmatched id={s.id} />}</div>}
+            {open?.id === s.id && (
+              <div className="row-detail">
+                {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
+              </div>
+            )}
           </li>
         ))}
       </ul>
@@ -409,6 +415,61 @@ function Servers() {
         </div>
       )}
     </Panel>
+  );
+}
+
+type HealthRes = {
+  version: string;
+  update: { updateAvailable: boolean; version?: string };
+  cpu: { host: number; process: number } | null;
+  memory: { host: number; process: number } | null;
+  bandwidth: { lanBytes: number; wanBytes: number };
+  unavailable: { ratingKey: string; title: string; sectionTitle: string; file?: string }[];
+};
+
+function ServerHealth({ id }: { id: string }) {
+  const { data, error, reload } = useApi<HealthRes>(`/media-servers/${id}/health`);
+  const [busy, setBusy] = useState<string>();
+  const run = async (action: 'empty-trash' | 'clean-bundles' | 'optimize-db') => {
+    setBusy(action);
+    try {
+      const r = await api<{ message: string }>(`/media-servers/${id}/maintenance`, { json: { action } });
+      toast(r.message);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+  if (error) return <p className="s-problem">{error}</p>;
+  if (!data) return <p className="muted">Reading server telemetry from Plex…</p>;
+  return (
+    <div className="form">
+      <div className="health-metrics">
+        <div><small className="muted">Plex version</small><strong>{data.version}</strong>{data.update.updateAvailable && <span className="now-tag now-tag-warn">Update {data.update.version}</span>}</div>
+        {data.cpu && <div><small className="muted">CPU (host / Plex)</small><strong>{data.cpu.host.toFixed(0)}% / {data.cpu.process.toFixed(0)}%</strong></div>}
+        {data.memory && <div><small className="muted">Memory (host / Plex)</small><strong>{data.memory.host.toFixed(0)}% / {data.memory.process.toFixed(0)}%</strong></div>}
+        <div><small className="muted">24h bandwidth</small><strong>{bytes(data.bandwidth.lanBytes)} LAN · {bytes(data.bandwidth.wanBytes)} WAN</strong></div>
+      </div>
+      <div className="toolbar">
+        <button className="pill pill-glass pill-sm" disabled={busy === 'empty-trash'} onClick={() => void run('empty-trash')}>{busy === 'empty-trash' ? 'Emptying…' : 'Empty trash'}</button>
+        <button className="pill pill-glass pill-sm" disabled={busy === 'clean-bundles'} onClick={() => void run('clean-bundles')}>{busy === 'clean-bundles' ? 'Cleaning…' : 'Clean bundles'}</button>
+        <button className="pill pill-glass pill-sm" disabled={busy === 'optimize-db'} onClick={() => void run('optimize-db')}>{busy === 'optimize-db' ? 'Optimizing…' : 'Optimize database'}</button>
+      </div>
+      {data.unavailable.length > 0 && (
+        <div>
+          <p className="s-problem">{data.unavailable.length} unavailable {data.unavailable.length === 1 ? 'item' : 'items'} (missing files on disk):</p>
+          <ul className="rows">
+            {data.unavailable.slice(0, 10).map((u) => (
+              <li key={u.ratingKey} className="row">
+                <div className="row-main"><span className="row-title">{u.title}</span><small className="muted">{u.sectionTitle}{u.file ? ` · ${u.file}` : ''}</small></div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -718,7 +779,7 @@ function ConfigPanel({ section }: { section: keyof typeof CONFIG_FIELDS }) {
 
 // ---------- Own metadata keys ----------
 function MetadataKeys() {
-  const { data, reload } = useApi<{ tmdb: boolean; tvdb: boolean; omdb: boolean }>('/settings/metadata-keys');
+  const { data, reload } = useApi<{ tmdb: boolean; tvdb: boolean; omdb: boolean; opensubtitles: boolean }>('/settings/metadata-keys');
   if (!data) return null;
   const save = async (json: Record<string, string | null>) => {
     await api('/settings/metadata-keys', { method: 'PUT', json });
@@ -727,14 +788,16 @@ function MetadataKeys() {
   };
   const key = (set: boolean) => (set ? 'Yours is set (leave empty to keep it)' : undefined);
   return (
-    <Panel title="Metadata keys" lede="Muse 360 comes with its own TMDB and TheTVDB keys. To use yours instead, add them here.">
+    <Panel title="Metadata keys" lede="Muse 360 comes with its own TMDB and TheTVDB keys. To use yours instead (or enable SRT subtitle search), add them here.">
       <Form fields={[
         { name: 'tmdb', label: 'TMDB key', type: 'password', placeholder: key(data.tmdb), hint: 'themoviedb.org → Settings → API.' },
         { name: 'tvdb', label: 'TheTVDB key', type: 'password', placeholder: key(data.tvdb), hint: 'thetvdb.com → Dashboard → API keys.' },
         { name: 'omdb', label: 'OMDb key (optional)', type: 'password', placeholder: key(data.omdb), hint: 'Adds IMDb, Rotten Tomatoes and Metacritic scores to title pages. Free at omdbapi.com → API key.' },
+        { name: 'opensubtitles', label: 'OpenSubtitles key (optional)', type: 'password', placeholder: key(data.opensubtitles), hint: 'Enables searching and downloading clean SRT subtitles from each title’s Plex tab.' },
       ]} onSubmit={async (v) => save(Object.fromEntries(Object.entries(v).filter(([, x]) => x)))} />
       {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to Muse 360’s keys</button>}
       {data.omdb && <button className="link-btn" onClick={() => save({ omdb: null })}>Remove the OMDb key</button>}
+      {data.opensubtitles && <button className="link-btn" onClick={() => save({ opensubtitles: null })}>Remove the OpenSubtitles key</button>}
     </Panel>
   );
 }
@@ -811,13 +874,94 @@ const EVENT_LABEL: Record<string, string> = {
   'playback.started': 'Playback started', 'playback.transcode': 'Video transcoding alert', 'playback.concurrent': 'Too many concurrent streams', 'media.digest': 'Weekly “Recently added” digest',
 };
 
+type PlaybackPolicyCfg = {
+  concurrentLimit: number; enforceConcurrent: boolean; autoStopPausedMinutes: number; pausedMessage: string;
+  guard4kTranscode: 'off' | 'alert' | 'grab1080p' | 'stop'; transcode4kMessage: string; exemptUserIds: string[]; dryRun: boolean;
+};
+
+function PlaybackPolicies() {
+  const { data, reload } = useApi<PlaybackPolicyCfg>('/settings/playback');
+  const { data: users } = useApi<{ id: string; username: string }[]>('/users');
+  if (!data) return null;
+  const toggleExempt = async (uid: string) => {
+    const next = data.exemptUserIds.includes(uid) ? data.exemptUserIds.filter((x) => x !== uid) : [...data.exemptUserIds, uid];
+    await api('/settings/playback', { method: 'PUT', json: { exemptUserIds: next } });
+    toast('Updated exempt users.');
+    reload();
+  };
+  return (
+    <Panel title="Automated stream policies" lede="Automatically handle long-paused streams, 4K transcodes, or concurrent stream limits on Plex. Leave Dry run on to preview actions in Activity before stopping streams.">
+      <Form
+        key={JSON.stringify(data)}
+        submit="Save stream policies"
+        initial={{
+          dryRun: data.dryRun ? 'true' : '',
+          concurrentLimit: String(data.concurrentLimit || ''),
+          enforceConcurrent: data.enforceConcurrent ? 'true' : '',
+          autoStopPausedMinutes: String(data.autoStopPausedMinutes || ''),
+          pausedMessage: data.pausedMessage,
+          guard4kTranscode: data.guard4kTranscode,
+          transcode4kMessage: data.transcode4kMessage,
+        }}
+        fields={[
+          { name: 'dryRun', label: 'Dry run (log & alert only — don’t actually stop streams)', type: 'checkbox' },
+          { name: 'autoStopPausedMinutes', label: 'Auto-stop streams paused longer than', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Frees up transcode slots and server RAM.' },
+          { name: 'pausedMessage', label: 'Paused-stream message shown on Plex' },
+          {
+            name: 'guard4kTranscode',
+            label: 'When a remote 4K video transcode starts',
+            type: 'select',
+            options: [
+              ['off', 'Do nothing'],
+              ['alert', 'Alert only'],
+              ['grab1080p', 'Automatically add a 1080p extra copy & search'],
+              ['stop', 'Auto-stop stream with a message'],
+            ],
+          },
+          { name: 'transcode4kMessage', label: '4K transcode message shown on Plex' },
+          { name: 'concurrentLimit', label: 'Concurrent streams per person limit', type: 'number', unit: 'streams', zero: 'Off' },
+          { name: 'enforceConcurrent', label: 'Auto-stop streams over the concurrent limit', type: 'checkbox' },
+        ]}
+        onSubmit={async (v) => {
+          await api('/settings/playback', {
+            method: 'PUT',
+            json: {
+              dryRun: v.dryRun === 'true',
+              concurrentLimit: Math.max(0, Number(v.concurrentLimit) || 0),
+              enforceConcurrent: v.enforceConcurrent === 'true',
+              autoStopPausedMinutes: Math.max(0, Number(v.autoStopPausedMinutes) || 0),
+              pausedMessage: v.pausedMessage,
+              guard4kTranscode: v.guard4kTranscode as PlaybackPolicyCfg['guard4kTranscode'],
+              transcode4kMessage: v.transcode4kMessage,
+            },
+          });
+          toast('Saved stream policies.');
+          reload();
+        }}
+      />
+      {users && users.length > 0 && (
+        <div className="form">
+          <p className="muted">VIP / exempt from auto-stop:</p>
+          <div className="chips" role="group" aria-label="Exempt users">
+            {users.map((u) => (
+              <button key={u.id} type="button" aria-pressed={data.exemptUserIds.includes(u.id)} onClick={() => void toggleExempt(u.id)}>
+                {u.username}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
 function Notifications() {
   const { data, reload } = useApi<{ id: string; name: string; kind: string; eventTypes: string[] }[]>('/notifications');
-  const { data: playbackCfg, reload: reloadPlayback } = useApi<{ concurrentLimit: number }>('/settings/playback');
   const [kind, setKind] = useState<string>();
   const [events, setEvents] = useState<string[]>(['imported', 'failed', 'request.created', 'request.available', 'health']);
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
   return (
+    <>
     <Panel title="Notifications" lede="Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.">
       {data && data.length > 0 && (
         <ul className="rows">
@@ -830,15 +974,6 @@ function Notifications() {
         </ul>
       )}
       <BrowserPush onDone={reload} />
-      {playbackCfg && (
-        <div className="inline-form">
-          <label className="select-label">
-            Concurrent streams alert limit (per person)
-            <input type="number" min={0} max={20} style={{ width: 76 }} defaultValue={playbackCfg.concurrentLimit}
-              onBlur={(e) => void api('/settings/playback', { method: 'PUT', json: { concurrentLimit: Math.max(0, Number(e.target.value) || 0) } }).then(() => { toast('Saved playback alert limit.'); reloadPlayback(); })} />
-          </label>
-        </div>
-      )}
       <div className="chips" role="group" aria-label="Add a channel">
         {Object.entries(CHANNELS).map(([id, c]) => <button key={id} aria-pressed={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
       </div>
@@ -855,6 +990,8 @@ function Notifications() {
         </>
       )}
     </Panel>
+    <PlaybackPolicies />
+    </>
   );
 }
 
@@ -945,6 +1082,7 @@ function People() {
           sharing={sharing?.available ? sharing : undefined} />)}
       </ul>
       <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
+      <PlexLifecycle onChange={() => { reload(); reloadSharing(); }} />
     </Panel>
   );
 }
@@ -1064,7 +1202,7 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
   );
 }
 
-type InviteRow = { id: string; email: string | null; note: string | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
+type InviteRow = { id: string; email: string | null; note: string | null; accessDays?: number | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
 function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: true }>; onDone: () => void }) {
   const { data, reload } = useApi<InviteRow[]>('/invites');
   const [link, setLink] = useState<string>();
@@ -1079,7 +1217,7 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
             <li key={i.id} className="row">
               <div className="row-main">
                 <span className="row-title">{i.note || i.email || 'Invite link'}</span>
-                <small className="muted">{[i.email, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(', ')}</small>
+                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(', ')}</small>
               </div>
               <button className="pill pill-glass" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel</button>
             </li>
@@ -1088,12 +1226,19 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
       )}
       {link && <p className="callout">Send this link to the person you’re inviting. It works once and is shown only now. <code className="copy" onClick={() => { void navigator.clipboard?.writeText(link); toast('Copied.'); }}>{link}</code></p>}
       {making ? (
-        <Form submit="Make invite link" fields={[{ name: 'note', label: 'Who it’s for', placeholder: 'Mum' }, { name: 'email', label: 'Email', hint: sharing ? 'Optional, unless you share Plex libraries below: Plex sends its invite there.' : 'Optional. Saved on their account.' }, { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] }, { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
-          ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? [])]}
+        <Form submit="Make invite link" fields={[
+          { name: 'note', label: 'Who it’s for', placeholder: 'Mum' },
+          { name: 'email', label: 'Email', hint: sharing ? 'Optional, unless you share Plex libraries below: Plex sends its invite there.' : 'Optional. Saved on their account.' },
+          { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] },
+          { name: 'accessDays', label: 'Plex access expires after (optional guest trial)', type: 'number', unit: 'days', zero: 'Never', hint: 'Automatically unshares Plex when the trial ends.' },
+          { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
+          ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? []),
+        ]}
           onSubmit={async (v) => {
             const send = v.send === 'true';
             const plexLibraries = Object.keys(v).filter((k) => k.startsWith('plex:') && v[k] === 'true').map((k) => k.slice(5));
-            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
+            const accessDays = Number(v.accessDays) || 0;
+            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(accessDays > 0 ? { accessDays } : {}), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
             if (plexLibraries.length) onDone();
             if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
             else toast(`Invite emailed to ${v.email}.`);
@@ -1102,6 +1247,80 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
           }} />
       ) : <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>}
     </>
+  );
+}
+
+type LifecycleRes = {
+  inactiveDays: number;
+  expiring: { userId: string; username: string; email: string | null; avatar: string | null; expiresAt: string; note: string | null }[];
+  inactive: { userId: string; username: string; email: string | null; avatar: string | null; lastWatchedAt: string | null; plays: number }[];
+};
+
+function PlexLifecycle({ onChange }: { onChange: () => void }) {
+  const { data, reload } = useApi<LifecycleRes>('/plex/lifecycle');
+  if (!data || (!data.expiring.length && !data.inactive.length)) return null;
+  const extend = async (userId: string, cur: string) => {
+    const next = new Date(Math.max(Date.now(), Date.parse(cur)) + 30 * 86_400_000).toISOString();
+    await api(`/users/${userId}/plex-expiry`, { method: 'PUT', json: { expiresAt: next } });
+    toast('Extended Plex access by 30 days.');
+    reload();
+  };
+  const clearExpiry = async (userId: string) => {
+    await api(`/users/${userId}/plex-expiry`, { method: 'PUT', json: { expiresAt: null } });
+    toast('Removed access expiration.');
+    reload();
+  };
+  const unshare = async (userId: string, name: string) => {
+    if (!confirm(`Stop sharing Plex with ${name}?`)) return;
+    try {
+      await api(`/users/${userId}/plex-libraries`, { method: 'PUT', json: { libraries: [] } });
+      toast(`Unshared Plex from ${name}.`);
+      reload();
+      onChange();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <div className="form">
+      {data.expiring.length > 0 && (
+        <>
+          <h3>Expiring Plex shares</h3>
+          <ul className="rows">
+            {data.expiring.map((e) => (
+              <li key={e.userId} className="row">
+                <Face name={e.username} avatar={e.avatar} size={32} />
+                <div className="row-main">
+                  <span className="row-title">{e.username}</span>
+                  <small className="muted">Expires {new Date(e.expiresAt).toLocaleDateString()}{e.note ? ` · ${e.note}` : ''}</small>
+                </div>
+                <div className="row-actions">
+                  <button className="pill pill-glass pill-sm" onClick={() => void extend(e.userId, e.expiresAt)}>+30 days</button>
+                  <button className="pill pill-glass pill-sm" onClick={() => void clearExpiry(e.userId)}>Make permanent</button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {data.inactive.length > 0 && (
+        <>
+          <h3>Inactive Plex users ({data.inactiveDays}+ days)</h3>
+          <ul className="rows">
+            {data.inactive.map((u) => (
+              <li key={u.userId} className="row">
+                <Face name={u.username} avatar={u.avatar} size={32} />
+                <div className="row-main">
+                  <span className="row-title">{u.username}</span>
+                  <small className="muted">{u.lastWatchedAt ? `Last watched ${new Date(u.lastWatchedAt).toLocaleDateString()}` : 'Never watched on Plex'}</small>
+                </div>
+                <button className="pill pill-glass pill-sm" onClick={() => void unshare(u.userId, u.username)}>Unshare on Plex</button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1489,6 +1708,7 @@ function PlexRatingsIn() {
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
+  const [guide, setGuide] = useState(false);
   const [cvd, setCvdState] = useState(() => document.documentElement.dataset.palette === 'cvd');
   const setCvd = (on: boolean) => {
     setCvdState(on);
@@ -1507,10 +1727,12 @@ function Account() {
       {me && <PlexRatingsIn />}
       {me && (
         <div className="toolbar">
+          <button className="pill pill-glass" onClick={() => setGuide(true)}>Direct Play setup guide</button>
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
           <button className="pill pill-glass" onClick={() => void signOut()}>Sign out</button>
         </div>
       )}
+      <OnboardingGuide open={guide} onClose={() => setGuide(false)} />
       {key && <p className="callout">Your new API key (shown once, send it as the X-Api-Key header): <code className="copy">{key}</code></p>}
       {me && <p className="muted">Building something on Muse 360? The <a href="api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
     </Panel>

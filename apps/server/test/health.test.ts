@@ -61,11 +61,11 @@ test('own metadata keys are stored but never sent back, and can be cleared', { s
   const r = await put({ tmdb: ' own-tmdb-key ', tvdb: '' });
   assert.equal(r.statusCode, 200);
   assert.ok(!r.body.includes('own-tmdb-key'));
-  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: true, tvdb: false, omdb: false });
+  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: true, tvdb: false, omdb: false, opensubtitles: false });
   await put({ tvdb: 'own-tvdb' });
-  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: true, tvdb: true, omdb: false }, 'empty keeps the other');
+  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: true, tvdb: true, omdb: false, opensubtitles: false }, 'empty keeps the other');
   await put({ tmdb: null, tvdb: null });
-  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: false, tvdb: false, omdb: false });
+  assert.deepEqual((await app.inject({ url: '/api/settings/metadata-keys' })).json(), { tmdb: false, tvdb: false, omdb: false, opensubtitles: false });
   await app.close();
 });
 

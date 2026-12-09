@@ -11,6 +11,7 @@ import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderin
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importPlexHistory, refreshPlays, sendWeeklyDigest } from './plays.ts';
+import { enforceShareExpiries } from './plex-sharing.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
 import { syncPlexWatched } from './watched.ts';
@@ -89,6 +90,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'import-files': async ({ items, mode }) => { await importFiles(db, items as ImportItem[], mode === 'move' ? 'move' : 'keep'); },
     retention: async () => retentionJob(db, f),
     'media-digest': async () => { await sendWeeklyDigest(db); },
+    'plex-share-expiry': async () => { await enforceShareExpiries(db, f); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
     // What people marked watched (or unwatched) on Plex.
