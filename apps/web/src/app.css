@@ -254,7 +254,10 @@ img.avatar { object-fit: cover; flex: none; }
 .grouped { list-style: none; margin: 0; padding: 0; border: 1px solid var(--hairline); border-radius: var(--radius); background: rgb(255 255 255 / 0.04); overflow: hidden; }
 .grouped > li + li { border-top: 1px solid var(--hairline); }
 .providers { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-wrap: wrap; gap: 10px; }
-.providers li { display: flex; align-items: center; gap: 10px; padding: 6px 14px 6px 6px; border-radius: 999px; background: rgb(255 255 255 / 0.07); font-size: 15px; }
+.providers li, .providers a { display: flex; align-items: center; gap: 10px; }
+.providers li { padding: 6px 14px 6px 6px; border-radius: 999px; background: rgb(255 255 255 / 0.07); font-size: 15px; }
+.providers a { color: inherit; text-decoration: none; }
+.providers li:has(a:hover), .providers li:has(a:focus-visible) { background: rgb(255 255 255 / 0.14); }
 .providers img { width: 32px; height: 32px; border-radius: 8px; }
 .fine { font-size: 13px; }
 .fine a { color: var(--text); text-decoration: underline; }
