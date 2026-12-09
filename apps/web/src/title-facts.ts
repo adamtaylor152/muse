@@ -141,7 +141,9 @@ export function whereToWatch(d: About, region: string): { link?: string; service
   const all = [...(p.flatrate ?? []), ...(p.free ?? []), ...(p.ads ?? [])].filter((x) => !seen.has(x.provider_id) && seen.add(x.provider_id));
   // "Netflix Standard with Ads" next to "Netflix" is the same service.
   const services = all.filter((x) => !all.some((y) => y !== x && x.provider_name.startsWith(`${y.provider_name} `)));
-  return services.length || p.rent?.length || p.buy?.length ? { link: p.link, services } : undefined;
+  // TMDB gives one page per title and country that deep-links into each service (no per-service links in the API).
+  const link = p.link?.startsWith('https://') ? p.link : undefined;
+  return services.length || p.rent?.length || p.buy?.length ? { link, services } : undefined;
 }
 
 export function links(d: About, type: 'movie' | 'tv', tmdbId: string): { label: string; url: string }[] {
