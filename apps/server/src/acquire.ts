@@ -482,7 +482,7 @@ export async function guessMapping(db: pg.Pool, remote: string, extra: string[] 
 
 // ---------- Import and rename ----------
 export const VIDEO = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov)$/i;
-const AUDIO = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf)$/i;
+export const AUDIO = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf)$/i;
 /** Side files that travel with a media file of the same name (Settings → Files and import → extra files). */
 const sideFiles = (m: Config['media']) => {
   const exts = m.extraFileExtensions.split(',').map((e) => e.trim().replace(/^\./, '').toLowerCase()).filter((e) => /^[a-z0-9]{1,8}$/.test(e));
@@ -527,7 +527,8 @@ export function formatName(fmt: string, v: Record<string, string | number | unde
   return unsafe(replaceColons(out, colons).replace(/\(\s*\)|\[\s*\]/g, '')).replace(/(\s+-)+\s*$/, '').replace(/ - (?=- )/g, '').replace(/ - (?=\[)/g, ' ');
 }
 
-export const qualityLabel = (r: ReturnType<typeof parse>) => [r.resolution, r.source && label(r.source), r.hdr[0] && label(r.hdr[0])].filter(Boolean).join(' ');
+export const qualityLabel = (r?: Partial<ReturnType<typeof parse>> | null) =>
+  [r?.resolution, r?.source && label(r.source), r?.hdr?.[0] && label(r.hdr[0])].filter(Boolean).join(' ');
 
 /** Where a file for this work should live, following the naming format. */
 export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null }, facts: ReturnType<typeof parse>, ext: string): Promise<string | undefined> {

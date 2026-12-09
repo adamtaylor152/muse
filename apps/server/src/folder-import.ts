@@ -1,14 +1,22 @@
-// Import files from any folder: MUSE proposes which title (and episodes) each file is, you correct what's wrong, then
-// the files are linked, copied or moved into the library under your naming format.
+// Import files from any folder (movies, TV episodes, and music albums): MUSE proposes which title (and episodes)
+// each file is, warns if a better copy already exists, you correct what's wrong, then the files are linked, copied
+// or moved into the library under your naming format.
 import { readdir, stat } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
 import { parse } from '@muse/parser';
+import { parseMusic } from '@muse/quality';
 import type pg from 'pg';
-import { ALT_TITLES_SQL, importFile, qualityLabel, refreshHook, VIDEO, workInfo, type ImportMode } from './acquire.ts';
+import { ALT_TITLES_SQL, AUDIO, importFile, qualityLabel, refreshHook, VIDEO, workInfo, type ImportMode } from './acquire.ts';
 import { logActivity, raise } from './jobs.ts';
+import { mapMusicFiles } from './music.ts';
 
 export type Proposal = {
-  path: string; size: number; quality: string;
+  path: string;
+  size: number;
+  mediaKind: 'video' | 'audio';
+  quality: string;
+  existingQuality?: string | null;
+  downgradeWarning?: string | null;
   match: { workId: string; title: string; year: number | null; kind: string; season?: number; episodes?: number[]; label: string } | null;
   confidence: 'high' | 'low' | 'none';
   /** Why the match is less than certain, or why there is none. */
@@ -20,13 +28,14 @@ export type ImportItem = { path: string; workId: string; season?: number; episod
 const MAX_FILES = 1000;
 const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
 const sxe = (s: number, eps: number[]) => `S${String(s).padStart(2, '0')}${eps.map((e) => `E${String(e).padStart(2, '0')}`).join('')}`;
+const RES_RANK: Record<string, number> = { '2160p': 4, '1080p': 3, '720p': 2, '576p': 1, '480p': 1 };
 
 async function walk(dir: string, out: string[]): Promise<void> {
   for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
     if (out.length >= MAX_FILES) return;
     const full = join(dir, e.name);
     if (e.isDirectory() && !e.name.startsWith('.')) await walk(full, out);
-    else if (e.isFile() && VIDEO.test(e.name) && !/(^|[\W_])sample([\W_]|$)/i.test(e.name)) out.push(full);
+    else if (e.isFile() && (VIDEO.test(e.name) || AUDIO.test(e.name)) && !/(^|[\W_])sample([\W_]|$)/i.test(e.name)) out.push(full);
   }
 }
 
@@ -38,7 +47,17 @@ function factsFor(path: string) {
   return { facts: { ...folder, season: own.season ?? folder.season, episodes: own.episodes ?? folder.episodes }, folder };
 }
 
-/** Every video file under `dir` (up to 1000), each with the library title and episodes MUSE thinks it is. */
+function musicQualityLabel(path: string): string {
+  const ext = extname(path).replace(/^\./, '').toUpperCase();
+  const mf = parseMusic(`${basename(dirname(path))} ${basename(path)}`);
+  if (mf.formats.includes('flac-24bit')) return mf.sampleRateKhz ? `FLAC 24-bit ${mf.sampleRateKhz}kHz` : 'FLAC 24-bit';
+  if (mf.formats.includes('flac')) return 'FLAC';
+  if (mf.formats.includes('alac')) return 'ALAC';
+  if (mf.bitrateKbps) return `${ext || 'Audio'} ${mf.bitrateKbps}kbps`;
+  return ext || 'Audio';
+}
+
+/** Every video and audio file under `dir` (up to 1000), each with the library title and episodes MUSE thinks it is. */
 export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files: Proposal[]; truncated: boolean }> {
   const s = await stat(dir).catch(() => undefined);
   if (!s?.isDirectory()) throw Object.assign(new Error(`MUSE can’t see a folder at ${dir}. Check the path from MUSE’s side (inside Docker it may differ).`), { statusCode: 400 });
@@ -46,13 +65,17 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
   await walk(dir, paths);
   paths.sort();
   const known = new Set((await db.query<{ path: string }>(`select path from file where path = any ($1)`, [paths])).rows.map((r) => r.path));
-  const { rows: works } = await db.query<{ id: string; kind: string; title: string; year: number | null; titles: string[] }>(
-    `select w.id, w.kind, w.title, w.year, array[w.title] || ${ALT_TITLES_SQL} as titles from work w
+  const { rows: works } = await db.query<{ id: string; kind: string; title: string; year: number | null; artistName: string | null; titles: string[] }>(
+    `select w.id, w.kind, w.title, w.year, w.metadata->>'artistName' as "artistName", array[w.title] || ${ALT_TITLES_SQL} as titles from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-     where w.added_at is not null and w.kind in ('movie', 'series')`);
+     where w.added_at is not null and w.kind in ('movie', 'series', 'album')`);
   const byTitle = new Map<string, typeof works>();
-  for (const w of works) for (const t of new Set(w.titles.filter(Boolean).map(norm))) byTitle.set(t, [...(byTitle.get(t) ?? []), w]);
+  const albums: typeof works = [];
+  for (const w of works) {
+    if (w.kind === 'album') { albums.push(w); continue; }
+    for (const t of new Set(w.titles.filter(Boolean).map(norm))) byTitle.set(t, [...(byTitle.get(t) ?? []), w]);
+  }
   const episodes = new Map<string, Set<string>>(); // workId → "season:episode" it has
   const episodesOf = async (workId: string) => {
     if (!episodes.has(workId)) {
@@ -61,10 +84,44 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
     }
     return episodes.get(workId)!;
   };
+  const existingMovieFile = new Map<string, { quality: string; res: string | null }>();
+  const { rows: existingMovies } = await db.query<{ work_id: string; facts: ReturnType<typeof parse> }>(
+    `select f.work_id, f.facts from file f join work w on w.id = f.work_id where w.kind = 'movie' and coalesce(f.facts->>'version', '') = '' order by f.size desc`,
+  );
+  for (const r of existingMovies) {
+    if (!existingMovieFile.has(r.work_id)) existingMovieFile.set(r.work_id, { quality: qualityLabel(r.facts), res: r.facts.resolution ?? null });
+  }
 
   const files: Proposal[] = [];
   for (const path of paths) {
     const size = (await stat(path).catch(() => ({ size: 0 }))).size;
+    if (AUDIO.test(path)) {
+      const albumFolder = norm(basename(dirname(path)).replace(/\(?\b(19|20)\d{2}\b\)?/g, '').replace(/\[[^\]]*\]/g, ''));
+      const artistFolder = norm(basename(dirname(dirname(path))));
+      const albumMatch =
+        albums.find((a) => norm(a.title) === albumFolder && (!a.artistName || norm(a.artistName) === artistFolder))
+        ?? albums.find((a) => norm(a.title) === albumFolder)
+        ?? albums.find((a) => albumFolder.includes(norm(a.title)) && a.artistName && (artistFolder.includes(norm(a.artistName)) || albumFolder.includes(norm(a.artistName))));
+      const base = { path, size, mediaKind: 'audio' as const, quality: musicQualityLabel(path), inLibrary: known.has(path) };
+      if (!albumMatch) {
+        files.push({ ...base, match: null, confidence: 'none', reason: 'No matching album in your library. Add the artist or album first, or pick one.' });
+        continue;
+      }
+      files.push({
+        ...base,
+        match: {
+          workId: albumMatch.id,
+          title: albumMatch.title,
+          year: albumMatch.year,
+          kind: 'album',
+          label: albumMatch.artistName ? `${albumMatch.artistName} — ${albumMatch.title}` : albumMatch.title,
+        },
+        confidence: norm(albumMatch.title) === albumFolder ? 'high' : 'low',
+        reason: norm(albumMatch.title) === albumFolder ? '' : 'Matched from folder name — double-check the album.',
+      });
+      continue;
+    }
+
     const { facts, folder } = factsFor(path);
     const grand = parse(basename(dirname(dirname(path))));
     const tv = facts.season !== undefined || Boolean(facts.episodes?.length);
@@ -73,7 +130,7 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
     const sources = own.title && /\p{L}/u.test(own.title) ? [own] : [folder, grand];
     const named = sources.find((p) => p.title && byTitle.has(norm(p.title)));
     const year = named?.year ?? own.year ?? folder.year;
-    const base = { path, size, quality: qualityLabel(facts), inLibrary: known.has(path) };
+    const base = { path, size, mediaKind: 'video' as const, quality: qualityLabel(facts), inLibrary: known.has(path) };
     const title = named?.title ?? sources.find((p) => p.title)?.title;
     const cands = named ? byTitle.get(norm(named.title))! : [];
     const ofKind = cands.filter((w) => (w.kind === 'series') === tv);
@@ -93,9 +150,18 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
         reason: missing.length ? `${sxe(season, missing)} isn’t in ${pick.title}’s episode list.` : '' });
     } else {
       const off = year !== undefined && pick.year !== null && Math.abs(year - pick.year) > 1;
-      files.push({ ...base, match: { ...match, label: pick.year ? `${pick.title} (${pick.year})` : pick.title },
+      const existing = existingMovieFile.get(pick.id);
+      const existingRank = existing?.res ? (RES_RANK[existing.res] ?? 0) : 0;
+      const incomingRank = facts.resolution ? (RES_RANK[facts.resolution] ?? 0) : 0;
+      const downgradeWarning = existing && existingRank > incomingRank ? `Library already has ${existing.quality} (importing this is lower resolution)` : null;
+      files.push({
+        ...base,
+        existingQuality: existing?.quality ?? null,
+        downgradeWarning,
+        match: { ...match, label: pick.year ? `${pick.title} (${pick.year})` : pick.title },
         confidence: year !== undefined && !off ? 'high' : 'low',
-        reason: off ? `The name says ${year}, but ${pick.title} is from ${pick.year}.` : year === undefined ? 'No year in the name: check it’s the right film.' : '' });
+        reason: off ? `The name says ${year}, but ${pick.title} is from ${pick.year}.` : year === undefined ? 'No year in the name: check it’s the right film.' : '',
+      });
     }
   }
   return { files, truncated: paths.length >= MAX_FILES };
@@ -105,6 +171,7 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
 export async function importFiles(db: pg.Pool, items: ImportItem[], mode: ImportMode) {
   const done: string[] = [];
   const failed: string[] = [];
+  const musicWorks = new Set<string>();
   const works = new Map<string, Awaited<ReturnType<typeof workInfo>>>();
   for (const it of items) {
     if (!works.has(it.workId)) works.set(it.workId, await workInfo(db, it.workId));
@@ -116,10 +183,12 @@ export async function importFiles(db: pg.Pool, items: ImportItem[], mode: Import
     const f = it.episodes?.length ? { ...facts, season: it.season ?? facts.season ?? 1, episodes: it.episodes, manual: false } : facts;
     try {
       done.push(await importFile(db, w, it.path, basename(it.path, extname(it.path)), f, mode));
+      if (w.kind === 'album' || w.kind === 'artist') musicWorks.add(w.id);
     } catch (err) {
       failed.push(`${name}: ${(err as Error).message}`);
     }
   }
+  for (const mw of musicWorks) await mapMusicFiles(db, mw).catch(() => {});
   await logActivity(db, {
     kind: 'imported', workId: works.size === 1 ? items[0]?.workId : null,
     message: `${mode === 'move' ? 'Moved' : 'Imported'} ${done.length} file${done.length === 1 ? '' : 's'} into the library${failed.length ? `; ${failed.length} couldn’t be imported` : ''}`,

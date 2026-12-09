@@ -307,6 +307,23 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   };
 
   // ---------- Import files from a folder ----------
+  /** Quick-pick folder suggestions for manual import (mapped download client folders + library root folders). */
+  app.get('/api/import-files/roots', async () => {
+    const [maps, roots] = await Promise.all([
+      pathMappings(db),
+      db.query<{ path: string; kind: string }>(`select path, kind from root_folder order by path`),
+    ]);
+    const out: { path: string; label: string }[] = [];
+    const seen = new Set<string>();
+    for (const m of maps) {
+      if (!seen.has(m.local)) { seen.add(m.local); out.push({ path: m.local, label: `Downloads (${m.local})` }); }
+    }
+    for (const r of roots.rows) {
+      if (!seen.has(r.path)) { seen.add(r.path); out.push({ path: r.path, label: `${r.kind[0]!.toUpperCase() + r.kind.slice(1)} (${r.path})` }); }
+    }
+    return out;
+  });
+
   // A POST, so only admins can look around the server's folders.
   app.post<{ Body: { path: string } }>('/api/import-files/scan', {
     schema: { body: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^/' } } } },

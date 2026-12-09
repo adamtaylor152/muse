@@ -1,4 +1,4 @@
-// Quality Targets: one plain-language rule set per title, with a live "what would this pick?" test.
+// Quality Targets: one plain-language rule set per title, with a live "what would this pick?" tester.
 import { useEffect, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
@@ -6,28 +6,70 @@ import { Panel } from './settings.tsx';
 
 type Rule = 'must' | 'prefer' | 'avoid' | 'never';
 type Rules = Record<string, Rule>;
+type CustomRule = { pattern: string; rule: Rule; label?: string };
 type Config = {
-  name: string; kind?: 'video' | 'music';
-  resolutions?: Rules; sources?: Rules; hdr?: Rules; videoCodecs?: Rules; audio?: Rules; languages?: Rules;
+  name: string;
+  kind?: 'video' | 'music';
+  resolutions?: Rules;
+  sources?: Rules;
+  hdr?: Rules;
+  videoCodecs?: Rules;
+  audio?: Rules;
+  languages?: Rules;
+  indexerFlags?: Rules;
   groups?: { trusted?: string[]; blocked?: string[] };
   sizeMbPerHour?: { min?: number; max?: number; prefer?: 'smaller' | 'larger' };
   sizeAround?: { episodeMb?: number; movieMb?: number };
-  upgrade?: { until?: { resolution?: string; source?: string }; stopAfterDays?: number };
+  upgrade?: { until?: { resolution?: string; source?: string; audio?: string }; stopAfterDays?: number };
   delay?: { minutes: number };
   criteriaOrder: string[];
-  customRules?: { pattern: string; rule: Rule; label?: string }[];
+  customRules?: CustomRule[];
 };
 type Target = { id: string; name: string; config: Config; isDefault: boolean; titles: number };
 type Preset = Config & { id: string };
 type TestResult = { total: number; accepted: number; chosen?: string; commonRejections: { reason: string; count: number }[]; results: { title: string; accepted: boolean; verdict: string }[] };
 
-const GROUPS: { key: 'resolutions' | 'sources' | 'hdr' | 'videoCodecs' | 'audio'; label: string; keys: [string, string][]; music?: boolean }[] = [
+type GroupKey = 'resolutions' | 'sources' | 'hdr' | 'videoCodecs' | 'audio' | 'languages' | 'indexerFlags';
+const VIDEO_GROUPS: { key: GroupKey; label: string; keys: [string, string][] }[] = [
   { key: 'resolutions', label: 'Resolution', keys: [['2160p', '4K'], ['1080p', '1080p'], ['720p', '720p'], ['576p', '576p'], ['480p', 'SD']] },
   { key: 'sources', label: 'Source', keys: [['remux', 'Remux'], ['bluray', 'Blu-ray'], ['webdl', 'WEB-DL'], ['webrip', 'WEBRip'], ['web', 'WEB'], ['hdtv', 'TV'], ['dvd', 'DVD'], ['telesync', 'Telesync'], ['cam', 'Cam']] },
   { key: 'hdr', label: 'HDR', keys: [['dv', 'Dolby Vision'], ['hdr10plus', 'HDR10+'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']] },
   { key: 'videoCodecs', label: 'Video codec', keys: [['av1', 'AV1'], ['h265', 'H.265 (HEVC)'], ['h264', 'H.264 (AVC)'], ['xvid', 'XviD']] },
-  { key: 'audio', label: 'Audio', music: true, keys: [['atmos', 'Atmos'], ['truehd', 'TrueHD'], ['dts-hd-ma', 'DTS-HD MA'], ['ddp', 'DD+'], ['dd', 'DD'], ['aac', 'AAC'], ['flac', 'FLAC'], ['mp3', 'MP3']] },
+  { key: 'audio', label: 'Audio', keys: [['atmos', 'Atmos'], ['truehd', 'TrueHD'], ['dts-x', 'DTS:X'], ['dts-hd-ma', 'DTS-HD MA'], ['ddp', 'DD+'], ['dd', 'DD'], ['aac', 'AAC'], ['flac', 'FLAC']] },
+  { key: 'languages', label: 'Languages', keys: [['original', 'Original language'], ['dual', 'Dual audio'], ['english', 'English'], ['japanese', 'Japanese'], ['spanish', 'Spanish'], ['french', 'French'], ['german', 'German'], ['korean', 'Korean']] },
+  { key: 'indexerFlags', label: 'Tracker flags', keys: [['freeleech', 'Freeleech'], ['halfleech', 'Half leech'], ['doubleupload', 'Double upload'], ['internal', 'Internal'], ['scene', 'Scene'], ['golden', 'Golden']] },
 ];
+
+const MUSIC_GROUPS: { key: GroupKey; label: string; keys: [string, string][] }[] = [
+  {
+    key: 'audio',
+    label: 'Music format',
+    keys: [
+      ['flac-24bit', 'FLAC 24-bit (Hi-Res)'],
+      ['flac', 'FLAC (Lossless)'],
+      ['alac', 'ALAC (Lossless)'],
+      ['wav', 'WAV (Uncompressed)'],
+      ['mp3-320', 'MP3 320 kbps'],
+      ['mp3-v0', 'MP3 V0'],
+      ['aac', 'AAC / M4A'],
+      ['opus', 'Opus'],
+      ['mp3-256', 'MP3 256 kbps'],
+      ['mp3-192', 'MP3 192 kbps'],
+      ['mp3-128', 'MP3 128 kbps'],
+    ],
+  },
+  { key: 'indexerFlags', label: 'Tracker flags', keys: [['freeleech', 'Freeleech'], ['halfleech', 'Half leech'], ['doubleupload', 'Double upload'], ['internal', 'Internal'], ['scene', 'Scene']] },
+];
+
+const QUICK_CUSTOM_RULES: CustomRule[] = [
+  { label: 'IMAX Enhanced', pattern: 'IMAX', rule: 'prefer' },
+  { label: 'Director’s / Extended Cut', pattern: '(directors?\\.?cut|extended)', rule: 'prefer' },
+  { label: 'Remastered', pattern: 'remaster(ed)?', rule: 'prefer' },
+  { label: 'No Hardcoded Subs', pattern: '(hardcoded|hc|korsub)', rule: 'never' },
+  { label: 'No 3D Releases', pattern: '\\b3D\\b', rule: 'never' },
+  { label: 'Avoid Upscaled / AI', pattern: '(upscale|ai\\.upscale)', rule: 'avoid' },
+];
+
 const RULES: [Rule | '', string][] = [['must', 'Must'], ['prefer', 'Prefer'], ['', 'Either'], ['avoid', 'Avoid'], ['never', 'Never']];
 
 export function QualityTargets() {
@@ -36,19 +78,30 @@ export function QualityTargets() {
   const [editing, setEditing] = useState<{ id?: string; config: Config; isDefault: boolean }>();
   if (editing) return <Editor {...editing} onDone={() => { setEditing(undefined); reload(); }} />;
   return (
-    <Panel title="Quality" lede="A Quality Target says what a good release looks like for a title. MUSE picks the best release that fits and upgrades until it reaches your goal.">
+    <Panel title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal.">
       <ul className="rows">
         {data?.map((t) => (
           <li key={t.id} className="row">
-            <div className="row-main"><span className="row-title">{t.name}{t.isDefault && <small className="muted"> (default)</small>}</span><small className="muted">{t.titles} titles use it</small></div>
+            <div className="row-main">
+              <span className="row-title">
+                {t.name}
+                {t.isDefault && <small className="muted"> (default)</small>}
+                {t.config.kind === 'music' && <span className="now-tag" style={{ marginLeft: '0.45rem' }}>Music</span>}
+              </span>
+              <small className="muted">
+                {t.titles} {t.titles === 1 ? 'title uses' : 'titles use'} it
+                {t.config.customRules?.length ? ` · ${t.config.customRules.length} custom ${t.config.customRules.length === 1 ? 'rule' : 'rules'}` : ''}
+              </small>
+            </div>
             <div className="row-actions">
               <button className="pill pill-glass" onClick={() => setEditing({ id: t.id, config: t.config, isDefault: t.isDefault })}>Edit</button>
+              <button className="pill pill-glass" onClick={() => setEditing({ config: { ...structuredClone(t.config), name: `${t.name} (copy)` }, isDefault: false })}>Duplicate</button>
               {!t.isDefault && <button className="pill pill-glass" onClick={async () => { await api(`/quality/targets/${t.id}`, { method: 'PUT', json: { name: t.name, config: t.config, isDefault: true } }); reload(); }}>Make default</button>}
               {!t.isDefault && <button className="pill pill-glass" onClick={async () => { if (confirm(`Delete ${t.name}?`)) { await api(`/quality/targets/${t.id}`, { method: 'DELETE' }).catch((e: Error) => toast(e.message)); reload(); } }}>Delete</button>}
             </div>
           </li>
         ))}
-        {data && !data.length && <li className="empty">No targets yet. MUSE uses “1080p Balanced” until you pick one.</li>}
+        {data && !data.length && <li className="empty">No targets yet. Muse 360 uses “1080p Balanced” until you pick one.</li>}
       </ul>
       <p className="muted">Start from a preset:</p>
       <div className="chips">
@@ -61,22 +114,42 @@ export function QualityTargets() {
 function Editor({ id, config: initial, isDefault, onDone }: { id?: string; config: Config; isDefault: boolean; onDone: () => void }) {
   const [c, setC] = useState<Config>(initial);
   const [test, setTest] = useState<TestResult>();
-  useEffect(() => {
-    const t = setTimeout(() => void api<TestResult>('/quality/test', { json: { config: c } }).then(setTest, () => undefined), 400);
-    return () => clearTimeout(t);
-  }, [c]);
+  const [sampleInput, setSampleInput] = useState('');
+  const [ruleLabel, setRuleLabel] = useState('');
+  const [rulePattern, setRulePattern] = useState('');
+  const [ruleKind, setRuleKind] = useState<Rule>('prefer');
 
-  const setRule = (group: (typeof GROUPS)[number]['key'], key: string, rule: Rule | '') => {
+  useEffect(() => {
+    const sampleTitles = sampleInput.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    const t = setTimeout(() => {
+      void api<TestResult>('/quality/test', {
+        json: { config: c, ...(sampleTitles.length ? { sampleTitles } : {}) },
+      }).then(setTest, () => undefined);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [c, sampleInput]);
+
+  const setRule = (group: GroupKey, key: string, rule: Rule | '') => {
     const next = { ...(c[group] ?? {}) };
     if (rule) next[key] = rule; else delete next[key];
     setC({ ...c, [group]: next });
   };
-  const moveUp = (group: (typeof GROUPS)[number]['key'], key: string) => {
+  const moveUp = (group: GroupKey, key: string) => {
     const entries = Object.entries(c[group] ?? {});
     const i = entries.findIndex(([k]) => k === key);
     if (i > 0) [entries[i - 1], entries[i]] = [entries[i]!, entries[i - 1]!];
     setC({ ...c, [group]: Object.fromEntries(entries) });
   };
+  const addCustomRule = (r: CustomRule) => {
+    if (!r.pattern.trim()) return;
+    const existing = c.customRules ?? [];
+    if (existing.some((x) => x.pattern === r.pattern.trim())) return;
+    setC({ ...c, customRules: [...existing, { pattern: r.pattern.trim(), rule: r.rule, label: r.label?.trim() || r.pattern.trim() }] });
+  };
+  const removeCustomRule = (idx: number) => {
+    setC({ ...c, customRules: (c.customRules ?? []).filter((_, i) => i !== idx) });
+  };
+
   const save = async () => {
     try {
       await api(id ? `/quality/targets/${id}` : '/quality/targets', { method: id ? 'PUT' : 'POST', json: { name: c.name, config: c, isDefault } });
@@ -86,7 +159,8 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
       toast((e as Error).message);
     }
   };
-  const groups = GROUPS.filter((g) => c.kind !== 'music' || g.music);
+  const isMusic = c.kind === 'music';
+  const groups = isMusic ? MUSIC_GROUPS : VIDEO_GROUPS;
   // H.265 or H.264 first: both stay preferred, and the first one wins between otherwise equal releases.
   const codecs = Object.entries(c.videoCodecs ?? {});
   const encoding = codecs.find(([k, r]) => (k === 'h265' || k === 'h264') && (r === 'prefer' || r === 'must'))?.[0] ?? '';
@@ -107,8 +181,18 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
   return (
     <div className="quality-editor">
       <Panel title={id ? `Edit ${initial.name}` : 'New Quality Target'}>
-        <label className="field">Name<input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} /></label>
-        {c.kind !== 'music' && (
+        <div className="inline-form">
+          <label className="field grow">Name<input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} /></label>
+          {!id && (
+            <label className="select-label">Media
+              <select value={c.kind ?? 'video'} onChange={(e) => setC({ ...c, kind: e.target.value as 'video' | 'music' })}>
+                <option value="video">Movies &amp; TV</option>
+                <option value="music">Music</option>
+              </select>
+            </label>
+          )}
+        </div>
+        {!isMusic && (
           <label className="select-label">Encoding
             <select value={encoding} onChange={(e) => setEncoding(e.target.value)}>
               <option value="">No preference</option>
@@ -128,21 +212,56 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
                 <div key={k} className="rule-row">
                   <span>{label}</span>
                   <div className="segmented" role="radiogroup" aria-label={`${label}`}>
-                    {RULES.map(([r, rl]) => <button key={rl} role="radio" aria-checked={(c[g.key]?.[k] ?? '') === r} className={`seg-${r || 'either'}`} onClick={() => setRule(g.key, k, r)}>{rl}</button>)}
+                    {RULES.map(([r, rl]) => <button key={rl} type="button" role="radio" aria-checked={(c[g.key]?.[k] ?? '') === r} className={`seg-${r || 'either'}`} onClick={() => setRule(g.key, k, r)}>{rl}</button>)}
                   </div>
-                  {i > 0 && i < ruled.length ? <button className="icon-link" aria-label={`Prefer ${label} over the one above`} onClick={() => moveUp(g.key, k)}>Move up</button> : <span />}
+                  {i > 0 && i < ruled.length ? <button type="button" className="icon-link" aria-label={`Prefer ${label} over the one above`} onClick={() => moveUp(g.key, k)}>Move up</button> : <span />}
                 </div>
               ))}
             </fieldset>
           );
         })}
+
+        <fieldset className="rule-group">
+          <legend>Custom keyword rules (replaces Custom Formats)</legend>
+          <small className="muted block" style={{ marginBottom: '0.5rem' }}>Match any word or pattern in a release title without wrestling with scoring spreadsheets.</small>
+          <div className="chips" style={{ marginBottom: '0.6rem' }}>
+            {QUICK_CUSTOM_RULES.map((qr) => (
+              <button key={qr.pattern} type="button" onClick={() => addCustomRule(qr)}>+ {qr.label}</button>
+            ))}
+          </div>
+          {(c.customRules ?? []).length > 0 && (
+            <ul className="rows" style={{ marginBottom: '0.6rem' }}>
+              {(c.customRules ?? []).map((cr, idx) => (
+                <li key={`${cr.pattern}-${idx}`} className="row">
+                  <div className="row-main">
+                    <span className="row-title">{cr.label || cr.pattern}</span>
+                    <small className="muted"><code>{cr.pattern}</code> · {cr.rule.toUpperCase()}</small>
+                  </div>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => removeCustomRule(idx)}>Remove</button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="inline-form">
+            <input aria-label="Rule label" placeholder="Label (e.g. IMAX)" value={ruleLabel} onChange={(e) => setRuleLabel(e.target.value)} />
+            <input aria-label="Word or pattern" placeholder="Word or regex (e.g. IMAX)" value={rulePattern} onChange={(e) => setRulePattern(e.target.value)} className="grow" />
+            <select aria-label="Rule action" value={ruleKind} onChange={(e) => setRuleKind(e.target.value as Rule)}>
+              <option value="must">Must have</option>
+              <option value="prefer">Prefer</option>
+              <option value="avoid">Avoid</option>
+              <option value="never">Never allow</option>
+            </select>
+            <button type="button" className="pill pill-glass" disabled={!rulePattern.trim()} onClick={() => { addCustomRule({ label: ruleLabel, pattern: rulePattern, rule: ruleKind }); setRuleLabel(''); setRulePattern(''); }}>Add rule</button>
+          </div>
+        </fieldset>
+
         <fieldset className="rule-group">
           <legend>Size and upgrades</legend>
           <div className="inline-form">
             <label className="select-label">Smallest (MB per hour)<input type="number" value={c.sizeMbPerHour?.min ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, min: e.target.value ? Number(e.target.value) : undefined } })} /></label>
             <label className="select-label">Largest (MB per hour)<input type="number" value={c.sizeMbPerHour?.max ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, max: e.target.value ? Number(e.target.value) : undefined } })} /></label>
           </div>
-          {c.kind !== 'music' && <>
+          {!isMusic && <>
             <div className="inline-form">
               <label className="select-label">Prefer episodes around (MB)<input type="number" min={0} placeholder="e.g. 1000" value={c.sizeAround?.episodeMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, episodeMb: mb(e.target.value) } })} /></label>
               <label className="select-label">Prefer movies around (MB)<input type="number" min={0} placeholder="e.g. 2000" value={c.sizeAround?.movieMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, movieMb: mb(e.target.value) } })} /></label>
@@ -151,16 +270,27 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
             <small className="muted block">The release closest to your size wins. Season packs count per episode. {sizeFirst ? 'Resolution and source still come first.' : 'Otherwise size only decides between releases that are equally good on everything else.'}</small>
           </>}
           <div className="inline-form">
-            <label className="select-label">Keep upgrading until
-              <select value={c.upgrade?.until?.resolution ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, resolution: e.target.value || undefined } } })}>
-                <option value="">Any resolution</option>{GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-              </select>
-            </label>
-            <label className="select-label">from
-              <select value={c.upgrade?.until?.source ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, source: e.target.value || undefined } } })}>
-                <option value="">Any source</option>{GROUPS[1]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-              </select>
-            </label>
+            {isMusic ? (
+              <label className="select-label">Keep upgrading until format
+                <select value={c.upgrade?.until?.audio ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, audio: e.target.value || undefined } } })}>
+                  <option value="">Any format</option>
+                  {MUSIC_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                </select>
+              </label>
+            ) : (
+              <>
+                <label className="select-label">Keep upgrading until
+                  <select value={c.upgrade?.until?.resolution ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, resolution: e.target.value || undefined } } })}>
+                    <option value="">Any resolution</option>{VIDEO_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                  </select>
+                </label>
+                <label className="select-label">from
+                  <select value={c.upgrade?.until?.source ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, source: e.target.value || undefined } } })}>
+                    <option value="">Any source</option>{VIDEO_GROUPS[1]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                  </select>
+                </label>
+              </>
+            )}
             <label className="select-label">Stop upgrading after (days)<input type="number" value={c.upgrade?.stopAfterDays ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, stopAfterDays: e.target.value === '' ? undefined : Number(e.target.value) } })} /></label>
             <label className="select-label">Wait for better releases (minutes)<input type="number" value={c.delay?.minutes ?? ''} onChange={(e) => setC({ ...c, delay: e.target.value ? { minutes: Number(e.target.value) } : undefined })} /></label>
           </div>
@@ -181,9 +311,20 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
       </Panel>
       <aside className="panel test-panel" aria-live="polite">
         <h2>What this would pick</h2>
-        {!test ? <p className="muted">Testing…</p> : !test.total ? <p className="muted">MUSE tests against releases it has seen in searches and files already in your library. Run a search first to see results here.</p> : (
+        <label className="field" style={{ marginBottom: '0.75rem' }}>
+          <small className="muted">Paste release names to test (one per line)</small>
+          <textarea
+            rows={3}
+            aria-label="Test release names"
+            placeholder={isMusic ? 'Radiohead - In Rainbows (2007) [FLAC 24bit 96kHz]' : 'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-FLUX'}
+            value={sampleInput}
+            onChange={(e) => setSampleInput(e.target.value)}
+            style={{ width: '100%', fontFamily: 'monospace', fontSize: '0.82rem', padding: '0.5rem', borderRadius: 8, background: 'var(--surface-2)', color: 'inherit', border: '1px solid var(--hairline)' }}
+          />
+        </label>
+        {!test ? <p className="muted">Testing…</p> : !test.total ? <p className="muted">Paste any release name above — or run a search — to preview how this target ranks and filters releases.</p> : (
           <>
-            <p><strong>{test.accepted}</strong> of {test.total} recent releases fit.</p>
+            <p><strong>{test.accepted}</strong> of {test.total} {sampleInput.trim() ? 'pasted' : 'recent'} releases fit.</p>
             {test.chosen && <p className="muted">Best: <span className="s-available">{test.chosen}</span></p>}
             {test.commonRejections.slice(0, 4).map((r) => <p key={r.reason} className="muted">{r.count} rejected: {r.reason}</p>)}
             <ul className="verdicts">{test.results.slice(0, 12).map((r) => <li key={r.title} className={r.accepted ? 'ok' : 'no'}><span>{r.title}</span><small className="muted">{r.verdict}</small></li>)}</ul>
@@ -200,17 +341,12 @@ const LIST_NAMES: Record<string, string> = { web: 'Good web groups', remux: 'Goo
 /** Community lists (TRaSH Guides, via MUSE's attribute pack): one click copies them in, to edit like any other entry. */
 function GroupLists({ add }: { add: (l: GroupList) => void }) {
   const { data } = useApi<Record<string, GroupList>>('/quality/group-lists');
-  const lists = Object.entries(data ?? {}).filter(([, l]) => l.trusted?.length || l.blocked?.length);
-  if (!lists.length) return null;
+  const keys = data ? Object.keys(data) : [];
+  if (!keys.length) return null;
   return (
     <div className="group-lists">
-      <small className="muted">Add a community list (from TRaSH Guides):</small>
-      {lists.map(([name, l]) => (
-        <button key={name} type="button" className="pill pill-glass" onClick={() => { add(l); toast(`Added ${LIST_NAMES[name] ?? name}. Save to keep it.`); }}
-          title={[l.trusted?.length && `${l.trusted.length} trusted`, l.blocked?.length && `${l.blocked.length} to avoid`].filter(Boolean).join(', ')}>
-          {LIST_NAMES[name] ?? name}
-        </button>
-      ))}
+      <small className="muted">Add a community list (TRaSH Guides):</small>
+      <div className="chips">{keys.map((k) => <button key={k} type="button" onClick={() => add(data![k]!)}>+ {LIST_NAMES[k] ?? k}</button>)}</div>
     </div>
   );
 }

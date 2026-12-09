@@ -108,10 +108,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PUT | `/api/me/trakt/history` | `{ enabled, past? }`: send the user's finished plays (Plex or Jellyfin, matched to a TMDB title) to their Trakt history, from now on, or with `past` everything already recorded too. Each play is sent once, every 15 minutes. 409 when Trakt isn't connected. Returns `{ history }`. |
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
-| GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
+| GET, PATCH | `/api/works/:id` | One library title with its files, seasons, history, and live `upgradeStatus` (`{ wanted, summary }`) for movies and albums. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
 | POST | `/api/works/bulk` | Admin. `{ workIds, action: monitor \| unmonitor \| set-target \| set-root \| search \| keep \| add-collection, targetId?, rootFolderId?, collectionId? }`: bulk operations across up to 500 library works. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
+| POST | `/api/works/:id/monitor-preset` | Admin. `{ preset: all \| future \| missing \| first-season \| latest-season \| none }`: apply a Sonarr-style monitoring preset across a series' seasons and episodes. |
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
 | POST | `/api/works/:id/match` | `{ type, tmdbId }`: identify a title MUSE couldn't match. |
@@ -131,6 +132,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist and their albums. |
 | POST | `/api/music/albums` | `{ mbid }`: add and monitor a single album (release group) from MusicBrainz. |
 | GET | `/api/music/artists/:id` | An artist's albums. |
+| PATCH | `/api/music/artists/:id/monitor` | Admin. `{ monitorAlbums: all \| future \| none, applyToExisting? }`: change an artist's album monitoring strategy. |
+| POST | `/api/music/artists/:id/search-missing` | Admin. Queue searches for all monitored albums of an artist missing files. |
 | GET | `/api/music/albums/:id/editions` | An album's editions (releases). |
 | PUT | `/api/music/albums/:id/edition` | `{ mbid \| null }`: follow this edition's track list, or let MUSE choose. |
 
@@ -147,12 +150,17 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/quality/presets`, `/api/quality/group-lists` | Starting points for Quality Targets. |
 | GET, POST | `/api/quality/targets` | List; add `{ name, config, isDefault? }`. |
 | PUT, DELETE | `/api/quality/targets/:id` | Change or remove. |
-| POST | `/api/quality/test` | `{ config }`: try a target against sample release names. |
-| GET | `/api/works/:id/releases` | `?season&episode&version&q&fresh`: every release the indexers have, ranked, with why each fits or not. |
+| POST | `/api/quality/test` | `{ config, sampleTitles? }`: try a target against default or custom pasted release names. |
+| GET | `/api/works/:id/releases` | `?season&episode&version&q&fresh`: every release the indexers have, ranked, with why each fits or not (plus parsed `music` metadata for audio releases). |
 | POST | `/api/works/:id/grab` | `{ release, unitIds? \| season+episodes?, verdict?, version? }`: download a release. |
-| GET | `/api/queue` | Downloads in progress. |
+| POST | `/api/works/:id/blocklist` | Admin. `{ title, indexer? }`: blocklist a release directly from Interactive Search without grabbing it. |
+| POST | `/api/works/:id/season/:season/search` | Admin. Queue an automatic search and grab for a single TV season. |
+| GET | `/api/queue` | Downloads in progress (including plain-English `verdict` explaining why each release was chosen). |
 | DELETE | `/api/queue/:id` | `?deleteData&blocklist`: cancel a download. |
 | POST | `/api/queue/:id/import` | Import a finished download now. |
+| POST | `/api/queue/:id/retry` | Admin. Blocklist a download's release, remove it from the queue, and immediately search for another release. |
+| POST | `/api/queue/retry-failed` | Admin. Blocklist all failed downloads and queue fresh searches for their works. |
+| DELETE | `/api/queue/failed` | Admin. Clear failed downloads from the queue without retrying. |
 | GET, POST | `/api/works/:id/rename` | Preview / apply renames to the naming format. |
 | GET | `/api/wanted` | `?tab=missing\|upgrades&type&q&limit&offset`. |
 | GET | `/api/audit` | Admin. Unified Quality & Media Audit (`belowTarget`, `missingSrt4k`, `duplicates`, `unidentified`, and `summary`). |
@@ -162,8 +170,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/blocklist/remove` | `{ ids? \| all?, search? }`. |
 | GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }`. |
 | DELETE | `/api/path-mappings/:id` | Remove one. |
-| POST | `/api/import-files/scan` | `{ path }`: what's in a folder and what it matches. |
-| POST | `/api/import-files` | `{ mode: keep\|move, items }`: import files by hand. |
+| GET | `/api/import-files/roots` | Suggested quick-pick folders (root folders and local path-mapping targets) for manual folder import. |
+| POST | `/api/import-files/scan` | `{ path }`: what's in a folder (video and audio files) and what it matches, including `downgradeWarning` if a video file is lower resolution than the existing library file. |
+| POST | `/api/import-files` | `{ mode: keep\|move, items }`: import video or audio files by hand. |
 
 ### Calendar
 | Method | Path | What it does |
