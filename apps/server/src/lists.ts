@@ -13,7 +13,7 @@ import { traktList, TraktError, type ListTitle, type TraktClient } from './trakt
 
 type Fetch = typeof fetch;
 /** `capped` keeps the titles someone with a rating cap may see (see app.ts). */
-export type Ctx = { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator; fetch?: Fetch; t: TraktClient; capped?: <T extends { id: number }>(rows: T[], cap: string, kindOf: (r: T) => string) => Promise<T[]> };
+export type Ctx = { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator; fetch?: Fetch; t: TraktClient; capped?: <T extends { id: number }>(rows: T[], cap: string, kindOf: (r: T) => string | undefined, limit?: number) => Promise<T[]> };
 export type List = { id: string; source: string; title: string; description: string; url?: string | null; owner?: string | null; count: number; builtAt: string; items: ListTitle[] };
 export type Mode = 'shelf' | 'watchlist' | 'add';
 export type Options = { types?: ('movie' | 'tv')[]; minRating?: number; yearFrom?: number; yearTo?: number; perSync?: number; onLeave?: 'keep' | 'unmonitor'; plexCollection?: boolean };
@@ -196,7 +196,7 @@ export function listsRoutes(app: FastifyInstance, ctx: Ctx) {
 
   // —— Browsing (MUSE's lists come from the aggregator; without one there are none) ——
   // Someone with a rating cap sees only the titles in each list rated within it.
-  const forViewer = async (items: ListTitle[], cap: string | null | undefined) => (cap && ctx.capped ? ctx.capped(items, cap, (i) => i.media_type) : items);
+  const forViewer = async (items: ListTitle[], cap: string | null | undefined, limit?: number) => (cap && ctx.capped ? ctx.capped(items, cap, (i) => i.media_type, limit) : items.slice(0, limit));
   app.get('/api/lists', async (req) => {
     const data = agg ? await agg.json<{ lists: { items?: ListTitle[] }[] }>('/v1/lists').catch(() => ({ lists: [] })) : { lists: [] };
     const cap = req.user?.ratingCap;
@@ -223,7 +223,7 @@ export function listsRoutes(app: FastifyInstance, ctx: Ctx) {
     if (req.query.items !== '1') return subs;
     const userId = req.user.id;
     const cap = req.user.ratingCap;
-    return Promise.all(subs.map(async (s) => ({ ...s, items: (await forViewer((await getList(ctx, userId, s.listId).catch(() => undefined))?.items ?? [], cap)).slice(0, 20) })));
+    return Promise.all(subs.map(async (s) => ({ ...s, items: await forViewer((await getList(ctx, userId, s.listId).catch(() => undefined))?.items ?? [], cap, 20) })));
   });
   /** What subscribing would do, before anything happens. */
   app.post<{ Body: { listId: string; mode: Mode; options?: Options } }>('/api/lists/subscriptions/preview', {

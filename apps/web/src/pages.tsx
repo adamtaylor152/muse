@@ -413,6 +413,7 @@ export function Title() {
   const region = viewerRegion();
   const lang = navigator.language.slice(0, 2);
   const [details, setDetails] = useState<Details & About & Parameters<typeof fromTmdb>[0]>();
+  const [refused, setRefused] = useState<string>(); // over this profile's rating limit
   const [choosing, setChoosing] = useState(false);
   const [watching, setWatching] = useState(false);
   const [type, tmdbId] = id.split('-') as ['movie' | 'tv', string];
@@ -422,14 +423,17 @@ export function Title() {
 
   useEffect(() => {
     setDetails(undefined);
+    setRefused(undefined);
     if (!c?.live || !/^\d+$/.test(tmdbId ?? '')) return;
     // One call: the title assembled from every provider (TMDB details, cast, related titles, IDs, trailers, age ratings,
     // streaming services, plus IMDb / Rotten Tomatoes / Metacritic scores and TVDB's facts).
-    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`).then(setDetails).catch(() => undefined);
+    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`).then(setDetails)
+      .catch((e: Error) => { if (/limit of/.test(e.message)) setRefused(e.message); });
   }, [type, tmdbId, c?.live]);
 
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
 
+  if (refused) return <div className="page"><h1 className="page-title">Not available</h1><p className="empty">{refused}.</p></div>;
   if (!c || (!item && c.live && !details)) return <div className="hero hero-loading" aria-busy="true" />;
   if (!item) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">This title isn’t in the catalog any more. Search for it with ⌘K.</p></div>;
 

@@ -123,7 +123,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   const t = trakt(db, agg, fetchImpl);
   traktRoutes(app, { db, t });
   watchlistRoutes(app, { db, tmdb, fetch: fetchImpl, t });
-  listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t, capped: (rows, cap, kindOf) => capped(rows, cap, kindOf) });
+  listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t, capped: (rows, cap, kindOf, limit) => capped(rows, cap, kindOf, limit) });
   plexSharingRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
@@ -142,14 +142,20 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   };
 
   // Someone with a rating cap (a kid's Plex Home profile, or set by an admin) sees only titles rated within it; one
-  // with no US rating (or "NR") is left out too. ponytail: one cached title lookup per result, 20 a page.
-  const capped = async <T extends { id: number }>(rows: T[], cap: string, kindOf: (r: T) => string) => {
-    const keep = await Promise.all(rows.map(async (r) => {
-      const kind = kindOf(r);
-      if (kind !== 'movie' && kind !== 'tv') return true; // people
-      return withinCap(certification(await titleRecord(kind, r.id).catch(() => ({}))), cap);
-    }));
-    return rows.filter((_, i) => keep[i]);
+  // with no US rating (or "NR") is left out too. One cached title lookup per result, 20 at a time; with `limit`, it stops
+  // once that many are kept (a long list's shelf needn't read every title).
+  const capped = async <T extends { id: number }>(rows: T[], cap: string, kindOf: (r: T) => string | undefined, limit = Infinity) => {
+    const out: T[] = [];
+    for (let i = 0; i < rows.length && out.length < limit; i += 20) {
+      const batch = rows.slice(i, i + 20);
+      const keep = await Promise.all(batch.map(async (r) => {
+        const kind = kindOf(r);
+        if (kind !== 'movie' && kind !== 'tv') return true; // people
+        return withinCap(certification(await titleRecord(kind, r.id).catch(() => ({}))), cap);
+      }));
+      out.push(...batch.filter((_, j) => keep[j]));
+    }
+    return out.slice(0, limit);
   };
 
   // Discovery data: the local cache first, then the shared aggregator, then TMDB itself (if this install has a key).
@@ -177,9 +183,14 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
       path = `discover/${path.split('/')[0]}`;
     }
     const qs = new URLSearchParams(req.query).toString();
-    const data = await cachedJson<{ results?: { id: number; media_type?: string }[] }>(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
-    if (!cap || !Array.isArray(data?.results)) return data;
-    const fallback = /(^|\/)tv(\/|$)/.test(path) ? 'tv' : 'movie';
+    type Row = { id: number; media_type?: string };
+    const data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
+    if (!cap) return data;
+    // A person's page keeps the person, but only their titles within the cap.
+    const cc = data?.combined_credits;
+    if (cc) return { ...data, combined_credits: { ...cc, cast: await capped(cc.cast ?? [], cap, (r) => r.media_type), crew: await capped(cc.crew ?? [], cap, (r) => r.media_type) } };
+    if (!Array.isArray(data?.results)) return data;
+    const fallback = /(^|\/)person(\/|$)/.test(path) ? 'person' : /(^|\/)tv(\/|$)/.test(path) ? 'tv' : 'movie';
     return { ...data, results: await capped(data.results, cap, (r) => r.media_type ?? fallback) };
   });
 
@@ -205,7 +216,13 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     const cert = certification(t);
     const cap = req.user?.ratingCap;
     if (cap && !withinCap(cert, cap)) return reply.code(403).send({ error: cert && cert !== 'NR' ? `This is rated ${cert}, above your limit of ${cap}` : `This has no age rating, so it’s outside your limit of ${cap}` });
-    return t;
+    if (!cap) return t;
+    // "More like this" too: a copy with only what's within the cap (the cached record stays whole).
+    const more = async (k: 'recommendations' | 'similar') => {
+      const v = t[k] as { results?: { id: number; media_type?: string }[] } | undefined;
+      return v?.results ? { [k]: { ...v, results: await capped(v.results, cap, (r) => r.media_type ?? kind) } } : {};
+    };
+    return { ...t, ...(await more('recommendations')), ...(await more('similar')) };
   });
 
 

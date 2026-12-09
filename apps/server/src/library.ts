@@ -152,7 +152,7 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
      order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit} offset ${offset}`,
     args,
   );
-  const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1)`, [ids.map((r) => r.id)])).rows.map((r) => [r.id, r]));
+  const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1) and ${withinAllowed('$2')}`, [ids.map((r) => r.id), allowed])).rows.map((r) => [r.id, r]));
   const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
   const { rows: d } = await db.query<{ decade: number }>(
     `select distinct (year / 10 * 10)::int as decade from work where added_at is not null and status = 'active' and kind = any ($1) and year is not null order by 1 desc`, [kinds],
@@ -199,7 +199,7 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
         [text, limit, allowed],
       )
     : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')} order by added_at desc limit $1`, [limit, allowed]);
-  const entries = await entriesFor(db, rows.map((r) => r.id));
+  const entries = await entriesFor(db, rows.map((r) => r.id), allowed);
   return rows.flatMap((r) => entries.get(r.id) ?? []);
 }
 

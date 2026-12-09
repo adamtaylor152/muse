@@ -22,7 +22,9 @@ const tmdb = new Tmdb({
     if (p.endsWith('/trending/all/week')) return Response.json({ page: 1, results: [{ id: 550, media_type: 'movie' }, { id: 13, media_type: 'movie' }, { id: 862, media_type: 'movie' }, { id: 7, media_type: 'movie' }, { id: 8, media_type: 'movie' }, { id: 31, media_type: 'person' }] });
     if (p.endsWith('/movie/7')) return Response.json({ id: 7, title: 'Unrated', release_date: '2001-01-01', external_ids: {} });
     if (p.endsWith('/movie/8')) return Response.json({ id: 8, title: 'Not rated', release_date: '2001-01-01', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'NR' }] }] } });
-    if (p.endsWith('/movie/862')) return Response.json({ id: 862, title: 'Toy Story', release_date: '1995-11-22', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'G' }] }] } });
+    if (p.endsWith('/person/31')) return Response.json({ id: 31, name: 'Tom Hanks', combined_credits: { cast: [{ id: 862, media_type: 'movie' }, { id: 550, media_type: 'movie' }], crew: [] } });
+    if (p.endsWith('/search/person')) return Response.json({ page: 1, results: [{ id: 31, name: 'Tom Hanks' }] });
+    if (p.endsWith('/movie/862')) return Response.json({ id: 862, title: 'Toy Story', release_date: '1995-11-22', external_ids: {}, recommendations: { results: [{ id: 550 }, { id: 13 }] }, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'G' }] }] } });
     return Response.json({}, { status: 404 });
   },
 });
@@ -70,6 +72,9 @@ test('setup → sign in → roles guard writes → requests with approval, quota
   assert.deepEqual((await app.inject({ url: '/api/tmdb/movie/popular', headers: kid })).json().results.map((r: { id: number }) => r.id), [862]);
   assert.match(asked.at(-1)!, /certification\.lte=PG-13/, 'popular films become TMDB’s list of films rated up to the cap');
   assert.match((await app.inject({ url: '/api/title/movie/8', headers: kid })).json().error, /no age rating/);
+  assert.deepEqual((await app.inject({ url: '/api/title/movie/862', headers: kid })).json().recommendations.results.map((r: { id: number }) => r.id), [13], 'More like this: within the cap');
+  assert.deepEqual((await app.inject({ url: '/api/tmdb/person/31', headers: kid })).json().combined_credits.cast.map((r: { id: number }) => r.id), [862], 'a person keeps only titles within the cap');
+  assert.deepEqual((await app.inject({ url: '/api/tmdb/search/person', headers: kid })).json().results.map((r: { id: number }) => r.id), [31], 'people found by search stay');
   const req = await app.inject({ method: 'POST', url: '/api/requests', headers: kid, payload: { type: 'movie', tmdbId: 862 } });
   assert.equal(req.statusCode, 201);
   assert.equal(req.json().status, 'pending');
