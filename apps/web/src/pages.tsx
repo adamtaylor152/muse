@@ -5,10 +5,11 @@ import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
 import { entryOf, entryToItem, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
+import { LogoMark } from './logo.tsx';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
 import { AddFromServers } from './settings.tsx';
-import { Watchers, WatchHistory } from './history.tsx';
+import { Watchers } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
@@ -104,7 +105,7 @@ export function Home() {
         <TraktShelves />
         {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
           : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-        {c.popular.length > 0 && <Shelf title="Popular on MUSE this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+        {c.popular.length > 0 && <Shelf title="Popular on Muse 360 this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {list('muse-top-movie') && <ListShelf list={list('muse-top-movie')!} />}
         <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} />
@@ -283,14 +284,18 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   };
   const filtered = JSON.stringify(f) !== JSON.stringify(NO_FILTERS);
   const title = { movie: 'Movies', tv: 'TV', music: 'Music' }[type];
+  const kicker = { movie: 'Library · Films', tv: 'Library · Series', music: 'Library · Audio' }[type];
   const noun = type === 'movie' ? 'movie' : type === 'music' ? 'music' : 'TV';
-  const emptyText = !c || (!sample && !page) ? 'Loading…'
-    : filtered ? 'Nothing matches these filters. Clear them to see everything.'
+  const loading = !offline && (!c || (!sample && !page));
+  const emptyText = filtered ? 'Nothing matches these filters. Clear them to see everything.'
     : type === 'music' ? 'No artists yet. Find one above, or add your music folder in Settings.'
     : `Your ${noun} library is empty. Add ${type === 'movie' ? 'films' : 'shows'} from Home or search with ⌘K.`;
   return (
     <div className="page">
-      <h1 className="page-title">{title}</h1>
+      <div className="page-title-block">
+        <span className={`page-kicker kicker-${type}`}>{kicker}</span>
+        <h1 className="page-title">{title}</h1>
+      </div>
       {lib.error && type !== 'music' && <p className="lede">{lib.error} Showing sample titles.</p>}
       {type === 'music' && canDo(me, 'admin') && <AddArtist />}
       {mine.length > 0 && (
@@ -337,9 +342,16 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
           </div>
         )}
       </div>
-      {!count ? (
+      {loading && !count ? (
+        <div className={type === 'music' ? 'grid grid-square grid-skeleton' : 'grid grid-skeleton'} aria-busy="true" aria-label="Loading library">
+          {Array.from({ length: 12 }, (_, i) => <div key={i} className="skeleton-card"><div className="skeleton-poster" /><div className="skeleton-line" /><div className="skeleton-line short" /></div>)}
+        </div>
+      ) : !count ? (
         <>
-          <p className="empty">{emptyText}</p>
+          <div className="empty-card">
+            <LogoMark size={30} />
+            <p className="empty">{emptyText}</p>
+          </div>
           {page && !filtered && type !== 'music' && canDo(me, 'admin') && <AddFromServers kinds={[type === 'movie' ? 'movie' : 'show']} />}
         </>
       ) : sample ? (
@@ -486,6 +498,7 @@ export function Title() {
   return (
     <article className="title-page">
       <div className="title-bg"><Art item={item} kind="backdrop" /></div>
+      <div className="title-aura" aria-hidden="true"><Art item={item} kind="poster" /></div>
       <div className="title-scrim" />
       <div className="title-body">
         <div className="title-poster"><Art item={item} kind="poster" /></div>
@@ -524,39 +537,58 @@ export function Title() {
         </dialog>
       )}
       {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
-      {entry
-        ? <WorkPanel workId={entry.id} lead={status !== 'available' && watch('h2')} tail={<WatchHistory workId={entry.id} />} />
-        : info?.watch && <div className="title-section"><div className="title-col">{watch('h2')}</div></div>}
-      {seasons.length > 0 && (
-        <section className="title-section seasons" aria-labelledby="seasons-title">
-          <h2 id="seasons-title">Seasons</h2>
-          <ul>
-            {seasons.map((s) => {
-              return (
-                <li key={s.season_number}>
-                  <span className="season-name">{s.name}</span>
-                  <span className="muted">{s.episode_count} episodes{s.air_date ? `, ${s.air_date.slice(0, 4)}` : ''}</span>
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
-      {(cast.length > 0 || related.length > 0) && (
+      {(() => {
+        const castShelf = cast.length > 0 ? <div className="shelves title-shelves"><Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf></div> : null;
+        if (entry) {
+          return type === 'tv'
+            ? <WorkPanel workId={entry.id} between={castShelf} />
+            : <>{castShelf}<WorkPanel workId={entry.id} /></>;
+        }
+        return (
+          <>
+            {seasons.length > 0 && (
+              <section className="title-section seasons" aria-labelledby="seasons-title">
+                <span className="section-kicker">TV · Seasons</span>
+                <h2 id="seasons-title">Seasons</h2>
+                <ul>
+                  {seasons.map((s) => (
+                    <li key={s.season_number}>
+                      <span className="season-name">{s.name}</span>
+                      <span className="muted">{s.episode_count} episodes{s.air_date ? `, ${s.air_date.slice(0, 4)}` : ''}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {castShelf}
+          </>
+        );
+      })()}
+      {related.length > 0 && (
         <div className="shelves title-shelves">
-          {cast.length > 0 && <Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf>}
-          {related.length > 0 && <Shelf title="More like this">{related.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+          <Shelf title="More like this">{related.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
         </div>
       )}
       {info && (
         <section className="title-section about" aria-labelledby="about-title">
-          <h2 id="about-title">About</h2>
-          {/* Runtime and age rating are in the header already. */}
-          <dl className="about-facts">{info.facts.filter((f) => f.label !== 'Runtime' && f.label !== 'Age rating').map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
-          {status === 'available' && watch('h3')}
-          <div className="title-links">
-            <h3>Links</h3>
-            <ul>{info.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
+          <div className="band-title-group">
+            <span className="section-kicker">Details · Reference</span>
+            <h2 id="about-title">About</h2>
+          </div>
+          <div className={info.watch || info.links.length > 0 ? 'about-bento' : 'about-bento about-bento-single'}>
+            {/* Runtime and age rating are in the header already. */}
+            <dl className="about-facts">{info.facts.filter((f) => f.label !== 'Runtime' && f.label !== 'Age rating').map((f) => <div key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}</dl>
+            {(info.watch || info.links.length > 0) && (
+              <div className="about-aside">
+                {watch('h3')}
+                {info.links.length > 0 && (
+                  <div className="title-links">
+                    <h3>Links</h3>
+                    <ul>{info.links.map((l) => <li key={l.label}><a className="pill pill-glass" href={l.url} target="_blank" rel="noreferrer">{l.label}</a></li>)}</ul>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </section>
       )}

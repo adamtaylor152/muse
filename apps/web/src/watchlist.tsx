@@ -5,6 +5,7 @@ import { api, useApi } from './api.ts';
 import { useMe } from './auth.tsx';
 import { tmdbImg, type Item } from './data.ts';
 import { toast } from './library.ts';
+import { LogoMark } from './logo.tsx';
 import { Icon, PosterCard, Shelf } from './ui.tsx';
 
 export type WatchItem = { type: 'movie' | 'tv'; tmdbId: number; title: string; year: number | null; addedAt: string; source: 'muse' | 'plex' | 'seerr'; onPlex: boolean; posterPath: string | null; backdropPath: string | null; overview: string | null };
@@ -70,14 +71,22 @@ export function WatchlistPage() {
   const trakt = useApi<{ connected: boolean }>(useMe() ? '/me/trakt' : null).data?.connected;
   return (
     <div className="page">
-      <h1 className="page-title">Watchlist</h1>
+      <div className="page-title-block">
+        <span className="page-kicker">Library · Saved</span>
+        <h1 className="page-title">Watchlist</h1>
+      </div>
       <p className="muted">
         {sync?.plex || trakt ? `Kept in step with your ${[sync?.plex && 'Plex', trakt && 'Trakt'].filter(Boolean).join(' and ')} watchlist. ` : ''}
         {sync?.enabled ? <>What you add is asked for, with your usual approval and limits (<Link to="/settings">Settings</Link>).</>
           : <>To have what you add asked for, turn it on in <Link to="/settings">Settings</Link>.</>}
       </p>
       {!list ? <p className="empty">Loading…</p>
-        : list.length === 0 ? <p className="empty">Nothing here yet. Open a film or show and choose Watchlist.</p>
+        : list.length === 0 ? (
+          <div className="empty-card">
+            <LogoMark size={28} />
+            <p className="empty">Nothing here yet. Open a film or show and choose Watchlist.</p>
+          </div>
+        )
         : <div className="grid">{list.map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>}
     </div>
   );

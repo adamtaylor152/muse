@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { ago, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
+import { LogoMark } from './logo.tsx';
 import { tmdbImg } from './data.ts';
 
 
@@ -20,7 +21,7 @@ export function Requests() {
     const note = action === 'decline' ? prompt(`Tell ${r.username ?? 'them'} why (optional)`) ?? undefined : undefined;
     try {
       await api(`/requests/${r.id}/${action}`, { json: { note } });
-      toast(action === 'approve' ? `Approved ${r.title}. MUSE is searching for it.` : `Declined ${r.title}.`);
+      toast(action === 'approve' ? `Approved ${r.title}. Muse 360 is searching for it.` : `Declined ${r.title}.`);
       reload();
     } catch (e) {
       toast((e as Error).message);
@@ -31,10 +32,15 @@ export function Requests() {
   };
   return (
     <div className="page">
-      <h1 className="page-title">Requests</h1>
-      <div className="chips" role="tablist">
-        <button role="tab" aria-selected={tab === 'requests'} aria-pressed={tab === 'requests'} onClick={() => setTab('requests')}>Requests</button>
-        <button role="tab" aria-selected={tab === 'issues'} aria-pressed={tab === 'issues'} onClick={() => setTab('issues')}>Problems reported</button>
+      <div className="page-head">
+        <div className="page-title-block">
+          <span className="page-kicker">Household · Requests</span>
+          <h1 className="page-title">Requests</h1>
+        </div>
+        <div className="chips" role="tablist">
+          <button role="tab" aria-selected={tab === 'requests'} aria-pressed={tab === 'requests'} onClick={() => setTab('requests')}>Requests</button>
+          <button role="tab" aria-selected={tab === 'issues'} aria-pressed={tab === 'issues'} onClick={() => setTab('issues')}>Problems reported</button>
+        </div>
       </div>
       {tab === 'issues' ? <Issues /> : (
         <>
@@ -43,7 +49,12 @@ export function Requests() {
             <button aria-pressed={filter === 'pending'} onClick={() => setFilter('pending')}>Waiting</button>
             <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All</button>
           </div>
-          {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">{filter === 'pending' ? 'Nothing waiting for approval.' : 'No requests yet. Ask for a title from its page.'}</p> : (
+          {!data ? <p className="empty">Loading…</p> : !data.length ? (
+            <div className="empty-card">
+              <LogoMark size={28} />
+              <p className="empty">{filter === 'pending' ? 'Nothing waiting for approval.' : 'No requests yet. Ask for a title from its page.'}</p>
+            </div>
+          ) : (
             <ul className="rows">
               {data.map((r) => (
                 <li key={r.id} className="row">
@@ -82,7 +93,7 @@ function Issues() {
   const { data, reload } = useApi<IssueRow[]>('/issues', ['activity']);
   const [open, setOpen] = useState<string>();
   const act = async (i: IssueRow, what: 'resolve' | 'replace') => {
-    if (what === 'replace' && !confirm(`Replace the file for ${i.title}? The current file moves to the recycle folder and MUSE downloads a different release.`)) return;
+    if (what === 'replace' && !confirm(`Replace the file for ${i.title}? The current file moves to the recycle folder and Muse 360 downloads a different release.`)) return;
     try {
       await api(`/issues/${i.id}/${what}`, { method: 'POST' });
       toast(what === 'replace' ? `Looking for a different release of ${i.title}.` : 'Marked as fixed.');
@@ -92,7 +103,12 @@ function Issues() {
     }
   };
   if (!data) return <p className="empty">Loading…</p>;
-  if (!data.length) return <p className="empty">No problems reported. Anyone can report a bad file from its title page.</p>;
+  if (!data.length) return (
+    <div className="empty-card">
+      <LogoMark size={28} />
+      <p className="empty">No problems reported. Anyone can report a bad file from its title page.</p>
+    </div>
+  );
   return (
     <ul className="rows">
       {data.map((i) => (

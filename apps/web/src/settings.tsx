@@ -18,6 +18,31 @@ const GROUPS = [
 type SectionId = (typeof GROUPS)[number][1][number][0];
 const SECTIONS = GROUPS.flatMap<readonly [SectionId, string]>(([, items]) => items);
 const SECTION_LABEL = Object.fromEntries(SECTIONS) as Record<SectionId, string>;
+const SECTION_ICON: Record<SectionId, ReactNode> = {
+  folders: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />,
+  servers: <><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></>,
+  quality: <><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3" /><path d="M1 14h6M9 8h6M17 16h6" /></>,
+  files: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" /><path d="M14 2v6h6M8 13h8M8 17h5" /></>,
+  indexers: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>,
+  clients: <><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>,
+  lists: <><path d="M8 6h13M8 12h13M8 18h13" /><path d="M3 6h.01M3 12h.01M3 18h.01" /></>,
+  people: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  signin: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
+  notifications: <><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></>,
+  cleanup: <><path d="M3 6h18M8 6V4h8v2" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></>,
+  keys: <><circle cx="7.5" cy="15.5" r="4.5" /><path d="m11 12 9-9M16 7l3 3M19 4l2 2" /></>,
+  import: <><path d="M4 12h12M12 8l4 4-4 4" /><path d="M20 5v14" /></>,
+  account: <><circle cx="12" cy="8" r="4" /><path d="M5 20a7 7 0 0 1 14 0" /></>,
+};
+
+function NavIcon({ id }: { id: SectionId }) {
+  return (
+    <svg className="settings-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {SECTION_ICON[id]}
+    </svg>
+  );
+}
+
 /** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
 const PANELS: Partial<Record<SectionId, string[]>> = {
   files: ['Naming', 'Importing files'], indexers: ['Indexers', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
@@ -108,15 +133,21 @@ export function Settings() {
   const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
-      <h1 className="page-title">Settings</h1>
+      <div className="page-title-block">
+        <span className="page-kicker">System · Configuration</span>
+        <h1 className="page-title">Settings</h1>
+      </div>
       <div className="settings-grid">
         <nav aria-label="Settings sections" className="settings-nav">
-          <input type="search" className="settings-search" placeholder="Search settings" aria-label="Search settings" value={q} onChange={(e) => setQ(e.target.value)} />
+          <div className="settings-search-wrap">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+            <input type="search" className="settings-search" placeholder="Search settings" aria-label="Search settings" value={q} onChange={(e) => setQ(e.target.value)} />
+          </div>
           {hits ? (
             <>
               {hits.map((h) => (
                 <button key={`${h.section}/${h.label}`} onClick={() => go(h.section, h.show)}>
-                  <span>{h.label}</span>{h.label !== SECTION_LABEL[h.section] && <small>{SECTION_LABEL[h.section]}</small>}
+                  <span className="settings-nav-label"><NavIcon id={h.section} />{h.label}</span>{h.label !== SECTION_LABEL[h.section] && <small>{SECTION_LABEL[h.section]}</small>}
                 </button>
               ))}
               {!hits.length && <p className="muted">No setting matches “{q.trim()}”.</p>}
@@ -126,7 +157,7 @@ export function Settings() {
               <h2>{group}</h2>
               {items.map(([id, label]) => (
                 <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>
-                  <span>{label}</span>{status[id] && <small className={status[id]!.tone && `s-${status[id]!.tone}`}>{status[id]!.text}</small>}
+                  <span className="settings-nav-label"><NavIcon id={id} />{label}</span>{status[id] && <small className={status[id]!.tone && `s-${status[id]!.tone}`}>{status[id]!.text}</small>}
                 </button>
               ))}
             </div>
@@ -135,7 +166,7 @@ export function Settings() {
         <div className="settings-body">
           <button className="link-btn settings-back" onClick={() => go()}>‹ All settings</button>
           {PANELS[section] && (
-            <div className="chips" role="group" aria-label="Jump to">
+            <div className="settings-jumps" role="group" aria-label="Jump to">
               {PANELS[section].map((p) => <button key={p} onClick={() => reveal(`#${slug(p)}`)}>{p}</button>)}
             </div>
           )}
@@ -157,8 +188,10 @@ export function Settings() {
 export function Panel({ title, lede, children }: { title: string; lede?: string; children: ReactNode }) {
   return (
     <section className="panel" id={slug(title)}>
-      <h2>{title}</h2>
-      {lede && <p className="muted">{lede}</p>}
+      <div className="panel-head">
+        <h2>{title}</h2>
+        {lede && <p className="muted">{lede}</p>}
+      </div>
       {children}
     </section>
   );
@@ -253,7 +286,7 @@ function Folders() {
   const { data, reload } = useApi<{ id: string; path: string; kind: string; works: number }[]>('/root-folders', ['activity']);
   const [adding, setAdding] = useState(false);
   return (
-    <Panel title="Library folders" lede="Where your movies, shows and music live. MUSE reads what’s there, watches for changes and never deletes your files.">
+    <Panel title="Library folders" lede="Where your movies, shows and music live. Muse 360 reads what’s there, watches for changes and never deletes your files.">
       <ul className="rows">
         {data?.map((r) => (
           <li key={r.id} className="row">
@@ -286,7 +319,7 @@ export function AddFromServers({ kinds }: { kinds: ('movie' | 'show')[] }) {
   const what = kinds.length > 1 ? (n === 1 ? 'title' : 'titles') : kinds[0] === 'movie' ? (n === 1 ? 'film' : 'films') : (n === 1 ? 'show' : 'shows');
   return (
     <div className="server-offer">
-      <p>{adding ? `Adding ${n.toLocaleString()} ${what} from ${names}. They show up in your library as MUSE reads each one.`
+      <p>{adding ? `Adding ${n.toLocaleString()} ${what} from ${names}. They show up in your library as Muse 360 reads each one.`
         : `${n.toLocaleString()} ${what} on ${names} aren’t in your library yet. They come in as not wanted, so nothing downloads until you ask.`}</p>
       {!adding && (
         <button className="pill pill-white" onClick={async () => {
@@ -317,7 +350,7 @@ function Servers() {
   const addPlex = async (name: string, settings: { machineId: string } | { url: string }) => {
     try {
       await api('/media-servers', { json: { kind: 'plex', name, settings } });
-      toast(`Connected ${name}. MUSE is reading what’s already there, then you can add it to your library here.`);
+      toast(`Connected ${name}. Muse 360 is reading what’s already there, then you can add it to your library here.`);
       setPlex(undefined);
       setManual(false);
       reload();
@@ -326,13 +359,13 @@ function Servers() {
     }
   };
   return (
-    <Panel title="Plex and Jellyfin" lede="MUSE tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
+    <Panel title="Plex and Jellyfin" lede="Muse 360 tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
       <ul className="rows">
         {data?.map((s) => (
           <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
-            {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before MUSE was watching. It shows up in History.`); }}>Import history</button>}
+            {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
             {open?.id === s.id && <div className="row-detail">{open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : <ServerUnmatched id={s.id} />}</div>}
@@ -342,14 +375,14 @@ function Servers() {
       {data && data.length > 0 && <AddFromServers kinds={['movie', 'show']} />}
       {plex ? (
         <div className="choice">
-          <p>Signed in to Plex as {plex.user}. Pick a server. MUSE tries all its addresses and switches if one stops working.</p>
+          <p>Signed in to Plex as {plex.user}. Pick a server. Muse 360 tries all its addresses and switches if one stops working.</p>
           {plex.servers.map((s) => (
             <button key={s.machineId} className="pill pill-glass" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
           ))}
           {plex.servers.length === 0 && <p className="muted">No Plex servers on this account.</p>}
           <button className="pill pill-glass" onClick={() => setManual(!manual)}>Enter an address instead</button>
           {manual && (
-            <Form submit="Connect" fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'MUSE will only use this address.' }]}
+            <Form submit="Connect" fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'Muse 360 will only use this address.' }]}
               onSubmit={(v) => addPlex(v.name!, { url: v.url! })} />
           )}
         </div>
@@ -370,7 +403,7 @@ function Servers() {
       {hook && (
         <div className="callout">
           <strong>Instant updates</strong>
-          <p className="muted">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so MUSE hears about plays straight away:</p>
+          <p className="muted">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so Muse 360 hears about plays straight away:</p>
           <code className="copy" onClick={() => { void navigator.clipboard.writeText(absolute(hook.path)); toast('Copied.'); }}>{absolute(hook.path)}</code>
         </div>
       )}
@@ -439,7 +472,7 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
   const missing = data.roots.filter((r) => !r.covered);
   return (
     <div className="form">
-      <p className="muted">When MUSE adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder. If the server sees your files at a different path (Docker, another machine), say where.</p>
+      <p className="muted">When Muse 360 adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder. If the server sees your files at a different path (Docker, another machine), say where.</p>
       {data.libraries.length > 0 && <p className="muted">Library folders on the server: {data.libraries.map((l) => `${l.name} (${l.locations.join(', ')})`).join('; ')}</p>}
       {data.roots.length > 0 && (
         <ul className="rows">
@@ -467,7 +500,7 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
         </ul>
       )}
       {(missing.length > 0 || data.mappings.length > 0 || data.libraries.length === 0) && (
-        <Form submit="Add folder mapping" fields={[{ name: 'from', label: 'Folder in MUSE', placeholder: missing[0]?.path ?? '/mnt/media/movies', required: true }, { name: 'to', label: 'Same folder on the server', placeholder: '/data/movies', required: true }]}
+        <Form submit="Add folder mapping" fields={[{ name: 'from', label: 'Folder in Muse 360', placeholder: missing[0]?.path ?? '/mnt/media/movies', required: true }, { name: 'to', label: 'Same folder on the server', placeholder: '/data/movies', required: true }]}
           onSubmit={(v) => save([...data.mappings.filter((x) => x.from !== v.from), { from: v.from!, to: v.to! }])} />
       )}
     </div>
@@ -535,7 +568,7 @@ function Indexers() {
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
   return (
     <>
-    <Panel title="Indexers" lede="The sites MUSE searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically.">
+    <Panel title="Indexers" lede="The sites Muse 360 searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically.">
       <IntegrationList base="/indexers" rows={data} reload={reload} options={options} label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`} />
       <div className="toolbar">
         <button className="pill pill-white" onClick={() => setMode('prowlarr')}>Bring them in from Prowlarr</button>
@@ -575,7 +608,7 @@ function Clients() {
   const auth = CLIENTS.find((c) => c[0] === impl)?.[2];
   return (
     <>
-    <Panel title="Download clients" lede="Where downloads happen. MUSE sends torrents and NZBs to the matching client and imports them when they finish.">
+    <Panel title="Download clients" lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client and imports them when they finish.">
       <IntegrationList base="/download-clients" rows={data} reload={reload} options={CLIENT_OPTION_FIELDS} label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`} />
       <div className="chips" role="group" aria-label="Add a download client">
         {CLIENTS.map(([id, name]) => <button key={id} aria-pressed={impl === id} onClick={() => setImpl(impl === id ? undefined : id)}>{name}</button>)}
@@ -586,7 +619,7 @@ function Clients() {
           { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'http://192.168.1.10:8080' },
           ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
           ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
-          { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps MUSE’s downloads apart from everything else.' },
+          { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps Muse 360’s downloads apart from everything else.' },
         ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
       )}
     </Panel>
@@ -603,12 +636,12 @@ function PathMappings({ clients }: { clients: { id: string; name: string }[] }) 
   if (!data) return null;
   const name = (id: string | null) => (id ? clients.find((c) => c.id === id)?.name ?? 'A removed client' : 'Every client');
   return (
-    <Panel title="Folder names" lede="When a download client runs in Docker or on another computer, it may call a folder something different from what MUSE sees. Tell MUSE how to read its folder names. MUSE also suggests one in Needs attention when a download can’t be found.">
+    <Panel title="Folder names" lede="When a download client runs in Docker or on another computer, it may call a folder something different from what Muse 360 sees. Tell Muse 360 how to read its folder names. Muse 360 also suggests one in Needs attention when a download can’t be found.">
       {data.length > 0 && (
         <ul className="rows">
           {data.map((m) => (
             <li key={m.id} className="row">
-              <div className="row-main"><span className="row-title">{name(m.clientId)}: <code>{m.remote}</code> is <code>{m.local}</code> for MUSE</span></div>
+              <div className="row-main"><span className="row-title">{name(m.clientId)}: <code>{m.remote}</code> is <code>{m.local}</code> for Muse 360</span></div>
               <button className="pill pill-glass" onClick={async () => { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); }}>Remove</button>
             </li>
           ))}
@@ -617,7 +650,7 @@ function PathMappings({ clients }: { clients: { id: string; name: string }[] }) 
       <Form submit="Add" fields={[
         { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
         { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true },
-        { name: 'local', label: 'MUSE sees it as', placeholder: '/mnt/data/downloads', required: true },
+        { name: 'local', label: 'Muse 360 sees it as', placeholder: '/mnt/data/downloads', required: true },
       ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); }} />
     </Panel>
   );
@@ -628,7 +661,7 @@ type ConfigField = Field & { name: string };
 const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string; lede: string; fields: ConfigField[] }> = {
   media: {
     title: 'Importing files',
-    lede: 'What MUSE does with a file once it’s downloaded.',
+    lede: 'What Muse 360 does with a file once it’s downloaded.',
     fields: [
       { name: 'renameOnImport', label: 'Rename files on import', type: 'checkbox', hint: 'Uses the naming format above. Off keeps the original name, still in the title’s folder.' },
       { name: 'colonReplacement', label: 'Colons in titles become', type: 'select', options: [['delete', 'Nothing (Mission Impossible)'], ['dash', 'A dash (Mission- Impossible)'], ['spaceDash', 'Space and dash (Mission - Impossible)'], ['smart', 'Smart: “ - ” between words, “-” in numbers like 12-30']] },
@@ -688,18 +721,18 @@ function MetadataKeys() {
   if (!data) return null;
   const save = async (json: Record<string, string | null>) => {
     await api('/settings/metadata-keys', { method: 'PUT', json });
-    toast('Saved. Restart MUSE to use it.');
+    toast('Saved. Restart Muse 360 to use it.');
     reload();
   };
   const key = (set: boolean) => (set ? 'Yours is set (leave empty to keep it)' : undefined);
   return (
-    <Panel title="Metadata keys" lede="MUSE comes with its own TMDB and TheTVDB keys. To use yours instead, add them here.">
+    <Panel title="Metadata keys" lede="Muse 360 comes with its own TMDB and TheTVDB keys. To use yours instead, add them here.">
       <Form fields={[
         { name: 'tmdb', label: 'TMDB key', type: 'password', placeholder: key(data.tmdb), hint: 'themoviedb.org → Settings → API.' },
         { name: 'tvdb', label: 'TheTVDB key', type: 'password', placeholder: key(data.tvdb), hint: 'thetvdb.com → Dashboard → API keys.' },
         { name: 'omdb', label: 'OMDb key (optional)', type: 'password', placeholder: key(data.omdb), hint: 'Adds IMDb, Rotten Tomatoes and Metacritic scores to title pages. Free at omdbapi.com → API key.' },
       ]} onSubmit={async (v) => save(Object.fromEntries(Object.entries(v).filter(([, x]) => x)))} />
-      {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to MUSE’s keys</button>}
+      {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to Muse 360’s keys</button>}
       {data.omdb && <button className="link-btn" onClick={() => save({ omdb: null })}>Remove the OMDb key</button>}
     </Panel>
   );
@@ -725,10 +758,10 @@ function Files() {
   if (!data) return null;
   return (
     <>
-    <Panel title="Naming" lede="How MUSE names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
+    <Panel title="Naming" lede="How Muse 360 names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
       <Form initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '', shareRuleTags: data.shareRuleTags ? 'true' : '' }}
         fields={[...NAMING, { name: 'hardlinkOnly', label: 'Only hardlink, never copy', type: 'checkbox', hint: 'Keeps seeding without using extra space.' },
-          { name: 'shareRuleTags', label: 'Share the patterns of my custom rules', type: 'checkbox', hint: 'So MUSE can learn those tags. Only the patterns are sent.' }]}
+          { name: 'shareRuleTags', label: 'Share the patterns of my custom rules', type: 'checkbox', hint: 'So Muse 360 can learn those tags. Only the patterns are sent.' }]}
         onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
     </Panel>
     <ConfigPanel section="media" />
@@ -752,7 +785,7 @@ function searchIndex(): Found[] {
     ...extra('indexers', 'Prowlarr', 'Torznab and Newznab', 'Minimum seeders'),
     ...extra('clients', 'qBittorrent, Transmission, Deluge, rTorrent', 'SABnzbd, NZBGet', 'Remote path mappings (Docker)'),
     ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota'),
-    ...extra('signin', 'Single sign-on (OpenID Connect)', 'MUSE’s address'),
+    ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr'),
@@ -778,7 +811,7 @@ function Notifications() {
   const [events, setEvents] = useState<string[]>(['imported', 'failed', 'request.created', 'health']);
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
   return (
-    <Panel title="Notifications" lede="Tell people when something is ready, failed or needs a decision. MUSE sends a test message before saving.">
+    <Panel title="Notifications" lede="Tell people when something is ready, failed or needs a decision. Muse 360 sends a test message before saving.">
       <ul className="rows">
         {data?.map((c) => (
           <li key={c.id} className="row">
@@ -811,7 +844,7 @@ function Notifications() {
 export function BrowserPush({ onDone }: { onDone?: () => void }) {
   const supported = 'serviceWorker' in navigator && 'PushManager' in window;
   const [state, setState] = useState<'idle' | 'busy' | 'on'>('idle');
-  if (!supported) return <p className="muted">This browser can’t show notifications from MUSE. On iPhone, add MUSE to your Home Screen first.</p>;
+  if (!supported) return <p className="muted">This browser can’t show notifications from Muse 360. On iPhone, add Muse 360 to your Home Screen first.</p>;
   const turnOn = async () => {
     setState('busy');
     try {
@@ -854,7 +887,7 @@ function squareImage(file: File): Promise<string> {
       URL.revokeObjectURL(img.src);
       done(c.toDataURL('image/jpeg', 0.85));
     };
-    img.onerror = () => fail(new Error('That file isn’t an image MUSE can read.'));
+    img.onerror = () => fail(new Error('That file isn’t an image Muse 360 can read.'));
     img.src = URL.createObjectURL(file);
   });
 }
@@ -879,7 +912,7 @@ function People() {
     } catch (e) { toast((e as Error).message); }
   };
   return (
-    <Panel title="People" lede="Everyone who can use MUSE. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them. Invite anyone else with a link.">
+    <Panel title="People" lede="Everyone who can use Muse 360. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them. Invite anyone else with a link.">
       <div className="toolbar">
         {accounts?.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
         {accounts?.jellyfin && <button className="pill pill-glass" onClick={() => importFrom('/users/import-jellyfin', jfName)}>Add everyone from {jfName}</button>}
@@ -1061,7 +1094,7 @@ function SignInSettings() {
   return (
     <Panel title="Sign-in" lede="Local accounts and Plex always work. Add single sign-on (Authentik, Authelia, Keycloak, Google…) with OpenID Connect.">
       <Form initial={{ publicUrl: data.publicUrl, issuer: data.oidc?.issuer ?? '', clientId: data.oidc?.clientId ?? '', autoCreate: data.oidc?.autoCreate ? 'true' : '' }} fields={[
-        { name: 'publicUrl', label: 'MUSE’s address', type: 'url', placeholder: 'https://muse.example.com', hint: 'Used for sign-in redirects and links in notifications.' },
+        { name: 'publicUrl', label: 'Muse 360’s address', type: 'url', placeholder: 'https://muse.example.com', hint: 'Used for sign-in redirects and links in notifications.' },
         { name: 'issuer', label: 'OpenID issuer', type: 'url', placeholder: 'https://auth.example.com/application/o/muse/' },
         { name: 'clientId', label: 'Client ID' },
         { name: 'clientSecret', label: 'Client secret', type: 'password', placeholder: data.oidc?.clientSecret?.set ? 'Saved (leave empty to keep)' : '' },
@@ -1095,7 +1128,7 @@ function Backup() {
   const { data, reload } = useApi<{ dir: string; keep: number }>('/settings/backup');
   const [busy, setBusy] = useState(false);
   const restore = async (file: File) => {
-    if (!confirm(`Replace everything MUSE knows with the backup “${file.name}”? MUSE saves a copy of the current state first, so this can be reversed.`)) return;
+    if (!confirm(`Replace everything Muse 360 knows with the backup “${file.name}”? Muse 360 saves a copy of the current state first, so this can be reversed.`)) return;
     setBusy(true);
     try {
       const res = await fetch('api/backup/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
@@ -1111,7 +1144,7 @@ function Backup() {
   };
   if (!data) return null;
   return (
-    <Panel title="Backup" lede="Everything MUSE knows (library, history, settings and people) in one file. Your media files aren’t included.">
+    <Panel title="Backup" lede="Everything Muse 360 knows (library, history, settings and people) in one file. Your media files aren’t included.">
       <div className="toolbar">
         <a className="pill pill-glass" href="api/backup" download>Download backup</a>
         <label className="pill pill-glass file-pick">
@@ -1248,7 +1281,7 @@ function ListSettings() {
     : (['added', 'requested', 'watchlisted', 'refused', 'left'] as const).filter((k) => Number(r[k])).map((k) => `${r[k]} ${{ added: 'added', requested: 'asked for', watchlisted: 'put on watchlist', refused: 'not allowed', left: 'left the list' }[k]}`).join(', ') || 'Nothing new';
   return (
     <>
-      <Panel title="Your subscriptions" lede="Lists you follow. MUSE checks each one every few hours. Subscribe from a list’s page.">
+      <Panel title="Your subscriptions" lede="Lists you follow. Muse 360 checks each one every few hours. Subscribe from a list’s page.">
         {!me ? <p className="empty">Create an account to subscribe to lists.</p>
           : !subs ? <p className="empty">Loading…</p>
           : !subs.length ? <p className="empty">No subscriptions yet. Open a list under <a href="#/lists">Lists</a> and choose Subscribe.</p>
@@ -1321,7 +1354,7 @@ function PlexRatingsIn() {
   return (
     <label className="switch">
       <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
-      <span>Bring my ratings from Plex into MUSE <small className="muted">(leave off if a tool like Kometa sets ratings on your Plex; ratings you make in MUSE go to Plex either way)</small></span>
+      <span>Bring my ratings from Plex into Muse 360 <small className="muted">(leave off if a tool like Kometa sets ratings on your Plex; ratings you make in Muse 360 go to Plex either way)</small></span>
     </label>
   );
 }
@@ -1336,7 +1369,7 @@ function Account() {
     document.documentElement.dataset.palette = on ? 'cvd' : '';
   };
   return (
-    <Panel title="Your account" lede={me ? `Signed in as ${me.username}.` : 'No accounts yet: MUSE is open to anyone on your network until you create one.'}>
+    <Panel title="Your account" lede={me ? `Signed in as ${me.username}.` : 'No accounts yet: Muse 360 is open to anyone on your network until you create one.'}>
       <BrowserPush />
       <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
       {me && <WatchlistSync />}
@@ -1352,7 +1385,7 @@ function Account() {
         </div>
       )}
       {key && <p className="callout">Your new API key (shown once, send it as the X-Api-Key header): <code className="copy">{key}</code></p>}
-      {me && <p className="muted">Building something on MUSE? The <a href="api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
+      {me && <p className="muted">Building something on Muse 360? The <a href="api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
     </Panel>
   );
 }

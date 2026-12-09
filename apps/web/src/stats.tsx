@@ -56,9 +56,9 @@ function Delta({ now, before }: { now: number; before: number }) {
   return <span className={`delta ${pct > 0 ? 'up' : 'down'}`}>{pct > 0 ? '▲' : '▼'} {Math.abs(pct)}% <span className="muted">vs the period before</span></span>;
 }
 
-function Tile({ label, value, unit, now, before }: { label: string; value: string; unit?: string; now: number; before: number }) {
+function Tile({ label, value, unit, now, before, accent }: { label: string; value: string; unit?: string; now: number; before: number; accent: 'cyan' | 'indigo' | 'violet' | 'mint' }) {
   return (
-    <div className="tile">
+    <div className="tile" data-accent={accent}>
       <span className="tile-label">{label}</span>
       <span className="tile-value">{value}{unit && <small> {unit}</small>}</span>
       <Delta now={now} before={before} />
@@ -240,11 +240,12 @@ export function StatsPage() {
   return (
     <div className="page stats-page">
       <div className="stats-head">
-        <div>
+        <div className="page-title-block">
+          <span className="page-kicker">Analytics · Household</span>
           <h1 className="page-title">Stats</h1>
           <p className="lede">What everyone’s watching, when, and what your library holds.</p>
         </div>
-        {me?.account && <button className="pill pill-white" onClick={() => setRewind(true)}>Your {new Date().getFullYear()} Rewind</button>}
+        {me?.account && <button className="pill pill-brand" onClick={() => setRewind(true)}>Your {new Date().getFullYear()} Rewind</button>}
       </div>
       <div className="stats-filters">
         <div className="chips" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
@@ -269,10 +270,10 @@ export function StatsPage() {
           )}
           {s.hidden && <p className="muted wide">Breakdowns by person show once at least three people share what they watch.</p>}
           <div className="tiles wide">
-            <Tile label="Hours watched" value={fmtHours(s.totals.watchedMs)} now={s.totals.watchedMs} before={s.previous.watchedMs} />
-            <Tile label="Plays" value={s.totals.plays.toLocaleString()} now={s.totals.plays} before={s.previous.plays} />
-            <Tile label="Titles" value={s.totals.titles.toLocaleString()} now={s.totals.titles} before={s.previous.titles} />
-            <Tile label={who ? 'Longest streak' : 'People watching'} value={String(who ? s.streaks.longest : s.totals.people)} unit={who ? 'days' : undefined} now={who ? 0 : s.totals.people} before={who ? 0 : s.previous.people} />
+            <Tile accent="cyan" label="Hours watched" value={fmtHours(s.totals.watchedMs)} now={s.totals.watchedMs} before={s.previous.watchedMs} />
+            <Tile accent="indigo" label="Plays" value={s.totals.plays.toLocaleString()} now={s.totals.plays} before={s.previous.plays} />
+            <Tile accent="violet" label="Titles" value={s.totals.titles.toLocaleString()} now={s.totals.titles} before={s.previous.titles} />
+            <Tile accent="mint" label={who ? 'Longest streak' : 'People watching'} value={String(who ? s.streaks.longest : s.totals.people)} unit={who ? 'days' : undefined} now={who ? 0 : s.totals.people} before={who ? 0 : s.previous.people} />
           </div>
 
           <Card title="Hours watched each day" wide>

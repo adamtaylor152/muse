@@ -208,21 +208,20 @@ await raise(db, { kind: 'disk-space', tone: 'info', title: 'Your Movies folder i
 let seed = 7;
 const rnd = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
 const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)]!;
-const face = (bg: string) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="${bg}"/><circle cx="32" cy="25" r="11" fill="#fff" fill-opacity=".92"/><path d="M11 64c1-14 10-21 21-21s20 7 21 21z" fill="#fff" fill-opacity=".92"/></svg>`)}`;
 for (const who of ['riley', 'alex']) {
   const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, roles) values ($1, '{request,create_issues}') returning id`, [nm(who)]);
   people.set(who, u!.id);
 }
 // How much each person watches, and what: tv (shows in the library), movie, or other (titles on Plex that MUSE doesn't manage).
 const WATCH = [
-  { name: owner, account: '9001', color: '#3d7be0', often: 0.55, likes: { tv: 4, movie: 3, other: 3 } },
-  { name: nm('sam'), account: '9002', color: '#d9534f', often: 0.45, likes: { tv: 2, movie: 5, other: 3 } },
-  { name: nm('jordan'), account: '9003', color: '#2e9e6b', often: 0.35, likes: { tv: 6, movie: 1, other: 3 } },
-  { name: nm('riley'), account: '9004', color: '#9b59b6', often: 0.25, likes: { tv: 3, movie: 3, other: 4 } },
-  { name: nm('alex'), account: '9005', color: '#e08a1e', often: 0.15, likes: { tv: 2, movie: 2, other: 6 } },
+  { name: owner, account: '9001', often: 0.55, likes: { tv: 4, movie: 3, other: 3 } },
+  { name: nm('sam'), account: '9002', often: 0.45, likes: { tv: 2, movie: 5, other: 3 } },
+  { name: nm('jordan'), account: '9003', often: 0.35, likes: { tv: 6, movie: 1, other: 3 } },
+  { name: nm('riley'), account: '9004', often: 0.25, likes: { tv: 3, movie: 3, other: 4 } },
+  { name: nm('alex'), account: '9005', often: 0.15, likes: { tv: 2, movie: 2, other: 6 } },
 ];
 for (const p of WATCH) {
-  await db.query(`update app_user set plex_id = $2, avatar = $3, share_activity = true where username = $1`, [p.name, p.account, face(p.color)]);
+  await db.query(`update app_user set plex_id = $2, avatar = null, share_activity = true where username = $1`, [p.name, p.account]);
 }
 await setSetting(db, 'plex.ownerId', '9001');
 await setAccountToken(db, 'preview-owner'); // the owner's plex.tv account, answered by the stand-in (sharing on the People screen)
