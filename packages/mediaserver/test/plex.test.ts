@@ -9,6 +9,7 @@ import {
   setPlexClientId,
   plexUser,
   plexHomeUsers,
+  plexHomeSwitch,
   findPlexConnection,
   plexWatchlist,
   PlexServer,
@@ -259,16 +260,34 @@ test('plexHomeUsers reads the XML list, keeps managed users and decodes entities
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <MediaContainer friendlyName="myPlexAccount" size="2">
   <User id="11" uuid="u-11" admin="1" restricted="0" title="Owner" username="owner" email="o@example.com" thumb="https://plex.tv/users/u-11/avatar?c=1&amp;x=2"/>
-  <User id="12" uuid="u-12" admin="0" restricted="1" title="Kids &amp; Co" username="" email="" thumb=""/>
+  <User id="12" uuid="u-12" admin="0" restricted="1" title="Kids &amp; Co" username="" email="" thumb="" restrictionProfile="older_kid" protected="1"/>
 </MediaContainer>`;
   const calls: string[] = [];
   const fetch = (async (url: string, init: RequestInit) => { calls.push(new Headers(init.headers).get('x-plex-token')!); return new Response(xml); }) as typeof globalThis.fetch;
   const users = await plexHomeUsers('owner-token', { fetch });
   assert.deepEqual(users, [
-    { id: 11, uuid: 'u-11', username: 'owner', email: 'o@example.com', thumb: 'https://plex.tv/users/u-11/avatar?c=1&x=2', managed: false },
-    { id: 12, uuid: 'u-12', username: 'Kids & Co', email: undefined, thumb: undefined, managed: true },
+    { id: 11, uuid: 'u-11', username: 'owner', email: 'o@example.com', thumb: 'https://plex.tv/users/u-11/avatar?c=1&x=2', managed: false, admin: true, pin: false, restrictionProfile: undefined },
+    { id: 12, uuid: 'u-12', username: 'Kids & Co', email: undefined, thumb: undefined, managed: true, admin: false, pin: true, restrictionProfile: 'older_kid' },
   ]);
   assert.deepEqual(calls, ['owner-token']);
+});
+
+test('plexHomeSwitch posts the PIN and returns the profile token; a wrong PIN is an HttpError', async () => {
+  const calls: string[] = [];
+  const fetch = (async (url: string, init: RequestInit) => {
+    calls.push(`${init.method} ${url} ${new Headers(init.headers).get('x-plex-token')}`);
+    return new URL(url).searchParams.get('pin') === '4321' || !url.includes('pin')
+      ? new Response('<?xml version="1.0" encoding="UTF-8"?>\n<user id="12" authenticationToken="kid-token" title="Kids"/>')
+      : new Response('<Response code="1041"/>', { status: 401 });
+  }) as typeof globalThis.fetch;
+  assert.equal(await plexHomeSwitch('owner-token', 12, '4321', { fetch }), 'kid-token');
+  assert.equal(await plexHomeSwitch('owner-token', 12, undefined, { fetch }), 'kid-token');
+  await assert.rejects(plexHomeSwitch('owner-token', 12, '0000', { fetch }), (e: unknown) => e instanceof HttpError && e.status === 401);
+  assert.deepEqual(calls, [
+    'POST https://plex.tv/api/home/users/12/switch?pin=4321 owner-token',
+    'POST https://plex.tv/api/home/users/12/switch owner-token',
+    'POST https://plex.tv/api/home/users/12/switch?pin=0000 owner-token',
+  ]);
 });
 
 test('findPlexConnection tries every address at once and keeps the best-ranked one that answers as this server', async () => {
