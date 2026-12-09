@@ -114,3 +114,131 @@ test('parseJellyfinWebhook maps generic payload', () => {
   assert.equal(added.user, undefined);
   assert.equal(parseJellyfinWebhook({ NotificationType: 'PlaybackStop', PlayedToCompletion: 'False' }).event, 'media.stop');
 });
+
+test('Jellyfin parity: rich session telemetry, audio tracks, terminate, BoxSet collections, mediaInfo, and health', async () => {
+  const { fetch, calls } = stubFetch({
+    '/Sessions': [
+      {
+        Id: 'sess-1',
+        UserId: 'u1',
+        UserName: 'sam',
+        DeviceName: 'Apple TV',
+        Client: 'Swiftfin',
+        RemoteEndPoint: '203.0.113.10',
+        PlayState: { IsPaused: false, PositionTicks: 600_000_000, PlayMethod: 'Transcode', AudioStreamIndex: 1, SubtitleStreamIndex: 2 },
+        TranscodingInfo: {
+          IsVideoDirect: false,
+          IsAudioDirect: false,
+          VideoCodec: 'h264',
+          AudioCodec: 'aac',
+          Width: 1920,
+          Height: 1080,
+          Bitrate: 12_000_000,
+          HardwareAccelerationType: 'vaapi',
+          TranscodeReasons: ['SubtitleCodecNotSupported'],
+        },
+        NowPlayingItem: {
+          Id: 'm-4k',
+          Type: 'Movie',
+          Name: 'Dune',
+          Container: 'mkv',
+          RunTimeTicks: 90_000_000_000,
+          ProviderIds: { Tmdb: '438631' },
+          MediaStreams: [
+            { Type: 'Video', Index: 0, Codec: 'hevc', Width: 3840, Height: 2160 },
+            { Type: 'Audio', Index: 1, Codec: 'truehd', Channels: 8 },
+            { Type: 'Subtitle', Index: 2, Codec: 'pgssub', Language: 'eng' },
+          ],
+        },
+      },
+      {
+        Id: 'sess-2',
+        UserId: 'u2',
+        UserName: 'jordan',
+        DeviceName: 'iPhone',
+        Client: 'Finamp',
+        RemoteEndPoint: '192.168.1.42',
+        PlayState: { IsPaused: false, PositionTicks: 300_000_000, PlayMethod: 'DirectPlay' },
+        NowPlayingItem: {
+          Id: 'tr-1',
+          Type: 'Audio',
+          Name: 'Weird Fishes',
+          Album: 'In Rainbows',
+          AlbumArtist: 'Radiohead',
+          RunTimeTicks: 3_180_000_000,
+        },
+      },
+    ],
+    '/Sessions/sess-1/Message': undefined,
+    '/Sessions/sess-1/Playing/Stop': undefined,
+    '/Collections': { Id: 'box-1' },
+    '/Collections/box-1/Items': undefined,
+    '/Items': {
+      Items: [
+        {
+          Id: 'm-4k',
+          Type: 'Movie',
+          Name: 'Dune',
+          SortName: 'dune',
+          Path: '/movies/Dune.mkv',
+          MediaSources: [
+            {
+              Id: 'src-1',
+              Path: '/movies/Dune.mkv',
+              Size: 50_000_000_000,
+              Container: 'mkv',
+              Bitrate: 45_000_000,
+              MediaStreams: [
+                { Type: 'Video', Index: 0, Codec: 'hevc', Width: 3840, Height: 2160, VideoRangeType: 'DOVI' },
+                { Type: 'Audio', Index: 1, Codec: 'truehd', Channels: 8, Language: 'eng' },
+                { Type: 'Subtitle', Index: 2, Codec: 'pgssub', Language: 'eng' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    '/System/Info': { Id: 'srv', ServerName: 'Jelly', Version: '10.10.6', OperatingSystemDisplayName: 'Linux', HasPendingRestart: false, HasUpdateAvailable: true },
+    '/ScheduledTasks': [{ Id: 't1', Name: 'Clean Cache Directory', Key: 'CleanCache', State: 'Idle', LastExecutionResult: { Status: 'Completed' } }],
+    '/ScheduledTasks/Running/t1': undefined,
+  });
+
+  const s = new JellyfinServer({ url: 'http://jf:8096', apiKey: 'k', fetch });
+  const sessions = await s.sessions();
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions[0]!.sessionId, 'sess-1');
+  assert.equal(sessions[0]!.decision, 'transcode');
+  assert.equal(sessions[0]!.stream?.videoResolution, '4k');
+  assert.equal(sessions[0]!.stream?.transcodeResolution, '1080p');
+  assert.equal(sessions[0]!.stream?.transcodeHw, true);
+  assert.equal(sessions[0]!.stream?.subtitleDecision, 'burn');
+  assert.equal(sessions[0]!.stream?.location, 'wan');
+  assert.equal(sessions[0]!.stream?.bandwidth, 12_000);
+  assert.equal(sessions[1]!.type, 'track');
+  assert.equal(sessions[1]!.showTitle, 'Radiohead');
+  assert.equal(sessions[1]!.albumTitle, 'In Rainbows');
+  assert.equal(sessions[1]!.stream?.location, 'lan');
+
+  await s.terminate('sess-1', 'Stopping 4K transcode');
+  const msgCall = calls.find((c) => c.url.endsWith('/Sessions/sess-1/Message'));
+  const stopCall = calls.find((c) => c.url.endsWith('/Sessions/sess-1/Playing/Stop'));
+  assert.ok(msgCall && JSON.parse(msgCall.body!).Text === 'Stopping 4K transcode');
+  assert.ok(stopCall && stopCall.method === 'POST');
+
+  const colId = await s.createCollection('Leaving Soon', ['m-4k']);
+  assert.equal(colId, 'box-1');
+  await s.addToCollection('box-1', ['m-2']);
+  await s.removeFromCollection('box-1', ['m-4k']);
+
+  const info = await s.mediaInfo('m-4k');
+  assert.ok(info?.analyzed);
+  assert.equal(info?.media[0]!.videoResolution, '4k');
+  assert.equal(info?.media[0]!.streams[0]!.hdr, 'DOVI');
+  assert.equal(info?.media[0]!.streams[2]!.burnRisk, true);
+
+  const health = await s.systemHealth();
+  assert.equal(health.version, '10.10.6');
+  assert.equal(health.hasUpdateAvailable, true);
+  assert.equal(health.tasks[0]!.name, 'Clean Cache Directory');
+  await s.runTask('t1');
+});

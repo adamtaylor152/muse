@@ -109,6 +109,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
 | GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
+| POST | `/api/works/bulk` | Admin. `{ workIds, action: monitor \| unmonitor \| set-target \| set-root \| search \| keep \| add-collection, targetId?, rootFolderId?, collectionId? }`: bulk operations across up to 500 library works. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
@@ -126,8 +127,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Music (`music.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/music/search` | `?q`: find artists on MusicBrainz. |
+| GET | `/api/music/search` | `?q&type=artist\|album`: find artists or albums (release groups, with Cover Art Archive URLs) on MusicBrainz. |
 | POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist and their albums. |
+| POST | `/api/music/albums` | `{ mbid }`: add and monitor a single album (release group) from MusicBrainz. |
 | GET | `/api/music/artists/:id` | An artist's albums. |
 | GET | `/api/music/albums/:id/editions` | An album's editions (releases). |
 | PUT | `/api/music/albums/:id/edition` | `{ mbid \| null }`: follow this edition's track list, or let MUSE choose. |
@@ -153,6 +155,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/queue/:id/import` | Import a finished download now. |
 | GET, POST | `/api/works/:id/rename` | Preview / apply renames to the naming format. |
 | GET | `/api/wanted` | `?tab=missing\|upgrades&type&q&limit&offset`. |
+| GET | `/api/audit` | Admin. Unified Quality & Media Audit (`belowTarget`, `missingSrt4k`, `duplicates`, `unidentified`, and `summary`). |
 | POST | `/api/search/missing` | Search for everything missing. |
 | GET, POST, DELETE | `/api/search/bulk` | Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
 | GET | `/api/blocklist` | `?limit&offset&q`. |
@@ -165,15 +168,18 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Calendar
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/calendar` | `?from&to` (`YYYY-MM-DD`, default a week back to 30 days ahead): episodes and film releases in the range, each with `monitored`, `hasFile`, `downloadedAt` (when its newest file was imported) and `downloading` (a grab is in the queue). |
-| GET | `/api/calendar.ics` | `?type&monitored&key`: iCalendar feed. |
+| GET | `/api/calendar` | `?from&to&mine=true` (`YYYY-MM-DD`, default a week back to 30 days ahead): episodes and film releases in the range, each with `monitored`, `hasFile`, `downloadedAt` and `downloading`. `mine=true` scopes to the user's watchlist & watched shows. |
+| GET | `/api/calendar.ics` | `?type&monitored&mine&key`: iCalendar feed (`mine=true` scopes to the user's watchlist & watched shows). |
+| GET | `/api/release-radar` | `?daysAhead=120&daysBehind=14&mine=true`: upcoming & newly dropped movies from the library and watchlist with parsed TMDB `theatrical`, `digital`, and `physical` dates. |
 
 ### Requests, issues, notifications (`routes-people.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, is4k?, note? }`. Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
-| POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). |
+| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, episodes?, is4k?, note? }` (`episodes` maps season numbers to episode arrays for single-episode TV requests). Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
+| POST | `/api/requests/music` | Ask for a MusicBrainz artist or album: `{ type: artist \| album, mbid, title?, artistName?, year?, note? }`. |
+| POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). Applies matching request routing rules and single-episode / music monitoring on approval. |
 | DELETE | `/api/requests/:id` | Withdraw or remove a request. |
+| GET, POST, PUT, DELETE | `/api/request-rules`, `/api/request-rules/:id` | Admin (writes). Request override routing rules: match `mediaType`, `is4k`, `genres`, `languages`, `userIds` → assign `targetId`, `rootFolderId`, and/or `autoApprove`. |
 | GET, POST | `/api/issues` | `?status`; report `{ workId, unitId?, kind: video/audio/subtitles/wrong/other, message }`. |
 | GET, POST | `/api/issues/:id/comments` | Read / add `{ message }`. |
 | POST | `/api/issues/:id/resolve` | Close it. |
@@ -199,13 +205,15 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | DELETE | `/api/media-servers/:id` | Remove. |
 | POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows, episodes, and Plex music artists/albums/tracks), confirm available requests, and update watched state. `importMissing` also adds missing movies/shows as not wanted. |
 | POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history (movies, episodes and tracks) from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
-| POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex stream directly by Plex `sessionId` and display `reason` on the player. |
-| GET | `/api/media-servers/:id/health` | Admin. Live Plex server version, update availability, CPU/RAM resource samples, 24h LAN/WAN bandwidth, and unavailable (missing-file) items. |
-| POST | `/api/media-servers/:id/maintenance` | Admin. `{ action: empty-trash \| clean-bundles \| optimize-db, sectionKey? }`: run Plex library/server maintenance. |
+| POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex, Jellyfin, or Emby stream directly by `sessionId` and display `reason` on the player. |
+| GET | `/api/media-servers/:id/health` | Admin. Live server version, update availability, CPU/RAM & 24h LAN/WAN bandwidth + unavailable items (Plex) or OS & scheduled tasks (Jellyfin/Emby). |
+| POST | `/api/media-servers/:id/maintenance` | Admin. `{ action: empty-trash \| clean-bundles \| optimize-db \| scan-library \| clean-cache, sectionKey?, taskId? }`: run Plex, Jellyfin, or Emby maintenance actions. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
-| GET | `/api/works/:id/media-info` | Live analyzed Plex video/audio/subtitle tracks (HDR, burn-in subtitle risk, missing subtitles, accessibility) and `subtitlesConfigured`. |
-| POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze files or refresh metadata for a title. |
-| POST | `/api/works/:id/subtitles/search`, `/download` | Search OpenSubtitles for clean SRT subtitles (`{ language? }`) and save `.srt` next to the library file (`{ fileId, targetFileId, language? }`, admin) with automatic Plex folder refresh. |
+| GET | `/api/works/:id/media-info` | Live analyzed video/audio/subtitle tracks from Plex, Jellyfin, or Emby (HDR, burn-in subtitle risk, missing subtitles, accessibility) and `subtitlesConfigured`. |
+| POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze/refresh or Jellyfin/Emby to refresh metadata for a title. |
+| POST | `/api/works/:id/subtitles/search`, `/download` | Search OpenSubtitles for clean SRT subtitles (`{ language? }`) and save `.srt` next to the library file (`{ fileId, targetFileId, language? }`, admin) with automatic media server folder refresh. |
+| GET, PUT | `/api/settings/subtitles` | `{ enabled, languages, fix4kBurnIn, hearingImpaired, configured }`: automatic background & post-import OpenSubtitles SRT policy. |
+| POST | `/api/subtitles/sync` | Admin. `{ workId?, limit? }`: scan library video files for missing preferred-language SRT sidecars and download them now. |
 | GET, POST | `/api/works/:id/plex-artwork` | List TMDB & Plex posters/backdrops (`GET`); push & lock a poster or backdrop URL on Plex (`POST { serverId, key, kind: poster \| art, url }`, admin). |
 | PATCH | `/api/works/:id/plex-metadata` | Admin. `{ serverId, key, titleSort?, editionTitle?, summary? }`: update and lock sort title, edition, or summary on Plex. |
 | POST | `/api/collections/:serverId/:key/artwork` | Admin. `{ kind: poster \| art, url }`: push custom artwork onto a Plex collection. |
@@ -222,8 +230,8 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET, PUT | `/api/works/:id/rating` | Your own rating of a film or show, `{ rating }`: 1–10 like Plex (5 stars, halves allowed), `null` for none. PUT sets or clears it in MUSE and on each Plex server that has it, as you; answers `{ rating, onPlex, note? }` (`note`: no Plex sign-in yet, or Plex refused). What you rate on Plex comes in every 30 minutes if you turned that on (below). Any signed-in person. |
 | GET, PUT | `/api/me/plex-ratings` | `{ in }`: whether your ratings on Plex come into MUSE. Off by default, because tools like Kometa fill Plex's rating with IMDb or critic scores in bulk. Only whole numbers (what stars give) come in; turning it on reads Plex straight away. |
 | GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): `id`, `serverId`, `serverName`, `serverKind`, `sessionId`, who, what (`albumTitle` for tracks), `workKind`, `versions`, state, position, player, decision, `stream` (bandwidth, LAN/WAN, codecs, resolution, HW transcode, subtitle burn-in). |
-| POST | `/api/now-playing/:serverId/stop` | Admin. `{ session, reason? }` (`session` is the `id` above): end a Plex stream; the player shows `reason` (a default when blank). 404 for a stream that has already ended or a server that isn't Plex; 502 when Plex refuses (stopping streams needs Plex Pass on the server). |
-| GET, PUT | `/api/settings/playback` | `{ concurrentLimit, enforceConcurrent, autoStopPausedMinutes, pausedMessage, guard4kTranscode: off \| alert \| grab1080p \| stop, transcode4kMessage, exemptUserIds, dryRun }`: automated Plex stream policies and alerts. |
+| POST | `/api/now-playing/:serverId/stop` | Admin. `{ session, reason? }` (`session` is the `id` above): end a Plex, Jellyfin, or Emby stream; the player shows `reason` (a default when blank). 404 for a stream that has already ended; 502 when the server refuses (Plex requires Plex Pass). |
+| GET, PUT | `/api/settings/playback` | `{ concurrentLimit, enforceConcurrent, autoStopPausedMinutes, pausedMessage, guard4kTranscode: off \| alert \| grab1080p \| stop, transcode4kMessage, exemptUserIds, dryRun }`: automated Plex, Jellyfin, and Emby stream policies and alerts. |
 | GET | `/api/stats/bandwidth` | Admin. `?timespan` (`4`=24h, `3`=7d, `2`=30d): aggregated LAN vs WAN Plex bandwidth series across connected servers. |
 | GET | `/api/plex/lifecycle` | Admin. `?inactiveDays` (default 90): expiring Plex guest shares and inactive Plex users. |
 | PUT | `/api/users/:id/plex-expiry` | Admin. `{ expiresAt: ISO \| null, note? }`: set, extend, or clear a user's Plex share expiration date. |
@@ -237,6 +245,10 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/stats` | `?from&to` (ISO times, default the last 30 days), `?account` (one person), `?tz` (IANA time zone for days and hours, default UTC). Plays follow the same privacy as history. Returns `totals` and `previous` (the same length of time before), `daily`, `heatmap` (weekday × hour), `calendar` (the last year) and `streaks`, `titles` (top 12 with posters and watcher faces), `people`, `players`, `decisions`, `peak` (most streams at once), `binge`, `library` (by kind, by resolution, growth from snapshots and file dates), `firstWatch` (median time from download to first watch), `unwatchedRequests` (your own unless admin), `flow` (requests made in the range: asked, approved, downloaded, watched by whoever asked), `taste` (pairs of people by titles in common over titles either watched), and `profile` (with `?account`: name, avatar, all-time plays and hours, first and last play). For non-admins, when fewer than 3 people are visible, `people` and `taste` are empty, titles have no watcher faces, and `hidden` is true. Admins also get `disk` (space by when last watched) and `cleanup` (biggest never-watched and not-watched-in-a-year titles); others get `null`. |
+| GET | `/api/stats/wrapped` | `?year&account&tz`: personal (with `account`) or household Year in Review ("Muse Wrapped") with hours, Direct Play %, top movies/shows/artists/albums/genres, streaks, binge, taste twin, and top watchers. |
+| GET | `/api/me/recommended` | Personalized "Picked for you" unwatched library recommendations scored from the user's ratings, watch history, and watchlist with per-title reason tags. |
+| GET, POST, PUT, DELETE | `/api/smart-collections`, `/api/smart-collections/:id` | Rule-based smart collections (genres, resolution, HDR/DV, rating, years, unwatched, manual `workIds`, optional `seasonStart`/`seasonEnd` MM-DD seasonal pinning) synced to Plex Collections & Jellyfin/Emby BoxSets. |
+| GET, POST | `/api/smart-collections/:id/items`, `/preview`, `/sync` | Live rule evaluation preview and on-demand sync to media servers (admin). |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 

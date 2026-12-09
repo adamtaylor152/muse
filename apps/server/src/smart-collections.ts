@@ -1,0 +1,436 @@
+// Smart Collections & Seasonal Auto-Pinning (Kometa-lite replacement for Plex, Jellyfin, and Emby).
+import type { Fetch, JellyfinServer } from '@muse/mediaserver';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { can } from './auth.ts';
+import { getSetting, logActivity, setSetting } from './jobs.ts';
+import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
+
+export type SmartCollectionRules = {
+  genres?: string[];
+  resolution?: string;
+  hdr?: string;
+  minRating?: number;
+  yearMin?: number;
+  yearMax?: number;
+  unwatchedOnly?: boolean;
+  maxDaysAdded?: number;
+  workIds?: string[];
+};
+
+export type SmartCollection = {
+  id: string;
+  name: string;
+  description: string | null;
+  mediaType: 'movie' | 'series';
+  rules: SmartCollectionRules;
+  seasonStart: string | null;
+  seasonEnd: string | null;
+  pinToHome: boolean;
+  syncServers: boolean;
+  enabled: boolean;
+  sortBy: 'added' | 'rating' | 'year' | 'title';
+  limitCount: number;
+  lastSyncedAt: string | null;
+  createdAt: string;
+};
+
+export type SmartCollectionItem = {
+  id: string;
+  title: string;
+  year: number | null;
+  kind: string;
+  tmdbId: string | null;
+  posterPath: string | null;
+  rating: number | null;
+  resolution: string | null;
+  hdr: string[];
+};
+
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+
+/** Returns true when `now` falls within an optional MM-DD..MM-DD seasonal window (supports year wrap like 11-25..01-05). */
+export function isInSeason(start?: string | null, end?: string | null, now = new Date()): boolean {
+  if (!start || !end) return true;
+  const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(now.getUTCDate()).padStart(2, '0');
+  const cur = `${mm}-${dd}`;
+  if (start <= end) return cur >= start && cur <= end;
+  return cur >= start || cur <= end;
+}
+
+/** Evaluates a smart collection's rule spec against the local library and returns matching titles. */
+export async function evaluateSmartCollection(
+  db: pg.Pool,
+  spec: Pick<SmartCollection, 'mediaType' | 'rules' | 'sortBy' | 'limitCount'>,
+): Promise<SmartCollectionItem[]> {
+  const r = spec.rules ?? {};
+  const conds: string[] = [`w.added_at is not null`, `w.status = 'active'`, `w.kind = $1`];
+  const args: unknown[] = [spec.mediaType];
+  const p = (v: unknown) => { args.push(v); return `$${args.length}`; };
+
+  const ruleConds: string[] = [];
+  if (r.genres?.length) {
+    const lower = r.genres.map((g) => g.trim().toLowerCase()).filter(Boolean);
+    if (lower.length) {
+      ruleConds.push(`exists (select 1 from jsonb_array_elements(coalesce(s.payload->'genres', '[]'::jsonb)) g where lower(g->>'name') = any (${p(lower)}::text[]))`);
+    }
+  }
+  if (r.resolution) {
+    ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and lower(coalesce(f.facts->>'resolution', '')) = lower(${p(r.resolution)}))`);
+  }
+  if (r.hdr) {
+    if (r.hdr.toLowerCase() === 'any') {
+      ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and jsonb_array_length(coalesce(f.facts->'hdr', '[]'::jsonb)) > 0)`);
+    } else {
+      ruleConds.push(`exists (select 1 from file f, jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb)) h where lower(h) like '%' || lower(${p(r.hdr)}) || '%')`);
+    }
+  }
+  if (typeof r.minRating === 'number' && r.minRating > 0) {
+    ruleConds.push(`coalesce((s.payload->>'vote_average')::double precision, 0) >= ${p(r.minRating)}`);
+  }
+  if (typeof r.yearMin === 'number') ruleConds.push(`w.year >= ${p(r.yearMin)}`);
+  if (typeof r.yearMax === 'number') ruleConds.push(`w.year <= ${p(r.yearMax)}`);
+  if (r.unwatchedOnly) {
+    ruleConds.push(`not exists (select 1 from play_history ph where ph.work_id = w.id and ph.complete) and coalesce((w.metadata->'watch'->>'viewCount')::int, 0) = 0`);
+  }
+  if (typeof r.maxDaysAdded === 'number' && r.maxDaysAdded > 0) {
+    ruleConds.push(`w.added_at >= now() - make_interval(days => ${p(r.maxDaysAdded)})`);
+  }
+
+  const manualIds = (r.workIds ?? []).filter(Boolean);
+  if (ruleConds.length && manualIds.length) {
+    conds.push(`((${ruleConds.join(' and ')}) or w.id = any (${p(manualIds)}::uuid[]))`);
+  } else if (ruleConds.length) {
+    conds.push(...ruleConds);
+  } else if (manualIds.length) {
+    conds.push(`w.id = any (${p(manualIds)}::uuid[])`);
+  }
+
+  const order =
+    spec.sortBy === 'rating' ? `coalesce((s.payload->>'vote_average')::double precision, 0) desc, w.title asc`
+      : spec.sortBy === 'year' ? `w.year desc nulls last, w.title asc`
+        : spec.sortBy === 'title' ? `w.title asc`
+          : `w.added_at desc`;
+
+  const limit = Math.max(1, Math.min(500, spec.limitCount || 50));
+  const { rows } = await db.query<SmartCollectionItem>(
+    `select w.id, w.title, w.year, w.kind,
+       e.value as "tmdbId",
+       coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as "posterPath",
+       (s.payload->>'vote_average')::double precision as rating,
+       (select f.facts->>'resolution' from file f where f.work_id = w.id order by f.size desc limit 1) as resolution,
+       coalesce((select array(select jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb))) from file f where f.work_id = w.id order by f.size desc limit 1), '{}') as hdr
+     from work w
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where ${conds.join(' and ')}
+     order by ${order}
+     limit ${p(limit)}`,
+    args,
+  );
+  return rows;
+}
+
+const COL_SELECT = `
+  select id, name, description, media_type as "mediaType", rules,
+         season_start as "seasonStart", season_end as "seasonEnd",
+         pin_to_home as "pinToHome", sync_servers as "syncServers", enabled,
+         sort_by as "sortBy", limit_count as "limitCount",
+         last_synced_at as "lastSyncedAt", created_at as "createdAt"
+  from smart_collection`;
+
+/** Removes a smart collection from every Plex, Jellyfin, and Emby server where we previously created it. */
+async function removeCollectionFromServers(db: pg.Pool, colId: string, servers: ServerRow[], fetchImpl?: Fetch) {
+  const saved = (await getSetting<Record<string, Record<string, string>>>(db, `smart_collection.keys:${colId}`)) ?? {};
+  for (const row of servers) {
+    const map = saved[row.id];
+    if (!map) continue;
+    try {
+      if (row.kind === 'plex') {
+        await withPlex(db, row, fetchImpl, async (plex) => {
+          for (const key of Object.values(map)) await plex.deleteCollection(key).catch(() => {});
+        });
+      } else if (row.kind === 'jellyfin' || row.kind === 'emby') {
+        const jf = connect(row, fetchImpl) as JellyfinServer;
+        for (const key of Object.values(map)) await jf.deleteCollection(key).catch(() => {});
+      }
+    } catch { /* ignore unreachable server during cleanup */ }
+  }
+  await setSetting(db, `smart_collection.keys:${colId}`, {});
+}
+
+/**
+ * Syncs all Smart Collections to connected Plex, Jellyfin, and Emby servers.
+ * Collections outside their seasonal window (or disabled) are automatically unpinned and deleted from servers until back in season.
+ */
+export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now = new Date()) {
+  const { rows: cols } = await db.query<SmartCollection>(`${COL_SELECT} order by name`);
+  const { rows: servers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('plex', 'jellyfin', 'emby')`);
+  if (!cols.length || !servers.length) return { collections: cols.length, synced: 0, removed: 0 };
+
+  let synced = 0;
+  let removed = 0;
+
+  for (const col of cols) {
+    const active = col.enabled && col.syncServers && isInSeason(col.seasonStart, col.seasonEnd, now);
+    if (!active) {
+      await removeCollectionFromServers(db, col.id, servers, fetchImpl);
+      removed++;
+      continue;
+    }
+
+    const items = await evaluateSmartCollection(db, col);
+    const workIds = items.map((i) => i.id);
+    const saved = (await getSetting<Record<string, Record<string, string>>>(db, `smart_collection.keys:${col.id}`)) ?? {};
+    const nextSaved: Record<string, Record<string, string>> = { ...saved };
+    const mediaType = col.mediaType === 'series' ? 'show' : 'movie';
+
+    for (const row of servers) {
+      try {
+        const srvMap: Record<string, string> = { ...(saved[row.id] ?? {}) };
+        const { rows: mediaRows } = workIds.length
+          ? await db.query<{ key: string; section_key: string; type: 'movie' | 'show' }>(
+            `select key, section_key, type from media_item where server_id = $1 and work_id = any ($2::uuid[]) and type = $3`,
+            [row.id, workIds, mediaType],
+          )
+          : { rows: [] };
+
+        if (row.kind === 'jellyfin' || row.kind === 'emby') {
+          const jf = connect(row, fetchImpl) as JellyfinServer;
+          const wantIds = [...new Set(mediaRows.map((m) => m.key))];
+          let colId = srvMap.boxset;
+          if (!colId) {
+            const existingCols = await jf.collections().catch(() => []);
+            const found = existingCols.find((c) => c.title.toLowerCase() === col.name.toLowerCase());
+            if (found) colId = found.ratingKey;
+          }
+          if (!wantIds.length) {
+            if (colId) { await jf.deleteCollection(colId).catch(() => {}); delete srvMap.boxset; }
+          } else {
+            const existing = colId ? await jf.collectionItems(colId).catch(() => null) : null;
+            if (!colId || existing === null) {
+              colId = await jf.createCollection(col.name, wantIds);
+              srvMap.boxset = colId;
+              synced += wantIds.length;
+            } else {
+              const haveSet = new Set(existing);
+              const wantSet = new Set(wantIds);
+              const toAdd = wantIds.filter((k) => !haveSet.has(k));
+              const toRemove = existing.filter((k) => !wantSet.has(k));
+              if (toAdd.length) await jf.addToCollection(colId, toAdd);
+              if (toRemove.length) await jf.removeFromCollection(colId, toRemove).catch(() => {});
+              srvMap.boxset = colId;
+              synced += wantIds.length;
+            }
+          }
+          nextSaved[row.id] = srvMap;
+          continue;
+        }
+
+        const bySection = new Map<string, string[]>();
+        for (const m of mediaRows) {
+          const list = bySection.get(m.section_key) ?? [];
+          list.push(m.key);
+          bySection.set(m.section_key, list);
+        }
+
+        await withPlex(db, row, fetchImpl, async (plex) => {
+          const machineId = row.settings.machineId ?? (await plex.identity()).machineIdentifier;
+          const sections = (await plex.sections()).filter((s) => s.type === mediaType);
+          for (const section of sections) {
+            const wantKeys = [...new Set(bySection.get(section.key) ?? [])];
+            let colKey = srvMap[section.key];
+            if (!colKey) {
+              const existingCols = await plex.collections(section.key).catch(() => []);
+              const found = existingCols.find((c) => c.title.toLowerCase() === col.name.toLowerCase());
+              if (found) colKey = found.ratingKey;
+            }
+            if (!wantKeys.length) {
+              if (colKey) { await plex.deleteCollection(colKey).catch(() => {}); delete srvMap[section.key]; }
+              continue;
+            }
+            const existing = colKey ? await plex.collectionItems(colKey).catch(() => null) : null;
+            if (!colKey || existing === null) {
+              colKey = await plex.createCollection({ machineId, sectionKey: section.key, type: mediaType, title: col.name, keys: wantKeys });
+              srvMap[section.key] = colKey;
+              if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});
+              synced += wantKeys.length;
+              continue;
+            }
+            const haveSet = new Set(existing);
+            const wantSet = new Set(wantKeys);
+            const toAdd = wantKeys.filter((k) => !haveSet.has(k));
+            const toRemove = existing.filter((k) => !wantSet.has(k));
+            if (toAdd.length) await plex.addToCollection(colKey, machineId, toAdd);
+            for (const k of toRemove) await plex.removeFromCollection(colKey, k).catch(() => {});
+            if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});
+            srvMap[section.key] = colKey;
+            synced += wantKeys.length;
+          }
+        });
+        nextSaved[row.id] = srvMap;
+      } catch (err) {
+        await logActivity(db, { kind: 'smart-collection-sync', message: `Couldn’t sync collection “${col.name}” on ${row.name}: ${(err as Error).message.slice(0, 120)}` });
+      }
+    }
+
+    await setSetting(db, `smart_collection.keys:${col.id}`, nextSaved);
+    await db.query(`update smart_collection set last_synced_at = now() where id = $1`, [col.id]);
+  }
+
+  return { collections: cols.length, synced, removed };
+}
+
+const rulesSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    genres: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 60 } },
+    resolution: { type: 'string', maxLength: 20 },
+    hdr: { type: 'string', maxLength: 20 },
+    minRating: { type: 'number', minimum: 0, maximum: 10 },
+    yearMin: { type: 'integer', minimum: 1880, maximum: 2100 },
+    yearMax: { type: 'integer', minimum: 1880, maximum: 2100 },
+    unwatchedOnly: { type: 'boolean' },
+    maxDaysAdded: { type: 'integer', minimum: 1, maximum: 3650 },
+    workIds: { type: 'array', maxItems: 500, items: { type: 'string', format: 'uuid' } },
+  },
+};
+
+const colBodySchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string', minLength: 1, maxLength: 120 },
+    description: { type: ['string', 'null'], maxLength: 400 },
+    mediaType: { enum: ['movie', 'series'] },
+    rules: rulesSchema,
+    seasonStart: { type: ['string', 'null'], pattern: '^\\d{2}-\\d{2}$' },
+    seasonEnd: { type: ['string', 'null'], pattern: '^\\d{2}-\\d{2}$' },
+    pinToHome: { type: 'boolean' },
+    syncServers: { type: 'boolean' },
+    enabled: { type: 'boolean' },
+    sortBy: { enum: ['added', 'rating', 'year', 'title'] },
+    limitCount: { type: 'integer', minimum: 1, maximum: 500 },
+  },
+};
+
+export function collectionRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+  app.get('/api/smart-collections', async () => {
+    const { rows } = await db.query<SmartCollection>(`${COL_SELECT} order by created_at desc`);
+    const now = new Date();
+    return Promise.all(rows.map(async (c) => {
+      const items = await evaluateSmartCollection(db, c);
+      return {
+        ...c,
+        inSeason: isInSeason(c.seasonStart, c.seasonEnd, now),
+        matchCount: items.length,
+        previewPosters: items.slice(0, 6).map((i) => i.posterPath).filter(Boolean),
+      };
+    }));
+  });
+
+  app.post<{ Body: Partial<SmartCollection> & { name: string } }>('/api/smart-collections', {
+    schema: { body: { ...colBodySchema, required: ['name'] } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can manage smart collections' });
+    const b = req.body;
+    const { rows: [c] } = await db.query<SmartCollection>(
+      `insert into smart_collection (name, description, media_type, rules, season_start, season_end, pin_to_home, sync_servers, enabled, sort_by, limit_count)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       returning id, name, description, media_type as "mediaType", rules, season_start as "seasonStart", season_end as "seasonEnd",
+                 pin_to_home as "pinToHome", sync_servers as "syncServers", enabled, sort_by as "sortBy", limit_count as "limitCount",
+                 last_synced_at as "lastSyncedAt", created_at as "createdAt"`,
+      [
+        b.name.trim(),
+        b.description ?? null,
+        b.mediaType ?? 'movie',
+        JSON.stringify(b.rules ?? {}),
+        b.seasonStart ?? null,
+        b.seasonEnd ?? null,
+        Boolean(b.pinToHome),
+        b.syncServers ?? true,
+        b.enabled ?? true,
+        b.sortBy ?? 'added',
+        b.limitCount ?? 50,
+      ],
+    );
+    const items = await evaluateSmartCollection(db, c!);
+    return reply.code(201).send({ ...c, inSeason: isInSeason(c!.seasonStart, c!.seasonEnd), matchCount: items.length });
+  });
+
+  app.put<{ Params: { id: string }; Body: Partial<SmartCollection> }>('/api/smart-collections/:id', {
+    schema: { params: uuidParam, body: colBodySchema },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can manage smart collections' });
+    const { rows: [cur] } = await db.query<SmartCollection>(`${COL_SELECT} where id = $1`, [req.params.id]);
+    if (!cur) return reply.code(404).send({ error: 'Smart collection not found' });
+    const b = req.body;
+    const { rows: [upd] } = await db.query<SmartCollection>(
+      `update smart_collection set name = $2, description = $3, media_type = $4, rules = $5, season_start = $6, season_end = $7,
+         pin_to_home = $8, sync_servers = $9, enabled = $10, sort_by = $11, limit_count = $12 where id = $1
+       returning id, name, description, media_type as "mediaType", rules, season_start as "seasonStart", season_end as "seasonEnd",
+                 pin_to_home as "pinToHome", sync_servers as "syncServers", enabled, sort_by as "sortBy", limit_count as "limitCount",
+                 last_synced_at as "lastSyncedAt", created_at as "createdAt"`,
+      [
+        req.params.id,
+        b.name !== undefined ? b.name.trim() : cur.name,
+        b.description !== undefined ? b.description : cur.description,
+        b.mediaType ?? cur.mediaType,
+        JSON.stringify(b.rules !== undefined ? b.rules : cur.rules),
+        b.seasonStart !== undefined ? b.seasonStart : cur.seasonStart,
+        b.seasonEnd !== undefined ? b.seasonEnd : cur.seasonEnd,
+        b.pinToHome ?? cur.pinToHome,
+        b.syncServers ?? cur.syncServers,
+        b.enabled ?? cur.enabled,
+        b.sortBy ?? cur.sortBy,
+        b.limitCount ?? cur.limitCount,
+      ],
+    );
+    const items = await evaluateSmartCollection(db, upd!);
+    return { ...upd, inSeason: isInSeason(upd!.seasonStart, upd!.seasonEnd), matchCount: items.length };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/smart-collections/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can manage smart collections' });
+    const { rows: servers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('plex', 'jellyfin', 'emby')`);
+    await removeCollectionFromServers(db, req.params.id, servers, f);
+    const r = await db.query(`delete from smart_collection where id = $1`, [req.params.id]);
+    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Smart collection not found' });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/smart-collections/:id/items', { schema: { params: uuidParam } }, async (req, reply) => {
+    const { rows: [c] } = await db.query<SmartCollection>(`${COL_SELECT} where id = $1`, [req.params.id]);
+    if (!c) return reply.code(404).send({ error: 'Smart collection not found' });
+    return { collection: c, items: await evaluateSmartCollection(db, c) };
+  });
+
+  app.post<{ Body: { mediaType?: 'movie' | 'series'; rules?: SmartCollectionRules; sortBy?: SmartCollection['sortBy']; limitCount?: number } }>('/api/smart-collections/preview', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          mediaType: { enum: ['movie', 'series'] },
+          rules: rulesSchema,
+          sortBy: { enum: ['added', 'rating', 'year', 'title'] },
+          limitCount: { type: 'integer', minimum: 1, maximum: 500 },
+        },
+      },
+    },
+  }, async (req) => {
+    const items = await evaluateSmartCollection(db, {
+      mediaType: req.body.mediaType ?? 'movie',
+      rules: req.body.rules ?? {},
+      sortBy: req.body.sortBy ?? 'added',
+      limitCount: req.body.limitCount ?? 50,
+    });
+    return { count: items.length, items: items.slice(0, 24) };
+  });
+
+  app.post('/api/smart-collections/sync', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can sync smart collections' });
+    return syncSmartCollections(db, f);
+  });
+}

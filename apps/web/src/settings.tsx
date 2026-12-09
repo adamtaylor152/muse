@@ -47,7 +47,8 @@ function NavIcon({ id }: { id: SectionId }) {
 
 /** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
 const PANELS: Partial<Record<SectionId, string[]>> = {
-  files: ['Naming', 'Importing files'], indexers: ['Indexers', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
+  files: ['Naming', 'Automatic subtitles', 'Importing files'], indexers: ['Indexers', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
+  people: ['People', 'Request routing rules'],
   cleanup: ['Clean-up', 'Backup'], lists: ['Your subscriptions', 'Excluded titles'],
 };
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -367,7 +368,7 @@ function Servers() {
           <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
             <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
-            {s.kind === 'plex' && <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>}
+            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>
             {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
             <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
             <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
@@ -419,21 +420,25 @@ function Servers() {
 }
 
 type HealthRes = {
+  kind?: 'plex' | 'jellyfin' | 'emby';
   version: string;
+  operatingSystem?: string;
+  hasPendingRestart?: boolean;
   update: { updateAvailable: boolean; version?: string };
   cpu: { host: number; process: number } | null;
   memory: { host: number; process: number } | null;
   bandwidth: { lanBytes: number; wanBytes: number };
   unavailable: { ratingKey: string; title: string; sectionTitle: string; file?: string }[];
+  tasks?: { id: string; name: string; state: string; lastStatus?: string }[];
 };
 
 function ServerHealth({ id }: { id: string }) {
   const { data, error, reload } = useApi<HealthRes>(`/media-servers/${id}/health`);
   const [busy, setBusy] = useState<string>();
-  const run = async (action: 'empty-trash' | 'clean-bundles' | 'optimize-db') => {
-    setBusy(action);
+  const run = async (action: 'empty-trash' | 'clean-bundles' | 'optimize-db' | 'scan-library' | 'clean-cache', taskId?: string) => {
+    setBusy(taskId ?? action);
     try {
-      const r = await api<{ message: string }>(`/media-servers/${id}/maintenance`, { json: { action } });
+      const r = await api<{ message: string }>(`/media-servers/${id}/maintenance`, { json: { action, ...(taskId ? { taskId } : {}) } });
       toast(r.message);
       reload();
     } catch (e) {
@@ -443,20 +448,50 @@ function ServerHealth({ id }: { id: string }) {
     }
   };
   if (error) return <p className="s-problem">{error}</p>;
-  if (!data) return <p className="muted">Reading server telemetry from Plex…</p>;
+  if (!data) return <p className="muted">Reading server telemetry…</p>;
+  const isPlex = (data.kind ?? 'plex') === 'plex';
+  const srvName = data.kind === 'jellyfin' ? 'Jellyfin' : data.kind === 'emby' ? 'Emby' : 'Plex';
   return (
     <div className="form">
       <div className="health-metrics">
-        <div><small className="muted">Plex version</small><strong>{data.version}</strong>{data.update.updateAvailable && <span className="now-tag now-tag-warn">Update {data.update.version}</span>}</div>
-        {data.cpu && <div><small className="muted">CPU (host / Plex)</small><strong>{data.cpu.host.toFixed(0)}% / {data.cpu.process.toFixed(0)}%</strong></div>}
-        {data.memory && <div><small className="muted">Memory (host / Plex)</small><strong>{data.memory.host.toFixed(0)}% / {data.memory.process.toFixed(0)}%</strong></div>}
-        <div><small className="muted">24h bandwidth</small><strong>{bytes(data.bandwidth.lanBytes)} LAN · {bytes(data.bandwidth.wanBytes)} WAN</strong></div>
+        <div>
+          <small className="muted">{srvName} version</small>
+          <strong>{data.version}</strong>
+          {data.update.updateAvailable && <span className="now-tag now-tag-warn">Update{data.update.version ? ` ${data.update.version}` : ' available'}</span>}
+          {data.hasPendingRestart && <span className="now-tag now-tag-warn">Restart pending</span>}
+        </div>
+        {data.operatingSystem && <div><small className="muted">Host OS</small><strong>{data.operatingSystem}</strong></div>}
+        {data.cpu && <div><small className="muted">CPU (host / {srvName})</small><strong>{data.cpu.host.toFixed(0)}% / {data.cpu.process.toFixed(0)}%</strong></div>}
+        {data.memory && <div><small className="muted">Memory (host / {srvName})</small><strong>{data.memory.host.toFixed(0)}% / {data.memory.process.toFixed(0)}%</strong></div>}
+        {isPlex && <div><small className="muted">24h bandwidth</small><strong>{bytes(data.bandwidth.lanBytes)} LAN · {bytes(data.bandwidth.wanBytes)} WAN</strong></div>}
       </div>
       <div className="toolbar">
-        <button className="pill pill-glass pill-sm" disabled={busy === 'empty-trash'} onClick={() => void run('empty-trash')}>{busy === 'empty-trash' ? 'Emptying…' : 'Empty trash'}</button>
-        <button className="pill pill-glass pill-sm" disabled={busy === 'clean-bundles'} onClick={() => void run('clean-bundles')}>{busy === 'clean-bundles' ? 'Cleaning…' : 'Clean bundles'}</button>
-        <button className="pill pill-glass pill-sm" disabled={busy === 'optimize-db'} onClick={() => void run('optimize-db')}>{busy === 'optimize-db' ? 'Optimizing…' : 'Optimize database'}</button>
+        {isPlex ? (
+          <>
+            <button className="pill pill-glass pill-sm" disabled={busy === 'empty-trash'} onClick={() => void run('empty-trash')}>{busy === 'empty-trash' ? 'Emptying…' : 'Empty trash'}</button>
+            <button className="pill pill-glass pill-sm" disabled={busy === 'clean-bundles'} onClick={() => void run('clean-bundles')}>{busy === 'clean-bundles' ? 'Cleaning…' : 'Clean bundles'}</button>
+            <button className="pill pill-glass pill-sm" disabled={busy === 'optimize-db'} onClick={() => void run('optimize-db')}>{busy === 'optimize-db' ? 'Optimizing…' : 'Optimize database'}</button>
+          </>
+        ) : (
+          <>
+            <button className="pill pill-glass pill-sm" disabled={busy === 'scan-library'} onClick={() => void run('scan-library')}>{busy === 'scan-library' ? 'Scanning…' : 'Scan libraries'}</button>
+            <button className="pill pill-glass pill-sm" disabled={busy === 'clean-cache'} onClick={() => void run('clean-cache')}>{busy === 'clean-cache' ? 'Cleaning…' : 'Clean cache'}</button>
+          </>
+        )}
       </div>
+      {data.tasks && data.tasks.length > 0 && (
+        <div>
+          <small className="muted">Scheduled tasks</small>
+          <ul className="rows">
+            {data.tasks.slice(0, 8).map((t) => (
+              <li key={t.id} className="row">
+                <div className="row-main"><span className="row-title">{t.name}</span><small className="muted">{t.state}{t.lastStatus ? ` · Last: ${t.lastStatus}` : ''}</small></div>
+                <button className="pill pill-glass pill-sm" disabled={busy === t.id} onClick={() => void run('scan-library', t.id)}>{busy === t.id ? 'Starting…' : 'Run now'}</button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {data.unavailable.length > 0 && (
         <div>
           <p className="s-problem">{data.unavailable.length} unavailable {data.unavailable.length === 1 ? 'item' : 'items'} (missing files on disk):</p>
@@ -828,8 +863,87 @@ function Files() {
           { name: 'shareRuleTags', label: 'Share the patterns of my custom rules', type: 'checkbox', hint: 'So Muse 360 can learn those tags. Only the patterns are sent.' }]}
         onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
     </Panel>
+    <SubtitlesPanel />
     <ConfigPanel section="media" />
     </>
+  );
+}
+
+const SUB_LANGS: [string, string][] = [['en', 'English'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['ja', 'Japanese'], ['pt', 'Portuguese'], ['it', 'Italian'], ['ko', 'Korean']];
+type SubPolicyRes = { enabled: boolean; languages: string[]; fix4kBurnIn: boolean; hearingImpaired: boolean; configured: boolean };
+
+function SubtitlesPanel() {
+  const { data, reload } = useApi<SubPolicyRes>('/settings/subtitles');
+  const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  if (!data) return null;
+  const save = async (patch: Partial<SubPolicyRes>) => {
+    setBusy(true);
+    try {
+      await api('/settings/subtitles', { method: 'PUT', json: patch });
+      reload();
+      toast('Subtitle policy saved.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggleLang = (code: string) => {
+    const has = data.languages.includes(code);
+    const next = has ? data.languages.filter((l) => l !== code) : [...data.languages, code];
+    if (!next.length) return;
+    void save({ languages: next });
+  };
+  const runNow = async () => {
+    setSyncing(true);
+    try {
+      const r = await api<{ scanned: number; downloaded: number; skipped: number }>('/subtitles/sync', { json: {} });
+      toast(`Scanned ${r.scanned} ${r.scanned === 1 ? 'file' : 'files'}: downloaded ${r.downloaded} SRT ${r.downloaded === 1 ? 'subtitle' : 'subtitles'}.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+  return (
+    <Panel title="Automatic subtitles" lede="Fetch clean SRT sidecar subtitles via OpenSubtitles after imports and on a 6-hour schedule so Plex and Jellyfin direct play instead of burning in image subtitles.">
+      {!data.configured && (
+        <div className="callout">
+          <strong>OpenSubtitles key needed</strong>
+          <p className="muted">Add your OpenSubtitles API key in Settings → Metadata keys (or set <code>OPENSUBTITLES_API_KEY</code>) to enable automatic SRT downloads.</p>
+        </div>
+      )}
+      <div className="form">
+        <label className="switch">
+          <input type="checkbox" checked={data.enabled} disabled={busy} onChange={(e) => void save({ enabled: e.target.checked })} />
+          <span>Automatically fetch missing SRT subtitles</span>
+        </label>
+        <div>
+          <small className="muted">Preferred languages</small>
+          <div className="chips" role="group" aria-label="Preferred subtitle languages" style={{ marginTop: '0.35rem' }}>
+            {SUB_LANGS.map(([code, label]) => (
+              <button key={code} type="button" aria-pressed={data.languages.includes(code)} disabled={busy} onClick={() => toggleLang(code)}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <label className="switch">
+          <input type="checkbox" checked={data.fix4kBurnIn} disabled={busy} onChange={(e) => void save({ fix4kBurnIn: e.target.checked })} />
+          <span>Replace 4K PGS/ASS burn-in traps with clean SRT sidecars</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={data.hearingImpaired} disabled={busy} onChange={(e) => void save({ hearingImpaired: e.target.checked })} />
+          <span>Prefer SDH (hearing impaired) subtitles</span>
+        </label>
+        <div className="toolbar">
+          <button type="button" className="pill pill-glass" disabled={syncing || !data.configured} onClick={() => void runNow()}>
+            {syncing ? 'Scanning library…' : 'Scan for missing subtitles now'}
+          </button>
+        </div>
+      </div>
+    </Panel>
   );
 }
 
@@ -844,11 +958,12 @@ function searchIndex(): Found[] {
     ...Object.entries(PANELS).flatMap(([section, panels]) => panels.map((label): Found => ({ section: section as SectionId, label, show: `#${slug(label)}` }))),
     ...fields('files', NAMING), ...fields('files', CONFIG_FIELDS.media.fields), ...fields('clients', CONFIG_FIELDS.downloads.fields), ...fields('indexers', CONFIG_FIELDS.indexing.fields),
     { section: 'files', label: 'Only hardlink, never copy', show: '[data-setting="hardlinkOnly"]' },
-    ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)'),
-    ...extra('servers', 'Emby', 'Webhook for instant updates', 'Import watch history', 'Unmatched titles'),
+    ...extra('files', 'Automatic subtitles', 'OpenSubtitles SRT'),
+    ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)', 'OpenSubtitles key'),
+    ...extra('servers', 'Emby', 'Webhook for instant updates', 'Import watch history', 'Unmatched titles', 'Server health'),
     ...extra('indexers', 'Prowlarr', 'Torznab and Newznab', 'Minimum seeders'),
     ...extra('clients', 'qBittorrent, Transmission, Deluge, rTorrent', 'SABnzbd, NZBGet', 'Remote path mappings (Docker)'),
-    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota'),
+    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota', 'Request routing rules'),
     ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
@@ -1067,6 +1182,7 @@ function People() {
     } catch (e) { toast((e as Error).message); }
   };
   return (
+    <>
     <Panel title="People" lede="Everyone who can use Muse 360. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them. Invite anyone else with a link.">
       <div className="toolbar">
         {accounts?.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
@@ -1083,6 +1199,151 @@ function People() {
       </ul>
       <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
       <PlexLifecycle onChange={() => { reload(); reloadSharing(); }} />
+    </Panel>
+    <RequestRulesPanel people={data ?? []} />
+    </>
+  );
+}
+
+type RequestRuleRow = {
+  id: string; name: string; priority: number; enabled: boolean; mediaType: 'movie' | 'tv' | 'music' | null;
+  is4k: boolean | null; genres: string[]; languages: string[]; userIds: string[];
+  targetId: string | null; targetName: string | null; rootFolderId: string | null; rootFolderPath: string | null;
+  autoApprove: boolean | null;
+};
+
+function RequestRulesPanel({ people }: { people: UserRow[] }) {
+  const { data: rules, reload } = useApi<RequestRuleRow[]>('/request-rules');
+  const { data: targets } = useApi<{ id: string; name: string }[]>('/quality/targets');
+  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>('/roots');
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState('');
+  const [mediaType, setMediaType] = useState<string>('');
+  const [is4k, setIs4k] = useState<string>('');
+  const [genres, setGenres] = useState('');
+  const [languages, setLanguages] = useState('');
+  const [targetId, setTargetId] = useState('');
+  const [rootFolderId, setRootFolderId] = useState('');
+  const [autoApprove, setAutoApprove] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const create = async () => {
+    if (!name.trim()) return;
+    setBusy(true);
+    try {
+      await api('/request-rules', {
+        json: {
+          name: name.trim(),
+          mediaType: mediaType || null,
+          is4k: is4k === '' ? null : is4k === 'true',
+          genres: genres.split(',').map((s) => s.trim()).filter(Boolean),
+          languages: languages.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+          targetId: targetId || null,
+          rootFolderId: rootFolderId || null,
+          autoApprove: autoApprove === '' ? null : autoApprove === 'true',
+        },
+      });
+      setName(''); setMediaType(''); setIs4k(''); setGenres(''); setLanguages(''); setTargetId(''); setRootFolderId(''); setAutoApprove('');
+      setAdding(false);
+      reload();
+      toast('Request routing rule added.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = async (r: RequestRuleRow) => {
+    await api(`/request-rules/${r.id}`, { method: 'PUT', json: { enabled: !r.enabled } }).catch((e: Error) => toast(e.message));
+    reload();
+  };
+
+  const summary = (r: RequestRuleRow) => {
+    const cond = [
+      r.mediaType ? r.mediaType.toUpperCase() : 'Any type',
+      r.is4k === true ? '4K' : r.is4k === false ? 'Standard' : null,
+      r.genres.length ? `Genres: ${r.genres.join(', ')}` : null,
+      r.languages.length ? `Lang: ${r.languages.join(', ')}` : null,
+      r.userIds.length ? `Users: ${r.userIds.map((id) => people.find((p) => p.id === id)?.username ?? id.slice(0, 6)).join(', ')}` : null,
+    ].filter(Boolean).join(' · ');
+    const dest = [
+      r.targetName && `Quality: ${r.targetName}`,
+      r.rootFolderPath && `Folder: ${r.rootFolderPath}`,
+      r.autoApprove === true ? 'Auto-approve' : r.autoApprove === false ? 'Require approval' : null,
+    ].filter(Boolean).join(' · ');
+    return `${cond} → ${dest || 'Default routing'}`;
+  };
+
+  return (
+    <Panel title="Request routing rules" lede="Automatically route incoming requests to a Quality Target, root folder, or approval mode based on media type, genre, language, or 4K flag.">
+      <div className="toolbar">
+        <button type="button" className="pill pill-glass" onClick={() => setAdding((a) => !a)}>{adding ? 'Cancel' : 'Add a routing rule'}</button>
+      </div>
+      {adding && (
+        <div className="form" style={{ marginBottom: '1rem' }}>
+          <label>Rule name<input aria-label="Rule name" placeholder="e.g. Anime → 1080p Anime folder" value={name} onChange={(e) => setName(e.target.value)} /></label>
+          <div className="member-fields">
+            <label className="select-label">Media type
+              <select value={mediaType} onChange={(e) => setMediaType(e.target.value)}>
+                <option value="">Any media type</option>
+                <option value="movie">Movies</option>
+                <option value="tv">TV shows</option>
+                <option value="music">Music</option>
+              </select>
+            </label>
+            <label className="select-label">Resolution flag
+              <select value={is4k} onChange={(e) => setIs4k(e.target.value)}>
+                <option value="">Any</option>
+                <option value="true">4K requests only</option>
+                <option value="false">Standard (non-4K) only</option>
+              </select>
+            </label>
+            <label>Genres (comma separated)<input placeholder="Animation, Documentary" value={genres} onChange={(e) => setGenres(e.target.value)} /></label>
+            <label>Original languages (ISO code)<input placeholder="ja, ko" value={languages} onChange={(e) => setLanguages(e.target.value)} /></label>
+            <label className="select-label">Quality target
+              <select value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+                <option value="">Default quality target</option>
+                {targets?.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select>
+            </label>
+            <label className="select-label">Root folder
+              <select value={rootFolderId} onChange={(e) => setRootFolderId(e.target.value)}>
+                <option value="">Default root folder</option>
+                {roots?.map((r) => <option key={r.id} value={r.id}>{r.path} ({r.kind})</option>)}
+              </select>
+            </label>
+            <label className="select-label">Approval override
+              <select value={autoApprove} onChange={(e) => setAutoApprove(e.target.value)}>
+                <option value="">Use person’s role</option>
+                <option value="true">Auto-approve</option>
+                <option value="false">Always require approval</option>
+              </select>
+            </label>
+          </div>
+          <div className="toolbar">
+            <button type="button" className="pill pill-white" disabled={busy || !name.trim()} onClick={() => void create()}>{busy ? 'Saving…' : 'Save rule'}</button>
+          </div>
+        </div>
+      )}
+      {rules && rules.length > 0 ? (
+        <ul className="rows">
+          {rules.map((r) => (
+            <li key={r.id} className="row">
+              <div className="row-main">
+                <span className="row-title">{r.name}{!r.enabled && <small className="muted"> (paused)</small>}</span>
+                <small className="muted">{summary(r)}</small>
+              </div>
+              <div className="row-actions">
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => del(`/request-rules/${r.id}`, r.name, reload)}>Remove</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted">No routing rules yet. All approved requests use your default quality target and root folder.</p>
+      )}
     </Panel>
   );
 }

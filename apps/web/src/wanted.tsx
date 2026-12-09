@@ -41,7 +41,7 @@ function BulkProgress() {
 }
 
 export function Wanted() {
-  const [tab, setTab] = useState<'missing' | 'upgrades'>('missing');
+  const [tab, setTab] = useState<'missing' | 'upgrades' | 'audit'>('missing');
   const [type, setType] = useState<'all' | 'movie' | 'tv'>('all');
   const [q, setQ] = useState('');
   const [term, setTerm] = useState('');
@@ -49,8 +49,8 @@ export function Wanted() {
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => { const t = setTimeout(() => setTerm(q.trim()), 250); return () => clearTimeout(t); }, [q]);
   useEffect(() => { setOffset(0); setPicked(new Set()); }, [tab, type, term]);
-  const qs = `tab=${tab}&type=${type}&limit=${PAGE}&offset=${offset}${term ? `&q=${encodeURIComponent(term)}` : ''}`;
-  const { data, reload } = useApi<{ total: number; items: number; rows: WantedRow[] }>(`/wanted?${qs}`, ['activity']);
+  const qs = `tab=${tab === 'audit' ? 'upgrades' : tab}&type=${type}&limit=${PAGE}&offset=${offset}${term ? `&q=${encodeURIComponent(term)}` : ''}`;
+  const { data, reload } = useApi<{ total: number; items: number; rows: WantedRow[] }>(tab === 'audit' ? null : `/wanted?${qs}`, ['activity']);
   const [bulkKey, setBulkKey] = useState(0);
 
   const search = async (body: object, what: string) => {
@@ -74,16 +74,23 @@ export function Wanted() {
         <div>
           <div className="page-title-block">
             <span className="page-kicker">Activity · Wanted</span>
-            <h1 className="page-title">Wanted</h1>
+            <h1 className="page-title">{tab === 'audit' ? 'Quality audit' : 'Wanted'}</h1>
           </div>
-          <p className="lede">{tab === 'missing' ? 'Titles and episodes you don’t have yet.' : 'Files below the quality goal you set. Muse 360 keeps looking for better ones until they reach it.'}</p>
+          <p className="lede">
+            {tab === 'missing' ? 'Titles and episodes you don’t have yet.'
+              : tab === 'upgrades' ? 'Files below the quality goal you set. Muse 360 keeps looking for better ones until they reach it.'
+                : 'A full health check of your library: files below your Quality Target, 4K files missing clean SRT subtitles, duplicates, and unidentified titles.'}
+          </p>
         </div>
         <div className="chips" role="tablist" aria-label="Show">
           <button role="tab" aria-selected={tab === 'missing'} aria-pressed={tab === 'missing'} onClick={() => setTab('missing')}>Missing</button>
           <button role="tab" aria-selected={tab === 'upgrades'} aria-pressed={tab === 'upgrades'} onClick={() => setTab('upgrades')}>Could be better</button>
+          <button role="tab" aria-selected={tab === 'audit'} aria-pressed={tab === 'audit'} onClick={() => setTab('audit')}>Quality audit</button>
         </div>
       </div>
       <BulkProgress key={bulkKey} />
+      {tab === 'audit' ? <QualityAudit onUpgradeAll={() => void search({ tab: 'upgrades' }, 'everything below your quality target')} /> : (
+      <>
       <div className="toolbar wanted-tools">
         <div className="chips" role="group" aria-label="Kind">
           {([['all', 'Everything'], ['movie', 'Movies'], ['tv', 'TV']] as const).map(([id, label]) => <button key={id} aria-pressed={type === id} onClick={() => setType(id)}>{label}</button>)}
@@ -136,6 +143,118 @@ export function Wanted() {
             </div>
           )}
         </>
+      )}
+      </>
+      )}
+    </div>
+  );
+}
+
+type AuditRes = {
+  summary: { belowTarget: number; missingSrt4k: number; duplicates: number; unidentified: number; totalReclaimableBytes: number; subtitlesConfigured: boolean; primarySubtitleLanguage: string };
+  belowTarget: { workId: string; title: string; year: number | null; kind: string; count: number; labels?: string[] }[];
+  missingSrt4k: { fileId: string; workId: string; title: string; year: number | null; path: string; size: number }[];
+  duplicates: { workId: string; title: string; year: number | null; files: number; reclaimableBytes: number }[];
+  unidentified: { workId: string; title: string; year: number | null; path: string | null }[];
+};
+
+function QualityAudit({ onUpgradeAll }: { onUpgradeAll: () => void }) {
+  const { data, reload } = useApi<AuditRes>('/audit', ['activity']);
+  const [syncingSubs, setSyncingSubs] = useState(false);
+
+  const fetchSubs = async () => {
+    setSyncingSubs(true);
+    try {
+      const r = await api<{ scanned: number; downloaded: number }>('/subtitles/sync', { json: {} });
+      toast(`Scanned ${r.scanned} files and downloaded ${r.downloaded} SRT ${r.downloaded === 1 ? 'subtitle' : 'subtitles'}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSyncingSubs(false);
+    }
+  };
+
+  if (!data) return <p className="empty">Auditing your library…</p>;
+  const { summary: s } = data;
+  return (
+    <div className="form">
+      <div className="health-metrics">
+        <div><small className="muted">Below Quality Target</small><strong>{s.belowTarget}</strong></div>
+        <div><small className="muted">4K missing {s.primarySubtitleLanguage.toUpperCase()} SRT</small><strong>{s.missingSrt4k}</strong></div>
+        <div><small className="muted">Duplicate titles</small><strong>{s.duplicates}{s.totalReclaimableBytes > 0 ? ` (${bytes(s.totalReclaimableBytes)})` : ''}</strong></div>
+        <div><small className="muted">Unidentified titles</small><strong>{s.unidentified}</strong></div>
+      </div>
+
+      {data.belowTarget.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Below Quality Target ({s.belowTarget})</h2>
+            <div className="toolbar">
+              <button className="pill pill-white pill-sm" onClick={onUpgradeAll}>Upgrade all {s.belowTarget}</button>
+            </div>
+          </div>
+          <ul className="rows">
+            {data.belowTarget.slice(0, 12).map((r) => (
+              <li key={r.workId} className="row">
+                <div className="row-main">
+                  <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
+                  <small className="muted">{r.labels?.join(' · ') || `${r.count} files below target`}</small>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {data.missingSrt4k.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>4K files without {s.primarySubtitleLanguage.toUpperCase()} SRT sidecar ({s.missingSrt4k})</h2>
+            <p className="muted">4K files playing with image-based subtitles force a video transcode. Adding an SRT lets Plex and Jellyfin direct play.</p>
+            <div className="toolbar">
+              <button className="pill pill-brand pill-sm" disabled={syncingSubs || !s.subtitlesConfigured} onClick={() => void fetchSubs()}>
+                {syncingSubs ? 'Fetching SRTs…' : s.subtitlesConfigured ? 'Fetch missing SRTs now' : 'Configure OpenSubtitles key in Settings'}
+              </button>
+            </div>
+          </div>
+          <ul className="rows">
+            {data.missingSrt4k.slice(0, 12).map((f) => (
+              <li key={f.fileId} className="row">
+                <div className="row-main">
+                  <Link to="/work/$id" params={{ id: f.workId }} className="row-title">{f.title}{f.year ? ` (${f.year})` : ''}</Link>
+                  <small className="muted">{f.path.split('/').pop()} · {bytes(f.size)}</small>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {data.duplicates.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Duplicate files ({s.duplicates})</h2>
+            <Link to="/attention" className="pill pill-glass pill-sm">Clean up in Needs attention</Link>
+          </div>
+          <ul className="rows">
+            {data.duplicates.slice(0, 10).map((d) => (
+              <li key={d.workId} className="row">
+                <div className="row-main">
+                  <Link to="/work/$id" params={{ id: d.workId }} className="row-title">{d.title}{d.year ? ` (${d.year})` : ''}</Link>
+                  <small className="muted">{d.files} files · {bytes(d.reclaimableBytes)} reclaimable</small>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {s.belowTarget === 0 && s.missingSrt4k === 0 && s.duplicates === 0 && s.unidentified === 0 && (
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">Your library passed every quality and media check.</p>
+        </div>
       )}
     </div>
   );

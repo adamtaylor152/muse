@@ -12,6 +12,9 @@ import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importPlexHistory, refreshPlays, sendWeeklyDigest } from './plays.ts';
 import { enforceShareExpiries } from './plex-sharing.ts';
+import { fetchMissingSubtitles } from './subtitles.ts';
+import { syncSmartCollections } from './smart-collections.ts';
+import { checkReleaseRadar } from './routes-acquire.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
 import { syncPlexWatched } from './watched.ts';
@@ -91,6 +94,9 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     retention: async () => retentionJob(db, f),
     'media-digest': async () => { await sendWeeklyDigest(db); },
     'plex-share-expiry': async () => { await enforceShareExpiries(db, f); },
+    'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined }); },
+    'sync-smart-collections': async () => { await syncSmartCollections(db, f); },
+    'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
     // What people marked watched (or unwatched) on Plex.
