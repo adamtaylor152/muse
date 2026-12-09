@@ -81,8 +81,9 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   assert.deepEqual((await app.inject({ url: '/api/me/plex-ratings', headers: k })).json(), { in: false });
   assert.deepEqual((await app.inject({ method: 'PUT', url: '/api/me/plex-ratings', headers: k, payload: { in: true } })).json(), { in: true });
 
-  // Plex → MUSE: Dune re-rated there, Alien rated there, The Bear cleared there. Not on Plex stays.
-  await syncPlexWatched(db, fake);
+  // Turning it on reads their Plex straight away: Dune re-rated there, Alien rated there, The Bear cleared there.
+  for (let i = 0; i < 50 && (await mine()).Alien !== 10; i++) await new Promise((r) => setTimeout(r, 50));
+  await syncPlexWatched(db, fake); // and the scheduled read agrees
   assert.deepEqual(await mine(), { Dune: 6, Alien: 10, 'Not on Plex': 6 });
 
   // A decimal rating is a tool's score (Kometa and the like), not theirs: ignored, and it doesn't clear theirs either.
@@ -90,6 +91,18 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   await syncPlexWatched(db, fake);
   assert.equal((await mine()).Dune, 6);
   onPlex.set('10', 6);
+
+  // Two copies of Dune, one with a tool's decimal score and one unrated: the unrated copy doesn't clear it.
+  await db.query(`insert into media_item (server_id, key, section_key, type, title, work_id, match) values ($1, '12', '1', 'movie', 'Dune', $2, 'matched')`, [srv.id, dune]);
+  const later = new Date(Date.now() + 60_000);
+  await applyPlexRatings(db, kid.id, [{ serverId: srv.id, key: '10', rating: 7.4 }, { serverId: srv.id, key: '12' }], later);
+  assert.equal((await mine()).Dune, 6);
+  // Turned off since the read began: what was read changes nothing.
+  await db.query(`update app_user set plex_ratings_in = false where id = $1`, [kid.id]);
+  await applyPlexRatings(db, kid.id, [{ serverId: srv.id, key: '10', rating: 2 }, { serverId: srv.id, key: '11' }], later);
+  assert.deepEqual([(await mine()).Dune, (await mine()).Alien], [6, 10]);
+  await db.query(`update app_user set plex_ratings_in = true where id = $1`, [kid.id]);
+  await db.query(`delete from media_item where server_id = $1 and key = '12'`, [srv.id]);
 
   // Plex away: nothing is cleared.
   down = true;

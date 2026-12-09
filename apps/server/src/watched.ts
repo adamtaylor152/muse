@@ -95,9 +95,10 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
  * Real plays are never touched. Their ratings come in the same way (see applyPlexRatings).
  * ponytail: reads every watched and every rated item each run; Plex has no "changed since" for either.
  */
-export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
+export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: string) {
   const { rows: people } = await db.query<{ id: string; username: string; plexId: string; ratingsIn: boolean }>(
-    `select u.id, u.username, u.plex_id as "plexId", u.plex_ratings_in as "ratingsIn" from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null where u.plex_id is not null`);
+    `select u.id, u.username, u.plex_id as "plexId", u.plex_ratings_in as "ratingsIn" from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null
+     where u.plex_id is not null and ($1::uuid is null or u.id = $1)`, [onlyUserId ?? null]);
   const { rows: servers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind = 'plex'`);
   let changed = false;
   for (const u of people) {
@@ -106,6 +107,8 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
     let failed: { server: string; err: Error } | undefined;
     const rated: { serverId: string; key: string; rating?: number }[] = []; // every film and show read, rated or not
     const since = new Date();
+    // Their choice as it is now, not when this run began (they may have changed it while others were read).
+    u.ratingsIn = (await db.query<{ on: boolean }>(`select plex_ratings_in as on from app_user where id = $1`, [u.id])).rows[0]?.on ?? false;
     for (const row of servers) {
       try {
         const access = await serverToken(token, row.settings.machineId, f);
@@ -119,9 +122,8 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
           const sections = (await plex.sections()).filter((x) => x.type === 'movie' || x.type === 'show');
           for (const sec of sections) {
             for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'episode', watched: true })) seen.set(it.ratingKey, it.lastViewedAt);
-            // Ratings only for those who asked for them, and only whole numbers (what stars give: 1–10). A decimal is
-            // a score a tool wrote (Kometa and the like), not theirs: that title is left out, so its MUSE rating stays.
-            if (u.ratingsIn) for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) if (!it.userRating || Number.isInteger(it.userRating)) stars.set(it.ratingKey, it.userRating || undefined);
+            // Ratings only for those who asked for them (applyPlexRatings keeps whole numbers only).
+            if (u.ratingsIn) for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) stars.set(it.ratingKey, it.userRating || undefined);
           }
           read = sections.map((x) => x.key);
         });
