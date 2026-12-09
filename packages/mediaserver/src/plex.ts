@@ -469,6 +469,54 @@ export class PlexServer {
     }));
   }
 
+  // --- Collections (shapes as python-plexapi uses them) ---
+  #uri = (machineId: string, keys: string[]) => `server://${machineId}/com.plexapp.plugins.library/library/metadata/${keys.join(',')}`;
+
+  /** A new (non-smart) collection in a library, with these items in it; returns its rating key. */
+  async createCollection(o: { machineId: string; sectionKey: string; type: 'movie' | 'show'; title: string; keys: string[] }): Promise<string> {
+    const body = await requestJson<{ MediaContainer?: { Metadata?: { ratingKey: string | number }[] } }>(this.#fetch,
+      `${this.url}/library/collections${query({ type: PLEX_TYPE[o.type], title: o.title, smart: 0, sectionId: o.sectionKey, uri: this.#uri(o.machineId, o.keys) })}`,
+      { method: 'POST', headers: this.#headers() });
+    const key = body?.MediaContainer?.Metadata?.[0]?.ratingKey;
+    if (key === undefined) throw new Error('Plex didn’t say which collection it made');
+    return String(key);
+  }
+
+  /** The rating keys in a collection, or null when it's gone (deleted in Plex). */
+  async collectionItems(ratingKey: string): Promise<string[] | null> {
+    try {
+      const mc = await this.#get(`/library/collections/${encodeURIComponent(ratingKey)}/children`);
+      return ((mc.Metadata ?? []) as { ratingKey: string | number }[]).map((m) => String(m.ratingKey));
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  async addToCollection(ratingKey: string, machineId: string, keys: string[]): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/collections/${encodeURIComponent(ratingKey)}/items${query({ uri: this.#uri(machineId, keys) })}`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  async removeFromCollection(ratingKey: string, itemKey: string): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/library/collections/${encodeURIComponent(ratingKey)}/items/${encodeURIComponent(itemKey)}`, { method: 'DELETE', headers: this.#headers() });
+  }
+
+  async deleteCollection(ratingKey: string): Promise<void> {
+    try {
+      await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}`, { method: 'DELETE', headers: this.#headers() });
+    } catch (e) {
+      if (!(e instanceof HttpError && e.status === 404)) throw e; // already gone
+    }
+  }
+
+  /** Show a collection on the library's Recommended tab and on Home, for the owner and the people it's shared with. */
+  async promoteCollection(sectionKey: string, ratingKey: string): Promise<void> {
+    const base = `${this.url}/hubs/sections/${encodeURIComponent(sectionKey)}/manage`;
+    await requestJson(this.#fetch, `${base}${query({ metadataItemId: ratingKey })}`, { method: 'POST', headers: this.#headers() });
+    await requestJson(this.#fetch, `${base}/${encodeURIComponent(`custom.collection.${sectionKey}.${ratingKey}`)}${query({ promotedToRecommended: 1, promotedToOwnHome: 1, promotedToSharedHome: 1 })}`,
+      { method: 'PUT', headers: this.#headers() });
+  }
+
   /** End a stream; the player shows `reason`. Plex only allows this on servers with Plex Pass. */
   async terminate(sessionId: string, reason: string): Promise<void> {
     await requestJson(this.#fetch, `${this.url}/status/sessions/terminate${query({ sessionId, reason })}`, { headers: this.#headers() });
