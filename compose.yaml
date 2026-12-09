@@ -21,14 +21,22 @@ services:
     environment:
       DATABASE_URL: postgres://muse:muse@db:5432/muse
       TZ: ${TZ:-UTC} # your time zone, e.g. America/Chicago, so "aired today" means your today
+      MUSE_SECRET_KEY: ${MUSE_SECRET_KEY:-}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       TVDB_API_KEY: ${TVDB_API_KEY:-}
+      OMDB_API_KEY: ${OMDB_API_KEY:-}
+      OPENSUBTITLES_API_KEY: ${OPENSUBTITLES_API_KEY:-}
       ACOUSTID_KEY: ${ACOUSTID_KEY:-}
+      MUSE_AGGREGATOR_URL: ${MUSE_AGGREGATOR_URL:-https://api.ajtaylor.net}
     ports: ["4000:4000"]
     # Mount your media and downloads at the same paths your download client uses, so hardlinks work.
     volumes:
+      - config:/config
+      - cache:/cache
       - ${MEDIA_DIR:-./media}:/media
     restart: unless-stopped
 
 volumes:
   db:
+  config:
+  cache:

@@ -331,10 +331,10 @@ function NowPlaying() {
                   <div className="progress" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="How far through"><span style={{ width: `${pct}%` }} /></div>
                 </div>
               </div>
-              {admin && (transcoding4k || n.serverKind === 'plex') && (
+              {admin && (transcoding4k || ['plex', 'jellyfin', 'emby'].includes(n.serverKind)) && (
                 <div className="now-actions">
                   {transcoding4k && <button className="pill pill-brand pill-sm" onClick={() => void grab1080p(n)}>Also grab 1080p copy</button>}
-                  {n.serverKind === 'plex' && (
+                  {['plex', 'jellyfin', 'emby'].includes(n.serverKind) && (
                     <button className="pill pill-glass pill-sm" aria-label={`Stop ${n.name}’s stream`} onClick={() => { setStopping(n); setReason(transcoding4k ? STOP_PRESETS[0][1] : STOP_PRESETS[1][1]); }}>Stop stream</button>
                   )}
                 </div>
@@ -343,22 +343,25 @@ function NowPlaying() {
           );
         })}
       </ul>
-      {stopping && (
-        <div className="panel stop-panel">
-          <div className="panel-head">
-            <h2>Stop {stopping.name}’s stream of {stopping.title}</h2>
-            <p className="muted">Plex shows this message directly on their screen when playback stops.</p>
+      {stopping && (() => {
+        const srvLabel = stopping.serverKind === 'jellyfin' ? 'Jellyfin' : stopping.serverKind === 'emby' ? 'Emby' : 'Plex';
+        return (
+          <div className="panel stop-panel">
+            <div className="panel-head">
+              <h2>Stop {stopping.name}’s stream of {stopping.title}</h2>
+              <p className="muted">{srvLabel} shows this message directly on their screen when playback stops.</p>
+            </div>
+            <div className="chips">
+              {STOP_PRESETS.map(([label, msg]) => <button key={label} type="button" aria-pressed={reason === msg} onClick={() => setReason(msg)}>{label}</button>)}
+            </div>
+            <div className="inline-form">
+              <input aria-label="Message for viewer" value={reason} onChange={(e) => setReason(e.target.value)} className="grow" />
+              <button className="pill pill-brand" disabled={busy} onClick={() => void confirmStop()}>{busy ? 'Stopping…' : `Stop stream on ${srvLabel}`}</button>
+              <button className="pill pill-glass" type="button" onClick={() => setStopping(undefined)}>Cancel</button>
+            </div>
           </div>
-          <div className="chips">
-            {STOP_PRESETS.map(([label, msg]) => <button key={label} type="button" aria-pressed={reason === msg} onClick={() => setReason(msg)}>{label}</button>)}
-          </div>
-          <div className="inline-form">
-            <input aria-label="Message for viewer" value={reason} onChange={(e) => setReason(e.target.value)} className="grow" />
-            <button className="pill pill-brand" disabled={busy} onClick={() => void confirmStop()}>{busy ? 'Stopping…' : 'Stop stream on Plex'}</button>
-            <button className="pill pill-glass" type="button" onClick={() => setStopping(undefined)}>Cancel</button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
     </section>
   );
 }
