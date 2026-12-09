@@ -10,7 +10,48 @@ import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
-type Live = { session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number; credits?: number; alertedTranscode?: boolean; last: PlexSession };
+type Live = {
+  session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number;
+  pausedSince?: number; credits?: number; alertedTranscode?: boolean; policyActed?: boolean; last: PlexSession;
+};
+
+export type PlaybackPolicy = {
+  concurrentLimit: number;
+  enforceConcurrent: boolean;
+  autoStopPausedMinutes: number;
+  pausedMessage: string;
+  guard4kTranscode: 'off' | 'alert' | 'grab1080p' | 'stop';
+  transcode4kMessage: string;
+  exemptUserIds: string[];
+  dryRun: boolean;
+};
+
+export const DEFAULT_PLAYBACK_POLICY: PlaybackPolicy = {
+  concurrentLimit: 2,
+  enforceConcurrent: false,
+  autoStopPausedMinutes: 0,
+  pausedMessage: 'Your stream has been paused for a while, freeing up the server.',
+  guard4kTranscode: 'off',
+  transcode4kMessage: '4K HDR is transcoding on your player — pick the 1080p copy or set remote quality to Original.',
+  exemptUserIds: [],
+  dryRun: true,
+};
+
+export async function getPlaybackPolicy(db: pg.Pool): Promise<PlaybackPolicy> {
+  const saved = (await getSetting<Partial<PlaybackPolicy>>(db, 'playback.policy')) ?? {};
+  const legacyLimit = await getSetting<number>(db, 'playback.concurrentLimit');
+  const concurrentLimit = saved.concurrentLimit ?? legacyLimit ?? DEFAULT_PLAYBACK_POLICY.concurrentLimit;
+  return {
+    concurrentLimit: Math.max(0, Number(concurrentLimit) || 0),
+    enforceConcurrent: Boolean(saved.enforceConcurrent),
+    autoStopPausedMinutes: Math.max(0, Number(saved.autoStopPausedMinutes) || 0),
+    pausedMessage: (saved.pausedMessage ?? DEFAULT_PLAYBACK_POLICY.pausedMessage).trim() || DEFAULT_PLAYBACK_POLICY.pausedMessage,
+    guard4kTranscode: saved.guard4kTranscode ?? DEFAULT_PLAYBACK_POLICY.guard4kTranscode,
+    transcode4kMessage: (saved.transcode4kMessage ?? DEFAULT_PLAYBACK_POLICY.transcode4kMessage).trim() || DEFAULT_PLAYBACK_POLICY.transcode4kMessage,
+    exemptUserIds: Array.isArray(saved.exemptUserIds) ? saved.exemptUserIds.map(String) : [],
+    dryRun: saved.dryRun ?? DEFAULT_PLAYBACK_POLICY.dryRun,
+  };
+}
 
 const RECORD_EVERY_MS = 60_000;
 const concurrentAlertAt = new Map<string, number>();
@@ -142,23 +183,38 @@ export class ServerActivity {
       const pos = s.viewOffset ?? 0;
       if (!live) {
         const isVideo = s.type === 'movie' || s.type === 'episode';
-        live = { session: `${s.sessionKey}:${s.ratingKey}:${now}`, ratingKey: s.ratingKey, state, pos, recordedAt: now, seenAt: now, credits: isVideo ? await creditsAt(s.ratingKey) : undefined, last: s };
+        live = {
+          session: `${s.sessionKey}:${s.ratingKey}:${now}`, ratingKey: s.ratingKey, state, pos, recordedAt: now, seenAt: now,
+          pausedSince: state === 'paused' ? now : undefined, credits: isVideo ? await creditsAt(s.ratingKey) : undefined, last: s,
+        };
         this.active.set(s.sessionKey, live);
         const workId = await this.#record(s, live.session, state, pos, owner, now, live.credits);
         await this.#onStart(s, workId, owner, now);
         continue;
       }
+      const pausedSince = state === 'paused' ? (live.pausedSince ?? now) : undefined;
+      live.pausedSince = pausedSince;
       if (!live.alertedTranscode && s.decision === 'transcode' && s.stream?.videoDecision === 'transcode') {
         live.alertedTranscode = true;
         const { rows: [mi] } = await this.db.query<{ work_id: string | null }>(`select work_id from media_item where server_id = $1 and key = $2`, [this.row.id, s.ratingKey]);
-        await this.#alertTranscode(s, mi?.work_id ?? undefined);
+        await this.#alertTranscode(s, mi?.work_id ?? undefined, owner);
+      }
+      if (pausedSince && !live.policyActed) {
+        const policy = await getPlaybackPolicy(this.db).catch(() => DEFAULT_PLAYBACK_POLICY);
+        if (policy.autoStopPausedMinutes > 0 && now - pausedSince >= policy.autoStopPausedMinutes * 60_000) {
+          const acct = accountOf(s.user?.id, owner);
+          if (!(await this.#isExempt(acct, policy))) {
+            live.policyActed = true;
+            await this.#applyStopPolicy(s, policy.pausedMessage, `paused > ${policy.autoStopPausedMinutes} min`, policy);
+          }
+        }
       }
       const expected = live.pos + (live.state === 'playing' ? now - live.seenAt : 0);
       if (state !== live.state || Math.abs(pos - expected) > 30_000 || now - live.recordedAt >= RECORD_EVERY_MS) {
         await this.#record(s, live.session, state, pos, owner, now, live.credits);
         live.recordedAt = now;
       }
-      Object.assign(live, { state, pos, seenAt: now, last: s });
+      Object.assign(live, { state, pos, seenAt: now, pausedSince, last: s });
     }
     for (const [key, live] of this.active) {
       if (seen.has(key)) continue;
@@ -167,6 +223,44 @@ export class ServerActivity {
       stopped = true;
     }
     if (stopped) await refreshPlaysSoon(this.db);
+  }
+
+  async #isExempt(acct: string, policy: PlaybackPolicy): Promise<boolean> {
+    if (!policy.exemptUserIds.length) return false;
+    const { rows } = await this.db.query<{ id: string }>(
+      `select id from app_user where ($1 in (plex_id, jellyfin_id)) and id = any ($2::uuid[]) limit 1`,
+      [acct, policy.exemptUserIds],
+    );
+    return rows.length > 0;
+  }
+
+  async #applyStopPolicy(s: PlexSession, reason: string, trigger: string, policy: PlaybackPolicy, workId?: string) {
+    const who = s.user?.title ?? 'Someone';
+    if (policy.dryRun || this.row.kind !== 'plex' || !s.sessionId) {
+      await logActivity(this.db, {
+        kind: 'playback-policy',
+        workId,
+        message: `[Dry run] Would stop ${who}’s stream of ${s.title} (${trigger})`,
+        data: { serverId: this.row.id, trigger, dryRun: true, sessionId: s.sessionId },
+      });
+      return;
+    }
+    try {
+      await withPlex(this.db, this.row, this.f, (p) => p.terminate(s.sessionId!, reason));
+      await logActivity(this.db, {
+        kind: 'playback-policy',
+        workId,
+        message: `Auto-stopped ${who}’s stream of ${s.title} (${trigger})`,
+        data: { serverId: this.row.id, trigger, sessionId: s.sessionId },
+      });
+    } catch (e) {
+      await logActivity(this.db, {
+        kind: 'playback-policy',
+        workId,
+        message: `Couldn’t auto-stop ${who}’s stream of ${s.title}: ${(e as Error).message.slice(0, 120)}`,
+        data: { serverId: this.row.id, trigger },
+      });
+    }
   }
 
   async #onStart(s: PlexSession, workId: string | undefined, owner: string | undefined, now: number) {
@@ -186,23 +280,31 @@ export class ServerActivity {
     if (s.decision === 'transcode' && s.stream?.videoDecision === 'transcode') {
       const live = this.active.get(s.sessionKey);
       if (live) live.alertedTranscode = true;
-      await this.#alertTranscode(s, workId);
+      await this.#alertTranscode(s, workId, owner);
     }
 
-    // Concurrent stream alert per account (default limit: 2, throttled once per 15 min).
-    const limit = (await getSetting<number>(this.db, 'playback.concurrentLimit')) ?? 2;
+    // Concurrent stream alert + optional policy enforcement per account.
+    const policy = await getPlaybackPolicy(this.db).catch(() => DEFAULT_PLAYBACK_POLICY);
+    const limit = policy.concurrentLimit;
     const acct = accountOf(s.user?.id, owner);
     if (limit > 0) {
       const count = [...this.active.values()].filter((x) => accountOf(x.last.user?.id, owner) === acct).length;
-      const lastAlert = concurrentAlertAt.get(`${this.row.id}:${acct}`) ?? 0;
-      if (count > limit && now - lastAlert > 15 * 60_000) {
-        concurrentAlertAt.set(`${this.row.id}:${acct}`, now);
-        await notifyHook.send?.(this.db, {
-          type: 'playback.concurrent',
-          workId,
-          user: who,
-          message: `${count} active streams on ${this.row.name} (limit ${limit}).`,
-        }).catch(() => {});
+      if (count > limit) {
+        const lastAlert = concurrentAlertAt.get(`${this.row.id}:${acct}`) ?? 0;
+        if (now - lastAlert > 15 * 60_000) {
+          concurrentAlertAt.set(`${this.row.id}:${acct}`, now);
+          await notifyHook.send?.(this.db, {
+            type: 'playback.concurrent',
+            workId,
+            user: who,
+            message: `${count} active streams on ${this.row.name} (limit ${limit}).`,
+          }).catch(() => {});
+        }
+        if (policy.enforceConcurrent && !(await this.#isExempt(acct, policy))) {
+          const live = this.active.get(s.sessionKey);
+          if (live) live.policyActed = true;
+          await this.#applyStopPolicy(s, `You have ${count} active streams (limit ${limit}). Please stop another stream first.`, `concurrent limit (${count}/${limit})`, policy, workId);
+        }
       }
     }
 
@@ -215,7 +317,7 @@ export class ServerActivity {
     }
   }
 
-  async #alertTranscode(s: PlexSession, workId: string | undefined) {
+  async #alertTranscode(s: PlexSession, workId: string | undefined, owner?: string) {
     const label = s.showTitle && s.season !== undefined && s.episode !== undefined
       ? `S${String(s.season).padStart(2, '0')}E${String(s.episode).padStart(2, '0')}`
       : undefined;
@@ -227,6 +329,38 @@ export class ServerActivity {
       user: s.user?.title ?? 'Someone',
       message: streamSummary(s),
     }).catch(() => {});
+
+    const is4k = /4k|2160/i.test(s.stream?.videoResolution ?? '');
+    if (!is4k) return;
+    const policy = await getPlaybackPolicy(this.db).catch(() => DEFAULT_PLAYBACK_POLICY);
+    if (policy.guard4kTranscode === 'off' || policy.guard4kTranscode === 'alert') return;
+
+    if (policy.guard4kTranscode === 'grab1080p' && workId) {
+      const { rows: targets } = await this.db.query<{ id: string; name: string; config: { resolutions?: Record<string, string> } }>(`select id, name, config from quality_target order by name`);
+      const t1080 = targets.find((t) => /1080p/i.test(t.name) || ((t.config?.resolutions?.['1080p'] === 'must' || t.config?.resolutions?.['1080p'] === 'prefer') && t.config?.resolutions?.['2160p'] !== 'must'));
+      if (t1080) {
+        const { rows: [w] } = await this.db.query<{ versions: string[] }>(`select coalesce(metadata->'versions', '[]') as versions from work where id = $1`, [workId]);
+        if (w && !w.versions.includes(t1080.id)) {
+          if (policy.dryRun) {
+            await logActivity(this.db, { kind: 'playback-policy', workId, message: `[Dry run] Would add “${t1080.name}” copy for ${s.title} after 4K transcode` });
+          } else {
+            const next = [...w.versions, t1080.id];
+            await this.db.query(`update work set metadata = metadata || jsonb_build_object('versions', $2::jsonb) where id = $1`, [workId, JSON.stringify(next)]);
+            await enqueue(this.db, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
+            await logActivity(this.db, { kind: 'playback-policy', workId, message: `Added “${t1080.name}” copy for ${s.title} after 4K transcode and started searching` });
+          }
+        }
+      }
+      return;
+    }
+
+    if (policy.guard4kTranscode === 'stop') {
+      const acct = accountOf(s.user?.id, owner);
+      if (await this.#isExempt(acct, policy)) return;
+      const live = this.active.get(s.sessionKey);
+      if (live) live.policyActed = true;
+      await this.#applyStopPolicy(s, policy.transcode4kMessage, '4K video transcode', policy, workId);
+    }
   }
 
   async #record(s: PlexSession, session: string, state: string, pos: number, owner: string | undefined, now: number, credits?: number): Promise<string | undefined> {
@@ -447,14 +581,24 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     return { ok: true };
   });
 
-  app.get('/api/settings/playback', async () => ({
-    concurrentLimit: (await getSetting<number>(db, 'playback.concurrentLimit')) ?? 2,
-  }));
-  app.put<{ Body: { concurrentLimit: number } }>('/api/settings/playback', {
-    schema: { body: { type: 'object', required: ['concurrentLimit'], additionalProperties: false, properties: { concurrentLimit: { type: 'integer', minimum: 0, maximum: 20 } } } },
-  }, async (req) => {
-    await setSetting(db, 'playback.concurrentLimit', req.body.concurrentLimit);
-    return { ok: true };
+  app.get('/api/settings/playback', async () => getPlaybackPolicy(db));
+  app.put<{ Body: Partial<PlaybackPolicy> }>('/api/settings/playback', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: {
+      concurrentLimit: { type: 'integer', minimum: 0, maximum: 20 },
+      enforceConcurrent: { type: 'boolean' },
+      autoStopPausedMinutes: { type: 'integer', minimum: 0, maximum: 1440 },
+      pausedMessage: { type: 'string', maxLength: 300 },
+      guard4kTranscode: { enum: ['off', 'alert', 'grab1080p', 'stop'] },
+      transcode4kMessage: { type: 'string', maxLength: 300 },
+      exemptUserIds: { type: 'array', maxItems: 200, items: { type: 'string', format: 'uuid' } },
+      dryRun: { type: 'boolean' },
+    } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change playback policies' });
+    const next = { ...(await getPlaybackPolicy(db)), ...req.body };
+    await setSetting(db, 'playback.policy', next);
+    await setSetting(db, 'playback.concurrentLimit', next.concurrentLimit);
+    return next;
   });
 
   /**
