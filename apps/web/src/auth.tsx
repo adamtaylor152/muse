@@ -1,6 +1,7 @@
 // Sign-in gate: first run creates the admin; afterwards local, Plex, Jellyfin or single sign-on.
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { api } from './api.ts';
+import { Logo } from './logo.tsx';
 
 export type Me = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null };
 type Status = { setup: boolean; user: Me | null; methods: { local: boolean; plex: boolean; jellyfin: boolean; oidc: boolean } };
@@ -86,7 +87,7 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
     if ('gone' in inv) {
       return (
         <div className="signin"><div className="signin-card">
-          <span className="wordmark">MUSE</span>
+          <span className="wordmark"><Logo height={30} label="Muse 360" /></span>
           <h1>Invite not valid</h1>
           <p className="muted">{inv.gone}</p>
           <a className="pill pill-glass pill-lg" href="#/">Go to sign in</a>
@@ -98,8 +99,8 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
   return (
     <div className="signin">
       <form className="signin-card" onSubmit={submit}>
-        <span className="wordmark">MUSE</span>
-        <h1>{setup ? 'Welcome to MUSE' : invite ? 'You’re invited' : 'Sign in'}</h1>
+        <span className="wordmark"><Logo height={30} label="Muse 360" /></span>
+        <h1>{setup ? 'Welcome to Muse 360' : invite ? 'You’re invited' : 'Sign in'}</h1>
         <p className="muted">{setup ? 'Create the owner account. You can invite your household and connect Plex afterwards.' : invite ? 'Pick a username and password, or continue with Plex if you have an account.' : 'Use your MUSE account, or the one you already use for Plex.'}</p>
         {!setup && !invite && methods.jellyfin && (
           <div className="chips" role="group" aria-label="Account type">
