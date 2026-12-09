@@ -1,6 +1,7 @@
 // Settings: every connection is set up once and shared by movies, TV and music.
+import { Link } from '@tanstack/react-router';
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { absolute, announce, api, useApi } from './api.ts';
+import { absolute, announce, api, bytes, useApi } from './api.ts';
 import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
@@ -788,7 +789,7 @@ function searchIndex(): Found[] {
     ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
-    ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr'),
+    ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr', 'Tautulli'),
     ...extra('account', 'Password', 'API key', 'Trakt', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
   ];
 }
@@ -803,24 +804,41 @@ const CHANNELS: Record<string, { label: string; fields: Field[] }> = {
   webhook: { label: 'Webhook', fields: [{ name: 'url', label: 'URL', type: 'url', required: true }] },
   apprise: { label: 'Apprise', fields: [{ name: 'serverUrl', label: 'Apprise server', type: 'url', required: true }, { name: 'urls', label: 'Notification URLs' }] },
 };
-const EVENT_LABEL: Record<string, string> = { grabbed: 'Download started', imported: 'Ready to watch', upgraded: 'Upgraded to better quality', failed: 'Download failed', 'request.created': 'New request', 'request.approved': 'Request approved', 'request.declined': 'Request declined', 'request.available': 'Request ready to watch', 'issue.created': 'Problem reported', 'issue.resolved': 'Problem fixed', health: 'Something needs attention' };
+const EVENT_LABEL: Record<string, string> = {
+  grabbed: 'Download started', imported: 'Ready to watch', upgraded: 'Upgraded to better quality', failed: 'Download failed',
+  'request.created': 'New request', 'request.approved': 'Request approved', 'request.declined': 'Request declined', 'request.available': 'Request ready on Plex',
+  'issue.created': 'Problem reported', 'issue.resolved': 'Problem fixed', health: 'Something needs attention',
+  'playback.started': 'Playback started', 'playback.transcode': 'Video transcoding alert', 'playback.concurrent': 'Too many concurrent streams', 'media.digest': 'Weekly “Recently added” digest',
+};
 
 function Notifications() {
   const { data, reload } = useApi<{ id: string; name: string; kind: string; eventTypes: string[] }[]>('/notifications');
+  const { data: playbackCfg, reload: reloadPlayback } = useApi<{ concurrentLimit: number }>('/settings/playback');
   const [kind, setKind] = useState<string>();
-  const [events, setEvents] = useState<string[]>(['imported', 'failed', 'request.created', 'health']);
+  const [events, setEvents] = useState<string[]>(['imported', 'failed', 'request.created', 'request.available', 'health']);
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
   return (
-    <Panel title="Notifications" lede="Tell people when something is ready, failed or needs a decision. Muse 360 sends a test message before saving.">
-      <ul className="rows">
-        {data?.map((c) => (
-          <li key={c.id} className="row">
-            <div className="row-main"><span className="row-title">{c.name}</span><small className="muted">{CHANNELS[c.kind]?.label ?? c.kind}: {c.eventTypes.map((e) => EVENT_LABEL[e] ?? e).join(', ')}</small></div>
-            <button className="pill pill-glass" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
-          </li>
-        ))}
-      </ul>
+    <Panel title="Notifications" lede="Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.">
+      {data && data.length > 0 && (
+        <ul className="rows">
+          {data.map((c) => (
+            <li key={c.id} className="row">
+              <div className="row-main"><span className="row-title">{c.name}</span><small className="muted">{CHANNELS[c.kind]?.label ?? c.kind}: {c.eventTypes.map((e) => EVENT_LABEL[e] ?? e).join(', ')}</small></div>
+              <button className="pill pill-glass" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
       <BrowserPush onDone={reload} />
+      {playbackCfg && (
+        <div className="inline-form">
+          <label className="select-label">
+            Concurrent streams alert limit (per person)
+            <input type="number" min={0} max={20} style={{ width: 76 }} defaultValue={playbackCfg.concurrentLimit}
+              onBlur={(e) => void api('/settings/playback', { method: 'PUT', json: { concurrentLimit: Math.max(0, Number(e.target.value) || 0) } }).then(() => { toast('Saved playback alert limit.'); reloadPlayback(); })} />
+          </label>
+        </div>
+      )}
       <div className="chips" role="group" aria-label="Add a channel">
         {Object.entries(CHANNELS).map(([id, c]) => <button key={id} aria-pressed={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
       </div>
@@ -1110,14 +1128,123 @@ function SignInSettings() {
 }
 
 // ---------- Clean-up and backup ----------
+type RetentionCfg = { keepDaysAfterWatched: number; graceDays: number; collectionName: string; pinToHome: boolean; rescueOnPlay: boolean; autoRecycle: boolean };
+type RetentionRow = { workId: string; title: string; year: number | null; kind: string; status: 'queued' | 'kept'; queuedAt: string; expiresAt: string; daysLeft: number; reason: string; bytes: number };
+
 function Cleanup() {
-  const { data, reload } = useApi<{ keepDaysAfterWatched: number }>('/settings/retention');
+  const { data, reload } = useApi<{ config: RetentionCfg; items: RetentionRow[] }>('/retention/queue', ['activity']);
+  const [syncing, setSyncing] = useState(false);
   if (!data) return null;
+  const c = data.config;
+  const queued = data.items.filter((i) => i.status === 'queued');
+  const kept = data.items.filter((i) => i.status === 'kept');
+  const reclaimBytes = queued.reduce((n, i) => n + i.bytes, 0);
+
+  const act = async (path: string, msg: string) => {
+    try {
+      await api(path, { method: 'POST' });
+      toast(msg);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+  const syncNow = async () => {
+    setSyncing(true);
+    try {
+      const r = await api<{ queued: number; recycled: number }>('/retention/sync', { method: 'POST' });
+      toast(`Synced ${c.collectionName}: ${r.queued} queued${r.recycled ? `, ${r.recycled} recycled` : ''}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   return (
     <>
-      <Panel title="Clean-up" lede="Suggest removing titles everyone has watched. Nothing is deleted without you confirming it in Needs attention.">
-        <Form initial={{ keepDaysAfterWatched: String(data.keepDaysAfterWatched || '') }} fields={[{ name: 'keepDaysAfterWatched', label: 'Suggest removal once everyone has watched, after', type: 'number', unit: 'days', zero: 'Off', hint: 'Leave empty to turn this off. Titles someone requested are kept until they watch them.' }]}
-          onSubmit={async (v) => { await api('/settings/retention', { method: 'PUT', json: { keepDaysAfterWatched: Number(v.keepDaysAfterWatched) || 0 } }); toast('Saved.'); reload(); }} />
+      <Panel title="Clean-up & Leaving Soon" lede="Queue watched titles into a Plex Collection for a grace period before recycling. Watching a title or clicking Keep rescues it automatically.">
+        <Form
+          key={JSON.stringify(c)}
+          submit="Save clean-up rules"
+          initial={{
+            keepDaysAfterWatched: String(c.keepDaysAfterWatched || ''),
+            graceDays: String(c.graceDays),
+            collectionName: c.collectionName,
+            pinToHome: c.pinToHome ? 'true' : '',
+            rescueOnPlay: c.rescueOnPlay ? 'true' : '',
+            autoRecycle: c.autoRecycle ? 'true' : '',
+          }}
+          fields={[
+            { name: 'keepDaysAfterWatched', label: 'Queue for removal once everyone has watched, after', type: 'number', unit: 'days', zero: 'Off', hint: 'Leave empty to turn clean-up off. Requested titles are kept until the requester watches them.' },
+            { name: 'graceDays', label: 'Grace period in Plex Collection', type: 'number', unit: 'days', zero: 'Skip', hint: 'Titles sit in the Plex collection this long before being recycled (0 skips the collection).' },
+            { name: 'collectionName', label: 'Plex collection name', placeholder: 'Leaving Soon' },
+            { name: 'pinToHome', label: 'Pin collection to Plex Home for everyone', type: 'checkbox' },
+            { name: 'rescueOnPlay', label: 'Rescue automatically when someone watches it', type: 'checkbox' },
+            { name: 'autoRecycle', label: 'Automatically move to .recycle when the grace period ends', type: 'checkbox' },
+          ]}
+          onSubmit={async (v) => {
+            await api('/settings/retention', {
+              method: 'PUT',
+              json: {
+                keepDaysAfterWatched: Number(v.keepDaysAfterWatched) || 0,
+                graceDays: Math.max(0, Number(v.graceDays) || 0),
+                collectionName: v.collectionName?.trim() || 'Leaving Soon',
+                pinToHome: v.pinToHome === 'true',
+                rescueOnPlay: v.rescueOnPlay === 'true',
+                autoRecycle: v.autoRecycle === 'true',
+              },
+            });
+            toast('Saved clean-up rules.');
+            reload();
+          }}
+        />
+        <div className="toolbar">
+          <button className="pill pill-brand" disabled={syncing} onClick={() => void syncNow()}>{syncing ? 'Syncing…' : `Sync “${c.collectionName}” on Plex now`}</button>
+        </div>
+        {reclaimBytes > 0 && (
+          <div className="retention-banner">
+            <span><strong>{queued.length} {queued.length === 1 ? 'title' : 'titles'}</strong> queued in <strong>{c.collectionName}</strong> — <strong>{bytes(reclaimBytes)}</strong> ready to reclaim.</span>
+          </div>
+        )}
+        {queued.length > 0 && (
+          <div>
+            <h3>Currently in {c.collectionName}</h3>
+            <ul className="rows">
+              {queued.map((it) => (
+                <li key={it.workId} className="row">
+                  <div className="row-main">
+                    <Link to="/work/$id" params={{ id: it.workId }} className="row-title">{it.title}{it.year ? ` (${it.year})` : ''}</Link>
+                    <small className="muted">
+                      {bytes(it.bytes)} · {it.reason} · <span className={it.daysLeft === 0 ? 's-problem' : 's-wanted'}>{it.daysLeft === 0 ? 'Grace period ended' : `Leaves in ${it.daysLeft} ${it.daysLeft === 1 ? 'day' : 'days'}`}</span>
+                    </small>
+                  </div>
+                  <div className="row-actions">
+                    <button className="pill pill-white" onClick={() => void act(`/retention/${it.workId}/keep`, `Kept ${it.title} out of ${c.collectionName}.`)}>Keep</button>
+                    <button className="pill pill-glass" onClick={() => confirm(`Move ${it.title} to the recycle folder now?`) && void act(`/retention/${it.workId}/recycle`, `Moved ${it.title} to .recycle.`)}>Recycle now</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {kept.length > 0 && (
+          <div>
+            <h3>Kept out of clean-up</h3>
+            <ul className="rows">
+              {kept.map((it) => (
+                <li key={it.workId} className="row">
+                  <div className="row-main">
+                    <Link to="/work/$id" params={{ id: it.workId }} className="row-title">{it.title}{it.year ? ` (${it.year})` : ''}</Link>
+                    <small className="muted">{bytes(it.bytes)} · Protected from {c.collectionName}</small>
+                  </div>
+                  <button className="pill pill-glass" onClick={() => void act(`/retention/${it.workId}/unkeep`, `${it.title} can enter clean-up again.`)}>Allow clean-up</button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </Panel>
       <Backup />
     </>

@@ -14,13 +14,17 @@ type Tone = 'success' | 'info' | 'warning' | 'failure';
 const TONE: Record<EventType, Tone> = {
   grabbed: 'info', imported: 'success', upgraded: 'success', failed: 'failure',
   'request.created': 'info', 'request.approved': 'success', 'request.declined': 'warning', 'request.available': 'success',
-  'issue.created': 'warning', 'issue.resolved': 'success', health: 'warning', test: 'info',
+  'issue.created': 'warning', 'issue.resolved': 'success', health: 'warning',
+  'playback.started': 'info', 'playback.transcode': 'warning', 'playback.concurrent': 'warning', 'media.digest': 'info',
+  test: 'info',
 };
 const COLOR: Record<Tone, number> = { success: 0x2ecc71, info: 0x3498db, warning: 0xf1c40f, failure: 0xe74c3c };
 const NTFY_TAG: Record<EventType, string> = {
   grabbed: 'arrow_down', imported: 'white_check_mark', upgraded: 'arrow_up', failed: 'x',
   'request.created': 'inbox_tray', 'request.approved': 'thumbsup', 'request.declined': 'thumbsdown', 'request.available': 'tada',
-  'issue.created': 'warning', 'issue.resolved': 'wrench', health: 'rotating_light', test: 'bell',
+  'issue.created': 'warning', 'issue.resolved': 'wrench', health: 'rotating_light',
+  'playback.started': 'arrow_forward', 'playback.transcode': 'zap', 'playback.concurrent': 'busts_in_silhouette', 'media.digest': 'newspaper',
+  test: 'bell',
 };
 
 export async function sendDiscord(c: Cfg<'discord'>, r: Rendered, e: NotifyEvent, f: FetchFn): Promise<void> {

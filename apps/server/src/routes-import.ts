@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fillMaskedSecrets, readLidarr, readRadarr, readSeerr, readSonarr, summarize, type ImportPlan, type PlanClient, type Row } from '@muse/importers';
+import { fillMaskedSecrets, readLidarr, readRadarr, readSeerr, readSonarr, readTautulli, summarize, type ImportPlan, type PlanClient, type Row, type TautulliPlan } from '@muse/importers';
 import type { Fetch } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases } from './library.ts';
+import { refreshPlays } from './plays.ts';
 
 /** Hook for turning imported quality profiles into Quality Targets (set by the quality module). */
 export const importHooks: { qualityProfiles?: (db: pg.Pool, plan: ImportPlan) => Promise<Map<number, string>> } = {};
@@ -175,14 +177,161 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
   return result;
 }
 
-type PreviewBody = { app: 'sonarr' | 'radarr' | 'lidarr' | 'seerr'; url?: string; apiKey?: string; configDir?: string; databaseUrl?: string };
+const TAUTULLI_TABLES = ['session_history', 'session_history_metadata', 'session_history_media_info', 'users'] as const;
+
+/** Reads Tautulli's SQLite database (tautulli.db) read-only into a normalized TautulliPlan. */
+export function readTautulliDb(dbPath: string): TautulliPlan {
+  const sqlite = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const have = new Set((sqlite.prepare(`select name from sqlite_master where type = 'table'`).all() as { name: string }[]).map((r) => r.name));
+    if (!have.has('session_history')) throw new Error('That SQLite file doesn’t look like a Tautulli database (no session_history table).');
+    const rows: Record<string, Row[]> = {};
+    for (const t of TAUTULLI_TABLES) if (have.has(t)) rows[t] = sqlite.prepare(`select * from "${t}"`).all() as Row[];
+    return readTautulli({ rows: rows as Parameters<typeof readTautulli>[0]['rows'] });
+  } finally {
+    sqlite.close();
+  }
+}
+
+async function resolveTautulliServer(db: pg.Pool, serverId?: string): Promise<string> {
+  if (serverId) {
+    const { rows: [s] } = await db.query<{ id: string }>(`select id from media_server where id = $1`, [serverId]);
+    if (s) return s.id;
+  }
+  const { rows: [s] } = await db.query<{ id: string }>(`select id from media_server where kind = 'plex' order by created_at limit 1`);
+  if (!s) throw new Error('Connect a Plex server first (Settings → Plex and Jellyfin) so imported plays belong to it.');
+  return s.id;
+}
+
+/** Applies a Tautulli history plan into play_event (source = 'tautulli'), deduplicating against existing live/Plex history. */
+export async function applyTautulli(db: pg.Pool, plan: TautulliPlan, serverId: string, userMap: Record<string, string> = {}): Promise<{ imported: number; skipped: number; matched: number }> {
+  const ownerId = (await getSetting<string>(db, 'plex.ownerId')) ?? undefined;
+  const mediaByKey = new Map(
+    (await db.query<{ key: string; work_id: string | null; unit_id: string | null }>(`select key, work_id, unit_id from media_item where server_id = $1`, [serverId]))
+      .rows.map((r) => [r.key, r]),
+  );
+  const worksByTitle = new Map<string, string>();
+  for (const w of (await db.query<{ id: string; kind: string; title: string; year: number | null }>(`select id, kind, title, year from work where kind in ('movie', 'series', 'album')`)).rows) {
+    worksByTitle.set(`${w.kind}:${w.title.toLowerCase()}:${w.year ?? ''}`, w.id);
+    worksByTitle.set(`${w.kind}:${w.title.toLowerCase()}:`, w.id);
+  }
+  const aliasCache = new Map<string, string | undefined>();
+  const resolveWork = async (p: TautulliPlan['plays'][number]): Promise<{ workId: string | null; unitId: string | null }> => {
+    const byKey = mediaByKey.get(p.ratingKey);
+    if (byKey?.work_id) return { workId: byKey.work_id, unitId: byKey.unit_id };
+    for (const a of p.aliases) {
+      const k = `${a.provider}:${a.namespace}:${a.value}`;
+      if (!aliasCache.has(k)) aliasCache.set(k, await workForAliases(db, [a]));
+      const wid = aliasCache.get(k);
+      if (wid) return { workId: wid, unitId: null };
+    }
+    const kind = p.mediaType === 'movie' ? 'movie' : p.mediaType === 'episode' ? 'series' : 'album';
+    const lookupTitle = p.mediaType === 'episode' ? (p.showTitle ?? p.title) : p.mediaType === 'track' ? (p.albumTitle ?? p.title) : p.title;
+    const byTitle = worksByTitle.get(`${kind}:${lookupTitle.toLowerCase()}:${p.year ?? ''}`) ?? worksByTitle.get(`${kind}:${lookupTitle.toLowerCase()}:`);
+    return { workId: byTitle ?? null, unitId: null };
+  };
+
+  let imported = 0, skipped = 0, matched = 0;
+  for (let i = 0; i < plan.plays.length; i += 400) {
+    const slice = plan.plays.slice(i, i + 400);
+    const rows = [];
+    for (const p of slice) {
+      const { workId, unitId } = await resolveWork(p);
+      if (workId) matched++;
+      const mapped = userMap[p.accountId] || (p.accountId === '1' && ownerId ? ownerId : p.accountId);
+      rows.push({
+        session: `tautulli:${p.id}`,
+        item: p.ratingKey,
+        account: mapped,
+        name: p.accountName,
+        thumb: p.accountThumb ?? null,
+        type: p.mediaType,
+        title: p.title,
+        show: p.showTitle ?? null,
+        album: p.albumTitle ?? null,
+        season: p.season ?? null,
+        episode: p.episode ?? null,
+        workId,
+        unitId,
+        pos: p.positionMs,
+        dur: p.durationMs ?? null,
+        watched: p.watchedMs,
+        decision: p.decision ?? null,
+        player: p.player,
+        stream: p.stream,
+        at: p.startedAt,
+      });
+    }
+    const r = await db.query(
+      `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode,
+         work_id, unit_id, state, position_ms, duration_ms, watched_ms, decision, player, stream, source, at)
+       select $1, x.session, x.item, x.account, x.name, x.thumb, x.type, x.title, x.show, x.album, x.season, x.episode,
+         x."workId", x."unitId", 'stopped', x.pos, x.dur, x.watched, x.decision, x.player, x.stream, 'tautulli', to_timestamp(x.at)
+       from jsonb_to_recordset($2::jsonb) as x(session text, item text, account text, name text, thumb text, type text, title text, show text, album text, season int, episode int,
+         "workId" uuid, "unitId" uuid, pos int, dur int, watched int, decision text, player jsonb, stream jsonb, at bigint)
+       where not exists (
+         select 1 from play_event e where e.server_id = $1 and e.source in ('live', 'plex_history')
+           and e.account = x.account and e.item_key = x.item and abs(extract(epoch from e.at) - x.at) < 300
+       )
+       on conflict (server_id, session) where source = 'tautulli' do nothing`,
+      [serverId, JSON.stringify(rows)],
+    );
+    const ins = r.rowCount ?? 0;
+    imported += ins;
+    skipped += slice.length - ins;
+  }
+  await refreshPlays(db);
+  return { imported, skipped, matched };
+}
+
+type PreviewBody = { app: 'sonarr' | 'radarr' | 'lidarr' | 'seerr' | 'tautulli'; url?: string; apiKey?: string; configDir?: string; databaseUrl?: string; dbPath?: string; serverId?: string };
+
+async function buildTautulliPreview(db: pg.Pool, plan: TautulliPlan, serverId: string) {
+  const id = randomUUID();
+  await setSetting(db, `import-tautulli:${id}`, { plan, serverId });
+  const knownPlexIds = new Set((await db.query<{ plex_id: string }>(`select plex_id from app_user where plex_id is not null`)).rows.map((r) => r.plex_id));
+  const ownerId = await getSetting<string>(db, 'plex.ownerId');
+  if (ownerId) knownPlexIds.add('1');
+  const existingKeys = new Set(
+    (await db.query<{ key: string }>(`select key from media_item where server_id = $1 and work_id is not null`, [serverId])).rows.map((r) => r.key),
+  );
+  const existingSessions = new Set(
+    (await db.query<{ session: string }>(`select session from play_event where server_id = $1 and source = 'tautulli'`, [serverId])).rows.map((r) => r.session),
+  );
+  const matched = plan.plays.filter((p) => existingKeys.has(p.ratingKey) || p.aliases.length > 0).length;
+  const duplicates = plan.plays.filter((p) => existingSessions.has(`tautulli:${p.id}`)).length;
+  const unmatchedUsers = plan.users.filter((u) => !knownPlexIds.has(u.userId));
+  return {
+    id,
+    app: 'tautulli' as const,
+    serverId,
+    counts: plan.counts,
+    span: plan.span,
+    existing: duplicates,
+    matchedPct: plan.plays.length ? Math.round((matched / plan.plays.length) * 100) : 0,
+    unmatchedUsers,
+    maskedSecrets: 0,
+    unsupported: [] as string[],
+    warnings: plan.warnings,
+  };
+}
 
 export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { db: pg.Pool; fetch?: Fetch }) {
   /** Dry run: reads the old app and shows what would happen, without changing anything. */
   app.post<{ Body: PreviewBody }>('/api/import/preview', {
-    schema: { body: { type: 'object', required: ['app'], additionalProperties: false, properties: { app: { enum: ['sonarr', 'radarr', 'lidarr', 'seerr'] }, url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string' }, configDir: { type: 'string' }, databaseUrl: { type: 'string' } } } },
+    schema: { body: { type: 'object', required: ['app'], additionalProperties: false, properties: { app: { enum: ['sonarr', 'radarr', 'lidarr', 'seerr', 'tautulli'] }, url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string' }, configDir: { type: 'string' }, databaseUrl: { type: 'string' }, dbPath: { type: 'string' }, serverId: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
     const b = req.body;
+    if (b.app === 'tautulli') {
+      if (!b.dbPath) return reply.code(400).send({ error: 'Give the path to tautulli.db (or upload a copy)' });
+      try {
+        const serverId = await resolveTautulliServer(db, b.serverId);
+        const plan = readTautulliDb(b.dbPath);
+        return await buildTautulliPreview(db, plan, serverId);
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+      }
+    }
     let plan: ImportPlan;
     try {
       plan = await readSource(b, fetchImpl);
@@ -196,6 +345,25 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
     const existing = await countKnown(db, plan);
     const summary = summarize(plan);
     return { id, ...summary, existing, unsupported: [...plan.indexers, ...plan.downloadClients].filter((p) => !IMPL[p.implementation]).map((p) => `${p.name} (${p.implementation})`) };
+  });
+
+  /** Upload a tautulli.db SQLite file directly from the browser for dry-run preview. */
+  app.post<{ Querystring: { serverId?: string } }>('/api/import/tautulli/upload', async (req, reply) => {
+    const body = req.body as Buffer;
+    if (!Buffer.isBuffer(body) || body.subarray(0, 15).toString() !== 'SQLite format 3') {
+      return reply.code(400).send({ error: 'That doesn’t look like a SQLite database file (tautulli.db).' });
+    }
+    const tmp = join(tmpdir(), `muse-tautulli-${randomUUID()}.db`);
+    try {
+      const serverId = await resolveTautulliServer(db, req.query.serverId);
+      await writeFile(tmp, body);
+      const plan = readTautulliDb(tmp);
+      return await buildTautulliPreview(db, plan, serverId);
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    } finally {
+      await rm(tmp, { force: true });
+    }
   });
 
   /** Fills secrets the API masked, from rows of the old app's database (Indexers / DownloadClients tables). */
@@ -213,8 +381,13 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
     return summarize(filled);
   });
 
-  app.post<{ Params: { id: string }; Body: { keepSyncing?: boolean } | undefined }>('/api/import/:id/apply', async (req, reply) => {
-    if (!(await getSetting(db, `import:${req.params.id}`))) return reply.code(404).send({ error: 'That preview has expired. Run it again.' });
+  app.post<{ Params: { id: string }; Body: { keepSyncing?: boolean; userMap?: Record<string, string> } | undefined }>('/api/import/:id/apply', async (req, reply) => {
+    const isTautulli = Boolean(await getSetting(db, `import-tautulli:${req.params.id}`));
+    if (!isTautulli && !(await getSetting(db, `import:${req.params.id}`))) return reply.code(404).send({ error: 'That preview has expired. Run it again.' });
+    if (isTautulli) {
+      await enqueue(db, 'apply-import', { id: req.params.id, kind: 'tautulli', userMap: req.body?.userMap ?? {} }, { dedupeKey: `apply-import:${req.params.id}` });
+      return reply.code(202).send({ queued: true });
+    }
     const src = await getSetting<PreviewBody>(db, `import-src:${req.params.id}`);
     if (req.body?.keepSyncing && src) {
       const list = (await getSetting<SyncSource[]>(db, 'import.sync')) ?? [];
@@ -241,6 +414,7 @@ async function countKnown(db: pg.Pool, plan: ImportPlan) {
 type SyncSource = PreviewBody & { id: string; lastSyncAt: string | null; lastError: string | null };
 
 async function readSource(b: PreviewBody, fetchImpl?: Fetch): Promise<ImportPlan> {
+  if (b.app === 'tautulli') throw new Error('Tautulli history is imported once rather than synced');
   if (b.app === 'seerr') {
     if (!b.configDir) throw new Error('Give the folder that holds Seerr’s settings.json');
     return readSeerrConfig(b.configDir, b.databaseUrl);
@@ -267,7 +441,20 @@ export async function syncImportSources(db: pg.Pool, fetchImpl?: Fetch) {
   await setSetting(db, 'import.sync', list);
 }
 
-export async function runImportJob(db: pg.Pool, id: string) {
+export async function runImportJob(db: pg.Pool, id: string, opts: { kind?: string; userMap?: Record<string, string> } = {}) {
+  if (opts.kind === 'tautulli') {
+    const saved = await getSetting<{ plan: TautulliPlan; serverId: string }>(db, `import-tautulli:${id}`);
+    if (!saved) return;
+    const started = Date.now();
+    const r = await applyTautulli(db, saved.plan, saved.serverId, opts.userMap);
+    await db.query(`delete from setting where key = $1`, [`import-tautulli:${id}`]);
+    await logActivity(db, {
+      kind: 'plays-imported',
+      message: `Imported ${r.imported.toLocaleString()} plays from Tautulli${r.skipped ? ` (${r.skipped} duplicates skipped)` : ''} (${Math.round((Date.now() - started) / 1000)}s)`,
+      data: r,
+    });
+    return;
+  }
   const plan = await getSetting<ImportPlan>(db, `import:${id}`);
   if (!plan) return;
   const started = Date.now();

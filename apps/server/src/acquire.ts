@@ -374,7 +374,8 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
 }
 
 /** Set by the notifications module. */
-export const notifyHook: { send?: (db: pg.Pool, e: { type: string; workId?: string; quality?: string; message?: string; userId?: string }) => Promise<void> } = {};
+export type NotifyPayload = { type: string; workId?: string; quality?: string; message?: string; userId?: string; user?: string; title?: string; episode?: string; url?: string };
+export const notifyHook: { send?: (db: pg.Pool, e: NotifyPayload) => Promise<void> } = {};
 
 // ---------- Queue ----------
 let lastQueue: (QueueItem & { grabId: string; workId: string; title: string; client: string })[] = [];
@@ -722,7 +723,17 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}`, data: { files: imported } });
   await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
   await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
-  await db.query(`update request set status = 'available' where work_id = $1 and status = 'approved'`, [w.id]);
+  // If a media server is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
+  const hasServer = (await db.query(`select 1 from media_server limit 1`)).rowCount! > 0;
+  if (hasServer) {
+    await db.query(`update request set status = 'imported' where work_id = $1 and status = 'approved'`, [w.id]);
+  } else {
+    const { rows: reqs } = await db.query<{ user_id: string | null }>(
+      `update request set status = 'available' where work_id = $1 and status = 'approved' returning user_id`,
+      [w.id],
+    );
+    for (const r of reqs) await notifyHook.send?.(db, { type: 'request.available', workId: w.id, userId: r.user_id ?? undefined, quality: qualityLabel(releaseFacts) });
+  }
 }
 
 /**
