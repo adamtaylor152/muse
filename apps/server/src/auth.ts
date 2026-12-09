@@ -75,15 +75,22 @@ async function linkByEmail(db: Q, p: { id: number; email?: string; thumb?: strin
 }
 
 /** Uses an invite once: locks it, creates the account with `create`, marks it used. Undefined if the invite is expired or used. */
-async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { email: string | null; roles: string[] }) => Promise<string>) {
+async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { email: string | null; roles: string[]; accessDays: number | null; note: string | null }) => Promise<string>) {
   const c = await db.connect();
   try {
     await c.query('begin');
-    const { rows: [inv] } = await c.query<{ id: string; email: string | null; roles: string[] }>(
-      `select id, email, roles from invite where token_hash = $1 and used_at is null and expires_at > now() for update`, [hashToken(token)]);
+    const { rows: [inv] } = await c.query<{ id: string; email: string | null; roles: string[]; accessDays: number | null; note: string | null }>(
+      `select id, email, roles, access_days as "accessDays", note from invite where token_hash = $1 and used_at is null and expires_at > now() for update`, [hashToken(token)]);
     if (!inv) { await c.query('rollback'); return undefined; }
     const id = await create(c, inv);
     await c.query(`update invite set used_at = now(), used_by = $2 where id = $1`, [inv.id, id]);
+    if (inv.accessDays && inv.accessDays > 0) {
+      await c.query(
+        `insert into plex_share_expiry (user_id, expires_at, note) values ($1, now() + make_interval(days => $2), $3)
+         on conflict (user_id) do update set expires_at = excluded.expires_at, note = excluded.note, revoked_at = null`,
+        [id, inv.accessDays, inv.note ?? `${inv.accessDays}-day guest access`],
+      );
+    }
     await c.query('commit');
     return id;
   } catch (e) {
@@ -245,12 +252,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
   // ---------- Invites ----------
   const adminOnly = (req: FastifyRequest, reply: FastifyReply) => (can(req.user, 'admin') ? undefined : reply.code(403).send({ error: 'Only an admin can change this' }));
   app.get('/api/invites', async (req, reply) => adminOnly(req, reply) ?? (await db.query(
-    `select i.id, i.email, i.note, i.roles, i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
+    `select i.id, i.email, i.note, i.roles, i.plex_libraries as "plexLibraries", i.access_days as "accessDays", i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
        from invite i left join app_user u on u.id = i.used_by order by i.created_at desc`,
   )).rows);
-  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; send?: boolean; baseUrl?: string; plexLibraries?: string[] } }>('/api/invites', {
+  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; accessDays?: number; send?: boolean; baseUrl?: string; plexLibraries?: string[] } }>('/api/invites', {
     schema: { body: { type: 'object', additionalProperties: false, properties: {
       email: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 200 }, roles: { type: 'array', items: { type: 'string' } }, days: { type: 'integer', minimum: 1, maximum: 90 },
+      accessDays: { type: 'integer', minimum: 1, maximum: 365 },
       send: { type: 'boolean' }, baseUrl: { type: 'string', maxLength: 500, pattern: '^https?://' },
       plexLibraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 20 } },
     } } },
@@ -263,8 +271,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     if (plexLibraries.length && !req.body.email) return reply.code(400).send({ error: 'Add their email address: Plex sends its invite there.' });
     const token = randomBytes(24).toString('base64url');
     const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
-      `insert into invite (token_hash, email, note, roles, created_by, expires_at) values ($1, $2, $3, $4, $5, now() + make_interval(days => $6)) returning id, expires_at as "expiresAt"`,
-      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], req.user?.id ?? null, req.body.days ?? 7],
+      `insert into invite (token_hash, email, note, roles, plex_libraries, access_days, created_by, expires_at) values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(days => $8)) returning id, expires_at as "expiresAt"`,
+      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, req.body.accessDays ?? null, req.user?.id ?? null, req.body.days ?? 7],
     );
     // Plex access with the invite: plex.tv emails them its own invite to the server, for these libraries.
     if (plexLibraries.length) {

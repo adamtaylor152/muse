@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
+import { canDo, useMe } from './auth.tsx';
 import { Face } from './history.tsx';
 
 type Totals = { plays: number; watchedMs: number; people: number; titles: number; movieMs: number; episodeMs: number; musicMs?: number; trackPlays?: number };
@@ -359,6 +360,8 @@ export function StatsPage() {
             <Trend label="Library size over time" points={growthSeries(s.library.growth)} format={bytes} color={C.aqua} />
           </Card>
 
+          <PlexBandwidthCard />
+
           {s.disk && (
             <Card title="Disk space by when it was last watched" wide>
               {(() => {
@@ -410,6 +413,35 @@ export function StatsPage() {
       )}
       {rewind && me?.account && <Rewind account={me.account} onClose={() => setRewind(false)} />}
     </div>
+  );
+}
+
+/** Plex LAN vs WAN bandwidth breakdown from /api/stats/bandwidth (admin only). */
+function PlexBandwidthCard() {
+  const admin = canDo(useMe(), 'admin');
+  const [spanKey, setSpanKey] = useState<4 | 3 | 2>(4);
+  const { data } = useApi<{ totalLan: number; totalWan: number; series: { at: number; lanBytes: number; wanBytes: number }[] }>(
+    admin ? `/stats/bandwidth?timespan=${spanKey}` : null,
+  );
+  if (!admin || !data || (data.totalLan === 0 && data.totalWan === 0)) return null;
+  const total = data.totalLan + data.totalWan;
+  return (
+    <Card title="Plex bandwidth (LAN vs WAN)" lede={`${bytes(total)} transferred`}>
+      <div className="chips" role="group" aria-label="Bandwidth span">
+        {([[4, '24 hours'], [3, '7 days'], [2, '30 days']] as const).map(([k, l]) => (
+          <button key={k} aria-pressed={spanKey === k} onClick={() => setSpanKey(k)}>{l}</button>
+        ))}
+      </div>
+      <Split parts={[{ label: 'Local (LAN)', value: data.totalLan, color: C.aqua }, { label: 'Remote (WAN)', value: data.totalWan, color: C.blue }]} format={bytes} />
+      {data.series.length > 1 && (
+        <Trend
+          label="Plex bandwidth over time"
+          points={data.series.map((p) => ({ x: new Date(p.at * 1000).toISOString().slice(0, 10), y: p.lanBytes + p.wanBytes }))}
+          format={bytes}
+          color={C.blue}
+        />
+      )}
+    </Card>
   );
 }
 
