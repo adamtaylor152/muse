@@ -5,7 +5,7 @@ import { ago, api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { Face } from './history.tsx';
 
-type Totals = { plays: number; watchedMs: number; people: number; titles: number; movieMs: number; episodeMs: number };
+type Totals = { plays: number; watchedMs: number; people: number; titles: number; movieMs: number; episodeMs: number; musicMs?: number; trackPlays?: number };
 type Face_ = { name: string; avatar: string | null };
 type Stats = {
   range: { from: string; to: string; tz: string };
@@ -28,6 +28,10 @@ type Stats = {
   taste: { a: string; aAvatar: string | null; b: string; bAvatar: string | null; shared: number; score: number }[];
   profile: { name: string; avatar: string | null; joined: string | null; firstAt: string; lastAt: string; plays: number; watchedMs: number } | null;
   hidden: boolean;
+  music?: {
+    topAlbums: { album: string; artist: string | null; workId: string | null; plays: number; watchedMs: number }[];
+    topArtists: { artist: string; plays: number; watchedMs: number }[];
+  };
   unwatchedRequests: { total: number; items: { workId: string; title: string; username: string; requestedAt: string }[] };
 };
 type Clean = { workId: string; kind: string; title: string; bytes: number; addedAt?: string; lastAt?: string };
@@ -197,8 +201,8 @@ function Bars({ rows }: { rows: { key: string; label: ReactNode; value: number; 
   );
 }
 
-function Card({ title, wide, children }: { title: string; wide?: boolean; children: ReactNode }) {
-  return <section className={`stat-card${wide ? ' wide' : ''}`}><h2>{title}</h2>{children}</section>;
+function Card({ title, lede, wide, children }: { title: string; lede?: string; wide?: boolean; children: ReactNode }) {
+  return <section className={`stat-card${wide ? ' wide' : ''}`}><h2>{title}</h2>{lede && <p className="muted">{lede}</p>}{children}</section>;
 }
 
 function Poster({ t, rank }: { t: Stats['titles'][number]; rank: number }) {
@@ -298,13 +302,46 @@ export function StatsPage() {
             </Card>
           )}
 
-          <Card title="Movies and TV">
-            <Split parts={[{ label: 'Movies', value: s.totals.movieMs, color: C.blue }, { label: 'TV', value: s.totals.episodeMs, color: C.orange }]} format={(v) => `${fmtHours(v)} hr`} />
+          <Card title={s.totals.musicMs ? 'Movies, TV and music' : 'Movies and TV'}>
+            <Split parts={[
+              { label: 'Movies', value: s.totals.movieMs, color: C.blue },
+              { label: 'TV', value: s.totals.episodeMs, color: C.orange },
+              ...(s.totals.musicMs ? [{ label: 'Music', value: s.totals.musicMs, color: C.aqua }] : []),
+            ]} format={(v) => `${fmtHours(v)} hr`} />
             <div className="facts-row">
               {s.binge && <p><strong>Biggest binge</strong><br />{s.binge.name} watched {s.binge.episodes} episodes of {s.binge.show} on {dayLabel(s.binge.day, { weekday: 'long', month: 'short', day: 'numeric' })}.</p>}
               {s.firstWatch.seconds !== null && <p><strong>Download to first watch</strong><br />Usually {span(s.firstWatch.seconds)}, over {s.firstWatch.titles} titles.</p>}
             </div>
           </Card>
+
+          {s.music && (s.music.topAlbums.length > 0 || s.music.topArtists.length > 0) && (
+            <Card title="Music & Plexamp" lede={`${fmtHours(s.totals.musicMs ?? 0)} hr across ${(s.totals.trackPlays ?? 0).toLocaleString()} track plays`} wide>
+              <div className="music-stats-grid">
+                {s.music.topAlbums.length > 0 && (
+                  <div>
+                    <h3>Top albums</h3>
+                    <Bars rows={s.music.topAlbums.map((a) => ({
+                      key: `${a.artist ?? ''}:${a.album}`,
+                      label: a.workId ? <Link to="/work/$id" params={{ id: a.workId }}>{a.album}{a.artist ? ` · ${a.artist}` : ''}</Link> : <>{a.album}{a.artist ? ` · ${a.artist}` : ''}</>,
+                      value: a.plays,
+                      text: `${a.plays} ${a.plays === 1 ? 'play' : 'plays'}`,
+                    }))} />
+                  </div>
+                )}
+                {s.music.topArtists.length > 0 && (
+                  <div>
+                    <h3>Top artists</h3>
+                    <Bars rows={s.music.topArtists.map((a) => ({
+                      key: a.artist,
+                      label: a.artist,
+                      value: a.watchedMs,
+                      text: `${fmtHours(a.watchedMs)} hr`,
+                    }))} />
+                  </div>
+                )}
+              </div>
+            </Card>
+          )}
 
           <Card title="Playback">
             <Split parts={s.decisions.map((d) => ({ label: DECISION[d.decision]?.[0] ?? d.decision, value: d.plays, color: DECISION[d.decision]?.[1] ?? '#8e8e93' }))} format={(v) => `${v} ${v === 1 ? 'play' : 'plays'}`} />

@@ -285,6 +285,8 @@ export interface PlexItem {
   aliases: Alias[];
   parentRatingKey?: string;
   grandparentRatingKey?: string;
+  parentTitle?: string;
+  grandparentTitle?: string;
   index?: number;
   parentIndex?: number;
   addedAt?: number;
@@ -299,6 +301,13 @@ export interface PlexItem {
   files: string[];
 }
 
+export interface PlexCollection {
+  ratingKey: string;
+  title: string;
+  subtype?: string;
+  childCount: number;
+}
+
 export interface PlexSection {
   key: string;
   title: string;
@@ -307,6 +316,28 @@ export interface PlexSection {
   locations: string[];
   /** Unix seconds; changes whenever Plex adds, removes or updates something in the section. */
   updatedAt?: number;
+}
+
+export interface PlexStreamInfo {
+  /** Plex's Session.id (UUID) used by /status/sessions/terminate. */
+  sessionId?: string;
+  /** Bandwidth in kbps, as reported by Plex. */
+  bandwidth?: number;
+  location?: 'lan' | 'wan';
+  relayed?: boolean;
+  videoDecision?: string;
+  audioDecision?: string;
+  subtitleDecision?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  videoResolution?: string;
+  audioChannels?: number;
+  transcodeVideoCodec?: string;
+  transcodeAudioCodec?: string;
+  transcodeResolution?: string;
+  transcodeHw?: boolean;
+  container?: string;
+  ip?: string;
 }
 
 export interface PlexSession {
@@ -318,6 +349,7 @@ export interface PlexSession {
   type: string;
   title: string;
   showTitle?: string;
+  albumTitle?: string;
   season?: number;
   episode?: number;
   aliases: Alias[];
@@ -328,6 +360,7 @@ export interface PlexSession {
   /** How the stream reaches the player. */
   decision: 'direct play' | 'direct stream' | 'transcode';
   player: { title?: string; product?: string; platform?: string; address?: string; local?: boolean };
+  stream?: PlexStreamInfo;
 }
 
 /** One finished view in Plex's own history (no length, pauses or player). */
@@ -337,6 +370,7 @@ export interface PlexHistoryEntry {
   type: string;
   title: string;
   showTitle?: string;
+  albumTitle?: string;
   season?: number;
   episode?: number;
   accountId: string;
@@ -366,8 +400,10 @@ export function toPlexItem(m: Record<string, any>): PlexItem {
     year: m.year,
     guid: m.guid,
     aliases: parseGuids(m),
-    parentRatingKey: m.parentRatingKey,
-    grandparentRatingKey: m.grandparentRatingKey,
+    parentRatingKey: m.parentRatingKey !== undefined ? String(m.parentRatingKey) : undefined,
+    grandparentRatingKey: m.grandparentRatingKey !== undefined ? String(m.grandparentRatingKey) : undefined,
+    parentTitle: m.parentTitle,
+    grandparentTitle: m.grandparentTitle,
     index: m.index,
     parentIndex: m.parentIndex,
     addedAt: m.addedAt,
@@ -466,27 +502,70 @@ export class PlexServer {
 
   async sessions(): Promise<PlexSession[]> {
     const mc = await this.#get('/status/sessions');
-    return ((mc.Metadata ?? []) as Record<string, any>[]).map((m) => ({
-      sessionKey: String(m.sessionKey ?? m.Session?.id ?? m.ratingKey),
-      ...(m.Session?.id ? { sessionId: String(m.Session.id) } : {}),
-      ratingKey: String(m.ratingKey),
-      type: m.type,
-      title: m.title,
-      showTitle: m.grandparentTitle,
-      season: m.parentIndex,
-      episode: m.index,
-      aliases: parseGuids(m),
-      user: m.User ? { id: String(m.User.id), title: m.User.title, ...(m.User.thumb ? { thumb: m.User.thumb } : {}) } : undefined,
-      state: m.Player?.state,
-      viewOffset: m.viewOffset,
-      duration: m.duration,
-      decision: streamDecision(m.TranscodeSession),
-      player: { title: m.Player?.title, product: m.Player?.product, platform: m.Player?.platform, address: m.Player?.address, local: m.Player?.local === undefined ? undefined : Boolean(m.Player.local) },
-    }));
+    return ((mc.Metadata ?? []) as Record<string, any>[]).map((m) => {
+      const media = (m.Media ?? [])[0] as Record<string, any> | undefined;
+      const part = (media?.Part ?? [])[0] as Record<string, any> | undefined;
+      const streams = (part?.Stream ?? []) as Record<string, any>[];
+      const vStream = streams.find((x) => x.streamType === 1);
+      const aStream = streams.find((x) => x.streamType === 2 && x.selected) ?? streams.find((x) => x.streamType === 2);
+      const sStream = streams.find((x) => x.streamType === 3 && x.selected);
+      const t = m.TranscodeSession as Record<string, any> | undefined;
+      const sessionId = m.Session?.id ? String(m.Session.id) : undefined;
+      const loc = m.Session?.location === 'lan' || m.Session?.location === 'wan' ? m.Session.location : (m.Player?.local === true ? 'lan' : m.Player?.local === false ? 'wan' : undefined);
+      const stream: PlexStreamInfo = {
+        ...(sessionId ? { sessionId } : {}),
+        ...(typeof m.Session?.bandwidth === 'number' ? { bandwidth: m.Session.bandwidth } : {}),
+        ...(loc ? { location: loc } : {}),
+        ...(m.Player?.relayed !== undefined ? { relayed: Boolean(m.Player.relayed) } : {}),
+        ...(t?.videoDecision || vStream?.decision ? { videoDecision: t?.videoDecision ?? vStream?.decision } : {}),
+        ...(t?.audioDecision || aStream?.decision ? { audioDecision: t?.audioDecision ?? aStream?.decision } : {}),
+        ...(sStream?.decision ? { subtitleDecision: sStream.decision } : {}),
+        ...(media?.videoCodec || vStream?.codec ? { videoCodec: String(media?.videoCodec ?? vStream?.codec) } : {}),
+        ...(media?.audioCodec || aStream?.codec ? { audioCodec: String(media?.audioCodec ?? aStream?.codec) } : {}),
+        ...(media?.videoResolution ? { videoResolution: String(media.videoResolution) } : {}),
+        ...(media?.audioChannels ? { audioChannels: Number(media.audioChannels) } : {}),
+        ...(t?.videoCodec ? { transcodeVideoCodec: String(t.videoCodec) } : {}),
+        ...(t?.audioCodec ? { transcodeAudioCodec: String(t.audioCodec) } : {}),
+        ...(t?.height ? { transcodeResolution: `${t.height}p` } : {}),
+        ...(t ? { transcodeHw: Boolean(t.transcodeHwFullPipeline || t.transcodeHwDecoding || t.transcodeHwEncoding) } : {}),
+        ...(media?.container ? { container: String(media.container) } : {}),
+        ...(m.Player?.address ? { ip: String(m.Player.address) } : {}),
+      };
+      return {
+        sessionKey: String(m.sessionKey ?? m.Session?.id ?? m.ratingKey),
+        ...(sessionId ? { sessionId } : {}),
+        ratingKey: String(m.ratingKey),
+        type: m.type,
+        title: m.title,
+        showTitle: m.grandparentTitle,
+        ...(m.type === 'track' && m.parentTitle ? { albumTitle: m.parentTitle } : {}),
+        season: m.parentIndex,
+        episode: m.index,
+        aliases: parseGuids(m),
+        user: m.User ? { id: String(m.User.id), title: m.User.title, ...(m.User.thumb ? { thumb: m.User.thumb } : {}) } : undefined,
+        state: m.Player?.state,
+        viewOffset: m.viewOffset,
+        duration: m.duration,
+        decision: streamDecision(t),
+        player: { title: m.Player?.title, product: m.Player?.product, platform: m.Player?.platform, address: m.Player?.address, local: m.Player?.local === undefined ? undefined : Boolean(m.Player.local) },
+        stream,
+      };
+    });
   }
 
   // --- Collections (shapes as python-plexapi uses them) ---
   #uri = (machineId: string, keys: string[]) => `server://${machineId}/com.plexapp.plugins.library/library/metadata/${keys.join(',')}`;
+
+  /** Collections in a library section. */
+  async collections(sectionKey: string): Promise<PlexCollection[]> {
+    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/collections`);
+    return ((mc.Metadata ?? []) as Record<string, any>[]).map((c) => ({
+      ratingKey: String(c.ratingKey),
+      title: String(c.title ?? ''),
+      subtype: c.subtype,
+      childCount: Number(c.childCount ?? 0),
+    }));
+  }
 
   /** A new (non-smart) collection in a library, with these items in it; returns its rating key. */
   async createCollection(o: { machineId: string; sectionKey: string; type: 'movie' | 'show'; title: string; keys: string[] }): Promise<string> {
@@ -557,7 +636,7 @@ export class PlexServer {
       for (const m of rows) {
         yield {
           historyKey: String(m.historyKey ?? `${m.ratingKey}:${m.viewedAt}:${m.accountID}`), ratingKey: String(m.ratingKey), type: m.type, title: m.title,
-          showTitle: m.grandparentTitle, season: m.parentIndex, episode: m.index, accountId: String(m.accountID), viewedAt: Number(m.viewedAt),
+          showTitle: m.grandparentTitle, ...(m.type === 'track' && m.parentTitle ? { albumTitle: m.parentTitle } : {}), season: m.parentIndex, episode: m.index, accountId: String(m.accountID), viewedAt: Number(m.viewedAt),
         };
       }
       if (rows.length < size) return;

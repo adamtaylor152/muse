@@ -7,6 +7,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
+import { notifyHook } from './acquire.ts';
 import { accountToken, plexClientId, setAccountToken } from './identity.ts';
 import { SECRET_KEYS, sealFields } from './secrets.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
@@ -81,11 +82,12 @@ export function suggestMappings(roots: string[], locations: string[], maps: Fold
 /** Media servers name TMDB TV IDs under "series"; MUSE keeps them under "tv" like the TMDB API does. */
 export const normalizeAliases = (aliases: MsAlias[]): Alias[] =>
   aliases
-    .filter((a) => ['tmdb', 'tvdb', 'imdb'].includes(a.provider) && !('season' in a))
+    .filter((a) => ['tmdb', 'tvdb', 'imdb', 'musicbrainz'].includes(a.provider) && !('season' in a))
     .map((a) => ({ provider: a.provider, namespace: a.provider === 'tmdb' && a.namespace === 'series' ? 'tv' : a.namespace, value: String(a.value) }));
 
 type SyncItem = {
-  key: string; section: string; type: 'movie' | 'show' | 'episode'; parentKey?: string; title: string; year?: number; season?: number; episode?: number;
+  key: string; section: string; type: 'movie' | 'show' | 'episode' | 'artist' | 'album' | 'track'; parentKey?: string; parentTitle?: string;
+  title: string; year?: number; season?: number; episode?: number;
   durationMs?: number; aliases: MsAlias[]; files: string[]; viewCount: number; lastViewedAt?: number; addedAt?: number;
 };
 const JF_TYPE: Record<string, 'movie' | 'show'> = { Movie: 'movie', Series: 'show' };
@@ -103,9 +105,75 @@ export async function matchEpisodes(db: pg.Pool, serverId: string, showKey?: str
   await db.query(`update media_item set match = case when unit_id is null then 'unmatched' else 'matched' end where server_id = $1 and type = 'episode' and ($2::text is null or parent_key = $2)`, [serverId, showKey ?? null]);
 }
 
+/** Tracks follow their album: same album work, and the library track with the same disc/track number (or title). */
+export async function matchTracks(db: pg.Pool, serverId: string, albumKey?: string) {
+  await db.query(
+    `update media_item t set work_id = a.work_id,
+       unit_id = (select u.id from unit u where u.work_id = a.work_id and u.kind = 'track'
+                  and ((u.numbering->'track'->>'number')::int = t.episode or lower(u.title) = lower(t.title))
+                  order by ((u.numbering->'track'->>'number')::int = t.episode) desc limit 1)
+     from media_item a
+     where t.server_id = $1 and t.type = 'track' and a.server_id = t.server_id and a.key = t.parent_key and ($2::text is null or t.parent_key = $2)`,
+    [serverId, albumKey ?? null],
+  );
+  await db.query(`update media_item set match = case when work_id is null then 'unmatched' else 'matched' end where server_id = $1 and type = 'track' and ($2::text is null or parent_key = $2)`, [serverId, albumKey ?? null]);
+}
+
+/** Direct "Play on Plex" / "Play on Jellyfin" URL for a server item. */
+export function playUrlFor(row: Pick<ServerRow, 'kind' | 'settings'>, key: string, machineId?: string): string | undefined {
+  if (row.kind === 'plex') {
+    const mid = machineId ?? row.settings.machineId;
+    if (!mid) return undefined;
+    return `https://app.plex.tv/desktop/#!/server/${mid}/details?key=${encodeURIComponent(`/library/metadata/${key}`)}`;
+  }
+  const base = row.settings.url.replace(/\/+$/, '');
+  return row.kind === 'emby' ? `${base}/web/index.html#!/item?id=${key}` : `${base}/web/#/details?id=${key}`;
+}
+
+/** Marks approved/imported requests available once a media server confirms the title, and notifies each requester with a Play link. */
+export async function confirmAvailableRequests(db: pg.Pool, row: Pick<ServerRow, 'id' | 'kind' | 'name' | 'settings'>, key: string, workId: string, machineId?: string) {
+  const { rows: reqs } = await db.query<{ id: string; user_id: string | null }>(
+    `update request set status = 'available' where work_id = $1 and status in ('approved', 'imported') returning id, user_id`,
+    [workId],
+  );
+  if (!reqs.length) return 0;
+  const url = playUrlFor(row, key, machineId);
+  for (const r of reqs) {
+    await notifyHook.send?.(db, {
+      type: 'request.available',
+      workId,
+      userId: r.user_id ?? undefined,
+      url,
+      message: `Now live on ${row.name} and ready to play.`,
+    });
+  }
+  return reqs.length;
+}
+
+/** Matches a Plex music artist or album to an existing MUSE work by MusicBrainz ID or title (and artist name for albums). */
+async function matchMusicWork(db: pg.Pool, item: SyncItem, aliases: Alias[]): Promise<string | undefined> {
+  if (aliases.length) {
+    const byId = await workForAliases(db, aliases);
+    if (byId) return byId;
+  }
+  if (item.type === 'artist') {
+    const { rows: [r] } = await db.query<{ id: string }>(`select id from work where kind = 'artist' and lower(title) = lower($1) limit 1`, [item.title]);
+    return r?.id;
+  }
+  if (item.type === 'album') {
+    const { rows: [r] } = await db.query<{ id: string }>(
+      `select id from work where kind = 'album' and lower(title) = lower($1)
+       and ($2::text is null or lower(coalesce(metadata->>'artistName', '')) = lower($2)) limit 1`,
+      [item.title, item.parentTitle ?? null],
+    );
+    return r?.id;
+  }
+  return undefined;
+}
+
 /**
- * Copies every movie, show and episode on the media servers into media_item and matches them to the library by
- * IMDb/TMDB/TVDB IDs; optionally adds the titles MUSE doesn't have yet. Items without a match are kept so they can
+ * Copies every movie, show, episode, artist, album and track on the media servers into media_item and matches them to
+ * the library by IDs (or name for music); optionally adds missing titles. Items without a match are kept so they can
  * be matched by hand. `quick` skips Plex libraries that haven't changed since the last sync.
  */
 export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; quick?: boolean; fetch?: Fetch } = {}) {
@@ -116,22 +184,27 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     const items: SyncItem[] = [];
     const synced: string[] = [];
     let sectionState: Record<string, number> = {};
+    let machineId = row.settings.machineId;
     if (row.kind === 'plex') {
       const seen = (await getSetting<Record<string, number>>(db, `media.sections:${row.id}`)) ?? {};
       // Not push(...got): a big library has more episodes than a call can take arguments.
       for (const it of await withPlex(db, row, opts.fetch, async (plex) => {
+        if (!machineId) machineId = await plex.identity().then((i) => i.machineIdentifier, () => undefined);
         const got: SyncItem[] = [];
         synced.length = 0;
         sectionState = {};
         for (const section of await plex.sections()) {
-          if (section.type !== 'movie' && section.type !== 'show') continue;
+          if (section.type !== 'movie' && section.type !== 'show' && section.type !== 'artist') continue;
           if (section.updatedAt) sectionState[section.key] = section.updatedAt;
           if (opts.quick && section.updatedAt && seen[section.key] === section.updatedAt) continue;
           synced.push(section.key);
           const base = (i: PlexItem) => ({ key: i.ratingKey, section: section.key, title: i.title, year: i.year, durationMs: i.duration, aliases: i.aliases, files: i.files, viewCount: i.viewCount, lastViewedAt: i.lastViewedAt, addedAt: i.addedAt });
           for await (const i of plex.allItems(section.key, { type: section.type })) got.push({ ...base(i), type: section.type });
           if (section.type === 'show') {
-            for await (const i of plex.allItems(section.key, { type: 'episode' })) if (i.type === 'episode') got.push({ ...base(i), type: 'episode', parentKey: i.grandparentRatingKey, season: i.parentIndex, episode: i.index });
+            for await (const i of plex.allItems(section.key, { type: 'episode' })) if (i.type === 'episode') got.push({ ...base(i), type: 'episode', parentKey: i.grandparentRatingKey, parentTitle: i.grandparentTitle, season: i.parentIndex, episode: i.index });
+          } else if (section.type === 'artist') {
+            for await (const i of plex.allItems(section.key, { type: 'album' })) if (i.type === 'album') got.push({ ...base(i), type: 'album', parentKey: i.parentRatingKey, parentTitle: i.parentTitle });
+            for await (const i of plex.allItems(section.key, { type: 'track' })) if (i.type === 'track') got.push({ ...base(i), type: 'track', parentKey: i.parentRatingKey, parentTitle: i.parentTitle, season: i.parentIndex, episode: i.index });
           }
         }
         return got;
@@ -154,11 +227,11 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     const unique = [...new Map(items.map((i) => [i.key, i])).values()];
     for (let i = 0; i < unique.length; i += 500) {
       await db.query(
-        `insert into media_item (server_id, key, section_key, type, parent_key, title, year, season, episode, duration_ms, guids, files, added_at, seen_at)
-         select $1, x.key, x.section, x.type, x."parentKey", x.title, x.year, x.season, x.episode, x."durationMs", coalesce(x.aliases, '[]'),
+        `insert into media_item (server_id, key, section_key, type, parent_key, parent_title, title, year, season, episode, duration_ms, guids, files, added_at, seen_at)
+         select $1, x.key, x.section, x.type, x."parentKey", x."parentTitle", x.title, x.year, x.season, x.episode, x."durationMs", coalesce(x.aliases, '[]'),
                 array(select jsonb_array_elements_text(coalesce(x.files, '[]'))), to_timestamp(x."addedAt"), now()
-         from jsonb_to_recordset($2::jsonb) as x(key text, section text, type text, "parentKey" text, title text, year int, season int, episode int, "durationMs" int, aliases jsonb, files jsonb, "addedAt" bigint)
-         on conflict (server_id, key) do update set section_key = excluded.section_key, type = excluded.type, parent_key = excluded.parent_key, title = excluded.title,
+         from jsonb_to_recordset($2::jsonb) as x(key text, section text, type text, "parentKey" text, "parentTitle" text, title text, year int, season int, episode int, "durationMs" int, aliases jsonb, files jsonb, "addedAt" bigint)
+         on conflict (server_id, key) do update set section_key = excluded.section_key, type = excluded.type, parent_key = excluded.parent_key, parent_title = excluded.parent_title, title = excluded.title,
            year = excluded.year, season = excluded.season, episode = excluded.episode, duration_ms = excluded.duration_ms, guids = excluded.guids, files = excluded.files,
            added_at = excluded.added_at, seen_at = now()`,
         [row.id, JSON.stringify(unique.slice(i, i + 500))],
@@ -168,11 +241,12 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
 
     let matched = 0, added = 0;
     for (const i of items) {
-      if (i.type === 'episode' || kept.has(i.key)) continue;
-      const kind = i.type === 'movie' ? 'movie' : 'series';
+      if (i.type === 'episode' || i.type === 'track' || kept.has(i.key)) continue;
+      const isMusic = i.type === 'artist' || i.type === 'album';
+      const kind = i.type === 'movie' ? 'movie' : i.type === 'show' ? 'series' : i.type;
       const aliases = normalizeAliases(i.aliases);
-      let workId = aliases.length ? await workForAliases(db, aliases) : undefined;
-      if (!workId && aliases.length && opts.importMissing) {
+      let workId = isMusic ? await matchMusicWork(db, i, aliases) : (aliases.length ? await workForAliases(db, aliases) : undefined);
+      if (!workId && !isMusic && aliases.length && opts.importMissing) {
         const dir = kind === 'movie' && i.files[0] ? dirname(i.files[0]) : null;
         // A folder holds one title in MUSE: films sharing a folder (a flat Movies folder) come in without one, like imports do.
         const path = dir && !(await db.query(`select 1 from work where path = $1`, [dir])).rowCount ? dir : null;
@@ -186,13 +260,15 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
       matched++;
       await linkServerItem(db, row, i.key, workId);
       await db.query(`update work set metadata = metadata || jsonb_build_object('watch', $2::jsonb) where id = $1`, [workId, { viewCount: i.viewCount, lastViewedAt: i.lastViewedAt ?? null }]);
+      if (!isMusic) await confirmAvailableRequests(db, row, i.key, workId, machineId);
     }
     await matchEpisodes(db, row.id);
+    await matchTracks(db, row.id);
     // Gone from the server (only in the libraries read this time).
     await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, synced, started]);
     if (row.kind === 'plex') await setSetting(db, `media.sections:${row.id}`, sectionState);
 
-    const unmatched = (await db.query<{ n: number }>(`select count(*)::int as n from media_item where server_id = $1 and match = 'unmatched' and type <> 'episode'`, [row.id])).rows[0]!.n;
+    const unmatched = (await db.query<{ n: number }>(`select count(*)::int as n from media_item where server_id = $1 and match = 'unmatched' and type not in ('episode', 'track')`, [row.id])).rows[0]!.n;
     if (unmatched) {
       await raise(db, {
         kind: 'media-server-unmatched', tone: 'info', title: `${unmatched} ${unmatched === 1 ? 'title' : 'titles'} on ${row.name} aren’t matched to the library`,
@@ -232,7 +308,7 @@ export async function refreshMediaServers(db: pg.Pool, paths: string[], fetchImp
             if (s) await plex.refreshPath(s.key, p);
             else missed.push(p);
           }
-          if (missed.length) for (const s of sections.filter((x) => x.type === 'movie' || x.type === 'show')) await plex.refreshPath(s.key);
+          if (missed.length) for (const s of sections.filter((x) => x.type === 'movie' || x.type === 'show' || x.type === 'artist')) await plex.refreshPath(s.key);
           return missed;
         });
         if (missed.length) {
@@ -380,26 +456,29 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
 
   /** Titles on the server that aren't matched to the library (or were ignored), for matching by hand. */
   app.get<{ Params: { id: string }; Querystring: { ignored?: string } }>('/api/media-servers/:id/unmatched', async (req) => (await db.query(
-    `select key, type, title, year, files[1] as file, match from media_item
-     where server_id = $1 and type <> 'episode' and match = $2 order by title limit 500`,
+    `select key, type, title, year, parent_title as "parentTitle", files[1] as file, match from media_item
+     where server_id = $1 and type not in ('episode', 'track') and match = $2 order by title limit 500`,
     [req.params.id, req.query.ignored === '1' ? 'ignored' : 'unmatched'],
   )).rows);
-  /** `{ workId }` matches a title by hand (its episodes follow), `{ ignore: true }` hides it, `{}` undoes either. */
+  /** `{ workId }` matches a title by hand (its episodes/tracks follow), `{ ignore: true }` hides it, `{}` undoes either. */
   app.post<{ Params: { id: string; key: string }; Body: { workId?: string; ignore?: boolean } }>('/api/media-servers/:id/items/:key', {
     schema: { body: { type: 'object', additionalProperties: false, properties: { workId: { type: 'string', format: 'uuid' }, ignore: { type: 'boolean' } } } },
   }, async (req, reply) => {
-    const { rows: [item] } = await db.query<{ type: string; kind: ServerRow['kind'] }>(
-      `select i.type, m.kind from media_item i join media_server m on m.id = i.server_id where i.server_id = $1 and i.key = $2`, [req.params.id, req.params.key]);
+    const { rows: [item] } = await db.query<{ type: string; kind: ServerRow['kind']; name: string; settings: ServerRow['settings'] }>(
+      `select i.type, m.kind, m.name, m.settings from media_item i join media_server m on m.id = i.server_id where i.server_id = $1 and i.key = $2`, [req.params.id, req.params.key]);
     if (!item) return reply.code(404).send({ error: 'That item isn’t on the server any more' });
     const { workId, ignore } = req.body;
+    const expectedKind = item.type === 'movie' ? 'movie' : item.type === 'show' ? 'series' : item.type;
     if (workId) {
       const { rows: [w] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [workId]);
-      if (!w || w.kind !== (item.type === 'movie' ? 'movie' : 'series')) return reply.code(400).send({ error: `Pick a ${item.type === 'movie' ? 'movie' : 'show'} from the library` });
+      if (!w || w.kind !== expectedKind) return reply.code(400).send({ error: `Pick a ${expectedKind === 'series' ? 'show' : expectedKind} from the library` });
       await linkServerItem(db, { id: req.params.id, kind: item.kind }, req.params.key, workId);
+      if (item.type === 'movie' || item.type === 'show') await confirmAvailableRequests(db, { id: req.params.id, kind: item.kind, name: item.name, settings: item.settings }, req.params.key, workId);
     }
     await db.query(`update media_item set work_id = $3, match = $4 where server_id = $1 and key = $2`,
       [req.params.id, req.params.key, workId ?? null, workId ? 'manual' : ignore ? 'ignored' : 'unmatched']);
     if (item.type === 'show') await matchEpisodes(db, req.params.id, req.params.key);
+    if (item.type === 'album') await matchTracks(db, req.params.id, req.params.key);
     return { ok: true };
   });
 

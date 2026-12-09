@@ -4,18 +4,18 @@ import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
-import { retentionCandidates } from '@muse/mediaserver';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { notifyHook, recycle } from './acquire.ts';
+import { notifyHook, recycle, type NotifyPayload } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
 import { sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, upsertWork, type TmdbType } from './library.ts';
+import { getRetentionConfig, recycleWork, rescueFromRetention, runRetention, syncLeavingSoonCollections, type RetentionConfig } from './retention.ts';
 import { attentionActions } from './routes-core.ts';
-import { redact } from './routes-mediaserver.ts';
+import { playUrlFor, redact } from './routes-mediaserver.ts';
 
 type Fetch = typeof fetch;
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
@@ -24,20 +24,28 @@ const IMG = 'https://image.tmdb.org/t/p/w500';
 // ---------- Notifications ----------
 type ChannelRow = { id: string; name: string; kind: string; config: ChannelConfig; event_types: string[]; user_id: string | null; enabled: boolean };
 
-async function eventFor(db: pg.Pool, e: { type: string; workId?: string; quality?: string; message?: string; userId?: string }): Promise<NotifyEvent> {
+async function eventFor(db: pg.Pool, e: NotifyPayload): Promise<NotifyEvent> {
   const { rows: [w] } = e.workId ? await db.query<{ title: string; year: number | null; kind: string; poster: string | null }>(
     `select w.title, w.year, w.kind, s.payload->>'poster_path' as poster from work w
      left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = x.namespace and s.value = x.value where w.id = $1`, [e.workId]) : { rows: [] };
   const { rows: [u] } = e.userId ? await db.query<{ username: string }>(`select username from app_user where id = $1`, [e.userId]) : { rows: [] };
   return {
-    type: e.type as EventType, title: w?.title ?? 'MUSE', year: w?.year ?? undefined, kind: w?.kind === 'movie' ? 'movie' : w?.kind === 'series' ? 'series' : w ? 'album' : undefined,
-    quality: e.quality, message: e.message, user: u?.username, imageUrl: w?.poster ? `${IMG}${w.poster}` : undefined,
+    type: e.type as EventType,
+    title: e.title ?? w?.title ?? 'MUSE',
+    year: w?.year ?? undefined,
+    kind: w?.kind === 'movie' ? 'movie' : w?.kind === 'series' ? 'series' : w ? 'album' : undefined,
+    episode: e.episode,
+    quality: e.quality,
+    message: e.message,
+    user: e.user ?? u?.username,
+    url: e.url,
+    imageUrl: w?.poster ? `${IMG}${w.poster}` : undefined,
   };
 }
 
 /** Sends an event to every enabled channel subscribed to it. Personal channels only get their owner's request events. */
-export async function sendNotification(db: pg.Pool, e: { type: string; workId?: string; quality?: string; message?: string; userId?: string }, f?: Fetch) {
+export async function sendNotification(db: pg.Pool, e: NotifyPayload, f?: Fetch) {
   const { rows } = await db.query<ChannelRow>(`select id, name, kind, config, event_types, user_id, enabled from notification_channel where enabled and $1 = any (event_types)`, [e.type]);
   if (!rows.length) return;
   const event = await eventFor(db, e);
@@ -164,8 +172,27 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
 
   app.get<{ Querystring: { status?: string; mine?: string } }>('/api/requests', async (req) => {
     const mine = req.query.mine === 'true' || !can(req.user, 'manage_requests');
-    return (await db.query(`${REQ_SELECT} where ($1::text is null or r.status = $1) and ($2::uuid is null or r.user_id = $2) order by r.status = 'pending' desc, r.created_at desc limit 200`,
-      [req.query.status ?? null, mine && req.user ? req.user.id : null])).rows;
+    const { rows } = await db.query(
+      `${REQ_SELECT} where ($1::text is null or r.status = $1) and ($2::uuid is null or r.user_id = $2) order by r.status = 'pending' desc, r.created_at desc limit 200`,
+      [req.query.status ?? null, mine && req.user ? req.user.id : null],
+    );
+    const availIds = [...new Set(rows.filter((r) => r.status === 'available').map((r) => r.workId as string))];
+    if (!availIds.length) return rows;
+    const { rows: links } = await db.query<{ work_id: string; kind: 'plex' | 'jellyfin' | 'emby'; name: string; settings: { url: string; machineId?: string }; key: string }>(
+      `select e.work_id, m.kind, m.name, m.settings, e.value as key from external_id e join media_server m on m.id::text = e.namespace
+       where e.work_id = any ($1::uuid[]) and e.provider = m.kind order by m.name`,
+      [availIds],
+    );
+    const byWork = new Map<string, { url: string; server: string; kind: string }>();
+    for (const l of links) {
+      if (byWork.has(l.work_id)) continue;
+      const url = playUrlFor(l, l.key);
+      if (url) byWork.set(l.work_id, { url, server: l.name, kind: l.kind });
+    }
+    return rows.map((r) => {
+      const link = byWork.get(r.workId as string);
+      return link ? { ...r, playUrl: link.url, playServer: link.server, playKind: link.kind } : r;
+    });
   });
 
   app.post<{ Body: { type: TmdbType; tmdbId: number; seasons?: number[]; is4k?: boolean; note?: string } }>('/api/requests', {
@@ -288,23 +315,63 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     return reply.code(201).send({ ok: true });
   });
 
-  // ---------- Retention: suggestions only, nothing is deleted without a click ----------
-  app.get('/api/settings/retention', async () => (await getSetting(db, 'retention')) ?? { keepDaysAfterWatched: 0 });
-  app.put<{ Body: { keepDaysAfterWatched: number } }>('/api/settings/retention', async (req) => {
-    await setSetting(db, 'retention', req.body);
+  // ---------- Retention & Leaving Soon Plex Collections ----------
+  app.get('/api/settings/retention', async () => getRetentionConfig(db));
+  app.put<{ Body: Partial<RetentionConfig> }>('/api/settings/retention', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: {
+      keepDaysAfterWatched: { type: 'integer', minimum: 0, maximum: 3650 },
+      graceDays: { type: 'integer', minimum: 0, maximum: 365 },
+      collectionName: { type: 'string', minLength: 1, maxLength: 80 },
+      pinToHome: { type: 'boolean' },
+      rescueOnPlay: { type: 'boolean' },
+      autoRecycle: { type: 'boolean' },
+    } } },
+  }, async (req) => {
+    const next = { ...(await getRetentionConfig(db)), ...req.body };
+    await setSetting(db, 'retention', next);
+    return next;
+  });
+  app.get('/api/retention/queue', async () => {
+    const cfg = await getRetentionConfig(db);
+    const { rows } = await db.query<{
+      workId: string; title: string; year: number | null; kind: string; status: 'queued' | 'kept'; queuedAt: string; expiresAt: string; reason: string;
+      bytes: number; lastWatchedAt: string | null; posterPath: string | null;
+    }>(
+      `select ri.work_id as "workId", w.title, w.year, w.kind, ri.status, ri.queued_at as "queuedAt", ri.expires_at as "expiresAt", ri.reason,
+         coalesce((select sum(size)::float8 from file where work_id = w.id), 0) as bytes,
+         greatest(to_timestamp((w.metadata->'watch'->>'lastViewedAt')::bigint), (select max(stopped_at) from play_history where work_id = w.id and complete)) as "lastWatchedAt",
+         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as "posterPath"
+       from retention_item ri join work w on w.id = ri.work_id
+       left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+       left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+       order by ri.status = 'queued' desc, ri.expires_at asc`,
+    );
+    const now = Date.now();
+    return {
+      config: cfg,
+      items: rows.map((r) => ({ ...r, daysLeft: Math.max(0, Math.ceil((Date.parse(r.expiresAt) - now) / 86_400_000)) })),
+    };
+  });
+  app.post<{ Params: { workId: string } }>('/api/retention/:workId/keep', { schema: { params: { type: 'object', properties: { workId: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+    await rescueFromRetention(db, req.params.workId, { permanent: true, fetch: f });
     return { ok: true };
   });
+  app.post<{ Params: { workId: string } }>('/api/retention/:workId/unkeep', { schema: { params: { type: 'object', properties: { workId: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+    await db.query(`delete from retention_item where work_id = $1 and status = 'kept'`, [req.params.workId]);
+    return { ok: true };
+  });
+  app.post<{ Params: { workId: string } }>('/api/retention/:workId/recycle', { schema: { params: { type: 'object', properties: { workId: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+    const r = await recycleWork(db, req.params.workId);
+    await syncLeavingSoonCollections(db, f);
+    return { ok: true, ...r };
+  });
+  app.post('/api/retention/sync', async () => runRetention(db, f));
+
   attentionActions['retention-remove'] = async (d, p) => {
     const ids = (p.workIds as string[]) ?? [];
-    for (const id of ids) {
-      const { rows } = await d.query<{ path: string; root: string | null }>(`select f.path, r.path as root from file f join work w on w.id = f.work_id left join root_folder r on r.id = w.root_folder_id where f.work_id = $1`, [id]);
-      for (const f of rows) {
-        await recycle(d, f.path, f.root);
-      }
-      await d.query(`delete from file where work_id = $1`, [id]);
-      await d.query(`update work set added_at = null, monitored = false where id = $1`, [id]);
-    }
-    return `Moved ${ids.length} titles to the recycle folder.`;
+    for (const id of ids) await recycleWork(d, id);
+    await syncLeavingSoonCollections(d, f);
+    return `Moved ${ids.length} ${ids.length === 1 ? 'title' : 'titles'} to the recycle folder.`;
   };
 
   // ---------- Backups (pg_dump custom format), restore, and daily backups to a folder ----------
@@ -383,23 +450,7 @@ async function vapid(db: pg.Pool) {
   return k;
 }
 
-/** Daily: titles watched longer ago than the retention window become one suggestion in Needs attention. */
-export async function retentionJob(db: pg.Pool) {
-  const rule = await getSetting<{ keepDaysAfterWatched: number }>(db, 'retention');
-  if (!rule?.keepDaysAfterWatched) return;
-  const { rows } = await db.query<{ id: string; title: string; watched: number | null; views: number; added: Date }>(
-    // Play history first; the owner's own Plex watched state (from syncs) for titles played before MUSE recorded them.
-    `select w.id, w.title, greatest((w.metadata->'watch'->>'lastViewedAt')::bigint, extract(epoch from p.last)::bigint) as watched,
-       greatest(coalesce((w.metadata->'watch'->>'viewCount')::int, 0), coalesce(p.n, 0)) as views, w.added_at as added
-     from work w left join (select work_id, max(stopped_at) as last, count(*)::int as n from play_history where complete group by work_id) p on p.work_id = w.id
-     where w.added_at is not null and exists (select 1 from file where work_id = w.id)`,
-  );
-  const picks = retentionCandidates(rows.map((r) => ({ id: r.id, watchedAt: r.watched ? r.watched * 1000 : undefined, viewCount: r.views, addedAt: r.added.getTime() })), { keepDaysAfterWatched: rule.keepDaysAfterWatched }, Date.now());
-  if (!picks.length) return;
-  const titles = picks.map((p) => rows.find((r) => r.id === p.id)?.title).filter(Boolean);
-  await raise(db, {
-    kind: 'retention', tone: 'info', title: `${picks.length} watched titles could free up space`, detail: `${titles.slice(0, 5).join(', ')}${titles.length > 5 ? ` and ${titles.length - 5} more` : ''}. Watched more than ${rule.keepDaysAfterWatched} days ago.`,
-    actions: [{ label: 'Move to recycle folder', action: 'retention-remove', payload: { workIds: picks.map((p) => p.id) } }, { label: 'Keep them', action: 'dismiss' }],
-    dedupeKey: 'retention',
-  });
+/** Daily: queues watched titles into Leaving Soon, syncs Plex collections, and recycles or suggests expired ones. */
+export async function retentionJob(db: pg.Pool, f?: Fetch) {
+  await runRetention(db, f);
 }

@@ -62,10 +62,13 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
     const totals = (a: unknown[]) => q(`select count(*)::int as plays, coalesce(sum(watched_ms), 0)::float8 as "watchedMs", count(distinct account)::int as people,
         count(distinct coalesce(work_id::text, coalesce(show_title, title)))::int as titles,
-        coalesce(sum(watched_ms) filter (where media_type = 'movie'), 0)::float8 as "movieMs", coalesce(sum(watched_ms) filter (where media_type = 'episode'), 0)::float8 as "episodeMs"
+        coalesce(sum(watched_ms) filter (where media_type = 'movie'), 0)::float8 as "movieMs",
+        coalesce(sum(watched_ms) filter (where media_type = 'episode'), 0)::float8 as "episodeMs",
+        coalesce(sum(watched_ms) filter (where media_type = 'track'), 0)::float8 as "musicMs",
+        count(*) filter (where media_type = 'track')::int as "trackPlays"
       from (${plays}) p`, a).then((r) => r[0]);
 
-    const [now, before, daily, heatmap, calendar, titles, people, players, decisions, peak, binge, composition, resolutions, snapshots, imports, disk, firstWatch, unwatchedRequests] = await Promise.all([
+    const [now, before, daily, heatmap, calendar, titles, people, players, decisions, peak, binge, composition, resolutions, snapshots, imports, disk, firstWatch, unwatchedRequests, topAlbums, topArtists] = await Promise.all([
       totals(args),
       totals([viewer, account, prev, from]),
       q(`select to_char(d, 'YYYY-MM-DD') as day, count(p.id)::int as plays, coalesce(sum(p.watched_ms), 0)::float8 as "watchedMs"
@@ -76,7 +79,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       // The calendar always shows the last year, whatever the range.
       q(`select to_char(${local('h.started_at', '$3')}::date, 'YYYY-MM-DD') as day, count(*)::int as plays, sum(h.watched_ms)::float8 as "watchedMs"
          from play_history h where ${who} and h.started_at >= now() - interval '371 days' group by 1 order by 1`, [viewer, account, tz]),
-      q(`with p as (select *, coalesce(work_id::text, coalesce(show_title, title)) as k from (${plays}) x),
+      q(`with p as (select *, coalesce(work_id::text, coalesce(show_title, title)) as k from (${plays}) x where media_type <> 'track'),
          t as (select k, (array_agg(work_id))[1] as work_id, max(coalesce(show_title, title)) as title, max(media_type) as "mediaType",
                  count(*)::int as plays, sum(watched_ms)::float8 as "watchedMs", count(distinct account)::int as people
                from p group by k order by plays desc, "watchedMs" desc limit 12)
@@ -88,10 +91,10 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
            count(*)::int as plays, sum(p.watched_ms)::float8 as "watchedMs", max(p.started_at) as "lastAt"
          from (${plays}) p left join app_user u on p.account in (u.plex_id, u.jellyfin_id) group by p.account order by "watchedMs" desc limit 20`),
       q(`select coalesce(player->>'product', 'Unknown') as product, coalesce(player->>'platform', '') as platform, count(*)::int as plays, sum(watched_ms)::float8 as "watchedMs"
-         from (${plays}) p where source = 'live' group by 1, 2 order by plays desc limit 8`),
-      q(`select decision, count(*)::int as plays from (${plays}) p where source = 'live' and decision is not null group by 1 order by plays desc`),
+         from (${plays}) p where source in ('live', 'tautulli') group by 1, 2 order by plays desc limit 8`),
+      q(`select decision, count(*)::int as plays from (${plays}) p where source in ('live', 'tautulli') and decision is not null group by 1 order by plays desc`),
       // ponytail: a play's span includes pauses and a resumed stream's gap, so this can run high; use play_session if it matters.
-      q(`with ev as (select started_at as t, 1 as d from (${plays}) p where source = 'live' union all select stopped_at, -1 from (${plays}) p where source = 'live'),
+      q(`with ev as (select started_at as t, 1 as d from (${plays}) p where source in ('live', 'tautulli') union all select stopped_at, -1 from (${plays}) p where source in ('live', 'tautulli')),
          r as (select t, sum(d) over (order by t, d) as c from ev)
          select coalesce(max(c), 0)::int as streams, (array_agg(t order by c desc, t))[1] as at from r`),
       // The longest binge: most episodes of one show watched by one person in one day.
@@ -116,6 +119,12 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
          where r.status = 'available' and coalesce(u.plex_id, u.jellyfin_id) is not null and ($1::uuid is null or u.id = $1)
            and not exists (select 1 from play_history h where h.work_id = r.work_id and h.account in (u.plex_id, u.jellyfin_id))
          order by r.created_at desc limit 8`, [viewer]),
+      // Music / Plexamp top albums and artists
+      q(`select coalesce(album_title, title) as album, max(show_title) as artist, (array_agg(work_id) filter (where work_id is not null))[1] as "workId",
+           count(*)::int as plays, sum(watched_ms)::float8 as "watchedMs"
+         from (${plays}) p where media_type = 'track' group by coalesce(album_title, title), show_title order by plays desc, "watchedMs" desc limit 8`),
+      q(`select coalesce(show_title, 'Unknown artist') as artist, count(*)::int as plays, sum(watched_ms)::float8 as "watchedMs"
+         from (${plays}) p where media_type = 'track' group by 1 order by "watchedMs" desc, plays desc limit 8`),
     ]);
 
     // Streaks over the calendar, in the viewer's days.
@@ -137,7 +146,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
     const [flow, taste, profile] = await Promise.all([
       // Requests made in the range, step by step: asked, approved, downloaded, watched by whoever asked.
-      q(`with r as (select r.*, u.plex_id, u.jellyfin_id, r.status in ('approved', 'available') as ok,
+      q(`with r as (select r.*, u.plex_id, u.jellyfin_id, r.status in ('approved', 'imported', 'available') as ok,
              exists (select 1 from file f where f.work_id = r.work_id) as got
            from request r left join app_user u on u.id = r.user_id
            where r.created_at >= $2 and r.created_at < $3 and ($1::uuid is null or r.user_id = $1) and ($4::text is null or $4 in (u.plex_id, u.jellyfin_id)))
@@ -176,6 +185,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       disk: admin ? disk : null,
       cleanup: cleanup ? { neverWatched: cleanup[0], stale: cleanup[1] } : null,
       firstWatch: firstWatch[0], flow: flow[0], taste: small ? [] : taste, profile: profile[0]?.plays ? profile[0] : null, hidden: small,
+      music: { topAlbums, topArtists },
       unwatchedRequests: { total: (unwatchedRequests[0]?.total as number | undefined) ?? 0, items: unwatchedRequests.map(({ total: _, ...r }) => r) },
     };
   });
