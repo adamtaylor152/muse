@@ -756,7 +756,7 @@ function searchIndex(): Found[] {
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr'),
-    ...extra('account', 'Password', 'API key', 'Trakt', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account'),
+    ...extra('account', 'Password', 'API key', 'Trakt', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
   ];
 }
 
@@ -1142,6 +1142,52 @@ function WatchlistSync() {
     </div>
   );
 }
+type HomeProfile = { id: string; name: string; thumb: string | null; pin: boolean; managed: boolean; ratingCap: string | null; current: boolean };
+/** Plex Home: switch this browser to another profile (its own watchlist, history and limits), with its PIN if it has one. */
+function HomeProfiles() {
+  const { data } = useApi<HomeProfile[]>('/me/plex-home');
+  const [asking, setAsking] = useState<HomeProfile>();
+  const [pin, setPin] = useState('');
+  const [busy, setBusy] = useState(false);
+  if (!data?.length) return null;
+  const go = async (p: HomeProfile, code?: string) => {
+    setBusy(true);
+    try {
+      await api(`/me/plex-home/${p.id}`, { method: 'POST', json: code ? { pin: code } : {} });
+      location.hash = '#/';
+      location.reload(); // everything on screen belonged to the last profile
+    } catch (e) {
+      toast((e as Error).message);
+      setPin('');
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="setting-line home-switch">
+      <span>Plex Home profiles</span>
+      <div className="home-profiles" role="group" aria-label="Plex Home profiles">
+        {data.map((p) => (
+          <button key={p.id} type="button" className="home-profile" aria-pressed={p.current} disabled={p.current || busy}
+            onClick={() => (p.pin ? (setAsking(p), setPin('')) : void go(p))}>
+            <Face name={p.name} avatar={p.thumb} size={48} />
+            <span>{p.name}</span>
+            {p.ratingCap && <small className="muted">Up to {p.ratingCap}</small>}
+          </button>
+        ))}
+      </div>
+      {asking && (
+        <form className="toolbar" onSubmit={(e) => { e.preventDefault(); void go(asking, pin); }}>
+          <label className="field">{asking.name}’s PIN
+            <input type="password" inputMode="numeric" pattern="\d{4}" maxLength={4} autoComplete="off" autoFocus required value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} />
+          </label>
+          <button className="pill pill-white" disabled={busy || pin.length !== 4}>Switch</button>
+          <button type="button" className="pill pill-glass" onClick={() => setAsking(undefined)}>Cancel</button>
+        </form>
+      )}
+      <small className="muted">Switch this browser to someone else in your Plex Home: their watchlist, history and Continue watching, with the limits set for them on Plex.</small>
+    </div>
+  );
+}
 /** Trakt for this person: sign in with a code on trakt.tv (through MUSE's aggregator, which holds the Trakt app). */
 function TraktConnect() {
   const { data, reload, setData } = useApi<{ available: boolean; connected: boolean; username: string | null; expired: boolean; history: boolean }>('/me/trakt');
@@ -1283,6 +1329,7 @@ function Account() {
       {me && <WatchlistSync />}
       {me && <TraktConnect />}
       {me && <Logins />}
+      {me && <HomeProfiles />}
       {me && <Sharing />}
       {me && (
         <div className="toolbar">

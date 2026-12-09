@@ -195,14 +195,20 @@ const plexCollections = new Map<string, string[]>();
 const FRIENDS = [[9002, 'sam'], [9003, 'jordan'], [9004, 'riley'], [9005, 'alex']] as const;
 const PLEX_LIBS = [['101', '1', 'Movies', 'movie'], ['102', '2', 'TV Shows', 'show'], ['103', '3', 'Kids', 'movie']] as const;
 let plexShares = [{ id: '1', userID: 9002, ids: ['101', '102'] }, { id: '2', userID: 9003, ids: ['101', '102', '103'] }, { id: '3', userID: 9004, ids: ['102'] }] as { id: string; userID: number; email?: string; ids: string[] }[];
-function plexTv(path: string, method: string, body: string, res: ServerResponse) {
+// The owner's Plex Home: the owner (PIN 1234), Kids (little kid, no PIN) and Teen (teen, PIN 2222). Switching hands out preview-home-<id>.
+const HOME = [[9001, 'owner', '1234', ''], [9010, 'Kids', '', 'little_kid'], [9011, 'Teen', '2222', 'teen']] as const;
+function plexTv(path: string, method: string, body: string, res: ServerResponse, token = '', qs = new URLSearchParams()) {
   const xml = (inner: string) => res.writeHead(200, { 'content-type': 'application/xml' }).end(`<?xml version="1.0" encoding="UTF-8"?><MediaContainer>${inner}</MediaContainer>`);
   const friend = (id: number) => FRIENDS.find(([f]) => f === id);
-  if (path === '/api/v2/user') return json(res, { id: 9001, uuid: 'preview-owner', username: 'owner' });
+  const profile = HOME.find(([id]) => token === `preview-home-${id}` && id !== 9001);
+  if (path === '/api/v2/user') return json(res, profile ? { id: profile[0], uuid: `home${profile[0]}`, username: '', title: profile[1] } : { id: 9001, uuid: 'preview-owner', username: 'owner' });
   // The owner's own token for the preview server (Mark watched sends it to the stand-in Plex, which says yes to anything).
   if (path === '/api/v2/resources') return json(res, [{ name: 'Living Room Plex', provides: 'server', clientIdentifier: 'preview', owned: true, accessToken: 'preview', connections: [{ uri: `http://127.0.0.1:${PORT}/plex`, protocol: 'http', local: true, relay: false }] }]);
   if (path === '/api/v2/friends') return json(res, FRIENDS.map(([id, username]) => ({ id, uuid: `u${id}`, username, email: `${username}@example.test` })));
-  if (path === '/api/home/users') return xml('');
+  if (path === '/api/home/users') return xml(HOME.map(([id, name, pin, limit]) => `<User id="${id}" uuid="home${id}" title="${name}" username="${id === 9001 ? name : ''}" email="${id === 9001 ? 'owner@example.test' : ''}" admin="${id === 9001 ? 1 : 0}" restricted="${limit ? 1 : 0}" restrictionProfile="${limit}" protected="${pin ? 1 : 0}"/>`).join(''));
+  const sw = /^\/api\/home\/users\/(\d+)\/switch$/.exec(path);
+  const to = sw && method === 'POST' ? HOME.find(([id]) => String(id) === sw[1]) : undefined;
+  if (to) return to[2] && qs.get('pin') !== to[2] ? res.writeHead(401).end('<Response code="1041" status="Invalid PIN"/>') : xml(`<user id="${to[0]}" authenticationToken="${to[0] === 9001 ? 'preview-owner' : `preview-home-${to[0]}`}"/>`);
   if (path === '/api/servers/preview') return xml(`<Server name="Living Room Plex" machineIdentifier="preview">${PLEX_LIBS.map(([id, key, title, type]) => `<Section id="${id}" key="${key}" title="${title}" type="${type}"/>`).join('')}</Server>`);
   if (path === '/api/servers/preview/shared_servers' && method === 'GET') {
     return xml(plexShares.map((s) => {
@@ -267,7 +273,7 @@ createServer(async (req, res) => {
     const coll = url.pathname.match(/^\/plex\/library\/collections\/(\w+)\/children$/);
     if (coll) return plexCollections.has(coll[1]!) ? json(res, { MediaContainer: { Metadata: plexCollections.get(coll[1]!)!.map((ratingKey) => ({ ratingKey })) } }) : res.writeHead(404).end();
     if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
-    if (url.pathname.startsWith('/plextv/')) return plexTv(url.pathname.slice('/plextv'.length), req.method ?? 'GET', Buffer.concat(chunks).toString(), res);
+    if (url.pathname.startsWith('/plextv/')) return plexTv(url.pathname.slice('/plextv'.length), req.method ?? 'GET', Buffer.concat(chunks).toString(), res, String(req.headers['x-plex-token'] ?? ''), qs);
     if (url.pathname.startsWith('/qbt/api/v2/')) return await qbt(url.pathname.slice('/qbt/api/v2/'.length), req, Buffer.concat(chunks), res);
     res.writeHead(404).end();
   } catch (e) {

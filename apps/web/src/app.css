@@ -976,3 +976,8 @@ span.row-poster { display: block; }
 .watched-btn { padding: 6px 14px; font-size: 13px; }
 .watched-btn[aria-pressed="true"] { color: var(--available); }
 .now-stop { padding: 6px 14px; font-size: 13px; flex: none; }
+.home-profiles { display: flex; flex-wrap: wrap; gap: 12px; }
+.home-profile { display: grid; justify-items: center; gap: 4px; padding: 10px 12px; min-width: 88px; border-radius: 14px; background: none; border: 1px solid transparent; color: inherit; cursor: pointer; }
+.home-profile:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); }
+.home-profile[aria-pressed='true'] { border-color: rgba(255, 255, 255, 0.35); cursor: default; }
+.home-switch small, .home-profile small { padding: 0; }
