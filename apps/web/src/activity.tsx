@@ -1,10 +1,11 @@
-// Activity, Needs attention, Downloads (queue) and Calendar: the live views of what MUSE is doing.
+// Activity, Needs attention, Downloads (queue) and Calendar: the live views of what Muse 360 is doing.
 import { localDay } from './ui.tsx';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { absolute, ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
+import { LogoMark } from './logo.tsx';
 import { Identify } from './work.tsx';
 import { tmdbImg } from './data.ts';
 
@@ -26,9 +27,17 @@ export function Activity() {
   };
   return (
     <div className="page">
-      <h1 className="page-title">Activity</h1>
+      <div className="page-title-block">
+        <span className="page-kicker">Activity · Log</span>
+        <h1 className="page-title">Activity</h1>
+      </div>
       <p className="lede">Every search, download and import, with the reason each release was picked or skipped. Anything that moved files can be undone.</p>
-      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing has happened yet. Add a title or connect a library folder to get started.</p> : (
+      {!data ? <p className="empty">Loading…</p> : !data.length ? (
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">Nothing has happened yet. Add a title or connect a library folder to get started.</p>
+        </div>
+      ) : (
         <ol className="timeline">
           {data.map((a) => (
             <li key={a.id}>
@@ -71,9 +80,17 @@ export function Attention() {
   };
   return (
     <div className="page">
-      <h1 className="page-title">Needs attention</h1>
-      <p className="lede">Things MUSE couldn’t settle on its own. Your files are never deleted to fix these.</p>
-      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">All clear. Nothing needs you right now.</p> : (
+      <div className="page-title-block">
+        <span className="page-kicker">Activity · Attention</span>
+        <h1 className="page-title">Needs attention</h1>
+      </div>
+      <p className="lede">Things Muse 360 couldn’t settle on its own. Your files are never deleted to fix these.</p>
+      {!data ? <p className="empty">Loading…</p> : !data.length ? (
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">All clear. Nothing needs you right now.</p>
+        </div>
+      ) : (
         <ul className="issues">
           {data.map((a) => (
             <li key={a.id} className={`issue issue-${a.tone}`}>
@@ -82,7 +99,11 @@ export function Attention() {
                 {a.detail && <p className="muted">{a.detail}</p>}
               </div>
               <div className="issue-actions">
-                {a.actions.map((x, i) => <button key={x.label} className={i === 0 ? 'pill pill-white' : 'pill pill-glass'} onClick={() => act(a, i)}>{x.label}</button>)}
+                {a.actions.map((x, i) => (
+                  <button key={x.label} className={i === 0 && x.action !== 'dismiss' ? 'pill pill-white' : 'pill pill-glass'} onClick={() => act(a, i)}>
+                    {x.label}
+                  </button>
+                ))}
               </div>
             </li>
           ))}
@@ -120,7 +141,7 @@ function LibraryHealth() {
           {data.unidentified.length > 0 && (
             <div className="panel">
               <h3>Not identified ({data.unidentified.length})</h3>
-              <p className="muted">MUSE can’t fetch details or find episodes for these until they’re matched.</p>
+              <p className="muted">Muse 360 can’t fetch details or find episodes for these until they’re matched.</p>
               {data.unidentified.map((w) => (
                 <div key={w.id} className="health-item">
                   <Link to="/work/$id" params={{ id: w.id }} className="row-title">{w.title}{w.year ? ` (${w.year})` : ''}</Link>
@@ -167,7 +188,7 @@ function LibraryHealth() {
           )}
           {data.missingFolders.length > 0 && (
             <div className="panel">
-              <h3>Folders MUSE can’t see ({data.missingFolders.length})</h3>
+              <h3>Folders Muse 360 can’t see ({data.missingFolders.length})</h3>
               <p className="muted">A drive may be unplugged or a share disconnected. Nothing is removed while they’re missing.</p>
               {data.missingFolders.map((w) => <div key={w.id} className="health-item"><span className="row-title">{w.title}</span><small className="muted">{w.path}</small></div>)}
             </div>
@@ -181,7 +202,7 @@ function LibraryHealth() {
 type Copy = { path: string; size: number; quality: string; servers: string[]; inLibrary: boolean };
 type DuplicateGroup = { id: string; workId: string; title: string; year: number | null; label: string; keep: Copy; remove: (Copy & { why: string })[] };
 
-const copyLine = (c: Copy) => [c.quality, bytes(c.size), c.servers.length ? `in ${c.servers.join(', ')}` : '', c.inLibrary ? '' : 'not imported by MUSE'].filter(Boolean).join(' · ');
+const copyLine = (c: Copy) => [c.quality, bytes(c.size), c.servers.length ? `in ${c.servers.join(', ')}` : '', c.inLibrary ? '' : 'not imported by Muse 360'].filter(Boolean).join(' · ');
 
 /** Cleanup: the same movie or episode more than once. The best copy stays; the rest go to the recycle folder. */
 function DuplicateCopies() {
@@ -207,7 +228,7 @@ function DuplicateCopies() {
       <div className="dupes-head">
         <div>
           <h3>Duplicate copies ({extras})</h3>
-          <p className="muted">{data.groups.length} {data.groups.length === 1 ? 'title or episode has' : 'titles and episodes have'} more than one copy, on disk or in Plex and Jellyfin. MUSE keeps the best one by each title’s quality target and moves the others to the recycle folder, so you can undo it.</p>
+          <p className="muted">{data.groups.length} {data.groups.length === 1 ? 'title or episode has' : 'titles and episodes have'} more than one copy, on disk or in Plex and Jellyfin. Muse 360 keeps the best one by each title’s quality target and moves the others to the recycle folder, so you can undo it.</p>
         </div>
         {admin && <button className="pill pill-white" disabled={busy} onClick={() => clean()}>Clean up all · free {bytes(data.freeableBytes)}</button>}
       </div>
@@ -243,7 +264,7 @@ export const queueLabel = (q: QueueRow) =>
 export function Queue() {
   const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
   const remove = async (q: QueueRow, blocklist: boolean) => {
-    if (!confirm(`Remove ${q.release} from downloads?${blocklist ? ' MUSE won’t pick this release again and will look for another.' : ''}`)) return;
+    if (!confirm(`Remove ${q.release} from downloads?${blocklist ? ' Muse 360 won’t pick this release again and will look for another.' : ''}`)) return;
     try {
       await api(`/queue/${q.id}?deleteData=true&blocklist=${blocklist}`, { method: 'DELETE' });
       if (blocklist) await api(`/works/${q.workId}/search`, { method: 'POST' });
@@ -254,18 +275,17 @@ export function Queue() {
   };
   return (
     <div className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Downloads</h1>
-          <p className="lede">What MUSE is downloading right now. Progress updates live.</p>
-        </div>
-        <nav className="chips" aria-label="More about downloads">
-          <Link to="/wanted">Wanted</Link>
-          <Link to="/import-files">Import files</Link>
-          <Link to="/blocklist">Blocklist</Link>
-        </nav>
+      <div className="page-title-block">
+        <span className="page-kicker">Activity · Queue</span>
+        <h1 className="page-title">Downloads</h1>
       </div>
-      {!data ? <p className="empty">Loading…</p> : !data.length ? <p className="empty">Nothing downloading. MUSE checks your indexers regularly for wanted titles.</p> : (
+      <p className="lede">What Muse 360 is downloading right now. Progress updates live.</p>
+      {!data ? <p className="empty">Loading…</p> : !data.length ? (
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">Nothing downloading right now. Muse 360 checks your indexers regularly for wanted titles.</p>
+        </div>
+      ) : (
         <ul className="rows">
           {data.map((q) => (
             <li key={q.id} className="row">
@@ -306,7 +326,7 @@ function CalItem({ r, today, wide }: { r: CalRow; today: string; wide?: boolean 
   const label = s === 'have' && r.downloadedAt ? `Downloaded ${shortDate(r.downloadedAt)}` : CAL_STATUS[s];
   return (
     <Link to="/work/$id" params={{ id: r.workId }} className={`cal-item ${s}`} title={`${r.seriesTitle}, ${ep}: ${label}`}>
-      {r.posterPath && <img src={tmdbImg('w92', r.posterPath)} alt="" loading="lazy" />}
+      {r.posterPath && <img src={tmdbImg('w92', r.posterPath)} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
       <span>
         <strong>{r.seriesTitle}</strong>
         <small>{ep}</small>
@@ -345,7 +365,10 @@ export function Calendar() {
   return (
     <div className="page">
       <div className="page-head">
-        <h1 className="page-title">Calendar</h1>
+        <div className="page-title-block">
+          <span className="page-kicker">Schedule · Upcoming</span>
+          <h1 className="page-title">Calendar</h1>
+        </div>
         <div className="chips">
           <div className="chips" role="group" aria-label="View">
             <button aria-pressed={view === 'month'} onClick={() => pickView('month')}>Month</button>
@@ -363,7 +386,7 @@ export function Calendar() {
                 <option value="">Movies and TV</option><option value="tv">TV only</option><option value="movie">Movies only</option>
               </select>
             </label>
-            <label className="switch"><input type="checkbox" checked={feedFilter.monitored} onChange={(e) => setFeedFilter({ ...feedFilter, monitored: e.target.checked })} /> <span>Only what MUSE will download</span></label>
+            <label className="switch"><input type="checkbox" checked={feedFilter.monitored} onChange={(e) => setFeedFilter({ ...feedFilter, monitored: e.target.checked })} /> <span>Only what Muse 360 will download</span></label>
           </div>
           <a className="copy" href={feedUrl}>{feedUrl}</a>
         </div>
@@ -374,8 +397,14 @@ export function Calendar() {
           <button onClick={() => setMonth(today.slice(0, 7))} aria-pressed={month === today.slice(0, 7)}>Today</button>
           <button onClick={() => shift(1)} aria-label="Next month">›</button>
         </div>
-        <h2 className="cal-month" aria-live="polite">{monthName}</h2>
-        <input type="month" aria-label="Go to month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} />
+        <div className="cal-month-pick">
+          <h2 className="cal-month" aria-live="polite">{monthName}</h2>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="18" rx="3" />
+            <path d="M16 2v4M8 2v4M3 10h18" />
+          </svg>
+          <input type="month" aria-label="Go to month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} onClick={(e) => { try { e.currentTarget.showPicker?.(); } catch {} }} />
+        </div>
         <select aria-label="Show" value={type} onChange={(e) => setType(e.target.value)}>
           <option value="">Movies and TV</option><option value="tv">TV</option><option value="movie">Movies</option>
         </select>

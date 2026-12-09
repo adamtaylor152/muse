@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { img, tmdbImg } from './data.ts';
 import { toast, type IndexEntry } from './library.ts';
+import { LogoMark } from './logo.tsx';
 
 // ---------- Wanted ----------
 type WantedRow = { workId: string; title: string; year: number | null; kind: string; posterPath: string | null; count: number; labels: string[]; lastSearchAt: string | null; notOutUntil: string | null; downloading: number };
@@ -71,8 +72,11 @@ export function Wanted() {
     <div className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Wanted</h1>
-          <p className="lede">{tab === 'missing' ? 'Titles and episodes you don’t have yet.' : 'Files below the quality goal you set. MUSE keeps looking for better ones until they reach it.'}</p>
+          <div className="page-title-block">
+            <span className="page-kicker">Activity · Wanted</span>
+            <h1 className="page-title">Wanted</h1>
+          </div>
+          <p className="lede">{tab === 'missing' ? 'Titles and episodes you don’t have yet.' : 'Files below the quality goal you set. Muse 360 keeps looking for better ones until they reach it.'}</p>
         </div>
         <div className="chips" role="tablist" aria-label="Show">
           <button role="tab" aria-selected={tab === 'missing'} aria-pressed={tab === 'missing'} onClick={() => setTab('missing')}>Missing</button>
@@ -90,10 +94,13 @@ export function Wanted() {
         </label>
         {picked.size > 0
           ? <button className="pill pill-white" onClick={() => search({ workIds: [...picked] }, plural(picked.size, 'title'))}>Search {plural(picked.size, 'title')}</button>
-          : data && data.total > 0 && <button className="pill pill-white" onClick={() => confirm(`Search all ${plural(data.total, 'title')}? MUSE spaces the searches out so your indexers don’t limit you.`) && search({ tab, type, q: term || undefined }, `all ${plural(data.total, 'title')}`)}>Search all {data.total.toLocaleString()}</button>}
+          : data && data.total > 0 && <button className="pill pill-white" onClick={() => confirm(`Search all ${plural(data.total, 'title')}? Muse 360 spaces the searches out so your indexers don’t limit you.`) && search({ tab, type, q: term || undefined }, `all ${plural(data.total, 'title')}`)}>Search all {data.total.toLocaleString()}</button>}
       </div>
       {!data ? <p className="empty">Loading…</p> : !data.rows.length ? (
-        <p className="empty">{term ? `Nothing here matches “${term}”.` : tab === 'missing' ? 'Nothing missing. Every monitored title and aired episode is in your library.' : 'Everything has reached your quality goal.'}</p>
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">{term ? `Nothing here matches “${term}”.` : tab === 'missing' ? 'Nothing missing. Every monitored title and aired episode is in your library.' : 'Everything has reached your quality goal.'}</p>
+        </div>
       ) : (
         <>
           <p className="muted">{plural(data.total, 'title')}{tab === 'missing' ? '' : `, ${plural(data.items, 'file')} to improve`}. Newest first.
@@ -111,8 +118,8 @@ export function Wanted() {
                   </small>
                   <small className={r.notOutUntil ? 's-wanted' : r.downloading ? 's-available' : 'muted'}>
                     {r.downloading ? (r.kind === 'series' && tab === 'missing' ? (r.downloading >= r.count ? 'Downloading all of them now' : `Downloading ${r.downloading} of them now`) : 'Downloading now')
-                      : r.notOutUntil === 'unknown' ? 'No release date yet: MUSE starts looking once there is one.'
-                      : r.notOutUntil ? `Not out yet. MUSE starts looking on ${new Date(r.notOutUntil).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}.`
+                      : r.notOutUntil === 'unknown' ? 'No release date yet: Muse 360 starts looking once there is one.'
+                      : r.notOutUntil ? `Not out yet. Muse 360 starts looking on ${new Date(r.notOutUntil).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}.`
                       : r.lastSearchAt ? `Last searched ${ago(r.lastSearchAt)}` : 'Not searched yet'}
                   </small>
                 </div>
@@ -145,7 +152,7 @@ export function Blocklist() {
   const [picked, setPicked] = useState<ReadonlySet<number>>(new Set());
   const remove = async (body: { ids?: number[]; all?: boolean; search?: boolean }) => {
     const r = await api<{ removed: number }>('/blocklist/remove', { json: body });
-    toast(`${plural(r.removed, 'release')} can be picked again.${body.search ? ' MUSE is looking for them.' : ''}`);
+    toast(`${plural(r.removed, 'release')} can be picked again.${body.search ? ' Muse 360 is looking for them.' : ''}`);
     setPicked(new Set());
     reload();
   };
@@ -153,10 +160,13 @@ export function Blocklist() {
     <div className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Blocklist</h1>
-          <p className="lede">Releases MUSE won’t download again, because they failed or you turned them down. Remove one to let MUSE pick it again.</p>
+          <div className="page-title-block">
+            <span className="page-kicker">Activity · Blocklist</span>
+            <h1 className="page-title">Blocklist</h1>
+          </div>
+          <p className="lede">Releases Muse 360 won’t download again, because they failed or you turned them down. Remove one to let Muse 360 pick it again.</p>
         </div>
-        {data && data.total > 0 && <button className="pill pill-glass" onClick={() => confirm(`Let MUSE pick all ${plural(data.total, 'release')} again?`) && remove({ all: true })}>Clear the blocklist</button>}
+        {data && data.total > 0 && <button className="pill pill-glass" onClick={() => confirm(`Let Muse 360 pick all ${plural(data.total, 'release')} again?`) && remove({ all: true })}>Clear the blocklist</button>}
       </div>
       <div className="toolbar">
         <label className="select-label grow"><span className="sr-only">Filter</span><input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by title or release" /></label>
@@ -165,7 +175,12 @@ export function Blocklist() {
           <button className="pill pill-glass" onClick={() => remove({ ids: [...picked] })}>Just remove</button>
         </>}
       </div>
-      {!data ? <p className="empty">Loading…</p> : !data.rows.length ? <p className="empty">{term ? `Nothing matches “${term}”.` : 'Nothing is blocked. When a download fails, its release lands here so MUSE tries a different one.'}</p> : (
+      {!data ? <p className="empty">Loading…</p> : !data.rows.length ? (
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">{term ? `Nothing matches “${term}”.` : 'Nothing is blocked. When a download fails, its release lands here so Muse 360 tries a different one.'}</p>
+        </div>
+      ) : (
         <ul className="rows">
           {data.rows.map((b) => (
             <li key={b.id} className="row">
@@ -262,8 +277,11 @@ export function ImportFiles() {
 
   return (
     <div className="page">
-      <h1 className="page-title">Import files</h1>
-      <p className="lede">Bring in files you already have from any folder MUSE can see. MUSE suggests which title and episodes each file is; fix anything that’s wrong, then import.</p>
+      <div className="page-title-block">
+        <span className="page-kicker">Activity · Import</span>
+        <h1 className="page-title">Import files</h1>
+      </div>
+      <p className="lede">Bring in files you already have from any folder Muse 360 can see. Muse 360 suggests which title and episodes each file is; fix anything that’s wrong, then import.</p>
       <form className="inline-form" onSubmit={scan}>
         <label className="field grow">Folder
           <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/downloads/finished" required pattern="/.*" title="A full path, starting with /" />
@@ -306,7 +324,7 @@ export function ImportFiles() {
               <button aria-pressed={mode === 'keep'} onClick={() => setMode('keep')}>Keep the originals</button>
               <button aria-pressed={mode === 'move'} onClick={() => setMode('move')}>Move them into the library</button>
             </div>
-            <small className="muted block">{mode === 'keep' ? 'MUSE hardlinks each file, or copies it when the library is on another drive. The originals stay where they are, so torrents keep seeding.' : 'The files leave this folder. Use this for files you don’t need to keep seeding.'}</small>
+            <small className="muted block">{mode === 'keep' ? 'Muse 360 hardlinks each file, or copies it when the library is on another drive. The originals stay where they are, so torrents keep seeding.' : 'The files leave this folder. Use this for files you don’t need to keep seeding.'}</small>
             <button className="pill pill-white" disabled={!ready.length} onClick={go}>{mode === 'move' ? 'Move' : 'Import'} {plural(ready.length, 'file')}</button>
           </>
         )
