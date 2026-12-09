@@ -96,8 +96,8 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
  * ponytail: reads every watched and every rated item each run; Plex has no "changed since" for either.
  */
 export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
-  const { rows: people } = await db.query<{ id: string; username: string; plexId: string }>(
-    `select u.id, u.username, u.plex_id as "plexId" from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null where u.plex_id is not null`);
+  const { rows: people } = await db.query<{ id: string; username: string; plexId: string; ratingsIn: boolean }>(
+    `select u.id, u.username, u.plex_id as "plexId", u.plex_ratings_in as "ratingsIn" from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null where u.plex_id is not null`);
   const { rows: servers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind = 'plex'`);
   let changed = false;
   for (const u of people) {
@@ -119,7 +119,9 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
           const sections = (await plex.sections()).filter((x) => x.type === 'movie' || x.type === 'show');
           for (const sec of sections) {
             for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'episode', watched: true })) seen.set(it.ratingKey, it.lastViewedAt);
-            for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) stars.set(it.ratingKey, it.userRating || undefined);
+            // Ratings only for those who asked for them, and only whole numbers (what stars give: 1–10). A decimal is
+            // a score a tool wrote (Kometa and the like), not theirs: that title is left out, so its MUSE rating stays.
+            if (u.ratingsIn) for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) if (!it.userRating || Number.isInteger(it.userRating)) stars.set(it.ratingKey, it.userRating || undefined);
           }
           read = sections.map((x) => x.key);
         });
@@ -146,7 +148,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
       }
     }
     if (!failed) {
-      await applyPlexRatings(db, u.id, rated, since); // only after every server was read, so a server that's away clears nothing
+      if (u.ratingsIn) await applyPlexRatings(db, u.id, rated, since); // only after every server was read, so a server that's away clears nothing
       await resolve(db, `plex-watched:${u.id}`);
     }
     else {
