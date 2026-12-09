@@ -33,28 +33,36 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (!items.length) return { rating, onPlex: false };
     const token = await userPlexToken(db, me.id);
     if (!token) return { rating, onPlex: false, note: 'Sign in with Plex once so MUSE can rate it on your Plex account too.' };
-    try {
-      for (const [serverId, list] of Map.groupBy(items, (it) => it.serverId)) {
-        const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
+    // Every server gets its turn: one that's away doesn't stop the others.
+    const missed: string[] = [];
+    let sent = 0;
+    for (const [serverId, list] of Map.groupBy(items, (it) => it.serverId)) {
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
+      try {
         const access = await serverToken(token, row!.settings.machineId, f);
-        if (!access) continue; // not shared with them
+        if (!access) { missed.push(`${row!.name} isn’t shared with your Plex account`); continue; }
         await withPlex(db, { ...row!, settings: { ...row!.settings, token: access } }, f, async (plex) => {
           for (const it of list) await plex.setRating(it.key, rating);
         });
+        sent++;
+      } catch (e) {
+        if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+        missed.push(`${row!.name} didn’t take it: ${(e as Error).message}`);
       }
-    } catch (e) {
-      if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
-      return { rating, onPlex: false, note: `Rated in MUSE, but Plex didn’t take it: ${(e as Error).message}` };
     }
-    return { rating, onPlex: true };
+    if (!missed.length) return { rating, onPlex: true };
+    return { rating, onPlex: sent > 0, note: `Rated in MUSE${sent ? ' and on Plex' : ''}, but ${missed.join('; ')}.` };
   });
 }
 
 /**
- * What one person has rated on Plex, read from every server and library in `read`: those ratings replace theirs in
- * MUSE, and MUSE ratings of titles those libraries have but that are unrated on Plex go (Plex is where they were cleared).
+ * What one person has rated on Plex: every film and show Plex returned (`seen`), with their rating where they have one.
+ * Those ratings replace theirs in MUSE, and MUSE ratings of titles Plex returned unrated go (Plex is where they were
+ * cleared), unless another copy of the title is rated. A rating changed in MUSE since `since` (when the read began) is
+ * left alone: it's newer than what was read.
  */
-export async function applyPlexRatings(db: pg.Pool, userId: string, rated: { serverId: string; key: string; rating: number }[], read: { serverId: string; section: string }[]) {
+export async function applyPlexRatings(db: pg.Pool, userId: string, seen: { serverId: string; key: string; rating?: number }[], since: Date) {
+  const rated = seen.filter((x): x is typeof x & { rating: number } => x.rating !== undefined);
   const r = await db.query(
     `with plex as (
        select mi.work_id, max(round(x.rating))::smallint as rating
@@ -62,13 +70,13 @@ export async function applyPlexRatings(db: pg.Pool, userId: string, rated: { ser
          join media_item mi on mi.server_id = x.server_id and mi.key = x.key and mi.type in ('movie', 'show') and mi.work_id is not null
        where x.rating >= 1 group by 1
      ), cleared as (
-       delete from user_rating u using media_item mi
-       where u.user_id = $1 and mi.work_id = u.work_id and mi.type in ('movie', 'show')
-         and (mi.server_id, mi.section_key) in (select * from unnest($5::uuid[], $6::text[]))
-         and u.work_id not in (select work_id from plex)
+       delete from user_rating u using unnest($5::uuid[], $6::text[]) as x(server_id, key), media_item mi
+       where u.user_id = $1 and u.rated_at < $7 and mi.server_id = x.server_id and mi.key = x.key and mi.work_id = u.work_id
+         and mi.type in ('movie', 'show') and u.work_id not in (select work_id from plex)
      )
      insert into user_rating (user_id, work_id, rating) select $1, work_id, least(rating, 10) from plex
-     on conflict (user_id, work_id) do update set rating = excluded.rating, rated_at = now() where user_rating.rating <> excluded.rating`,
-    [userId, rated.map((x) => x.serverId), rated.map((x) => x.key), rated.map((x) => x.rating), read.map((x) => x.serverId), read.map((x) => x.section)]);
+     on conflict (user_id, work_id) do update set rating = excluded.rating, rated_at = now()
+       where user_rating.rating <> excluded.rating and user_rating.rated_at < $7`,
+    [userId, rated.map((x) => x.serverId), rated.map((x) => x.key), rated.map((x) => x.rating), seen.map((x) => x.serverId), seen.map((x) => x.key), since]);
   return r.rowCount;
 }

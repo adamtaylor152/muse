@@ -5,6 +5,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { savePlexToken } from '../src/identity.ts';
+import { applyPlexRatings } from '../src/ratings.ts';
 import { syncPlexWatched } from '../src/watched.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -17,6 +18,7 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   const sent: string[] = [];
   const onPlex = new Map<string, number>(); // the kid's Plex ratings: rating key → 1–10
   let down = false;
+  const gone = new Set<string>(); // keys Plex no longer returns
   const fake = (async (input: string | URL, init?: RequestInit) => {
     const u = new URL(String(input));
     const token = new Headers(init?.headers).get('x-plex-token');
@@ -34,7 +36,7 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
     if (u.pathname === '/library/sections') return Response.json({ MediaContainer: { Directory: [{ key: '1', type: 'movie', title: 'Films' }, { key: '2', type: 'show', title: 'TV' }] } });
     const sec = /^\/library\/sections\/(\d)\/all$/.exec(u.pathname);
     if (sec && !u.searchParams.has('unwatched')) {
-      const keys = sec[1] === '1' ? ['10', '11'] : ['20'];
+      const keys = (sec[1] === '1' ? ['10', '11'] : ['20']).filter((k) => !gone.has(k));
       const list = keys.map((k) => ({ ratingKey: k, type: sec[1] === '1' ? 'movie' : 'show', title: k, ...(onPlex.has(k) ? { userRating: onPlex.get(k) } : {}) }));
       return Response.json({ MediaContainer: { totalSize: list.length, size: list.length, Metadata: list } });
     }
@@ -89,5 +91,27 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   onPlex.set('10', 6).set('11', 10);
   assert.deepEqual((await rate(alien, null)).json(), { rating: null, onPlex: true });
   assert.deepEqual(sent, ['kid-on-m1 11=-1']);
+  onPlex.delete('11');
+
+  // A title Plex no longer returns (gone before the library sync noticed) keeps its rating.
+  await rate(bear, 9);
+  gone.add('20');
+  await syncPlexWatched(db, fake);
+  assert.equal((await mine())['The Bear'], 9);
+  gone.clear();
+  onPlex.set('20', 9);
+
+  // A rating changed in MUSE after a read began isn't overwritten or cleared by that read.
+  await applyPlexRatings(db, kid.id, [{ serverId: srv.id, key: '10', rating: 2 }, { serverId: srv.id, key: '20' }], new Date(Date.now() - 3_600_000));
+  assert.deepEqual([(await mine()).Dune, (await mine())['The Bear']], [6, 9]);
+
+  // Two servers have it and one fails: the other still gets it, and the answer says which didn't.
+  const { rows: [cabin] } = await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Cabin', '{"url":"http://cabin:32400","token":"owner","machineId":"M1"}') returning id`);
+  await db.query(`insert into media_item (server_id, key, section_key, type, title, work_id, match) values ($1, '10', '1', 'movie', 'Dune', $2, 'matched')`, [cabin.id, dune]);
+  sent.length = 0;
+  const both = (await rate(dune, 7)).json();
+  assert.deepEqual(sent, ['kid-on-m1 10=7']);
+  assert.equal(both.onPlex, true);
+  assert.match(both.note, /Cabin didn’t take it/);
   await app.close();
 });
