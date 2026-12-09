@@ -294,6 +294,8 @@ export interface PlexItem {
   /** Watch state of the token's user. */
   viewCount: number;
   lastViewedAt?: number;
+  /** The token's user's rating, 1–10. */
+  userRating?: number;
   files: string[];
 }
 
@@ -373,6 +375,7 @@ export function toPlexItem(m: Record<string, any>): PlexItem {
     duration: m.duration,
     viewCount: Number(m.viewCount ?? 0),
     lastViewedAt: m.lastViewedAt,
+    userRating: m.userRating === undefined ? undefined : Number(m.userRating),
     files,
   };
 }
@@ -573,6 +576,11 @@ export class PlexServer {
     await requestJson(this.#fetch, `${this.url}/:/${watched ? 'scrobble' : 'unscrobble'}${query({ identifier: 'com.plexapp.plugins.library', key: ratingKey })}`, {
       headers: this.#headers(),
     });
+  }
+
+  /** Rate an item 1–10 as the token's account (5 stars, halves allowed); null clears it. */
+  async setRating(ratingKey: string, rating: number | null): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/:/rate${query({ key: ratingKey, identifier: 'com.plexapp.plugins.library', rating: rating ?? -1 })}`, { method: 'PUT', headers: this.#headers() });
   }
 
   async watchState(ratingKey: string): Promise<{ viewCount: number; lastViewedAt?: number } | null> {
