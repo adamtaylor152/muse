@@ -78,11 +78,12 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   onPlex.set('10', 6).set('11', 10);
   await syncPlexWatched(db, fake);
   assert.deepEqual(await mine(), { Dune: 8, 'The Bear': 9, 'Not on Plex': 6 }, 'nothing comes in while it’s off');
-  assert.deepEqual((await app.inject({ url: '/api/me/plex-ratings', headers: k })).json(), { in: false });
+  assert.deepEqual((await app.inject({ url: '/api/me/plex-ratings', headers: k })).json(), { in: false, plex: true });
   assert.deepEqual((await app.inject({ method: 'PUT', url: '/api/me/plex-ratings', headers: k, payload: { in: true } })).json(), { in: true });
 
   // Turning it on reads their Plex straight away: Dune re-rated there, Alien rated there, The Bear cleared there.
   for (let i = 0; i < 50 && (await mine()).Alien !== 10; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(await mine(), { Dune: 6, Alien: 10, 'Not on Plex': 6 }, 'brought in by the read turning it on started');
   await syncPlexWatched(db, fake); // and the scheduled read agrees
   assert.deepEqual(await mine(), { Dune: 6, Alien: 10, 'Not on Plex': 6 });
 

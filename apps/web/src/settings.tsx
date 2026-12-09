@@ -1315,10 +1315,9 @@ function Sharing() {
 
 /** Ratings made on Plex come into MUSE only when you ask: tools like Kometa fill Plex's rating with scores in bulk. */
 function PlexRatingsIn() {
-  const { data: sharing } = useApi<{ plex: boolean }>('/me/sharing', ['plex-link']);
-  const { data, setData } = useApi<{ in: boolean }>('/me/plex-ratings');
-  if (!sharing?.plex || !data) return null;
-  const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ in: on }), (e: Error) => toast(e.message));
+  const { data, setData } = useApi<{ in: boolean; plex: boolean }>('/me/plex-ratings', ['plex-link']);
+  if (!data?.plex) return null;
+  const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ ...data, in: on }), (e: Error) => toast(e.message));
   return (
     <label className="switch">
       <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
