@@ -5,6 +5,7 @@ import { ago, announce, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
 import { toast } from './library.ts';
+import { LogoMark } from './logo.tsx';
 
 /** Plex avatars through MUSE's image cache (plex.tv isn't asked again, and the browser never calls it). */
 export const avatarSrc = (url: string) => (url.startsWith('https://plex.tv/') ? img(url) : url);
@@ -26,13 +27,45 @@ const DECISION: Record<string, string> = { 'direct play': 'Direct play', 'direct
 const episodeLabel = (p: { showTitle: string | null; season: number | null; episode: number | null; title: string }) =>
   p.showTitle ? `${p.showTitle} · S${p.season ?? '?'} E${p.episode ?? '?'} · ${p.title}` : p.title;
 
-/** A person's picture, or their initial when there isn't one. */
+const AVATAR_TONES = [
+  ['#2b8fc7', '#13324d', '#dff4ff'], // sapphire cyan
+  ['#5b59d6', '#1c1d52', '#e6e5ff'], // studio indigo
+  ['#9b4bc9', '#38174d', '#f5e0ff'], // plum violet
+  ['#248f84', '#0e3633', '#d6faf5'], // deep teal
+  ['#c47c2b', '#45280d', '#ffeed6'], // warm amber
+  ['#be4b69', '#471826', '#ffe3ea'], // cinema rose
+  ['#3f6ec4', '#16274a', '#e0ecff'], // slate cobalt
+  ['#2c8c5b', '#103623', '#dafae8'], // pine emerald
+] as const;
+
+function avatarTone(name: string) {
+  let h = 2166136261;
+  for (const ch of name.trim().toLowerCase()) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+  return AVATAR_TONES[(h >>> 0) % AVATAR_TONES.length]!;
+}
+
+function initialsOf(name: string) {
+  const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0]![0]! + parts[1]![0]!).toUpperCase();
+  return (parts[0]?.slice(0, 1) || '?').toUpperCase();
+}
+
+/** A person's picture, or a deterministic studio-toned monogram when there isn't one. */
 export function Face({ name, avatar, size = 32 }: { name: string; avatar: string | null; size?: number }) {
   const [broken, setBroken] = useState(false);
-  const style = { width: size, height: size, fontSize: size * 0.44 };
-  return avatar && !broken
-    ? <img className="avatar" src={avatarSrc(avatar)} alt="" style={style} onError={() => setBroken(true)} referrerPolicy="no-referrer" />
-    : <span className="avatar" style={style} aria-hidden="true">{name.slice(0, 1).toUpperCase()}</span>;
+  if (avatar && !broken) {
+    return <img className="avatar" src={avatarSrc(avatar)} alt="" style={{ width: size, height: size }} onError={() => setBroken(true)} referrerPolicy="no-referrer" />;
+  }
+  const [hi, lo, fg] = avatarTone(name);
+  const label = initialsOf(name);
+  const style = {
+    width: size,
+    height: size,
+    fontSize: Math.round(size * (label.length > 1 ? 0.37 : 0.44)),
+    background: `radial-gradient(120% 120% at 25% 15%, ${hi}, ${lo} 85%)`,
+    color: fg,
+  };
+  return <span className="avatar avatar-mono" style={style} aria-hidden="true">{label}</span>;
 }
 
 /** Mark a movie, a season or one episode watched (or not) for yourself, here and on Plex. Says what happened, and everything showing who watched what reloads. */
@@ -144,10 +177,29 @@ function TitlePlay({ p }: { p: Play }) {
 }
 
 const SHOWN = 5;
-/** The plays of one title, on its page. */
-export function WatchHistory({ workId }: { workId: string }) {
-  const { data } = useApi<Play[]>(`/history?workId=${workId}&limit=20`);
+export function useWorkPlays(workId: string) {
+  return useApi<Play[]>(`/history?workId=${workId}&limit=20`);
+}
+
+/** The plays of one title, on its page (or embedded inside the Library & Activity hub). */
+export function WatchHistory({ workId, embedded = false }: { workId: string; embedded?: boolean }) {
+  const { data } = useWorkPlays(workId);
   const [all, setAll] = useState(false);
+  if (embedded) {
+    if (!data) return <p className="hub-empty muted">Loading…</p>;
+    if (!data.length) return <p className="hub-empty muted">No plays recorded yet.</p>;
+    const people = new Set(data.map((p) => p.account)).size;
+    const summary = `${data.length}${data.length === 20 ? '+' : ''} play${data.length > 1 ? 's' : ''}${people > 1 ? ` by ${people} people` : ''}`;
+    return (
+      <div className="watch-history-embedded">
+        <ol className="hub-list">{(all ? data : data.slice(0, SHOWN)).map((p) => <TitlePlay key={`${p.serverId}:${p.id}`} p={p} />)}</ol>
+        <div className="hub-list-foot">
+          <span className="muted">{summary}</span>
+          {data.length > SHOWN && <button className="link-btn" aria-expanded={all} onClick={() => setAll(!all)}>{all ? 'Show less' : `Show all (${data.length})`}</button>}
+        </div>
+      </div>
+    );
+  }
   if (!data?.length) return null;
   const people = new Set(data.map((p) => p.account)).size;
   // ponytail: counts what the last 20 plays hold; a server-side total if anyone needs the true count.
@@ -231,7 +283,10 @@ export function History() {
 
   return (
     <div className="page">
-      <h1 className="page-title">History</h1>
+      <div className="page-title-block">
+        <span className="page-kicker">Playback · Log</span>
+        <h1 className="page-title">History</h1>
+      </div>
       <NowPlaying />
       {people.length > 1 && (
         <div className="chips" role="group" aria-label="Whose plays">
@@ -240,7 +295,12 @@ export function History() {
         </div>
       )}
       {error && <p className="empty">{error}</p>}
-      {plays && !plays.length && <p className="empty">Nothing watched yet. Plays show up here as people watch on your Plex servers; you can also bring in Plex’s own history from Settings, Plex and Jellyfin.</p>}
+      {plays && !plays.length && (
+        <div className="empty-card">
+          <LogoMark size={28} />
+          <p className="empty">Nothing watched yet. Plays show up here as people watch on your Plex servers; you can also bring in Plex’s own history from Settings, Plex and Jellyfin.</p>
+        </div>
+      )}
       {plays && plays.length > 0 && <ol className="grouped plays">{plays.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} />)}</ol>}
       {more && <div className="toolbar"><button className="pill pill-glass" onClick={() => void load(plays?.at(-1)?.startedAt)}>Show more</button></div>}
     </div>
