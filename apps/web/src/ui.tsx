@@ -146,6 +146,7 @@ export function WideCard({ item, label, progress, stalled }: { item: Item; label
 export function Shelf({ title, children, more }: { title: string; children: ReactNode; more?: { to: string; label: string } }) {
   const track = useRef<HTMLDivElement>(null);
   const page = (dir: 1 | -1) => track.current?.scrollBy({ left: dir * track.current.clientWidth * 0.85, behavior: 'smooth' });
+  if (Array.isArray(children) && children.length === 0) return null; // e.g. a row with nothing within a kid's rating cap
   return (
     <section className="shelf" aria-label={title}>
       <div className="shelf-head">
