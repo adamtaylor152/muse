@@ -11,7 +11,7 @@ import { acquireRoutes } from './routes-acquire.ts';
 import { authRoutes } from './auth.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
-import { peopleRoutes } from './routes-people.ts';
+import { capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
 import { watchlistRoutes } from './watchlist.ts';
 import { listsRoutes } from './lists.ts';
 import { trakt, traktRoutes } from './trakt.ts';
@@ -130,6 +130,27 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 
+  // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
+  const titleRecord = (kind: 'movie' | 'tv', id: number, query: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(query).toString();
+    return cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
+      const omdbKey = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
+      const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
+      return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
+    }), 'title');
+  };
+
+  // Someone with a rating cap (a kid's Plex Home profile, or set by an admin) sees only titles rated within it; one
+  // with no US rating (or "NR") is left out too. ponytail: one cached title lookup per result, 20 a page.
+  const capped = async <T extends { id: number }>(rows: T[], cap: string, kindOf: (r: T) => string) => {
+    const keep = await Promise.all(rows.map(async (r) => {
+      const kind = kindOf(r);
+      if (kind !== 'movie' && kind !== 'tv') return true; // people
+      return withinCap(certification(await titleRecord(kind, r.id).catch(() => ({}))), cap);
+    }));
+    return rows.filter((_, i) => keep[i]);
+  };
+
   // Discovery data: the local cache first, then the shared aggregator, then TMDB itself (if this install has a key).
   const viaAggregator = async <T>(path: string, direct: () => Promise<T>): Promise<T> => {
     if (agg) {
@@ -143,10 +164,22 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   };
 
   app.get<{ Params: { '*': string }; Querystring: Record<string, string> }>('/api/tmdb/*', async (req, reply) => {
-    const path = req.params['*'];
+    let path = req.params['*'];
     if (!/^[a-z0-9_/-]+$/i.test(path) || path.includes('..')) return reply.code(400).send({ error: 'Bad path' });
+    const cap = req.user?.ratingCap;
+    // Under a cap, the popular and upcoming rows ask TMDB for titles rated up to it (else most would be filtered away).
+    const top = cap ? capTop(cap) : undefined;
+    const rated = { movie: top?.movie, tv: top?.tv }[path.split('/')[0]!];
+    if (rated && /^(movie\/(popular|upcoming)|tv\/popular)$/.test(path)) {
+      Object.assign(req.query, { certification_country: 'US', 'certification.lte': rated, sort_by: 'popularity.desc' },
+        path === 'movie/upcoming' ? { 'primary_release_date.gte': new Date().toISOString().slice(0, 10) } : {});
+      path = `discover/${path.split('/')[0]}`;
+    }
     const qs = new URLSearchParams(req.query).toString();
-    return cachedJson(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
+    const data = await cachedJson<{ results?: { id: number; media_type?: string }[] }>(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
+    if (!cap || !Array.isArray(data?.results)) return data;
+    const fallback = /(^|\/)tv(\/|$)/.test(path) ? 'tv' : 'movie';
+    return { ...data, results: await capped(data.results, cap, (r) => r.media_type ?? fallback) };
   });
 
   // What's popular across MUSE installs this week, from the aggregator (only it can count installs). Nothing without one.
@@ -154,24 +187,24 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
     schema: { querystring: { type: 'object', required: ['kind'], properties: { kind: { enum: ['movie', 'tv'] } } } },
   }, async (req) => {
     if (!agg) return { titles: [] };
-    return agg.json<{ titles: unknown[] }>(`/v1/popular?kind=${req.query.kind}&days=7&limit=20`).catch(() => ({ titles: [] }));
+    const data = await agg.json<{ titles: { id: number }[] }>(`/v1/popular?kind=${req.query.kind}&days=7&limit=20`).catch(() => ({ titles: [] }));
+    return req.user?.ratingCap ? { titles: await capped(data.titles, req.user.ratingCap, () => req.query.kind) } : data;
   });
 
-  // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
+  // A title page (refused above the viewer's rating cap).
   app.get<{ Params: { kind: 'movie' | 'tv'; id: number }; Querystring: { language?: string; include_video_language?: string } }>('/api/title/:kind/:id', {
     schema: {
       params: { type: 'object', properties: { kind: { enum: ['movie', 'tv'] }, id: { type: 'integer', minimum: 1 } } },
       querystring: { type: 'object', additionalProperties: false, properties: { language: { type: 'string', pattern: '^[a-zA-Z-]{2,10}$' }, include_video_language: { type: 'string', pattern: '^[a-z,]{0,30}$' } } },
     },
-  }, async (req) => {
+  }, async (req, reply) => {
     const { kind, id } = req.params;
     const query = Object.fromEntries(Object.entries(req.query).filter(([, v]) => v)) as Record<string, string>;
-    const qs = new URLSearchParams(query).toString();
-    return cachedJson(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
-      const omdbKey = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
-      const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
-      return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
-    }), 'title');
+    const t = await titleRecord(kind, id, query);
+    const cert = certification(t);
+    const cap = req.user?.ratingCap;
+    if (cap && !withinCap(cert, cap)) return reply.code(403).send({ error: cert && cert !== 'NR' ? `This is rated ${cert}, above your limit of ${cap}` : `This has no age rating, so it’s outside your limit of ${cap}` });
+    return t;
   });
 
 
