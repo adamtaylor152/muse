@@ -10,12 +10,28 @@ let drop: () => Promise<void>;
 before(async () => { if (url) ({ db, drop } = await testDb('stop_stream')); });
 after(async () => { if (url) await drop(); });
 
-// A Plex server with one stream playing; terminate ends it (or is refused, as on a server without Plex Pass).
+// Plex and Jellyfin servers with active streams; terminate ends them (or is refused, as on a Plex server without Plex Pass).
 let playing = true;
+let jfPlaying = true;
 let refuse = false;
 const ended: string[] = [];
 const fake = (async (input: string | URL, init?: RequestInit) => {
   const u = new URL(String(input));
+  if (u.host === 'jf') {
+    if (u.pathname === '/Sessions') {
+      return Response.json(jfPlaying ? [{ Id: 'jf-7', UserId: 'u1', UserName: 'kid', PlayState: { IsPaused: false, PlayMethod: 'DirectPlay' }, NowPlayingItem: { Id: 'm1', Type: 'Movie', Name: 'Dune' } }] : []);
+    }
+    if (u.pathname === '/Sessions/jf-7/Message') {
+      ended.push(`jf-msg:${JSON.parse(String(init?.body)).Text}`);
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/Sessions/jf-7/Playing/Stop') {
+      jfPlaying = false;
+      ended.push('jf-stop:jf-7');
+      return new Response(null, { status: 204 });
+    }
+    return new Response('not found', { status: 404 });
+  }
   assert.equal(new Headers(init?.headers).get('x-plex-token'), 'owner');
   if (u.pathname === '/status/sessions') {
     return Response.json({ MediaContainer: { size: playing ? 1 : 0, Metadata: playing ? [{ sessionKey: '7', ratingKey: '10', type: 'movie', title: 'Dune', Session: { id: 'abc' }, Player: { state: 'playing' }, User: { id: '501', title: 'kid' } }] : [] } });
@@ -29,7 +45,7 @@ const fake = (async (input: string | URL, init?: RequestInit) => {
   return new Response('not found', { status: 404 });
 }) as unknown as typeof fetch;
 
-test('an admin stops a Plex stream with a message; members can’t; a stream that ended or a refusal says so', { skip }, async () => {
+test('an admin stops a Plex or Jellyfin stream with a message; members can’t; a stream that ended or a refusal says so', { skip }, async () => {
   const app = buildApp({ db, fetch: fake });
   const pw = await hashPassword('a password');
   await db.query(`insert into app_user (username, password_hash, roles) values ('boss', $1, '{admin}'), ('kid', $1, '{request}')`, [pw]);
@@ -50,6 +66,8 @@ test('an admin stops a Plex stream with a message; members can’t; a stream tha
   playing = true;
   await stop(srv.id, { session: '7:10:1700000000000', reason: '  ' });
   assert.equal(ended[1], 'abc This stream was stopped by the server owner.', 'a blank message gets the default');
-  assert.equal((await stop(jf.id, { session: 'x:y:1' })).statusCode, 404, 'Plex only');
+  assert.deepEqual((await stop(jf.id, { session: 'jf-7:m1:1', reason: 'Dinner time!' })).json(), { stopped: true });
+  assert.ok(ended.includes('jf-msg:Dinner time!') && ended.includes('jf-stop:jf-7'), 'Jellyfin message + stop sent');
+  assert.equal((await stop(jf.id, { session: 'jf-7:m1:1' })).statusCode, 404, 'ended Jellyfin stream returns 404');
   await app.close();
 });

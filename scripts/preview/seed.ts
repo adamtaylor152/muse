@@ -398,6 +398,81 @@ for (const [who, type, id, source, daysAgo] of WATCHLISTS) {
 // The server's worker picks these up when it starts: real searches against the stand-in indexer, sent to the stand-in clients.
 await db.query(`delete from job`);
 for (const id of downloads) await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+
+// ---------- Showcase: Leaving Soon retention, playback policy, Plex Music plays & request routing rules ----------
+await setSetting(db, 'retention', {
+  keepDaysAfterWatched: 60,
+  graceDays: 14,
+  collectionName: 'Leaving Soon',
+  pinToHome: true,
+  rescueOnPlay: true,
+  autoRecycle: false,
+});
+await setSetting(db, 'playback.policy', {
+  concurrentLimit: 2,
+  enforceConcurrent: false,
+  autoStopPausedMinutes: 45,
+  pausedMessage: 'Your stream has been paused for a while, freeing up the server.',
+  guard4kTranscode: 'alert',
+  transcode4kMessage: '4K HDR is transcoding on your player — pick the 1080p copy or set remote quality to Original.',
+  exemptUserIds: [],
+  dryRun: true,
+});
+await setSetting(db, 'subtitles.policy', { enabled: false, languages: ['en'], fix4kBurnIn: true, hearingImpaired: false });
+
+const inception = await workByTmdb(27205);
+if (batman) {
+  await db.query(
+    `insert into retention_item (work_id, status, queued_at, expires_at, reason) values ($1, 'queued', now() - interval '6 days', now() + interval '8 days', 'Watched 100 days ago') on conflict (work_id) do nothing`,
+    [batman],
+  );
+}
+if (inception) {
+  await db.query(
+    `insert into retention_item (work_id, status, queued_at, expires_at, reason) values ($1, 'queued', now() - interval '11 days', now() + interval '3 days', 'Watched 200 days ago') on conflict (work_id) do nothing`,
+    [inception],
+  );
+}
+
+// Sample Request Override Rule routing Japanese Animation / Anime requests to the default 1080p target.
+const { rows: [defaultTarget] } = await db.query<{ id: string }>(`select id from quality_target order by is_default desc, name limit 1`);
+const { rows: [tvRoot] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'series' limit 1`);
+if (defaultTarget) {
+  await db.query(
+    `insert into request_rule (name, priority, enabled, media_type, genres, languages, target_id, root_folder_id)
+     values ('Anime → 1080p TV', 10, true, 'tv', '{Animation}', '{ja}', $1, $2)`,
+    [defaultTarget.id, tvRoot?.id ?? null],
+  );
+}
+
+// Sample Plex Music / Plexamp track plays so History → Music and Stats → Top Music have real listening activity.
+const MUSIC_TRACKS = [
+  ['Radiohead', 'In Rainbows', 'Weird Fishes/Arpeggi', 318_000],
+  ['Daft Punk', 'Random Access Memories', 'Giorgio by Moroder', 544_000],
+  ['Khruangbin', 'The Universe Smiles Upon You', 'White Gloves', 218_000],
+  ['Bonobo', 'Migration', 'Kerala', 237_000],
+] as const;
+const musicEvents: Record<string, unknown>[] = [];
+for (let i = 0; i < MUSIC_TRACKS.length; i++) {
+  const [artist, album, track, dur] = MUSIC_TRACKS[i]!;
+  const who = WATCH[i % WATCH.length]!;
+  const start = new Date(Date.now() - (i + 1) * 3 * 3_600_000);
+  const base = {
+    server_id: plex!.id, session: `preview-music-${i}`, item_key: `tr-${i}`, account: who.account, account_name: who.name,
+    media_type: 'track', title: track, show_title: artist, album_title: album, duration_ms: dur,
+    decision: 'direct play', player: { title: 'iPhone', product: 'Plexamp', platform: 'iOS', local: false },
+  };
+  musicEvents.push({ ...base, state: 'playing', position_ms: 0, at: start }, { ...base, state: 'stopped', position_ms: dur, at: new Date(start.getTime() + dur) });
+}
+await db.query(
+  `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, album_title, state, position_ms, duration_ms, decision, player, at)
+   select server_id, session, item_key, account, account_name, media_type, title, show_title, album_title, state, position_ms, duration_ms, decision, player, at
+   from jsonb_to_recordset($1) as x(server_id uuid, session text, item_key text, account text, account_name text, media_type text, title text, show_title text, album_title text,
+     state text, position_ms int, duration_ms int, decision text, player jsonb, at timestamptz)`,
+  [JSON.stringify(musicEvents)],
+);
+await refreshPlays(db);
+
 // A couple of files in a folder to try Import files on.
 fakeFile(join(ROOT, 'incoming/Past.Lives.2023.1080p.BluRay.x264.DTS-NORTHWIND/Past.Lives.2023.1080p.BluRay.x264.DTS-NORTHWIND.mkv'), 9 * GB);
 fakeFile(join(ROOT, 'incoming/The.Bear.S02E04.1080p.WEB-DL.DDP5.1.H.264-QUILL.mkv'), 1.8 * GB);

@@ -236,22 +236,28 @@ export class ServerActivity {
 
   async #applyStopPolicy(s: PlexSession, reason: string, trigger: string, policy: PlaybackPolicy, workId?: string) {
     const who = s.user?.title ?? 'Someone';
-    if (policy.dryRun || this.row.kind !== 'plex' || !s.sessionId) {
+    const sessionId = s.sessionId ?? (this.row.kind !== 'plex' ? s.sessionKey : undefined);
+    if (policy.dryRun || !sessionId) {
       await logActivity(this.db, {
         kind: 'playback-policy',
         workId,
         message: `[Dry run] Would stop ${who}’s stream of ${s.title} (${trigger})`,
-        data: { serverId: this.row.id, trigger, dryRun: true, sessionId: s.sessionId },
+        data: { serverId: this.row.id, trigger, dryRun: true, sessionId },
       });
       return;
     }
     try {
-      await withPlex(this.db, this.row, this.f, (p) => p.terminate(s.sessionId!, reason));
+      if (this.row.kind === 'plex') {
+        await withPlex(this.db, this.row, this.f, (p) => p.terminate(sessionId, reason));
+      } else {
+        const jf = connect(this.row, this.f) as JellyfinServer;
+        await jf.terminate(sessionId, reason);
+      }
       await logActivity(this.db, {
         kind: 'playback-policy',
         workId,
         message: `Auto-stopped ${who}’s stream of ${s.title} (${trigger})`,
-        data: { serverId: this.row.id, trigger, sessionId: s.sessionId },
+        data: { serverId: this.row.id, trigger, sessionId },
       });
     } catch (e) {
       await logActivity(this.db, {
@@ -536,7 +542,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     [viewer(req)],
   )).rows);
 
-  /** Admin: end a Plex stream, with a message the player shows. `session` is the id from /api/now-playing. */
+  /** Admin: end a Plex, Jellyfin, or Emby stream, with a message the player shows. `session` is the id from /api/now-playing. */
   app.post<{ Params: { serverId: string }; Body: { session: string; reason?: string } }>('/api/now-playing/:serverId/stop', {
     schema: {
       params: { type: 'object', properties: { serverId: { type: 'string', format: 'uuid' } } },
@@ -544,26 +550,37 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     },
   }, async (req, reply) => {
     const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.serverId]);
-    if (row?.kind !== 'plex') return reply.code(404).send({ error: 'Only Plex streams can be stopped from MUSE.' });
+    if (!row || !['plex', 'jellyfin', 'emby'].includes(row.kind)) return reply.code(404).send({ error: 'Media server not found.' });
     const [sessionKey, ratingKey] = req.body.session.split(':');
+    const reason = req.body.reason?.trim() || 'This stream was stopped by the server owner.';
     try {
-      const stopped = await withPlex(db, row, f, async (plex: PlexServer) => {
-        const s = (await plex.sessions()).find((x) => x.sessionKey === sessionKey && x.ratingKey === ratingKey);
-        if (!s?.sessionId) return false;
-        await plex.terminate(s.sessionId, req.body.reason?.trim() || 'This stream was stopped by the server owner.');
-        return true;
-      });
-      if (!stopped) return reply.code(404).send({ error: 'That stream has already ended.' });
+      if (row.kind === 'plex') {
+        const stopped = await withPlex(db, row, f, async (plex: PlexServer) => {
+          const s = (await plex.sessions()).find((x) => x.sessionKey === sessionKey && x.ratingKey === ratingKey);
+          if (!s?.sessionId) return false;
+          await plex.terminate(s.sessionId, reason);
+          return true;
+        });
+        if (!stopped) return reply.code(404).send({ error: 'That stream has already ended.' });
+      } else {
+        const jf = connect(row, f) as JellyfinServer;
+        const s = (await jf.sessions()).find((x) => x.sessionKey === sessionKey && (!ratingKey || x.ratingKey === ratingKey));
+        if (!s) return reply.code(404).send({ error: 'That stream has already ended.' });
+        await jf.terminate(s.sessionId ?? s.sessionKey, reason);
+      }
     } catch (e) {
       if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
       const status = (e as { status?: number }).status;
-      return reply.code(502).send({ error: status === 401 || status === 403 ? 'Plex said no: stopping streams needs Plex Pass on the server.' : `Plex didn’t stop it: ${e.message}` });
+      if (row.kind === 'plex' && (status === 401 || status === 403)) {
+        return reply.code(502).send({ error: 'Plex said no: stopping streams needs Plex Pass on the server.' });
+      }
+      return reply.code(502).send({ error: `${row.name} didn’t stop it: ${e.message}` });
     }
     pokeActivity(); // so Playing now catches up straight away
     return { stopped: true };
   });
 
-  /** Stops an active Plex stream directly by Plex sessionId with a message shown on the viewer's player (admin only). */
+  /** Stops an active Plex, Jellyfin, or Emby stream directly by sessionId with a message shown on the viewer's player (admin only). */
   app.post<{ Params: { id: string }; Body: { sessionId: string; reason?: string } }>('/api/media-servers/:id/sessions/terminate', {
     schema: {
       params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
@@ -573,9 +590,15 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can stop streams' });
     const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.id]);
     if (!row) return reply.code(404).send({ error: 'Media server not found' });
-    if (row.kind !== 'plex') return reply.code(400).send({ error: 'Stopping streams with a message is currently supported for Plex servers' });
     const reason = req.body.reason?.trim() || 'Playback stopped by server admin.';
-    await withPlex(db, row, f, (p) => p.terminate(req.body.sessionId, reason));
+    if (row.kind === 'plex') {
+      await withPlex(db, row, f, (p) => p.terminate(req.body.sessionId, reason));
+    } else if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      await jf.terminate(req.body.sessionId, reason);
+    } else {
+      return reply.code(400).send({ error: 'Unsupported media server kind' });
+    }
     await logActivity(db, { kind: 'session-terminated', message: `Stopped a stream on ${row.name}: “${reason}”`, data: { serverId: row.id } });
     pokeActivity();
     return { ok: true };

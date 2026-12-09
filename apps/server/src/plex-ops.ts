@@ -1,16 +1,15 @@
-// Plex operations: real stream inspection & SRT subtitles, artwork/metadata curation, and server health/bandwidth/maintenance.
-import { writeFile } from 'node:fs/promises';
-import { dirname, extname, join } from 'node:path';
-import { HttpError, type Fetch, type PlexMediaInfo, type PlexType } from '@muse/mediaserver';
+// Media server operations: real stream inspection & SRT subtitles, artwork/metadata curation, and server health/bandwidth/maintenance (Plex, Jellyfin & Emby).
+import { HttpError, type Fetch, type JellyfinServer, type PlexMediaInfo, type PlexType } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { getSetting, logActivity } from './jobs.ts';
-import { refreshMediaServers, withPlex, type ServerRow } from './routes-mediaserver.ts';
-import type { MetadataKeys } from './routes-acquire.ts';
+import { logActivity } from './jobs.ts';
+import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { downloadOpenSubtitle, openSubtitlesKey, searchOpenSubtitles, type SubtitleCandidate } from './subtitles.ts';
+
+export type { SubtitleCandidate };
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
-const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
 
 export type MediaHealthWarning = {
   code: 'burn_in_subs' | 'missing_subtitles' | 'unavailable' | 'unanalyzed';
@@ -55,47 +54,35 @@ export function diagnoseMediaInfo(info: PlexMediaInfo): MediaHealthWarning[] {
   return out;
 }
 
-export type SubtitleCandidate = {
-  fileId: number;
-  release: string;
-  language: string;
-  hearingImpaired: boolean;
-  downloadCount: number;
-  ratings: number;
-  fromTrusted: boolean;
-};
-
-async function openSubtitlesKey(db: pg.Pool): Promise<string | undefined> {
-  const keys = await getSetting<MetadataKeys & { opensubtitles?: string }>(db, 'metadataKeys');
-  return keys?.opensubtitles || process.env.OPENSUBTITLES_API_KEY || undefined;
-}
-
-async function plexItemsForWork(db: pg.Pool, workId: string) {
+async function mediaItemsForWork(db: pg.Pool, workId: string, kinds: ('plex' | 'jellyfin' | 'emby')[] = ['plex', 'jellyfin', 'emby']) {
   return (await db.query<ServerRow & { key: string; sectionKey: string; itemType: string }>(
     `select m.id, m.kind, m.name, m.settings, mi.key, mi.section_key as "sectionKey", mi.type as "itemType"
      from media_item mi join media_server m on m.id = mi.server_id
-     where mi.work_id = $1 and m.kind = 'plex' and mi.type in ('movie', 'show', 'album')
+     where mi.work_id = $1 and m.kind = any ($2::text[]) and mi.type in ('movie', 'show', 'album')
      order by m.name`,
-    [workId],
+    [workId, kinds],
   )).rows;
 }
 
 export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   const fetchImpl = f ?? fetch;
 
-  // ---------- 2. Real Stream Inspector, Subtitles & Plex Media Actions ----------
+  // ---------- 2. Real Stream Inspector, Subtitles & Media Server Actions ----------
 
-  /** Reads live analyzed stream tracks (HDR, audio, subtitles) and health diagnostics from Plex for a work. */
+  /** Reads live analyzed stream tracks (HDR, audio, subtitles) and health diagnostics from Plex, Jellyfin, or Emby for a work. */
   app.get<{ Params: { id: string } }>('/api/works/:id/media-info', { schema: { params: uuidParam } }, async (req) => {
-    const items = await plexItemsForWork(db, req.params.id);
+    const items = await mediaItemsForWork(db, req.params.id);
     const servers = [];
     for (const row of items) {
       try {
-        const info = await withPlex(db, row, f, (p) => p.mediaInfo(row.key));
+        const info = row.kind === 'plex'
+          ? await withPlex(db, row, f, (p) => p.mediaInfo(row.key))
+          : await (connect(row, f) as JellyfinServer).mediaInfo(row.key);
         if (!info) continue;
         servers.push({
           serverId: row.id,
           serverName: row.name,
+          serverKind: row.kind,
           key: row.key,
           sectionKey: info.librarySectionID ?? row.sectionKey,
           itemType: row.itemType,
@@ -106,6 +93,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         servers.push({
           serverId: row.id,
           serverName: row.name,
+          serverKind: row.kind,
           key: row.key,
           sectionKey: row.sectionKey,
           itemType: row.itemType,
@@ -117,23 +105,27 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return { servers, subtitlesConfigured: Boolean(await openSubtitlesKey(db)) };
   });
 
-  /** Admin: run Plex Analyze or Refresh Metadata on a single title. */
+  /** Admin: run Analyze or Refresh Metadata on a single title on Plex, Jellyfin, or Emby. */
   app.post<{ Params: { id: string }; Body: { serverId: string; key: string; action: 'analyze' | 'refresh' } }>('/api/works/:id/plex-action', {
     schema: {
       params: uuidParam,
       body: { type: 'object', required: ['serverId', 'key', 'action'], additionalProperties: false, properties: { serverId: { type: 'string', format: 'uuid' }, key: { type: 'string', minLength: 1 }, action: { enum: ['analyze', 'refresh'] } } },
     },
   }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run Plex actions' });
-    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.body.serverId]);
-    if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run media server actions' });
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('plex', 'jellyfin', 'emby')`, [req.body.serverId]);
+    if (!row) return reply.code(404).send({ error: 'Media server not found' });
     try {
-      await withPlex(db, row, f, (p) => (req.body.action === 'analyze' ? p.analyze(req.body.key) : p.refreshMetadata(req.body.key)));
+      if (row.kind === 'plex') {
+        await withPlex(db, row, f, (p) => (req.body.action === 'analyze' ? p.analyze(req.body.key) : p.refreshMetadata(req.body.key)));
+      } else {
+        await (connect(row, f) as JellyfinServer).refreshItem(req.body.key);
+      }
     } catch (e) {
-      if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `Plex refused: ${e.message}` });
+      if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${row.name} refused: ${e.message}` });
       throw e;
     }
-    await logActivity(db, { kind: 'plex-action', workId: req.params.id, message: `Requested Plex ${req.body.action === 'analyze' ? 'analysis' : 'metadata refresh'} on ${row.name}` });
+    await logActivity(db, { kind: 'plex-action', workId: req.params.id, message: `Requested ${req.body.action === 'analyze' ? 'analysis' : 'metadata refresh'} on ${row.name}` });
     return { ok: true };
   });
 
@@ -141,42 +133,12 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.post<{ Params: { id: string }; Body: { language?: string } }>('/api/works/:id/subtitles/search', {
     schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: { language: { type: 'string', pattern: '^[a-z]{2,3}$' } } } },
   }, async (req, reply) => {
-    const apiKey = await openSubtitlesKey(db);
-    if (!apiKey) return reply.code(400).send({ error: 'Set OPENSUBTITLES_API_KEY (or add it in Settings → Metadata keys) to search subtitles.' });
-    const { rows: [w] } = await db.query<{ title: string; year: number | null; kind: string; imdb: string | null; tmdb: string | null }>(
-      `select w.title, w.year, w.kind,
-         (select value from external_id where work_id = w.id and provider = 'imdb' and status = 'current' limit 1) as imdb,
-         (select value from external_id where work_id = w.id and provider = 'tmdb' and status = 'current' limit 1) as tmdb
-       from work w where w.id = $1`,
-      [req.params.id],
-    );
-    if (!w) return reply.code(404).send({ error: 'Title not found' });
-    const qs = new URLSearchParams({ languages: req.body?.language ?? 'en' });
-    if (w.imdb) qs.set('imdb_id', w.imdb.replace(/^tt/i, ''));
-    else if (w.tmdb) qs.set('tmdb_id', w.tmdb);
-    else qs.set('query', w.title);
-    const res = await fetchImpl(`${OPENSUBTITLES}/subtitles?${qs}`, {
-      headers: { 'Api-Key': apiKey, 'User-Agent': 'Muse360 v1.0', accept: 'application/json' },
-    });
-    if (!res.ok) return reply.code(502).send({ error: `OpenSubtitles returned HTTP ${res.status}` });
-    const body = (await res.json()) as { data?: { attributes?: { language?: string; release?: string; hearing_impaired?: boolean; download_count?: number; ratings?: number; from_trusted?: boolean; files?: { file_id?: number }[] } }[] };
-    const results: SubtitleCandidate[] = (body.data ?? [])
-      .map((d) => d.attributes)
-      .filter((a): a is NonNullable<typeof a> => Boolean(a?.files?.[0]?.file_id))
-      .slice(0, 15)
-      .map((a) => ({
-        fileId: Number(a.files![0]!.file_id),
-        release: String(a.release ?? w.title),
-        language: String(a.language ?? (req.body?.language ?? 'en')),
-        hearingImpaired: Boolean(a.hearing_impaired),
-        downloadCount: Number(a.download_count ?? 0),
-        ratings: Number(a.ratings ?? 0),
-        fromTrusted: Boolean(a.from_trusted),
-      }));
-    return { results };
+    const res = await searchOpenSubtitles(db, req.params.id, req.body?.language ?? 'en', fetchImpl);
+    if (!res.ok) return reply.code(res.status).send({ error: res.error });
+    return { results: res.results };
   });
 
-  /** Admin: download an OpenSubtitles SRT right next to a library video file and ask Plex to refresh that folder. */
+  /** Admin: download an OpenSubtitles SRT right next to a library video file and ask media servers to refresh that folder. */
   app.post<{ Params: { id: string }; Body: { fileId: number; targetFileId: string; language?: string } }>('/api/works/:id/subtitles/download', {
     schema: {
       params: uuidParam,
@@ -184,32 +146,11 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can save subtitle files' });
-    const apiKey = await openSubtitlesKey(db);
-    if (!apiKey) return reply.code(400).send({ error: 'OpenSubtitles API key not configured.' });
     const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
     if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
-
-    const dlRes = await fetchImpl(`${OPENSUBTITLES}/download`, {
-      method: 'POST',
-      headers: { 'Api-Key': apiKey, 'User-Agent': 'Muse360 v1.0', 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ file_id: req.body.fileId, sub_format: 'srt' }),
-    });
-    if (!dlRes.ok) return reply.code(502).send({ error: `OpenSubtitles download failed (HTTP ${dlRes.status})` });
-    const { link } = (await dlRes.json()) as { link?: string };
-    if (!link) return reply.code(502).send({ error: 'OpenSubtitles returned no download link' });
-
-    const srtRes = await fetchImpl(link, { headers: { 'User-Agent': 'Muse360 v1.0' } });
-    if (!srtRes.ok) return reply.code(502).send({ error: `Couldn’t fetch subtitle file (HTTP ${srtRes.status})` });
-    const srtText = await srtRes.text();
-
-    const lang = req.body.language ?? 'en';
-    const ext = extname(file.path);
-    const stem = ext ? file.path.slice(0, -ext.length) : file.path;
-    const outPath = `${stem}.${lang}.srt`;
-    await writeFile(outPath, srtText, 'utf8');
-    await refreshMediaServers(db, [dirname(outPath)], f).catch(() => {});
-    await logActivity(db, { kind: 'subtitle-downloaded', workId: req.params.id, message: `Saved ${lang.toUpperCase()} SRT subtitle next to ${file.path.split('/').pop()}` });
-    return { ok: true, path: outPath };
+    const dl = await downloadOpenSubtitle(db, req.params.id, file.path, req.body.fileId, req.body.language ?? 'en', fetchImpl);
+    if (!dl.ok) return reply.code(dl.status).send({ error: dl.error });
+    return dl;
   });
 
   // ---------- 3. Artwork & Metadata Curation ----------
@@ -242,7 +183,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     for (const p of (src?.payload?.images?.posters ?? []) as { file_path?: string }[]) addPoster(p.file_path);
     for (const b of (src?.payload?.images?.backdrops ?? []) as { file_path?: string }[]) addArt(b.file_path);
 
-    const items = await plexItemsForWork(db, req.params.id);
+    const items = await mediaItemsForWork(db, req.params.id, ['plex']);
     const servers = [];
     for (const row of items) {
       try {
@@ -321,14 +262,39 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return { ok: true };
   });
 
-  // ---------- 4. Plex Server Health, Bandwidth History & Maintenance Ops ----------
+  // ---------- 4. Media Server Health, Bandwidth History & Maintenance Ops ----------
 
-  /** Admin: live Plex server version, update availability, CPU/RAM sparkline, LAN vs WAN bandwidth, and unavailable files. */
+  /** Admin: live server version, update availability, CPU/RAM (Plex) or scheduled tasks (Jellyfin/Emby), bandwidth, and unavailable files. */
   app.get<{ Params: { id: string } }>('/api/media-servers/:id/health', { schema: { params: uuidParam } }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view server health' });
     const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.id]);
     if (!row) return reply.code(404).send({ error: 'Media server not found' });
-    if (row.kind !== 'plex') return reply.code(400).send({ error: 'Server health telemetry is currently supported for Plex servers' });
+
+    if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      const [health, libs] = await Promise.all([
+        jf.systemHealth(),
+        jf.libraries().catch(() => []),
+      ]);
+      return {
+        serverId: row.id,
+        kind: row.kind,
+        name: row.name,
+        version: health.version,
+        operatingSystem: health.operatingSystem,
+        hasPendingRestart: health.hasPendingRestart,
+        update: { updateAvailable: health.hasUpdateAvailable },
+        cpu: null,
+        memory: null,
+        resources: [],
+        bandwidth: { lanBytes: 0, wanBytes: 0 },
+        unavailable: [],
+        tasks: health.tasks,
+        sections: libs.map((l) => ({ key: l.id, title: l.name, type: l.collectionType ?? 'library' })),
+      };
+    }
+
+    if (row.kind !== 'plex') return reply.code(400).send({ error: 'Unsupported media server kind' });
 
     return withPlex(db, row, f, async (plex) => {
       const [id, update, resources, bandwidth, sections] = await Promise.all([
@@ -350,6 +316,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       const latestRes = resources.at(-1);
       return {
         serverId: row.id,
+        kind: row.kind,
         name: row.name,
         version: id.version,
         update,
@@ -384,16 +351,40 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return { timespan, totalLan, totalWan, series };
   });
 
-  /** Admin: run Plex maintenance actions (Empty Trash, Clean Bundles, Optimize Database). */
-  app.post<{ Params: { id: string }; Body: { action: 'empty-trash' | 'clean-bundles' | 'optimize-db'; sectionKey?: string } }>('/api/media-servers/:id/maintenance', {
+  /** Admin: run maintenance actions on Plex (Empty Trash, Clean Bundles, Optimize DB) or Jellyfin/Emby (Scan Library, Clean Cache, Run Task). */
+  app.post<{ Params: { id: string }; Body: { action: 'empty-trash' | 'clean-bundles' | 'optimize-db' | 'scan-library' | 'clean-cache'; sectionKey?: string; taskId?: string } }>('/api/media-servers/:id/maintenance', {
     schema: {
       params: uuidParam,
-      body: { type: 'object', required: ['action'], additionalProperties: false, properties: { action: { enum: ['empty-trash', 'clean-bundles', 'optimize-db'] }, sectionKey: { type: 'string', maxLength: 32 } } },
+      body: { type: 'object', required: ['action'], additionalProperties: false, properties: { action: { enum: ['empty-trash', 'clean-bundles', 'optimize-db', 'scan-library', 'clean-cache'] }, sectionKey: { type: 'string', maxLength: 32 }, taskId: { type: 'string', maxLength: 80 } } },
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run maintenance' });
-    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.id]);
-    if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('plex', 'jellyfin', 'emby')`, [req.params.id]);
+    if (!row) return reply.code(404).send({ error: 'Media server not found' });
+
+    if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      let label: string;
+      if (req.body.taskId) {
+        await jf.runTask(req.body.taskId);
+        label = `Started scheduled task on ${row.name}`;
+      } else if (req.body.action === 'clean-cache' || req.body.action === 'clean-bundles') {
+        const health = await jf.systemHealth();
+        const task = health.tasks.find((t) => /cache|transcode/i.test(t.key ?? t.name));
+        if (task) {
+          await jf.runTask(task.id);
+          label = `Started “${task.name}” on ${row.name}`;
+        } else {
+          await jf.refreshLibrary();
+          label = `Started library scan on ${row.name}`;
+        }
+      } else {
+        await jf.refreshLibrary();
+        label = `Started library scan on ${row.name}`;
+      }
+      await logActivity(db, { kind: 'plex-maintenance', message: label, data: { serverId: row.id, action: req.body.action } });
+      return { ok: true, message: label };
+    }
 
     const label = await withPlex(db, row, f, async (plex) => {
       if (req.body.action === 'empty-trash') {
@@ -401,9 +392,14 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         for (const s of sections) await plex.emptyTrash(s.key);
         return req.body.sectionKey ? `Emptied trash for library ${req.body.sectionKey} on ${row.name}` : `Emptied trash across ${sections.length} libraries on ${row.name}`;
       }
-      if (req.body.action === 'clean-bundles') {
+      if (req.body.action === 'clean-bundles' || req.body.action === 'clean-cache') {
         await plex.cleanBundles();
         return `Started cleaning unused bundles on ${row.name}`;
+      }
+      if (req.body.action === 'scan-library') {
+        const sections = req.body.sectionKey ? [{ key: req.body.sectionKey }] : await plex.sections();
+        for (const s of sections) await plex.refreshPath(s.key);
+        return `Started library scan on ${row.name}`;
       }
       await plex.optimizeDatabase();
       return `Started optimizing Plex database on ${row.name}`;

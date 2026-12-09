@@ -4,7 +4,7 @@ import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
-import { entryOf, entryToItem, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
+import { entryOf, entryToItem, reloadLibrary, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
@@ -297,7 +297,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         <h1 className="page-title">{title}</h1>
       </div>
       {lib.error && type !== 'music' && <p className="lede">{lib.error} Showing sample titles.</p>}
-      {type === 'music' && canDo(me, 'admin') && <AddArtist />}
+      {type === 'music' && (canDo(me, 'admin') || canDo(me, 'request')) && <AddArtist />}
       {mine.length > 0 && (
         <div className="chips" role="group" aria-label="Saved views">
           {mine.map((v) => (
@@ -547,18 +547,7 @@ export function Title() {
         return (
           <>
             {seasons.length > 0 && (
-              <section className="title-section seasons" aria-labelledby="seasons-title">
-                <span className="section-kicker">TV · Seasons</span>
-                <h2 id="seasons-title">Seasons</h2>
-                <ul>
-                  {seasons.map((s) => (
-                    <li key={s.season_number}>
-                      <span className="season-name">{s.name}</span>
-                      <span className="muted">{s.episode_count} episodes{s.air_date ? `, ${s.air_date.slice(0, 4)}` : ''}</span>
-                    </li>
-                  ))}
-                </ul>
-              </section>
+              <SeasonPicker tmdbId={Number(tmdbId)} title={item.title} seasons={seasons} canRequest={Boolean(canDo(me, 'request') || canDo(me, 'request_tv') || canDo(me, 'admin'))} can4k={Boolean(canDo(me, 'request_4k') || canDo(me, 'admin'))} />
             )}
             {castShelf}
           </>
@@ -593,5 +582,146 @@ export function Title() {
         </section>
       )}
     </article>
+  );
+}
+
+type TmdbSeasonSummary = { season_number: number; name: string; episode_count: number; air_date?: string | null };
+type TmdbEpisode = { episode_number: number; name: string; air_date?: string | null };
+
+/** Seasons list on an unowned TV show page: expands to pick individual episodes or whole seasons to request. */
+function SeasonPicker({ tmdbId, title, seasons, canRequest, can4k }: { tmdbId: number; title: string; seasons: TmdbSeasonSummary[]; canRequest: boolean; can4k: boolean }) {
+  const [expanded, setExpanded] = useState<number>();
+  const [epCache, setEpCache] = useState<Record<number, TmdbEpisode[]>>({});
+  const [loading, setLoading] = useState<number>();
+  const [pickedSeasons, setPickedSeasons] = useState<Set<number>>(() => new Set());
+  const [pickedEps, setPickedEps] = useState<Record<number, Set<number>>>({});
+  const [is4k, setIs4k] = useState(false);
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const toggleExpand = async (n: number) => {
+    if (expanded === n) { setExpanded(undefined); return; }
+    setExpanded(n);
+    if (epCache[n]) return;
+    setLoading(n);
+    try {
+      const res = await api<{ episodes?: TmdbEpisode[] }>(`/tmdb/tv/${tmdbId}/season/${n}`);
+      setEpCache((c) => ({ ...c, [n]: res.episodes ?? [] }));
+    } catch {
+      setEpCache((c) => ({ ...c, [n]: [] }));
+    } finally {
+      setLoading(undefined);
+    }
+  };
+
+  const toggleSeason = (n: number) => {
+    setPickedSeasons((prev) => {
+      const next = new Set(prev);
+      if (next.has(n)) next.delete(n); else next.add(n);
+      return next;
+    });
+    setPickedEps((prev) => { const next = { ...prev }; delete next[n]; return next; });
+  };
+
+  const toggleEp = (s: number, ep: number) => {
+    setPickedSeasons((prev) => { const next = new Set(prev); next.delete(s); return next; });
+    setPickedEps((prev) => {
+      const cur = new Set(prev[s] ?? []);
+      if (cur.has(ep)) cur.delete(ep); else cur.add(ep);
+      const next = { ...prev };
+      if (cur.size) next[s] = cur; else delete next[s];
+      return next;
+    });
+  };
+
+  const epCount = Object.values(pickedEps).reduce((n, s) => n + s.size, 0);
+  const totalSelected = pickedSeasons.size + epCount;
+
+  const submit = async () => {
+    setBusy(true);
+    try {
+      const episodes: Record<string, number[]> = {};
+      for (const [s, set] of Object.entries(pickedEps)) episodes[s] = [...set].sort((a, b) => a - b);
+      const seasonList = [...new Set([...pickedSeasons, ...Object.keys(episodes).map(Number)])].sort((a, b) => a - b);
+      const r = await api<{ status: string }>('/requests', {
+        json: { type: 'tv', tmdbId, seasons: seasonList, episodes, is4k, ...(note.trim() ? { note: note.trim() } : {}) },
+      });
+      toast(r.status === 'pending' ? `Asked for ${title}. You’ll hear when it’s approved.` : `Added ${title}. Muse 360 is searching for the selected episodes.`);
+      setPickedSeasons(new Set());
+      setPickedEps({});
+      setNote('');
+      void reloadLibrary();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="title-section seasons" aria-labelledby="seasons-title">
+      <span className="section-kicker">TV · Seasons</span>
+      <h2 id="seasons-title">Seasons</h2>
+      <ul>
+        {seasons.map((s) => {
+          const isOpen = expanded === s.season_number;
+          const sChecked = pickedSeasons.has(s.season_number);
+          const eps = epCache[s.season_number];
+          const chosenHere = pickedEps[s.season_number];
+          return (
+            <li key={s.season_number} style={{ flexDirection: 'column', alignItems: 'stretch', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  {canRequest && (
+                    <input type="checkbox" aria-label={`Select ${s.name}`} checked={sChecked} onChange={() => toggleSeason(s.season_number)} />
+                  )}
+                  <span className="season-name">{s.name}</span>
+                  <span className="muted">
+                    {s.episode_count} episodes{s.air_date ? `, ${s.air_date.slice(0, 4)}` : ''}
+                    {chosenHere?.size ? ` · ${chosenHere.size} selected` : ''}
+                  </span>
+                </div>
+                {canRequest && (
+                  <button type="button" className="link-btn" aria-expanded={isOpen} onClick={() => void toggleExpand(s.season_number)}>
+                    {isOpen ? 'Hide episodes' : 'Pick episodes'}
+                  </button>
+                )}
+              </div>
+              {isOpen && (
+                <div style={{ paddingLeft: '1.5rem' }}>
+                  {loading === s.season_number ? (
+                    <small className="muted">Loading episodes…</small>
+                  ) : !eps?.length ? (
+                    <small className="muted">Episode list unavailable.</small>
+                  ) : (
+                    <div className="chips" role="group" aria-label={`${s.name} episodes`}>
+                      {eps.map((ep) => {
+                        const active = sChecked || Boolean(chosenHere?.has(ep.episode_number));
+                        return (
+                          <button key={ep.episode_number} type="button" aria-pressed={active} onClick={() => toggleEp(s.season_number, ep.episode_number)}>
+                            E{ep.episode_number}{ep.name ? ` · ${ep.name}` : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {canRequest && totalSelected > 0 && (
+        <div className="inline-form" style={{ marginTop: '0.85rem' }}>
+          <input aria-label="Request note" placeholder="Optional note…" value={note} onChange={(e) => setNote(e.target.value)} className="grow" />
+          {can4k && (
+            <label className="switch small"><input type="checkbox" checked={is4k} onChange={(e) => setIs4k(e.target.checked)} /> <span>4K</span></label>
+          )}
+          <button type="button" className="pill pill-white" disabled={busy} onClick={() => void submit()}>
+            {busy ? 'Sending…' : `Request selected (${pickedSeasons.size ? `${pickedSeasons.size} season${pickedSeasons.size > 1 ? 's' : ''}` : ''}${pickedSeasons.size && epCount ? ', ' : ''}${epCount ? `${epCount} episode${epCount > 1 ? 's' : ''}` : ''})`}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }

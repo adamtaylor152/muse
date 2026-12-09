@@ -1,14 +1,33 @@
-# MUSE: server, worker and web app in one container. Needs a Postgres 17 database (see compose.yaml).
-FROM node:22-alpine
-# pg_dump/pg_restore matching Postgres 17 for backups; fpcalc (chromaprint) for audio fingerprints.
-RUN apk add --no-cache postgresql17-client chromaprint && corepack enable
+# Muse 360: server, worker, and web app in one container. Needs a Postgres 17 database (see compose.yaml).
+FROM node:24-alpine AS builder
+RUN corepack enable
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 COPY packages packages
 COPY apps apps
-RUN CI=true pnpm install --frozen-lockfile && pnpm build && CI=true pnpm install --frozen-lockfile --prod && rm -rf /root/.cache /root/.local/share/pnpm
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=4000
+RUN CI=true pnpm install --frozen-lockfile \
+ && pnpm build \
+ && CI=true pnpm install --frozen-lockfile --prod \
+ && rm -rf /root/.cache /root/.local/share/pnpm
+
+FROM node:24-alpine AS runtime
+# pg_dump/pg_restore matching Postgres 17 for backups; chromaprint (fpcalc) for music fingerprints; tzdata for TZ.
+RUN apk add --no-cache postgresql17-client chromaprint tzdata \
+ && mkdir -p /config /cache \
+ && chown -R node:node /config /cache
+WORKDIR /app
+COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml /app/tsconfig.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/packages ./packages
+COPY --from=builder --chown=node:node /app/apps ./apps
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=4000 \
+    MUSE_CONFIG_DIR=/config \
+    MUSE_CACHE_DIR=/cache
 EXPOSE 4000
+VOLUME ["/config", "/cache"]
 USER node
-HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:4000/api/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
+  CMD node -e "fetch('http://127.0.0.1:4000/api/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
 CMD ["node", "apps/server/src/main.ts"]

@@ -59,5 +59,7 @@ export {
   type JellyfinItem,
   type JellyfinLibrary,
   type JellyfinUser,
+  type JellyfinTask,
+  type JellyfinHealth,
 } from './jellyfin.ts';
 export { retentionCandidates, type RetentionItem, type RetentionRule, type RetentionCandidate } from './retention.ts';

@@ -1,6 +1,6 @@
 import { requestJson, query, trimSlash, type Fetch } from './http.ts';
 import { providerIdsToAliases, type Alias } from './guids.ts';
-import type { MediaServerEvent, PlexSession } from './plex.ts';
+import type { MediaServerEvent, PlexCollection, PlexMediaInfo, PlexMediaPart, PlexSession, PlexStreamInfo, PlexTrackStream } from './plex.ts';
 
 export type JellyfinFlavor = 'jellyfin' | 'emby';
 
@@ -47,6 +47,53 @@ export interface JellyfinUser {
   id: string;
   name: string;
   isAdmin: boolean;
+}
+
+export interface JellyfinTask {
+  id: string;
+  name: string;
+  key?: string;
+  state: string;
+  lastRun?: string;
+  lastStatus?: string;
+}
+
+export interface JellyfinHealth {
+  id: string;
+  name: string;
+  version: string;
+  operatingSystem?: string;
+  hasPendingRestart: boolean;
+  hasUpdateAvailable: boolean;
+  tasks: JellyfinTask[];
+}
+
+const BURN_IN_SUBS = /^(pgs|hdmv_pgs_subtitle|pgssub|vobsub|dvd_subtitle|dvdsub|dvb_subtitle|dvbsub|ass|ssa)$/i;
+
+function resolutionLabel(width?: number, height?: number): string | undefined {
+  if (!width && !height) return undefined;
+  const h = height ?? 0;
+  const w = width ?? 0;
+  if (h >= 2000 || w >= 3800) return '4k';
+  if (h >= 1000 || w >= 1800) return '1080p';
+  if (h >= 700 || w >= 1200) return '720p';
+  return h ? `${h}p` : undefined;
+}
+
+function isLanAddress(ip?: string): boolean {
+  if (!ip) return true;
+  const clean = ip.replace(/^::ffff:/, '');
+  return (
+    clean === '127.0.0.1' ||
+    clean === '::1' ||
+    clean === 'localhost' ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(clean) ||
+    clean.startsWith('fc') ||
+    clean.startsWith('fd') ||
+    clean.startsWith('fe80:')
+  );
 }
 
 const q = (s: string) => s.replace(/"/g, '');
@@ -133,20 +180,73 @@ export class JellyfinServer {
   async sessions(): Promise<PlexSession[]> {
     const list = await this.#req<Record<string, any>[]>('/Sessions?activeWithinSeconds=120');
     const method: Record<string, PlexSession['decision']> = { DirectPlay: 'direct play', DirectStream: 'direct stream', Transcode: 'transcode' };
-    return list.filter((s) => s.NowPlayingItem && ['Movie', 'Episode'].includes(s.NowPlayingItem.Type)).map((s) => {
-      const i = s.NowPlayingItem;
+    return list.filter((s) => s.NowPlayingItem && ['Movie', 'Episode', 'Audio'].includes(s.NowPlayingItem.Type)).map((s) => {
+      const i = s.NowPlayingItem as Record<string, any>;
+      const t = s.TranscodingInfo as Record<string, any> | undefined;
+      const streams = (i.MediaStreams ?? []) as Record<string, any>[];
+      const video = streams.find((m) => m.Type === 'Video');
+      const audio = streams.find((m) => m.Type === 'Audio' && m.Index === s.PlayState?.AudioStreamIndex) ?? streams.find((m) => m.Type === 'Audio');
+      const sub = s.PlayState?.SubtitleStreamIndex !== undefined && s.PlayState?.SubtitleStreamIndex !== null
+        ? streams.find((m) => m.Type === 'Subtitle' && m.Index === s.PlayState.SubtitleStreamIndex)
+        : undefined;
+      const reasons = (t?.TranscodeReasons ?? []) as string[];
+      const burnSub = reasons.some((r) => /subtitle/i.test(r)) || Boolean(sub && t && BURN_IN_SUBS.test(String(sub.Codec ?? '')));
+      const bitrate = Number(t?.Bitrate ?? i.MediaSources?.[0]?.Bitrate ?? video?.BitRate ?? 0);
+      const stream: PlexStreamInfo = {
+        sessionId: String(s.Id),
+        ...(bitrate > 0 ? { bandwidth: Math.round(bitrate / 1000) } : {}),
+        location: isLanAddress(s.RemoteEndPoint) ? 'lan' : 'wan',
+        ...(s.RemoteEndPoint ? { ip: String(s.RemoteEndPoint) } : {}),
+        ...(i.Container ? { container: String(i.Container).split(',')[0] } : {}),
+        ...(video ? {
+          videoCodec: video.Codec ? String(video.Codec) : undefined,
+          videoResolution: resolutionLabel(video.Width, video.Height),
+          videoDecision: t ? (t.IsVideoDirect ? 'direct stream' : 'transcode') : 'direct play',
+        } : {}),
+        ...(audio ? {
+          audioCodec: audio.Codec ? String(audio.Codec) : undefined,
+          audioChannels: audio.Channels ? Number(audio.Channels) : undefined,
+          audioDecision: t ? (t.IsAudioDirect ? 'direct stream' : 'transcode') : 'direct play',
+        } : {}),
+        ...(sub ? { subtitleDecision: burnSub ? 'burn' : 'direct play' } : {}),
+        ...(t && !t.IsVideoDirect ? {
+          transcodeVideoCodec: t.VideoCodec ? String(t.VideoCodec) : undefined,
+          transcodeResolution: resolutionLabel(t.Width, t.Height),
+          transcodeHw: Boolean(t.HardwareAccelerationType && String(t.HardwareAccelerationType).toLowerCase() !== 'none'),
+        } : {}),
+        ...(t && !t.IsAudioDirect && t.AudioCodec ? { transcodeAudioCodec: String(t.AudioCodec) } : {}),
+      };
+      const type = i.Type === 'Movie' ? 'movie' : i.Type === 'Audio' ? 'track' : 'episode';
       return {
-        sessionKey: String(s.Id), ratingKey: String(i.Id), type: i.Type === 'Movie' ? 'movie' : 'episode', title: i.Name,
-        ...(i.SeriesName ? { showTitle: i.SeriesName, season: i.ParentIndexNumber, episode: i.IndexNumber } : {}),
+        sessionKey: String(s.Id),
+        sessionId: String(s.Id),
+        ratingKey: String(i.Id),
+        type,
+        title: i.Name,
+        ...(type === 'episode' && i.SeriesName ? { showTitle: i.SeriesName, season: i.ParentIndexNumber, episode: i.IndexNumber } : {}),
+        ...(type === 'track' ? { showTitle: i.AlbumArtist || i.Artists?.[0], albumTitle: i.Album } : {}),
         aliases: providerIdsToAliases(i.ProviderIds ?? {}, i.Type),
         user: { id: String(s.UserId), title: s.UserName },
         state: s.PlayState?.IsPaused ? 'paused' : 'playing',
         viewOffset: Math.round((s.PlayState?.PositionTicks ?? 0) / 10_000),
         ...(i.RunTimeTicks ? { duration: Math.round(i.RunTimeTicks / 10_000) } : {}),
         decision: method[s.PlayState?.PlayMethod] ?? 'direct play',
-        player: { title: s.DeviceName, product: s.Client, address: s.RemoteEndPoint },
+        player: { title: s.DeviceName, product: s.Client, address: s.RemoteEndPoint, local: isLanAddress(s.RemoteEndPoint) },
+        stream,
       };
     });
+  }
+
+  /** Stops an active session, optionally showing a message dialog on the viewer's client first. */
+  async terminate(sessionId: string, reason?: string): Promise<void> {
+    const id = encodeURIComponent(sessionId);
+    if (reason?.trim()) {
+      await this.#req(`/Sessions/${id}/Message`, {
+        method: 'POST',
+        body: JSON.stringify({ Header: 'Muse 360', Text: reason.trim(), TimeoutMs: 10_000 }),
+      }).catch(() => {});
+    }
+    await this.#req(`/Sessions/${id}/Playing/Stop`, { method: 'POST' });
   }
 
   /** Where an item's end credits start (ms), from its Outro media segment (Jellyfin 10.10+), if it has one. */
@@ -206,6 +306,139 @@ export class JellyfinServer {
 
   async markPlayed(userId: string, itemId: string, played = true): Promise<void> {
     await this.#req(`/Users/${encodeURIComponent(userId)}/PlayedItems/${encodeURIComponent(itemId)}`, { method: played ? 'POST' : 'DELETE' });
+  }
+
+  // ---------- Collections (BoxSets) ----------
+
+  async collections(): Promise<PlexCollection[]> {
+    const res = await this.#req<{ Items?: Record<string, any>[] }>('/Items?IncludeItemTypes=BoxSet&Recursive=true&Fields=ChildCount');
+    return (res.Items ?? []).map((i) => ({
+      ratingKey: String(i.Id),
+      title: String(i.Name ?? ''),
+      childCount: Number(i.ChildCount ?? 0),
+    }));
+  }
+
+  async collectionItems(collectionId: string): Promise<string[]> {
+    const res = await this.#req<{ Items?: Record<string, any>[] }>(`/Items?ParentId=${encodeURIComponent(collectionId)}&Recursive=true`);
+    return (res.Items ?? []).map((i) => String(i.Id));
+  }
+
+  async createCollection(name: string, itemIds: string[]): Promise<string> {
+    const res = await this.#req<{ Id: string }>(`/Collections${query({ Name: name, Ids: itemIds.join(',') })}`, { method: 'POST' });
+    return String(res.Id);
+  }
+
+  async addToCollection(collectionId: string, itemIds: string[]): Promise<void> {
+    if (!itemIds.length) return;
+    await this.#req(`/Collections/${encodeURIComponent(collectionId)}/Items${query({ Ids: itemIds.join(',') })}`, { method: 'POST' });
+  }
+
+  async removeFromCollection(collectionId: string, itemIds: string[]): Promise<void> {
+    if (!itemIds.length) return;
+    await this.#req(`/Collections/${encodeURIComponent(collectionId)}/Items${query({ Ids: itemIds.join(',') })}`, { method: 'DELETE' });
+  }
+
+  async deleteCollection(collectionId: string): Promise<void> {
+    await this.#req(`/Items/${encodeURIComponent(collectionId)}`, { method: 'DELETE' });
+  }
+
+  // ---------- Real stream inspection, item refresh & server health ----------
+
+  /** Reads analyzed MediaSources and MediaStreams for an item, mapped to the shared PlexMediaInfo shape. */
+  async mediaInfo(itemId: string): Promise<PlexMediaInfo | undefined> {
+    const res = await this.#req<{ Items?: Record<string, any>[] }>(
+      `/Items${query({ Ids: itemId, Fields: 'MediaSources,MediaStreams,Path,Overview,SortName' })}`,
+    );
+    const it = res.Items?.[0];
+    if (!it) return undefined;
+    const sources = (it.MediaSources ?? []) as Record<string, any>[];
+    const media: PlexMediaPart[] = sources.map((src, idx) => {
+      const rawStreams = (src.MediaStreams ?? it.MediaStreams ?? []) as Record<string, any>[];
+      const video = rawStreams.find((s) => s.Type === 'Video');
+      const audio = rawStreams.find((s) => s.Type === 'Audio');
+      const streams: PlexTrackStream[] = rawStreams
+        .filter((s) => ['Video', 'Audio', 'Subtitle'].includes(String(s.Type)))
+        .map((s, si): PlexTrackStream => {
+          const st = String(s.Type).toLowerCase() as 'video' | 'audio' | 'subtitle';
+          const codec = s.Codec ? String(s.Codec) : undefined;
+          const range = String(s.VideoRangeType ?? s.VideoRange ?? '');
+          const hdr = st === 'video' && range && !/^sdr$/i.test(range) ? range : undefined;
+          return {
+            id: String(s.Index ?? si),
+            streamType: st,
+            codec,
+            language: s.DisplayLanguage ? String(s.DisplayLanguage) : s.Language ? String(s.Language) : undefined,
+            languageCode: s.Language ? String(s.Language) : undefined,
+            title: s.Title ? String(s.Title) : undefined,
+            displayTitle: s.DisplayTitle ? String(s.DisplayTitle) : undefined,
+            default: Boolean(s.IsDefault),
+            forced: Boolean(s.IsForced),
+            channels: s.Channels ? Number(s.Channels) : undefined,
+            hdr,
+            burnRisk: st === 'subtitle' && Boolean(codec && BURN_IN_SUBS.test(codec)),
+          };
+        });
+      return {
+        id: String(src.Id ?? idx),
+        file: src.Path ? String(src.Path) : it.Path ? String(it.Path) : undefined,
+        size: src.Size ? Number(src.Size) : undefined,
+        container: src.Container ? String(src.Container) : undefined,
+        duration: src.RunTimeTicks ? Math.round(Number(src.RunTimeTicks) / 10_000) : undefined,
+        videoResolution: resolutionLabel(video?.Width, video?.Height),
+        videoCodec: video?.Codec ? String(video.Codec) : undefined,
+        audioCodec: audio?.Codec ? String(audio.Codec) : undefined,
+        audioChannels: audio?.Channels ? Number(audio.Channels) : undefined,
+        bitrate: src.Bitrate ? Math.round(Number(src.Bitrate) / 1000) : undefined,
+        accessible: true,
+        exists: true,
+        streams,
+      };
+    });
+    return {
+      ratingKey: String(it.Id),
+      type: it.Type === 'Movie' ? 'movie' : it.Type === 'Series' ? 'show' : String(it.Type ?? '').toLowerCase(),
+      title: String(it.Name ?? ''),
+      titleSort: it.SortName ? String(it.SortName) : undefined,
+      summary: it.Overview ? String(it.Overview) : undefined,
+      unavailable: false,
+      analyzed: media.some((m) => m.streams.length > 0),
+      media,
+    };
+  }
+
+  /** Ask Jellyfin/Emby to re-scan metadata and media streams for one item. */
+  async refreshItem(itemId: string): Promise<void> {
+    await this.#req(`/Items/${encodeURIComponent(itemId)}/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh`, { method: 'POST' });
+  }
+
+  /** Live server info + scheduled maintenance tasks for Settings → Plex and Jellyfin → Health. */
+  async systemHealth(): Promise<JellyfinHealth> {
+    const [info, rawTasks] = await Promise.all([
+      this.#req<Record<string, any>>('/System/Info'),
+      this.#req<Record<string, any>[]>('/ScheduledTasks').catch(() => []),
+    ]);
+    return {
+      id: String(info.Id ?? ''),
+      name: String(info.ServerName ?? ''),
+      version: String(info.Version ?? ''),
+      operatingSystem: info.OperatingSystemDisplayName || info.OperatingSystem ? String(info.OperatingSystemDisplayName || info.OperatingSystem) : undefined,
+      hasPendingRestart: Boolean(info.HasPendingRestart),
+      hasUpdateAvailable: Boolean(info.HasUpdateAvailable),
+      tasks: rawTasks.slice(0, 30).map((t) => ({
+        id: String(t.Id),
+        name: String(t.Name ?? ''),
+        key: t.Key ? String(t.Key) : undefined,
+        state: String(t.State ?? 'Idle'),
+        lastRun: t.LastExecutionResult?.EndTimeUtc ? String(t.LastExecutionResult.EndTimeUtc) : undefined,
+        lastStatus: t.LastExecutionResult?.Status ? String(t.LastExecutionResult.Status) : undefined,
+      })),
+    };
+  }
+
+  /** Trigger a scheduled Jellyfin/Emby task by ID. */
+  async runTask(taskId: string): Promise<void> {
+    await this.#req(`/ScheduledTasks/Running/${encodeURIComponent(taskId)}`, { method: 'POST' });
   }
 }
 
