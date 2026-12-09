@@ -4,12 +4,25 @@ import { HttpError, type Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
+import { enqueue } from './jobs.ts';
 import { withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { serverToken } from './watched.ts';
 
 const params = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
 export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+  /** Whether your ratings on Plex come into MUSE (off until you turn it on). */
+  app.get('/api/me/plex-ratings', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    return (await db.query(`select plex_ratings_in as "in" from app_user where id = $1`, [req.user.id])).rows[0];
+  });
+  app.put<{ Body: { in: boolean } }>('/api/me/plex-ratings', { schema: { body: { type: 'object', required: ['in'], additionalProperties: false, properties: { in: { type: 'boolean' } } } } }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    await db.query(`update app_user set plex_ratings_in = $2 where id = $1`, [req.user.id, req.body.in]);
+    if (req.body.in) await enqueue(db, 'sync-plex-watched', {}, { dedupeKey: 'sync-plex-watched' });
+    return { in: req.body.in };
+  });
+
   app.get<{ Params: { id: string } }>('/api/works/:id/rating', { schema: { params } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const { rows: [r] } = await db.query<{ rating: number }>(`select rating from user_rating where user_id = $1 and work_id = $2`, [req.user.id, req.params.id]);

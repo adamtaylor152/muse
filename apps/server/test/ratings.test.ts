@@ -74,10 +74,22 @@ test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex cl
   assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${dune}/rating`, payload: { rating: 5 } })).statusCode, 401);
   assert.match((await rate(dune, 4, await login('solo'))).json().note, /Sign in with Plex/);
 
-  // Plex → MUSE: Dune re-rated there, Alien rated there, The Bear cleared there. Not on Plex stays.
+  // Plex → MUSE is off until they turn it on.
   onPlex.set('10', 6).set('11', 10);
   await syncPlexWatched(db, fake);
+  assert.deepEqual(await mine(), { Dune: 8, 'The Bear': 9, 'Not on Plex': 6 }, 'nothing comes in while it’s off');
+  assert.deepEqual((await app.inject({ url: '/api/me/plex-ratings', headers: k })).json(), { in: false });
+  assert.deepEqual((await app.inject({ method: 'PUT', url: '/api/me/plex-ratings', headers: k, payload: { in: true } })).json(), { in: true });
+
+  // Plex → MUSE: Dune re-rated there, Alien rated there, The Bear cleared there. Not on Plex stays.
+  await syncPlexWatched(db, fake);
   assert.deepEqual(await mine(), { Dune: 6, Alien: 10, 'Not on Plex': 6 });
+
+  // A decimal rating is a tool's score (Kometa and the like), not theirs: ignored, and it doesn't clear theirs either.
+  onPlex.set('10', 7.4);
+  await syncPlexWatched(db, fake);
+  assert.equal((await mine()).Dune, 6);
+  onPlex.set('10', 6);
 
   // Plex away: nothing is cleared.
   down = true;

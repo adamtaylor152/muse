@@ -1313,6 +1313,20 @@ function Sharing() {
   return <label className="switch"><input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} /> <span>Let other people here see what I watch (admins always can)</span></label>;
 }
 
+/** Ratings made on Plex come into MUSE only when you ask: tools like Kometa fill Plex's rating with scores in bulk. */
+function PlexRatingsIn() {
+  const { data: sharing } = useApi<{ plex: boolean }>('/me/sharing');
+  const { data, setData } = useApi<{ in: boolean }>('/me/plex-ratings');
+  if (!sharing?.plex || !data) return null;
+  const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ in: on }), (e: Error) => toast(e.message));
+  return (
+    <label className="switch">
+      <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
+      <span>Bring my ratings from Plex into MUSE <small className="muted">(leave off if a tool like Kometa sets ratings on your Plex; ratings you make in MUSE go to Plex either way)</small></span>
+    </label>
+  );
+}
+
 function Account() {
   const me = useMe();
   const [key, setKey] = useState<string>();
@@ -1331,6 +1345,7 @@ function Account() {
       {me && <Logins />}
       {me && <HomeProfiles />}
       {me && <Sharing />}
+      {me && <PlexRatingsIn />}
       {me && (
         <div className="toolbar">
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
