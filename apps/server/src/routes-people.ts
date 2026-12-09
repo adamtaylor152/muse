@@ -76,6 +76,15 @@ export function overCap(cert: string | undefined, cap: string | null): boolean {
   return capIdx >= 0 && j > capIdx;
 }
 
+/** The highest film and TV ratings within a cap (for asking TMDB for titles rated up to it). */
+export const capTop = (cap: string) => ({ movie: RATINGS.filter((r) => !overCap(r, cap)).at(-1), tv: TV_RATINGS.filter((r) => !overCap(r, cap)).at(-1) });
+
+/** Every rating someone with this cap may see (null without a cap: everything). */
+export const allowedRatings = (cap: string | null | undefined) => (cap ? [...RATINGS, ...TV_RATINGS].filter((r) => !overCap(r, cap)) : null);
+
+/** For browsing under a cap: only a real US rating within it counts (no rating, or "NR", is left out). */
+export const withinCap = (cert: string | undefined, cap: string) => !!cert && (RATINGS.includes(cert) || TV_RATINGS.includes(cert)) && !overCap(cert, cap);
+
 async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: number; limit: number; days: number } | undefined> {
   const q = u.quota?.[type];
   if (!q?.limit) return undefined;

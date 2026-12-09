@@ -96,8 +96,23 @@ const toEntry = (r: Row): LibraryEntry => ({
   resolution: r.resolution,
 });
 
-export async function listLibrary(db: Db): Promise<LibraryEntry[]> {
-  return (await db.query<Row>(`${SELECT} order by w.added_at desc`)).rows.map(toEntry);
+/**
+ * Ratings someone may see (from `allowedRatings`), or null for everything. With a list, a film or show is kept only
+ * if its US rating is on it: unrated ones go too. Music has no ratings and always stays. `p` is the SQL parameter.
+ */
+export type Allowed = string[] | null;
+export const withinAllowed = (p: string) => `(${p}::text[] is null or w.kind not in ('movie', 'series') or (
+  select tmdb_certification(s.payload) from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+  where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1) = any (${p}::text[]))`;
+
+/** Which of these works someone with these allowed ratings may see. */
+export async function visibleWorks(db: Db, ids: string[], allowed: Allowed): Promise<Set<string>> {
+  if (!allowed) return new Set(ids);
+  return new Set((await db.query<{ id: string }>(`select w.id from work w where w.id = any ($1::uuid[]) and ${withinAllowed('$2')}`, [ids, allowed])).rows.map((r) => r.id));
+}
+
+export async function listLibrary(db: Db, allowed: Allowed = null): Promise<LibraryEntry[]> {
+  return (await db.query<Row>(`${SELECT} and ${withinAllowed('$1')} order by w.added_at desc`, [allowed])).rows.map(toEntry);
 }
 
 export type LibraryQuery = {
@@ -109,7 +124,7 @@ const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 's
 const AVAILABLE = `(files > 0 and coalesce(total, 0) = coalesce(have, 0))`;
 
 /** One page of a library tab, filtered and sorted in Postgres, with the total and the decades and genres present. */
-export async function libraryPage(db: Db, q: LibraryQuery) {
+export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = null) {
   const kinds = q.type === 'music' ? ['artist'] : [q.type === 'movie' ? 'movie' : 'series'];
   const args: unknown[] = [kinds];
   const arg = (v: unknown) => `$${args.push(v)}`;
@@ -119,6 +134,7 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
   if (q.decade) where.push(`w.year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
   if (q.genre) where.push(`w.genres @> array[${arg(q.genre)}::text]`); // @>, not = any: only @> uses the GIN index
   if (q.monitored !== undefined) where.push(`w.monitored = ${arg(q.monitored)}`);
+  if (allowed) where.push(withinAllowed(arg(allowed)));
   const sort = q.sort ?? 'added';
   const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
   const limit = Math.min(q.limit ?? 60, 200);
@@ -136,7 +152,7 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
      order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit} offset ${offset}`,
     args,
   );
-  const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1)`, [ids.map((r) => r.id)])).rows.map((r) => [r.id, r]));
+  const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1) and ${withinAllowed('$2')}`, [ids.map((r) => r.id), allowed])).rows.map((r) => [r.id, r]));
   const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
   const { rows: d } = await db.query<{ decade: number }>(
     `select distinct (year / 10 * 10)::int as decade from work where added_at is not null and status = 'active' and kind = any ($1) and year is not null order by 1 desc`, [kinds],
@@ -149,14 +165,14 @@ export async function libraryPage(db: Db, q: LibraryQuery) {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const entriesFor = async (db: Db, ids: string[]) =>
-  new Map((await db.query<Row>(`${SELECT} and w.id = any ($1::uuid[])`, [ids])).rows.map((r) => [r.id, toEntry(r)]));
+const entriesFor = async (db: Db, ids: string[], allowed: Allowed = null) =>
+  new Map((await db.query<Row>(`${SELECT} and w.id = any ($1::uuid[]) and ${withinAllowed('$2')}`, [ids, allowed])).rows.map((r) => [r.id, toEntry(r)]));
 
 /**
  * Library entries for the titles a screen shows, by the keys the web app uses: "movie-<tmdb id>", "tv-<tmdb id>", or a
  * work id. Keys not in the library are left out. Older TMDB IDs of merged titles still find the surviving title.
  */
-export async function libraryLookup(db: Db, keys: string[]): Promise<Record<string, LibraryEntry>> {
+export async function libraryLookup(db: Db, keys: string[], allowed: Allowed = null): Promise<Record<string, LibraryEntry>> {
   const tmdb = keys.map((k) => /^(movie|tv)-(\d+)$/.exec(k)).filter((m): m is RegExpExecArray => Boolean(m));
   const byKey = new Map<string, string>(keys.filter((k) => UUID.test(k)).map((k) => [k, k]));
   if (tmdb.length) {
@@ -167,28 +183,28 @@ export async function libraryLookup(db: Db, keys: string[]): Promise<Record<stri
     );
     for (const r of rows) byKey.set(r.k, r.work_id);
   }
-  const entries = await entriesFor(db, [...new Set(byKey.values())]);
+  const entries = await entriesFor(db, [...new Set(byKey.values())], allowed);
   const out: Record<string, LibraryEntry> = {};
   for (const [k, id] of byKey) { const e = entries.get(id); if (e) out[k] = e; }
   return out;
 }
 
 /** Quick search over the whole library (exact title, then starts-with, then contains); without a query, the latest added. */
-export async function librarySearch(db: Db, q: string | undefined, limit: number) {
+export async function librarySearch(db: Db, q: string | undefined, limit: number, allowed: Allowed = null) {
   const text = q?.trim().toLowerCase();
   const { rows } = text
     ? await db.query<{ id: string }>(
-        `select id from work where added_at is not null and status = 'active' and strpos(lower(title), $1) > 0
+        `select id from work w where added_at is not null and status = 'active' and strpos(lower(title), $1) > 0 and ${withinAllowed('$3')}
          order by case when lower(title) = $1 then 0 when starts_with(lower(title), $1) then 1 else 2 end, added_at desc limit $2`,
-        [text, limit],
+        [text, limit, allowed],
       )
-    : await db.query<{ id: string }>(`select id from work where added_at is not null and status = 'active' and kind <> 'album' order by added_at desc limit $1`, [limit]);
-  const entries = await entriesFor(db, rows.map((r) => r.id));
+    : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')} order by added_at desc limit $1`, [limit, allowed]);
+  const entries = await entriesFor(db, rows.map((r) => r.id), allowed);
   return rows.flatMap((r) => entries.get(r.id) ?? []);
 }
 
 /** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
-export async function libraryIndex(db: Db) {
+export async function libraryIndex(db: Db, allowed: Allowed = null) {
   const { rows } = await db.query<{ id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(
     `select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id, coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
             coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0) as available
@@ -197,7 +213,7 @@ export async function libraryIndex(db: Db) {
      left join (${ALL_EPISODES}) ep on ep.work_id = w.id
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-     where w.added_at is not null and w.status = 'active' order by w.added_at desc`,
+     where w.added_at is not null and w.status = 'active' and ${withinAllowed('$1')} order by w.added_at desc`, [allowed],
   );
   return rows.map((r) => ({
     id: r.id, type: TYPE[r.kind] ?? 'movie', kind: r.kind, tmdbId: r.tmdb_id ? Number(r.tmdb_id) : null, title: r.title, year: r.year, monitored: r.monitored,
@@ -205,8 +221,8 @@ export async function libraryIndex(db: Db) {
   }));
 }
 
-export async function entryById(db: Db, id: string): Promise<LibraryEntry | undefined> {
-  const r = (await db.query<Row>(`${SELECT} and w.id = $1`, [id])).rows[0];
+export async function entryById(db: Db, id: string, allowed: Allowed = null): Promise<LibraryEntry | undefined> {
+  const r = (await db.query<Row>(`${SELECT} and w.id = $1 and ${withinAllowed('$2')}`, [id, allowed])).rows[0];
   return r && toEntry(r);
 }
 

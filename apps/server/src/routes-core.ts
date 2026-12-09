@@ -7,6 +7,7 @@ import type pg from 'pg';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
+import { allowedRatings } from './routes-people.ts';
 import { mapFileUnits } from './scanner.ts';
 
 type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
@@ -88,7 +89,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
 
   // ---------- Works ----------
   app.get<{ Params: { id: string } }>('/api/works/:id', { schema: { params: uuidParam } }, async (req) => {
-    const entry = await entryById(db, req.params.id);
+    const entry = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
     if (!entry) throw notFound('Title');
     const id = req.params.id;
     const [files, units, activity, requests, issues] = await Promise.all([
