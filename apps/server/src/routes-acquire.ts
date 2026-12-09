@@ -11,6 +11,8 @@ import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
 import { sealFields } from './secrets.ts';
+import { visibleWorks } from './library.ts';
+import { allowedRatings } from './routes-people.ts';
 
 type Fetch = typeof fetch;
 export type MetadataKeys = { tmdb?: string; tvdb?: string; omdb?: string };
@@ -272,7 +274,11 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
      order by "airDate"`,
     [from, to],
   )).rows;
-  app.get<{ Querystring: { from?: string; to?: string } }>('/api/calendar', async (req) => calendar(req.query.from ?? null, req.query.to ?? null));
+  app.get<{ Querystring: { from?: string; to?: string } }>('/api/calendar', async (req) => {
+    const rows = await calendar(req.query.from ?? null, req.query.to ?? null);
+    const seen = await visibleWorks(db, [...new Set(rows.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
+    return rows.filter((r) => seen.has(r.workId));
+  });
 
   /**
    * Subscribe from any calendar app: /api/calendar.ics?key=<personal API key>. Past 30 days to 6 months ahead.

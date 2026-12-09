@@ -33,7 +33,7 @@ export class Tmdb {
   }
 
   tv(id: number) {
-    return this.#get<{ id: number } & Record<string, unknown>>(`/tv/${id}`, { append_to_response: 'external_ids,alternative_titles' });
+    return this.#get<{ id: number } & Record<string, unknown>>(`/tv/${id}`, { append_to_response: 'external_ids,alternative_titles,content_ratings' });
   }
 
   find(externalId: string, source: 'imdb_id' | 'tvdb_id') {
