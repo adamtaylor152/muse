@@ -19,9 +19,9 @@ before(async () => { if (url) ({ db, drop } = await testDb('trakt')); });
 after(async () => { if (url) await drop(); });
 
 const TITLES: Record<string, Record<string, unknown>> = {
-  'movie/862': { id: 862, title: 'Toy Story', release_date: '1995-11-22', vote_average: 8, poster_path: '/toy.jpg', external_ids: {}, release_dates: { results: [] } },
-  'movie/603': { id: 603, title: 'The Matrix', release_date: '1999-03-31', vote_average: 8.2, poster_path: '/matrix.jpg', external_ids: {}, release_dates: { results: [] } },
-  'movie/13': { id: 13, title: 'Forgettable', release_date: '2001-01-01', vote_average: 5, external_ids: {}, release_dates: { results: [] } },
+  'movie/862': { id: 862, title: 'Toy Story', release_date: '1995-11-22', vote_average: 8, poster_path: '/toy.jpg', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'G' }] }] } },
+  'movie/603': { id: 603, title: 'The Matrix', release_date: '1999-03-31', vote_average: 8.2, poster_path: '/matrix.jpg', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'PG-13' }] }] } },
+  'movie/13': { id: 13, title: 'Forgettable', release_date: '2001-01-01', vote_average: 5, external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'PG-13' }] }] } },
   'tv/1399': { id: 1399, name: 'Game of Thrones', first_air_date: '2011-04-17', vote_average: 8.4, external_ids: {}, content_ratings: { results: [{ iso_3166_1: 'US', rating: 'TV-MA' }] } },
 };
 const card = (key: string, rank: number) => {
@@ -53,6 +53,8 @@ const f = (async (input: string | URL, init?: RequestInit) => {
       return a({ state: 'ok', access_token: 'acc-2', refresh_token: 'ref-2', expires_in: 86400, created_at: Math.floor(Date.now() / 1000) });
     }
     if (u.pathname === '/v1/trakt/revoke') return a({ state: 'ok' });
+    const title = /^\/v1\/title\/(movie|tv)\/(\d+)$/.exec(u.pathname);
+    if (title && TITLES[`${title[1]}/${title[2]}`]) return a(TITLES[`${title[1]}/${title[2]}`]);
     return json({ error: 'nope' }, 404, { [AGGREGATOR_HEADER]: '1' });
   }
   if (u.host === 'api.trakt.tv') {
@@ -142,7 +144,7 @@ test('subscribing: a preview first, then titles asked for under each person’s 
   assert.equal(wl.mode, 'watchlist');
   assert.equal((await as(boss, 'DELETE', `/api/lists/subscriptions/${sub.id}`)).statusCode, 404);
   const shelves = (await as(kid, 'GET', '/api/lists/subscriptions?items=1')).json();
-  assert.equal(shelves[0].items.length, 3, 'Home gets each subscribed list’s titles');
+  assert.deepEqual(shelves[0].items.map((i: { id: number }) => i.id), [862, 13], 'Home gets each subscribed list’s titles, those within the kid’s cap');
   assert.equal((await as(kid, 'DELETE', `/api/lists/subscriptions/${sub.id}`)).statusCode, 204);
   await app.close();
 });

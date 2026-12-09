@@ -11,7 +11,7 @@ import { acquireRoutes } from './routes-acquire.ts';
 import { authRoutes } from './auth.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
-import { capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
+import { allowedRatings, capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
 import { watchlistRoutes } from './watchlist.ts';
 import { listsRoutes } from './lists.ts';
 import { trakt, traktRoutes } from './trakt.ts';
@@ -70,14 +70,15 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
 
   app.get('/api/health', async () => ({ ok: true, tmdb: Boolean(tmdb) }));
 
-  app.get('/api/library', async () => listLibrary(db));
-  app.get('/api/library/index', async () => libraryIndex(db));
+  // Someone with a rating cap sees only the films and shows rated within it (allowedRatings), here as everywhere.
+  app.get('/api/library', async (req) => listLibrary(db, allowedRatings(req.user?.ratingCap)));
+  app.get('/api/library/index', async (req) => libraryIndex(db, allowedRatings(req.user?.ratingCap)));
   app.post<{ Body: { keys: string[] } }>('/api/library/lookup', {
     schema: { body: { type: 'object', required: ['keys'], additionalProperties: false, properties: { keys: { type: 'array', maxItems: 500, items: { type: 'string', maxLength: 64 } } } } },
-  }, async (req) => libraryLookup(db, req.body.keys));
+  }, async (req) => libraryLookup(db, req.body.keys, allowedRatings(req.user?.ratingCap)));
   app.get<{ Querystring: { q?: string; limit?: number } }>('/api/library/search', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
-  }, async (req) => librarySearch(db, req.query.q, req.query.limit ?? 8));
+  }, async (req) => librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap)));
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
       type: { enum: ['movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
@@ -85,7 +86,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },
-  }, async (req) => libraryPage(db, req.query));
+  }, async (req) => libraryPage(db, req.query, allowedRatings(req.user?.ratingCap)));
 
   app.post<{ Body: { type: TmdbType; tmdbId: number } }>(
     '/api/library',
@@ -122,7 +123,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   const t = trakt(db, agg, fetchImpl);
   traktRoutes(app, { db, t });
   watchlistRoutes(app, { db, tmdb, fetch: fetchImpl, t });
-  listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t });
+  listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t, capped: (rows, cap, kindOf) => capped(rows, cap, kindOf) });
   plexSharingRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
