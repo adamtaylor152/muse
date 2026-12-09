@@ -5,14 +5,27 @@ import { ago, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
-import { tmdbImg } from './data.ts';
+import { img, tmdbImg } from './data.ts';
 
 
 type RequestRow = {
-  id: string; status: 'pending' | 'approved' | 'imported' | 'declined' | 'available'; seasons: number[]; is4k: boolean; note: string | null;
-  createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null;
+  id: string; status: 'pending' | 'approved' | 'imported' | 'declined' | 'available'; seasons: number[]; episodes?: Record<string, number[]>; is4k: boolean; note: string | null;
+  createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null; artistName?: string | null;
   username: string | null; decidedBy: string | null; playUrl?: string; playServer?: string; playKind?: string;
 };
+
+function formatRequestScope(r: RequestRow): string | null {
+  const epEntries = Object.entries(r.episodes ?? {}).filter(([, eps]) => Array.isArray(eps) && eps.length > 0);
+  if (epEntries.length) {
+    return epEntries.map(([s, eps]) => `S${s} ${eps.map((e) => `E${e}`).join(', ')}`).join(' · ');
+  }
+  if (r.seasons.length) return `Seasons ${r.seasons.join(', ')}`;
+  if (r.kind === 'album') return r.artistName ? `Album · ${r.artistName}` : 'Album';
+  if (r.kind === 'artist') return 'Artist';
+  return null;
+}
+
+const posterFor = (p: string | null) => (!p ? null : /^https?:\/\//.test(p) ? img(p) : tmdbImg('w154', p));
 const REQ_LABEL: Record<RequestRow['status'], string> = {
   pending: 'Waiting for approval',
   approved: 'Approved, downloading',
@@ -68,11 +81,11 @@ export function Requests() {
             <ul className="rows">
               {data.map((r) => (
                 <li key={r.id} className="row">
-                  {r.posterPath ? <img className="row-poster" src={tmdbImg('w154', r.posterPath)} alt="" loading="lazy" /> : <span className="row-poster" />}
+                  {posterFor(r.posterPath) ? <img className="row-poster" src={posterFor(r.posterPath)!} alt="" loading="lazy" /> : <span className="row-poster" />}
                   <div className="row-main">
                     <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
                     <small className="muted row-sub">
-                      {[r.username && `Asked by ${r.username}`, ago(r.createdAt), r.seasons.length ? `Seasons ${r.seasons.join(', ')}` : null, r.is4k ? '4K' : null].filter(Boolean).join(', ')}
+                      {[r.username && `Asked by ${r.username}`, ago(r.createdAt), formatRequestScope(r), r.is4k ? '4K' : null].filter(Boolean).join(', ')}
                     </small>
                     {r.note && <small className="muted">“{r.note}”</small>}
                     <small className={`s-${r.status === 'available' ? 'available' : r.status === 'declined' ? 'problem' : r.status === 'pending' ? 'pending' : 'wanted'}`}>{REQ_LABEL[r.status]}</small>

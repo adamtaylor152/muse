@@ -126,8 +126,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Music (`music.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/music/search` | `?q`: find artists on MusicBrainz. |
+| GET | `/api/music/search` | `?q&type=artist\|album`: find artists or albums (release groups, with Cover Art Archive URLs) on MusicBrainz. |
 | POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist and their albums. |
+| POST | `/api/music/albums` | `{ mbid }`: add and monitor a single album (release group) from MusicBrainz. |
 | GET | `/api/music/artists/:id` | An artist's albums. |
 | GET | `/api/music/albums/:id/editions` | An album's editions (releases). |
 | PUT | `/api/music/albums/:id/edition` | `{ mbid \| null }`: follow this edition's track list, or let MUSE choose. |
@@ -171,9 +172,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Requests, issues, notifications (`routes-people.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, is4k?, note? }`. Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
-| POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). |
+| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, episodes?, is4k?, note? }` (`episodes` maps season numbers to episode arrays for single-episode TV requests). Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
+| POST | `/api/requests/music` | Ask for a MusicBrainz artist or album: `{ type: artist \| album, mbid, title?, artistName?, year?, note? }`. |
+| POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). Applies matching request routing rules and single-episode / music monitoring on approval. |
 | DELETE | `/api/requests/:id` | Withdraw or remove a request. |
+| GET, POST, PUT, DELETE | `/api/request-rules`, `/api/request-rules/:id` | Admin (writes). Request override routing rules: match `mediaType`, `is4k`, `genres`, `languages`, `userIds` → assign `targetId`, `rootFolderId`, and/or `autoApprove`. |
 | GET, POST | `/api/issues` | `?status`; report `{ workId, unitId?, kind: video/audio/subtitles/wrong/other, message }`. |
 | GET, POST | `/api/issues/:id/comments` | Read / add `{ message }`. |
 | POST | `/api/issues/:id/resolve` | Close it. |
@@ -199,13 +202,15 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | DELETE | `/api/media-servers/:id` | Remove. |
 | POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows, episodes, and Plex music artists/albums/tracks), confirm available requests, and update watched state. `importMissing` also adds missing movies/shows as not wanted. |
 | POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history (movies, episodes and tracks) from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
-| POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex stream directly by Plex `sessionId` and display `reason` on the player. |
-| GET | `/api/media-servers/:id/health` | Admin. Live Plex server version, update availability, CPU/RAM resource samples, 24h LAN/WAN bandwidth, and unavailable (missing-file) items. |
-| POST | `/api/media-servers/:id/maintenance` | Admin. `{ action: empty-trash \| clean-bundles \| optimize-db, sectionKey? }`: run Plex library/server maintenance. |
+| POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex, Jellyfin, or Emby stream directly by `sessionId` and display `reason` on the player. |
+| GET | `/api/media-servers/:id/health` | Admin. Live server version, update availability, CPU/RAM & 24h LAN/WAN bandwidth + unavailable items (Plex) or OS & scheduled tasks (Jellyfin/Emby). |
+| POST | `/api/media-servers/:id/maintenance` | Admin. `{ action: empty-trash \| clean-bundles \| optimize-db \| scan-library \| clean-cache, sectionKey?, taskId? }`: run Plex, Jellyfin, or Emby maintenance actions. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
-| GET | `/api/works/:id/media-info` | Live analyzed Plex video/audio/subtitle tracks (HDR, burn-in subtitle risk, missing subtitles, accessibility) and `subtitlesConfigured`. |
-| POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze files or refresh metadata for a title. |
-| POST | `/api/works/:id/subtitles/search`, `/download` | Search OpenSubtitles for clean SRT subtitles (`{ language? }`) and save `.srt` next to the library file (`{ fileId, targetFileId, language? }`, admin) with automatic Plex folder refresh. |
+| GET | `/api/works/:id/media-info` | Live analyzed video/audio/subtitle tracks from Plex, Jellyfin, or Emby (HDR, burn-in subtitle risk, missing subtitles, accessibility) and `subtitlesConfigured`. |
+| POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze/refresh or Jellyfin/Emby to refresh metadata for a title. |
+| POST | `/api/works/:id/subtitles/search`, `/download` | Search OpenSubtitles for clean SRT subtitles (`{ language? }`) and save `.srt` next to the library file (`{ fileId, targetFileId, language? }`, admin) with automatic media server folder refresh. |
+| GET, PUT | `/api/settings/subtitles` | `{ enabled, languages, fix4kBurnIn, hearingImpaired, configured }`: automatic background & post-import OpenSubtitles SRT policy. |
+| POST | `/api/subtitles/sync` | Admin. `{ workId?, limit? }`: scan library video files for missing preferred-language SRT sidecars and download them now. |
 | GET, POST | `/api/works/:id/plex-artwork` | List TMDB & Plex posters/backdrops (`GET`); push & lock a poster or backdrop URL on Plex (`POST { serverId, key, kind: poster \| art, url }`, admin). |
 | PATCH | `/api/works/:id/plex-metadata` | Admin. `{ serverId, key, titleSort?, editionTitle?, summary? }`: update and lock sort title, edition, or summary on Plex. |
 | POST | `/api/collections/:serverId/:key/artwork` | Admin. `{ kind: poster \| art, url }`: push custom artwork onto a Plex collection. |
@@ -222,8 +227,8 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET, PUT | `/api/works/:id/rating` | Your own rating of a film or show, `{ rating }`: 1–10 like Plex (5 stars, halves allowed), `null` for none. PUT sets or clears it in MUSE and on each Plex server that has it, as you; answers `{ rating, onPlex, note? }` (`note`: no Plex sign-in yet, or Plex refused). What you rate on Plex comes in every 30 minutes if you turned that on (below). Any signed-in person. |
 | GET, PUT | `/api/me/plex-ratings` | `{ in }`: whether your ratings on Plex come into MUSE. Off by default, because tools like Kometa fill Plex's rating with IMDb or critic scores in bulk. Only whole numbers (what stars give) come in; turning it on reads Plex straight away. |
 | GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): `id`, `serverId`, `serverName`, `serverKind`, `sessionId`, who, what (`albumTitle` for tracks), `workKind`, `versions`, state, position, player, decision, `stream` (bandwidth, LAN/WAN, codecs, resolution, HW transcode, subtitle burn-in). |
-| POST | `/api/now-playing/:serverId/stop` | Admin. `{ session, reason? }` (`session` is the `id` above): end a Plex stream; the player shows `reason` (a default when blank). 404 for a stream that has already ended or a server that isn't Plex; 502 when Plex refuses (stopping streams needs Plex Pass on the server). |
-| GET, PUT | `/api/settings/playback` | `{ concurrentLimit, enforceConcurrent, autoStopPausedMinutes, pausedMessage, guard4kTranscode: off \| alert \| grab1080p \| stop, transcode4kMessage, exemptUserIds, dryRun }`: automated Plex stream policies and alerts. |
+| POST | `/api/now-playing/:serverId/stop` | Admin. `{ session, reason? }` (`session` is the `id` above): end a Plex, Jellyfin, or Emby stream; the player shows `reason` (a default when blank). 404 for a stream that has already ended; 502 when the server refuses (Plex requires Plex Pass). |
+| GET, PUT | `/api/settings/playback` | `{ concurrentLimit, enforceConcurrent, autoStopPausedMinutes, pausedMessage, guard4kTranscode: off \| alert \| grab1080p \| stop, transcode4kMessage, exemptUserIds, dryRun }`: automated Plex, Jellyfin, and Emby stream policies and alerts. |
 | GET | `/api/stats/bandwidth` | Admin. `?timespan` (`4`=24h, `3`=7d, `2`=30d): aggregated LAN vs WAN Plex bandwidth series across connected servers. |
 | GET | `/api/plex/lifecycle` | Admin. `?inactiveDays` (default 90): expiring Plex guest shares and inactive Plex users. |
 | PUT | `/api/users/:id/plex-expiry` | Admin. `{ expiresAt: ISO \| null, note? }`: set, extend, or clear a user's Plex share expiration date. |

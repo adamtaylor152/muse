@@ -25,6 +25,45 @@ export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, moni
   return artistId;
 }
 
+/** Adds a single album (release group) from MusicBrainz, monitors it, and queues its track list and download search. */
+export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootFolderId?: string | null) {
+  const rg = await mb.releaseGroup(mbid);
+  let artistId: string | undefined;
+  if (rg.artistMbid) {
+    const { id } = await upsertWork(db, {
+      kind: 'artist',
+      title: rg.artistCredit ?? 'Unknown artist',
+      aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: rg.artistMbid }],
+      rootFolderId: rootFolderId ?? null,
+      monitored: false,
+    });
+    artistId = id;
+  }
+  const year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
+  const { id } = await upsertWork(db, {
+    kind: 'album',
+    title: rg.title,
+    year,
+    aliases: [{ provider: 'musicbrainz', namespace: 'release_group', value: rg.mbid }],
+    rootFolderId: rootFolderId ?? null,
+    monitored: true,
+  });
+  await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [
+    id,
+    {
+      ...(artistId ? { parentWorkId: artistId } : {}),
+      artistName: rg.artistCredit ?? 'Unknown artist',
+      poster_path: COVER(rg.mbid),
+      releaseDate: rg.firstReleaseDate,
+      primaryType: rg.primaryType,
+    },
+  ]);
+  await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
+  await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+  await logActivity(db, { kind: 'added', workId: id, message: `Added ${rg.title}${rg.artistCredit ? ` by ${rg.artistCredit}` : ''} to the library` });
+  return id;
+}
+
 /** Creates or updates album works for an artist's discography (official albums and EPs; no live/compilation by default). */
 export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string): Promise<number> {
   const { rows: [a] } = await db.query<{ title: string; mbid: string; monitor: MonitorAlbums | null }>(
@@ -222,9 +261,35 @@ async function fingerprintFiles(db: pg.Pool, albumId: string, fingerprint: Finge
 
 export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   const mb = musicBrainz(f);
-  app.get<{ Querystring: { q: string } }>('/api/music/search', { schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 1 } } } } }, async (req) => {
+  app.get<{ Querystring: { q: string; type?: 'artist' | 'album' } }>('/api/music/search', {
+    schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 1 }, type: { enum: ['artist', 'album'] } } } },
+  }, async (req) => {
+    if (req.query.type === 'album') {
+      const albums = await mb.searchReleaseGroups(req.query.q, { limit: 15 });
+      const owned = new Set((await db.query<{ value: string }>(
+        `select e.value from external_id e join work w on w.id = e.work_id
+         where e.provider = 'musicbrainz' and e.namespace = 'release_group' and w.added_at is not null and e.value = any ($1)`,
+        [albums.map((a) => a.mbid)],
+      )).rows.map((r) => r.value));
+      return albums.map((a) => ({
+        mbid: a.mbid,
+        name: a.title,
+        title: a.title,
+        artistName: a.artistCredit,
+        artistMbid: a.artistMbid ?? null,
+        year: a.firstReleaseDate ? Number(a.firstReleaseDate.slice(0, 4)) : null,
+        primaryType: a.primaryType,
+        disambiguation: a.disambiguation,
+        coverUrl: COVER(a.mbid),
+        inLibrary: owned.has(a.mbid),
+      }));
+    }
     const artists = await mb.searchArtists(req.query.q, { limit: 10 });
-    const owned = new Set((await db.query<{ value: string }>(`select value from external_id where provider = 'musicbrainz' and namespace = 'artist' and value = any ($1)`, [artists.map((a) => a.mbid)])).rows.map((r) => r.value));
+    const owned = new Set((await db.query<{ value: string }>(
+      `select e.value from external_id e join work w on w.id = e.work_id
+       where e.provider = 'musicbrainz' and e.namespace = 'artist' and w.added_at is not null and e.value = any ($1)`,
+      [artists.map((a) => a.mbid)],
+    )).rows.map((r) => r.value));
     return artists.map((a) => ({ mbid: a.mbid, name: a.name, disambiguation: a.disambiguation, country: a.country, type: a.type, inLibrary: owned.has(a.mbid) }));
   });
 
@@ -233,6 +298,14 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   }, async (req, reply) => {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const id = await addArtist(db, mb, req.body.mbid, req.body.monitor ?? 'all', root?.id);
+    return reply.code(201).send({ id });
+  });
+
+  app.post<{ Body: { mbid: string } }>('/api/music/albums', {
+    schema: { body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' } } } },
+  }, async (req, reply) => {
+    const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+    const id = await addAlbum(db, mb, req.body.mbid, root?.id);
     return reply.code(201).send({ id });
   });
 

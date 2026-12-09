@@ -786,41 +786,89 @@ function Artist({ entry }: { entry: Entry }) {
   );
 }
 
-/** Search MusicBrainz and add an artist (Music page). */
+/** Search MusicBrainz to add (admins) or request (household) artists and albums on the Music page. */
 export function AddArtist() {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
+  const [kind, setKind] = useState<'artist' | 'album'>('artist');
   const [q, setQ] = useState('');
-  const [hits, setHits] = useState<{ mbid: string; name: string; disambiguation: string; country: string | null; inLibrary: boolean }[]>();
+  const [hits, setHits] = useState<{
+    mbid: string; name: string; title?: string; artistName?: string | null; year?: number | null;
+    primaryType?: string | null; disambiguation: string; country?: string | null; coverUrl?: string; inLibrary: boolean;
+  }[]>();
+  const [busy, setBusy] = useState<string>();
   const navigate = useNavigate();
-  const find = async () => {
+  const find = async (nextKind = kind) => {
     if (!q.trim()) return;
     setHits(undefined);
-    setHits(await api(`/music/search?q=${encodeURIComponent(q)}`).catch((e: Error) => { toast(e.message); return []; }) as typeof hits);
+    setHits(await api(`/music/search?q=${encodeURIComponent(q)}&type=${nextKind}`).catch((e: Error) => { toast(e.message); return []; }) as typeof hits);
   };
-  const add = async (mbid: string, name: string) => {
+  const add = async (h: NonNullable<typeof hits>[number]) => {
+    setBusy(h.mbid);
     try {
-      const { id } = await api<{ id: string }>('/music/artists', { json: { mbid } });
-      toast(`Added ${name} with their albums.`);
+      const { id } = await api<{ id: string }>(kind === 'artist' ? '/music/artists' : '/music/albums', { json: { mbid: h.mbid } });
+      toast(kind === 'artist' ? `Added ${h.name} with their albums.` : `Added ${h.name} to your library.`);
       void reloadLibrary();
       void navigate({ to: '/work/$id', params: { id } });
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+  const request = async (h: NonNullable<typeof hits>[number]) => {
+    setBusy(h.mbid);
+    try {
+      const r = await api<{ status: string }>('/requests/music', {
+        json: { type: kind, mbid: h.mbid, title: h.name, artistName: h.artistName ?? undefined, year: h.year ?? null },
+      });
+      toast(r.status === 'pending' ? `Asked for ${h.name}. You’ll hear when it’s approved.` : `Added ${h.name}. Muse 360 is looking for it.`);
+      void reloadLibrary();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
     }
   };
   return (
     <div className="add-artist">
-      <div className="inline-form">
-        <input aria-label="Find an artist" placeholder="Find an artist to add" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && find()} />
-        <button className="pill pill-glass" onClick={find}>Find</button>
+      <div className="toolbar">
+        <div className="chips" role="group" aria-label="Search music by">
+          <button type="button" aria-pressed={kind === 'artist'} onClick={() => { setKind('artist'); setHits(undefined); }}>Artists</button>
+          <button type="button" aria-pressed={kind === 'album'} onClick={() => { setKind('album'); setHits(undefined); }}>Albums</button>
+        </div>
+        <div className="inline-form grow">
+          <input aria-label={kind === 'artist' ? 'Find an artist' : 'Find an album'} placeholder={kind === 'artist' ? 'Find an artist to add or request' : 'Find an album to add or request'} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void find()} />
+          <button className="pill pill-glass" onClick={() => void find()}>Find</button>
+        </div>
       </div>
       {hits && (
         <ul className="rows">
           {hits.map((h) => (
             <li key={h.mbid} className="row">
-              <div className="row-main"><span className="row-title">{h.name}</span><small className="muted">{[h.disambiguation, h.country].filter(Boolean).join(', ')}</small></div>
-              {h.inLibrary ? <span className="s-available">In library</span> : <button className="pill pill-white" onClick={() => add(h.mbid, h.name)}>Add artist</button>}
+              {h.coverUrl && <img className="row-poster" src={img(h.coverUrl)} alt="" loading="lazy" style={{ width: 44, height: 44, objectFit: 'cover' }} />}
+              <div className="row-main">
+                <span className="row-title">{h.name}{h.year ? ` (${h.year})` : ''}</span>
+                <small className="muted">{[h.artistName, h.primaryType, h.disambiguation, h.country].filter(Boolean).join(' · ')}</small>
+              </div>
+              {h.inLibrary ? (
+                <span className="s-available">In library</span>
+              ) : (
+                <div className="row-actions">
+                  {admin ? (
+                    <button className="pill pill-white" disabled={busy === h.mbid} onClick={() => void add(h)}>
+                      {busy === h.mbid ? 'Adding…' : kind === 'artist' ? 'Add artist' : 'Add album'}
+                    </button>
+                  ) : (
+                    <button className="pill pill-white" disabled={busy === h.mbid} onClick={() => void request(h)}>
+                      {busy === h.mbid ? 'Asking…' : canDo(me, 'auto_approve') ? (kind === 'artist' ? 'Add artist' : 'Add album') : 'Ask for this'}
+                    </button>
+                  )}
+                </div>
+              )}
             </li>
           ))}
-          {!hits.length && <li className="empty">No artists found.</li>}
+          {!hits.length && <li className="empty">No {kind === 'artist' ? 'artists' : 'albums'} found.</li>}
         </ul>
       )}
     </div>

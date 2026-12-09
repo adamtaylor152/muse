@@ -1,10 +1,10 @@
-// Leaving Soon & retention lifecycle: queues watched titles into a Plex Collection for a grace period before recycling.
-import { retentionCandidates, type Fetch } from '@muse/mediaserver';
+// Leaving Soon & retention lifecycle: queues watched titles into a Plex Collection or Jellyfin/Emby BoxSet for a grace period before recycling.
+import { retentionCandidates, type Fetch, type JellyfinServer } from '@muse/mediaserver';
 import { dirname } from 'node:path';
 import type pg from 'pg';
 import { recycle, refreshHook } from './acquire.ts';
 import { getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
-import { withPlex } from './routes-mediaserver.ts';
+import { connect, withPlex } from './routes-mediaserver.ts';
 
 export type RetentionConfig = {
   keepDaysAfterWatched: number;
@@ -39,12 +39,12 @@ export async function getRetentionConfig(db: pg.Pool): Promise<RetentionConfig> 
 type PlexServerRow = Parameters<typeof withPlex>[1];
 
 /**
- * Keeps a Plex Collection ("Leaving Soon") in step with `retention_item` rows in `queued` state on every Plex server,
+ * Keeps a "Leaving Soon" collection in step with `retention_item` rows in `queued` state on every Plex, Jellyfin, and Emby server,
  * pinning it to Plex Home when configured and deleting the collection when empty.
  */
 export async function syncLeavingSoonCollections(db: pg.Pool, fetchImpl?: Fetch) {
   const cfg = await getRetentionConfig(db);
-  const { rows: servers } = await db.query<PlexServerRow>(`select id, kind, name, settings from media_server where kind = 'plex'`);
+  const { rows: servers } = await db.query<PlexServerRow>(`select id, kind, name, settings from media_server where kind in ('plex', 'jellyfin', 'emby')`);
   if (!servers.length) return { servers: 0, synced: 0 };
 
   const { rows: queued } = await db.query<{ work_id: string }>(`select work_id from retention_item where status = 'queued'`);
@@ -61,6 +61,41 @@ export async function syncLeavingSoonCollections(db: pg.Pool, fetchImpl?: Fetch)
           [row.id, queuedIds],
         )
         : { rows: [] };
+
+      if (row.kind === 'jellyfin' || row.kind === 'emby') {
+        const jf = connect(row, fetchImpl) as JellyfinServer;
+        const wantIds = [...new Set(mediaRows.map((m) => m.key))];
+        let colId = next.boxset;
+        if (!colId) {
+          const cols = await jf.collections().catch(() => []);
+          const found = cols.find((c) => c.title.toLowerCase() === cfg.collectionName.toLowerCase());
+          if (found) colId = found.ratingKey;
+        }
+        if (!wantIds.length) {
+          if (colId) {
+            await jf.deleteCollection(colId).catch(() => {});
+            delete next.boxset;
+          }
+        } else {
+          const existing = colId ? await jf.collectionItems(colId).catch(() => null) : null;
+          if (!colId || existing === null) {
+            colId = await jf.createCollection(cfg.collectionName, wantIds);
+            next.boxset = colId;
+            synced += wantIds.length;
+          } else {
+            const haveSet = new Set(existing);
+            const wantSet = new Set(wantIds);
+            const toAdd = wantIds.filter((k) => !haveSet.has(k));
+            const toRemove = existing.filter((k) => !wantSet.has(k));
+            if (toAdd.length) await jf.addToCollection(colId, toAdd);
+            if (toRemove.length) await jf.removeFromCollection(colId, toRemove).catch(() => {});
+            next.boxset = colId;
+            synced += wantIds.length;
+          }
+        }
+        await setSetting(db, `retention.collections:${row.id}`, next);
+        continue;
+      }
 
       const bySection = new Map<string, { type: 'movie' | 'show'; keys: string[] }>();
       for (const m of mediaRows) {
