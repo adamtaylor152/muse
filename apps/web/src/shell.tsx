@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
+import { Face } from './history.tsx';
 import { entryToItem, remember, statusOf, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
 import { Art, detailLink, Icon } from './ui.tsx';
@@ -40,9 +41,11 @@ export function ActivityHub() {
   return (
     <>
       {admin && (
-        <nav aria-label="Activity" className="chips subtabs">
-          {ACTIVITY.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
-        </nav>
+        <div className="subtabs-wrap">
+          <nav aria-label="Activity" className="subtabs">
+            {ACTIVITY.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
+          </nav>
+        </div>
       )}
       <Outlet />
     </>
@@ -57,15 +60,18 @@ const SOURCES = [
   ['MusicBrainz', 'https://musicbrainz.org', 'Artists, albums, editions and tracks.', 'Core data CC0.'],
   ['Cover Art Archive', 'https://coverartarchive.org', 'Album covers.', 'Each image is under the licence its uploader chose.'],
   ['AcoustID', 'https://acoustid.org', 'Recognising music files by their sound.', 'CC BY-SA 3.0.'],
-  ['Trakt', 'https://trakt.tv', 'Public lists and what people are watching, for MUSE’s lists and charts.', 'Data from Trakt.'],
+  ['Trakt', 'https://trakt.tv', 'Public lists and what people are watching, for Muse 360’s lists and charts.', 'Data from Trakt.'],
   ['TRaSH Guides', 'https://trash-guides.info', 'Suggested lists of good and low-quality release groups.', 'MIT licence.'],
 ] as const;
 
 export function Credits() {
   return (
     <div className="page">
-      <h1 className="page-title">Credits</h1>
-      <p className="muted">MUSE builds on these sources. Thank you to everyone who keeps them going.</p>
+      <div className="page-title-block">
+        <span className="page-kicker">About · Sources</span>
+        <h1 className="page-title">Credits</h1>
+      </div>
+      <p className="muted">Muse 360 builds on these sources. Thank you to everyone who keeps them going.</p>
       <ul className="rows">
         {SOURCES.map(([name, url, what, terms]) => (
           <li key={name} className="row">
@@ -86,6 +92,13 @@ export function Shell() {
   const [scrolled, setScrolled] = useState(false);
   const more = useRef<HTMLDetailsElement>(null);
   const path = useLocation({ select: (l) => l.pathname });
+  const section =
+    path === '/' ? 'home'
+      : path.startsWith('/movies') ? 'movie'
+        : path.startsWith('/tv') ? 'tv'
+          : path.startsWith('/music') ? 'music'
+            : path.startsWith('/title/') ? 'title'
+              : 'utility';
   const closeMore = () => more.current?.removeAttribute('open');
   useEffect(closeMore, [path]);
 
@@ -131,17 +144,23 @@ export function Shell() {
           </details>
         </nav>
         <div className="nav-right">
-          <button className="icon-btn nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)"><Icon.search /></button>
+          <button className="nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)">
+            <Icon.search />
+            <span className="nav-search-label">Search</span>
+            <kbd className="kbd" aria-hidden="true">⌘K</kbd>
+          </button>
           {admin && (
             <Link to={problems ? '/attention' : '/downloads'} className="icon-btn" aria-label={`Activity, ${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>
               <Icon.bell />
               {problems > 0 && <span className="dot" aria-hidden="true">{problems}</span>}
             </Link>
           )}
-          <Link to="/settings" className="avatar" aria-label="Settings">{(me?.username ?? 'M').slice(0, 1).toUpperCase()}</Link>
+          <Link to="/settings" className="avatar-link" aria-label="Settings">
+            <Face name={me?.username ?? 'Muse'} avatar={me?.avatar ?? null} size={32} />
+          </Link>
         </div>
       </header>
-      <main id="main">
+      <main id="main" data-section={section}>
         <Outlet />
       </main>
       <footer className="footer">
@@ -217,19 +236,39 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   const needle = q.trim().toLowerCase();
   const match = (i: Item) => i.title.toLowerCase().includes(needle);
-  // Library matches (ranked by the server: exact, starts-with, contains), then matching catalog titles.
-  const local = needle ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()] : [];
-  const hits = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))].slice(0, 8);
+  // Library matches (ranked by the server: exact, starts-with, contains), then matching catalog / TMDB titles.
+  const local = needle ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()].slice(0, 5) : [];
+  const discover = needle ? remote.filter((r) => !local.some((l) => l.id === r.id)).slice(0, Math.max(3, 8 - local.length)) : [];
 
   // Pages by name come first, so every screen is a few keys away.
-  const pages = needle ? [...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }].filter((p) => p.label.toLowerCase().includes(needle)).slice(0, 3) : [];
-  const rows: (Item | (typeof pages)[number])[] = [...pages, ...hits];
+  const allPages = [...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }];
+  const pages = needle ? allPages.filter((p) => p.label.toLowerCase().includes(needle)).slice(0, 3) : [];
+  const quickPages = [
+    { path: '/movies', label: 'Movies' },
+    { path: '/tv', label: 'TV' },
+    { path: '/music', label: 'Music' },
+    { path: '/lists', label: 'Lists' },
+    { path: '/stats', label: 'Stats' },
+    { path: '/settings', label: 'Settings' },
+  ];
+  const rows: (Item | { path: string; label: string })[] = needle ? [...pages, ...local, ...discover] : quickPages;
 
   const go = (row: (typeof rows)[number] | undefined) => {
     if (!row) return;
     onClose();
     void navigate('path' in row ? { to: row.path } : detailLink(row));
   };
+
+  const renderItem = (h: Item, idx: number) => (
+    <li key={h.id} id={`hit-${idx}`} role="option" aria-selected={idx === active} onMouseEnter={() => setActive(idx)} onClick={() => go(h)}>
+      <Art item={h} kind="poster" className="thumb" />
+      <span className="hit-text">
+        <span>{h.title}</span>
+        <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : h.kind === 'artist' ? 'Artist' : 'Album', h.year].filter(Boolean).join(' · ')}</small>
+      </span>
+      {statusOf(h, lib) !== 'none' && <small className={`hit-status s-${statusOf(h, lib)}`}>{STATUS_LABEL[statusOf(h, lib)]}</small>}
+    </li>
+  );
 
   return (
     <dialog ref={ref} className="spotlight" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()} aria-label="Search">
@@ -238,7 +277,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
         <input
           autoFocus
           value={q}
-          placeholder="Movies, shows and music"
+          placeholder="Search movies, shows, music, or pages…"
           aria-controls="spotlight-results"
           aria-activedescendant={rows[active] ? `hit-${active}` : undefined}
           onChange={(e) => { setQ(e.target.value); setActive(0); }}
@@ -248,27 +287,41 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
             if (e.key === 'Enter') go(rows[active]);
           }}
         />
+        <kbd className="kbd" aria-hidden="true">ESC</kbd>
       </div>
-      {needle && (
-        <ul id="spotlight-results" role="listbox">
-          {rows.map((h, i) => 'path' in h ? (
-            <li key={h.path} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
-              <span className="thumb page-hit" aria-hidden="true"><Icon.right /></span>
-              <span className="hit-text"><span>{h.label}</span><small>Page</small></span>
-            </li>
-          ) : (
-            <li key={h.id} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
-              <Art item={h} kind="poster" className="thumb" />
-              <span className="hit-text">
-                <span>{h.title}</span>
-                <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : h.kind === 'artist' ? 'Artist' : 'Album', h.year].filter(Boolean).join(', ')}</small>
-              </span>
-              <small className={`hit-status s-${statusOf(h, lib)}`}>{STATUS_LABEL[statusOf(h, lib)]}</small>
-            </li>
-          ))}
-          {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try the original title.</li>}
-        </ul>
-      )}
+      <ul id="spotlight-results" role="listbox">
+        {!needle ? (
+          <>
+            <li role="presentation" className="spotlight-group">Jump to</li>
+            {quickPages.map((p, i) => (
+              <li key={p.path} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(p)}>
+                <span className="thumb page-hit" aria-hidden="true"><Icon.right /></span>
+                <span className="hit-text"><span>{p.label}</span><small>Page</small></span>
+              </li>
+            ))}
+          </>
+        ) : (
+          <>
+            {pages.length > 0 && <li role="presentation" className="spotlight-group">Pages</li>}
+            {pages.map((h, i) => (
+              <li key={h.path} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
+                <span className="thumb page-hit" aria-hidden="true"><Icon.right /></span>
+                <span className="hit-text"><span>{h.label}</span><small>Page</small></span>
+              </li>
+            ))}
+            {local.length > 0 && <li role="presentation" className="spotlight-group">In your library &amp; catalog</li>}
+            {local.map((h, i) => renderItem(h, pages.length + i))}
+            {discover.length > 0 && <li role="presentation" className="spotlight-group">Discover on TMDB</li>}
+            {discover.map((h, i) => renderItem(h, pages.length + local.length + i))}
+            {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try the original title.</li>}
+          </>
+        )}
+      </ul>
+      <div className="spotlight-foot" aria-hidden="true">
+        <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> Navigate</span>
+        <span><kbd className="kbd">↵</kbd> Open</span>
+        <span><kbd className="kbd">ESC</kbd> Close</span>
+      </div>
     </dialog>
   );
 }

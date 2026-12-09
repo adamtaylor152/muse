@@ -42,12 +42,34 @@ export function Art({ item, kind, className = '' }: { item: Item; kind: 'poster'
 
 const RES_BADGE: Record<string, string> = { '2160p': '4K', '1080p': '1080p', '720p': '720p', '576p': 'SD', '480p': 'SD' };
 
-/** Library status, plus the resolution on disk beside "In library". */
-export function Badge({ status, resolution }: { status: Status; resolution?: string | null }) {
+function StatusGlyph({ status }: { status: Exclude<Status, 'none'> }) {
+  if (status === 'available') return <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10" /></svg>;
+  if (status === 'wanted') return <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z" /></svg>;
+  if (status === 'pending') return <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>;
+  if (status === 'problem') return <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" aria-hidden="true"><path d="M12 7v6M12 17h.01" /></svg>;
+  return <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" aria-hidden="true"><path d="M6 12h12" /></svg>;
+}
+
+/** Library status: compact corner glyph + resolution tag on posters; quiet editorial label on heroes and title pages. */
+export function Badge({ status, resolution, compact = false }: { status: Status; resolution?: string | null; compact?: boolean }) {
   if (status === 'none') return null;
   const res = status === 'available' && resolution ? RES_BADGE[resolution] ?? resolution : null;
-  const badge = <span className={`badge badge-${status}`}>{STATUS_LABEL[status]}</span>;
-  return res ? <span className="badges">{badge}<span className="badge badge-res" title={`Your copy is ${res}`}>{res}</span></span> : badge;
+  if (compact) {
+    return (
+      <span className="poster-marks">
+        {res && <span className="poster-res" title={`Your copy is ${res}`}>{res}</span>}
+        <span className={`poster-icon status-${status}`} title={STATUS_LABEL[status]} role="img" aria-label={STATUS_LABEL[status]}>
+          <StatusGlyph status={status} />
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span className="status-row">
+      <span className={`status-tag status-${status}`}><StatusGlyph status={status} />{STATUS_LABEL[status]}</span>
+      {res && <span className="res-tag" title={`Your copy is ${res}`}>{res}</span>}
+    </span>
+  );
 }
 
 // ---------- Primary action, by library state and role ----------
@@ -73,12 +95,12 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
   };
   const add = () => run(async () => {
     await addToLibrary(item);
-    return `Added ${item.title}. MUSE is looking for a download.`;
+    return `Added ${item.title}. Muse 360 is looking for a download.`;
   });
   const ask = () => run(async () => {
     const r = await api<{ status: string }>('/requests', { json: { type: item.type, tmdbId: item.tmdbId } });
     void reloadLibrary();
-    return r.status === 'pending' ? `Asked for ${item.title}. You’ll hear when it’s approved.` : `Added ${item.title}. MUSE is looking for a download.`;
+    return r.status === 'pending' ? `Asked for ${item.title}. You’ll hear when it’s approved.` : `Added ${item.title}. Muse 360 is looking for a download.`;
   });
   if (entry === undefined) return <span className={`${cls} pill-static`} aria-busy="true" />; // still asking the library
   const status = statusOf(item, lib);
@@ -114,7 +136,7 @@ export function PosterCard({ item, sub }: { item: Item; sub?: string }) {
     <Link {...detailLink(item)} className={`card poster-card${item.type === 'music' ? ' square' : ''}`}>
       <div className="card-frame">
         <Art item={item} kind="poster" />
-        <Badge status={status} resolution={resolutionOf(item, lib)} />
+        <Badge status={status} resolution={resolutionOf(item, lib)} compact />
       </div>
       <span className="card-title">{item.title}</span>
       <span className="card-sub" title={sub}>{sub ?? item.year ?? ''}</span>

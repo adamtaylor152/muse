@@ -9,7 +9,7 @@ import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
 import type { QueueRow } from './activity.tsx';
-import { Face, markWatched, Watchers, WatchHistory } from './history.tsx';
+import { Face, markWatched, useWorkPlays, Watchers, WatchHistory } from './history.tsx';
 
 type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
 /** One person's watching of one episode (GET /works/:id/episode-watchers). */
@@ -41,27 +41,29 @@ export function WorkPage() {
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album'} rate={e.type !== 'music' && e.kind !== 'album'} />
         </div>
       </div>
-      <WorkPanel workId={id} standalone tail={<WatchHistory workId={id} />} />
+      <WorkPanel workId={id} standalone />
     </article>
   );
 }
 
 /** Everything about a title that only the library knows. */
 /** `season`: show just that season's episodes (the season page) instead of the whole title. */
-export function WorkPanel({ workId, standalone = false, lead, tail, season }: { workId: string; standalone?: boolean; lead?: ReactNode; tail?: ReactNode; season?: number }) {
+export function WorkPanel({ workId, standalone = false, between, season }: { workId: string; standalone?: boolean; between?: ReactNode; season?: number }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
   const { data: targets } = useApi<Target[]>(admin ? '/quality/targets' : null);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
   const { data: watched } = useApi<EpisodeWatch[]>(`/works/${workId}/episode-watchers`, ['watched']);
+  const { data: plays } = useWorkPlays(workId);
   const mine = new Set((watched ?? []).filter((w) => w.finished && w.userId === me?.id).map((w) => w.unitId));
   const mark = (body: { watched: boolean; season?: number; unitId?: string }) => markWatched(workId, body);
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  if (!data) return null;
+  const [hubTab, setHubTab] = useState<'file' | 'watch' | 'log'>();
+  if (!data) return <>{between}</>;
   const e = data.entry;
 
   const patch = async (body: object) => {
@@ -90,13 +92,17 @@ export function WorkPanel({ workId, standalone = false, lead, tail, season }: { 
   // A series shows each file on its episode's row; the flat Files list is for movies and albums.
   const downloading = new Map((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds.map((u) => [u, q] as const)));
   const fileOf = new Map(data.files.flatMap((f) => f.unitIds.map((u) => [u, f] as const)));
-  const fileTags = (f: FileRow) => [
-    f.facts.resolution && (RES_LABEL[f.facts.resolution] ?? f.facts.resolution),
-    SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source,
-    CODEC_LABEL[f.facts.videoCodec ?? ''],
-    ...(f.facts.hdr ?? []).map((h) => HDR_LABEL[h] ?? h),
-    [f.facts.audioCodecs?.[0] && (AUDIO_LABEL[f.facts.audioCodecs[0]] ?? f.facts.audioCodecs[0]), f.facts.audioChannels, f.facts.atmos && 'Atmos'].filter(Boolean).join(' '),
-  ].filter(Boolean) as string[];
+  const fileSpecs = (f: FileRow) => {
+    const quality = [f.facts.resolution && (RES_LABEL[f.facts.resolution] ?? f.facts.resolution), SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source].filter(Boolean).join(' · ');
+    const video = [CODEC_LABEL[f.facts.videoCodec ?? ''], ...(f.facts.hdr ?? []).map((h) => HDR_LABEL[h] ?? h)].filter(Boolean).join(' · ');
+    const audio = [f.facts.audioCodecs?.[0] && (AUDIO_LABEL[f.facts.audioCodecs[0]] ?? f.facts.audioCodecs[0]), f.facts.audioChannels, f.facts.atmos && 'Atmos'].filter(Boolean).join(' ');
+    return [
+      quality && { label: 'Quality', value: quality, accent: Boolean(f.facts.resolution) },
+      video && { label: 'Video', value: video, accent: false },
+      audio && { label: 'Audio', value: audio, accent: false },
+      { label: 'Size', value: bytes(f.size), accent: false },
+    ].filter(Boolean) as { label: string; value: string; accent: boolean }[];
+  };
   const drop = (unitId: string) => ({
     onDragOver: (ev: React.DragEvent) => { if (ev.dataTransfer.types.includes('application/x-muse-file')) { ev.preventDefault(); ev.currentTarget.classList.add('drop'); } },
     onDragLeave: (ev: React.DragEvent) => ev.currentTarget.classList.remove('drop'),
@@ -108,180 +114,252 @@ export function WorkPanel({ workId, standalone = false, lead, tail, season }: { 
   };
 
   const defaultName = targets?.find((t) => t.isDefault)?.name ?? 'Balanced 1080p';
-  const history = data.activity.slice(0, showHistory ? 12 : 3);
+  const history = data.activity.slice(0, showHistory ? 12 : 4);
   const series = data.seasons.length > 0;
+  const playsCount = plays?.length ?? 0;
+  const defaultTab: 'file' | 'watch' | 'log' = series ? (playsCount > 0 ? 'watch' : 'log') : 'file';
+  const activeTab = hubTab && (!series || hubTab !== 'file') ? hubTab : defaultTab;
   const status = e.episodes
-    ? `${e.episodes.have} of ${e.episodes.total} episodes${e.sizeOnDisk > 0 ? `, ${bytes(e.sizeOnDisk)}` : ''}`
+    ? `${e.episodes.have} of ${e.episodes.total} episodes${e.sizeOnDisk > 0 ? ` · ${bytes(e.sizeOnDisk)}` : ''}`
     : data.files.length ? undefined
-    : e.monitored ? 'Not downloaded yet. MUSE is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
+    : e.monitored ? 'Not downloaded yet. Muse 360 is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
+
+  const unmatchedCallout = admin && unmatched.length > 0 && (
+    <div className="callout">
+      <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
+      <p className="muted">{season !== undefined ? 'Drag a file onto its episode below, or pick the episode from the list.' : 'Drag a file onto its episode on its season page, or pick the episode from the list.'}</p>
+      <ul className="unmatched">
+        {unmatched.map((f) => (
+          <li key={f.id} draggable onDragStart={(ev) => { ev.dataTransfer.setData('application/x-muse-file', f.id); ev.dataTransfer.effectAllowed = 'link'; }}>
+            <span className="file-name">{f.path.split('/').pop()}</span>
+            <select aria-label={`Episode for ${f.path.split('/').pop()}`} value="" onChange={(ev) => ev.target.value && matchFile(f.id, [ev.target.value])}>
+              <option value="">Pick an episode…</option>
+              {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
+            </select>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+
+  if (season !== undefined) {
+    const s = data.seasons.find((x) => x.number === season);
+    return (
+      <div className="work-panel work-panel-season">
+        <div className="title-col">
+          {unmatchedCallout}
+          {!s ? <p className="empty">There’s no season {season}.</p> : (
+            <div>
+              <div className="season-tools">
+                {admin && <>
+                  <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>
+                  <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
+                </>}
+                {me && s.episodes.length > 0 && (s.episodes.every((ep) => mine.has(ep.id))
+                  ? <button className="link-btn" onClick={() => mark({ watched: false, season: s.number })}>Mark season unwatched</button>
+                  : <button className="link-btn" onClick={() => mark({ watched: true, season: s.number })}>Mark season watched</button>)}
+              </div>
+              {s.episodes.length === 0 ? <p className="empty">No episodes announced yet.</p> : (
+                <ol className="episodes episode-cards">
+                  {s.episodes.map((ep) => {
+                    const who = (watched ?? []).filter((w) => w.unitId === ep.id);
+                    return (
+                      <li key={ep.id} id={`episode-${ep.number}`} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
+                        {ep.still ? <img className="ep-still" src={tmdbImg('w300', ep.still)} alt="" loading="lazy" /> : <span className="ep-still ep-still-none" aria-hidden="true">{ep.number}</span>}
+                        <div className="ep-main">
+                          <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
+                          <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
+                          {ep.overview && <p className="ep-overview">{ep.overview}</p>}
+                          {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
+                        </div>
+                        <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
+                          {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
+                          {who.length > 3 && <span className="ep-watchers-more">+{who.length - 3}</span>}
+                        </span>
+                        {ep.hasFile && fileOf.get(ep.id)
+                          ? <FileFacts f={fileOf.get(ep.id)!} />
+                          : downloading.has(ep.id) ? <DownloadState q={downloading.get(ep.id)!} />
+                          : <span className={ep.monitored ? 's-wanted' : 'muted'}>{ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
+                        {admin && <>
+                          <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
+                          <button className="icon-link" aria-label={`Choose a release for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${s.number} E${ep.number}` })}>Search</button>
+                        </>}
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </div>
+          )}
+        </div>
+        {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
+      </div>
+    );
+  }
 
   return (
-    <div className={`${standalone ? 'work-panel' : 'work-panel title-section'}${season !== undefined ? ' work-panel-season' : ''}`}>
-      <div className="title-col">
-      {lead}
-      <section className="copy-main" aria-label="Your copy">
-      {season === undefined && <header className="copy-head">
-        {!standalone && <h2>Your copy</h2>}
-        {status && <p className="copy-summary">{status}</p>}
-        {e.episodes && e.episodes.total > 0 && <div className="meter copy-meter"><span style={{ width: `${(100 * e.episodes.have) / e.episodes.total}%` }} /></div>}
-        {e.path && <p className="muted fine copy-path" title={e.path}>{data.files.length ? "Saved in" : "Will be saved in"} {e.path}</p>}
-      </header>}
-      {admin && unmatched.length > 0 && (
-        <div className="callout">
-          <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
-          <p className="muted">Drag a file onto its episode below, or pick the episode from the list.</p>
-          <ul className="unmatched">
-            {unmatched.map((f) => (
-              <li key={f.id} draggable onDragStart={(ev) => { ev.dataTransfer.setData('application/x-muse-file', f.id); ev.dataTransfer.effectAllowed = 'link'; }}>
-                <span className="file-name">{f.path.split('/').pop()}</span>
-                <select aria-label={`Episode for ${f.path.split('/').pop()}`} value="" onChange={(ev) => ev.target.value && matchFile(f.id, [ev.target.value])}>
-                  <option value="">Pick an episode…</option>
-                  {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
-                </select>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {!series && data.files.length > 0 && (
-        <ul className="grouped copies">
-          {data.files.map((f) => (
-            <li key={f.id}>
-              <div className="copy-file-top">
-                <span className="release-facts">{fileTags(f).map((t, i) => <span key={t} className={i === 0 && f.facts.resolution ? 'tag tag-res' : 'tag'}>{t}</span>)}</span>
-                <span className="copy-size">{bytes(f.size)}</span>
+    <>
+      {series && (
+        <section className={standalone ? 'seasons-band' : 'title-band seasons-band'} aria-labelledby="seasons-heading">
+          <div className="band-head">
+            <div className="band-title-group">
+              <span className="section-kicker">TV · Seasons</span>
+              <div className="band-title-row">
+                <h2 id="seasons-heading">Seasons</h2>
+                {status && <span className="band-meta muted">{status}</span>}
               </div>
-              <span className="file-name">{f.path.split('/').pop()}</span>
-              <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `released by ${f.facts.releaseGroup}`].filter(Boolean).join(', ')}</small>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {series && season === undefined && (
-        <div>
-          <div className="section-head">
-            <h3>Seasons</h3>
-            {admin && <button className="link-btn" onClick={async () => { await api(`/works/${workId}/monitor-future`, { method: 'POST' }); reload(); toast('Only new episodes will be downloaded.'); }}>Only download new episodes</button>}
+              {e.episodes && e.episodes.total > 0 && <div className="meter band-meter"><span style={{ width: `${(100 * e.episodes.have) / e.episodes.total}%` }} /></div>}
+            </div>
+            {admin && (
+              <button className="pill pill-glass hub-btn" onClick={async () => { await api(`/works/${workId}/monitor-future`, { method: 'POST' }); reload(); toast('Only new episodes will be downloaded.'); }}>
+                Only download new episodes
+              </button>
+            )}
           </div>
           <ul className="season-cards">
             {seasonOrder(data.seasons).map((s) => <SeasonCard key={s.id} workId={workId} show={e.title} s={s} watched={watched ?? []} />)}
           </ul>
-        </div>
+        </section>
       )}
 
-      {series && season !== undefined && (() => {
-        const s = data.seasons.find((x) => x.number === season);
-        if (!s) return <p className="empty">There’s no season {season}.</p>;
-        return (
-          <div>
-            <div className="season-tools">
-              {admin && <>
-                <label className="switch"><input type="checkbox" checked={s.monitored} onChange={(x) => monitorUnit(s, x.target.checked)} /> <span>Download this season</span></label>
-                <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
-              </>}
-              {me && s.episodes.length > 0 && (s.episodes.every((ep) => mine.has(ep.id))
-                ? <button className="link-btn" onClick={() => mark({ watched: false, season: s.number })}>Mark season unwatched</button>
-                : <button className="link-btn" onClick={() => mark({ watched: true, season: s.number })}>Mark season watched</button>)}
+      {between}
+
+      <section className={standalone ? 'library-hub' : 'title-band library-hub'} aria-label="Your copy">
+        <div className="band-head">
+          <div className="band-title-group">
+            <span className="section-kicker">Library · Media</span>
+            <h2>{standalone ? 'Files & activity' : 'Your copy'}</h2>
+          </div>
+          <div className="hub-actions">
+            {admin && standalone && <button className="pill pill-glass hub-btn" onClick={searchNow}>Search now</button>}
+            {admin && standalone && <button className="pill pill-glass hub-btn" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
+            {admin && data.files.length > 0 && <button className="pill pill-glass hub-btn" onClick={() => setRename(true)}>Rename files</button>}
+            {admin && e.kind === 'album' && <button className="pill pill-glass hub-btn" onClick={() => setEdition(true)}>Choose an edition</button>}
+            <ReportProblem workId={workId} title={e.title} />
+          </div>
+        </div>
+
+        {unmatchedCallout}
+
+        <div className={admin ? 'hub-grid' : 'hub-grid hub-grid-single'}>
+          <div className="hub-card hub-main">
+            <div className="hub-card-head">
+              <div className="hub-tabs" role="tablist" aria-label="Library details">
+                {!series && (
+                  <button role="tab" aria-selected={activeTab === 'file'} onClick={() => setHubTab('file')}>
+                    {data.files.length > 1 ? `Files (${data.files.length})` : 'File'}
+                  </button>
+                )}
+                <button role="tab" aria-selected={activeTab === 'watch'} onClick={() => setHubTab('watch')}>
+                  Watch history{playsCount > 0 ? <span className="hub-tab-count">{playsCount}{playsCount === 20 ? '+' : ''}</span> : null}
+                </button>
+                <button role="tab" aria-selected={activeTab === 'log'} onClick={() => setHubTab('log')}>
+                  Download log{data.activity.length > 0 ? <span className="hub-tab-count">{data.activity.length}</span> : null}
+                </button>
+              </div>
             </div>
-            {s.episodes.length === 0 ? <p className="empty">No episodes announced yet.</p> : (
-              <ol className="episodes episode-cards">
-                {s.episodes.map((ep) => {
-                  const who = (watched ?? []).filter((w) => w.unitId === ep.id);
-                  return (
-                    <li key={ep.id} id={`episode-${ep.number}`} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
-                      {ep.still ? <img className="ep-still" src={tmdbImg('w300', ep.still)} alt="" loading="lazy" /> : <span className="ep-still ep-still-none" aria-hidden="true">{ep.number}</span>}
-                      <div className="ep-main">
-                        <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
-                        <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
-                        {ep.overview && <p className="ep-overview">{ep.overview}</p>}
-                        {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
+
+            <div className="hub-card-body">
+              {activeTab === 'file' && !series && (
+                data.files.length > 0 ? (
+                  <ul className="hub-files">
+                    {data.files.map((f) => (
+                      <li key={f.id} className="hub-file">
+                        <dl className="spec-strip">
+                          {fileSpecs(f).map((spec) => (
+                            <div key={spec.label}>
+                              <dt>{spec.label}</dt>
+                              <dd className={spec.accent ? 'spec-accent' : undefined}>{spec.value}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                        <div className="hub-file-foot">
+                          <span className="file-name">{f.path.split('/').pop()}</span>
+                          <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `Released by ${f.facts.releaseGroup}`].filter(Boolean).join(' · ')}</small>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="hub-empty muted">{status}</p>
+                )
+              )}
+
+              {activeTab === 'watch' && <WatchHistory workId={workId} embedded />}
+
+              {activeTab === 'log' && (
+                data.activity.length > 0 ? (
+                  <div className="hub-log-wrap">
+                    <ol className="hub-list history">{history.map((a) => <li key={a.id}><span title={a.message}>{a.message}</span><time className="muted" dateTime={a.at}>{ago(a.at)}</time></li>)}</ol>
+                    {data.activity.length > 4 && (
+                      <div className="hub-list-foot">
+                        <span className="muted">{data.activity.length} events</span>
+                        <button className="link-btn" onClick={() => setShowHistory(!showHistory)}>{showHistory ? 'Show less' : 'Show more'}</button>
                       </div>
-                      <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
-                        {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
-                        {who.length > 3 && <span className="ep-watchers-more">+{who.length - 3}</span>}
-                      </span>
-                      {ep.hasFile && fileOf.get(ep.id)
-                        ? <FileFacts f={fileOf.get(ep.id)!} />
-                        : downloading.has(ep.id) ? <DownloadState q={downloading.get(ep.id)!} />
-                        : <span className={ep.monitored ? 's-wanted' : 'muted'}>{ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
-                      {admin && <>
-                        <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
-                        <button className="icon-link" aria-label={`Choose a release for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${s.number} E${ep.number}` })}>Search</button>
-                      </>}
-                    </li>
-                  );
-                })}
-              </ol>
-            )}
+                    )}
+                  </div>
+                ) : (
+                  <p className="hub-empty muted">No download activity recorded yet.</p>
+                )
+              )}
+            </div>
           </div>
-        );
-      })()}
 
-      {season === undefined && data.activity.length > 0 && (
-        <div className="copy-history">
-          <div className="section-head">
-            <h3>History</h3>
-            {data.activity.length > 3 && <button className="link-btn" onClick={() => setShowHistory(!showHistory)}>{showHistory ? 'Show less' : 'Show more'}</button>}
-          </div>
-          <ol className="grouped history">{history.map((a) => <li key={a.id}><span title={a.message}>{a.message}</span><time className="muted" dateTime={a.at}>{ago(a.at)}</time></li>)}</ol>
-        </div>
-      )}
-      </section>
-      {tail}
-      </div>
-
-      {season === undefined && <aside className="copy-side">
-        {admin && (
-          <ul className="grouped" aria-label="Download settings">
-            <li><label className="setting switch"><span>Download new releases</span><input type="checkbox" checked={e.monitored} onChange={(x) => patch({ monitored: x.target.checked })} /></label></li>
-            {targets && (
-              <li><label className="setting"><span>Quality</span>
-                <select value={e.targetId ?? ''} onChange={(x) => patch({ targetId: x.target.value || null })}>
-                  <option value="">{defaultName} (default)</option>
-                  {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-                </select>
-              </label></li>
-            )}
-            {targets && e.kind !== 'album' && (
-              <li><div className="setting" role="group" aria-label="Also keep"><span>Also keep</span>
-                <div className="versions">
-                  {(e.versions ?? []).map((v) => (
-                    <span key={v} className="chip">{targets.find((t) => t.id === v)?.name ?? 'Unknown'}
-                      <button aria-label={`Stop keeping the ${targets.find((t) => t.id === v)?.name} copy`} onClick={() => patch({ versions: (e.versions ?? []).filter((x) => x !== v) })}>×</button>
-                    </span>
-                  ))}
-                  <select aria-label="Add another version" value="" onChange={(x) => x.target.value && patch({ versions: [...(e.versions ?? []), x.target.value] })}>
-                    <option value="">{e.versions?.length ? 'Add another…' : 'Only one copy'}</option>
-                    {targets.filter((t) => t.id !== (e.targetId ?? targets.find((d) => d.isDefault)?.id) && !(e.versions ?? []).includes(t.id)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-                  </select>
+          {admin && (
+            <aside className="hub-card hub-rules" aria-label="Download settings">
+              <div className="hub-card-head">
+                <h3>Library rules</h3>
+              </div>
+              <ul className="hub-rules-list">
+                <li><label className="setting switch"><span>Download new releases</span><input type="checkbox" checked={e.monitored} onChange={(x) => patch({ monitored: x.target.checked })} /></label></li>
+                {targets && (
+                  <li><label className="setting"><span>Quality</span>
+                    <select value={e.targetId ?? ''} onChange={(x) => patch({ targetId: x.target.value || null })}>
+                      <option value="">{defaultName} (default)</option>
+                      {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                    </select>
+                  </label></li>
+                )}
+                {targets && e.kind !== 'album' && (
+                  <li><div className="setting" role="group" aria-label="Also keep"><span>Also keep</span>
+                    <div className="versions">
+                      {(e.versions ?? []).map((v) => (
+                        <span key={v} className="chip">{targets.find((t) => t.id === v)?.name ?? 'Unknown'}
+                          <button aria-label={`Stop keeping the ${targets.find((t) => t.id === v)?.name} copy`} onClick={() => patch({ versions: (e.versions ?? []).filter((x) => x !== v) })}>×</button>
+                        </span>
+                      ))}
+                      <select aria-label="Add another version" value="" onChange={(x) => x.target.value && patch({ versions: [...(e.versions ?? []), x.target.value] })}>
+                        <option value="">{e.versions?.length ? 'Add another…' : 'Only one copy'}</option>
+                        {targets.filter((t) => t.id !== (e.targetId ?? targets.find((d) => d.isDefault)?.id) && !(e.versions ?? []).includes(t.id)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                      </select>
+                    </div>
+                  </div></li>
+                )}
+                {e.kind === 'series' && (
+                  <li><label className="setting"><span>Episode order</span>
+                    <select value={e.ordering ?? 'aired'} onChange={(x) => patch({ ordering: x.target.value })}>
+                      <option value="aired">As aired</option>
+                      <option value="dvd">DVD</option>
+                      <option value="absolute">Absolute (anime)</option>
+                    </select>
+                  </label></li>
+                )}
+              </ul>
+              {e.path && (
+                <div className="hub-path" title={e.path}>
+                  <span>{data.files.length ? 'Folder' : 'Target folder'}</span>
+                  <code>{e.path}</code>
                 </div>
-              </div></li>
-            )}
-            {e.kind === 'series' && (
-              <li><label className="setting"><span>Episode order</span>
-                <select value={e.ordering ?? 'aired'} onChange={(x) => patch({ ordering: x.target.value })}>
-                  <option value="aired">As aired</option>
-                  <option value="dvd">DVD</option>
-                  <option value="absolute">Absolute (anime)</option>
-                </select>
-              </label></li>
-            )}
-          </ul>
-        )}
-        <div className="copy-actions">
-          {admin && standalone && <button className="pill pill-glass" onClick={searchNow}>Search now</button>}
-          {admin && standalone && <button className="pill pill-glass" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
-          {admin && data.files.length > 0 && <button className="pill pill-glass" onClick={() => setRename(true)}>Rename files</button>}
-          {admin && e.kind === 'album' && <button className="pill pill-glass" onClick={() => setEdition(true)}>Choose an edition</button>}
-          <ReportProblem workId={workId} title={e.title} />
+              )}
+            </aside>
+          )}
         </div>
-      </aside>}
+      </section>
+
       {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
-    </div>
+    </>
   );
 }
 
@@ -645,7 +723,7 @@ function EditionPicker({ workId, onClose }: { workId: string; onClose: () => voi
   const choose = async (mbid: string | null, label: string) => {
     try {
       await api(`/music/albums/${workId}/edition`, { method: 'PUT', json: { mbid } });
-      toast(mbid ? `Following the ${label} track list.` : 'MUSE will pick the edition again.');
+      toast(mbid ? `Following the ${label} track list.` : 'Muse 360 will pick the edition again.');
       onClose();
     } catch (e) {
       toast((e as Error).message);
@@ -667,7 +745,7 @@ function EditionPicker({ workId, onClose }: { workId: string; onClose: () => voi
           ))}
         </ul>
       )}
-      <button className="link-btn" onClick={() => choose(null, '')}>Let MUSE choose</button>
+      <button className="link-btn" onClick={() => choose(null, '')}>Let Muse 360 choose</button>
     </Modal>
   );
 }

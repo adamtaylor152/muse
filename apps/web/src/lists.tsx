@@ -6,7 +6,8 @@ import { ago, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { fromTmdb, hue, tmdbImg, type Item, type TmdbResult } from './data.ts';
 import { statusOf, toast, useLibrary } from './library.ts';
-import { PosterCard, Shelf } from './ui.tsx';
+import { LogoMark } from './logo.tsx';
+import { Icon, PosterCard, Shelf } from './ui.tsx';
 
 type ListTitle = TmdbResult & { media_type: 'movie' | 'tv'; rank: number };
 export type ListSummary = { id: string; source: 'muse' | 'trakt' | 'tmdb'; title: string; description: string; url?: string | null; owner?: string | null; count?: number; items?: ListTitle[] };
@@ -17,7 +18,7 @@ type Preview = { total: number; matching: number; owned: number; excluded: numbe
 export const MODES: Record<Mode, string> = { shelf: 'Show it on Home', watchlist: 'Put new titles on my watchlist', add: 'Add new titles to the library' };
 type FullList = ListSummary & { items: ListTitle[]; builtAt: string };
 
-const SOURCE = { muse: 'MUSE', trakt: 'Trakt', tmdb: 'TMDB' } as const;
+const SOURCE = { muse: 'Muse 360', trakt: 'Trakt', tmdb: 'TMDB' } as const;
 export const listItems = (l: { items?: ListTitle[] }): Item[] => (l.items ?? []).map((t) => fromTmdb(t, t.media_type));
 
 /** The featured lists, our charts first (undefined while loading). */
@@ -30,16 +31,58 @@ export function ListShelf({ list, title = list.title }: { list: ListSummary; tit
   return <Shelf title={title} more={{ to: `/lists/${list.id}`, label: 'See all' }}>{listItems(list).map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>;
 }
 
-/** A list as a card: four posters, its name, where it comes from and how many titles it has. */
-function ListCard({ list }: { list: ListSummary }) {
-  const art = (list.items ?? []).filter((t) => t.poster_path).slice(0, 4);
+const cleanTitle = (s: string) => s.replace(/\bMUSE\b/g, 'Muse 360');
+const cleanDesc = (s?: string | null) =>
+  (s ?? '')
+    .replace(/^>\s*/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\(\s*https?:\/\/[^\s)]+\s*\)/g, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[*_#`~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\bMUSE\b/g, 'Muse 360')
+    .trim();
+
+/** A list as an editorial card: poster contact sheet, title, description, source and count. */
+function ListCard({ list, featured = false }: { list: ListSummary; featured?: boolean }) {
+  const slots = featured ? 5 : 4;
+  const [failed, setFailed] = useState<ReadonlySet<number>>(() => new Set());
+  const candidates = (list.items ?? []).filter((t) => t.poster_path).slice(0, slots + 4);
+  const art = candidates.filter((t) => !failed.has(t.id)).slice(0, slots);
+  const emptySlots = Math.max(0, slots - art.length);
+  const desc = cleanDesc(list.description);
+  const onFail = (id: number) => setFailed((prev) => {
+    if (prev.has(id)) return prev;
+    const next = new Set(prev);
+    next.add(id);
+    return next;
+  });
   return (
-    <Link to="/lists/$id" params={{ id: list.id }} className="card list-card">
-      <div className="card-frame list-mosaic" style={{ '--hue': hue(list.title) } as CSSProperties}>
-        {art.map((t) => <img key={t.id} className="art" src={tmdbImg('w185', t.poster_path!)} alt="" loading="lazy" decoding="async" />)}
+    <Link to="/lists/$id" params={{ id: list.id }} className={featured ? 'list-card list-card-featured' : 'list-card'}>
+      <div className="list-mosaic" data-slots={slots} style={{ '--hue': hue(list.title) } as CSSProperties}>
+        {art.length === 0 ? (
+          <div className="list-mosaic-empty" aria-hidden="true">
+            <LogoMark size={24} />
+            <span>{SOURCE[list.source]}</span>
+          </div>
+        ) : (
+          <>
+            {art.map((t) => <img key={t.id} className="art" src={tmdbImg('w185', t.poster_path!)} alt="" loading="lazy" decoding="async" onError={() => onFail(t.id)} />)}
+            {Array.from({ length: emptySlots }, (_, i) => <span key={i} className="list-mosaic-slot" aria-hidden="true" />)}
+          </>
+        )}
       </div>
-      <span className="card-title">{list.title}</span>
-      <span className="card-sub">{SOURCE[list.source]}{list.owner ? ` · ${list.owner}` : ''}{list.count != null ? ` · ${list.count} titles` : ''}</span>
+      <div className="list-card-body">
+        <span className="list-card-title">{cleanTitle(list.title)}</span>
+        {desc && <p className="list-card-desc">{desc}</p>}
+        <div className="list-card-meta">
+          <span className="list-card-source">
+            <span className="list-source-name" data-source={list.source}>{SOURCE[list.source]}</span>
+            {list.owner ? ` · ${list.owner}` : ''}
+          </span>
+          {list.count != null && <span className="list-card-count">{list.count.toLocaleString()} titles</span>}
+        </div>
+      </div>
     </Link>
   );
 }
@@ -49,12 +92,17 @@ export function ListCardsShelf({ title, lists }: { title: string; lists: ListSum
   return <Shelf title={title} more={{ to: '/lists', label: 'All lists' }}>{lists.map((l) => <ListCard key={l.id} list={l} />)}</Shelf>;
 }
 
-function ListSection({ title, lists }: { title: string; lists: ListSummary[] }) {
+function ListSection({ title, lists, featured = false }: { title: string; lists: ListSummary[]; featured?: boolean }) {
   if (!lists.length) return null;
   return (
     <section className="list-section" aria-label={title}>
-      <h2>{title}</h2>
-      <div className="grid list-grid">{lists.map((l) => <ListCard key={l.id} list={l} />)}</div>
+      <div className="list-section-head">
+        <h2>{title}</h2>
+        <span className="muted">{lists.length} {lists.length === 1 ? 'list' : 'lists'}</span>
+      </div>
+      <div className={featured ? 'grid list-grid list-grid-featured' : 'grid list-grid'}>
+        {lists.map((l) => <ListCard key={l.id} list={l} featured={featured} />)}
+      </div>
     </section>
   );
 }
@@ -88,24 +136,47 @@ export function ListsPage() {
   };
 
   const charts = featured?.filter((l) => l.source === 'muse') ?? [];
+  const spotlight = charts.slice(0, 4);
+  const moreCharts = charts.slice(4);
   const others = featured?.filter((l) => l.source !== 'muse') ?? [];
   return (
     <div className="page">
-      <h1 className="page-title">Lists</h1>
-      <p className="muted">Charts MUSE works out every few hours, and lists people keep on Trakt and TMDB. Search, or paste a link to a Trakt or TMDB list.</p>
-      <form className="filters lists-search" onSubmit={open}>
-        <input type="search" aria-label="Search lists or paste a link" placeholder="Search lists, or paste a Trakt or TMDB link" value={q} onChange={(e) => setQ(e.target.value)} />
-        {link && <button className="pill pill-glass">Open list</button>}
-      </form>
+      <div className="page-head lists-head">
+        <div>
+          <div className="page-title-block">
+            <span className="page-kicker">Discover · Curated</span>
+            <h1 className="page-title">Lists</h1>
+          </div>
+          <p className="lede">Charts Muse 360 updates every few hours, plus curated Trakt and TMDB lists.</p>
+        </div>
+        <form className="lists-search" onSubmit={open}>
+          <div className="lists-search-wrap">
+            <Icon.search />
+            <input type="search" aria-label="Search lists or paste a link" placeholder="Search lists, or paste a Trakt or TMDB link" value={q} onChange={(e) => setQ(e.target.value)} />
+          </div>
+          {link && <button className="pill pill-white">Open list</button>}
+        </form>
+      </div>
       {error && <p className="empty" role="alert">{error}</p>}
       {found ? (
-        found.length ? <div className="grid list-grid">{found.map((l) => <ListCard key={l.id} list={l} />)}</div> : <p className="empty">No lists match “{q.trim()}”.</p>
+        found.length ? <div className="grid list-grid">{found.map((l) => <ListCard key={l.id} list={l} />)}</div> : (
+          <div className="empty-card">
+            <LogoMark size={28} />
+            <p className="empty">No lists match “{q.trim()}”.</p>
+          </div>
+        )
       ) : !featured ? <p className="empty">Loading…</p>
-        : !featured.length ? <p className="empty">No lists yet. Lists come from the MUSE aggregator; they show up once this install can reach it.</p>
+        : !featured.length ? (
+          <div className="empty-card">
+            <LogoMark size={28} />
+            <p className="empty">No lists yet. Lists come from the Muse 360 aggregator; they show up once this install can reach it.</p>
+          </div>
+        )
         : (
           <>
             <ListSection title="Your Trakt" lists={mine} />
-            <ListSection title="MUSE charts" lists={charts} />
+            <ListSection title="Muse 360 charts" lists={spotlight} featured />
+            <ListSection title="More charts" lists={moreCharts} />
             <ListSection title="Popular on Trakt" lists={others} />
           </>
         )}
@@ -123,9 +194,12 @@ export function ListPage() {
   const owned = items.filter((i) => statusOf(i, lib) === 'available').length;
   return (
     <div className="page">
-      <h1 className="page-title">{list.title}</h1>
+      <div className="page-title-block">
+        <span className="page-kicker">Discover · {SOURCE[list.source]}</span>
+        <h1 className="page-title">{cleanTitle(list.title)}</h1>
+      </div>
       <p className="muted">
-        {list.source === 'muse' ? 'A MUSE chart' : <>From {list.url ? <a href={list.url} target="_blank" rel="noreferrer">{SOURCE[list.source]}</a> : SOURCE[list.source]}{list.owner ? `, kept by ${list.owner}` : ''}</>}
+        {list.source === 'muse' ? 'A Muse 360 chart' : <>From {list.url ? <a href={list.url} target="_blank" rel="noreferrer">{SOURCE[list.source]}</a> : SOURCE[list.source]}{list.owner ? `, kept by ${list.owner}` : ''}</>}
         {' · '}{list.count} titles · {owned} in your library · updated {new Date(list.builtAt).toLocaleDateString()}
       </p>
       {list.description && <p className="list-description">{list.description}</p>}
