@@ -6,6 +6,7 @@ import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
 import { raise, resolve } from './jobs.ts';
 import { refreshPlays } from './plays.ts';
+import { applyPlexRatings } from './ratings.ts';
 import { withPlex, type ServerRow } from './routes-mediaserver.ts';
 
 type Item = { serverId: string; key: string; type: 'movie' | 'episode'; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string; unitId: string | null };
@@ -23,7 +24,7 @@ async function plexItems(db: pg.Pool, workId: string, o: { season?: number; unit
 }
 
 /** The person's token for one server: plex.tv hands each account its own. */
-async function serverToken(token: string, machineId: string | undefined, f?: Fetch) {
+export async function serverToken(token: string, machineId: string | undefined, f?: Fetch) {
   if (!machineId) return undefined;
   return (await plexResources(token, { fetch: f })).find((r) => r.clientIdentifier === machineId)?.accessToken;
 }
@@ -91,7 +92,8 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 /**
  * Bring in what each person has watched on Plex (marked there, or watched before MUSE was listening), as their own
  * account sees it. A mark is the same play Mark watched adds; marks for things Plex now says are unwatched go.
- * Real plays are never touched. ponytail: reads every watched item each run; Plex has no "changed since" for watch state.
+ * Real plays are never touched. Their ratings come in the same way (see applyPlexRatings).
+ * ponytail: reads every watched and every rated item each run; Plex has no "changed since" for either.
  */
 export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
   const { rows: people } = await db.query<{ id: string; username: string; plexId: string }>(
@@ -102,20 +104,27 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
     const token = await userPlexToken(db, u.id);
     if (!token) continue;
     let failed: { server: string; err: Error } | undefined;
+    const rated: { serverId: string; key: string; rating: number }[] = [];
+    const readAll: { serverId: string; section: string }[] = [];
     for (const row of servers) {
       try {
         const access = await serverToken(token, row.settings.machineId, f);
         if (!access) continue; // not shared with them
         let seen = new Map<string, number | undefined>();
         let read: string[] = [];
+        let stars = new Map<string, number>();
         await withPlex(db, { ...row, settings: { ...row.settings, token: access } }, f, async (plex) => {
           seen = new Map(); // withPlex retries on another address: start the read over
+          stars = new Map();
           const sections = (await plex.sections()).filter((x) => x.type === 'movie' || x.type === 'show');
           for (const sec of sections) {
             for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'episode', watched: true })) seen.set(it.ratingKey, it.lastViewedAt);
+            for await (const it of plex.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) if (it.userRating) stars.set(it.ratingKey, it.userRating);
           }
           read = sections.map((x) => x.key);
         });
+        for (const [key, rating] of stars) rated.push({ serverId: row.id, key, rating });
+        for (const section of read) readAll.push({ serverId: row.id, section });
         const keys = [...seen.keys()];
         // `play`, not the play_history snapshot: a stream that finished since the last refresh already counts.
         const added = await db.query(
@@ -137,7 +146,10 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch) {
         failed = { server: row.name, err }; // the other servers still get read
       }
     }
-    if (!failed) await resolve(db, `plex-watched:${u.id}`);
+    if (!failed) {
+      await applyPlexRatings(db, u.id, rated, readAll); // only after every server was read, so a server that's away clears nothing
+      await resolve(db, `plex-watched:${u.id}`);
+    }
     else {
       const { server, err } = failed;
       await raise(db, { kind: 'watchlist', title: `Can’t read what ${u.username} watched on ${server}`, detail: err instanceof TypeError ? `It couldn’t be reached (${err.message}). MUSE tries again in 30 minutes.` : `${err.message}. Signing in with Plex again usually fixes this.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `plex-watched:${u.id}` });

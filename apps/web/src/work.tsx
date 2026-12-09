@@ -38,7 +38,7 @@ export function WorkPage() {
         <div>
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.year].filter(Boolean).join(', ')}</p>
-          <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album'} />
+          <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album'} rate={e.type !== 'music' && e.kind !== 'album'} />
         </div>
       </div>
       <WorkPanel workId={id} standalone tail={<WatchHistory workId={id} />} />

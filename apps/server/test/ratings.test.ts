@@ -1,0 +1,93 @@
+// Ratings: yours in MUSE, sent to your own Plex account; what you rate on Plex comes in, and clearing it there clears it here.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
+import { savePlexToken } from '../src/identity.ts';
+import { syncPlexWatched } from '../src/watched.ts';
+import { skip, testDb, url } from './db.ts';
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+before(async () => { if (url) ({ db, drop } = await testDb('ratings')); });
+after(async () => { if (url) await drop(); });
+
+test('ratings both ways: MUSE → Plex as you, Plex → MUSE, cleared on Plex clears in MUSE; a server away clears nothing', { skip }, async () => {
+  const sent: string[] = [];
+  const onPlex = new Map<string, number>(); // the kid's Plex ratings: rating key → 1–10
+  let down = false;
+  const fake = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const token = new Headers(init?.headers).get('x-plex-token');
+    if (u.host === 'plex.tv' && u.pathname === '/api/v2/resources') {
+      return Response.json([{ name: 'Home', provides: 'server', clientIdentifier: 'M1', owned: false, ...(token === 'kid-token' ? { accessToken: 'kid-on-m1' } : {}), connections: [{ uri: 'http://pms:32400', protocol: 'http', local: true, relay: false }] }]);
+    }
+    if (u.host !== 'pms:32400') return new Response('not found', { status: 404 });
+    if (down) return new Response('no', { status: 503 });
+    if (u.pathname === '/:/rate') {
+      assert.equal(init?.method, 'PUT');
+      assert.equal(u.searchParams.get('identifier'), 'com.plexapp.plugins.library');
+      sent.push(`${token} ${u.searchParams.get('key')}=${u.searchParams.get('rating')}`);
+      return new Response(null, { status: 200 });
+    }
+    if (u.pathname === '/library/sections') return Response.json({ MediaContainer: { Directory: [{ key: '1', type: 'movie', title: 'Films' }, { key: '2', type: 'show', title: 'TV' }] } });
+    const sec = /^\/library\/sections\/(\d)\/all$/.exec(u.pathname);
+    if (sec && !u.searchParams.has('unwatched')) {
+      const keys = sec[1] === '1' ? ['10', '11'] : ['20'];
+      const list = keys.map((k) => ({ ratingKey: k, type: sec[1] === '1' ? 'movie' : 'show', title: k, ...(onPlex.has(k) ? { userRating: onPlex.get(k) } : {}) }));
+      return Response.json({ MediaContainer: { totalSize: list.length, size: list.length, Metadata: list } });
+    }
+    if (sec) return Response.json({ MediaContainer: { totalSize: 0, size: 0, Metadata: [] } });
+    return new Response('not found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const app = buildApp({ db, fetch: fake });
+  const pw = await hashPassword('a password');
+  const { rows: [kid] } = await db.query(`insert into app_user (username, password_hash, roles, plex_id) values ('kid', $1, '{request}', '501') returning id`, [pw]);
+  await db.query(`insert into app_user (username, password_hash, roles) values ('solo', $1, '{request}')`, [pw]);
+  await savePlexToken(db, kid.id, 'kid-token');
+  const { rows: [srv] } = await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Home', '{"url":"http://pms:32400","token":"owner","machineId":"M1"}') returning id`);
+  const work = async (kind: string, title: string, key: string | null, section = '1', type = 'movie') => {
+    const { rows: [w] } = await db.query(`insert into work (kind, title, added_at) values ($1, $2, now()) returning id`, [kind, title]);
+    if (key) await db.query(`insert into media_item (server_id, key, section_key, type, title, work_id, match) values ($1, $2, $3, $4, $5, $6, 'matched')`, [srv.id, key, section, type, title, w.id]);
+    return w.id as string;
+  };
+  const dune = await work('movie', 'Dune', '10');
+  const alien = await work('movie', 'Alien', '11');
+  const bear = await work('series', 'The Bear', '20', '2', 'show');
+  const offPlex = await work('movie', 'Not on Plex', null);
+  const login = async (username: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password: 'a password' } })).headers['set-cookie']).split(';')[0]! });
+  const k = await login('kid');
+  const rate = (id: string, rating: number | null, headers = k) => app.inject({ method: 'PUT', url: `/api/works/${id}/rating`, headers, payload: { rating } });
+  const mine = async () => Object.fromEntries((await db.query(`select w.title, r.rating from user_rating r join work w on w.id = r.work_id where r.user_id = $1`, [kid.id])).rows.map((r) => [r.title, r.rating]));
+
+  // MUSE → Plex, with the kid's own server token.
+  assert.deepEqual((await rate(dune, 8)).json(), { rating: 8, onPlex: true });
+  assert.deepEqual((await rate(bear, 9)).json(), { rating: 9, onPlex: true });
+  assert.deepEqual((await app.inject({ url: `/api/works/${dune}/rating`, headers: k })).json(), { rating: 8 });
+  assert.deepEqual(sent, ['kid-on-m1 10=8', 'kid-on-m1 20=9']);
+  assert.deepEqual((await rate(offPlex, 6)).json(), { rating: 6, onPlex: false }, 'not on Plex: MUSE only');
+  assert.equal((await rate(dune, 11)).statusCode, 400);
+  assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${dune}/rating`, payload: { rating: 5 } })).statusCode, 401);
+  assert.match((await rate(dune, 4, await login('solo'))).json().note, /Sign in with Plex/);
+
+  // Plex → MUSE: Dune re-rated there, Alien rated there, The Bear cleared there. Not on Plex stays.
+  onPlex.set('10', 6).set('11', 10);
+  await syncPlexWatched(db, fake);
+  assert.deepEqual(await mine(), { Dune: 6, Alien: 10, 'Not on Plex': 6 });
+
+  // Plex away: nothing is cleared.
+  down = true;
+  onPlex.clear();
+  await syncPlexWatched(db, fake);
+  assert.deepEqual(await mine(), { Dune: 6, Alien: 10, 'Not on Plex': 6 });
+  down = false;
+
+  // Clearing in MUSE clears on Plex.
+  sent.length = 0;
+  onPlex.set('10', 6).set('11', 10);
+  assert.deepEqual((await rate(alien, null)).json(), { rating: null, onPlex: true });
+  assert.deepEqual(sent, ['kid-on-m1 11=-1']);
+  await app.close();
+});

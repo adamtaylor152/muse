@@ -192,6 +192,7 @@ const json = (res: ServerResponse, v: unknown) => res.writeHead(200, { 'content-
 const PLEX_STARTED = Date.now() - 40 * 60_000;
 let plexStoppedAt = 0;
 const plexCollections = new Map<string, string[]>();
+const plexRatings = new Map<string, number>();
 const FRIENDS = [[9002, 'sam'], [9003, 'jordan'], [9004, 'riley'], [9005, 'alex']] as const;
 const PLEX_LIBS = [['101', '1', 'Movies', 'movie'], ['102', '2', 'TV Shows', 'show'], ['103', '3', 'Kids', 'movie']] as const;
 let plexShares = [{ id: '1', userID: 9002, ids: ['101', '102'] }, { id: '2', userID: 9003, ids: ['101', '102', '103'] }, { id: '3', userID: 9004, ids: ['102'] }] as { id: string; userID: number; email?: string; ids: string[] }[];
@@ -247,7 +248,8 @@ createServer(async (req, res) => {
     if (url.pathname === '/plex/library/sections') return json(res, { MediaContainer: { Directory: [{ key: '1', title: 'Movies', type: 'movie', updatedAt: 1, Location: [{ path: '/plex/movies' }] }] } });
     if (url.pathname === '/plex/library/sections/1/all') {
       // Asked only for what someone has watched (unwatched=0): nothing, so the seeded history stays as it is.
-      const list = Number(req.headers['x-plex-container-start'] ?? qs.get('X-Plex-Container-Start') ?? 0) || qs.get('unwatched') === '0' ? [] : PLEX_FILMS.map(plexFilm);
+      const list = Number(req.headers['x-plex-container-start'] ?? qs.get('X-Plex-Container-Start') ?? 0) || qs.get('unwatched') === '0' ? []
+        : PLEX_FILMS.map(plexFilm).map((m) => (plexRatings.has(String(m.ratingKey)) ? { ...m, userRating: plexRatings.get(String(m.ratingKey)) } : m));
       return json(res, { MediaContainer: { totalSize: PLEX_FILMS.length, size: list.length, Metadata: list } });
     }
     // Sam is watching Dune: Part Two in the living room, until someone stops it (it starts again 5 minutes later).
@@ -258,6 +260,12 @@ createServer(async (req, res) => {
         Session: { id: 'preview-stream' }, User: { id: '9002', title: 'sam' }, Player: { state: 'playing', title: 'Living Room', product: 'Plex for Apple TV', platform: 'tvOS', local: true } }] : [] } });
     }
     if (url.pathname === '/plex/status/sessions/terminate') { plexStoppedAt = Date.now(); return res.writeHead(200).end(); }
+    // Ratings, remembered so reading them back gives what MUSE sent.
+    if (url.pathname === '/plex/:/rate') {
+      const r = Number(qs.get('rating'));
+      if (r < 0) plexRatings.delete(qs.get('key')!); else plexRatings.set(qs.get('key')!, r);
+      return res.writeHead(200).end();
+    }
     // Collections (lists kept on Plex): made, listed, added to; everything else about them just says yes.
     if (url.pathname === '/plex/library/collections' && req.method === 'POST') {
       const key = `coll${plexCollections.size + 1}`;
