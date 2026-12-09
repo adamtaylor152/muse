@@ -1,11 +1,11 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
 import { promisify } from 'node:util';
-import { checkPin, createPin, JellyfinServer, plexFriends, plexHomeUsers, plexUser } from '@muse/mediaserver';
+import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSwitch, plexHomeUsers, plexUser, type PlexHomeUser } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { sendMail, type MailOptions } from '@muse/notify';
 import { getSetting, setSetting } from './jobs.ts';
-import { accountToken, plexClientId as installClientId, savePlexToken, setAccountToken } from './identity.ts';
+import { accountToken, plexClientId as installClientId, savePlexToken, setAccountToken, userPlexToken } from './identity.ts';
 import { connect } from './routes-mediaserver.ts';
 import { setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 
@@ -39,6 +39,7 @@ export async function checkPassword(pw: string, stored: string | null) {
 
 const SESSION_DAYS = 30;
 const COOKIE = 'muse_session';
+const sessionCookie = (req: FastifyRequest) => req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
 async function startSession(db: pg.Pool, reply: FastifyReply, userId: string) {
@@ -53,12 +54,12 @@ type Q = Pick<pg.PoolClient, 'query'>;
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean }) {
+async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
   const { rows: [r] } = await db.query<{ id: string }>(
-    `insert into app_user (username, email, plex_id, jellyfin_id, avatar, password_hash, roles) values ($1, $2, $3, $4, $5, $6, $7) returning id`,
-    [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles],
+    `insert into app_user (username, email, plex_id, jellyfin_id, avatar, password_hash, roles, rating_cap) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
+    [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null],
   );
   return r!.id;
 }
@@ -93,13 +94,16 @@ async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { em
   }
 }
 
+/** A managed Plex Home profile's restriction, as MUSE's highest rating (Plex's presets: little kid, older kid, teen). Undefined for anything else. */
+export const plexRatingCap = (p: Partial<PlexHomeUser>) => ({ little_kid: 'G', older_kid: 'PG', teen: 'PG-13' } as Record<string, string>)[p.restrictionProfile ?? ''];
+
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
   // Calendar apps can't send headers, so the read-only ICS feed also takes the key in the URL.
   const apiKey = req.headers['x-api-key'] ?? (req.method === 'GET' && req.url.startsWith('/api/calendar.ics?') ? new URLSearchParams(req.url.split('?')[1]).get('key') ?? undefined : undefined);
   if (typeof apiKey === 'string' && apiKey) return (await db.query<User>(`select ${USER_COLS} from app_user where api_key = $1`, [hashToken(apiKey)])).rows[0];
-  const cookie = req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
+  const cookie = sessionCookie(req);
   if (!cookie) return undefined;
   return (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [hashToken(cookie)])).rows[0];
 }
@@ -194,7 +198,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
   });
 
   app.post('/api/auth/logout', async (req, reply) => {
-    const cookie = req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
+    const cookie = sessionCookie(req);
     if (cookie) await db.query(`delete from session where token = $1`, [hashToken(cookie)]);
     reply.header('set-cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
     return { ok: true };
@@ -334,6 +338,52 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     await db.query(`update app_user set plex_id = null where id = $1`, [req.user.id]); // its identity row and token go with it
     return { ok: true };
   });
+  // ---------- Plex Home profiles ----------
+  // Switching works as in Plex's own apps: from a signed-in Home member's token, to another profile (plex.tv checks its PIN).
+  // The profile's own token is kept like any Plex sign-in, so its watchlist, history and marks are its own.
+  const homeOf = async (userId: string): Promise<PlexHomeUser[]> => {
+    const token = await userPlexToken(db, userId);
+    if (!token) return [];
+    try {
+      return await plexHomeUsers(token, { fetch: f });
+    } catch (e) {
+      if (e instanceof HttpError) return []; // not in a Plex Home, or plex.tv is away
+      throw e;
+    }
+  };
+  app.get('/api/me/plex-home', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const { rows: [me] } = await db.query<{ plex_id: string | null }>(`select plex_id from app_user where id = $1`, [req.user.id]);
+    const home = await homeOf(req.user.id);
+    return home.length < 2 ? [] : home.map((h) => ({ id: String(h.id), name: h.username, thumb: h.thumb ?? null, pin: h.pin, managed: h.managed, admin: h.admin, ratingCap: plexRatingCap(h) ?? null, current: String(h.id) === me?.plex_id }));
+  });
+  app.post<{ Params: { id: string }; Body: { pin?: string } }>('/api/me/plex-home/:id', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: '^\\d{1,12}$' } } }, body: { type: ['object', 'null'], additionalProperties: false, properties: { pin: { type: 'string', pattern: '^\\d{4}$' } } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const profile = (await homeOf(req.user.id)).find((h) => String(h.id) === req.params.id);
+    if (!profile) return reply.code(404).send({ error: 'That profile isn’t in your Plex Home.' });
+    if (profile.pin && !req.body?.pin) return reply.code(400).send({ error: `Enter ${profile.username}’s PIN.` });
+    let token: string;
+    try {
+      token = await plexHomeSwitch((await userPlexToken(db, req.user.id))!, profile.id, profile.pin ? req.body!.pin : undefined, { fetch: f });
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 401 || e.status === 403)) return reply.code(403).send({ error: 'Wrong PIN. Try again.' }); // not 401: they're still signed in
+      throw e;
+    }
+    const pu = await plexUser(token, { fetch: f });
+    const cap = plexRatingCap(profile);
+    let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
+    id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap }));
+    if (cap) await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, cap]); // Plex's restriction is the one that counts
+    await savePlexToken(db, id, token, pu);
+    // The browser's session becomes the profile's: the old one ends.
+    const cookie = sessionCookie(req);
+    if (cookie) await db.query(`delete from session where token = $1`, [hashToken(cookie)]);
+    await startSession(db, reply, id);
+    return { ok: true, username: pu.username || profile.username };
+  });
+
   /** How the signed-in person can sign in, for their account page. */
   app.get('/api/me/logins', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
@@ -358,7 +408,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     for (const p of await plexPeople(ownerToken)) {
       if (p.id === owner.id || (await db.query(`select 1 from app_user where plex_id = $1`, [String(p.id)])).rowCount) continue;
       if (await linkByEmail(db, p)) { linked++; continue; }
-      await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'] });
+      await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p) });
       added++;
     }
     return { added, linked };
