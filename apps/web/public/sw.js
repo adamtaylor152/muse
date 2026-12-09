@@ -1,6 +1,6 @@
 // MUSE service worker: shows push notifications and opens MUSE when one is clicked.
 self.addEventListener('push', (event) => {
-  const d = event.data ? event.data.json() : { title: 'MUSE', body: '' };
+  const d = event.data ? event.data.json() : { title: 'Muse 360', body: '' };
   event.waitUntil(self.registration.showNotification(d.title, { body: d.body, image: d.image, icon: 'icon.svg', tag: d.type, data: { url: d.url } }));
 });
 self.addEventListener('notificationclick', (event) => {

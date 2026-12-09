@@ -1,6 +1,6 @@
 {
-  "name": "MUSE",
-  "short_name": "MUSE",
+  "name": "Muse 360",
+  "short_name": "Muse 360",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
