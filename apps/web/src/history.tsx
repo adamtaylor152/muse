@@ -47,12 +47,38 @@ export async function markWatched(workId: string, body: { watched: boolean; seas
 }
 
 /** Everyone who watched this title, as a row of faces. `movie`: also a button to mark it watched yourself. */
-export function Watchers({ workId, movie = false }: { workId: string; movie?: boolean }) {
+/** Your rating, as 5 stars (1–10 underneath, like Plex): click a star's left half for a half star; click your rating again to clear it. */
+function Stars({ workId }: { workId: string }) {
+  const { data, reload } = useApi<{ rating: number | null }>(`/works/${workId}/rating`);
+  const [hover, setHover] = useState<number | null>(null);
+  const rating = data?.rating ?? null;
+  const set = (r: number) => void api<{ note?: string }>(`/works/${workId}/rating`, { method: 'PUT', json: { rating: r === rating ? null : r } })
+    .then((res) => { if (res.note) toast(res.note); reload(); }, (e: Error) => toast(e.message));
+  const shown = hover ?? rating ?? 0;
+  return (
+    <span className="stars" role="group" aria-label={rating ? `Your rating: ${rating / 2} of 5 stars` : 'Rate it'} onMouseLeave={() => setHover(null)}>
+      {[1, 2, 3, 4, 5].map((n) => (
+        <span key={n} className="star" data-fill={shown >= n * 2 ? 'full' : shown === n * 2 - 1 ? 'half' : 'none'}>
+          {[n * 2 - 1, n * 2].map((r) => (
+            <button key={r} type="button" aria-label={`${r / 2} stars`} aria-pressed={rating === r} onMouseEnter={() => setHover(r)} onFocus={() => setHover(r)} onBlur={() => setHover(null)} onClick={() => set(r)} />
+          ))}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+export function Watchers({ workId, movie = false, rate = false }: { workId: string; movie?: boolean; rate?: boolean }) {
   const me = useMe();
   const { data } = useApi<Watcher[]>(`/works/${workId}/watchers`, ['watched']);
   const seen = Boolean(data?.some((w) => w.userId === me?.id && w.finished > 0));
-  const mark = movie && me && <button className="pill pill-glass watched-btn" aria-pressed={seen} onClick={() => markWatched(workId, { watched: !seen })}>{seen ? 'Watched ✓' : 'Mark watched'}</button>;
-  if (!data?.length) return mark || null;
+  const mark = (movie || rate) && me && (
+    <>
+      {movie && <button className="pill pill-glass watched-btn" aria-pressed={seen} onClick={() => markWatched(workId, { watched: !seen })}>{seen ? 'Watched ✓' : 'Mark watched'}</button>}
+      {rate && <Stars workId={workId} />}
+    </>
+  );
+  if (!data?.length) return mark ? <div className="watchers-row">{mark}</div> : null;
   const shown = data.slice(0, 8);
   const label = (w: Watcher) => `${w.name}: ${w.finished ? 'watched' : 'started'}${w.plays > 1 ? ` ${w.plays} times` : ''}, ${ago(w.lastAt)}`;
   return (
