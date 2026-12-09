@@ -5,11 +5,24 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
 import { withPlex, type ServerRow } from './routes-mediaserver.ts';
-import { serverToken } from './watched.ts';
+import { serverToken, syncPlexWatched } from './watched.ts';
 
 const params = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
 export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+  /** Whether your ratings on Plex come into MUSE (off until you turn it on). */
+  app.get('/api/me/plex-ratings', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    return (await db.query(`select plex_ratings_in as "in", plex_id is not null as plex from app_user where id = $1`, [req.user.id])).rows[0];
+  });
+  app.put<{ Body: { in: boolean } }>('/api/me/plex-ratings', { schema: { body: { type: 'object', required: ['in'], additionalProperties: false, properties: { in: { type: 'boolean' } } } } }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    await db.query(`update app_user set plex_ratings_in = $2 where id = $1`, [req.user.id, req.body.in]);
+    // Read their Plex now, on its own: a scheduled read already running may have started before this was turned on.
+    if (req.body.in) void syncPlexWatched(db, f, req.user.id).catch((e: Error) => req.log.warn({ err: e }, 'reading Plex ratings failed'));
+    return { in: req.body.in };
+  });
+
   app.get<{ Params: { id: string } }>('/api/works/:id/rating', { schema: { params } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const { rows: [r] } = await db.query<{ rating: number }>(`select rating from user_rating where user_id = $1 and work_id = $2`, [req.user.id, req.params.id]);
@@ -57,26 +70,28 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
 /**
  * What one person has rated on Plex: every film and show Plex returned (`seen`), with their rating where they have one.
- * Those ratings replace theirs in MUSE, and MUSE ratings of titles Plex returned unrated go (Plex is where they were
- * cleared), unless another copy of the title is rated. A rating changed in MUSE since `since` (when the read began) is
- * left alone: it's newer than what was read.
+ * Whole-number ratings (what stars give) replace theirs in MUSE, and MUSE ratings of titles Plex returned unrated go
+ * (Plex is where they were cleared), unless another copy is rated. A decimal is a score a tool wrote (Kometa and the
+ * like): it counts for nothing, and its title isn't cleared either. A rating changed in MUSE since `since` (when the
+ * read began) is newer than what was read, so it's left alone; and nothing happens if they've turned imports off since.
  */
 export async function applyPlexRatings(db: pg.Pool, userId: string, seen: { serverId: string; key: string; rating?: number }[], since: Date) {
-  const rated = seen.filter((x): x is typeof x & { rating: number } => x.rating !== undefined);
   const r = await db.query(
-    `with plex as (
-       select mi.work_id, max(round(x.rating))::smallint as rating
+    `with copies as (
+       select mi.work_id, x.rating
        from unnest($2::uuid[], $3::text[], $4::float8[]) as x(server_id, key, rating)
          join media_item mi on mi.server_id = x.server_id and mi.key = x.key and mi.type in ('movie', 'show') and mi.work_id is not null
-       where x.rating >= 1 group by 1
+     ), opted as (select 1 from app_user where id = $1 and plex_ratings_in
+     ), plex as (select work_id, max(rating)::smallint as rating from copies where rating >= 1 and rating = round(rating) group by 1
+     ), held as (select work_id from copies where rating is not null and rating <> round(rating)
      ), cleared as (
-       delete from user_rating u using unnest($5::uuid[], $6::text[]) as x(server_id, key), media_item mi
-       where u.user_id = $1 and u.rated_at < $7 and mi.server_id = x.server_id and mi.key = x.key and mi.work_id = u.work_id
-         and mi.type in ('movie', 'show') and u.work_id not in (select work_id from plex)
+       delete from user_rating u using copies c
+       where u.user_id = $1 and u.rated_at < $5 and c.work_id = u.work_id and c.rating is null and exists (select 1 from opted)
+         and u.work_id not in (select work_id from plex) and u.work_id not in (select work_id from held)
      )
-     insert into user_rating (user_id, work_id, rating) select $1, work_id, least(rating, 10) from plex
+     insert into user_rating (user_id, work_id, rating) select $1, work_id, least(rating, 10) from plex where exists (select 1 from opted)
      on conflict (user_id, work_id) do update set rating = excluded.rating, rated_at = now()
-       where user_rating.rating is distinct from excluded.rating and user_rating.rated_at < $7`,
-    [userId, rated.map((x) => x.serverId), rated.map((x) => x.key), rated.map((x) => x.rating), seen.map((x) => x.serverId), seen.map((x) => x.key), since]);
+       where user_rating.rating is distinct from excluded.rating and user_rating.rated_at < $5`,
+    [userId, seen.map((x) => x.serverId), seen.map((x) => x.key), seen.map((x) => x.rating ?? null), since]);
   return r.rowCount;
 }

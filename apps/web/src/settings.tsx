@@ -1,6 +1,6 @@
 // Settings: every connection is set up once and shared by movies, TV and music.
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { absolute, api, useApi } from './api.ts';
+import { absolute, announce, api, useApi } from './api.ts';
 import { plexPopup, signOut, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
@@ -1287,7 +1287,7 @@ function Logins() {
   const { data, reload } = useApi<{ plex: boolean; password: boolean }>('/me/logins');
   const [pw, setPw] = useState(false);
   if (!data) return null;
-  const run = (fn: () => Promise<unknown>) => fn().then(reload, (e: Error) => toast(e.message));
+  const run = (fn: () => Promise<unknown>) => fn().then(() => { reload(); announce('plex-link'); }, (e: Error) => toast(e.message));
   return (
     <div className="form">
       <h3>Sign-in</h3>
@@ -1307,10 +1307,23 @@ function Logins() {
 }
 
 function Sharing() {
-  const { data, setData } = useApi<{ share: boolean; plex: boolean }>('/me/sharing');
+  const { data, setData } = useApi<{ share: boolean; plex: boolean }>('/me/sharing', ['plex-link']);
   if (!data?.plex) return null;
   const set = (share: boolean) => api('/me/sharing', { method: 'PUT', json: { share } }).then(() => setData({ ...data, share }), (e: Error) => toast(e.message));
   return <label className="switch"><input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} /> <span>Let other people here see what I watch (admins always can)</span></label>;
+}
+
+/** Ratings made on Plex come into MUSE only when you ask: tools like Kometa fill Plex's rating with scores in bulk. */
+function PlexRatingsIn() {
+  const { data, setData } = useApi<{ in: boolean; plex: boolean }>('/me/plex-ratings', ['plex-link']);
+  if (!data?.plex) return null;
+  const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ ...data, in: on }), (e: Error) => toast(e.message));
+  return (
+    <label className="switch">
+      <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
+      <span>Bring my ratings from Plex into MUSE <small className="muted">(leave off if a tool like Kometa sets ratings on your Plex; ratings you make in MUSE go to Plex either way)</small></span>
+    </label>
+  );
 }
 
 function Account() {
@@ -1331,6 +1344,7 @@ function Account() {
       {me && <Logins />}
       {me && <HomeProfiles />}
       {me && <Sharing />}
+      {me && <PlexRatingsIn />}
       {me && (
         <div className="toolbar">
           <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>

@@ -113,8 +113,7 @@ test('what people mark on Plex comes into MUSE, as them; marks Plex dropped go; 
   const eps = (await db.query(`select unit_id as id from media_item where type = 'episode' order by key`)).rows.map((r) => r.id as string);
   onPlex.set('10', 1_700_000_000).set('211', 1_700_000_100).set('212', 1_700_000_200); // episode 3 (221) isn't watched on Plex any more
   await syncPlexWatched(db, fake);
-  assert.deepEqual(reads.sort(), ['kid-on-m1 1 type=1 unwatched=0', 'kid-on-m1 1 type=1 unwatched=null', 'kid-on-m1 2 type=2 unwatched=null', 'kid-on-m1 2 type=4 unwatched=0'],
-    'their own token: watched films and episodes, and all films and shows (for ratings); no music');
+  assert.deepEqual(reads.sort(), ['kid-on-m1 1 type=1 unwatched=0', 'kid-on-m1 2 type=4 unwatched=0'], 'their own token, watched only, films and episodes, no music (ratings are off for them)');
   const marked = (await db.query(`select item_key, extract(epoch from at)::int as at from play_event where session like 'manual:' || $1 || ':%' order by item_key`, [kid.id])).rows;
   assert.deepEqual(marked.map((m) => m.item_key), ['211', '212'], 'episode 1 stays marked, episode 2 came in, episode 3 went; the film has a real play so needs no mark');
   assert.equal(marked[1].at, 1_700_000_200, 'at the time Plex has');
