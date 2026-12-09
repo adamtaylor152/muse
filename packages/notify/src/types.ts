@@ -1,12 +1,16 @@
 export type EventType =
   | 'grabbed' | 'imported' | 'upgraded' | 'failed'
   | 'request.created' | 'request.approved' | 'request.declined' | 'request.available'
-  | 'issue.created' | 'issue.resolved' | 'health' | 'test';
+  | 'issue.created' | 'issue.resolved' | 'health'
+  | 'playback.started' | 'playback.transcode' | 'playback.concurrent' | 'media.digest'
+  | 'test';
 
 export const EVENT_TYPES: readonly EventType[] = [
   'grabbed', 'imported', 'upgraded', 'failed',
   'request.created', 'request.approved', 'request.declined', 'request.available',
-  'issue.created', 'issue.resolved', 'health', 'test',
+  'issue.created', 'issue.resolved', 'health',
+  'playback.started', 'playback.transcode', 'playback.concurrent', 'media.digest',
+  'test',
 ];
 
 export type MediaKind = 'movie' | 'series' | 'album';

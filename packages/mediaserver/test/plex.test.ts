@@ -314,3 +314,55 @@ test('creditsAt reads the earliest credits marker', async () => {
   assert.equal(await s.creditsAt('77'), 5_400_000);
   assert.equal(await s.creditsAt('78'), undefined);
 });
+
+test('sessions captures rich stream diagnostics and track album titles', async () => {
+  const { fetch } = stubFetch({
+    '/status/sessions': {
+      MediaContainer: {
+        Metadata: [{
+          sessionKey: '9',
+          ratingKey: '501',
+          type: 'movie',
+          title: 'Dune',
+          User: { id: '42', title: 'Sam' },
+          Player: { state: 'playing', title: 'Apple TV 4K', product: 'Plex for Apple TV', platform: 'tvOS', address: '203.0.113.5', local: false, relayed: false },
+          Session: { id: 'sess-uuid-9', bandwidth: 28400, location: 'wan' },
+          Media: [{ videoCodec: 'hevc', audioCodec: 'truehd', videoResolution: '4k', audioChannels: 8, container: 'mkv', Part: [{ Stream: [{ streamType: 1, decision: 'transcode', codec: 'hevc' }, { streamType: 2, selected: true, decision: 'transcode', codec: 'truehd' }, { streamType: 3, selected: true, decision: 'burn' }] }] }],
+          TranscodeSession: { videoDecision: 'transcode', audioDecision: 'transcode', videoCodec: 'h264', audioCodec: 'eac3', height: 1080, transcodeHwFullPipeline: true },
+        }, {
+          sessionKey: '10',
+          ratingKey: '502',
+          type: 'track',
+          title: 'Weird Fishes/Arpeggi',
+          parentTitle: 'In Rainbows',
+          grandparentTitle: 'Radiohead',
+          User: { id: '43', title: 'Riley' },
+          Player: { state: 'playing', title: 'iPhone', product: 'Plexamp', platform: 'iOS', local: false },
+          Session: { id: 'sess-uuid-10', bandwidth: 920, location: 'wan' },
+          Media: [{ audioCodec: 'flac', Part: [{ Stream: [{ streamType: 2, selected: true, decision: 'directplay', codec: 'flac' }] }] }],
+        }],
+      },
+    },
+  });
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch });
+  const [live, track] = await s.sessions();
+  assert.equal(live!.sessionId, 'sess-uuid-9');
+  assert.equal(live!.decision, 'transcode');
+  assert.equal(live!.stream?.bandwidth, 28400);
+  assert.equal(live!.stream?.location, 'wan');
+  assert.equal(live!.stream?.videoResolution, '4k');
+  assert.equal(live!.stream?.transcodeVideoCodec, 'h264');
+  assert.equal(live!.stream?.transcodeResolution, '1080p');
+  assert.equal(live!.stream?.transcodeHw, true);
+  assert.equal(live!.stream?.subtitleDecision, 'burn');
+  assert.equal(track!.albumTitle, 'In Rainbows');
+  assert.equal(track!.stream?.audioCodec, 'flac');
+});
+
+test('collections lists collections in a library section', async () => {
+  const { fetch } = stubFetch({
+    '/library/sections/1/collections': { MediaContainer: { Metadata: [{ ratingKey: '900', title: 'Leaving Soon', childCount: 2 }] } },
+  });
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch });
+  assert.deepEqual(await s.collections('1'), [{ ratingKey: '900', title: 'Leaving Soon', subtype: undefined, childCount: 2 }]);
+});

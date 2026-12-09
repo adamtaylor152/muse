@@ -10,22 +10,55 @@ import { LogoMark } from './logo.tsx';
 /** Plex avatars through MUSE's image cache (plex.tv isn't asked again, and the browser never calls it). */
 export const avatarSrc = (url: string) => (url.startsWith('https://plex.tv/') ? img(url) : url);
 
+export type StreamInfo = {
+  sessionId?: string; bandwidth?: number; location?: 'lan' | 'wan'; relayed?: boolean;
+  videoDecision?: string; audioDecision?: string; subtitleDecision?: string;
+  videoCodec?: string; audioCodec?: string; videoResolution?: string; audioChannels?: number;
+  transcodeVideoCodec?: string; transcodeAudioCodec?: string; transcodeResolution?: string; transcodeHw?: boolean;
+  container?: string; ip?: string;
+};
+
 export type Play = {
   serverId: string; id: string; account: string; accountName: string | null; accountThumb: string | null;
   userId: string | null; username: string | null; avatar: string | null; mediaType: string; title: string; showTitle: string | null;
-  season: number | null; episode: number | null; workId: string | null; startedAt: string; stoppedAt: string; watchedMs: number;
-  positionMs: number; durationMs: number | null; complete: boolean; decision: string | null; player: { title?: string; product?: string; platform?: string; local?: boolean }; source: string; sessions: number;
+  albumTitle?: string | null; season: number | null; episode: number | null; workId: string | null; startedAt: string; stoppedAt: string; watchedMs: number;
+  positionMs: number; durationMs: number | null; complete: boolean; decision: string | null; player: { title?: string; product?: string; platform?: string; local?: boolean };
+  stream?: StreamInfo; source: string; sessions: number;
 };
 type Watcher = { account: string; name: string; avatar: string | null; userId: string | null; plays: number; finished: number; watchedMs: number; lastAt: string };
-type Live = { id: string; serverId: string; serverKind: string; account: string; name: string; avatar: string | null; mediaType: string; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string | null; state: string; positionMs: number; durationMs: number | null; decision: string | null; player: Play['player'] };
+type Live = {
+  id: string; serverId: string; serverName?: string; serverKind: string; sessionId?: string | null; account: string; name: string; avatar: string | null;
+  mediaType: string; title: string; showTitle: string | null; albumTitle?: string | null; season: number | null; episode: number | null;
+  workId: string | null; workKind?: string | null; versions?: string[]; state: string; positionMs: number; durationMs: number | null;
+  decision: string | null; player: Play['player']; stream?: StreamInfo;
+};
 
 export const duration = (ms: number) => {
   const m = Math.round(ms / 60_000);
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ''}`;
 };
 const DECISION: Record<string, string> = { 'direct play': 'Direct play', 'direct stream': 'Direct stream', transcode: 'Transcoding' };
-const episodeLabel = (p: { showTitle: string | null; season: number | null; episode: number | null; title: string }) =>
-  p.showTitle ? `${p.showTitle} · S${p.season ?? '?'} E${p.episode ?? '?'} · ${p.title}` : p.title;
+const itemLabel = (p: { mediaType?: string; showTitle: string | null; albumTitle?: string | null; season: number | null; episode: number | null; title: string }) => {
+  if (p.mediaType === 'track') return [p.showTitle, p.albumTitle, p.title].filter(Boolean).join(' · ');
+  return p.showTitle ? `${p.showTitle} · S${p.season ?? '?'} E${p.episode ?? '?'} · ${p.title}` : p.title;
+};
+const streamTags = (st?: StreamInfo): string[] => {
+  if (!st) return [];
+  const out: string[] = [];
+  if (st.videoResolution || st.videoCodec) {
+    const src = [st.videoResolution, st.videoCodec?.toUpperCase()].filter(Boolean).join(' ');
+    const dst = [st.transcodeResolution, st.transcodeVideoCodec?.toUpperCase()].filter(Boolean).join(' ');
+    out.push(dst && st.videoDecision === 'transcode' ? `${src} → ${dst}${st.transcodeHw ? ' (HW)' : ''}` : src);
+  }
+  if (st.audioCodec) {
+    const aDst = st.audioDecision === 'transcode' && st.transcodeAudioCodec ? ` → ${st.transcodeAudioCodec.toUpperCase()}` : '';
+    out.push(`${st.audioCodec.toUpperCase()}${aDst}`);
+  }
+  if (st.subtitleDecision === 'burn') out.push('Burn-in subs');
+  if (st.location) out.push(st.relayed ? 'Relay' : st.location.toUpperCase());
+  if (st.bandwidth) out.push(`${(st.bandwidth / 1000).toFixed(1)} Mbps`);
+  return out;
+};
 
 const AVATAR_TONES = [
   ['#2b8fc7', '#13324d', '#dff4ff'], // sapphire cyan
@@ -133,14 +166,15 @@ function PlayRow({ p }: { p: Play }) {
       <Face name={name} avatar={p.avatar ?? p.accountThumb} size={36} />
       <div className="row-main">
         <span className="row-title">
-          {name} · {p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{episodeLabel(p)}</Link> : episodeLabel(p)}
+          {name} · {p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{itemLabel(p)}</Link> : itemLabel(p)}
         </span>
         <small className="muted row-sub">
           {p.complete ? 'Finished' : pct !== null ? `Stopped at ${pct}%` : 'Watched'}
-          {p.source === 'live' && p.watchedMs > 0 && ` · ${duration(p.watchedMs)}`}
-          {p.player?.title && ` · ${p.player.title}`}
+          {(p.source === 'live' || p.source === 'tautulli') && p.watchedMs > 0 && ` · ${duration(p.watchedMs)}`}
+          {(p.player?.title || p.player?.product) && ` · ${p.player.title || p.player.product}`}
           {p.decision && ` · ${DECISION[p.decision] ?? p.decision}`}
           {p.source === 'plex_history' && ' · from Plex history'}
+          {p.source === 'tautulli' && ' · from Tautulli'}
         </small>
       </div>
       <time className="muted" dateTime={p.startedAt} title={new Date(p.startedAt).toLocaleString()}>{ago(p.startedAt)}</time>
@@ -156,8 +190,9 @@ function TitlePlay({ p }: { p: Play }) {
     p.showTitle && name,
     p.player?.title,
     p.decision && (DECISION[p.decision] ?? p.decision),
-    p.source === 'live' && p.watchedMs > 0 && duration(p.watchedMs),
+    (p.source === 'live' || p.source === 'tautulli') && p.watchedMs > 0 && duration(p.watchedMs),
     p.source === 'plex_history' && 'From Plex history',
+    p.source === 'tautulli' && 'From Tautulli',
   ].filter(Boolean).join(' · ');
   return (
     <li className="title-play">
@@ -223,65 +258,133 @@ export function WatchHistory({ workId, embedded = false }: { workId: string; emb
   );
 }
 
+const STOP_PRESETS = [
+  ['4K transcode', '4K HDR is transcoding on your TV — grabbing a 1080p copy for you now!'],
+  ['Paused too long', 'Your stream has been paused for a while, freeing up the server.'],
+  ['Maintenance', 'Server restarting for maintenance — back in a couple of minutes.'],
+] as const;
+
 function NowPlaying() {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
   const { data, reload } = useApi<Live[]>('/now-playing');
-  const admin = canDo(useMe(), 'admin');
+  const { data: targets } = useApi<{ id: string; name: string; config?: { resolutions?: Record<string, string> } }[]>(admin ? '/quality/targets' : null);
+  const [stopping, setStopping] = useState<Live>();
+  const [reason, setReason] = useState<string>(STOP_PRESETS[0][1]);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     const t = setInterval(reload, 15_000);
     return () => clearInterval(t);
   }, [reload]);
   if (!data?.length) return null;
-  const stop = async (n: Live) => {
-    // ponytail: the browser's own prompt; a sheet if people want saved messages.
-    const reason = prompt(`Stop ${n.name}’s stream? They’ll see this message:`, 'The server needs a break. Please try again later.');
-    if (reason === null) return;
+
+  const target1080 = targets?.find((t) => /1080p/i.test(t.name) || ((t.config?.resolutions?.['1080p'] === 'must' || t.config?.resolutions?.['1080p'] === 'prefer') && t.config?.resolutions?.['2160p'] !== 'must' && t.config?.resolutions?.['2160p'] !== 'prefer'));
+  const grab1080p = async (n: Live) => {
+    if (!n.workId || !target1080) return;
     try {
-      await api(`/now-playing/${n.serverId}/stop`, { json: { session: n.id, reason } });
-      toast(`Stopped ${n.name}’s stream.`);
-      setTimeout(reload, 2000);
+      const next = [...new Set([...(n.versions ?? []), target1080.id])];
+      await api(`/works/${n.workId}`, { method: 'PATCH', json: { versions: next } });
+      toast(`Added “${target1080.name}” as an extra version for ${n.title} and started searching.`);
+      reload();
     } catch (e) {
       toast((e as Error).message);
     }
   };
+  const confirmStop = async () => {
+    if (!stopping) return;
+    setBusy(true);
+    try {
+      await api(`/now-playing/${stopping.serverId}/stop`, { json: { session: stopping.id, reason } });
+      toast(`Stopped ${stopping.name}’s stream${stopping.serverName ? ` on ${stopping.serverName}` : ''}.`);
+      setStopping(undefined);
+      setTimeout(reload, 1500);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section aria-labelledby="now-playing">
       <h2 id="now-playing" className="section-title">Playing now</h2>
       <ul className="now-playing">
         {data.map((n) => {
           const pct = n.durationMs ? Math.min(100, (n.positionMs / n.durationMs) * 100) : 0;
+          const tags = streamTags(n.stream);
+          const transcoding4k = admin && n.decision === 'transcode' && n.stream?.videoDecision === 'transcode' && /4k|2160/i.test(n.stream?.videoResolution ?? '') && n.workId && target1080 && !n.versions?.includes(target1080.id);
           return (
-            <li key={n.id} className="now-card">
-              <Face name={n.name} avatar={n.avatar} size={44} />
-              <div className="row-main">
-                <span className="row-title">{n.workId ? <Link to="/work/$id" params={{ id: n.workId }}>{episodeLabel(n)}</Link> : episodeLabel(n)}</span>
-                <small className="muted">{n.name}{n.player?.title && ` on ${n.player.title}`}{n.decision && ` · ${DECISION[n.decision] ?? n.decision}`}{n.state === 'paused' && ' · Paused'}</small>
-                <div className="progress" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="How far through"><span style={{ width: `${pct}%` }} /></div>
+            <li key={n.id} className={`now-card${n.decision === 'transcode' ? ' now-transcode' : ''}`}>
+              <div className="now-top">
+                <Face name={n.name} avatar={n.avatar} size={44} />
+                <div className="row-main">
+                  <span className="row-title">{n.workId ? <Link to="/work/$id" params={{ id: n.workId }}>{itemLabel(n)}</Link> : itemLabel(n)}</span>
+                  <small className="muted">
+                    {n.name}{n.player?.title && ` on ${n.player.title}`}{n.state === 'paused' && ' · Paused'}
+                  </small>
+                  {(n.decision || tags.length > 0) && (
+                    <div className="now-tags">
+                      {n.decision && <span className={`now-tag ${n.decision === 'transcode' ? 'now-tag-warn' : 'now-tag-ok'}`}>{DECISION[n.decision] ?? n.decision}</span>}
+                      {tags.map((t) => <span key={t} className="now-tag">{t}</span>)}
+                    </div>
+                  )}
+                  <div className="progress" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="How far through"><span style={{ width: `${pct}%` }} /></div>
+                </div>
               </div>
-              {admin && n.serverKind === 'plex' && <button className="pill pill-glass now-stop" aria-label={`Stop ${n.name}’s stream`} onClick={() => stop(n)}>Stop</button>}
+              {admin && (transcoding4k || n.serverKind === 'plex') && (
+                <div className="now-actions">
+                  {transcoding4k && <button className="pill pill-brand pill-sm" onClick={() => void grab1080p(n)}>Also grab 1080p copy</button>}
+                  {n.serverKind === 'plex' && (
+                    <button className="pill pill-glass pill-sm" aria-label={`Stop ${n.name}’s stream`} onClick={() => { setStopping(n); setReason(transcoding4k ? STOP_PRESETS[0][1] : STOP_PRESETS[1][1]); }}>Stop stream</button>
+                  )}
+                </div>
+              )}
             </li>
           );
         })}
       </ul>
+      {stopping && (
+        <div className="panel stop-panel">
+          <div className="panel-head">
+            <h2>Stop {stopping.name}’s stream of {stopping.title}</h2>
+            <p className="muted">Plex shows this message directly on their screen when playback stops.</p>
+          </div>
+          <div className="chips">
+            {STOP_PRESETS.map(([label, msg]) => <button key={label} type="button" aria-pressed={reason === msg} onClick={() => setReason(msg)}>{label}</button>)}
+          </div>
+          <div className="inline-form">
+            <input aria-label="Message for viewer" value={reason} onChange={(e) => setReason(e.target.value)} className="grow" />
+            <button className="pill pill-brand" disabled={busy} onClick={() => void confirmStop()}>{busy ? 'Stopping…' : 'Stop stream on Plex'}</button>
+            <button className="pill pill-glass" type="button" onClick={() => setStopping(undefined)}>Cancel</button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
 
 const PAGE = 50;
+const MEDIA_FILTERS = [['', 'All'], ['movie', 'Movies'], ['episode', 'TV'], ['track', 'Music']] as const;
 export function History() {
   const [who, setWho] = useState('');
+  const [mediaType, setMediaType] = useState('');
   const [plays, setPlays] = useState<Play[]>();
   const [more, setMore] = useState(false);
   const [error, setError] = useState<string>();
   const load = async (before?: string) => {
     try {
-      const page = await api<Play[]>(`/history?limit=${PAGE}${who ? `&account=${encodeURIComponent(who)}` : ''}${before ? `&before=${encodeURIComponent(before)}` : ''}`);
+      const qs = new URLSearchParams({ limit: String(PAGE) });
+      if (who) qs.set('account', who);
+      if (mediaType) qs.set('type', mediaType);
+      if (before) qs.set('before', before);
+      const page = await api<Play[]>(`/history?${qs}`);
       setPlays((p) => (before ? [...(p ?? []), ...page] : page));
       setMore(page.length === PAGE);
     } catch (e) {
       setError((e as Error).message);
     }
   };
-  useEffect(() => { void load(); }, [who]); // load only changes with who
+  useEffect(() => { void load(); }, [who, mediaType]); // load only changes with filters
   // People to filter by: whoever shows up in what's loaded (the first page holds the regulars).
   const [people, setPeople] = useState<[string, string][]>([]);
   useEffect(() => {
@@ -296,12 +399,17 @@ export function History() {
         <h1 className="page-title">History</h1>
       </div>
       <NowPlaying />
-      {people.length > 1 && (
-        <div className="chips" role="group" aria-label="Whose plays">
-          <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
-          {people.map(([acct, name]) => <button key={acct} aria-pressed={who === acct} onClick={() => setWho(acct)}>{name}</button>)}
+      <div className="toolbar">
+        <div className="chips" role="group" aria-label="Media type">
+          {MEDIA_FILTERS.map(([id, label]) => <button key={id} aria-pressed={mediaType === id} onClick={() => setMediaType(id)}>{label}</button>)}
         </div>
-      )}
+        {people.length > 1 && (
+          <div className="chips" role="group" aria-label="Whose plays">
+            <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
+            {people.map(([acct, name]) => <button key={acct} aria-pressed={who === acct} onClick={() => setWho(acct)}>{name}</button>)}
+          </div>
+        )}
+      </div>
       {error && <p className="empty">{error}</p>}
       {plays && !plays.length && (
         <div className="empty-card">

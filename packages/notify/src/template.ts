@@ -52,6 +52,10 @@ export const defaultTemplates: Record<EventType, Template> = {
   'issue.created': { title: 'New issue: {{name}}', body: 'A problem was reported with {{name}}.\nReported by: {{user}}\nDetails: {{message}}' },
   'issue.resolved': { title: 'Issue resolved: {{name}}', body: 'The problem reported with {{name}} was fixed.\nNote: {{message}}' },
   health: { title: 'Health check: {{title}}', body: '{{message}}' },
+  'playback.started': { title: '{{user}} started watching {{name}}', body: '{{user}} is watching {{name}}.\n{{message}}' },
+  'playback.transcode': { title: 'Transcoding: {{name}}', body: '{{user}} is transcoding {{name}}.\n{{message}}' },
+  'playback.concurrent': { title: 'Multiple streams: {{user}}', body: '{{user}} has several streams playing at once.\n{{message}}' },
+  'media.digest': { title: 'Recently added this week', body: '{{message}}' },
   test: { title: 'Test notification from MUSE', body: 'If you can see this, notifications are working.' },
 };
 
@@ -65,10 +69,14 @@ const SAMPLES: Record<'movie' | 'series' | 'album', NotifyEvent> = {
 export function sampleEvent(type: EventType): NotifyEvent {
   const base = type.startsWith('request.') || type.startsWith('issue.') ? SAMPLES.movie : SAMPLES.series;
   const e: NotifyEvent = { ...base, type, imageUrl: 'https://image.tmdb.org/t/p/w500/sample.jpg', url: 'http://muse.local/works/sample' };
-  if (type.startsWith('request.') || type.startsWith('issue.')) e.user = 'Alex';
+  if (type.startsWith('request.') || type.startsWith('issue.') || type.startsWith('playback.')) e.user = 'Alex';
   if (type === 'failed') e.message = 'The download client reported the file as damaged.';
   if (type === 'request.declined') e.message = 'Already in the library.';
   if (type === 'issue.created') e.message = 'Audio is out of sync.';
+  if (type === 'playback.started') e.message = 'Apple TV 4K · Direct play (LAN)';
+  if (type === 'playback.transcode') e.message = '4K HEVC → 1080p H.264 (WAN, 24 Mbps, HW)';
+  if (type === 'playback.concurrent') e.message = '3 active streams on Living Room Plex.';
+  if (type === 'media.digest') Object.assign(e, { title: 'Recently added', message: '4 movies and 12 episodes arrived this week: Arrival (2016), Severance S02E01…', kind: undefined, year: undefined, episode: undefined, quality: undefined });
   if (type === 'health') Object.assign(e, { title: 'Download client unreachable', message: "MUSE can't reach qBittorrent.", kind: undefined, year: undefined, episode: undefined, quality: undefined });
   if (type === 'test') return { type: 'test', title: 'Test' };
   return e;
