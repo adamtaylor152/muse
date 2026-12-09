@@ -5,18 +5,23 @@ import { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { verifyIdToken } from '../src/auth.ts';
-import { certification, overCap } from '../src/routes-people.ts';
+import { capTop, certification, overCap } from '../src/routes-people.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
 let drop: () => Promise<void>;
 let app: ReturnType<typeof buildApp>;
+const asked: string[] = [];
 const tmdb = new Tmdb({
   apiKey: 'x',
   fetch: async (input) => {
     const p = new URL(String(input)).pathname;
     if (p.endsWith('/movie/550')) return Response.json({ id: 550, title: 'Fight Club', release_date: '1999-10-15', external_ids: { imdb_id: 'tt0137523' }, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'R' }] }] } });
     if (p.endsWith('/movie/13')) return Response.json({ id: 13, title: 'Forrest Gump', release_date: '1994-07-06', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'PG-13' }] }] } });
+    if (p.endsWith('/discover/movie')) { asked.push(new URL(String(input)).search); return Response.json({ page: 1, results: [{ id: 862 }] }); }
+    if (p.endsWith('/trending/all/week')) return Response.json({ page: 1, results: [{ id: 550, media_type: 'movie' }, { id: 13, media_type: 'movie' }, { id: 862, media_type: 'movie' }, { id: 7, media_type: 'movie' }, { id: 8, media_type: 'movie' }, { id: 31, media_type: 'person' }] });
+    if (p.endsWith('/movie/7')) return Response.json({ id: 7, title: 'Unrated', release_date: '2001-01-01', external_ids: {} });
+    if (p.endsWith('/movie/8')) return Response.json({ id: 8, title: 'Not rated', release_date: '2001-01-01', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'NR' }] }] } });
     if (p.endsWith('/movie/862')) return Response.json({ id: 862, title: 'Toy Story', release_date: '1995-11-22', external_ids: {}, release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'G' }] }] } });
     return Response.json({}, { status: 404 });
   },
@@ -36,6 +41,8 @@ test('ratings caps compare on the right scale', () => {
   assert.equal(overCap('PG', 'PG-13'), false);
   assert.equal(overCap('TV-MA', 'TV-14'), true);
   assert.equal(overCap(undefined, 'PG'), false);
+  assert.deepEqual(capTop('G'), { movie: 'G', tv: 'TV-Y7' });
+  assert.deepEqual(capTop('PG-13'), { movie: 'PG-13', tv: 'TV-PG' });
 });
 
 test('setup → sign in → roles guard writes → requests with approval, quota and rating cap → issues', { skip }, async () => {
@@ -54,6 +61,15 @@ test('setup → sign in → roles guard writes → requests with approval, quota
   assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', headers: kid, payload: { path: '/tmp', kind: 'movie' } })).statusCode, 403, 'settings are admin-only');
 
   assert.match((await app.inject({ method: 'POST', url: '/api/requests', headers: kid, payload: { type: 'movie', tmdbId: 550 } })).json().error, /rated R/);
+  // Browsing: the kid sees only what's rated within their cap (unrated titles too are left out); people stay.
+  const ids = async (h: { cookie: string }) => (await app.inject({ url: '/api/tmdb/trending/all/week', headers: h })).json().results.map((r: { id: number }) => r.id);
+  assert.deepEqual(await ids(kid), [13, 862, 31]);
+  assert.deepEqual(await ids(admin), [550, 13, 862, 7, 8, 31]);
+  assert.equal((await app.inject({ url: '/api/title/movie/550', headers: kid })).statusCode, 403);
+  assert.equal((await app.inject({ url: '/api/title/movie/862', headers: kid })).statusCode, 200);
+  assert.deepEqual((await app.inject({ url: '/api/tmdb/movie/popular', headers: kid })).json().results.map((r: { id: number }) => r.id), [862]);
+  assert.match(asked.at(-1)!, /certification\.lte=PG-13/, 'popular films become TMDB’s list of films rated up to the cap');
+  assert.match((await app.inject({ url: '/api/title/movie/8', headers: kid })).json().error, /no age rating/);
   const req = await app.inject({ method: 'POST', url: '/api/requests', headers: kid, payload: { type: 'movie', tmdbId: 862 } });
   assert.equal(req.statusCode, 201);
   assert.equal(req.json().status, 'pending');
