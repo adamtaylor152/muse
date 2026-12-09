@@ -10,7 +10,7 @@ import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
-import { importPlexHistory, refreshPlays } from './plays.ts';
+import { importPlexHistory, refreshPlays, sendWeeklyDigest } from './plays.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
 import { syncPlexWatched } from './watched.ts';
@@ -87,7 +87,8 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     // Files picked on the Import files page, linked, copied or moved into the library.
     'import-files': async ({ items, mode }) => { await importFiles(db, items as ImportItem[], mode === 'move' ? 'move' : 'keep'); },
-    retention: async () => retentionJob(db),
+    retention: async () => retentionJob(db, f),
+    'media-digest': async () => { await sendWeeklyDigest(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
     // What people marked watched (or unwatched) on Plex.
@@ -99,7 +100,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),
     'import-download': async ({ grabId, path, remote }) => importDownload(db, String(grabId), path ? String(path) : null, remote ? String(remote) : null),
-    'apply-import': async ({ id }) => runImportJob(db, String(id)),
+    'apply-import': async ({ id, kind, userMap }) => runImportJob(db, String(id), { kind: kind ? String(kind) : undefined, userMap: userMap as Record<string, string> | undefined }),
     'sync-imports': async () => syncImportSources(db, f),
     'media-sync': async ({ importMissing }) => syncMediaServers(db, { importMissing: Boolean(importMissing), fetch: f }),
     'media-sync-quick': async () => syncMediaServers(db, { quick: true, fetch: f }),

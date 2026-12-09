@@ -8,8 +8,18 @@ import { LogoMark } from './logo.tsx';
 import { tmdbImg } from './data.ts';
 
 
-type RequestRow = { id: string; status: 'pending' | 'approved' | 'declined' | 'available'; seasons: number[]; is4k: boolean; note: string | null; createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null; username: string | null; decidedBy: string | null };
-const REQ_LABEL = { pending: 'Waiting for approval', approved: 'Approved, downloading', declined: 'Declined', available: 'Ready to watch' };
+type RequestRow = {
+  id: string; status: 'pending' | 'approved' | 'imported' | 'declined' | 'available'; seasons: number[]; is4k: boolean; note: string | null;
+  createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null;
+  username: string | null; decidedBy: string | null; playUrl?: string; playServer?: string; playKind?: string;
+};
+const REQ_LABEL: Record<RequestRow['status'], string> = {
+  pending: 'Waiting for approval',
+  approved: 'Approved, downloading',
+  imported: 'Imported, scanning on media server…',
+  declined: 'Declined',
+  available: 'Ready to watch',
+};
 
 export function Requests() {
   const me = useMe();
@@ -68,6 +78,11 @@ export function Requests() {
                     <small className={`s-${r.status === 'available' ? 'available' : r.status === 'declined' ? 'problem' : r.status === 'pending' ? 'pending' : 'wanted'}`}>{REQ_LABEL[r.status]}</small>
                   </div>
                   <div className="row-actions">
+                    {r.status === 'available' && r.playUrl && (
+                      <a className="pill pill-brand" href={r.playUrl} target="_blank" rel="noreferrer">
+                        Play on {r.playKind === 'plex' ? 'Plex' : r.playKind === 'jellyfin' ? 'Jellyfin' : r.playServer ?? 'media server'}
+                      </a>
+                    )}
                     {manager && r.status === 'pending' && <>
                       <button className="pill pill-white" onClick={() => decide(r, 'approve')}>Approve</button>
                       <button className="pill pill-glass" onClick={() => decide(r, 'decline')}>Decline</button>

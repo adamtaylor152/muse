@@ -1,16 +1,35 @@
-// Play history: recording what people watch on Plex, importing Plex's own history, and reading it back.
+// Play history: recording what people watch and listen to on Plex/Jellyfin, importing history, live controls & alerts.
 import { HttpError, plexUser, type Fetch, type PlexServer, type JellyfinServer, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import { notifyHook } from './acquire.ts';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
+import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
-type Live = { session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number; credits?: number; last: PlexSession };
+type Live = { session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number; credits?: number; alertedTranscode?: boolean; last: PlexSession };
 
 const RECORD_EVERY_MS = 60_000;
+const concurrentAlertAt = new Map<string, number>();
+
+function streamSummary(s: PlexSession): string {
+  const st = s.stream;
+  const parts: string[] = [];
+  if (s.player?.title) parts.push(s.player.title);
+  if (st?.videoResolution || st?.videoCodec) {
+    const src = [st.videoResolution, st.videoCodec?.toUpperCase()].filter(Boolean).join(' ');
+    const dst = [st.transcodeResolution, st.transcodeVideoCodec?.toUpperCase()].filter(Boolean).join(' ');
+    parts.push(dst && st.videoDecision === 'transcode' ? `${src} → ${dst}${st.transcodeHw ? ' (HW)' : ''}` : src);
+  } else if (s.decision) {
+    parts.push(s.decision);
+  }
+  if (st?.location) parts.push(st.location.toUpperCase());
+  if (st?.bandwidth) parts.push(`${(st.bandwidth / 1000).toFixed(1)} Mbps`);
+  return parts.join(' · ');
+}
 
 /** The plex.tv ID of the server owner: Plex calls the owner account "1" on their own server. */
 async function ownerAccount(db: pg.Pool, f?: Fetch) {
@@ -81,8 +100,8 @@ export class ServerActivity {
       try {
         const n = (JSON.parse(text) as { NotificationContainer?: { type?: string; TimelineEntry?: { state?: number; type?: number }[] } }).NotificationContainer;
         if (n?.type === 'playing') this.poke();
-        // 5 = an item finished processing, 9 = deleted: read the changed libraries again.
-        if (n?.type === 'timeline' && n.TimelineEntry?.some((t) => (t.state === 5 || t.state === 9) && [1, 2, 4].includes(t.type ?? 0))) {
+        // 5 = an item finished processing, 9 = deleted: read the changed libraries again (movies, shows, episodes, music).
+        if (n?.type === 'timeline' && n.TimelineEntry?.some((t) => (t.state === 5 || t.state === 9) && [1, 2, 4, 8, 9, 10].includes(t.type ?? 0))) {
           void enqueue(this.db, 'media-sync-quick', {}, { dedupeKey: 'media-sync-quick', runAfter: new Date(Date.now() + 60_000) });
         }
       } catch { /* not JSON: ignore */ }
@@ -122,10 +141,17 @@ export class ServerActivity {
       const state = ['playing', 'paused', 'buffering'].includes(s.state ?? '') ? s.state! : 'playing';
       const pos = s.viewOffset ?? 0;
       if (!live) {
-        live = { session: `${s.sessionKey}:${s.ratingKey}:${now}`, ratingKey: s.ratingKey, state, pos, recordedAt: now, seenAt: now, credits: await creditsAt(s.ratingKey), last: s };
+        const isVideo = s.type === 'movie' || s.type === 'episode';
+        live = { session: `${s.sessionKey}:${s.ratingKey}:${now}`, ratingKey: s.ratingKey, state, pos, recordedAt: now, seenAt: now, credits: isVideo ? await creditsAt(s.ratingKey) : undefined, last: s };
         this.active.set(s.sessionKey, live);
-        await this.#record(s, live.session, state, pos, owner, now, live.credits);
+        const workId = await this.#record(s, live.session, state, pos, owner, now, live.credits);
+        await this.#onStart(s, workId, owner, now);
         continue;
+      }
+      if (!live.alertedTranscode && s.decision === 'transcode' && s.stream?.videoDecision === 'transcode') {
+        live.alertedTranscode = true;
+        const { rows: [mi] } = await this.db.query<{ work_id: string | null }>(`select work_id from media_item where server_id = $1 and key = $2`, [this.row.id, s.ratingKey]);
+        await this.#alertTranscode(s, mi?.work_id ?? undefined);
       }
       const expected = live.pos + (live.state === 'playing' ? now - live.seenAt : 0);
       if (state !== live.state || Math.abs(pos - expected) > 30_000 || now - live.recordedAt >= RECORD_EVERY_MS) {
@@ -143,15 +169,77 @@ export class ServerActivity {
     if (stopped) await refreshPlaysSoon(this.db);
   }
 
-  async #record(s: PlexSession, session: string, state: string, pos: number, owner: string | undefined, now: number, credits?: number) {
-    await this.db.query(
-      `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, season, episode,
-         work_id, unit_id, state, position_ms, duration_ms, decision, player, at, credits_ms)
-       select $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, mi.work_id, mi.unit_id, $12, $13, $14, $15, $16, to_timestamp($17::double precision / 1000), $18
-       from (select 1) one left join media_item mi on mi.server_id = $1 and mi.key = $3`,
-      [this.row.id, session, s.ratingKey, accountOf(s.user?.id, owner), s.user?.title ?? null, s.user?.thumb ?? null, s.type, s.title, s.showTitle ?? null,
-        s.season ?? null, s.episode ?? null, state, Math.round(pos), s.duration ?? null, s.decision, s.player, now, credits ?? null],
+  async #onStart(s: PlexSession, workId: string | undefined, owner: string | undefined, now: number) {
+    const label = s.showTitle && s.season !== undefined && s.episode !== undefined
+      ? `S${String(s.season).padStart(2, '0')}E${String(s.episode).padStart(2, '0')}`
+      : undefined;
+    const who = s.user?.title ?? 'Someone';
+    await notifyHook.send?.(this.db, {
+      type: 'playback.started',
+      workId,
+      title: s.showTitle && s.type === 'episode' ? s.showTitle : s.title,
+      episode: label,
+      user: who,
+      message: streamSummary(s),
+    }).catch(() => {});
+
+    if (s.decision === 'transcode' && s.stream?.videoDecision === 'transcode') {
+      const live = this.active.get(s.sessionKey);
+      if (live) live.alertedTranscode = true;
+      await this.#alertTranscode(s, workId);
+    }
+
+    // Concurrent stream alert per account (default limit: 2, throttled once per 15 min).
+    const limit = (await getSetting<number>(this.db, 'playback.concurrentLimit')) ?? 2;
+    const acct = accountOf(s.user?.id, owner);
+    if (limit > 0) {
+      const count = [...this.active.values()].filter((x) => accountOf(x.last.user?.id, owner) === acct).length;
+      const lastAlert = concurrentAlertAt.get(`${this.row.id}:${acct}`) ?? 0;
+      if (count > limit && now - lastAlert > 15 * 60_000) {
+        concurrentAlertAt.set(`${this.row.id}:${acct}`, now);
+        await notifyHook.send?.(this.db, {
+          type: 'playback.concurrent',
+          workId,
+          user: who,
+          message: `${count} active streams on ${this.row.name} (limit ${limit}).`,
+        }).catch(() => {});
+      }
+    }
+
+    // Auto-rescue from Leaving Soon when someone starts playing a queued title.
+    if (workId) {
+      const cfg = await getRetentionConfig(this.db).catch(() => undefined);
+      if (cfg?.rescueOnPlay) {
+        await rescueFromRetention(this.db, workId, { permanent: false, reason: `played by ${who}`, fetch: this.f }).catch(() => {});
+      }
+    }
+  }
+
+  async #alertTranscode(s: PlexSession, workId: string | undefined) {
+    const label = s.showTitle && s.season !== undefined && s.episode !== undefined
+      ? `S${String(s.season).padStart(2, '0')}E${String(s.episode).padStart(2, '0')}`
+      : undefined;
+    await notifyHook.send?.(this.db, {
+      type: 'playback.transcode',
+      workId,
+      title: s.showTitle && s.type === 'episode' ? s.showTitle : s.title,
+      episode: label,
+      user: s.user?.title ?? 'Someone',
+      message: streamSummary(s),
+    }).catch(() => {});
+  }
+
+  async #record(s: PlexSession, session: string, state: string, pos: number, owner: string | undefined, now: number, credits?: number): Promise<string | undefined> {
+    const { rows: [r] } = await this.db.query<{ work_id: string | null }>(
+      `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode,
+         work_id, unit_id, state, position_ms, duration_ms, decision, player, stream, at, credits_ms)
+       select $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, mi.work_id, mi.unit_id, $13, $14, $15, $16, $17, $18, to_timestamp($19::double precision / 1000), $20
+       from (select 1) one left join media_item mi on mi.server_id = $1 and mi.key = $3
+       returning work_id`,
+      [this.row.id, session, s.ratingKey, accountOf(s.user?.id, owner), s.user?.title ?? null, s.user?.thumb ?? null, s.type, s.title, s.showTitle ?? null, s.albumTitle ?? null,
+        s.season ?? null, s.episode ?? null, state, Math.round(pos), s.duration ?? null, s.decision, s.player, s.stream ?? {}, now, credits ?? null],
     );
+    return r?.work_id ?? undefined;
   }
 }
 
@@ -191,14 +279,14 @@ export async function importPlexHistory(db: pg.Pool, serverId: string, f?: Fetch
     if (!batch.length) return;
     const rows = batch.map((h) => ({
       session: `history:${h.historyKey}`, item: h.ratingKey, account: accountOf(h.accountId, owner), name: names.get(h.accountId)?.name ?? null, thumb: names.get(h.accountId)?.thumb ?? null,
-      type: h.type, title: h.title, show: h.showTitle ?? null, season: h.season ?? null, episode: h.episode ?? null, at: h.viewedAt,
+      type: h.type, title: h.title, show: h.showTitle ?? null, album: h.albumTitle ?? null, season: h.season ?? null, episode: h.episode ?? null, at: h.viewedAt,
     }));
     const r = await db.query(
-      `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, season, episode, work_id, unit_id,
+      `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode, work_id, unit_id,
          state, position_ms, duration_ms, source, at)
-       select $1, x.session, x.item, x.account, x.name, x.thumb, x.type, x.title, x.show, x.season, x.episode, mi.work_id, mi.unit_id,
+       select $1, x.session, x.item, x.account, x.name, x.thumb, x.type, x.title, x.show, x.album, x.season, x.episode, mi.work_id, mi.unit_id,
          'stopped', coalesce(mi.duration_ms, 0), mi.duration_ms, 'plex_history', to_timestamp(x.at)
-       from jsonb_to_recordset($2::jsonb) as x(session text, item text, account text, name text, thumb text, type text, title text, show text, season int, episode int, at bigint)
+       from jsonb_to_recordset($2::jsonb) as x(session text, item text, account text, name text, thumb text, type text, title text, show text, album text, season int, episode int, at bigint)
        left join media_item mi on mi.server_id = $1 and mi.key = x.item
        on conflict (server_id, session) where source = 'plex_history' do nothing`,
       [serverId, JSON.stringify(rows)],
@@ -209,7 +297,7 @@ export async function importPlexHistory(db: pg.Pool, serverId: string, f?: Fetch
   await withPlex(db, row, f, async (p) => {
     for await (const h of p.history()) {
       if (cutoff && h.viewedAt * 1000 >= cutoff.getTime()) break;
-      if (h.type !== 'movie' && h.type !== 'episode') continue;
+      if (h.type !== 'movie' && h.type !== 'episode' && h.type !== 'track') continue;
       batch.push(h);
       if (batch.length >= 500) await flush();
     }
@@ -218,6 +306,34 @@ export async function importPlexHistory(db: pg.Pool, serverId: string, f?: Fetch
   await refreshPlays(db);
   await logActivity(db, { kind: 'plays-imported', message: `Imported ${added} ${added === 1 ? 'play' : 'plays'} from ${row.name}’s history`, data: { serverId, added } });
   return added;
+}
+
+/** Sends a weekly "Recently added" summary to channels subscribed to `media.digest`. */
+export async function sendWeeklyDigest(db: pg.Pool, opts: { force?: boolean } = {}) {
+  if (!opts.force) {
+    const last = (await getSetting<number>(db, 'digest.lastSent')) ?? 0;
+    if (Date.now() - last < 6.5 * 86_400_000) return 0;
+  }
+  const { rows } = await db.query<{ kind: string; title: string; year: number | null; files: number }>(
+    `select w.kind, w.title, w.year, count(f.id)::int as files
+     from file f join work w on w.id = f.work_id
+     where f.imported_at > now() - interval '7 days'
+     group by w.id, w.kind, w.title, w.year order by max(f.imported_at) desc limit 30`,
+  );
+  if (!rows.length) return 0;
+  const movies = rows.filter((r) => r.kind === 'movie');
+  const shows = rows.filter((r) => r.kind === 'series');
+  const albums = rows.filter((r) => r.kind === 'album');
+  const counts = [
+    movies.length && `${movies.length} ${movies.length === 1 ? 'movie' : 'movies'}`,
+    shows.length && `${shows.length} ${shows.length === 1 ? 'show' : 'shows'}`,
+    albums.length && `${albums.length} ${albums.length === 1 ? 'album' : 'albums'}`,
+  ].filter(Boolean).join(', ');
+  const list = rows.slice(0, 10).map((r) => `• ${r.title}${r.year ? ` (${r.year})` : ''}${r.kind === 'series' && r.files > 1 ? ` (${r.files} episodes)` : ''}`).join('\n');
+  const more = rows.length > 10 ? `\n…and ${rows.length - 10} more.` : '';
+  await notifyHook.send?.(db, { type: 'media.digest', title: 'Recently added this week', message: `New this week: ${counts}.\n${list}${more}` });
+  await setSetting(db, 'digest.lastSent', Date.now());
+  return rows.length;
 }
 
 /**
@@ -229,24 +345,24 @@ export const visibleTo = (n: number) =>
 const viewer = (req: FastifyRequest) => (can(req.user, 'admin') ? null : req.user!.id);
 
 export const HISTORY_COLS = `h.server_id as "serverId", h.id, h.account, h.account_name as "accountName", h.account_thumb as "accountThumb",
-  u.id as "userId", u.username, u.avatar, h.media_type as "mediaType", h.title, h.show_title as "showTitle", h.season, h.episode,
+  u.id as "userId", u.username, u.avatar, h.media_type as "mediaType", h.title, h.show_title as "showTitle", h.album_title as "albumTitle", h.season, h.episode,
   h.work_id as "workId", h.unit_id as "unitId", h.started_at as "startedAt", h.stopped_at as "stoppedAt", h.watched_ms::float8 as "watchedMs",
-  h.position_ms as "positionMs", h.duration_ms as "durationMs", h.complete, h.decision, h.player, h.source, h.sessions`;
+  h.position_ms as "positionMs", h.duration_ms as "durationMs", h.complete, h.decision, h.player, h.stream, h.source, h.sessions`;
 
 export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
-  /** Plays, newest first. Filters: a title, a person (MUSE user or Plex account), before a time (paging). */
-  app.get<{ Querystring: { workId?: string; userId?: string; account?: string; before?: string; limit?: number } }>('/api/history', {
+  /** Plays, newest first. Filters: a title, a person (MUSE user or Plex account), media type, before a time (paging). */
+  app.get<{ Querystring: { workId?: string; userId?: string; account?: string; type?: string; before?: string; limit?: number } }>('/api/history', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: {
-      workId: { type: 'string', format: 'uuid' }, userId: { type: 'string', format: 'uuid' }, account: { type: 'string' }, before: { type: 'string', format: 'date-time' }, limit: { type: 'integer', minimum: 1, maximum: 200 },
+      workId: { type: 'string', format: 'uuid' }, userId: { type: 'string', format: 'uuid' }, account: { type: 'string' }, type: { enum: ['movie', 'episode', 'track'] }, before: { type: 'string', format: 'date-time' }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },
   }, async (req) => {
     const q = req.query;
     return (await db.query(
       `select ${HISTORY_COLS} from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
        where ${visibleTo(1)} and ($2::uuid is null or h.work_id = $2) and ($3::uuid is null or u.id = $3) and ($4::text is null or h.account = $4)
-         and ($5::timestamptz is null or h.started_at < $5)
-       order by h.started_at desc limit $6`,
-      [viewer(req), q.workId ?? null, q.userId ?? null, q.account ?? null, q.before ?? null, q.limit ?? 50],
+         and ($5::text is null or h.media_type = $5) and ($6::timestamptz is null or h.started_at < $6)
+       order by h.started_at desc limit $7`,
+      [viewer(req), q.workId ?? null, q.userId ?? null, q.account ?? null, q.type ?? null, q.before ?? null, q.limit ?? 50],
     )).rows;
   });
 
@@ -270,13 +386,18 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     [viewer(req), req.params.id],
   )).rows);
 
-  /** Streams playing now (seen in the last two minutes and not stopped). */
+  /** Streams playing now (seen in the last two minutes and not stopped), with full stream diagnostics and terminate info. */
   app.get('/api/now-playing', async (req) => (await db.query(
-    `select h.session as id, h.server_id as "serverId", (select kind from media_server where id = h.server_id) as "serverKind", h.account, coalesce(u.username, h.account_name) as name, coalesce(u.avatar, h.account_thumb) as avatar, h.media_type as "mediaType",
-       h.title, h.show_title as "showTitle", h.season, h.episode, h.work_id as "workId", h.state, h.position_ms as "positionMs", h.duration_ms as "durationMs",
-       h.decision, h.player, h.at
+    `select h.session as id, h.server_id as "serverId", ms.name as "serverName", ms.kind as "serverKind",
+       h.stream->>'sessionId' as "sessionId", h.account, coalesce(u.username, h.account_name) as name, coalesce(u.avatar, h.account_thumb) as avatar,
+       h.media_type as "mediaType", h.title, h.show_title as "showTitle", h.album_title as "albumTitle", h.season, h.episode,
+       h.work_id as "workId", w.kind as "workKind", coalesce(w.metadata->'versions', '[]') as versions,
+       h.state, h.position_ms as "positionMs", h.duration_ms as "durationMs",
+       h.decision, h.player, h.stream, h.at
      from (select distinct on (server_id, session) * from play_event where source = 'live' and at > now() - interval '2 minutes' order by server_id, session, at desc, id desc) h
+     join media_server ms on ms.id = h.server_id
      left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+     left join work w on w.id = h.work_id
      where h.state <> 'stopped' and ${visibleTo(1)} order by h.at desc`,
     [viewer(req)],
   )).rows);
@@ -306,6 +427,34 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     }
     pokeActivity(); // so Playing now catches up straight away
     return { stopped: true };
+  });
+
+  /** Stops an active Plex stream directly by Plex sessionId with a message shown on the viewer's player (admin only). */
+  app.post<{ Params: { id: string }; Body: { sessionId: string; reason?: string } }>('/api/media-servers/:id/sessions/terminate', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', required: ['sessionId'], additionalProperties: false, properties: { sessionId: { type: 'string', minLength: 1 }, reason: { type: 'string', maxLength: 300 } } },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can stop streams' });
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.id]);
+    if (!row) return reply.code(404).send({ error: 'Media server not found' });
+    if (row.kind !== 'plex') return reply.code(400).send({ error: 'Stopping streams with a message is currently supported for Plex servers' });
+    const reason = req.body.reason?.trim() || 'Playback stopped by server admin.';
+    await withPlex(db, row, f, (p) => p.terminate(req.body.sessionId, reason));
+    await logActivity(db, { kind: 'session-terminated', message: `Stopped a stream on ${row.name}: “${reason}”`, data: { serverId: row.id } });
+    pokeActivity();
+    return { ok: true };
+  });
+
+  app.get('/api/settings/playback', async () => ({
+    concurrentLimit: (await getSetting<number>(db, 'playback.concurrentLimit')) ?? 2,
+  }));
+  app.put<{ Body: { concurrentLimit: number } }>('/api/settings/playback', {
+    schema: { body: { type: 'object', required: ['concurrentLimit'], additionalProperties: false, properties: { concurrentLimit: { type: 'integer', minimum: 0, maximum: 20 } } } },
+  }, async (req) => {
+    await setSetting(db, 'playback.concurrentLimit', req.body.concurrentLimit);
+    return { ok: true };
   });
 
   /**

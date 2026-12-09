@@ -171,7 +171,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Requests, issues, notifications (`routes-people.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, is4k?, note? }`. |
+| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, is4k?, note? }`. Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
 | POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). |
 | DELETE | `/api/requests/:id` | Withdraw or remove a request. |
 | GET, POST | `/api/issues` | `?status`; report `{ workId, unitId?, kind: video/audio/subtitles/wrong/other, message }`. |
@@ -193,12 +193,13 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
 | GET, POST | `/api/media-servers` | List, each with `unmatched: { movie, show }` (its titles not in the library yet); add `{ kind: plex/jellyfin/emby, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
 | GET | `/api/media-servers/:id/folders` | `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
-| GET | `/api/media-servers/:id/unmatched` | `?ignored=1` for ignored ones. Movies and shows on the server that aren't matched to the library (up to 500). |
-| POST | `/api/media-servers/:id/items/:key` | `{ workId }` matches a server title to a library title by hand (a show's episodes follow by season and episode number); `{ ignore: true }` hides it; `{}` undoes either. Survives syncs. |
+| GET | `/api/media-servers/:id/unmatched` | `?ignored=1` for ignored ones. Movies, shows, artists and albums on the server that aren't matched to the library (up to 500). |
+| POST | `/api/media-servers/:id/items/:key` | `{ workId }` matches a server title to a library title by hand (a show's episodes and an album's tracks follow); `{ ignore: true }` hides it; `{}` undoes either. Survives syncs. |
 | PUT | `/api/media-servers/:id/folders` | `[{ from, to }]`: folder mappings, MUSE path → server path. Scans of new files use them. |
 | DELETE | `/api/media-servers/:id` | Remove. |
-| POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows and Plex episodes) and what's been watched. `importMissing` also adds the titles not in the library yet, as not wanted (nothing downloads for them); it's queued separately, so a plain sync already waiting doesn't swallow it. |
-| POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
+| POST | `/api/media-servers/sync` | `{ importMissing? }`: read everything on the servers (movies, shows, episodes, and Plex music artists/albums/tracks), confirm available requests, and update watched state. `importMissing` also adds missing movies/shows as not wanted. |
+| POST | `/api/media-servers/:id/import-history` | Plex: bring in Plex's own play history (movies, episodes and tracks) from before MUSE started recording (queued, 202). Runs once per view; safe to repeat. |
+| POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex stream directly by Plex `sessionId` and display `reason` on the player. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
 
 ### Play history (`plays.ts`)
@@ -206,14 +207,15 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/history` | Plays, newest first. `?workId`, `?userId`, `?account` (Plex account ID), `?before` (ISO time, for paging), `?limit` (1–200, default 50). Each: who, what, `startedAt`, `stoppedAt`, `watchedMs`, `positionMs`, `durationMs`, `complete` (90% watched), `decision` (direct play/direct stream/transcode), `player`, `source` (`live` or `plex_history`), `sessions` (streams merged into the play). |
+| GET | `/api/history` | Plays, newest first. `?workId`, `?userId`, `?account` (Plex account ID), `?type` (`movie`/`episode`/`track`), `?before` (ISO time, for paging), `?limit` (1–200, default 50). Each: who, what (including `albumTitle` for tracks), `startedAt`, `stoppedAt`, `watchedMs`, `positionMs`, `durationMs`, `complete`, `decision`, `player`, `stream`, `source` (`live`, `plex_history` or `tautulli`), `sessions`. |
 | GET | `/api/works/:id/watchers` | Everyone who watched a title: `account, name, avatar, userId, plays, finished, watchedMs, lastAt`. |
 | GET | `/api/works/:id/episode-watchers` | Who watched which episode (same privacy as history): `unitId, account, userId, name, avatar, finished, lastAt`. |
 | PUT | `/api/works/:id/watched` | Any signed-in person, for themselves. `{ watched, season?, unitId? }`: mark a movie, one season (`season`) or one episode (`unitId`), or the whole show, watched or not, in MUSE and on Plex. Watched adds a finished play with no watch time (marking again changes nothing); unwatched removes only those marks, never real viewing history. Answers `{ marked, onPlex, note? }`; `note` says why Plex wasn't changed (no Plex sign-in yet, server not shared with them, Plex refused), or, after unwatched, that MUSE still counts it watched because they really watched it. What people mark on Plex comes back in every 30 minutes (see INTEGRATIONS.md). 400 without a linked Plex account; 404 when none of it is on a Plex server. |
 | GET, PUT | `/api/works/:id/rating` | Your own rating of a film or show, `{ rating }`: 1–10 like Plex (5 stars, halves allowed), `null` for none. PUT sets or clears it in MUSE and on each Plex server that has it, as you; answers `{ rating, onPlex, note? }` (`note`: no Plex sign-in yet, or Plex refused). What you rate on Plex comes in every 30 minutes if you turned that on (below). Any signed-in person. |
 | GET, PUT | `/api/me/plex-ratings` | `{ in }`: whether your ratings on Plex come into MUSE. Off by default, because tools like Kometa fill Plex's rating with IMDb or critic scores in bulk. Only whole numbers (what stars give) come in; turning it on reads Plex straight away. |
-| GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): `id`, `serverId`, `serverKind`, who, what, state, position, player, decision. |
+| GET | `/api/now-playing` | What's streaming now (seen in the last 2 minutes): `id`, `serverId`, `serverName`, `serverKind`, `sessionId`, who, what (`albumTitle` for tracks), `workKind`, `versions`, state, position, player, decision, `stream` (bandwidth, LAN/WAN, codecs, resolution, HW transcode, subtitle burn-in). |
 | POST | `/api/now-playing/:serverId/stop` | Admin. `{ session, reason? }` (`session` is the `id` above): end a Plex stream; the player shows `reason` (a default when blank). 404 for a stream that has already ended or a server that isn't Plex; 502 when Plex refuses (stopping streams needs Plex Pass on the server). |
+| GET, PUT | `/api/settings/playback` | `{ concurrentLimit }`: per-person active stream threshold that triggers `playback.concurrent` alerts (default `2`; `0` disables). |
 | GET | `/api/me/continue` | Continue watching, for you (Home's shelf): one row per title from the last 60 days, newest first, at most 20. `kind` is `resume` (stopped more than a minute in and not finished: `positionMs`, `durationMs`) or `next` (the first episode after your last finished one that's in the library or on a media server and you haven't finished). Also `workId, unitId, season, episode, episodeTitle, at`. |
 | GET, PUT | `/api/me/sharing` | `{ share }`: whether other people can see what you watch. GET also gives `plex` (whether Plex is linked) and `account` (your Plex account ID, for your own stats). |
 
@@ -224,22 +226,26 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 
-### Moving from Sonarr, Radarr, Lidarr and Seerr (`routes-import.ts`)
+### Moving from Sonarr, Radarr, Lidarr, Seerr and Tautulli (`routes-import.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/api/import/preview` | `{ app: sonarr/radarr/lidarr/seerr, url+apiKey \| configDir \| databaseUrl }`: dry run, changes nothing. |
+| POST | `/api/import/preview` | `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId? }`: dry run, changes nothing. |
+| POST | `/api/import/tautulli/upload` | `?serverId`: upload a raw `tautulli.db` (`application/octet-stream`) for dry-run preview. |
 | POST | `/api/import/:id/secrets` | `{ indexers?, downloadClients? }`: fill secrets the API hid. |
-| POST | `/api/import/:id/apply` | `{ keepSyncing? }`: do the import. |
+| POST | `/api/import/:id/apply` | `{ keepSyncing?, userMap? }`: do the import (`userMap` maps Tautulli user IDs to Plex account IDs). |
 | GET | `/api/import/sync` | Apps MUSE keeps syncing from. |
 | DELETE | `/api/import/sync/:id` | Stop syncing one. |
 
-### Settings and backups
+### Settings, retention and backups
 | Method | Path | What it does |
 |---|---|---|
 | GET, PUT | `/api/settings/media` | `{ naming?, hardlinkOnly?, shareRuleTags? }`. |
 | GET, PUT | `/api/settings/config/:section` | One config section (see `config.ts` for sections and defaults). |
 | GET, PUT | `/api/settings/metadata-keys` | `{ tmdb?, tvdb?, omdb? }`: your own provider keys. GET only says which are set, never the values. |
-| GET, PUT | `/api/settings/retention` | `{ keepDaysAfterWatched }`. |
+| GET, PUT | `/api/settings/retention` | `{ keepDaysAfterWatched, graceDays, collectionName, pinToHome, rescueOnPlay, autoRecycle }`. |
+| GET | `/api/retention/queue` | Current retention config plus queued (`Leaving Soon`) and `kept` titles with reclaimable bytes and days left. |
+| POST | `/api/retention/:workId/keep`, `/unkeep`, `/recycle` | Protect a title from clean-up, allow clean-up again, or recycle immediately and sync Plex collections. |
+| POST | `/api/retention/sync` | Run the retention pass and sync the `Leaving Soon` Plex collection now. |
 | GET, PUT | `/api/settings/backup` | `{ dir, keep }`. |
 | GET | `/api/backup` | Download a backup now. |
 | POST | `/api/backup/restore` | Restore from an uploaded backup. |
