@@ -138,14 +138,27 @@ export async function plexFriends(token: string, o: TokenOpts = {}): Promise<Ple
 }
 
 /** Members of the owner's Plex Home, including managed users (who have no email or password of their own). The endpoint only speaks XML. */
-export async function plexHomeUsers(token: string, o: TokenOpts = {}): Promise<(PlexAccount & { managed: boolean })[]> {
+export async function plexHomeUsers(token: string, o: TokenOpts = {}): Promise<PlexHomeUser[]> {
   const url = `${PLEX_TV}/api/home/users`;
   const res = await (o.fetch ?? fetch)(url, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
   if (!res.ok) throw new HttpError(res.status, url, await res.text());
   return [...(await res.text()).matchAll(/<User\b([^>]*)>/g)].map(([, attrs]) => {
     const a = xmlAttrs(attrs!);
-    return { ...toAccount({ ...a, id: Number(a.id) }), managed: a.restricted === '1' || !a.email };
+    return {
+      ...toAccount({ ...a, id: Number(a.id) }), managed: a.restricted === '1' || !a.email,
+      admin: a.admin === '1', pin: a.protected === '1', restrictionProfile: a.restrictionProfile || undefined,
+    };
   });
+}
+export type PlexHomeUser = PlexAccount & { managed: boolean; admin: boolean; pin: boolean; restrictionProfile?: string };
+
+/** Switch to another profile in the token's Plex Home (with its PIN if it has one): that profile's own token. plex.tv checks the PIN (401 when wrong). */
+export async function plexHomeSwitch(token: string, userId: number, pin?: string, o: TokenOpts = {}): Promise<string> {
+  const xml = await plexTvXml(token, `/api/home/users/${userId}/switch${pin ? `?${new URLSearchParams({ pin })}` : ''}`, o, 'POST');
+  const a = xmlAttrs(/<user\b([^>]*)>/i.exec(xml)?.[1] ?? '');
+  const t = a.authenticationToken || a.authToken;
+  if (!t) throw new Error('Plex gave no token for that profile');
+  return t;
 }
 
 // ponytail: attribute regexes, not an XML parser; plex.tv's old /api endpoints answer in flat, predictable XML.

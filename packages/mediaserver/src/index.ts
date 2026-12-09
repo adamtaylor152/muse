@@ -6,6 +6,8 @@ export {
   plexUser,
   plexFriends,
   plexHomeUsers,
+  plexHomeSwitch,
+  type PlexHomeUser,
   plexPing,
   plexDeviceKey,
   plexRegisterJwk,
