@@ -72,6 +72,8 @@ test('scores, crew, trailer, streaming services and links', () => {
   assert.deepEqual(crew({ created_by: [{ id: 66633, name: 'Vince Gilligan' }] }, 'tv')[0]!.people[0]!.name, 'Vince Gilligan');
   assert.equal(trailer(movie), 'https://www.youtube-nocookie.com/embed/real?autoplay=1&rel=0', 'official trailer beats a fan upload and a teaser');
   assert.deepEqual(whereToWatch(movie, 'CA')!.services.map((p) => p.provider_name), ['Netflix', 'Pluto TV'], 'ad tiers and repeats folded');
+  assert.equal(whereToWatch(movie, 'CA')!.link, 'https://www.themoviedb.org/movie/550/watch?locale=CA');
+  assert.equal(whereToWatch({ 'watch/providers': { results: { CA: { link: 'javascript:alert(1)', rent: [{ provider_id: 2, provider_name: 'Apple TV', logo_path: null }] } } } }, 'CA')!.link, undefined, 'only https links are followed');
   assert.equal(whereToWatch(movie, 'GB'), undefined);
   assert.deepEqual(links(movie, 'movie', '550').map((l) => l.label), ['TMDB', 'IMDb', 'Trakt', 'Letterboxd']);
 });

@@ -12,7 +12,7 @@ import { Watchers, WatchHistory } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
-import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About } from './title-facts.ts';
+import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Provider } from './title-facts.ts';
 
 
 const typeLabel = (i: Item) => (i.type === 'tv' ? 'TV show' : i.type === 'movie' ? 'Movie' : i.kind === 'artist' ? 'Artist' : 'Album');
@@ -458,13 +458,20 @@ export function Title() {
 
   // Reference facts sit in About at the foot of the page. Where to watch leads only while there is nothing here to play.
   const info = about && showAbout ? about : undefined;
+  const logo = (p: Provider) => p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />;
+  // The first service that includes the title, offered next to the other actions while no media server here can play it.
+  const stream = !play?.length && info?.watch?.link ? info.watch.services[0] : undefined;
   const watch = (H: 'h2' | 'h3') => info?.watch && (
     <section className="watch" aria-label="Where to watch">
       <H>Where to watch</H>
       {info.watch.services.length > 0 && (
         <ul className="providers">
           {info.watch.services.map((p) => (
-            <li key={p.provider_id}>{p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />}<span>{p.provider_name}</span></li>
+            <li key={p.provider_id}>
+              {info.watch!.link
+                ? <a href={info.watch!.link} target="_blank" rel="noreferrer" title={`Watch on ${p.provider_name}`}>{logo(p)}<span>{p.provider_name}</span></a>
+                : <>{logo(p)}<span>{p.provider_name}</span></>}
+            </li>
           ))}
         </ul>
       )}
@@ -496,6 +503,7 @@ export function Title() {
           ))}
           <div className="hero-actions">
             {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
+            {stream && <a className="pill pill-white pill-lg" href={info!.watch!.link} target="_blank" rel="noreferrer"><Icon.play /> Watch on {stream.provider_name}</a>}
             {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
             {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}
             <WatchlistButton item={item} />
