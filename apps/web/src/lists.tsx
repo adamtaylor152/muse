@@ -3,7 +3,7 @@
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useState, type CSSProperties, type FormEvent } from 'react';
 import { ago, api, useApi } from './api.ts';
-import { useMe } from './auth.tsx';
+import { canDo, useMe } from './auth.tsx';
 import { fromTmdb, hue, tmdbImg, type Item, type TmdbResult } from './data.ts';
 import { statusOf, toast, useLibrary } from './library.ts';
 import { PosterCard, Shelf } from './ui.tsx';
@@ -11,7 +11,7 @@ import { PosterCard, Shelf } from './ui.tsx';
 type ListTitle = TmdbResult & { media_type: 'movie' | 'tv'; rank: number };
 export type ListSummary = { id: string; source: 'muse' | 'trakt' | 'tmdb'; title: string; description: string; url?: string | null; owner?: string | null; count?: number; items?: ListTitle[] };
 type Mode = 'shelf' | 'watchlist' | 'add';
-type Options = { types?: ('movie' | 'tv')[]; minRating?: number; yearFrom?: number; yearTo?: number; perSync?: number; onLeave?: 'keep' | 'unmonitor' };
+type Options = { types?: ('movie' | 'tv')[]; minRating?: number; yearFrom?: number; yearTo?: number; perSync?: number; onLeave?: 'keep' | 'unmonitor'; plexCollection?: boolean };
 export type Subscription = { id: string; listId: string; title: string; mode: Mode; options: Options; syncedAt: string | null; acted: number; result: Record<string, number | string> | null; items?: ListTitle[] };
 type Preview = { total: number; matching: number; owned: number; excluded: number; onWatchlist: number; toAct: number; firstSync: number; perSync: number; sample: ListTitle[] };
 export const MODES: Record<Mode, string> = { shelf: 'Show it on Home', watchlist: 'Put new titles on my watchlist', add: 'Add new titles to the library' };
@@ -163,9 +163,10 @@ function Subscribe({ list }: { list: FullList }) {
   if (!open) {
     return (
       <div className="toolbar subscribe-bar">
-        {sub ? <span className="muted">Subscribed: {MODES[sub.mode].toLowerCase()}{sub.syncedAt ? `, checked ${ago(sub.syncedAt)}` : ''}{sub.mode !== 'shelf' ? `, ${sub.acted} titles so far` : ''}.</span> : null}
+        {sub ? <span className="muted">Subscribed: {MODES[sub.mode].toLowerCase()}{sub.options.plexCollection ? ', kept as a Plex collection' : ''}{sub.syncedAt ? `, checked ${ago(sub.syncedAt)}` : ''}{sub.mode !== 'shelf' ? `, ${sub.acted} titles so far` : ''}.</span> : null}
+        {sub?.result?.plex && <span className="warn">Plex: {sub.result.plex}</span>}
         <button className="pill pill-glass" onClick={start}>{sub ? 'Change subscription' : 'Subscribe'}</button>
-        {sub && sub.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${sub.id}/sync`, { method: 'POST' }), 'Checked the list')}>Check now</button>}
+        {sub && (sub.mode !== 'shelf' || sub.options.plexCollection) && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${sub.id}/sync`, { method: 'POST' }), 'Checked the list')}>Check now</button>}
         {sub && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${sub.id}`, { method: 'DELETE' }), 'Unsubscribed')}>Unsubscribe</button>}
       </div>
     );
@@ -176,6 +177,9 @@ function Subscribe({ list }: { list: FullList }) {
       <fieldset className="subscribe-modes">
         <legend>What to do with it</legend>
         {(Object.keys(MODES) as Mode[]).map((m) => <label key={m} className="switch"><input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} /> <span>{MODES[m]}</span></label>)}
+        {canDo(me, 'admin') && (
+          <label className="switch"><input type="checkbox" checked={!!o.plexCollection} onChange={(e) => setO({ ...o, plexCollection: e.target.checked || undefined })} /> <span>Also keep it as a collection on Plex, on everyone’s Home</span></label>
+        )}
         {mode === 'add' && <small className="muted">Titles you can’t add yourself are asked for, with your usual approval and limits. Anything removed from the library after a list added it is never added again by a list.</small>}
       </fieldset>
       <div className="subscribe-filters">

@@ -191,6 +191,7 @@ const json = (res: ServerResponse, v: unknown) => res.writeHead(200, { 'content-
 // Sharing changes last until the stand-in restarts.
 const PLEX_STARTED = Date.now() - 40 * 60_000;
 let plexStoppedAt = 0;
+const plexCollections = new Map<string, string[]>();
 const FRIENDS = [[9002, 'sam'], [9003, 'jordan'], [9004, 'riley'], [9005, 'alex']] as const;
 const PLEX_LIBS = [['101', '1', 'Movies', 'movie'], ['102', '2', 'TV Shows', 'show'], ['103', '3', 'Kids', 'movie']] as const;
 let plexShares = [{ id: '1', userID: 9002, ids: ['101', '102'] }, { id: '2', userID: 9003, ids: ['101', '102', '103'] }, { id: '3', userID: 9004, ids: ['102'] }] as { id: string; userID: number; email?: string; ids: string[] }[];
@@ -257,6 +258,14 @@ createServer(async (req, res) => {
         Session: { id: 'preview-stream' }, User: { id: '9002', title: 'sam' }, Player: { state: 'playing', title: 'Living Room', product: 'Plex for Apple TV', platform: 'tvOS', local: true } }] : [] } });
     }
     if (url.pathname === '/plex/status/sessions/terminate') { plexStoppedAt = Date.now(); return res.writeHead(200).end(); }
+    // Collections (lists kept on Plex): made, listed, added to; everything else about them just says yes.
+    if (url.pathname === '/plex/library/collections' && req.method === 'POST') {
+      const key = `coll${plexCollections.size + 1}`;
+      plexCollections.set(key, url.searchParams.get('uri')!.split('/library/metadata/')[1]!.split(','));
+      return json(res, { MediaContainer: { Metadata: [{ ratingKey: key }] } });
+    }
+    const coll = url.pathname.match(/^\/plex\/library\/collections\/(\w+)\/children$/);
+    if (coll) return plexCollections.has(coll[1]!) ? json(res, { MediaContainer: { Metadata: plexCollections.get(coll[1]!)!.map((ratingKey) => ({ ratingKey })) } }) : res.writeHead(404).end();
     if (url.pathname.startsWith('/plex/')) return json(res, { MediaContainer: url.pathname === '/plex/identity' ? { machineIdentifier: 'preview', version: '1.0' } : { size: 0 } });
     if (url.pathname.startsWith('/plextv/')) return plexTv(url.pathname.slice('/plextv'.length), req.method ?? 'GET', Buffer.concat(chunks).toString(), res);
     if (url.pathname.startsWith('/qbt/api/v2/')) return await qbt(url.pathname.slice('/qbt/api/v2/'.length), req, Buffer.concat(chunks), res);
