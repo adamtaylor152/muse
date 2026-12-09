@@ -1,15 +1,18 @@
 // What's missing and what could be better (the Wanted page), bulk searches you can watch and stop, the blocklist,
 // folder names between MUSE and download clients, and importing files from any folder.
+import { access } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { parse } from '@muse/parser';
 import { preset, upgradesWanted, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { availableFrom, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
+import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { proposeImports, type ImportItem } from './folder-import.ts';
 import { enqueue, getSetting, resolve, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
+import { getSubtitlePolicy, openSubtitlesKey, subtitlePathFor } from './subtitles.ts';
 
 export type WantedRow = {
   workId: string; title: string; year: number | null; kind: string; posterPath: string | null;
@@ -141,6 +144,63 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const rows = filtered(await listFor(db, tab), req.query.type, req.query.q);
     const offset = req.query.offset ?? 0;
     return { total: rows.length, items: rows.reduce((n, r) => n + r.count, 0), rows: await enrich(db, tab, rows.slice(offset, offset + (req.query.limit ?? 50))) };
+  });
+
+  /** Admin: Quality & Media Audit dashboard — below-target titles, 4K files missing clean SRT sidecars, duplicate files, and unidentified works. */
+  app.get('/api/audit', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view the library audit' });
+    const [upgrades, uhdFiles, dupRows, unidRows, subPolicy, subKey] = await Promise.all([
+      listFor(db, 'upgrades'),
+      db.query<{ fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: string }>(
+        `select f.id as "fileId", w.id as "workId", w.title, w.year, w.kind, f.path, f.size
+         from file f join work w on w.id = f.work_id
+         where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
+           and f.facts->>'resolution' = '2160p'
+         order by f.imported_at desc limit 100`),
+      db.query<{ workId: string; title: string; year: number | null; kind: string; files: number; reclaimableBytes: number }>(
+        `with g as (
+           select f.work_id, case when w.kind = 'movie' then 'm' else coalesce(f.unit_ids[1]::text, f.id::text) end as grp,
+                  count(*)::int as n, (sum(f.size) - max(f.size))::float8 as reclaim
+           from file f join work w on w.id = f.work_id
+           where w.added_at is not null and w.status = 'active' and ${MAIN_COPY}
+           group by 1, 2 having count(*) > 1
+         )
+         select w.id as "workId", w.title, w.year, w.kind, sum(g.n)::int as files, sum(g.reclaim)::float8 as "reclaimableBytes"
+         from g join work w on w.id = g.work_id
+         group by w.id, w.title, w.year, w.kind order by "reclaimableBytes" desc limit 50`),
+      db.query<{ workId: string; title: string; year: number | null; kind: string; path: string | null }>(
+        `select w.id as "workId", w.title, w.year, w.kind, w.path
+         from work w where w.added_at is not null and w.status = 'active'
+           and not exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current' and e.provider in ('tmdb', 'tvdb', 'musicbrainz'))
+         order by w.title limit 50`),
+      getSubtitlePolicy(db),
+      openSubtitlesKey(db),
+    ]);
+
+    const primaryLang = subPolicy.languages[0] ?? 'en';
+    const missingSrt: { fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: number }[] = [];
+    for (const f of uhdFiles.rows) {
+      const srtPath = subtitlePathFor(f.path, primaryLang);
+      const hasSrt = await access(srtPath).then(() => true, () => false);
+      if (!hasSrt) missingSrt.push({ ...f, size: Number(f.size) });
+    }
+
+    const totalReclaimableBytes = dupRows.rows.reduce((n, r) => n + Number(r.reclaimableBytes || 0), 0);
+    return {
+      summary: {
+        belowTarget: upgrades.length,
+        missingSrt4k: missingSrt.length,
+        duplicates: dupRows.rows.length,
+        unidentified: unidRows.rows.length,
+        totalReclaimableBytes,
+        subtitlesConfigured: Boolean(subKey),
+        primarySubtitleLanguage: primaryLang,
+      },
+      belowTarget: upgrades.slice(0, 30),
+      missingSrt4k: missingSrt.slice(0, 30),
+      duplicates: dupRows.rows,
+      unidentified: unidRows.rows,
+    };
   });
 
   // ---------- Bulk search ----------

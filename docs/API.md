@@ -109,6 +109,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
 | GET, PATCH | `/api/works/:id` | One library title with its files, seasons and history. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
+| POST | `/api/works/bulk` | Admin. `{ workIds, action: monitor \| unmonitor \| set-target \| set-root \| search \| keep \| add-collection, targetId?, rootFolderId?, collectionId? }`: bulk operations across up to 500 library works. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
@@ -154,6 +155,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/queue/:id/import` | Import a finished download now. |
 | GET, POST | `/api/works/:id/rename` | Preview / apply renames to the naming format. |
 | GET | `/api/wanted` | `?tab=missing\|upgrades&type&q&limit&offset`. |
+| GET | `/api/audit` | Admin. Unified Quality & Media Audit (`belowTarget`, `missingSrt4k`, `duplicates`, `unidentified`, and `summary`). |
 | POST | `/api/search/missing` | Search for everything missing. |
 | GET, POST, DELETE | `/api/search/bulk` | Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
 | GET | `/api/blocklist` | `?limit&offset&q`. |
@@ -166,8 +168,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Calendar
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/calendar` | `?from&to` (`YYYY-MM-DD`, default a week back to 30 days ahead): episodes and film releases in the range, each with `monitored`, `hasFile`, `downloadedAt` (when its newest file was imported) and `downloading` (a grab is in the queue). |
-| GET | `/api/calendar.ics` | `?type&monitored&key`: iCalendar feed. |
+| GET | `/api/calendar` | `?from&to&mine=true` (`YYYY-MM-DD`, default a week back to 30 days ahead): episodes and film releases in the range, each with `monitored`, `hasFile`, `downloadedAt` and `downloading`. `mine=true` scopes to the user's watchlist & watched shows. |
+| GET | `/api/calendar.ics` | `?type&monitored&mine&key`: iCalendar feed (`mine=true` scopes to the user's watchlist & watched shows). |
+| GET | `/api/release-radar` | `?daysAhead=120&daysBehind=14&mine=true`: upcoming & newly dropped movies from the library and watchlist with parsed TMDB `theatrical`, `digital`, and `physical` dates. |
 
 ### Requests, issues, notifications (`routes-people.ts`)
 | Method | Path | What it does |
@@ -242,6 +245,10 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/stats` | `?from&to` (ISO times, default the last 30 days), `?account` (one person), `?tz` (IANA time zone for days and hours, default UTC). Plays follow the same privacy as history. Returns `totals` and `previous` (the same length of time before), `daily`, `heatmap` (weekday × hour), `calendar` (the last year) and `streaks`, `titles` (top 12 with posters and watcher faces), `people`, `players`, `decisions`, `peak` (most streams at once), `binge`, `library` (by kind, by resolution, growth from snapshots and file dates), `firstWatch` (median time from download to first watch), `unwatchedRequests` (your own unless admin), `flow` (requests made in the range: asked, approved, downloaded, watched by whoever asked), `taste` (pairs of people by titles in common over titles either watched), and `profile` (with `?account`: name, avatar, all-time plays and hours, first and last play). For non-admins, when fewer than 3 people are visible, `people` and `taste` are empty, titles have no watcher faces, and `hidden` is true. Admins also get `disk` (space by when last watched) and `cleanup` (biggest never-watched and not-watched-in-a-year titles); others get `null`. |
+| GET | `/api/stats/wrapped` | `?year&account&tz`: personal (with `account`) or household Year in Review ("Muse Wrapped") with hours, Direct Play %, top movies/shows/artists/albums/genres, streaks, binge, taste twin, and top watchers. |
+| GET | `/api/me/recommended` | Personalized "Picked for you" unwatched library recommendations scored from the user's ratings, watch history, and watchlist with per-title reason tags. |
+| GET, POST, PUT, DELETE | `/api/smart-collections`, `/api/smart-collections/:id` | Rule-based smart collections (genres, resolution, HDR/DV, rating, years, unwatched, manual `workIds`, optional `seasonStart`/`seasonEnd` MM-DD seasonal pinning) synced to Plex Collections & Jellyfin/Emby BoxSets. |
+| GET, POST | `/api/smart-collections/:id/items`, `/preview`, `/sync` | Live rule evaluation preview and on-demand sync to media servers (admin). |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 

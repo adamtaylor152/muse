@@ -473,6 +473,13 @@ await db.query(
 );
 await refreshPlays(db);
 
+// Sample Smart Collections (4K Dolby Vision & Seasonal Holiday Movies)
+await db.query(
+  `insert into smart_collection (name, description, media_type, rules, season_start, season_end, pin_to_home, sort_by) values
+     ('4K Dolby Vision', 'Reference 4K Dolby Vision movies in the library.', 'movie', '{"resolution":"2160p","hdr":"DV"}', null, null, true, 'added'),
+     ('Holiday Movies', 'Auto-pinned to Plex Home during the holiday season.', 'movie', '{"genres":["Family","Comedy"]}', '11-25', '01-05', true, 'rating')`,
+);
+
 // A couple of files in a folder to try Import files on.
 fakeFile(join(ROOT, 'incoming/Past.Lives.2023.1080p.BluRay.x264.DTS-NORTHWIND/Past.Lives.2023.1080p.BluRay.x264.DTS-NORTHWIND.mkv'), 9 * GB);
 fakeFile(join(ROOT, 'incoming/The.Bear.S02E04.1080p.WEB-DL.DDP5.1.H.264-QUILL.mkv'), 1.8 * GB);
