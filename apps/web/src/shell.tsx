@@ -6,6 +6,7 @@ import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from '.
 import { Face } from './history.tsx';
 import { entryToItem, remember, statusOf, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
+import { AutoOnboarding } from './plex-panel.tsx';
 import { Art, detailLink, Icon } from './ui.tsx';
 
 const TABS = [
@@ -171,6 +172,7 @@ export function Shell() {
         </p>
       </footer>
       <Spotlight open={open} onClose={() => setOpen(false)} />
+      <AutoOnboarding />
       <Toaster />
     </>
   );
