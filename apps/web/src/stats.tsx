@@ -229,9 +229,10 @@ function growthSeries(g: Stats['library']['growth']) {
 }
 
 export function StatsPage() {
+  const admin = canDo(useMe(), 'admin');
   const [days, setDays] = useState<number>(30);
   const [who, setWho] = useState('');
-  const [rewind, setRewind] = useState(false);
+  const [wrapped, setWrapped] = useState<'user' | 'household' | null>(null);
   const { data: me } = useApi<{ account: string | null }>('/me/sharing');
   const path = useMemo(() => {
     const to = new Date();
@@ -250,7 +251,10 @@ export function StatsPage() {
           <h1 className="page-title">Stats</h1>
           <p className="lede">What everyone’s watching, when, and what your library holds.</p>
         </div>
-        {me?.account && <button className="pill pill-brand" onClick={() => setRewind(true)}>Your {new Date().getFullYear()} Rewind</button>}
+        <div className="toolbar">
+          {me?.account && <button className="pill pill-brand" onClick={() => setWrapped('user')}>Your {new Date().getFullYear()} Wrapped</button>}
+          {(admin || people.length >= 3) && <button className="pill pill-glass" onClick={() => setWrapped('household')}>Household {new Date().getFullYear()} Wrapped</button>}
+        </div>
       </div>
       <div className="stats-filters">
         <div className="chips" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
@@ -411,7 +415,7 @@ export function StatsPage() {
           )}
         </div>
       )}
-      {rewind && me?.account && <Rewind account={me.account} onClose={() => setRewind(false)} />}
+      {wrapped && <WrappedDialog account={wrapped === 'user' ? me?.account ?? undefined : undefined} onClose={() => setWrapped(null)} />}
     </div>
   );
 }
@@ -445,30 +449,121 @@ function PlexBandwidthCard() {
   );
 }
 
-/** The year as a story: one big fact a slide. */
-function Rewind({ account, onClose }: { account: string; onClose: () => void }) {
+type WrappedRes = {
+  year: number;
+  scope: 'user' | 'household';
+  totals: { plays: number; watchedMs: number; titles: number; movies: number; episodes: number; tracks: number; movieMs: number; episodeMs: number; musicMs: number; people: number };
+  directPlayPct: number | null;
+  topMovies: { workId: string | null; title: string; year: number | null; posterPath: string | null; plays: number; watchedMs: number }[];
+  topShows: { workId: string | null; title: string; year: number | null; posterPath: string | null; plays: number; watchedMs: number }[];
+  topArtists: { artist: string; plays: number; watchedMs: number }[];
+  topAlbums: { album: string; artist: string | null; plays: number; watchedMs: number }[];
+  topGenres: { genre: string; plays: number }[];
+  peakWindow: { dow: number; hour: number } | null;
+  longestStreak: number;
+  biggestBinge: { show: string; name: string | null; day: string; episodes: number } | null;
+  topWatchers: { account: string; name: string; avatar: string | null; plays: number; watchedMs: number }[];
+  tasteTwin: { name: string; avatar: string | null; shared: number; score: number } | null;
+};
+
+/** Personal or Household Year in Review ("Muse Wrapped"): one vivid fact per slide. */
+function WrappedDialog({ account, onClose }: { account?: string; onClose: () => void }) {
   const year = new Date().getFullYear();
-  const [s, setS] = useState<Stats>();
+  const [w, setW] = useState<WrappedRes>();
   const [i, setI] = useState(0);
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
-    api<Stats>(`/stats?from=${new Date(year, 0, 1).toISOString()}&to=${new Date().toISOString()}&tz=${encodeURIComponent(tz)}&account=${encodeURIComponent(account)}`).then(setS, () => setS(undefined));
+    const qs = new URLSearchParams({ year: String(year), tz });
+    if (account) qs.set('account', account);
+    api<WrappedRes>(`/stats/wrapped?${qs}`).then(setW, () => setW(undefined));
   }, [account, year]);
-  const slides: ReactNode[] = !s ? [<p key="l" className="muted">Gathering your year…</p>] : !s.totals.plays ? [<><h2>Nothing yet</h2><p>Watch something on Plex and your {year} will show up here.</p></>] : [
-    <><p className="rw-kicker">In {year} you watched</p><p className="rw-big">{fmtHours(s.totals.watchedMs)}<small> hours</small></p><p>{s.totals.plays} plays of {s.totals.titles} titles.</p></>,
-    s.titles[0] && <><p className="rw-kicker">Your most watched</p>{s.titles[0].posterPath && <img className="rw-poster" src={tmdbImg('w342', s.titles[0].posterPath)} alt="" />}<p className="rw-title">{s.titles[0].title}</p><p>{s.titles[0].plays} plays, {fmtHours(s.titles[0].watchedMs)} hours.</p></>,
-    (() => {
-      const best = s.heatmap.reduce<Stats['heatmap'][number] | undefined>((b, c) => (!b || c.watchedMs > b.watchedMs ? c : b), undefined);
-      return best && <><p className="rw-kicker">Your time</p><p className="rw-big">{DAY_NAMES[best.dow - 1]}s<small> around {hourLabel(best.hour)}</small></p><p>Movies {Math.round((s.totals.movieMs / (s.totals.watchedMs || 1)) * 100)}%, TV {Math.round((s.totals.episodeMs / (s.totals.watchedMs || 1)) * 100)}%.</p></>;
-    })(),
-    s.binge && <><p className="rw-kicker">Biggest binge</p><p className="rw-big">{s.binge.episodes}<small> episodes</small></p><p>of {s.binge.show} on {dayLabel(s.binge.day, { month: 'long', day: 'numeric' })}.</p></>,
-    <><p className="rw-kicker">Longest streak</p><p className="rw-big">{s.streaks.longest}<small> {s.streaks.longest === 1 ? 'day' : 'days'}</small></p><p>in a row with something on.</p></>,
-    s.titles.length > 1 && <><p className="rw-kicker">Your top {Math.min(5, s.titles.length)}</p><ol className="rw-list">{s.titles.slice(0, 5).map((t) => <li key={t.title}>{t.title}</li>)}</ol></>,
+
+  const subject = account ? 'you' : 'your household';
+  const poss = account ? 'Your' : 'Household';
+  const slides: ReactNode[] = !w ? [<p key="l" className="muted">Gathering {year}…</p>] : !w.totals.plays ? [
+    <><h2 key="e">Nothing yet</h2><p>Watch or listen on Plex or Jellyfin and your {year} Wrapped will appear here.</p></>,
+  ] : [
+    <>
+      <p className="rw-kicker">In {year}, {subject} streamed</p>
+      <p className="rw-big">{fmtHours(w.totals.watchedMs)}<small> hours</small></p>
+      <p>{w.totals.plays.toLocaleString()} plays across {w.totals.titles} titles{w.totals.tracks ? ` and ${w.totals.tracks} tracks` : ''}.</p>
+      {w.directPlayPct !== null && <p className="muted">{w.directPlayPct}% Direct Play / Direct Stream</p>}
+    </>,
+    w.topGenres.length > 0 && (
+      <>
+        <p className="rw-kicker">{poss} top genres</p>
+        <p className="rw-big">{w.topGenres[0]!.genre}</p>
+        <div className="chips" style={{ justifyContent: 'center', marginTop: '0.75rem' }}>
+          {w.topGenres.map((g) => <span key={g.genre} className="now-tag">{g.genre} · {g.plays}</span>)}
+        </div>
+      </>
+    ),
+    w.topMovies[0] && (
+      <>
+        <p className="rw-kicker">{poss} #1 movie</p>
+        {w.topMovies[0].posterPath && <img className="rw-poster" src={tmdbImg('w342', w.topMovies[0].posterPath)} alt="" />}
+        <p className="rw-title">{w.topMovies[0].title}</p>
+        <p>{w.topMovies[0].plays} {w.topMovies[0].plays === 1 ? 'play' : 'plays'} · {fmtHours(w.topMovies[0].watchedMs)} hours</p>
+      </>
+    ),
+    w.topShows[0] && (
+      <>
+        <p className="rw-kicker">{poss} #1 TV show</p>
+        {w.topShows[0].posterPath && <img className="rw-poster" src={tmdbImg('w342', w.topShows[0].posterPath)} alt="" />}
+        <p className="rw-title">{w.topShows[0].title}</p>
+        <p>{w.topShows[0].plays} episodes · {fmtHours(w.topShows[0].watchedMs)} hours</p>
+      </>
+    ),
+    w.topArtists[0] && (
+      <>
+        <p className="rw-kicker">{poss} top music artist</p>
+        <p className="rw-big">{w.topArtists[0].artist}</p>
+        <p>{w.topArtists[0].plays} track plays{w.topAlbums[0] ? ` · Top album: ${w.topAlbums[0].album}` : ''}.</p>
+      </>
+    ),
+    w.peakWindow && (
+      <>
+        <p className="rw-kicker">{poss} prime time</p>
+        <p className="rw-big">{DAY_NAMES[w.peakWindow.dow - 1]}s<small> around {hourLabel(w.peakWindow.hour)}</small></p>
+        <p>Movies {Math.round((w.totals.movieMs / (w.totals.watchedMs || 1)) * 100)}% · TV {Math.round((w.totals.episodeMs / (w.totals.watchedMs || 1)) * 100)}%{w.totals.musicMs ? ` · Music ${Math.round((w.totals.musicMs / (w.totals.watchedMs || 1)) * 100)}%` : ''}</p>
+      </>
+    ),
+    (w.biggestBinge || w.longestStreak > 1) && (
+      <>
+        <p className="rw-kicker">{w.biggestBinge ? 'Biggest binge' : 'Longest streak'}</p>
+        {w.biggestBinge ? (
+          <>
+            <p className="rw-big">{w.biggestBinge.episodes}<small> episodes</small></p>
+            <p>of {w.biggestBinge.show} on {dayLabel(w.biggestBinge.day, { month: 'long', day: 'numeric' })}{w.longestStreak > 1 ? ` · Longest streak: ${w.longestStreak} days` : ''}.</p>
+          </>
+        ) : (
+          <>
+            <p className="rw-big">{w.longestStreak}<small> days</small></p>
+            <p>in a row with something playing.</p>
+          </>
+        )}
+      </>
+    ),
+    w.tasteTwin && (
+      <>
+        <p className="rw-kicker">Your taste twin</p>
+        <div style={{ display: 'flex', justifyContent: 'center', margin: '0.75rem 0' }}><Face name={w.tasteTwin.name} avatar={w.tasteTwin.avatar} size={64} /></div>
+        <p className="rw-title">{w.tasteTwin.name}</p>
+        <p>{Math.round(w.tasteTwin.score * 100)}% match · {w.tasteTwin.shared} shared {w.tasteTwin.shared === 1 ? 'title' : 'titles'}</p>
+      </>
+    ),
+    !account && w.topWatchers.length > 0 && (
+      <>
+        <p className="rw-kicker">Top household watchers</p>
+        <ol className="rw-list">{w.topWatchers.map((p) => <li key={p.account}>{p.name} — {fmtHours(p.watchedMs)} hr</li>)}</ol>
+      </>
+    ),
   ].filter(Boolean);
+
   const last = slides.length - 1;
   return (
-    <dialog ref={ref} className="rewind" onClose={onClose} aria-label={`Your ${year} Rewind`}
+    <dialog ref={ref} className="rewind" onClose={onClose} aria-label={`${poss} ${year} Wrapped`}
       onKeyDown={(e) => { if (e.key === 'ArrowRight') setI((n) => Math.min(last, n + 1)); if (e.key === 'ArrowLeft') setI((n) => Math.max(0, n - 1)); }}>
       <div className="rw-progress">{slides.map((_, n) => <span key={n} className={n <= i ? 'on' : ''} />)}</div>
       <div className="rw-slide" key={i} onClick={() => setI((n) => (n < last ? n + 1 : n))}>{slides[Math.min(i, last)]}</div>

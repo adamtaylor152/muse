@@ -5,7 +5,7 @@ import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, queueSnapshot, renamePlan, type IntegrationRow , unitsFor as unitsForSeason } from './acquire.ts';
+import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, notifyHook, queueSnapshot, renamePlan, type IntegrationRow, unitsFor as unitsForSeason } from './acquire.ts';
 import { enqueue, getSetting, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
@@ -253,9 +253,27 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.get<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => renamePlan(db, req.params.id));
   app.post<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => ({ renamed: await applyRename(db, req.params.id) }));
 
-  // ---------- Calendar ----------
-  const calendar = async (from: string | null, to: string | null) => (await db.query<{ id: string; workId: string; seriesTitle: string; title: string | null; airDate: string | null; numbering: { aired?: { season: number; episode: number } } }>(
-    `select u.id, u.work_id as "workId", w.title as "seriesTitle", u.title, u.air_date as "airDate", u.numbering, u.monitored,
+  // ---------- Calendar, Personal Watchlist Feed & Release Radar ----------
+  const userScope = async (userId: string) => {
+    const [{ rows: wl }, { rows: watched }] = await Promise.all([
+      db.query<{ type: 'movie' | 'tv'; tmdbId: number }>(`select type, tmdb_id as "tmdbId" from watchlist_item where user_id = $1`, [userId]),
+      db.query<{ workId: string }>(
+        `select distinct h.work_id as "workId" from play_history h join app_user u on u.id = $1
+         where h.work_id is not null and h.account in (u.plex_id, u.jellyfin_id)`, [userId]),
+    ]);
+    const wlMovies = new Set(wl.filter((w) => w.type === 'movie').map((w) => String(w.tmdbId)));
+    const wlTv = new Set(wl.filter((w) => w.type === 'tv').map((w) => String(w.tmdbId)));
+    const watchedWorks = new Set(watched.map((w) => w.workId));
+    return { wlMovies, wlTv, watchedWorks };
+  };
+
+  const calendar = async (from: string | null, to: string | null) => (await db.query<{
+    id: string; workId: string; seriesTitle: string; title: string | null; airDate: string | null;
+    numbering: { aired?: { season: number; episode: number } }; monitored: boolean; tmdbId: string | null;
+    hasFile: boolean; downloadedAt: string | null; downloading: boolean; posterPath: string | null; backdropPath: string | null;
+    releaseKind?: 'theatrical' | 'digital' | 'physical';
+  }>(
+    `select u.id, u.work_id as "workId", w.title as "seriesTitle", u.title, u.air_date as "airDate", u.numbering, u.monitored, e.value as "tmdbId",
             exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile",
             (select max(f.imported_at) from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "downloadedAt",
             exists (select 1 from grab g where g.work_id = u.work_id and u.id = any (g.unit_ids) and g.status in ('grabbed', 'downloading', 'importing')) as "downloading",
@@ -265,7 +283,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
      where w.added_at is not null and u.kind = 'episode' and u.air_date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
      union all
-     select w.id, w.id, w.title, null, (s.payload->>'release_date')::date, '{}'::jsonb, w.monitored, exists (select 1 from file where work_id = w.id),
+     select w.id, w.id, w.title, null, (s.payload->>'release_date')::date, '{}'::jsonb, w.monitored, e.value as "tmdbId", exists (select 1 from file where work_id = w.id),
             (select max(imported_at) from file where work_id = w.id), exists (select 1 from grab where work_id = w.id and status in ('grabbed', 'downloading', 'importing')),
             s.payload->>'poster_path', s.payload->>'backdrop_path'
      from work w join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current'
@@ -274,30 +292,191 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
      order by "airDate"`,
     [from, to],
   )).rows;
-  app.get<{ Querystring: { from?: string; to?: string } }>('/api/calendar', async (req) => {
-    const rows = await calendar(req.query.from ?? null, req.query.to ?? null);
-    const seen = await visibleWorks(db, [...new Set(rows.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
-    return rows.filter((r) => seen.has(r.workId));
+
+  const filterForUser = async (rows: Awaited<ReturnType<typeof calendar>>, userId: string, from: string | null, to: string | null) => {
+    const scope = await userScope(userId);
+    const keep = rows.filter((r) => {
+      const isTv = Boolean(r.numbering?.aired);
+      if (scope.watchedWorks.has(r.workId)) return true;
+      if (r.tmdbId && (isTv ? scope.wlTv.has(r.tmdbId) : scope.wlMovies.has(r.tmdbId))) return true;
+      return false;
+    });
+    // Also include watchlisted upcoming movies not yet in the library.
+    const existingMovieTmdb = new Set(keep.filter((r) => !r.numbering?.aired && r.tmdbId).map((r) => r.tmdbId!));
+    const { rows: wlOnly } = await db.query<{ tmdbId: number; title: string; airDate: string; posterPath: string | null; backdropPath: string | null }>(
+      `select wi.tmdb_id as "tmdbId", wi.title, (s.payload->>'release_date')::date::text as "airDate",
+              s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath"
+       from watchlist_item wi
+       join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = wi.tmdb_id::text
+       where wi.user_id = $1 and wi.type = 'movie'
+         and (s.payload->>'release_date')::date between coalesce($2::date, current_date - 7) and coalesce($3::date, current_date + 30)`,
+      [userId, from, to],
+    );
+    for (const m of wlOnly) {
+      if (existingMovieTmdb.has(String(m.tmdbId))) continue;
+      keep.push({
+        id: `wl-movie-${m.tmdbId}`,
+        workId: `movie-${m.tmdbId}`,
+        seriesTitle: m.title,
+        title: null,
+        airDate: m.airDate,
+        numbering: {},
+        monitored: false,
+        tmdbId: String(m.tmdbId),
+        hasFile: false,
+        downloadedAt: null,
+        downloading: false,
+        posterPath: m.posterPath,
+        backdropPath: m.backdropPath,
+      });
+    }
+    return keep.sort((a, b) => (a.airDate ?? '').localeCompare(b.airDate ?? ''));
+  };
+
+  app.get<{ Querystring: { from?: string; to?: string; mine?: string } }>('/api/calendar', async (req) => {
+    const raw = await calendar(req.query.from ?? null, req.query.to ?? null);
+    const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
+    const rows = raw.filter((r) => seen.has(r.workId));
+    if (req.query.mine === 'true' && req.user) return filterForUser(rows, req.user.id, req.query.from ?? null, req.query.to ?? null);
+    return rows;
+  });
+
+  /**
+   * Release Radar: upcoming & recently dropped movies from the library and the user's watchlist with exact
+   * theatrical, digital (VOD/streaming), and physical (Blu-ray) release dates parsed from TMDB `release_dates`.
+   */
+  app.get<{ Querystring: { daysAhead?: number; daysBehind?: number; mine?: string } }>('/api/release-radar', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          daysAhead: { type: 'integer', minimum: 1, maximum: 365 },
+          daysBehind: { type: 'integer', minimum: 0, maximum: 90 },
+          mine: { enum: ['true', 'false'] },
+        },
+      },
+    },
+  }, async (req) => {
+    const ahead = req.query.daysAhead ?? 120;
+    const behind = req.query.daysBehind ?? 14;
+    const mine = req.query.mine === 'true';
+    const uid = req.user?.id ?? null;
+
+    const { rows: libMovies } = await db.query<{
+      workId: string; title: string; year: number | null; tmdbId: string; monitored: boolean; hasFile: boolean;
+      posterPath: string | null; payload: Record<string, unknown>;
+    }>(
+      `select w.id as "workId", w.title, w.year, e.value as "tmdbId", w.monitored,
+              exists (select 1 from file f where f.work_id = w.id) as "hasFile",
+              s.payload->>'poster_path' as "posterPath", s.payload
+       from work w
+       join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current'
+       join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = e.value
+       where w.added_at is not null and w.status = 'active' and w.kind = 'movie'`,
+    );
+
+    const visible = await visibleWorks(db, libMovies.map((m) => m.workId), allowedRatings(req.user?.ratingCap));
+    const wlRows = uid
+      ? (await db.query<{ tmdbId: number; title: string; year: number | null; payload: Record<string, unknown> | null }>(
+        `select wi.tmdb_id as "tmdbId", wi.title, wi.year, s.payload
+         from watchlist_item wi
+         left join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = wi.tmdb_id::text
+         where wi.user_id = $1 and wi.type = 'movie'`, [uid])).rows
+      : [];
+    const wlSet = new Set(wlRows.map((w) => String(w.tmdbId)));
+
+    const nowMs = Date.now();
+    const minMs = nowMs - behind * 86_400_000;
+    const maxMs = nowMs + ahead * 86_400_000;
+    const items = new Map<string, {
+      workId: string | null; tmdbId: string; title: string; year: number | null; posterPath: string | null;
+      inLibrary: boolean; monitored: boolean; hasFile: boolean; onWatchlist: boolean;
+      theatrical: string | null; digital: string | null; physical: string | null;
+      nextDate: string; nextKind: 'theatrical' | 'digital' | 'physical'; daysUntil: number;
+    }>();
+
+    const consider = (src: {
+      workId: string | null; tmdbId: string; title: string; year: number | null; posterPath: string | null;
+      inLibrary: boolean; monitored: boolean; hasFile: boolean; onWatchlist: boolean; payload: Record<string, unknown> | null;
+    }) => {
+      if (!src.payload) return;
+      const m = extractReleaseMilestones(src.payload);
+      const dates: { kind: 'theatrical' | 'digital' | 'physical'; date: string; ms: number }[] = [];
+      if (m.theatrical) dates.push({ kind: 'theatrical', date: m.theatrical, ms: Date.parse(`${m.theatrical}T00:00:00Z`) });
+      if (m.digital) dates.push({ kind: 'digital', date: m.digital, ms: Date.parse(`${m.digital}T00:00:00Z`) });
+      if (m.physical) dates.push({ kind: 'physical', date: m.physical, ms: Date.parse(`${m.physical}T00:00:00Z`) });
+      const inWindow = dates.filter((d) => !Number.isNaN(d.ms) && d.ms >= minMs && d.ms <= maxMs);
+      if (!inWindow.length) return;
+      // Pick the soonest upcoming milestone, or the most recent one if all are in the trailing window.
+      const upcoming = inWindow.filter((d) => d.ms >= nowMs - 86_400_000).sort((a, b) => a.ms - b.ms);
+      const next = upcoming[0] ?? inWindow.sort((a, b) => b.ms - a.ms)[0]!;
+      items.set(src.tmdbId, {
+        workId: src.workId,
+        tmdbId: src.tmdbId,
+        title: src.title,
+        year: src.year,
+        posterPath: src.posterPath,
+        inLibrary: src.inLibrary,
+        monitored: src.monitored,
+        hasFile: src.hasFile,
+        onWatchlist: src.onWatchlist,
+        theatrical: m.theatrical ?? null,
+        digital: m.digital ?? null,
+        physical: m.physical ?? null,
+        nextDate: next.date,
+        nextKind: next.kind,
+        daysUntil: Math.ceil((next.ms - nowMs) / 86_400_000),
+      });
+    };
+
+    for (const m of libMovies) {
+      if (!visible.has(m.workId)) continue;
+      if (mine && !wlSet.has(m.tmdbId)) continue;
+      consider({ ...m, inLibrary: true, onWatchlist: wlSet.has(m.tmdbId) });
+    }
+    for (const w of wlRows) {
+      const key = String(w.tmdbId);
+      if (items.has(key)) continue;
+      consider({
+        workId: null,
+        tmdbId: key,
+        title: w.title,
+        year: w.year,
+        posterPath: (w.payload?.poster_path as string | undefined) ?? null,
+        inLibrary: false,
+        monitored: false,
+        hasFile: false,
+        onWatchlist: true,
+        payload: w.payload,
+      });
+    }
+
+    return [...items.values()].sort((a, b) => a.nextDate.localeCompare(b.nextDate) || a.title.localeCompare(b.title));
   });
 
   /**
    * Subscribe from any calendar app: /api/calendar.ics?key=<personal API key>. Past 30 days to 6 months ahead.
-   * Optional filters: type=tv|movie, monitored=true (only what MUSE will download).
+   * Optional filters: type=tv|movie, monitored=true (only what MUSE will download), mine=true (your watchlist & watched shows).
    */
-  app.get<{ Querystring: { type?: 'tv' | 'movie'; monitored?: boolean } }>('/api/calendar.ics', {
-    schema: { querystring: { type: 'object', properties: { key: { type: 'string' }, type: { enum: ['tv', 'movie'] }, monitored: { type: 'boolean' } } } },
+  app.get<{ Querystring: { type?: 'tv' | 'movie'; monitored?: boolean; mine?: boolean } }>('/api/calendar.ics', {
+    schema: { querystring: { type: 'object', properties: { key: { type: 'string' }, type: { enum: ['tv', 'movie'] }, monitored: { type: 'boolean' }, mine: { type: 'boolean' } } } },
   }, async (req, reply) => {
-    const { type, monitored } = req.query;
+    const { type, monitored, mine } = req.query;
     const d = (n: number) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
     const esc = (t: string) => t.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, '\\n');
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
-    const rows = (await calendar(d(-30), d(180))) as (Awaited<ReturnType<typeof calendar>>[number] & { monitored: boolean })[];
+    const from = d(-30);
+    const to = d(180);
+    let rows = await calendar(from, to);
+    if (mine && req.user) rows = await filterForUser(rows, req.user.id, from, to);
     const events = rows.filter((r) => r.airDate && (!type || (type === 'tv') === Boolean(r.numbering?.aired)) && (!monitored || r.monitored)).map((r) => {
       const day = r.airDate!.replaceAll('-', '');
       const ep = r.numbering?.aired ? ` S${String(r.numbering.aired.season).padStart(2, '0')}E${String(r.numbering.aired.episode).padStart(2, '0')}` : '';
       return ['BEGIN:VEVENT', `UID:${r.id}@muse`, `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${day}`, `SUMMARY:${esc(r.seriesTitle + ep + (r.title ? ` - ${r.title}` : ''))}`, 'END:VEVENT'].join('\r\n');
     });
-    return reply.type('text/calendar; charset=utf-8').send(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//MUSE//Calendar//EN', 'X-WR-CALNAME:MUSE', ...events, 'END:VCALENDAR', ''].join('\r\n'));
+    const calName = mine && req.user ? `Muse 360 (${req.user.username})` : 'Muse 360';
+    return reply.type('text/calendar; charset=utf-8').send(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//MUSE//Calendar//EN', `X-WR-CALNAME:${esc(calName)}`, ...events, 'END:VCALENDAR', ''].join('\r\n'));
   });
 
   // ---------- Acquisition settings ----------
@@ -341,4 +520,65 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     await enqueue(db, 'search-missing', {}, { dedupeKey: 'search-missing' });
     return reply.code(202).send({ queued: true });
   });
+}
+
+/** Extracts earliest theatrical (type 2/3), digital (type 4), and physical (type 5) YYYY-MM-DD dates from a TMDB movie payload. */
+export function extractReleaseMilestones(payload: Record<string, unknown>): { theatrical?: string; digital?: string; physical?: string } {
+  const results = (payload.release_dates as { results?: { iso_3166_1?: string; release_dates?: { type?: number; release_date?: string }[] }[] } | undefined)?.results ?? [];
+  const preferred = results.filter((r) => r.iso_3166_1 === 'US');
+  const pool = preferred.length ? preferred : results;
+  const pick = (types: number[]) => {
+    const dates = pool
+      .flatMap((r) => r.release_dates ?? [])
+      .filter((d) => d.type && types.includes(d.type) && typeof d.release_date === 'string' && d.release_date.length >= 10)
+      .map((d) => d.release_date!.slice(0, 10))
+      .sort();
+    return dates[0];
+  };
+  const fallback = typeof payload.release_date === 'string' && payload.release_date.length >= 10 ? payload.release_date.slice(0, 10) : undefined;
+  return {
+    theatrical: pick([3, 2]) ?? fallback,
+    digital: pick([4]),
+    physical: pick([5]),
+  };
+}
+
+/** Daily Release Radar job: notifies users when a movie they watchlisted or monitor hits Digital or Blu-ray release. */
+export async function checkReleaseRadar(db: pg.Pool, nowMs = Date.now()) {
+  const today = new Date(nowMs).toISOString().slice(0, 10);
+  const cutoff = new Date(nowMs - 2 * 86_400_000).toISOString().slice(0, 10);
+  const { rows } = await db.query<{ workId: string; title: string; tmdbId: string; payload: Record<string, unknown> }>(
+    `select w.id as "workId", w.title, e.value as "tmdbId", s.payload
+     from work w
+     join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current'
+     join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = e.value
+     where w.kind = 'movie' and w.added_at is not null and w.status = 'active'`,
+  );
+  let alerted = 0;
+  for (const r of rows) {
+    const m = extractReleaseMilestones(r.payload);
+    for (const milestone of ['digital', 'physical'] as const) {
+      const date = m[milestone];
+      if (!date || date < cutoff || date > today) continue;
+      const { rows: wlUsers } = await db.query<{ userId: string }>(`select user_id as "userId" from watchlist_item where type = 'movie' and tmdb_id = $1`, [Number(r.tmdbId)]);
+      const targets: (string | null)[] = wlUsers.length ? wlUsers.map((u) => u.userId) : [null];
+      for (const uid of targets) {
+        const ins = await db.query(
+          `insert into release_alert_sent (work_id, user_id, milestone) values ($1, $2, $3) on conflict do nothing`,
+          [r.workId, uid, milestone],
+        );
+        if (!ins.rowCount) continue;
+        const label = milestone === 'digital' ? 'now out on digital/streaming' : 'now out on Blu-ray';
+        await notifyHook.send?.(db, {
+          type: 'media.digest',
+          workId: r.workId,
+          userId: uid ?? undefined,
+          title: `${r.title} is ${label}`,
+          message: `Release Radar: ${r.title} reached its ${milestone} release date (${date}).`,
+        }).catch(() => {});
+        alerted++;
+      }
+    }
+  }
+  return { alerted };
 }
