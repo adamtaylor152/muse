@@ -18,7 +18,7 @@ type MediaInfo = {
 };
 type Warning = { code: string; severity: 'warn' | 'bad'; message: string };
 type ServerMedia = { serverId: string; serverName: string; key: string; sectionKey: string; itemType: string; info?: MediaInfo; error?: string; warnings: Warning[] };
-type SubCandidate = { fileId: number; release: string; language: string; hearingImpaired: boolean; downloadCount: number; ratings: number; fromTrusted: boolean };
+type SubCandidate = { id?: string; provider?: string; fileId?: number; format?: 'srt' | 'ass' | 'vtt'; release: string; language: string; hearingImpaired: boolean; downloadCount: number; ratings: number; fromTrusted: boolean };
 type ArtworkRes = {
   tmdb: { posters: { url: string; preview: string; source: 'tmdb' }[]; arts: { url: string; preview: string; source: 'tmdb' }[] };
   servers: { serverId: string; serverName: string; key: string; sectionKey: string; itemType: string; titleSort: string; editionTitle: string; summary: string }[];
@@ -68,11 +68,21 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
     }
   };
 
+  const subKey = (c: SubCandidate) => c.id ?? String(c.fileId ?? c.release);
+
   const downloadSub = async (c: SubCandidate) => {
     if (!files[0]) { toast('No local library file to save subtitles next to.'); return; }
-    setBusy(`sub-dl:${c.fileId}`);
+    setBusy(`sub-dl:${subKey(c)}`);
     try {
-      const r = await api<{ path: string }>(`/works/${workId}/subtitles/download`, { json: { fileId: c.fileId, targetFileId: files[0].id, language: subLang } });
+      const r = await api<{ path: string }>(`/works/${workId}/subtitles/download`, {
+        json: {
+          ...(c.id ? { candidateId: c.id } : {}),
+          ...(c.fileId ? { fileId: c.fileId } : {}),
+          ...(c.format ? { format: c.format } : {}),
+          targetFileId: files[0].id,
+          language: c.language || subLang,
+        },
+      });
       toast(`Saved ${r.path.split('/').pop()} and queued Plex scan.`);
       setSubs(undefined);
     } catch (e) {
@@ -181,19 +191,22 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
               </div>
               {subs && subs.length > 0 && (
                 <ul className="rows">
-                  {subs.map((c) => (
-                    <li key={c.fileId} className="row">
-                      <div className="row-main">
-                        <span className="row-title">{c.release}</span>
-                        <small className="muted">
-                          {[c.language.toUpperCase(), c.hearingImpaired && 'SDH', c.fromTrusted && 'Trusted', `${c.downloadCount.toLocaleString()} downloads`].filter(Boolean).join(' · ')}
-                        </small>
-                      </div>
-                      <button className="pill pill-white pill-sm" disabled={busy === `sub-dl:${c.fileId}`} onClick={() => void downloadSub(c)}>
-                        {busy === `sub-dl:${c.fileId}` ? 'Saving…' : 'Save .srt'}
-                      </button>
-                    </li>
-                  ))}
+                  {subs.map((c) => {
+                    const key = subKey(c);
+                    return (
+                      <li key={key} className="row">
+                        <div className="row-main">
+                          <span className="row-title">{c.release}</span>
+                          <small className="muted">
+                            {[c.provider, c.language.toUpperCase(), c.hearingImpaired && 'SDH', c.fromTrusted && 'Trusted', `${c.downloadCount.toLocaleString()} downloads`].filter(Boolean).join(' · ')}
+                          </small>
+                        </div>
+                        <button className="pill pill-white pill-sm" disabled={busy === `sub-dl:${key}`} onClick={() => void downloadSub(c)}>
+                          {busy === `sub-dl:${key}` ? 'Saving…' : `Save .${c.format ?? 'srt'}`}
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>

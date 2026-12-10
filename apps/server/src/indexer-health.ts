@@ -6,6 +6,29 @@ import { INDEXER_OPTIONS, type IndexerOptions } from './config.ts';
 
 const BACKOFF_MINUTES = [2, 5, 15, 30, 60];
 
+/**
+ * Evaluates whether a torrent is still within its tracker's Hit-and-Run (H&R) minimum obligation.
+ * When both minSeedRatio and minSeedTimeMinutes are configured, BOTH floors must be met before H&R clears.
+ */
+export function evaluateHitAndRun(
+  ratio: number | null | undefined,
+  seedingMinutes: number,
+  opts: Partial<IndexerOptions>,
+): { protected: boolean; remainingMinutes: number; remainingRatio: number } {
+  const minRatio = Number(opts.minSeedRatio ?? 0);
+  const minTime = Number(opts.minSeedTimeMinutes ?? 0);
+  if (minRatio <= 0 && minTime <= 0) return { protected: false, remainingMinutes: 0, remainingRatio: 0 };
+  const curRatio = ratio ?? 0;
+  const ratioMet = minRatio <= 0 || curRatio >= minRatio;
+  const timeMet = minTime <= 0 || seedingMinutes >= minTime;
+  if (ratioMet && timeMet) return { protected: false, remainingMinutes: 0, remainingRatio: 0 };
+  return {
+    protected: true,
+    remainingMinutes: minTime > 0 ? Math.max(0, minTime - seedingMinutes) : 0,
+    remainingRatio: minRatio > 0 ? Math.max(0, Number((minRatio - curRatio).toFixed(2))) : 0,
+  };
+}
+
 export type IndexerHealthRow = {
   indexerId: string;
   name: string;
@@ -58,18 +81,57 @@ export async function canQueryIndexer(
   return { allowed: true };
 }
 
-/** Records an indexer API call outcome, updating rolling latency, daily request count, and exponential cooldown on failure. */
-export async function recordIndexerCall(
+/**
+ * Atomically checks cooldown + daily budget and reserves one request or grab slot in a single SQL statement,
+ * preventing concurrent searches or grabs from exceeding dailyApiLimit / dailyGrabLimit.
+ */
+export async function reserveIndexerSlot(
   db: pg.Pool,
   indexerId: string,
-  result: { ok: boolean; latencyMs: number; error?: string },
+  opts: Partial<IndexerOptions>,
+  kind: 'api' | 'grab' = 'api',
+): Promise<{ allowed: boolean; reason?: string }> {
+  const limit = kind === 'api' ? Number(opts.dailyApiLimit ?? 0) : Number(opts.dailyGrabLimit ?? 0);
+  // Ensure a row exists for atomic conditional update.
+  await db.query(
+    `insert into indexer_health (indexer_id, day, requests_today, grabs_today, updated_at)
+     values ($1, (now() at time zone 'utc')::date, 0, 0, now())
+     on conflict (indexer_id) do nothing`,
+    [indexerId],
+  );
+  const col = kind === 'api' ? 'requests_today' : 'grabs_today';
+  const otherCol = kind === 'api' ? 'grabs_today' : 'requests_today';
+  const { rowCount } = await db.query(
+    `update indexer_health
+     set ${col} = case when day = (now() at time zone 'utc')::date then ${col} + 1 else 1 end,
+         ${otherCol} = case when day = (now() at time zone 'utc')::date then ${otherCol} else 0 end,
+         day = (now() at time zone 'utc')::date,
+         updated_at = now()
+     where indexer_id = $1
+       and (cooldown_until is null or cooldown_until <= now())
+       and ($2::int <= 0 or (case when day = (now() at time zone 'utc')::date then ${col} else 0 end) < $2::int)`,
+    [indexerId, limit],
+  );
+  if ((rowCount ?? 0) > 0) return { allowed: true };
+  return canQueryIndexer(db, indexerId, opts, kind);
+}
+
+/**
+ * Records an indexer API call outcome, updating rolling latency and atomically incrementing consecutive failures
+ * + exponential backoff cooldown in SQL. Pass `countRequest: true` only when the caller did not call `reserveIndexerSlot`.
+ */
+export async function recordIndexerOutcome(
+  db: pg.Pool,
+  indexerId: string,
+  result: { ok: boolean; latencyMs: number; error?: string; countRequest?: boolean },
 ): Promise<void> {
+  const inc = result.countRequest ? 1 : 0;
   if (result.ok) {
     await db.query(
       `insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, avg_latency_ms, last_success_at, updated_at)
-       values ($1, (now() at time zone 'utc')::date, 1, 0, 0, null, null, $2, now(), now())
+       values ($1, (now() at time zone 'utc')::date, $3, 0, 0, null, null, $2, now(), now())
        on conflict (indexer_id) do update set
-         requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + 1 else 1 end,
+         requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + $3 else $3 end,
          grabs_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.grabs_today else 0 end,
          day = (now() at time zone 'utc')::date,
          consecutive_failures = 0,
@@ -78,34 +140,48 @@ export async function recordIndexerCall(
          avg_latency_ms = case when indexer_health.avg_latency_ms = 0 then $2 else round(indexer_health.avg_latency_ms * 0.7 + $2 * 0.3)::int end,
          last_success_at = now(),
          updated_at = now()`,
-      [indexerId, Math.max(1, Math.round(result.latencyMs))],
+      [indexerId, Math.max(1, Math.round(result.latencyMs)), inc],
     );
     return;
   }
 
-  const { rows: [prev] } = await db.query<{ consecutive_failures: number }>(
-    `select consecutive_failures from indexer_health where indexer_id = $1`,
-    [indexerId],
-  );
-  const failures = (prev?.consecutive_failures ?? 0) + 1;
-  const backoffMin = BACKOFF_MINUTES[Math.min(BACKOFF_MINUTES.length - 1, failures - 1)]!;
   const isRateOrServer = /429|rate|50[0-4]|timeout|abort|ECONN|ENOTFOUND|failed/i.test(result.error ?? '');
-  const cooldownMs = isRateOrServer || failures >= 2 ? backoffMin * 60_000 : 0;
-  const cooldownUntil = cooldownMs > 0 ? new Date(Date.now() + cooldownMs) : null;
-
+  const errText = (result.error ?? 'Indexer request failed').slice(0, 400);
   await db.query(
     `insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, updated_at)
-     values ($1, (now() at time zone 'utc')::date, 1, 0, $2, $3, $4, now())
+     values (
+       $1,
+       (now() at time zone 'utc')::date,
+       $4,
+       0,
+       1,
+       $2,
+       case when $3 then now() + make_interval(mins => ($5::int[])[1]) else null end,
+       now()
+     )
      on conflict (indexer_id) do update set
-       requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + 1 else 1 end,
+       requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + $4 else $4 end,
        grabs_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.grabs_today else 0 end,
        day = (now() at time zone 'utc')::date,
-       consecutive_failures = $2,
-       last_error = $3,
-       cooldown_until = $4,
+       consecutive_failures = indexer_health.consecutive_failures + 1,
+       last_error = $2,
+       cooldown_until = case
+         when $3 or (indexer_health.consecutive_failures + 1) >= 2
+           then now() + make_interval(mins => ($5::int[])[least(array_length($5::int[], 1), indexer_health.consecutive_failures + 1)])
+         else null
+       end,
        updated_at = now()`,
-    [indexerId, failures, (result.error ?? 'Indexer request failed').slice(0, 400), cooldownUntil],
+    [indexerId, errText, isRateOrServer, inc, BACKOFF_MINUTES],
   );
+}
+
+/** Records an indexer API call outcome and increments daily request count (convenience wrapper). */
+export async function recordIndexerCall(
+  db: pg.Pool,
+  indexerId: string,
+  result: { ok: boolean; latencyMs: number; error?: string },
+): Promise<void> {
+  return recordIndexerOutcome(db, indexerId, { ...result, countRequest: true });
 }
 
 /** Increments an indexer's daily grab counter. */
@@ -186,11 +262,17 @@ export async function listIndexerHealth(db: pg.Pool): Promise<IndexerHealthRow[]
 }
 
 export async function resetIndexerHealth(db: pg.Pool, indexerId: string): Promise<boolean> {
-  const { rowCount } = await db.query(
-    `update indexer_health set consecutive_failures = 0, last_error = null, cooldown_until = null, updated_at = now() where indexer_id = $1`,
-    [indexerId],
-  );
-  return (rowCount ?? 0) > 0;
+  const [h, idx] = await Promise.all([
+    db.query(
+      `update indexer_health set consecutive_failures = 0, last_error = null, cooldown_until = null, updated_at = now() where indexer_id = $1`,
+      [indexerId],
+    ),
+    db.query(
+      `update indexer set failures = 0, last_error = null, disabled_until = null where id = $1`,
+      [indexerId],
+    ),
+  ]);
+  return ((h.rowCount ?? 0) + (idx.rowCount ?? 0)) > 0;
 }
 
 export function indexerHealthRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {

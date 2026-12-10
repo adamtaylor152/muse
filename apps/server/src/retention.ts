@@ -178,6 +178,8 @@ export async function recycleWork(db: pg.Pool, workId: string): Promise<{ title?
   await db.query(`update work set added_at = null, monitored = false where id = $1`, [workId]);
   await db.query(`delete from retention_item where work_id = $1`, [workId]);
   if (dirs.size) await refreshHook.refresh?.(db, [...dirs]);
+  const { dispatchAutomationHooks } = await import('./hooks.ts');
+  void dispatchAutomationHooks(db, { event: 'delete', workId, title: w?.title, message: `Recycled ${w?.title ?? 'title'} (${rows.length} files)` }).catch(() => undefined);
   return { title: w?.title, files: rows.length };
 }
 

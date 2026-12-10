@@ -1,9 +1,10 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, processPendingReleases, searchWork } from './acquire.ts';
+import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, processPendingReleases, searchWork } from './acquire.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
+import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
 import { parse } from '@muse/parser';
@@ -103,7 +104,19 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         for (const t of w.titles) if (t) byTitle.set(norm(t), (byTitle.get(norm(t)) ?? new Set()).add(w.id));
       }
       for (const row of idx) {
-        const releases = await indexerFor(row, f).rss({ limit: 100 }).catch(() => []);
+        const slot = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
+        if (!slot.allowed) continue;
+        const client = indexerFor(row, f);
+        const t0 = Date.now();
+        let releases;
+        try {
+          releases = await client.rss({ limit: 100 });
+          const lat = client.lastLatencyMs ?? Math.max(1, Date.now() - t0);
+          await recordIndexerOutcome(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
+        } catch (err) {
+          await recordIndexerOutcome(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: (err as Error).message }).catch(() => undefined);
+          continue;
+        }
         for (const r of releases) {
           let handled = false;
           for (const id of byTitle.get(norm(parse(r.title).title)) ?? []) {

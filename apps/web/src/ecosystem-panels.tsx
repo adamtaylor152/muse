@@ -573,7 +573,17 @@ export function MediaOptimizerPanel() {
   const { data: policy, reload: reloadPolicy } = useApi<OptimizerPolicy>('/settings/optimizer');
   const { data: audit, reload: reloadAudit } = useApi<OptimizerAuditRes>('/optimizer/audit');
   const [busy, setBusy] = useState(false);
-  const [runningFile, setRunningFile] = useState<string>();
+  const [runningFiles, setRunningFiles] = useState<ReadonlySet<string>>(() => new Set());
+  const [visibleCount, setVisibleCount] = useState(20);
+
+  const setFileRunning = (fileId: string, active: boolean) => {
+    setRunningFiles((prev) => {
+      const next = new Set(prev);
+      if (active) next.add(fileId);
+      else next.delete(fileId);
+      return next;
+    });
+  };
 
   const save = async (patch: Partial<OptimizerPolicy>) => {
     setBusy(true);
@@ -590,7 +600,7 @@ export function MediaOptimizerPanel() {
   };
 
   const runAction = async (fileId: string, action: 'remux-mkv' | 'remux-mp4-faststart' | 'add-compat-audio' | 'strip-streams') => {
-    setRunningFile(fileId);
+    setFileRunning(fileId, true);
     try {
       const r = await api<{ detail: string }>('/optimizer/run', { method: 'POST', json: { fileId, action } });
       toast(r.detail);
@@ -598,19 +608,19 @@ export function MediaOptimizerPanel() {
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setRunningFile(undefined);
+      setFileRunning(fileId, false);
     }
   };
 
   const checkIntegrity = async (fileId: string) => {
-    setRunningFile(fileId);
+    setFileRunning(fileId, true);
     try {
       const r = await api<{ ok: boolean; detail: string }>(`/optimizer/integrity/${fileId}`, { method: 'POST' });
       toast(r.ok ? `Integrity OK: ${r.detail}` : `Integrity issue: ${r.detail}`);
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setRunningFile(undefined);
+      setFileRunning(fileId, false);
     }
   };
 
@@ -618,18 +628,11 @@ export function MediaOptimizerPanel() {
   return (
     <Panel
       title="Direct-Play media optimizer"
-      lede="Find files that trigger Plex or Jellyfin transcodes (legacy containers, TrueHD/DTS-HD without AAC/AC3, PGS-only subtitles) and fix them with lossless ffmpeg stream copy."
-      badge={<StatusPill tone={policy.enabled ? 'ok' : 'muted'}>{policy.enabled ? 'Active' : 'Manual'}</StatusPill>}
+      lede="Find files that trigger Plex or Jellyfin transcodes (legacy containers, TrueHD/DTS-HD without AAC/AC3, PGS-only subtitles) and fix them on demand with lossless ffmpeg stream copy."
+      badge={<StatusPill tone="muted">Manual</StatusPill>}
       actions={<button type="button" className="pill pill-glass pill-sm" onClick={reloadAudit}>Re-scan audit</button>}
     >
       <div className="settings-list">
-        <label className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Enable Direct-Play optimizer</span>
-            <small className="muted">Uses zero-reencode ffmpeg stream copy and atomic file swaps.</small>
-          </span>
-          <input type="checkbox" checked={policy.enabled} disabled={busy} onChange={(e) => void save({ enabled: e.target.checked })} />
-        </label>
         <div className="setting-row">
           <div className="setting-row-main">
             <span className="setting-row-title">Compatibility audio track</span>
@@ -661,39 +664,49 @@ export function MediaOptimizerPanel() {
           {audit.items.length === 0 ? (
             <p className="muted">Every scanned video file is Direct-Play friendly.</p>
           ) : (
-            <ul className="rows">
-              {audit.items.slice(0, 20).map((item) => {
-                const actionIssue = item.issues.find((x) => x.recommendedAction);
-                return (
-                  <li key={item.fileId} className="row">
-                    <div className="row-main">
-                      <span className="row-title">{item.title} <small className="muted">({bytes(item.size)})</small></span>
-                      <small className="muted row-sub">{item.issues.map((i) => i.label).join(' · ')}</small>
-                    </div>
-                    <div className="row-actions">
-                      {actionIssue?.recommendedAction && (
+            <>
+              <ul className="rows">
+                {audit.items.slice(0, visibleCount).map((item) => {
+                  const actionIssue = item.issues.find((x) => x.recommendedAction);
+                  const isRunning = runningFiles.has(item.fileId);
+                  return (
+                    <li key={item.fileId} className="row">
+                      <div className="row-main">
+                        <span className="row-title">{item.title} <small className="muted">({bytes(item.size)})</small></span>
+                        <small className="muted row-sub">{item.issues.map((i) => i.label).join(' · ')}</small>
+                      </div>
+                      <div className="row-actions">
+                        {actionIssue?.recommendedAction && (
+                          <button
+                            type="button"
+                            className="pill pill-white pill-sm"
+                            disabled={isRunning}
+                            onClick={() => void runAction(item.fileId, actionIssue.recommendedAction!)}
+                          >
+                            {isRunning ? 'Optimizing…' : actionIssue.recommendedAction === 'remux-mkv' ? 'Remux MKV' : actionIssue.recommendedAction === 'add-compat-audio' ? 'Add compat audio' : 'Optimize'}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className="pill pill-white pill-sm"
-                          disabled={runningFile === item.fileId}
-                          onClick={() => void runAction(item.fileId, actionIssue.recommendedAction!)}
+                          className="pill pill-glass pill-sm"
+                          disabled={isRunning}
+                          onClick={() => void checkIntegrity(item.fileId)}
                         >
-                          {runningFile === item.fileId ? 'Optimizing…' : actionIssue.recommendedAction === 'remux-mkv' ? 'Remux MKV' : actionIssue.recommendedAction === 'add-compat-audio' ? 'Add compat audio' : 'Optimize'}
+                          Verify file
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="pill pill-glass pill-sm"
-                        disabled={runningFile === item.fileId}
-                        onClick={() => void checkIntegrity(item.fileId)}
-                      >
-                        Verify file
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+              {audit.items.length > visibleCount && (
+                <div className="toolbar" style={{ marginTop: '0.5rem' }}>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => setVisibleCount((c) => c + 25)}>
+                    Show more ({audit.items.length - visibleCount} remaining)
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

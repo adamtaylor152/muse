@@ -9,12 +9,12 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { AGGREGATOR_HEADER } from '@muse/cache';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { dispatchAutomationHooks } from '../src/hooks.ts';
-import { canQueryIndexer, recordIndexerCall } from '../src/indexer-health.ts';
+import { canQueryIndexer, evaluateHitAndRun, recordIndexerCall, reserveIndexerSlot } from '../src/indexer-health.ts';
 import { migrate } from '../src/migrate.ts';
 import { cleanSubtitleContent, shiftSubtitleContent } from '../src/subtitles.ts';
 import { unpackDownloadArchives } from '../src/unpack.ts';
@@ -25,17 +25,19 @@ let db: pg.Pool;
 let schema = '';
 let workDir = '';
 
-function makeZip(entries: { name: string; data: Buffer }[]): Buffer {
+function makeZip(entries: { name: string; data: Buffer; corruptCrc?: boolean; symlink?: boolean }[]): Buffer {
   const locals: Buffer[] = [];
   const cds: Buffer[] = [];
   let offset = 0;
   for (const e of entries) {
     const nameBuf = Buffer.from(e.name, 'utf8');
     const comp = deflateRawSync(e.data);
+    const crc = e.corruptCrc ? ((crc32(e.data) ^ 0xffffffff) >>> 0) : (crc32(e.data) >>> 0);
     const local = Buffer.alloc(30 + nameBuf.length + comp.length);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(comp.length, 18);
     local.writeUInt32LE(e.data.length, 22);
     local.writeUInt16LE(nameBuf.length, 26);
@@ -45,12 +47,14 @@ function makeZip(entries: { name: string; data: Buffer }[]): Buffer {
 
     const cd = Buffer.alloc(46 + nameBuf.length);
     cd.writeUInt32LE(0x02014b50, 0);
-    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(0x0314, 4); // Unix made-by
     cd.writeUInt16LE(20, 6);
     cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
     cd.writeUInt32LE(comp.length, 20);
     cd.writeUInt32LE(e.data.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
+    if (e.symlink) cd.writeUInt32LE((0o120777 << 16) >>> 0, 38);
     cd.writeUInt32LE(offset, 42);
     nameBuf.copy(cd, 46);
     cds.push(cd);
@@ -117,20 +121,38 @@ test('pure helpers: subtitle HI/ad cleaning, ±ms timestamp shifting, and safe Z
   assert.ok(shifted.content.includes('00:00:02,500 --> 00:00:04,500'));
   assert.ok(shifted.content.includes('00:00:11,500 --> 00:00:13,750'));
 
-  // Auto-unpack test with zip-slip guard
+  // WebVTT timestamps without hours also shift properly
+  const vttShifted = shiftSubtitleContent('WEBVTT\n\n00:01.000 --> 00:03.000\nHello\n', 1500);
+  assert.equal(vttShifted.shiftedCues, 1);
+  assert.ok(vttShifted.content.includes('00:02.500 --> 00:04.500'));
+
+  // H&R requires BOTH minSeedRatio AND minSeedTimeMinutes when both are configured
+  assert.equal(evaluateHitAndRun(2.0, 60, { minSeedRatio: 1.0, minSeedTimeMinutes: 240 }).protected, true);
+  assert.equal(evaluateHitAndRun(0.5, 300, { minSeedRatio: 1.0, minSeedTimeMinutes: 240 }).protected, true);
+  assert.equal(evaluateHitAndRun(1.0, 240, { minSeedRatio: 1.0, minSeedTimeMinutes: 240 }).protected, false);
+
+  // Auto-unpack test with zip-slip, symlink, and CRC-32 guards
   const dlDir = await mkdtemp(join(workDir, 'dl-zip-'));
   const zipPath = join(dlDir, 'release.zip');
   await writeFile(zipPath, makeZip([
     { name: '../escaped.mkv', data: Buffer.from('evil') },
+    { name: 'link.mkv', data: Buffer.from('/etc/passwd'), symlink: true },
     { name: 'Dune.2021.mkv', data: Buffer.from('valid-mkv-bytes') },
   ]));
   const unpacked = await unpackDownloadArchives(dlDir);
   assert.ok(unpacked);
   assert.equal(unpacked.archives, 1);
-  assert.equal(await readFile(join(unpacked.stagingDir, 'Dune.2021.mkv'), 'utf8'), 'valid-mkv-bytes');
+  assert.equal(await readFile(join(unpacked.stagingDir, '0', 'Dune.2021.mkv'), 'utf8'), 'valid-mkv-bytes');
   assert.equal(await access(join(dlDir, 'escaped.mkv')).then(() => true, () => false), false, 'zip-slip blocked');
+  assert.equal(await access(join(unpacked.stagingDir, '0', 'link.mkv')).then(() => true, () => false), false, 'symlink blocked');
   await unpacked.cleanup();
   assert.equal(await access(unpacked.stagingDir).then(() => true, () => false), false, 'staging cleaned up');
+
+  // Corrupt CRC-32 ZIP is rejected
+  const badDir = await mkdtemp(join(workDir, 'dl-badzip-'));
+  await writeFile(join(badDir, 'corrupt.zip'), makeZip([{ name: 'bad.mkv', data: Buffer.from('corrupt-payload'), corruptCrc: true }]));
+  const badUnpacked = await unpackDownloadArchives(badDir);
+  assert.equal(badUnpacked, null, 'corrupt CRC-32 archive rejected');
 });
 
 test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Health, Bulk Root Move, and Automation Hooks', { skip }, async () => {
@@ -227,13 +249,19 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
     db,
     fetch: stubFetch,
     aggregator: 'https://agg.test',
-    optimizerRunner: async (_bin, args) => {
-      optimizerCalls.push(args);
+    optimizerRunner: async (bin, args) => {
+      optimizerCalls.push([bin, ...args]);
+      if (bin === 'ffprobe') {
+        return { stdout: JSON.stringify({ streams: [{ index: 1, codec_type: 'audio' }] }), stderr: '' };
+      }
       const outPath = args[args.length - 1];
       if (outPath && outPath !== '-') await writeFile(outPath, Buffer.alloc(4200, 0x33));
       return { stdout: '', stderr: '' };
     },
-    subtitleRunner: async (_bin, args) => {
+    subtitleRunner: async (bin, args) => {
+      if (bin === 'ffprobe') {
+        return { stdout: JSON.stringify({ streams: [{ codec_name: 'hdmv_pgs_subtitle', tags: { language: 'eng' } }, { codec_name: 'subrip', tags: { language: 'spa' } }] }), stderr: '' };
+      }
       const outPath = args[args.length - 1];
       if (outPath) await writeFile(outPath, '1\n00:00:02,000 --> 00:00:04,000\nExtracted embedded line.\n', 'utf8');
       return { stdout: '', stderr: '' };
@@ -282,6 +310,16 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
     assert.equal(intRes.statusCode, 200);
     assert.equal(intRes.json().ok, true);
 
+    // Compat audio uses numeric stream index (never :a:last) and respects addCompatAudio='off'
+    const compatRes = await app.inject({ method: 'POST', url: '/api/optimizer/run', payload: { fileId: fMkv!.id, action: 'add-compat-audio' } });
+    assert.equal(compatRes.statusCode, 200);
+    const compatFfmpegCall = optimizerCalls.find((c) => c[0] === 'ffmpeg' && c.includes('-c:a:1'));
+    assert.ok(compatFfmpegCall, 'add-compat-audio targets numeric stream index -c:a:1');
+    assert.ok(!compatFfmpegCall.some((a) => a.includes(':last')), 'never passes invalid :last specifier');
+    await app.inject({ method: 'PUT', url: '/api/settings/optimizer', payload: { addCompatAudio: 'off' } });
+    const compatOffRes = await app.inject({ method: 'POST', url: '/api/optimizer/run', payload: { fileId: fMkv!.id, action: 'add-compat-audio' } });
+    assert.equal(compatOffRes.statusCode, 400);
+
     // 2. Subtitle Studio via Aggregator API (ZERO local API key!) + clean + shift + extract
     const subSettings = (await app.inject({ url: '/api/settings/subtitles' })).json();
     assert.equal(subSettings.configured, true);
@@ -318,7 +356,22 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
       payload: { targetFileId: fMkv!.id, language: 'es' },
     });
     assert.equal(extractRes.statusCode, 200);
+    assert.equal(extractRes.json().streamIndex, 1, 'resolved matching spa text stream index #1');
     assert.ok((await readFile(extractRes.json().path, 'utf8')).includes('Extracted embedded line.'));
+
+    // Extracting a language with no embedded text track returns 404
+    const extractMissing = await app.inject({
+      method: 'POST',
+      url: `/api/works/${movie!.id}/subtitles/extract`,
+      payload: { targetFileId: fMkv!.id, language: 'fr' },
+    });
+    assert.equal(extractMissing.statusCode, 404);
+
+    // Cleaning non-.srt sidecars (e.g. .ass) is rejected with 400
+    const assPath = mkvPath.replace(/\.mkv$/, '.ja.ass');
+    await writeFile(assPath, '[Script Info]\nTitle: Anime\n', 'utf8');
+    const cleanAssRes = await app.inject({ method: 'POST', url: `/api/works/${movie!.id}/subtitles/clean`, payload: { path: assPath } });
+    assert.equal(cleanAssRes.statusCode, 400);
 
     // 3. Private Tracker H&R Protection + Indexer Health/Budgets
     const { rows: [ix] } = await db.query<{ id: string }>(
@@ -357,7 +410,13 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
     const healthAfter = (await app.inject({ url: '/api/indexers/health' })).json();
     assert.equal(healthAfter.indexers[0].consecutiveFailures, 0);
 
-    // 4. Unified Bulk Library Editor: on-disk root folder move + bulk monitor-preset
+    // Atomic grab slot reservation enforces dailyGrabLimit
+    const grab1 = await reserveIndexerSlot(db, ix!.id, { dailyGrabLimit: 1 }, 'grab');
+    assert.equal(grab1.allowed, true);
+    const grab2 = await reserveIndexerSlot(db, ix!.id, { dailyGrabLimit: 1 }, 'grab');
+    assert.equal(grab2.allowed, false);
+
+    // 4. Unified Bulk Library Editor: on-disk root folder move (with sidecars!) + bulk monitor-preset
     const moveRes = await app.inject({
       method: 'POST',
       url: '/api/works/bulk',
@@ -367,6 +426,11 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
     assert.equal(moveRes.json().movedFiles, 2);
     const { rows: movedRows } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [movie!.id]);
     assert.ok(movedRows.every((r) => r.path.startsWith(rootB)), 'both files physically moved into root-b');
+    assert.equal(
+      await access(join(rootB, 'Dune (2021)', 'Dune (2021) TrueHD.en.srt')).then(() => true, () => false),
+      true,
+      'subtitle sidecar moved alongside video file',
+    );
 
     const { rows: [show] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at) values ('series', 'Severance', now()) returning id`);
     await db.query(
@@ -419,16 +483,43 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
     assert.equal(whTest.json().status, 'ok');
     assert.equal(webhookCalls[0]?.body, '{"text":"Imported Dune: Part Two (2024)"}');
 
+    // Tag filter reads real work.tags column (['4k']); targetIds filter rejects works with null target_id
+    const tagHook = await app.inject({
+      method: 'POST',
+      url: '/api/hooks',
+      payload: {
+        name: '4K only',
+        kind: 'webhook',
+        events: ['import'],
+        filters: { tags: ['4k'] },
+        config: { url: 'https://hooks.test/4k' },
+      },
+    });
+    assert.equal(tagHook.statusCode, 201);
+    const targetFilterHook = await app.inject({
+      method: 'POST',
+      url: '/api/hooks',
+      payload: {
+        name: 'Specific target only',
+        kind: 'webhook',
+        events: ['import'],
+        filters: { targetIds: ['00000000-0000-0000-0000-000000000001'] },
+        config: { url: 'https://hooks.test/target' },
+      },
+    });
+    assert.equal(targetFilterHook.statusCode, 201);
+
     const dispatched = await dispatchAutomationHooks(
       db,
-      { event: 'import', workId: movie!.id, title: 'Dune', year: 2021, kind: 'movie', quality: '2160p REMUX' },
+      { event: 'import', workId: movie!.id, quality: '2160p REMUX' },
       {
         fetch: stubFetch,
         scriptRunner: async (p, _a, env) => { scriptCalls.push({ path: p, env }); return { stdout: 'ok', stderr: '' }; },
       },
     );
-    assert.equal(dispatched, 2);
+    assert.equal(dispatched, 3, 'matched generic webhook, script, and 4k tag hook, while skipping unmatched targetIds hook');
     assert.equal(scriptCalls[0]?.env.MUSE_TITLE, 'Dune');
+    assert.equal(scriptCalls[0]?.env.MUSE_TAGS, '4k');
 
     const runsRes = (await app.inject({ url: `/api/hooks/${whId}/runs` })).json();
     assert.equal(runsRes.runs.length, 2);

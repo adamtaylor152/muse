@@ -211,19 +211,25 @@ export function SubtitlesTab({ workId }: { workId: string }) {
                       <span className="chip" title={`${s.name} (${bytes(s.size)})`}>
                         {s.language.toUpperCase()} .{s.format} · {bytes(s.size)}
                       </span>
-                      <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void cleanSidecar(s)}>Clean HI/ads</button>
-                      <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void shiftSidecar(s, -500)}>−0.5s</button>
-                      <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void shiftSidecar(s, 500)}>+0.5s</button>
-                      <input
-                        type="number"
-                        aria-label={`Custom ms offset for ${s.name}`}
-                        placeholder="±ms"
-                        value={shiftMs[s.path] ?? ''}
-                        onChange={(e) => setShiftMs((prev) => ({ ...prev, [s.path]: e.target.value }))}
-                        style={{ width: '5rem', fontSize: '0.78rem', padding: '0.2rem 0.4rem' }}
-                      />
-                      {Number(shiftMs[s.path]) !== 0 && Number.isFinite(Number(shiftMs[s.path])) && (
-                        <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => void shiftSidecar(s, Number(shiftMs[s.path]))}>Shift</button>
+                      {s.format === 'srt' && (
+                        <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void cleanSidecar(s)}>Clean HI/ads</button>
+                      )}
+                      {(s.format === 'srt' || s.format === 'vtt') && (
+                        <>
+                          <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void shiftSidecar(s, -500)}>−0.5s</button>
+                          <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void shiftSidecar(s, 500)}>+0.5s</button>
+                          <input
+                            type="number"
+                            aria-label={`Custom ms offset for ${s.name}`}
+                            placeholder="±ms"
+                            value={shiftMs[s.path] ?? ''}
+                            onChange={(e) => setShiftMs((prev) => ({ ...prev, [s.path]: e.target.value }))}
+                            style={{ width: '5rem', fontSize: '0.78rem', padding: '0.2rem 0.4rem' }}
+                          />
+                          {Number(shiftMs[s.path]) !== 0 && Number.isFinite(Number(shiftMs[s.path])) && (
+                            <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => void shiftSidecar(s, Number(shiftMs[s.path]))}>Shift</button>
+                          )}
+                        </>
                       )}
                       <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void syncAudioSidecar(f, s)}>Auto-sync</button>
                       <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy} aria-label={`Delete ${s.name}`} onClick={() => void removeSidecar(s)}>×</button>

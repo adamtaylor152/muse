@@ -2,13 +2,12 @@
 // triggered by lifecycle events (grab, import, upgrade, rename, delete, request, health) with filters & run logs.
 import { execFile } from 'node:child_process';
 import { access, constants } from 'node:fs/promises';
-import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { logActivity } from './jobs.ts';
+import { healthHook, logActivity } from './jobs.ts';
 
-const execFileP = promisify(execFile);
+type Db = pg.Pool | pg.ClientBase;
 
 export const HOOK_EVENTS = ['grab', 'import', 'upgrade', 'rename', 'delete', 'request', 'health'] as const;
 export type HookEventType = (typeof HOOK_EVENTS)[number];
@@ -57,8 +56,43 @@ export type ScriptRunner = (
   timeoutMs: number,
 ) => Promise<{ stdout: string; stderr: string }>;
 
-const defaultScriptRunner: ScriptRunner = async (scriptPath, args, env, timeoutMs) =>
-  execFileP(scriptPath, args, { env: { ...process.env, ...env }, timeout: timeoutMs, maxBuffer: 512 * 1024, shell: false });
+const defaultScriptRunner: ScriptRunner = (scriptPath, args, env, timeoutMs) =>
+  new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const child = execFile(
+      scriptPath,
+      args,
+      { env: { ...process.env, ...env }, maxBuffer: 512 * 1024, shell: false },
+      (err, stdout, stderr) => {
+        clearTimeout(termTimer);
+        if (killTimer) clearTimeout(killTimer);
+        if (settled) return;
+        settled = true;
+        if (timedOut) {
+          reject(Object.assign(new Error(`Hook script timed out after ${timeoutMs}ms`), { name: 'TimeoutError', killed: true }));
+        } else if (err) {
+          reject(err);
+        } else {
+          resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+        }
+      },
+    );
+    const termTimer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        if (!settled) {
+          settled = true;
+          reject(Object.assign(new Error(`Hook script timed out after ${timeoutMs}ms (SIGKILL)`), { name: 'TimeoutError', killed: true }));
+        }
+      }, 2000);
+      killTimer.unref();
+    }, timeoutMs);
+    termTimer.unref();
+  });
 
 function isAllowedWebhookUrl(raw: string): boolean {
   try {
@@ -90,14 +124,14 @@ export function renderHookTemplate(template: string, payload: HookEventPayload):
 
 function matchesFilters(hook: AutomationHook, payload: HookEventPayload): boolean {
   const f = hook.filters ?? {};
-  if (f.mediaKinds?.length && payload.kind && !f.mediaKinds.includes(payload.kind as 'movie' | 'series' | 'album' | 'track')) {
+  if (f.mediaKinds?.length && (!payload.kind || !f.mediaKinds.includes(payload.kind as 'movie' | 'series' | 'album' | 'track'))) {
     return false;
   }
   if (f.tags?.length) {
     const have = new Set((payload.tags ?? []).map((t) => t.toLowerCase()));
     if (!f.tags.some((t) => have.has(t.toLowerCase()))) return false;
   }
-  if (f.targetIds?.length && payload.targetId && !f.targetIds.includes(payload.targetId)) {
+  if (f.targetIds?.length && (!payload.targetId || !f.targetIds.includes(payload.targetId))) {
     return false;
   }
   return true;
@@ -105,7 +139,7 @@ function matchesFilters(hook: AutomationHook, payload: HookEventPayload): boolea
 
 /** Executes one automation hook and records its result in `automation_hook_run`. */
 export async function executeHook(
-  db: pg.Pool,
+  db: Db,
   hook: AutomationHook,
   payload: HookEventPayload,
   opts: { fetch?: typeof fetch; scriptRunner?: ScriptRunner } = {},
@@ -116,6 +150,7 @@ export async function executeHook(
   let status: 'ok' | 'error' | 'timeout' = 'ok';
   let statusCode: number | undefined;
   let output = '';
+  let signal: AbortSignal | undefined;
 
   try {
     if (hook.kind === 'webhook') {
@@ -130,9 +165,10 @@ export async function executeHook(
         'user-agent': 'Muse360-Hook/1.0',
         ...(hook.config.headers ?? {}),
       };
-      const res = await fetchImpl(url, { method, headers, body, signal: AbortSignal.timeout(hook.timeoutMs) });
+      signal = AbortSignal.timeout(hook.timeoutMs);
+      const res = await fetchImpl(url, { method, headers, body, signal });
       statusCode = res.status;
-      output = (await res.text().catch(() => '')).slice(0, 1000);
+      output = (await res.text()).slice(0, 1000);
       if (!res.ok) status = 'error';
     } else {
       const scriptPath = (hook.config.scriptPath ?? '').trim();
@@ -156,7 +192,7 @@ export async function executeHook(
     }
   } catch (err) {
     const e = err as { name?: string; code?: string; killed?: boolean; message?: string };
-    status = e.name === 'TimeoutError' || e.killed ? 'timeout' : 'error';
+    status = signal?.aborted || e.name === 'TimeoutError' || e.killed ? 'timeout' : 'error';
     output = (e.message || 'Hook execution failed').slice(0, 1000);
   }
 
@@ -172,7 +208,7 @@ export async function executeHook(
 
 /** Dispatches all enabled hooks subscribed to `payload.event` (best-effort, enriches missing work metadata from DB). */
 export async function dispatchAutomationHooks(
-  db: pg.Pool,
+  db: Db,
   payload: HookEventPayload,
   opts: { fetch?: typeof fetch; scriptRunner?: ScriptRunner } = {},
 ): Promise<number> {
@@ -191,10 +227,9 @@ export async function dispatchAutomationHooks(
   if (!rows.length) return 0;
 
   let enriched = { ...payload };
-  if (payload.workId && (!payload.title || !payload.kind || !payload.tags)) {
+  if (payload.workId && (!payload.title || !payload.kind || !payload.tags || payload.targetId === undefined)) {
     const { rows: [w] } = await db.query<{ title: string; year: number | null; kind: string; path: string | null; target_id: string | null; tags: string[] | null }>(
-      `select title, year, kind, path, target_id,
-              array(select jsonb_array_elements_text(coalesce(metadata->'tags', '[]'::jsonb))) as tags
+      `select title, year, kind, path, target_id, coalesce(tags, '{}'::text[]) as tags
        from work where id = $1`,
       [payload.workId],
     );
@@ -231,6 +266,15 @@ export async function dispatchAutomationHooks(
   }
   return ran;
 }
+
+healthHook.onRaise = (db, a) => {
+  void dispatchAutomationHooks(db, {
+    event: 'health',
+    workId: a.workId ?? null,
+    title: a.title,
+    message: a.detail ? `${a.title}: ${a.detail}` : a.title,
+  }).catch(() => undefined);
+};
 
 const HOOK_BODY_SCHEMA = {
   type: 'object',
