@@ -491,4 +491,42 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/movie-night/pick` | Household Movie Night picker: enforces strictest participant rating cap (MPAA and TV), filters unwatched-by-all, ranks by shared taste, and includes direct Plex/Jellyfin Play URLs. |
 | GET, POST | `/api/movie-night/sessions`, `/api/movie-night/sessions/:id/vote` | Create a shareable household Movie Night ballot (enforcing participant & viewer rating caps) and cast serialized live votes to pick tonight's winner. |
 
+### Smart Backlog Hunter (`backlog-hunter.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/hunter/status` | Admin. Backlog counts (movies, TV, music), ETA days to clear, active guard state (remote streams, indexer API budget, quiet hours), and recent hunt runs. |
+| PUT | `/api/hunter/config` | Admin. Configure interval, per-run missing/upgrade batch limits, recheck cooldown days, priority (`newest-first` \| `oldest-missing` \| `most-requested` \| `near-complete`), remote-stream pause, budget cap %, and quiet hours. |
+| POST | `/api/hunter/run` | Admin. `{ dryRun?, force? }`: preview the next batch or run a paced hunt cycle immediately. |
+| POST | `/api/hunter/reset-cooldowns` | Admin. Clear per-title hunt cooldowns so the backlog can be re-swept immediately. |
+
+### Dual-Version 4K + 1080p Companion Manager (`companion-4k.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/companion-4k/overview` | Admin. Lists 4K/Remux titles, remote 4K transcode hotspots (from `play_history`), and active 1080p companions. |
+| PUT | `/api/companion-4k/config` | Admin. Configure automatic 1080p companion target, auto-sync tag, remote transcode threshold, and optional idle prune days. |
+| POST | `/api/companion-4k/works/:workId/enable`, `/prune` | Admin. Add a 1080p companion version & queue search, or safely prune/recycle the secondary 1080p file (respecting H&R). |
+| POST | `/api/companion-4k/sync` | Admin. `{ dryRun? }`: evaluate 4K companion rules and optional idle pruning now. |
+
+### Rich Household Newsletter & Digest Studio (`newsletter.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/newsletter/config` | Admin. Read or update weekly newsletter settings (title, lookback/frequency days, sections, Leaving Soon warnings, accent color, recipient rating-cap filtering) plus delivery log. |
+| GET | `/api/newsletter/preview` | Admin. `?ratingCap=` optional: live dark-mode HTML and plain-text digest preview with posters, ratings, and direct Play links. |
+| POST | `/api/newsletter/send` | Admin. `{ force? }`: deliver multipart HTML emails and rich chat digests to enabled `media.digest` channels (enforcing per-user rating caps). |
+
+### Actionable Media Issue Auto-Fix Studio (`issue-remediation.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/issues/:id/remediations` | Issue manager. Contextual 1-click remediation recommendations (`fetch-subtitles`, `optimize-direct-play`, `check-integrity`, `replace-release`) and recent grab ID. |
+| POST | `/api/issues/:id/remediate` | Issue manager. `{ action, resolveNow? }`: execute the chosen auto-fix, post a summary comment, notify reporter when resolved, and auto-resolve queued replacements upon import. |
+
+### Prowlarr Live Auto-Sync, Aggregator Presets & Diagnostic Search (`indexer-ops.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/indexers/presets` | Admin. `?protocol&privacy&category`: curated Torznab/Newznab templates from the Aggregator API (with built-in fallback) and local install status. |
+| POST | `/api/indexers/presets/:id/install` | Admin. One-click install a preset with recommended daily API/grab budgets, H&R floors, and optional FlareSolverr/proxy URLs. |
+| GET, PUT | `/api/indexers/prowlarr/sync` | Admin. Configure scheduled Prowlarr auto-sync (URL, sealed API key, interval hours, disable-removed toggle). |
+| POST | `/api/indexers/prowlarr/sync/run` | Admin. Run a live Prowlarr indexer sync immediately (add new, update changed keys/names, optionally disable removed). |
+| POST | `/api/indexers/test-search` | Admin. `{ query, kind?, targetId?, indexerIds? }`: query enabled indexers in parallel and compare latency, hit counts, and Quality Target verdicts side-by-side. |
+
 Everything outside `/api` serves the web app (`web.ts`).

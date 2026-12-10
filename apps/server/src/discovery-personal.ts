@@ -12,7 +12,7 @@ async function playUrlForWork(db: pg.Pool, workId: string): Promise<string | nul
   const { rows: [m] } = await db.query<{ kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; settings: { url: string; token: string; machineId?: string }; key: string }>(
     `select s.kind, s.settings, m.key
      from media_item m join media_server s on s.id = m.server_id
-     where m.work_id = $1 order by m.synced_at desc limit 1`,
+     where m.work_id = $1 order by m.seen_at desc limit 1`,
     [workId],
   );
   if (!m) return null;

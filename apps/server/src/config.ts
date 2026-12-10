@@ -111,6 +111,12 @@ export const INDEXER_OPTIONS = {
   dailyApiLimit: 0,
   /** Daily grab limit for this indexer (0 = unlimited). */
   dailyGrabLimit: 0,
+  /** Optional HTTP/HTTPS proxy URL for outbound indexer requests. */
+  proxyUrl: '',
+  /** Optional FlareSolverr v1 endpoint (e.g. http://flaresolverr:8191/v1) used on Cloudflare 403/503 challenges. */
+  flaresolverrUrl: '',
+  /** Optional sync manager tag (e.g. 'prowlarr') for live automated indexer syncing. */
+  managedBy: '',
 };
 /** Per-download-client options. Lower priority numbers are tried first among clients for the same protocol. */
 export const CLIENT_OPTIONS = { priority: 1, addPaused: false, removeCompleted: false };
@@ -132,6 +138,9 @@ export const optionsSchema = (table: 'indexer' | 'download_client') => ({
       minSeedTimeMinutes: { type: 'integer', minimum: 0, maximum: 10_000_000 },
       dailyApiLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
       dailyGrabLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
+      proxyUrl: { type: 'string', maxLength: 500 },
+      flaresolverrUrl: { type: 'string', maxLength: 500 },
+      managedBy: { type: 'string', maxLength: 40 },
     }
     : { priority: { type: 'integer', minimum: 1, maximum: 50 }, addPaused: { type: 'boolean' }, removeCompleted: { type: 'boolean' } },
 });
