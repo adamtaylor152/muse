@@ -106,10 +106,9 @@ function resolveImageFile(u: string): string | null {
       const rel = /\/release\/([0-9a-f-]{36})/i.exec(parsed.pathname);
       const alb = rg ? albumByMbid.get(rg[1]!.toLowerCase()) : rel ? albumByRelease.get(rel[1]!.toLowerCase()) : undefined;
       if (!alb) return null;
-      if (alb.coverArt) {
-        const f = join(ARTWORK_DIR, alb.coverArt);
-        if (existsSync(f)) return f;
-      }
+      if (alb.coverArt && existsSync(join(ARTWORK_DIR, alb.coverArt))) return join(ARTWORK_DIR, alb.coverArt);
+      const canonical = join(ARTWORK_DIR, `album-${alb.mbid}.jpg`);
+      if (existsSync(canonical)) return canonical;
       const gen = join(GENERATED_DIR, `album-${alb.mbid}.jpg`);
       return existsSync(gen) ? gen : null;
     }
@@ -119,6 +118,8 @@ function resolveImageFile(u: string): string | null {
       if (m) {
         const mv = movieById.get(Number(m[1]));
         if (mv?.posterArt && existsSync(join(ARTWORK_DIR, mv.posterArt))) return join(ARTWORK_DIR, mv.posterArt);
+        const canonical = join(ARTWORK_DIR, `movie-${m[1]}.jpg`);
+        if (existsSync(canonical)) return canonical;
         const gen = join(GENERATED_DIR, `movie-${m[1]}.jpg`);
         return existsSync(gen) ? gen : null;
       }
@@ -126,6 +127,8 @@ function resolveImageFile(u: string): string | null {
       if (m) {
         const sh = showById.get(Number(m[1]));
         if (sh?.posterArt && existsSync(join(ARTWORK_DIR, sh.posterArt))) return join(ARTWORK_DIR, sh.posterArt);
+        const canonical = join(ARTWORK_DIR, `tv-${m[1]}.jpg`);
+        if (existsSync(canonical)) return canonical;
         const gen = join(GENERATED_DIR, `tv-${m[1]}.jpg`);
         return existsSync(gen) ? gen : null;
       }
@@ -134,11 +137,15 @@ function resolveImageFile(u: string): string | null {
         const id = Number(m[1]);
         const item = movieById.get(id) ?? showById.get(id);
         if (item?.backdropArt && existsSync(join(ARTWORK_DIR, item.backdropArt))) return join(ARTWORK_DIR, item.backdropArt);
+        const canonical = join(ARTWORK_DIR, `bg-${id}.jpg`);
+        if (existsSync(canonical)) return canonical;
         const gen = join(GENERATED_DIR, `bg-${id}.jpg`);
         return existsSync(gen) ? gen : null;
       }
       m = /^tour_person_(\d+)\.jpg$/i.exec(file);
       if (m) {
+        const canonical = join(ARTWORK_DIR, `person-${m[1]}.jpg`);
+        if (existsSync(canonical)) return canonical;
         const gen = join(GENERATED_DIR, `person-${m[1]}.jpg`);
         return existsSync(gen) ? gen : null;
       }
