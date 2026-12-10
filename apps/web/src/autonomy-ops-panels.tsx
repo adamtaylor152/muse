@@ -814,8 +814,8 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
               <input type="url" placeholder="http://prowlarr:9696" value={pUrl} onChange={(e) => setPUrl(e.target.value)} />
             </label>
             <label className="select-label">
-              <span>API key {syncData?.hasApiKey ? '(saved)' : ''}</span>
-              <input type="password" placeholder={syncData?.hasApiKey ? '••••••••' : 'Paste API key'} value={pKey} onChange={(e) => setPKey(e.target.value)} />
+              <span>Prowlarr key {syncData?.hasApiKey ? '(saved)' : ''}</span>
+              <input type="password" placeholder={syncData?.hasApiKey ? '••••••••' : 'Paste Prowlarr key'} value={pKey} onChange={(e) => setPKey(e.target.value)} />
             </label>
             <label className="select-label">
               <span>Every (hrs)</span>
@@ -876,7 +876,7 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
                       </label>
                       {p.requiresApiKey && (
                         <label className="select-label">
-                          <span>API key</span>
+                          <span>Preset key</span>
                           <input type="password" placeholder="Required" value={presetKey} onChange={(e) => setPresetKey(e.target.value)} />
                         </label>
                       )}
