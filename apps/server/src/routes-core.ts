@@ -198,6 +198,13 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   }, async (req, reply) => {
     const { monitored, targetId, ordering, versions, tags } = req.body;
     if (versions) {
+      if (versions.length) {
+        const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
+        if (!wk) throw notFound('Title');
+        if (wk.kind === 'album' || wk.kind === 'track' || wk.kind === 'artist') {
+          return reply.code(400).send({ error: 'Extra versions are not supported for music' });
+        }
+      }
       // Extra copies at other quality targets (e.g. 4K next to 1080p); each is searched and upgraded on its own.
       const known = await db.query(`select 1 from quality_target where id = any ($1::uuid[])`, [versions]);
       if (known.rowCount !== versions.length) return reply.code(400).send({ error: 'Unknown quality target' });
@@ -474,9 +481,42 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     if (req.body.type === 'artist' || req.body.type === 'album') {
       if (!req.body.mbid) return reply.code(400).send({ error: 'Pick a MusicBrainz match first' });
       const ns = req.body.type === 'artist' ? 'artist' : 'release_group';
-      const { rows: [owner] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'musicbrainz' and namespace = $1 and value = $2`, [ns, req.body.mbid]);
-      if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another item in your library already has that MusicBrainz match. Merge the two under Library health.' });
-      await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', $1, $2, $3) on conflict do nothing`, [ns, req.body.mbid, req.params.id]);
+      const mbid = req.body.mbid.toLowerCase();
+      const client = await db.connect();
+      try {
+        await client.query('begin');
+        const { rows: [work] } = await client.query<{ id: string }>(`select id from work where id = $1 for update`, [req.params.id]);
+        if (!work) { await client.query('rollback'); return reply.code(404).send({ error: 'Not found' }); }
+        const { rows: [owner] } = await client.query<{ work_id: string | null; value: string }>(
+          `select work_id, value from external_id where provider = 'musicbrainz' and namespace = $1 and lower(value) = $2 for update`,
+          [ns, mbid],
+        );
+        if (owner?.work_id && owner.work_id !== req.params.id) {
+          await client.query('rollback');
+          return reply.code(409).send({ error: 'Another item in your library already has that MusicBrainz match. Merge the two under Library health.' });
+        }
+        await client.query(
+          `delete from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = $2 and status = 'current' and lower(value) <> $3`,
+          [req.params.id, ns, mbid],
+        );
+        if (owner) {
+          await client.query(
+            `update external_id set work_id = $1, status = 'current', redirect_to = null where provider = 'musicbrainz' and namespace = $2 and value = $3`,
+            [req.params.id, ns, owner.value],
+          );
+        } else {
+          await client.query(
+            `insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', $1, $2, $3) on conflict do nothing`,
+            [ns, mbid, req.params.id],
+          );
+        }
+        await client.query('commit');
+      } catch (err) {
+        await client.query('rollback');
+        throw err;
+      } finally {
+        client.release();
+      }
       if (req.body.type === 'artist') await enqueue(db, 'sync-artists', {}, { dedupeKey: 'sync-artists' });
       else await enqueue(db, 'sync-album-tracks', { workId: req.params.id }, { dedupeKey: `sync-album-tracks:${req.params.id}` });
       return reply.code(202).send({ queued: true });

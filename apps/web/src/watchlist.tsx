@@ -72,11 +72,18 @@ export function WatchlistPage() {
   const [tab, setTab] = useState<'all' | 'video' | 'music'>('all');
   const { data: sync } = useApi<{ plex: boolean; enabled: boolean }>('/me/watchlist');
   const trakt = useApi<{ connected: boolean }>(useMe() ? '/me/trakt' : null).data?.connected;
+  const videoLoaded = list !== undefined;
+  const musicLoaded = musicList !== undefined;
   const videoCount = list?.length ?? 0;
   const musicCount = musicList?.length ?? 0;
   const showVideo = tab === 'all' || tab === 'video';
   const showMusic = tab === 'all' || tab === 'music';
-  const empty = (tab === 'video' && videoCount === 0) || (tab === 'music' && musicCount === 0) || (tab === 'all' && videoCount === 0 && musicCount === 0);
+  const loading = tab === 'video' ? !videoLoaded : tab === 'music' ? !musicLoaded : (!videoLoaded || !musicLoaded);
+  const empty = !loading && (
+    (tab === 'video' && videoCount === 0)
+    || (tab === 'music' && musicCount === 0)
+    || (tab === 'all' && videoCount === 0 && musicCount === 0)
+  );
   return (
     <div className="page">
       <div className="page-head">
@@ -95,7 +102,7 @@ export function WatchlistPage() {
         {sync?.enabled ? <>What you add is asked for, with your usual approval and limits (<Link to="/settings">Settings</Link>).</>
           : <>To have what you add asked for, turn it on in <Link to="/settings">Settings</Link>.</>}
       </p>
-      {!list ? <p className="empty">Loading…</p>
+      {loading ? <p className="empty">Loading…</p>
         : empty ? (
           <div className="empty-card">
             <LogoMark size={28} />
@@ -107,7 +114,7 @@ export function WatchlistPage() {
             {showVideo && videoCount > 0 && (
               <section aria-label="Movies and TV watchlist">
                 {tab === 'all' && musicCount > 0 && <h2 style={{ marginBottom: '0.75rem' }}>Movies &amp; TV</h2>}
-                <div className="grid">{list.map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>
+                <div className="grid">{(list ?? []).map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>
               </section>
             )}
             {showMusic && musicCount > 0 && (

@@ -148,7 +148,7 @@ export function SmartCollectionsPanel() {
         },
       });
       toast(`Created smart collection “${name.trim()}”.`);
-      setName(''); setGenres(''); setResolution(''); setHdr(''); setMinRating(''); setYearMin(''); setYearMax(''); setUnwatchedOnly(false); setSeasonStart(''); setSeasonEnd('');
+      setName(''); setGenres(''); setResolution(''); setHdr(''); setLossless(false); setAudioFormat(''); setMinRating(''); setYearMin(''); setYearMax(''); setUnwatchedOnly(false); setSeasonStart(''); setSeasonEnd('');
       setCreating(false);
       reload();
     } catch (e) {

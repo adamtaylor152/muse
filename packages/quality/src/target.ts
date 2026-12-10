@@ -20,6 +20,12 @@ export const DEFAULT_ORDER: CriterionKey[] = [
   'releaseGroup', 'streamingService', 'edition', 'customRules', 'indexer', 'size',
 ];
 
+export type DelayProtocol = 'usenet' | 'torrent';
+export type ReleaseProtocol = DelayProtocol | 'soulseek';
+
+/** Protocols whose releases carry publication timestamps and natively support quality delays. */
+export const DELAY_SUPPORTED_PROTOCOLS: readonly DelayProtocol[] = ['usenet', 'torrent'];
+
 /** "Keep upgrading until 1080p WEB-DL from a trusted group." Every field given must be reached. */
 export type UpgradeUntil = {
   resolution?: Resolution;
@@ -53,8 +59,13 @@ export type QualityTarget = {
   sizeAround?: { episodeMb?: number; movieMb?: number };
   /** stopAfterDays: 0 turns upgrades off. */
   upgrade?: { until?: UpgradeUntil; stopAfterDays?: number };
-  /** Wait this long after a release appears for something better (only this protocol, if set). */
-  delay?: { minutes: number; protocol?: 'usenet' | 'torrent' };
+  /**
+   * Wait this long after a release appears for something better (only this protocol, if set).
+   * Release delays require a publication or persisted first-seen timestamp (`ageMinutes`);
+   * Soulseek peer results carry no publication date and do not support delays unless a caller
+   * supplies a persisted first-seen age.
+   */
+  delay?: { minutes: number; protocol?: DelayProtocol };
   /** Ranking priority, most important first. Criteria left out still enforce Must/Never. */
   criteriaOrder: CriterionKey[];
   /** Advanced escape hatch, matched against the raw release name. */
@@ -67,7 +78,8 @@ export type Candidate = {
   title: string;
   sizeBytes?: number;
   indexer?: string;
-  protocol?: 'usenet' | 'torrent' | 'soulseek';
+  protocol?: ReleaseProtocol;
+  /** Minutes since the release was published (or first seen for timestamp-less protocols like Soulseek). */
   ageMinutes?: number;
   seeders?: number;
   flags?: IndexerFlag[];

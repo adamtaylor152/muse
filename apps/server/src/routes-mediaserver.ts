@@ -1,8 +1,8 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import {
   checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer, SubsonicServer,
-  type Alias as MsAlias, type Fetch, type MediaServerEvent, type PlexItem,
+  type Alias as MsAlias, type Fetch, type JellyfinItem, type MediaServerEvent, type PlexItem, type SubsonicSong,
 } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -91,7 +91,13 @@ type SyncItem = {
   title: string; year?: number; season?: number; episode?: number;
   durationMs?: number; aliases: MsAlias[]; files: string[]; viewCount: number; lastViewedAt?: number; addedAt?: number;
 };
-const JF_TYPE: Record<string, 'movie' | 'show'> = { Movie: 'movie', Series: 'show' };
+const JF_TYPE: Record<string, SyncItem['type']> = {
+  Movie: 'movie',
+  Series: 'show',
+  MusicArtist: 'artist',
+  MusicAlbum: 'album',
+  Audio: 'track',
+};
 
 /** Episodes follow their show: same work, and the library episode with the same season and episode number. */
 export async function matchEpisodes(db: pg.Pool, serverId: string, showKey?: string) {
@@ -110,25 +116,77 @@ export async function matchEpisodes(db: pg.Pool, serverId: string, showKey?: str
 export async function matchTracks(db: pg.Pool, serverId: string, albumKey?: string) {
   await db.query(
     `update media_item t set work_id = a.work_id,
-       unit_id = (select u.id from unit u where u.work_id = a.work_id and u.kind = 'track'
-                  and (coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) = t.episode or lower(u.title) = lower(t.title))
-                  order by (coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) = t.episode) desc limit 1)
+       unit_id = (
+         select u.id from unit u
+         cross join lateral (
+           select
+             coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) as track_no,
+             coalesce(case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int end, (u.numbering->'disc'->>'number')::int, (u.numbering->'track'->>'disc')::int) as disc_no
+         ) n
+         where u.work_id = a.work_id and u.kind = 'track'
+           and (
+             (n.track_no = t.episode and (t.season is null or n.disc_no is null or n.disc_no = t.season))
+             or lower(u.title) = lower(t.title)
+           )
+         order by
+           case
+             when n.track_no = t.episode and t.season is not null and n.disc_no is not null and n.disc_no = t.season then 0
+             when n.track_no = t.episode and (t.season is null or n.disc_no is null) and lower(u.title) = lower(t.title) then 1
+             when n.track_no = t.episode and (t.season is null or n.disc_no is null) then 2
+             else 3
+           end,
+           n.disc_no nulls last,
+           n.track_no nulls last
+         limit 1
+       )
      from media_item a
      where t.server_id = $1 and t.type = 'track' and a.server_id = t.server_id and a.key = t.parent_key and ($2::text is null or t.parent_key = $2)`,
+    [serverId, albumKey ?? null],
+  );
+  // Tracks whose album isn't in the library can still match a standalone track work by recording MBID or title + artist/album.
+  await db.query(
+    `update media_item t set work_id = (
+       select w.id from work w
+       where w.kind = 'track' and w.added_at is not null and w.status = 'active'
+         and (
+           exists (
+             select 1 from external_id e, jsonb_array_elements(t.guids) g
+             where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'recording' and e.status = 'current'
+               and g->>'provider' = 'musicbrainz' and lower(g->>'value') = lower(e.value)
+           )
+           or (
+             lower(w.title) = lower(t.title)
+             and t.parent_title is not null
+             and (
+               lower(coalesce(w.metadata->>'artistName', '')) = lower(t.parent_title)
+               or lower(coalesce(w.metadata->>'albumTitle', '')) = lower(t.parent_title)
+             )
+           )
+         )
+       limit 1
+     )
+     where t.server_id = $1 and t.type = 'track' and t.work_id is null and ($2::text is null or t.parent_key = $2)`,
     [serverId, albumKey ?? null],
   );
   await db.query(`update media_item set match = case when work_id is null then 'unmatched' else 'matched' end where server_id = $1 and type = 'track' and ($2::text is null or parent_key = $2)`, [serverId, albumKey ?? null]);
 }
 
-/** Direct "Play on Plex" / "Play on Jellyfin" URL for a server item. */
+/** Direct "Play on Plex" / "Play on Jellyfin" / "Play on Subsonic" URL for a server item. */
 export function playUrlFor(row: Pick<ServerRow, 'kind' | 'settings'>, key: string, machineId?: string): string | undefined {
   if (row.kind === 'plex') {
     const mid = machineId ?? row.settings.machineId;
     if (!mid) return undefined;
-    return `https://app.plex.tv/desktop/#!/server/${mid}/details?key=${encodeURIComponent(`/library/metadata/${key}`)}`;
+    return `https://app.plex.tv/desktop/#!/server/${encodeURIComponent(mid)}/details?key=${encodeURIComponent(`/library/metadata/${key}`)}`;
   }
   const base = row.settings.url.replace(/\/+$/, '');
-  return row.kind === 'emby' ? `${base}/web/index.html#!/item?id=${key}` : `${base}/web/#/details?id=${key}`;
+  if (row.kind === 'subsonic') {
+    const cleanKey = encodeURIComponent(key.replace(/^(artist|album):/, ''));
+    const path = key.startsWith('artist:') ? `/app/#/artist/${cleanKey}/show` : key.startsWith('album:') ? `/app/#/album/${cleanKey}/show` : `/app/#/song`;
+    return `${base}${path}`;
+  }
+  return row.kind === 'emby'
+    ? `${base}/web/index.html#!/item?id=${encodeURIComponent(key)}`
+    : `${base}/web/#/details?id=${encodeURIComponent(key)}`;
 }
 
 /** Marks approved/imported requests available once a media server confirms the title, and notifies each requester with a Play link. */
@@ -172,6 +230,74 @@ async function matchMusicWork(db: pg.Pool, item: SyncItem, aliases: Alias[]): Pr
   return undefined;
 }
 
+async function subsonicCall<T>(
+  row: Pick<ServerRow, 'settings'>,
+  endpoint: string,
+  params: Record<string, string | undefined> = {},
+  fetchImpl: Fetch = fetch,
+): Promise<{ status: string; error?: { code: number; message: string } } & T> {
+  const base = row.settings.url.replace(/\/+$/, '');
+  const salt = randomBytes(6).toString('hex');
+  const token = createHash('md5').update((row.settings.password ?? '') + salt).digest('hex');
+  const qs = new URLSearchParams({ u: row.settings.username ?? '', t: token, s: salt, v: '1.16.1', c: 'MUSE', f: 'json' });
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined) qs.set(k, v);
+  }
+  const res = await fetchImpl(`${base}/rest/${endpoint}?${qs}`, { headers: { accept: 'application/json' } });
+  if (!res.ok) throw new Error(`Subsonic ${endpoint} failed (${res.status})`);
+  const body = (await res.json()) as { 'subsonic-response'?: { status: string; error?: { code: number; message: string } } & T };
+  const r = body['subsonic-response'];
+  if (!r || r.status !== 'ok') throw new Error(r?.error?.message ?? `Subsonic ${endpoint} failed`);
+  return r;
+}
+
+/** Pages through the full Subsonic album catalog; reports `complete: false` if any page or album request fails. */
+async function readSubsonicCatalog(row: Pick<ServerRow, 'settings'>, fetchImpl?: Fetch): Promise<{ songs: SubsonicSong[]; complete: boolean; errors: string[] }> {
+  const f = fetchImpl ?? fetch;
+  const pageSize = 500;
+  const albumIds: string[] = [];
+  const seenAlbums = new Set<string>();
+  const errors: string[] = [];
+  let complete = true;
+
+  for (let offset = 0; ; offset += pageSize) {
+    let page: { id: string }[];
+    try {
+      const r = await subsonicCall<{ albumList2?: { album?: { id: string }[] } }>(
+        row,
+        'getAlbumList2.view',
+        { type: 'alphabeticalByName', size: String(pageSize), offset: String(offset) },
+        f,
+      );
+      page = r.albumList2?.album ?? [];
+    } catch (err) {
+      complete = false;
+      errors.push((err as Error).message);
+      break;
+    }
+    let added = 0;
+    for (const alb of page) {
+      if (!alb?.id || seenAlbums.has(alb.id)) continue;
+      seenAlbums.add(alb.id);
+      albumIds.push(alb.id);
+      added++;
+    }
+    if (page.length < pageSize || added === 0) break;
+  }
+
+  const songs: SubsonicSong[] = [];
+  for (const id of albumIds) {
+    try {
+      const d = await subsonicCall<{ album?: { song?: SubsonicSong[] } }>(row, 'getAlbum.view', { id }, f);
+      if (d.album?.song) songs.push(...d.album.song);
+    } catch (err) {
+      complete = false;
+      errors.push((err as Error).message);
+    }
+  }
+  return { songs, complete, errors };
+}
+
 /**
  * Copies every movie, show, episode, artist, album and track on the media servers into media_item and matches them to
  * the library by IDs (or name for music); optionally adds missing titles. Items without a match are kept so they can
@@ -179,6 +305,7 @@ async function matchMusicWork(db: pg.Pool, item: SyncItem, aliases: Alias[]): Pr
  */
 export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; quick?: boolean; fetch?: Fetch } = {}) {
   const { rows } = await db.query<ServerRow>(`select id, kind, name, settings from media_server`);
+  let syncFailure: Error | undefined;
   for (const row of rows) {
     if (opts.quick && row.kind !== 'plex') continue; // only Plex says which libraries changed
     const started = (await db.query<{ now: Date }>(`select now()`)).rows[0]!.now;
@@ -186,6 +313,7 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     const synced: string[] = [];
     let sectionState: Record<string, number> = {};
     let machineId = row.settings.machineId;
+    let subsonicErrors: string[] = [];
     if (row.kind === 'plex') {
       const seen = (await getSetting<Record<string, number>>(db, `media.sections:${row.id}`)) ?? {};
       // Not push(...got): a big library has more episodes than a call can take arguments.
@@ -211,12 +339,11 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
         return got;
       })) items.push(it);
     } else if (row.kind === 'subsonic') {
-      const sub = connect(row, opts.fetch) as SubsonicServer;
-      synced.push('all');
-      const songs = await sub.librarySongs(250);
+      const catalog = await readSubsonicCatalog(row, opts.fetch);
+      subsonicErrors = catalog.errors;
       const seenArtists = new Set<string>();
       const seenAlbums = new Set<string>();
-      for (const s of songs) {
+      for (const s of catalog.songs) {
         if (s.artistId && s.artist && !seenArtists.has(s.artistId)) {
           seenArtists.add(s.artistId);
           items.push({ key: `artist:${s.artistId}`, section: 'all', type: 'artist', title: s.artist, aliases: [], files: [], viewCount: 0 });
@@ -232,17 +359,50 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
           files: s.path ? [s.path] : [], viewCount: 0,
         });
       }
+      if (catalog.complete) {
+        synced.push('all');
+        await resolve(db, `ms-sync:${row.id}`);
+      } else {
+        await raise(db, {
+          kind: 'media-server-sync',
+          title: `Couldn’t finish syncing ${row.name}`,
+          detail: `${subsonicErrors[0] ?? 'Catalog read was incomplete'} (${subsonicErrors.length} ${subsonicErrors.length === 1 ? 'request' : 'requests'} failed). Existing library matches were kept; try syncing again.`,
+          actions: [{ label: 'Sync again', action: 'media-sync' }, { label: 'Dismiss', action: 'dismiss' }],
+          dedupeKey: `ms-sync:${row.id}`,
+        });
+        syncFailure ??= new Error(`Subsonic sync incomplete for ${row.name}: ${subsonicErrors[0] ?? 'catalog read failed'}`);
+      }
     } else {
       const jf = connect(row, opts.fetch) as JellyfinServer;
-      synced.push('all');
+      const jfRaw: JellyfinItem[] = [];
       for (let start = 0; ; start += 500) {
-        const page = await jf.items({ includeItemTypes: ['Movie', 'Series'], startIndex: start, limit: 500 });
-        for (const i of page.items) {
-          const type = JF_TYPE[i.type];
-          if (type) items.push({ key: i.id, section: 'all', type, title: i.name, year: i.year, aliases: i.aliases, files: i.path ? [i.path] : [], viewCount: i.playCount ?? 0, lastViewedAt: i.lastPlayedAt ? Date.parse(i.lastPlayedAt) / 1000 : undefined, addedAt: i.addedAt ? Date.parse(i.addedAt) / 1000 : undefined });
-        }
+        const page = await jf.items({ includeItemTypes: ['Movie', 'Series', 'MusicArtist', 'MusicAlbum', 'Audio'], startIndex: start, limit: 500 });
+        jfRaw.push(...page.items);
         if (page.items.length < 500) break;
       }
+      const jfById = new Map(jfRaw.map((i) => [i.id, i]));
+      for (const i of jfRaw) {
+        const type = JF_TYPE[i.type];
+        if (!type) continue;
+        const parent = i.parentId ? jfById.get(i.parentId) : undefined;
+        items.push({
+          key: i.id,
+          section: 'all',
+          type,
+          parentKey: type === 'album' || type === 'track' ? i.parentId : undefined,
+          parentTitle: (type === 'album' && parent?.type === 'MusicArtist') || (type === 'track' && parent?.type === 'MusicAlbum') ? parent.name : undefined,
+          title: i.name,
+          year: i.year,
+          season: type === 'track' ? i.parentIndexNumber : undefined,
+          episode: type === 'track' ? i.indexNumber : undefined,
+          aliases: i.aliases,
+          files: i.path ? [i.path] : [],
+          viewCount: i.playCount ?? 0,
+          lastViewedAt: i.lastPlayedAt ? Date.parse(i.lastPlayedAt) / 1000 : undefined,
+          addedAt: i.addedAt ? Date.parse(i.addedAt) / 1000 : undefined,
+        });
+      }
+      synced.push('all');
     }
     if (opts.quick && !synced.length) continue;
 
@@ -287,8 +447,10 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     }
     await matchEpisodes(db, row.id);
     await matchTracks(db, row.id);
-    // Gone from the server (only in the libraries read this time).
-    await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, synced, started]);
+    // Gone from the server (only in the libraries read completely this time).
+    if (synced.length) {
+      await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, synced, started]);
+    }
     if (row.kind === 'plex') await setSetting(db, `media.sections:${row.id}`, sectionState);
 
     const unmatched = (await db.query<{ n: number }>(`select count(*)::int as n from media_item where server_id = $1 and match = 'unmatched' and type not in ('episode', 'track')`, [row.id])).rows[0]!.n;
@@ -300,9 +462,10 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
       });
     } else await resolve(db, `ms-unmatched:${row.id}`);
     if (!opts.quick || added || items.length) {
-      await logActivity(db, { kind: 'media-sync', message: `Synced ${row.name}: ${matched} matched${added ? `, ${added} added to the library` : ''}${unmatched ? `, ${unmatched} not matched` : ''}`, data: { serverId: row.id, matched, added, unmatched, items: items.length } });
+      await logActivity(db, { kind: 'media-sync', message: `Synced ${row.name}: ${matched} matched${added ? `, ${added} added to the library` : ''}${unmatched ? `, ${unmatched} not matched` : ''}${subsonicErrors.length ? ` (${subsonicErrors.length} failed)` : ''}`, data: { serverId: row.id, matched, added, unmatched, items: items.length, ...(subsonicErrors.length ? { errors: subsonicErrors.length } : {}) } });
     }
   }
+  if (syncFailure) throw syncFailure;
 }
 
 /** The server's ID for a title, so "Play on Plex" links and webhooks find it. */
@@ -408,21 +571,15 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
        where e.work_id = $1 and e.provider = m.kind order by m.name`, [req.params.id]);
     const links: { server: string; kind: string; url: string }[] = [];
     for (const r of rows) {
+      let mid: string | undefined;
       if (r.kind === 'plex') {
-        let mid = machineIds.get(r.id);
+        mid = machineIds.get(r.id);
         if (!mid) mid = r.settings.machineId ?? await withPlex(db, r, fetchImpl, (p) => p.identity()).then((i) => i.machineIdentifier, () => undefined);
         if (!mid) continue; // server unreachable: no link rather than a broken one
         machineIds.set(r.id, mid);
-        links.push({ server: r.name, kind: r.kind, url: `https://app.plex.tv/desktop/#!/server/${mid}/details?key=${encodeURIComponent(`/library/metadata/${r.key}`)}` });
-      } else if (r.kind === 'subsonic') {
-        const base = r.settings.url.replace(/\/+$/, '');
-        const cleanKey = r.key.replace(/^(artist|album):/, '');
-        const path = r.key.startsWith('artist:') ? `/app/#/artist/${cleanKey}/show` : r.key.startsWith('album:') ? `/app/#/album/${cleanKey}/show` : `/app/#/song`;
-        links.push({ server: r.name, kind: r.kind, url: `${base}${path}` });
-      } else {
-        const base = r.settings.url.replace(/\/+$/, '');
-        links.push({ server: r.name, kind: r.kind, url: r.kind === 'emby' ? `${base}/web/index.html#!/item?id=${r.key}` : `${base}/web/#/details?id=${r.key}` });
       }
+      const url = playUrlFor(r, r.key, mid);
+      if (url) links.push({ server: r.name, kind: r.kind, url });
     }
     return links;
   });

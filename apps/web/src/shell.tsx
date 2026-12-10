@@ -260,23 +260,39 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
         api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=artist`).catch(() => []),
         api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=album`).catch(() => []),
         api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=track`).catch(() => []),
-      ]).then(([artists, albums, tracks]) => {
+      ]).then(async ([artists, albums, tracks]) => {
         if (!live) return;
+        const topArtists = artists.slice(0, 2);
+        const topAlbums = albums.slice(0, 2);
+        const topTracks = tracks.slice(0, 3);
+        const lookupKey = (kind: 'artist' | 'album' | 'track', hit: MbHit) => hit.workId ?? `${kind}-${hit.mbid.toLowerCase()}`;
+        const toLookup: string[] = [];
+        for (const a of topArtists) if (!a.status && (a.inLibrary || a.workId)) toLookup.push(lookupKey('artist', a));
+        for (const a of topAlbums) if (!a.status && (a.inLibrary || a.workId)) toLookup.push(lookupKey('album', a));
+        for (const tr of topTracks) if (!tr.status && (tr.inLibrary || tr.workId)) toLookup.push(lookupKey('track', tr));
+        const looked = toLookup.length
+          ? await api<Record<string, Entry>>('/library/lookup', { json: { keys: toLookup } }).catch(() => ({} as Record<string, Entry>))
+          : ({} as Record<string, Entry>);
+        if (!live) return;
+        const entries = Object.values(looked);
+        if (entries.length) remember(entries);
+        const statusFor = (kind: 'artist' | 'album' | 'track', hit: MbHit) =>
+          hit.status ?? looked[lookupKey(kind, hit)]?.status ?? 'none';
         const hits: Item[] = [
-          ...artists.slice(0, 2).map((a) => ({
-            id: `artist-${a.mbid}`, mbid: a.mbid, workId: a.workId ?? undefined, type: 'music' as const, kind: 'artist',
-            title: a.name, overview: '', status: a.inLibrary ? ('available' as const) : ('none' as const),
+          ...topArtists.map((a) => ({
+            id: `artist-${a.mbid.toLowerCase()}`, mbid: a.mbid, workId: a.workId ?? undefined, type: 'music' as const, kind: 'artist',
+            title: a.name, overview: '', status: statusFor('artist', a),
           })),
-          ...albums.slice(0, 2).map((a) => ({
-            id: `album-${a.mbid}`, mbid: a.mbid, workId: a.workId ?? undefined, type: 'music' as const, kind: 'album',
+          ...topAlbums.map((a) => ({
+            id: `album-${a.mbid.toLowerCase()}`, mbid: a.mbid, workId: a.workId ?? undefined, type: 'music' as const, kind: 'album',
             title: a.name, artistName: a.artistName ?? undefined, year: a.year ?? undefined,
-            poster: a.coverUrl ? img(a.coverUrl) : undefined, overview: '', status: a.inLibrary ? ('available' as const) : ('none' as const),
+            poster: a.coverUrl ? img(a.coverUrl) : undefined, overview: '', status: statusFor('album', a),
           })),
-          ...tracks.slice(0, 3).map((tr) => ({
-            id: `track-${tr.mbid}`, mbid: tr.mbid, workId: tr.workId ?? undefined, type: 'music' as const, kind: 'track',
+          ...topTracks.map((tr) => ({
+            id: `track-${tr.mbid.toLowerCase()}`, mbid: tr.mbid, workId: tr.workId ?? undefined, type: 'music' as const, kind: 'track',
             title: tr.name, artistName: tr.artistName ?? undefined, albumTitle: tr.albumTitle ?? undefined, albumMbid: tr.albumMbid ?? undefined,
             lengthMs: tr.lengthMs ?? undefined, year: tr.year ?? undefined,
-            poster: tr.coverUrl ? img(tr.coverUrl) : undefined, overview: '', status: tr.status ?? (tr.inLibrary ? 'available' : 'none'),
+            poster: tr.coverUrl ? img(tr.coverUrl) : undefined, overview: '', status: statusFor('track', tr),
           })),
         ];
         setRemoteMusic(hits);

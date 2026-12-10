@@ -182,12 +182,20 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     return token ?? Promise.resolve(undefined);
   };
   /** The aggregator's answer, or undefined when it's away (unreachable, an impostor, an error, refusing us): the caller goes direct. */
-  const ask = async (url: string, body?: object, askOpts: { timeoutMs?: number; tripOnTimeout?: boolean } = {}): Promise<Response | undefined> => {
+  const ask = async (
+    url: string,
+    body?: object,
+    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
+  ): Promise<Response | undefined> => {
+    askOpts.signal?.throwIfAborted();
     if (Date.now() < downUntil) return undefined;
     try {
       const t = await currentToken();
+      askOpts.signal?.throwIfAborted();
       const headers: Record<string, string> = { ...(t ? { authorization: `Bearer ${t}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) };
-      const res = await f(url, { signal: timeout(askOpts.timeoutMs), headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+      const aggTimeout = timeout(askOpts.timeoutMs);
+      const signal = askOpts.signal ? AbortSignal.any([askOpts.signal, aggTimeout]) : aggTimeout;
+      const res = await f(url, { signal, headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       if (res.headers.has(AGGREGATOR_HEADER)) {
         if (res.status === 401 && store) {
           // The aggregator no longer knows this token (its secret changed): drop it and register again.
@@ -199,9 +207,10 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
           return undefined;
         }
-        if (res.status < 500) return res;
+        if (res.status < 500 || (askOpts.allow501 && res.status === 501)) return res;
       }
     } catch (err) {
+      if (askOpts.signal?.aborted) throw askOpts.signal.reason ?? err;
       // A single slow image redirect timing out must not knock out the aggregator for all JSON/TMDB requests.
       if (askOpts.tripOnTimeout === false && (err as { name?: string })?.name === 'TimeoutError') return undefined;
     }
@@ -223,7 +232,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
      */
     async musicJson<T>(path: string): Promise<T | undefined> {
       if (Date.now() < musicUnsupportedUntil) return undefined;
-      const res = await ask(`${root}${path}`);
+      const res = await ask(`${root}${path}`, undefined, { allow501: true });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         musicUnsupportedUntil = Date.now() + 300_000;
@@ -235,7 +244,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     },
     /** A fetch for provider images: through the aggregator (15s timeout for slow archive.org redirects), else straight from the image host. */
     imageFetch: (async (url: string | URL | Request, fallbackInit?: RequestInit) => {
-      const res = await ask(`${root}/v1/img?u=${encodeURIComponent(String(url))}`, undefined, { timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000), tripOnTimeout: false });
+      const signal = fallbackInit?.signal ?? (url instanceof Request ? url.signal : undefined);
+      const res = await ask(`${root}/v1/img?u=${encodeURIComponent(String(url))}`, undefined, {
+        timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000),
+        tripOnTimeout: false,
+        signal: signal ?? undefined,
+      });
       return res && (res.ok || res.status === 404) ? res : fallback(url, fallbackInit);
     }) as typeof fetch,
     /**
@@ -246,7 +260,8 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const u = new URL(input instanceof Request ? input.url : String(input));
       if (u.hostname === 'api.themoviedb.org' && u.pathname.startsWith('/3/') && (reqInit?.method ?? 'GET') === 'GET') {
         u.searchParams.delete('api_key');
-        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`);
+        const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
+        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`, undefined, { signal: signal ?? undefined });
         if (res && (res.ok || res.status === 404)) return res;
       }
       return direct(input, reqInit);
@@ -259,11 +274,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     musicFetch: (direct: typeof fetch): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
       const method = (reqInit?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
       const headers = reqInit?.headers ?? (input instanceof Request ? input.headers : undefined);
+      const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
       if (method === 'GET' && !hasAuthHeader(headers) && Date.now() >= musicUnsupportedUntil) {
         const u = new URL(input instanceof Request ? input.url : String(input));
         const aggPath = musicAggregatorPath(u);
         if (aggPath) {
-          const res = await ask(`${root}${aggPath}`);
+          const res = await ask(`${root}${aggPath}`, undefined, { allow501: true, signal: signal ?? undefined });
           if (res) {
             if (await isRouteMissing(res)) {
               musicUnsupportedUntil = Date.now() + 300_000;

@@ -1,5 +1,6 @@
 // Music lists & charts (ListenBrainz sitewide charts, fresh releases, MusicBrainz Series/Collections, and personal
 // ListenBrainz playlists/recommendations), plus music list subscriptions, exclusions, and the personal music wantlist.
+import { createHash } from 'node:crypto';
 import { cachedJson, type Aggregator } from '@muse/cache';
 import type { Fetch } from '@muse/metadata';
 import type { FastifyInstance, FastifyReply } from 'fastify';
@@ -7,7 +8,7 @@ import type pg from 'pg';
 import { can, USER_COLS, type User } from './auth.ts';
 import { enqueue, getSetting, setSetting } from './jobs.ts';
 import { addAlbum, addArtist, addTrack, CAA_RELEASE_COVER, COVER, listenBrainz, musicBrainz } from './music.ts';
-import { annotateMusicCards } from './music-discover.ts';
+import { annotateMusicCards, lookupMusicOwnership } from './music-discover.ts';
 import { deleteMusicListPlaylists, syncMusicListPlaylists } from './music-power.ts';
 import { createMusicRequest } from './routes-people.ts';
 import { openFields, sealFields } from './secrets.ts';
@@ -94,6 +95,17 @@ async function getLbAccount(db: pg.Pool, userId: string): Promise<LbAccount | nu
   if (!raw || typeof raw.username !== 'string' || !raw.username.trim()) return null;
   const opened = openFields(raw) as { username: string; token?: string; scrobble?: boolean };
   return { username: opened.username.trim(), token: opened.token, scrobble: Boolean(opened.scrobble) };
+}
+
+/** Partitions ListenBrainz cache entries by authorization context so private/token-bearing responses never leak across users. */
+function lbAuthScope(userId: string | undefined, token: string | undefined): { pathPrefix: string; query: Record<string, string> } {
+  if (!userId || !token) return { pathPrefix: '/lists/public', query: {} };
+  const tokenHash = createHash('sha256').update(token).digest('hex').slice(0, 16);
+  return { pathPrefix: `/lists/auth/${userId}`, query: { auth: tokenHash } };
+}
+
+async function clearLbAuthCache(db: pg.Pool, userId: string): Promise<void> {
+  await db.query(`delete from api_cache where key like $1`, [`listenbrainz:/lists/auth/${userId}/%`]);
 }
 
 const SECONDARY_SKIP = new Set(['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack']);
@@ -258,7 +270,8 @@ export async function getMusicList(db: pg.Pool, f: Fetch | undefined, userId: st
   if (id.startsWith('lb-playlist-')) {
     const mbid = id.slice('lb-playlist-'.length);
     const acc = userId ? await getLbAccount(db, userId) : null;
-    const pl = await cachedJson(db, `/lists/lb-playlist/${mbid}`, {}, () => lb.playlist(mbid, { token: acc?.token }), 'listenbrainz').catch(() => {
+    const scope = lbAuthScope(userId, acc?.token);
+    const pl = await cachedJson(db, `${scope.pathPrefix}/lb-playlist/${mbid}`, scope.query, () => lb.playlist(mbid, { token: acc?.token }), 'listenbrainz').catch(() => {
       throw new MusicListError('ListenBrainz playlist not found', 404);
     });
     // Deduplicate playlist tracks into unique albums (when releaseGroupMbid exists) or artists.
@@ -359,7 +372,8 @@ export async function getMusicList(db: pg.Pool, f: Fetch | undefined, userId: st
     }
 
     // Weekly Exploration / Weekly Jams from createdfor playlists.
-    const createdFor = await cachedJson(db, `/lists/lb-createdfor/${acc.username}`, {}, () => lb.userPlaylists(acc.username, { token: acc.token, createdFor: true, count: 10 }), 'listenbrainz');
+    const scope = lbAuthScope(userId, acc.token);
+    const createdFor = await cachedJson(db, `${scope.pathPrefix}/lb-createdfor/${acc.username}`, { ...scope.query, count: '10' }, () => lb.userPlaylists(acc.username, { token: acc.token, createdFor: true, count: 10 }), 'listenbrainz');
     const want = id === 'lb-me-exploration' ? 'weekly-exploration' : 'weekly-jams';
     const match = createdFor.find((p) => p.sourcePatch === want || p.title.toLowerCase().includes(want.replace('-', ' ')));
     if (!match) throw new MusicListError(`No ${want === 'weekly-exploration' ? 'Weekly Exploration' : 'Weekly Jams'} playlist found for ${acc.username} yet`, 404);
@@ -409,27 +423,54 @@ export function matchesMusicList(item: MusicListItem, o: MusicListOptions): bool
     && (o.yearTo === undefined || item.year == null || item.year <= o.yearTo);
 }
 
+function isDoneForMode(acted: string | undefined, mode: MusicListMode): boolean {
+  if (!acted) return false;
+  if (mode === 'add') return acted === 'added' || acted === 'requested' || acted === 'excluded' || acted === 'refused';
+  if (mode === 'watchlist') return acted === 'watchlisted' || acted === 'added' || acted === 'requested' || acted === 'excluded';
+  return false;
+}
+
 async function standing(db: pg.Pool, userId: string, items: MusicListItem[]) {
   const keys = items.map((i) => `${i.kind}:${i.mbid.toLowerCase()}`);
   const q = async (sql: string) => new Set((await db.query<{ k: string }>(sql, [keys, userId])).rows.map((r) => r.k));
   const [owned, excluded, watchlisted] = await Promise.all([
-    q(`select (case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end) || ':' || lower(e.value) as k
-       from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace in ('artist', 'release_group', 'recording') and e.status = 'current'
-         and w.added_at is not null and w.status = 'active'
-         and (case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end) || ':' || lower(e.value) = any ($1) and $2::uuid is not null`),
+    lookupMusicOwnership(db, items).then((m) => new Set(m.keys())),
     q(`select kind || ':' || lower(mbid) as k from music_list_exclusion where kind || ':' || lower(mbid) = any ($1) and $2::uuid is not null`),
     q(`select kind || ':' || lower(mbid) as k from music_watchlist_item where user_id = $2 and kind || ':' || lower(mbid) = any ($1)`),
   ]);
   return { owned, excluded, watchlisted };
 }
 
-export async function previewMusicSubscription(db: pg.Pool, userId: string, list: MusicList, mode: MusicListMode, o: MusicListOptions) {
+export async function previewMusicSubscription(
+  db: pg.Pool,
+  userId: string,
+  list: MusicList,
+  mode: MusicListMode,
+  o: MusicListOptions,
+  subscriptionId?: string,
+) {
   const items = effectiveItems(list.items, o);
-  const s = await standing(db, userId, items);
+  const [s, done] = await Promise.all([
+    standing(db, userId, items),
+    subscriptionId
+      ? db.query<{ k: string; acted: string }>(
+          `select i.kind || ':' || lower(i.mbid) as k, i.acted
+           from music_list_subscription_item i
+           join music_list_subscription sub on sub.id = i.subscription_id
+           where i.subscription_id = $1 and sub.user_id = $2`,
+          [subscriptionId, userId],
+        ).then((res) => new Map(res.rows.map((x) => [x.k, x.acted])))
+      : Promise.resolve(new Map<string, string>()),
+  ]);
   const k = (i: MusicListItem) => `${i.kind}:${i.mbid.toLowerCase()}`;
   const matching = items.filter((i) => matchesMusicList(i, o));
-  const todo = mode === 'shelf' ? [] : matching.filter((i) => !s.excluded.has(k(i)) && (mode === 'add' ? !s.owned.has(k(i)) : !s.watchlisted.has(k(i))));
+  const todo = mode === 'shelf'
+    ? []
+    : matching.filter((i) =>
+        !s.excluded.has(k(i))
+        && !isDoneForMode(done.get(k(i)), mode)
+        && (mode === 'add' ? !s.owned.has(k(i)) : !s.watchlisted.has(k(i))),
+      );
   const perSync = o.perSync ?? PER_SYNC;
   return {
     total: items.length,
@@ -452,24 +493,55 @@ export async function syncMusicSubscription(db: pg.Pool, f: Fetch | undefined, s
     const list = await getMusicList(db, f, sub.user_id, sub.list_id, agg);
     const items = effectiveItems(list.items, sub.options);
     const user = (await db.query<User>(`select ${USER_COLS} from app_user where id = $1`, [sub.user_id])).rows[0];
-    const done = new Map((await db.query<{ k: string; left_at: Date | null }>(`select kind || ':' || lower(mbid) as k, left_at from music_list_subscription_item where subscription_id = $1`, [sub.id])).rows.map((x) => [x.k, x.left_at]));
+    const done = new Map((await db.query<{ k: string; acted: string; left_at: Date | null }>(
+      `select kind || ':' || lower(mbid) as k, acted, left_at from music_list_subscription_item where subscription_id = $1`,
+      [sub.id],
+    )).rows.map((x) => [x.k, x]));
     const k = (i: { kind: string; mbid: string }) => `${i.kind}:${i.mbid.toLowerCase()}`;
     const onList = new Set(items.map(k));
 
-    const gone = [...done].filter(([key, left]) => !left && !onList.has(key)).map(([key]) => key);
-    const back = [...done].filter(([key, left]) => left && onList.has(key)).map(([key]) => key);
+    const gone = [...done].filter(([key, row]) => !row.left_at && !onList.has(key)).map(([key]) => key);
+    const back = [...done].filter(([key, row]) => row.left_at && onList.has(key)).map(([key]) => key);
     if (gone.length) {
-      await db.query(`update music_list_subscription_item set left_at = now() where subscription_id = $1 and kind || ':' || lower(mbid) = any ($2)`, [sub.id, gone]);
-      r.left = gone.length;
-      if (sub.options.onLeave === 'unmonitor') {
-        await db.query(
-          `update work w set monitored = false from external_id e
-           where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace in ('artist', 'release_group', 'recording') and e.status = 'current'
-             and (case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end) || ':' || lower(e.value) = any ($1)
-             and exists (select 1 from music_list_subscription_item i where i.subscription_id = $2 and i.kind = case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end and lower(i.mbid) = lower(e.value) and i.acted in ('added', 'requested'))
-             and not exists (select 1 from music_list_subscription_item i where i.subscription_id <> $2 and i.kind = case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end and lower(i.mbid) = lower(e.value) and i.left_at is null and i.acted in ('added', 'requested'))`,
-          [gone, sub.id],
-        );
+      const client = await db.connect();
+      try {
+        await client.query('begin');
+        await client.query(`update music_list_subscription_item set left_at = now() where subscription_id = $1 and kind || ':' || lower(mbid) = any ($2)`, [sub.id, gone]);
+        if (sub.options.onLeave === 'unmonitor') {
+          const { rows: unmonitored } = await client.query<{ id: string; kind: string }>(
+            `update work w
+             set monitored = false,
+                 metadata = case when w.kind = 'artist' then w.metadata || '{"monitorAlbums":"none"}'::jsonb else w.metadata end
+             from external_id e
+             where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace in ('artist', 'release_group', 'recording') and e.status = 'current'
+               and (case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end) || ':' || lower(e.value) = any ($1)
+               and exists (select 1 from music_list_subscription_item i where i.subscription_id = $2 and i.kind = case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end and lower(i.mbid) = lower(e.value) and i.acted in ('added', 'requested'))
+               and not exists (select 1 from music_list_subscription_item i where i.subscription_id <> $2 and i.kind = case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end and lower(i.mbid) = lower(e.value) and i.left_at is null and i.acted in ('added', 'requested'))
+             returning w.id, w.kind`,
+            [gone, sub.id],
+          );
+          const artistIds = unmonitored.filter((u) => u.kind === 'artist').map((u) => u.id);
+          if (artistIds.length) {
+            await client.query(
+              `update work w set monitored = false
+               where w.kind = 'album' and w.metadata->>'parentWorkId' = any ($1::text[])
+                 and not exists (
+                   select 1 from external_id ae
+                   join music_list_subscription_item ai on ai.kind = 'album' and lower(ai.mbid) = lower(ae.value)
+                   where ae.work_id = w.id and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
+                     and ai.left_at is null and ai.acted in ('added', 'requested')
+                 )`,
+              [artistIds],
+            );
+          }
+        }
+        await client.query('commit');
+        r.left = gone.length;
+      } catch (e) {
+        await client.query('rollback');
+        throw e;
+      } finally {
+        client.release();
       }
     }
     if (back.length) await db.query(`update music_list_subscription_item set left_at = null where subscription_id = $1 and kind || ':' || lower(mbid) = any ($2)`, [sub.id, back]);
@@ -485,7 +557,7 @@ export async function syncMusicSubscription(db: pg.Pool, f: Fetch | undefined, s
       const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
       let budget = sub.options.perSync ?? PER_SYNC;
       for (const i of items) {
-        if (done.has(k(i))) continue;
+        if (isDoneForMode(done.get(k(i))?.acted, sub.mode)) continue;
         if (!matchesMusicList(i, sub.options)) { r.filtered++; continue; }
         if (s.excluded.has(k(i))) { r.excluded++; continue; }
         if (sub.mode === 'watchlist') {
@@ -642,13 +714,13 @@ export function musicListRoutes(app: FastifyInstance, { db, fetch: f, agg }: { d
     })));
   });
 
-  app.post<{ Body: { listId: string; mode: MusicListMode; options?: MusicListOptions } }>('/api/music/lists/subscriptions/preview', {
-    schema: { body: { type: 'object', required: ['listId', 'mode'], additionalProperties: false, properties: { listId: { type: 'string', pattern: MUSIC_LIST_ID }, mode: MODE_SCHEMA, options: OPTIONS_SCHEMA } } },
+  app.post<{ Body: { listId: string; mode: MusicListMode; options?: MusicListOptions; subscriptionId?: string } }>('/api/music/lists/subscriptions/preview', {
+    schema: { body: { type: 'object', required: ['listId', 'mode'], additionalProperties: false, properties: { listId: { type: 'string', pattern: MUSIC_LIST_ID }, mode: MODE_SCHEMA, options: OPTIONS_SCHEMA, subscriptionId: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     try {
       const list = await getMusicList(db, f, req.user.id, req.body.listId, agg);
-      return await previewMusicSubscription(db, req.user.id, list, req.body.mode, req.body.options ?? {});
+      return await previewMusicSubscription(db, req.user.id, list, req.body.mode, req.body.options ?? {}, req.body.subscriptionId);
     } catch (e) { return failed(reply, e); }
   });
 
@@ -705,9 +777,9 @@ export function musicListRoutes(app: FastifyInstance, { db, fetch: f, agg }: { d
     `select kind, mbid, title, artist_name as "artistName", reason, created_at as "createdAt" from music_list_exclusion order by created_at desc`,
   )).rows);
 
-  app.put<{ Params: { kind: 'artist' | 'album'; mbid: string }; Body: { title: string; artistName?: string } }>('/api/music/lists/exclusions/:kind/:mbid', {
+  app.put<{ Params: { kind: 'artist' | 'album' | 'track'; mbid: string }; Body: { title: string; artistName?: string } }>('/api/music/lists/exclusions/:kind/:mbid', {
     schema: {
-      params: { type: 'object', properties: { kind: { enum: ['artist', 'album'] }, mbid: { type: 'string', pattern: `^${UUID_PART}$` } } },
+      params: { type: 'object', properties: { kind: { enum: ['artist', 'album', 'track'] }, mbid: { type: 'string', pattern: `^${UUID_PART}$` } } },
       body: { type: 'object', required: ['title'], additionalProperties: false, properties: { title: { type: 'string', minLength: 1, maxLength: 300 }, artistName: { type: 'string', maxLength: 300 } } },
     },
   }, async (req, reply) => {
@@ -719,8 +791,8 @@ export function musicListRoutes(app: FastifyInstance, { db, fetch: f, agg }: { d
     return reply.code(204).send();
   });
 
-  app.delete<{ Params: { kind: 'artist' | 'album'; mbid: string } }>('/api/music/lists/exclusions/:kind/:mbid', {
-    schema: { params: { type: 'object', properties: { kind: { enum: ['artist', 'album'] }, mbid: { type: 'string', pattern: `^${UUID_PART}$` } } } },
+  app.delete<{ Params: { kind: 'artist' | 'album' | 'track'; mbid: string } }>('/api/music/lists/exclusions/:kind/:mbid', {
+    schema: { params: { type: 'object', properties: { kind: { enum: ['artist', 'album', 'track'] }, mbid: { type: 'string', pattern: `^${UUID_PART}$` } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can lift an exclusion' });
     const { rowCount } = await db.query(`delete from music_list_exclusion where kind = $1 and lower(mbid) = lower($2)`, [req.params.kind, req.params.mbid]);
@@ -764,12 +836,14 @@ export function musicListRoutes(app: FastifyInstance, { db, fetch: f, agg }: { d
     const payload: Record<string, unknown> = { username, scrobble };
     if (token) payload.token = token;
     await setSetting(db, `listenbrainz:${req.user.id}`, sealFields(payload));
+    await clearLbAuthCache(db, req.user.id);
     return { connected: true, username, hasToken: Boolean(token), scrobble };
   });
 
   app.delete('/api/me/listenbrainz', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     await db.query(`delete from setting where key = $1`, [`listenbrainz:${req.user.id}`]);
+    await clearLbAuthCache(db, req.user.id);
     return reply.code(204).send();
   });
 
@@ -777,9 +851,10 @@ export function musicListRoutes(app: FastifyInstance, { db, fetch: f, agg }: { d
     if (!req.user) return { lists: [] };
     const acc = await getLbAccount(db, req.user.id);
     if (!acc) return { lists: [] };
+    const scope = lbAuthScope(req.user.id, acc.token);
     const [own, createdFor] = await Promise.all([
-      cachedJson(db, `/lists/lb-own/${acc.username}`, {}, () => lb.userPlaylists(acc.username, { token: acc.token, count: 15 }), 'listenbrainz').catch(() => []),
-      cachedJson(db, `/lists/lb-createdfor/${acc.username}`, {}, () => lb.userPlaylists(acc.username, { token: acc.token, createdFor: true, count: 8 }), 'listenbrainz').catch(() => []),
+      cachedJson(db, `${scope.pathPrefix}/lb-own/${acc.username}`, { ...scope.query, count: '15' }, () => lb.userPlaylists(acc.username, { token: acc.token, count: 15 }), 'listenbrainz').catch(() => []),
+      cachedJson(db, `${scope.pathPrefix}/lb-createdfor/${acc.username}`, { ...scope.query, count: '8' }, () => lb.userPlaylists(acc.username, { token: acc.token, createdFor: true, count: 8 }), 'listenbrainz').catch(() => []),
     ]);
     const lists: { id: string; source: 'listenbrainz'; title: string; description: string; owner: string; url: string; items: MusicListItem[] }[] = [
       { id: 'lb-me-top-albums', source: 'listenbrainz', title: `${acc.username}’s top albums`, description: 'Your all-time most listened albums on ListenBrainz.', owner: acc.username, url: `https://listenbrainz.org/user/${encodeURIComponent(acc.username)}/charts/`, items: [] },

@@ -487,10 +487,10 @@ export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolea
      on conflict do nothing`, [id, r.rows[0]!.title]);
   await db.query(
     `insert into music_list_exclusion (kind, mbid, title, artist_name, reason)
-     select case when e.namespace = 'release_group' then 'album' else 'artist' end, e.value, w.title, w.metadata->>'artistName', 'Removed from the library after a list added it'
+     select case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end, lower(e.value), w.title, w.metadata->>'artistName', 'Removed from the library after a list added it'
      from external_id e join work w on w.id = e.work_id
-     where e.work_id = $1 and e.provider = 'musicbrainz' and e.namespace in ('artist', 'release_group') and e.status = 'current'
-       and exists (select 1 from music_list_subscription_item i where i.kind = case when e.namespace = 'release_group' then 'album' else 'artist' end and i.mbid = e.value and i.acted in ('added', 'requested'))
+     where e.work_id = $1 and e.provider = 'musicbrainz' and e.namespace in ('artist', 'release_group', 'recording') and e.status = 'current'
+       and exists (select 1 from music_list_subscription_item i where i.kind = case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end and lower(i.mbid) = lower(e.value) and i.acted in ('added', 'requested'))
      on conflict do nothing`, [id]);
   await logActivity(db, { kind: 'removed', workId: id, message: `Removed ${r.rows[0]!.title} from the library`, undo: { action: 'readd', workId: id } });
   return true;

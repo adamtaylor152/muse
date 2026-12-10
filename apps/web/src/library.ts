@@ -125,7 +125,7 @@ export function remember(list: Entry[]) {
   for (const e of list) {
     entries.set(e.id, e);
     if (e.tmdbId) entries.set(key(e.type, e.tmdbId), e);
-    if (e.mbid && (e.kind === 'artist' || e.kind === 'album')) entries.set(`${e.kind}-${e.mbid.toLowerCase()}`, e);
+    if (e.mbid && (e.kind === 'artist' || e.kind === 'album' || e.kind === 'track')) entries.set(`${e.kind}-${e.mbid.toLowerCase()}`, e);
   }
   set({ entries });
 }
@@ -140,7 +140,11 @@ export function entryOf(id: string, s: State): Entry | null | undefined {
 /** Real library status for TMDB and MusicBrainz titles; sample items keep their own. */
 export function statusOf(item: Item, s: State): Status {
   if (item.type === 'music') {
-    if (item.mbid && (item.kind === 'artist' || item.kind === 'album')) {
+    if (item.workId) {
+      const hit = s.entries.get(item.workId);
+      if (hit !== undefined) return hit?.status ?? 'none';
+    }
+    if (item.mbid && (item.kind === 'artist' || item.kind === 'album' || item.kind === 'track')) {
       const k = `${item.kind}-${item.mbid.toLowerCase()}`;
       const hit = s.entries.get(k);
       if (hit !== undefined) return hit?.status ?? 'none';

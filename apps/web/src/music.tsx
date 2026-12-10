@@ -88,44 +88,102 @@ const fmtTotalDuration = (msList: (number | null | undefined)[]) => {
 
 const serverName = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : k === 'subsonic' ? 'Navidrome' : 'Jellyfin');
 
+const triggerWorkSearch = async (workId: string, label: string) => {
+  try {
+    await api(`/works/${workId}/search`, { method: 'POST' });
+    toast(`Searching for ${label}.`);
+  } catch (e) {
+    toast((e as Error).message);
+  }
+};
+
 // ---------- Shared Music Wantlist (Saved Music) store ----------
 export type MusicWatchItem = MusicCardData & { source: string; addedAt: string };
-let mwItems: MusicWatchItem[] | undefined;
-let mwLoading = false;
-let mwOwner: string | undefined;
+type MwState = { owner: string | undefined; items: MusicWatchItem[] | undefined };
+let mwState: MwState = { owner: undefined, items: undefined };
+let mwSession = 0;
+let mwReadGen = 0;
+let mwInFlight: { owner: string; session: number; readGen: number } | null = null;
 const mwSubs = new Set<() => void>();
-const setMw = (next: MusicWatchItem[]) => { mwItems = next; mwSubs.forEach((s) => s()); };
-const loadMw = () => api<MusicWatchItem[]>('/music/watchlist').then(setMw, () => undefined).finally(() => { mwLoading = false; });
+const emitMw = () => mwSubs.forEach((s) => s());
+const resetMw = (nextOwner?: string) => {
+  mwSession += 1;
+  mwReadGen += 1;
+  mwInFlight = null;
+  mwState = { owner: nextOwner, items: undefined };
+  emitMw();
+};
+if (typeof window !== 'undefined') {
+  window.addEventListener('muse:signed-out', () => resetMw(undefined));
+}
+
+function loadMw(ownerId: string, force = false) {
+  if (mwState.owner !== ownerId) resetMw(ownerId);
+  if (!force && mwInFlight && mwInFlight.owner === ownerId && mwInFlight.session === mwSession && mwInFlight.readGen === mwReadGen) return;
+  const session = mwSession;
+  const readGen = mwReadGen;
+  mwInFlight = { owner: ownerId, session, readGen };
+  void api<MusicWatchItem[]>('/music/watchlist')
+    .then((items) => {
+      if (mwState.owner !== ownerId || mwSession !== session || mwReadGen !== readGen) return;
+      mwState = { owner: ownerId, items };
+      emitMw();
+    }, () => undefined)
+    .finally(() => {
+      if (mwInFlight?.owner === ownerId && mwInFlight.session === session && mwInFlight.readGen === readGen) mwInFlight = null;
+    });
+}
 
 export function useMusicWatchlist() {
   const me = useMe();
-  const list = useSyncExternalStore((l) => (mwSubs.add(l), () => mwSubs.delete(l)), () => mwItems);
-  if (me && (mwOwner !== me.id || !mwItems) && !mwLoading) { mwOwner = me.id; mwLoading = true; void loadMw(); }
-  return me && mwOwner === me.id ? list : undefined;
+  const snap = useSyncExternalStore((l) => (mwSubs.add(l), () => mwSubs.delete(l)), () => mwState);
+  useEffect(() => {
+    if (!me) {
+      if (mwState.owner !== undefined || mwState.items !== undefined) resetMw(undefined);
+      return;
+    }
+    loadMw(me.id);
+  }, [me?.id]);
+  return me && snap.owner === me.id ? snap.items : undefined;
 }
 
 export function MusicWantlistButton({ kind, mbid, title, artistName, year, coverUrl }: {
   kind: 'artist' | 'album' | 'track'; mbid: string; title: string; artistName?: string | null; year?: number | null; coverUrl?: string | null;
 }) {
+  const me = useMe();
   const list = useMusicWatchlist();
-  if (!list) return null;
+  if (!me || !list) return null;
+  const ownerId = me.id;
   const on = list.some((w) => w.kind === kind && w.mbid.toLowerCase() === mbid.toLowerCase());
   const toggle = async () => {
+    if (mwState.owner !== ownerId) return;
     const before = list;
+    const next = on
+      ? list.filter((w) => !(w.kind === kind && w.mbid.toLowerCase() === mbid.toLowerCase()))
+      : [{ kind, mbid, title, artistName: artistName ?? null, year: year ?? null, coverUrl: coverUrl ?? null, source: 'muse', addedAt: new Date().toISOString() }, ...list];
     const path = `/music/watchlist/${kind}/${mbid}`;
+    const session = mwSession;
+    const readGen = ++mwReadGen;
+    mwInFlight = null;
+    mwState = { owner: ownerId, items: next };
+    emitMw();
     try {
       if (on) {
-        setMw(list.filter((w) => !(w.kind === kind && w.mbid.toLowerCase() === mbid.toLowerCase())));
         await api(path, { method: 'DELETE' });
-        toast(`Removed ${title} from your saved music.`);
+        if (mwState.owner === ownerId && mwSession === session) toast(`Removed ${title} from your saved music.`);
       } else {
-        setMw([{ kind, mbid, title, artistName: artistName ?? null, year: year ?? null, coverUrl: coverUrl ?? null, source: 'muse', addedAt: new Date().toISOString() }, ...list]);
         await api(path, { method: 'PUT', json: { title, artistName: artistName ?? null, year: year ?? null, coverUrl: coverUrl ?? null } });
-        toast(`Saved ${title} to your music wantlist.`);
+        if (mwState.owner === ownerId && mwSession === session) toast(`Saved ${title} to your music wantlist.`);
       }
-      void loadMw();
+      if (mwState.owner === ownerId && mwSession === session && mwReadGen === readGen) loadMw(ownerId, true);
     } catch (e) {
-      setMw(before);
+      if (mwState.owner !== ownerId || mwSession !== session) return;
+      if (mwReadGen === readGen) {
+        mwState = { owner: ownerId, items: before };
+        emitMw();
+      } else {
+        loadMw(ownerId, true);
+      }
       toast((e as Error).message);
     }
   };
@@ -303,6 +361,14 @@ export function MusicListPage() {
   );
 }
 
+const ALL_MUSIC_KINDS = ['album', 'artist', 'track'] as const;
+type MusicKind = (typeof ALL_MUSIC_KINDS)[number];
+const normalizeKinds = (kinds?: MusicKind[]): MusicKind[] | undefined => {
+  if (!kinds?.length) return undefined;
+  const unique = ALL_MUSIC_KINDS.filter((k) => kinds.includes(k));
+  return unique.length === 0 || unique.length === ALL_MUSIC_KINDS.length ? undefined : unique;
+};
+
 function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListItem[] } }) {
   const me = useMe();
   const { data: subs, reload } = useApi<MusicSubscription[]>(me ? '/music/lists/subscriptions' : null);
@@ -311,25 +377,56 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
   const [mode, setMode] = useState<MusicListMode>('add');
   const [o, setO] = useState<MusicListOptions>({});
   const [pre, setPre] = useState<MusicPreview>();
-  const opts = JSON.stringify(o);
+  const normalizedOptions: MusicListOptions = { ...o, kinds: normalizeKinds(o.kinds) };
+  const opts = JSON.stringify(normalizedOptions);
   useEffect(() => {
+    setPre(undefined);
     if (!open) return;
-    const t = setTimeout(() => void api<MusicPreview>('/music/lists/subscriptions/preview', { json: { listId: list.id, mode, options: o } }).then(setPre, (e: Error) => toast(e.message)), 250);
-    return () => clearTimeout(t);
-  }, [open, mode, opts, list.id]);
+    let live = true;
+    const t = setTimeout(() => {
+      void api<MusicPreview>('/music/lists/subscriptions/preview', {
+        json: { listId: list.id, mode, options: normalizedOptions, ...(sub?.id ? { subscriptionId: sub.id } : {}) },
+      }).then(
+        (res) => { if (live) setPre(res); },
+        (e: Error) => { if (live) toast(e.message); },
+      );
+    }, 250);
+    return () => { live = false; clearTimeout(t); };
+  }, [open, mode, opts, list.id, sub?.id]);
   if (!me || !subs) return null;
 
-  const start = () => { setMode(sub?.mode ?? 'add'); setO(sub?.options ?? {}); setOpen(true); };
+  const start = () => {
+    setMode(sub?.mode ?? 'add');
+    setO(sub?.options ? { ...sub.options, kinds: normalizeKinds(sub.options.kinds) } : {});
+    setOpen(true);
+  };
   const run = (fn: () => Promise<unknown>, done: string) => fn().then(() => { toast(done); setOpen(false); reload(); }, (e: Error) => toast(e.message));
   const save = () => run(
-    () => sub ? api(`/music/lists/subscriptions/${sub.id}`, { method: 'PATCH', json: { mode, options: o } }) : api('/music/lists/subscriptions', { json: { listId: list.id, mode, options: o } }),
+    () => sub
+      ? api(`/music/lists/subscriptions/${sub.id}`, { method: 'PATCH', json: { mode, options: normalizedOptions } })
+      : api('/music/lists/subscriptions', { json: { listId: list.id, mode, options: normalizedOptions } }),
     sub ? 'Subscription saved' : `Subscribed to ${list.title}`,
   );
+  const checkNow = async () => {
+    if (!sub) return;
+    try {
+      const r = await api<{ error?: string; playlistError?: string; watchlisted?: number }>(`/music/lists/subscriptions/${sub.id}/sync`, { method: 'POST' });
+      reload();
+      if (sub.mode === 'watchlist' || (r?.watchlisted ?? 0) > 0) loadMw(me.id, true);
+      if (r?.error) toast(`List check failed: ${r.error}`);
+      else if (r?.playlistError) toast(`Checked the list, but playlist sync failed: ${r.playlistError}`);
+      else toast('Checked the list');
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
   const num = (k: 'yearFrom' | 'yearTo' | 'perSync') => (e: { target: { value: string } }) => setO({ ...o, [k]: e.target.value === '' ? undefined : Number(e.target.value) });
-  const kinds = o.kinds ?? ['artist', 'album'];
-  const toggle = (k: 'artist' | 'album', on: boolean) => {
+  const anyKind = !normalizedOptions.kinds;
+  const kinds: readonly MusicKind[] = normalizedOptions.kinds ?? ALL_MUSIC_KINDS;
+  const toggle = (k: MusicKind, on: boolean) => {
     const next = on ? [...new Set([...kinds, k])] : kinds.filter((x) => x !== k);
-    setO({ ...o, kinds: next.length === 2 ? undefined : next });
+    if (next.length === 0) return;
+    setO({ ...o, kinds: normalizeKinds(next) });
   };
   const verb = mode === 'watchlist' ? 'be saved to your music wantlist' : 'be added or asked for';
 
@@ -337,8 +434,10 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
     return (
       <div className="toolbar subscribe-bar">
         {sub ? <span className="muted">Subscribed: {MUSIC_LIST_MODES[sub.mode].toLowerCase()}{sub.syncedAt ? `, checked ${ago(sub.syncedAt)}` : ''}{sub.mode !== 'shelf' ? `, ${sub.acted} picks so far` : ''}.</span> : null}
+        {sub?.result?.error && <span className="warn">{String(sub.result.error)}</span>}
+        {sub?.result?.playlistError && <span className="warn">Playlist: {String(sub.result.playlistError)}</span>}
         <button className="pill pill-glass" onClick={start}>{sub ? 'Change subscription' : 'Subscribe'}</button>
-        {sub && sub.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${sub.id}/sync`, { method: 'POST' }), 'Checked the list')}>Check now</button>}
+        {sub && (sub.mode !== 'shelf' || sub.options.syncPlaylist) && <button className="pill pill-glass" onClick={() => void checkNow()}>Check now</button>}
         {sub && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${sub.id}`, { method: 'DELETE' }), 'Unsubscribed')}>Unsubscribe</button>}
       </div>
     );
@@ -355,8 +454,22 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
         {mode === 'add' && <small className="muted">Picks you can’t add yourself are requested automatically. Anything removed from your library after a list added it is excluded so it won’t be re-added.</small>}
       </fieldset>
       <div className="subscribe-filters">
-        <label className="switch"><input type="checkbox" checked={kinds.includes('album')} onChange={(e) => toggle('album', e.target.checked)} /> <span>Albums</span></label>
-        <label className="switch"><input type="checkbox" checked={kinds.includes('artist')} onChange={(e) => toggle('artist', e.target.checked)} /> <span>Artists</span></label>
+        <label className="switch">
+          <input type="checkbox" checked={anyKind} disabled={anyKind} onChange={(e) => { if (e.target.checked) setO({ ...o, kinds: undefined }); }} />
+          <span>Any kind</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={kinds.includes('album')} disabled={!anyKind && kinds.length === 1 && kinds.includes('album')} onChange={(e) => toggle('album', e.target.checked)} />
+          <span>Albums</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={kinds.includes('artist')} disabled={!anyKind && kinds.length === 1 && kinds.includes('artist')} onChange={(e) => toggle('artist', e.target.checked)} />
+          <span>Artists</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={kinds.includes('track')} disabled={!anyKind && kinds.length === 1 && kinds.includes('track')} onChange={(e) => toggle('track', e.target.checked)} />
+          <span>Songs</span>
+        </label>
         {list.source === 'listenbrainz' && (
           <label className="switch">
             <input type="checkbox" checked={Boolean(o.addAsSongs)} onChange={(e) => setO({ ...o, addAsSongs: e.target.checked || undefined })} />
@@ -458,7 +571,17 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
   const { data: listsData } = useApi<{ lists: MusicListSummary[] }>('/music/lists');
   const { data: lbLists } = useApi<{ lists: MusicListSummary[] }>(me ? '/me/listenbrainz/lists' : null);
   const { data: recentAlbums } = useApi<LibPage>('/library/page?type=music&kind=album&limit=16', ['activity']);
-  const { data: genreData } = useApi<{ genre: string; artists: MusicCardData[]; albums: MusicCardData[] }>(exploreGenre ? `/music/genre/${encodeURIComponent(exploreGenre)}` : null);
+  const [genreData, setGenreData] = useState<{ genre: string; artists: MusicCardData[]; albums: MusicCardData[] }>();
+  useEffect(() => {
+    setGenreData(undefined);
+    if (!exploreGenre) return;
+    let live = true;
+    const requested = exploreGenre;
+    void api<{ genre: string; artists: MusicCardData[]; albums: MusicCardData[] }>(`/music/genre/${encodeURIComponent(requested)}`)
+      .then((d) => { if (live) setGenreData({ ...d, genre: requested }); }, () => undefined);
+    return () => { live = false; };
+  }, [exploreGenre]);
+  const activeGenreData = exploreGenre && genreData?.genre === exploreGenre ? genreData : undefined;
 
   return (
     <div className="shelves music-shelves">
@@ -539,18 +662,18 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
                   <button className="link-btn" onClick={() => onJumpLibrary(exploreGenre)}>Filter my library by {exploreGenre}</button>
                 )}
               </div>
-              {!genreData ? <p className="muted">Exploring {exploreGenre} on MusicBrainz…</p> : (
+              {!activeGenreData ? <p className="muted">Exploring {exploreGenre} on MusicBrainz…</p> : (
                 <>
-                  {genreData.albums.length > 0 && (
+                  {activeGenreData.albums.length > 0 && (
                     <div style={{ marginBottom: '1rem' }}>
                       <p className="muted" style={{ marginBottom: '0.5rem' }}>Top {exploreGenre} albums</p>
-                      <div className="grid grid-square">{genreData.albums.slice(0, 12).map((a) => <MusicCardTile key={a.mbid} item={a} />)}</div>
+                      <div className="grid grid-square">{activeGenreData.albums.slice(0, 12).map((a) => <MusicCardTile key={a.mbid} item={a} />)}</div>
                     </div>
                   )}
-                  {genreData.artists.length > 0 && (
+                  {activeGenreData.artists.length > 0 && (
                     <div>
                       <p className="muted" style={{ marginBottom: '0.5rem' }}>Top {exploreGenre} artists</p>
-                      <div className="grid grid-square">{genreData.artists.slice(0, 12).map((a) => <MusicCardTile key={a.mbid} item={a} />)}</div>
+                      <div className="grid grid-square">{activeGenreData.artists.slice(0, 12).map((a) => <MusicCardTile key={a.mbid} item={a} />)}</div>
                     </div>
                   )}
                 </>
@@ -591,8 +714,14 @@ function MusicListsTab() {
   useEffect(() => {
     setError(undefined);
     if (link || q.trim().length < 2) return setFound(undefined);
-    const t = setTimeout(() => void api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => setFound(r.lists), () => setFound([])), 350);
-    return () => clearTimeout(t);
+    let live = true;
+    const t = setTimeout(() => {
+      void api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then(
+        (r) => { if (live) setFound(r.lists); },
+        () => { if (live) setFound([]); },
+      );
+    }, 350);
+    return () => { live = false; clearTimeout(t); };
   }, [q, link]);
 
   const open = async (e: FormEvent) => {
@@ -688,28 +817,95 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
     ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
   }).toString();
 
-  const [page, setPage] = useState<LibPage & { qs: string; loading: boolean }>();
+  const [page, setPage] = useState<LibPage & { qs: string; loading: boolean; epoch: number }>();
+  const [pageError, setPageError] = useState<{ qs: string; message: string }>();
+  const [retryTick, setRetryTick] = useState(0);
   const shown = useRef(PAGE);
+  const epochRef = useRef(0);
   useEffect(() => {
     let live = true;
+    let loadGen = 0;
     shown.current = PAGE;
-    const load = () => api<LibPage>(`/library/page?${qs}&limit=${Math.min(200, shown.current)}`)
-      .then((p) => { remember(p.items); if (live) setPage({ ...p, qs, loading: false }); })
-      .catch(() => undefined);
-    void load();
+    setPageError(undefined);
+
+    const fetchRange = async (target: number): Promise<LibPage> => {
+      const wanted = Math.max(PAGE, target);
+      const items: Entry[] = [];
+      const seen = new Set<string>();
+      let total = 0;
+      let decades: number[] = [];
+      let genres: string[] = [];
+      let tags: string[] | undefined;
+      let offset = 0;
+      while (offset < wanted) {
+        const limit = Math.min(200, wanted - offset);
+        const chunk = await api<LibPage>(`/library/page?${qs}&offset=${offset}&limit=${limit}`);
+        if (offset === 0) {
+          total = chunk.total;
+          decades = chunk.decades;
+          genres = chunk.genres;
+          tags = chunk.tags;
+        } else if (chunk.total > 0) {
+          total = chunk.total;
+        }
+        for (const item of chunk.items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            items.push(item);
+          }
+        }
+        offset += chunk.items.length;
+        if (chunk.items.length < limit || offset >= total) break;
+      }
+      return { total, items, decades, genres, tags };
+    };
+
+    const load = async (isRefresh = false) => {
+      const gen = ++loadGen;
+      const target = isRefresh ? Math.max(PAGE, shown.current) : PAGE;
+      try {
+        const p = await fetchRange(target);
+        if (!live || gen !== loadGen) return;
+        remember(p.items);
+        shown.current = Math.max(PAGE, p.items.length);
+        const nextEpoch = ++epochRef.current;
+        setPageError(undefined);
+        setPage({ ...p, qs, loading: false, epoch: nextEpoch });
+      } catch (err) {
+        if (!live || gen !== loadGen) return;
+        if (!isRefresh) setPageError({ qs, message: (err as Error).message || 'Failed to load library.' });
+      }
+    };
+
+    void load(false);
     let t: ReturnType<typeof setTimeout> | undefined;
-    const off = onLive((ev) => { if (ev === 'activity') { clearTimeout(t); t = setTimeout(load, 800); } });
+    const off = onLive((ev) => { if (ev === 'activity') { clearTimeout(t); t = setTimeout(() => void load(true), 800); } });
     return () => { live = false; off(); clearTimeout(t); };
-  }, [qs]);
+  }, [qs, retryTick]);
 
   const current = page?.qs === qs ? page : undefined;
+  const activeError = pageError?.qs === qs ? pageError.message : undefined;
   const more = async () => {
     if (!current || current.loading || current.items.length >= current.total) return;
+    const sentQs = qs;
+    const sentEpoch = current.epoch;
+    const sentPrefix = current.items.map((e) => e.id);
     setPage({ ...current, loading: true });
-    const p = await api<LibPage>(`/library/page?${qs}&offset=${current.items.length}&limit=${PAGE}`).catch(() => undefined);
+    const p = await api<LibPage>(`/library/page?${sentQs}&offset=${sentPrefix.length}&limit=${PAGE}`).catch(() => undefined);
     if (p) remember(p.items);
-    setPage((s) => (s?.qs === qs ? { ...s, items: p ? [...s.items, ...p.items] : s.items, total: p?.total ?? s.total, loading: false } : s));
-    shown.current = current.items.length + PAGE;
+    setPage((s) => {
+      if (!s || s.qs !== sentQs) return s;
+      const prefixUnchanged = s.epoch === sentEpoch
+        && s.items.length === sentPrefix.length
+        && s.items.every((item, idx) => item.id === sentPrefix[idx]);
+      if (!prefixUnchanged) return s;
+      if (!p) return { ...s, loading: false };
+      const existing = new Set(sentPrefix);
+      const fresh = p.items.filter((item) => !existing.has(item.id));
+      const items = [...s.items, ...fresh];
+      shown.current = Math.max(PAGE, items.length);
+      return { ...s, items, total: p.total || items.length, loading: false };
+    });
   };
 
   const entries = current?.items ?? [];
@@ -723,23 +919,48 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
   const togglePick = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
 
   const saveViews = async (next: SavedView[]) => {
-    setViews(next);
-    await api('/me/views', { method: 'PUT', json: next }).catch((e: Error) => toast(e.message));
+    try {
+      await api('/me/views', { method: 'PUT', json: next });
+      setViews(next);
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   const saveView = () => {
     const name = prompt('Name this view', f.q || f.genre || STATUS_LABEL[f.status as Status] || 'My music view');
     if (name) void saveViews([...(views ?? []).filter((v) => !(v.type === viewKey && v.name === name)), { name, type: viewKey, filters: f }]);
   };
 
+  const BULK_LIMIT = 500;
   const runBulk = async (action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'add-tag' | 'remove-tag', extra: Record<string, unknown> = {}) => {
     if (!picked.size) return;
     setBulkBusy(true);
+    const ids = [...picked];
+    let updated = 0;
+    const failedIds: string[] = [];
+    let lastError = '';
     try {
-      const r = await api<{ updated: number }>('/works/bulk', { json: { workIds: [...picked], action, ...extra } });
-      toast(`Updated ${r.updated} ${r.updated === 1 ? noun : `${noun}s`}.`);
-      setPicked(new Set());
-      void reloadLibrary();
-    } catch (e) { toast((e as Error).message); } finally { setBulkBusy(false); }
+      for (let i = 0; i < ids.length; i += BULK_LIMIT) {
+        const batch = ids.slice(i, i + BULK_LIMIT);
+        try {
+          const r = await api<{ updated: number }>('/works/bulk', { json: { workIds: batch, action, ...extra } });
+          updated += r.updated;
+        } catch (e) {
+          failedIds.push(...batch);
+          lastError = (e as Error).message;
+        }
+      }
+      if (failedIds.length === 0) {
+        toast(`Updated ${updated} ${updated === 1 ? noun : `${noun}s`}.`);
+        setPicked(new Set());
+      } else if (updated > 0) {
+        toast(`Updated ${updated} ${updated === 1 ? noun : `${noun}s`}, but ${failedIds.length} failed: ${lastError}`);
+        setPicked(new Set(failedIds));
+      } else {
+        toast(lastError || 'Bulk update failed.');
+      }
+      if (updated > 0) void reloadLibrary();
+    } finally { setBulkBusy(false); }
   };
 
   const sortDir = f.dir ?? (f.sort === 'title' ? 'asc' : 'desc');
@@ -844,9 +1065,17 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
       )}
 
       {!current ? (
-        <div className="grid grid-square grid-skeleton" aria-busy="true" aria-label="Loading music">
-          {Array.from({ length: 12 }, (_, i) => <div key={i} className="skeleton-card"><div className="skeleton-poster" /><div className="skeleton-line" /><div className="skeleton-line short" /></div>)}
-        </div>
+        activeError ? (
+          <div className="empty-card" role="alert">
+            <LogoMark size={30} />
+            <p className="empty">Couldn’t load {noun}s: {activeError}</p>
+            <button className="pill pill-glass" onClick={() => setRetryTick((n) => n + 1)}>Retry</button>
+          </div>
+        ) : (
+          <div className="grid grid-square grid-skeleton" aria-busy="true" aria-label="Loading music">
+            {Array.from({ length: 12 }, (_, i) => <div key={i} className="skeleton-card"><div className="skeleton-poster" /><div className="skeleton-line" /><div className="skeleton-line short" /></div>)}
+          </div>
+        )
       ) : entries.length === 0 ? (
         <div className="empty-card">
           <LogoMark size={30} />
@@ -1234,7 +1463,7 @@ export function MusicArtistPage() {
                   {a.workId && admin && (
                     <>
                       {' · '}
-                      <button className="link-btn" onClick={async () => { await api(`/works/${a.workId}/search`, { method: 'POST' }); toast(`Searching for ${a.title}.`); }}>Search</button>
+                      <button className="link-btn" onClick={() => void triggerWorkSearch(a.workId!, a.title)}>Search</button>
                     </>
                   )}
                 </span>
@@ -1435,7 +1664,7 @@ export function MusicAlbumPage() {
               )
             ) : admin && (
               <>
-                <button className="pill pill-white pill-lg" onClick={async () => { await api(`/works/${lib.workId}/search`, { method: 'POST' }); toast(`Searching for ${data.title}.`); }}><Icon.search /> Search now</button>
+                <button className="pill pill-white pill-lg" onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Edition</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
@@ -1723,7 +1952,7 @@ export function MusicSongPage() {
           {!standaloneWorkId && lib?.albumWorkId && (
             <p className="muted" style={{ marginTop: '0.25rem' }}>
               Included on your album{' '}
-              {data.albumMbid ? <Link to="/music/album/$mbid" params={{ mbid: data.albumMbid }}>{lib.albumTitle ?? data.albumTitle ?? 'in library'}</Link> : (lib.albumTitle ?? data.albumTitle)}
+              <Link to="/work/$id" params={{ id: lib.albumWorkId }}>{lib.albumTitle ?? data.albumTitle ?? 'in library'}</Link>
             </p>
           )}
           <div className="hero-actions">
@@ -1740,7 +1969,7 @@ export function MusicSongPage() {
               )
             ) : standaloneWorkId && admin ? (
               <>
-                <button className="pill pill-white pill-lg" onClick={async () => { await api(`/works/${standaloneWorkId}/search`, { method: 'POST' }); toast(`Searching for ${data.title}.`); }}><Icon.search /> Search now</button>
+                <button className="pill pill-white pill-lg" onClick={() => void triggerWorkSearch(standaloneWorkId, data.title)}><Icon.search /> Search now</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeSong()}>Remove</button>
               </>

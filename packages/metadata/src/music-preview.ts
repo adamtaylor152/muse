@@ -20,7 +20,8 @@ type RawItunesHit = {
   trackViewUrl?: string;
 };
 
-const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = (s: string) => s.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const containsPhrase = (hay: string, needle: string) => Boolean(hay && needle) && ` ${hay} `.includes(` ${needle} `);
 
 /** Finds a 30-second audio preview URL for a song by artist + title (keyless). */
 export async function lookupTrackPreview(
@@ -40,18 +41,30 @@ export async function lookupTrackPreview(
     if (!hits.length) return null;
     const nt = norm(title);
     const na = norm(artist);
-    const score = (h: RawItunesHit) => {
-      let s = 0;
-      const ht = norm(h.trackName ?? '');
-      const ha = norm(h.artistName ?? '');
-      if (ht === nt) s += 50;
-      else if (ht.includes(nt) || nt.includes(ht)) s += 25;
-      if (na && ha === na) s += 40;
-      else if (na && (ha.includes(na) || na.includes(ha))) s += 20;
-      return s;
+    if (!nt) return null;
+    const titleScore = (ht: string) => {
+      if (!ht) return 0;
+      if (ht === nt) return 50;
+      if (containsPhrase(ht, nt) || containsPhrase(nt, ht)) return 25;
+      return 0;
     };
-    hits.sort((a, b) => score(b) - score(a));
-    const best = hits[0]!;
+    const artistScore = (ha: string) => {
+      if (!na) return 0;
+      if (!ha) return -1;
+      if (ha === na) return 40;
+      if (containsPhrase(ha, na) || containsPhrase(na, ha)) return 20;
+      return -1;
+    };
+    const qualified = hits
+      .map((h) => {
+        const ts = titleScore(norm(h.trackName ?? ''));
+        const as = artistScore(norm(h.artistName ?? ''));
+        return { hit: h, ts, as, total: ts + Math.max(0, as) };
+      })
+      .filter((x) => x.ts > 0 && (!na || x.as > 0))
+      .sort((a, b) => b.total - a.total);
+    const best = qualified[0]?.hit;
+    if (!best) return null;
     return {
       previewUrl: best.previewUrl!,
       trackName: best.trackName ?? title,

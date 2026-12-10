@@ -280,6 +280,7 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   const mb = musicBrainz(f);
   const kind = body.type;
   const ns = kind === 'artist' ? 'artist' : kind === 'track' ? 'recording' : 'release_group';
+  let canonicalMbid = body.mbid;
   let title = body.title?.trim();
   let artistName = body.artistName?.trim() || null;
   let albumTitle = body.albumTitle?.trim() || null;
@@ -288,10 +289,12 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   if (!title) {
     if (kind === 'artist') {
       const a = await mb.artist(body.mbid);
+      canonicalMbid = a.mbid;
       title = a.name;
     } else if (kind === 'track') {
       const rec = await mb.recording(body.mbid, { inc: ['artist-credits', 'releases', 'release-groups'] });
       const primary = pickPrimaryRelease(rec.releases, albumMbid);
+      canonicalMbid = rec.mbid;
       title = rec.title;
       artistName ??= rec.artistCredit;
       albumTitle ??= primary?.title ?? null;
@@ -300,6 +303,7 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
       year ??= dt ? Number(dt.slice(0, 4)) || null : null;
     } else {
       const rg = await mb.releaseGroup(body.mbid);
+      canonicalMbid = rg.mbid;
       title = rg.title;
       artistName = rg.artistCredit;
       year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
@@ -309,10 +313,10 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
     kind,
     title: title || 'Untitled',
     year,
-    aliases: [{ provider: 'musicbrainz', namespace: ns, value: body.mbid }],
+    aliases: [{ provider: 'musicbrainz', namespace: ns, value: canonicalMbid }],
     inLibrary: false,
   });
-  const coverUrl = kind === 'album' ? COVER(body.mbid) : kind === 'track' && albumMbid ? COVER(albumMbid) : null;
+  const coverUrl = kind === 'album' ? COVER(canonicalMbid) : kind === 'track' && albumMbid ? COVER(albumMbid) : null;
   await db.query(
     `update work set metadata = metadata || $2::jsonb where id = $1`,
     [workId, { ...(artistName ? { artistName } : {}), ...(albumTitle ? { albumTitle } : {}), ...(albumMbid ? { albumMbid } : {}), ...(coverUrl ? { poster_path: coverUrl } : {}) }],
@@ -328,18 +332,23 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
     `insert into request (work_id, user_id, status, note, decided_at) values ($1, $2, $3, $4, case when $3 = 'approved' then now() end) returning id`,
     [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.note ?? null],
   );
+  let finalWorkId = workId;
   if (auto) {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const rootId = rule?.rootFolderId ?? root?.id ?? null;
     const approvedId = kind === 'artist'
-      ? await addArtist(db, mb, body.mbid, 'all', rootId, f)
+      ? await addArtist(db, mb, canonicalMbid, 'all', rootId, f)
       : kind === 'track'
-        ? await addTrack(db, mb, body.mbid, rootId, { title, artistName, albumTitle, albumMbid, year })
-        : await addAlbum(db, mb, body.mbid, rootId);
+        ? await addTrack(db, mb, canonicalMbid, rootId, { title, artistName, albumTitle, albumMbid, year })
+        : await addAlbum(db, mb, canonicalMbid, rootId);
+    if (approvedId !== workId) {
+      await db.query(`update request set work_id = $2 where id = $1`, [r!.id, approvedId]);
+      finalWorkId = approvedId;
+    }
     await applyRuleRouting(db, approvedId, rule);
   }
-  await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
-  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+  await logActivity(db, { kind: 'request', workId: finalWorkId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
+  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId: finalWorkId, userId: u?.id }, f);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
@@ -449,6 +458,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     if (!r) return reply.code(404).send({ error: 'That request was already handled' });
     const approve = req.params.action === 'approve';
     await db.query(`update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note) where id = $1`, [req.params.id, approve ? 'approved' : 'declined', req.user?.id ?? null, req.body?.note ?? null]);
+    let finalWorkId = r.work_id;
     if (approve) {
       if ((r.kind === 'artist' || r.kind === 'album' || r.kind === 'track') && r.mbid) {
         const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
@@ -465,6 +475,10 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
                 albumMbid: (r.metadata?.albumMbid as string | undefined) ?? null,
               })
             : await addAlbum(db, mb, r.mbid, rootId);
+        if (approvedId !== r.work_id) {
+          await db.query(`update request set work_id = $2 where id = $1`, [req.params.id, approvedId]);
+          finalWorkId = approvedId;
+        }
         await applyRuleRouting(db, approvedId, rule);
       } else if (tmdb && r.tmdb) {
         const mediaType = r.kind === 'movie' ? 'movie' : 'tv';
@@ -478,8 +492,8 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
         await approveWork(db, tmdb, r.work_id, mediaType, Number(r.tmdb), r.seasons, r.episodes, rule);
       }
     }
-    await logActivity(db, { kind: 'request', workId: r.work_id, message: `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
-    await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: r.work_id, userId: r.user_id ?? undefined, message: req.body?.note }, f);
+    await logActivity(db, { kind: 'request', workId: finalWorkId, message: `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
+    await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: finalWorkId, userId: r.user_id ?? undefined, message: req.body?.note }, f);
     return { ok: true };
   });
 

@@ -1,7 +1,7 @@
 // Music discovery, personalized suggestions, genre browsing, and rich artist/album detail endpoints
 // backed by MusicBrainz, ListenBrainz, Cover Art Archive, and Wikipedia (all keyless & clean-room).
 import { cachedJson, type Aggregator } from '@muse/cache';
-import { LrcLib, lookupTrackPreview, type Fetch, type MbAlbum, type MbArtist } from '@muse/metadata';
+import { HttpError, LrcLib, lookupTrackPreview, type Fetch, type MbAlbum, type MbArtist } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { getSetting } from './jobs.ts';
@@ -10,6 +10,28 @@ import { CAA_RELEASE_COVER, cleanGenres, COVER, extractMusicLinks, fetchWikiInfo
 import { playUrlFor } from './routes-mediaserver.ts';
 
 const MBID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+
+const isNotFound = (err: unknown) =>
+  (err instanceof HttpError && err.status === 404)
+  || (typeof err === 'object' && err !== null && 'status' in err && (err as { status?: unknown }).status === 404)
+  || (typeof err === 'object' && err !== null && 'statusCode' in err && (err as { statusCode?: unknown }).statusCode === 404);
+
+/** Wraps fetch so helpers that swallow HTTP/network errors can still distinguish a transient failure from a genuine miss. */
+function trackingFetch(base: Fetch): { fetch: Fetch; lastFailure: () => Error | null } {
+  let failure: Error | null = null;
+  const wrapped: Fetch = async (input, init) => {
+    try {
+      const res = await base(input, init);
+      if (res.ok || res.status === 404) failure = null;
+      else failure = Object.assign(new Error(`Upstream provider answered ${res.status}`), { statusCode: 502 });
+      return res;
+    } catch (err) {
+      failure = Object.assign(err instanceof Error ? err : new Error(String(err)), { statusCode: 502 });
+      throw err;
+    }
+  };
+  return { fetch: wrapped, lastFailure: () => failure };
+}
 
 export const POPULAR_MUSIC_GENRES = [
   'Rock', 'Indie Rock', 'Electronic', 'Hip Hop', 'Jazz', 'Pop', 'Alternative Rock',
@@ -477,11 +499,12 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     let artist: MbArtist;
     try {
       artist = await cachedJson(db, `/artist/${mbid}`, {}, () => mb.artist(mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
-    } catch {
-      return reply.code(404).send({ error: 'Artist not found on MusicBrainz' });
+    } catch (err) {
+      if (isNotFound(err)) return reply.code(404).send({ error: 'Artist not found on MusicBrainz' });
+      throw err;
     }
     const [rgs, wiki, rawSimilar, topRgs, rawTopTracks, localArtist] = await Promise.all([
-      cachedJson(db, `/artist/${artist.mbid}/release-groups`, {}, () => mb.releaseGroups(artist.mbid, { maxPages: 4 }), 'musicbrainz').catch(() => [] as MbAlbum[]),
+      cachedJson(db, `/artist/${artist.mbid}/release-groups`, { maxPages: '4' }, () => mb.releaseGroups(artist.mbid, { maxPages: 4 }), 'musicbrainz').catch(() => [] as MbAlbum[]),
       fetchWikiInfo(db, artist.relations, f),
       cachedJson(db, `/similar/${artist.mbid}`, {}, () => lb.similarArtists(artist.mbid, 16), 'listenbrainz').catch(() => []),
       cachedJson(db, `/artist/${artist.mbid}/top-rgs`, {}, () => lb.artistTopReleaseGroups(artist.mbid), 'listenbrainz').catch(() => []),
@@ -608,8 +631,9 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     let rg: MbAlbum;
     try {
       rg = await cachedJson(db, `/release-group/${mbid}`, {}, () => mb.releaseGroup(mbid, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
-    } catch {
-      return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+    } catch (err) {
+      if (isNotFound(err)) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+      throw err;
     }
 
     const [wiki, localAlbum, artistRgs, rawSimilar] = await Promise.all([
@@ -620,7 +644,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         [rg.mbid],
       ).then((r) => r.rows[0] ?? null),
       rg.artistMbid
-        ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, {}, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
+        ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
         : Promise.resolve([] as MbAlbum[]),
       rg.artistMbid
         ? cachedJson(db, `/similar/${rg.artistMbid}`, {}, () => lb.similarArtists(rg.artistMbid!, 12), 'listenbrainz').catch(() => [])
@@ -778,8 +802,9 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         () => mb.recording(mbid, { inc: ['artist-credits', 'releases', 'release-groups', 'genres', 'tags', 'ratings', 'url-rels', 'artist-rels'] }),
         'musicbrainz',
       );
-    } catch {
-      return reply.code(404).send({ error: 'Song not found on MusicBrainz' });
+    } catch (err) {
+      if (isNotFound(err)) return reply.code(404).send({ error: 'Song not found on MusicBrainz' });
+      throw err;
     }
 
     const primary = pickPrimaryRelease(rec.releases);
@@ -801,12 +826,13 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         [rec.mbid],
       ).then((r) => r.rows[0] ?? null),
       rec.artistMbid
-        ? cachedJson(db, `/artist/${rec.artistMbid}/release-groups`, {}, () => mb.releaseGroups(rec.artistMbid!, { types: ['album', 'ep'], maxPages: 1 }), 'musicbrainz').catch(() => [] as MbAlbum[])
+        ? cachedJson(db, `/artist/${rec.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '1' }, () => mb.releaseGroups(rec.artistMbid!, { types: ['album', 'ep'], maxPages: 1 }), 'musicbrainz').catch(() => [] as MbAlbum[])
         : Promise.resolve([] as MbAlbum[]),
     ]);
 
     const libEntry = localTrack ? await entryById(db, localTrack.id) : null;
-    const play = localTrack ? await playLinksForWork(db, localTrack.id) : albumTrackRow ? await playLinksForWork(db, albumTrackRow.album_id) : [];
+    let play = localTrack ? await playLinksForWork(db, localTrack.id) : [];
+    if (!play.length && albumTrackRow) play = await playLinksForWork(db, albumTrackRow.album_id);
 
     // Deduplicate release groups this song appears on.
     const seenRg = new Set<string>();
@@ -863,7 +889,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       library: libEntry ? {
         workId: libEntry.id,
         albumWorkId: albumTrackRow?.album_id ?? null,
-        status: libEntry.status,
+        status: albumTrackRow?.has_file ? ('available' as const) : libEntry.status,
         monitored: libEntry.monitored,
         sizeOnDisk: libEntry.sizeOnDisk,
         audioFormat: libEntry.audioFormat,
@@ -899,7 +925,10 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       },
     },
   }, async (req) => {
-    const lrc = new LrcLib({ userAgent: 'MUSE/0.1 ( https://github.com/muse-media )', fetch: f });
+    const rawDuration = req.query.duration;
+    const durationSec = rawDuration && rawDuration > 0
+      ? Math.round(rawDuration > 10000 ? rawDuration / 1000 : rawDuration)
+      : null;
     const data = await cachedJson(
       db,
       '/lyrics',
@@ -907,13 +936,22 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         artist: req.query.artist.trim().toLowerCase(),
         title: req.query.title.trim().toLowerCase(),
         ...(req.query.album ? { album: req.query.album.trim().toLowerCase() } : {}),
+        ...(durationSec ? { duration: String(durationSec) } : {}),
       },
-      async () => (await lrc.get({
-        artistName: req.query.artist,
-        trackName: req.query.title,
-        albumName: req.query.album ?? null,
-        durationSec: req.query.duration ? (req.query.duration > 10000 ? req.query.duration / 1000 : req.query.duration) : null,
-      })) ?? { found: false },
+      async () => {
+        const tracked = trackingFetch(f ?? fetch);
+        const lrc = new LrcLib({ userAgent: 'MUSE/0.1 ( https://github.com/muse-media )', fetch: tracked.fetch });
+        const result = await lrc.get({
+          artistName: req.query.artist,
+          trackName: req.query.title,
+          albumName: req.query.album ?? null,
+          durationSec,
+        });
+        if (result) return result;
+        const err = tracked.lastFailure();
+        if (err) throw err;
+        return { found: false as const };
+      },
       'lrclib',
     );
     if ('found' in data && data.found === false) return { found: false, plainLyrics: null, syncedLyrics: null, instrumental: false };
@@ -939,7 +977,14 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       db,
       '/preview',
       { artist: artist.toLowerCase(), title: title.toLowerCase() },
-      async () => (await lookupTrackPreview(artist, title, f ?? fetch)) ?? { previewUrl: null },
+      async () => {
+        const tracked = trackingFetch(f ?? fetch);
+        const result = await lookupTrackPreview(artist, title, tracked.fetch);
+        if (result) return result;
+        const err = tracked.lastFailure();
+        if (err) throw err;
+        return { previewUrl: null };
+      },
       'preview',
     );
     return hit;
