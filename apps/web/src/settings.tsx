@@ -791,6 +791,9 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
       { name: 'redownloadFailed', label: 'When a download fails, look for another release', type: 'checkbox' },
       { name: 'removeFailed', label: 'Remove failed downloads from the client', type: 'checkbox', hint: 'Their data goes too.' },
       { name: 'stallMinutes', label: 'Give up on a stalled download after', type: 'number', unit: 'minutes', zero: 'Never' },
+      { name: 'throttleWhileStreaming', label: 'Slow down downloads while someone is streaming', type: 'checkbox', hint: 'Automatically engages alt-speed / bandwidth cap on qBittorrent, SABnzbd, NZBGet, and Transmission while playback is active.' },
+      { name: 'throttleRemoteOnly', label: 'Only throttle for remote streams (leave LAN playback at full speed)', type: 'checkbox' },
+      { name: 'throttleLimitKbps', label: 'Throttled speed cap', type: 'number', unit: 'KB/s', zero: 'Alt-Speed / 25%', hint: 'Leave at 0 to toggle your client’s built-in Alt-Speed limit (or 25% on SABnzbd).' },
     ],
   },
   indexing: {
@@ -1605,7 +1608,7 @@ function SignInSettings() {
 }
 
 // ---------- Clean-up and backup ----------
-type RetentionCfg = { keepDaysAfterWatched: number; graceDays: number; collectionName: string; pinToHome: boolean; rescueOnPlay: boolean; autoRecycle: boolean };
+type RetentionCfg = { keepDaysAfterWatched: number; graceDays: number; collectionName: string; pinToHome: boolean; rescueOnPlay: boolean; autoRecycle: boolean; excludeTags?: string[] };
 type RetentionRow = { workId: string; title: string; year: number | null; kind: string; status: 'queued' | 'kept'; queuedAt: string; expiresAt: string; daysLeft: number; reason: string; bytes: number };
 
 function Cleanup() {
@@ -1652,11 +1655,13 @@ function Cleanup() {
             pinToHome: c.pinToHome ? 'true' : '',
             rescueOnPlay: c.rescueOnPlay ? 'true' : '',
             autoRecycle: c.autoRecycle ? 'true' : '',
+            excludeTags: (c.excludeTags ?? ['keep-forever']).join(', '),
           }}
           fields={[
             { name: 'keepDaysAfterWatched', label: 'Queue for removal once everyone has watched, after', type: 'number', unit: 'days', zero: 'Off', hint: 'Leave empty to turn clean-up off. Requested titles are kept until the requester watches them.' },
             { name: 'graceDays', label: 'Grace period in Plex Collection', type: 'number', unit: 'days', zero: 'Skip', hint: 'Titles sit in the Plex collection this long before being recycled (0 skips the collection).' },
             { name: 'collectionName', label: 'Plex collection name', placeholder: 'Leaving Soon' },
+            { name: 'excludeTags', label: 'Never queue titles with these tags', placeholder: 'keep-forever, kids', hint: 'Comma-separated library tags exempt from Leaving Soon and auto-recycling.' },
             { name: 'pinToHome', label: 'Pin collection to Plex Home for everyone', type: 'checkbox' },
             { name: 'rescueOnPlay', label: 'Rescue automatically when someone watches it', type: 'checkbox' },
             { name: 'autoRecycle', label: 'Automatically move to .recycle when the grace period ends', type: 'checkbox' },
@@ -1668,6 +1673,7 @@ function Cleanup() {
                 keepDaysAfterWatched: Number(v.keepDaysAfterWatched) || 0,
                 graceDays: Math.max(0, Number(v.graceDays) || 0),
                 collectionName: v.collectionName?.trim() || 'Leaving Soon',
+                excludeTags: (v.excludeTags ?? '').split(',').map((t) => t.trim().toLowerCase().replace(/^#/, '')).filter(Boolean),
                 pinToHome: v.pinToHome === 'true',
                 rescueOnPlay: v.rescueOnPlay === 'true',
                 autoRecycle: v.autoRecycle === 'true',

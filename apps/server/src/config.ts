@@ -34,6 +34,12 @@ export const CONFIG = {
     removeFailed: true,
     /** Minutes without progress before a stalled download counts as failed; 0 waits forever. */
     stallMinutes: 60,
+    /** Automatically engage speed-limit / alt-speed mode on download clients while someone is streaming. */
+    throttleWhileStreaming: false,
+    /** Only throttle downloads for remote (WAN) streams; leave local LAN streams at full speed. */
+    throttleRemoteOnly: true,
+    /** Download speed cap (KB/s) when throttled; 0 uses each client's built-in Alt-Speed (or 25% on SABnzbd). */
+    throttleLimitKbps: 0,
   },
   indexing: {
     /** How often new releases are checked from indexer feeds (minutes); 0 turns RSS off. */

@@ -119,4 +119,8 @@ export class NzbgetClient implements DownloadClient {
     const command = inQueue ? (deleteData ? 'GroupFinalDelete' : 'GroupDelete') : deleteData ? 'HistoryFinalDelete' : 'HistoryDelete';
     if (!(await this.rpc<boolean>('editqueue', [command, '', ids]))) throw new Error('NZBGet could not remove the download');
   }
+
+  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
+    await this.rpc('rate', [limited ? (limitKbps > 0 ? limitKbps : 2000) : 0]);
+  }
 }
