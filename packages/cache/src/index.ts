@@ -66,11 +66,40 @@ const sniff = (b: Buffer) =>
 
 export type Image = { status: 200; type: string; body: Buffer } | { status: 400 | 404 | 502 };
 
-/** The image at `url`, downloaded the first time and served from disk after. A missing image is remembered as an empty file. */
-export function cachedImage(dir: string, url: string, fetchImpl: typeof fetch): Promise<Image> {
+export type CachedImageOpts = { fallbackUrl?: string; width?: number };
+
+/** Maps an optional requested pixel width to the provider's native thumbnail size (no transcoding binary required). */
+export function rewriteImageWidth(url: string, width?: number): string {
+  if (!width || !Number.isFinite(width) || width <= 0) return url;
   let u: URL;
-  try { u = new URL(url); } catch { return Promise.resolve({ status: 400 }); }
-  if (u.protocol !== 'https:' || !IMAGE_HOSTS.has(u.hostname)) return Promise.resolve({ status: 400 });
+  try { u = new URL(url); } catch { return url; }
+  if (u.hostname === 'image.tmdb.org' && /^\/t\/p\/(w\d+|original)\//.test(u.pathname)) {
+    const bucket = width <= 185 ? 'w185' : width <= 342 ? 'w342' : width <= 500 ? 'w500' : width <= 780 ? 'w780' : 'original';
+    u.pathname = u.pathname.replace(/^\/t\/p\/(w\d+|original)\//, `/t/p/${bucket}/`);
+    return u.href;
+  }
+  if (u.hostname === 'coverartarchive.org') {
+    const bucket = width <= 250 ? '250' : width <= 600 ? '500' : '1200';
+    u.pathname = u.pathname.replace(/-(250|500|1200)(\.jpg)?$/i, `-${bucket}$2`);
+    return u.href;
+  }
+  return url;
+}
+
+const isAllowedImageUrl = (raw: string): URL | null => {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && IMAGE_HOSTS.has(u.hostname) ? u : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The image at `url`, downloaded the first time and served from disk after. A missing image is remembered as an empty file (re-checked after 24h). */
+export function cachedImage(dir: string, url: string, fetchImpl: typeof fetch, opts?: CachedImageOpts): Promise<Image> {
+  const effectiveUrl = rewriteImageWidth(url, opts?.width);
+  const u = isAllowedImageUrl(effectiveUrl);
+  if (!u) return Promise.resolve({ status: 400 });
   const hash = createHash('sha256').update(u.href).digest('hex');
   const file = join(dir, hash.slice(0, 2), hash);
   const serve = (body: Buffer): Image => {
@@ -85,10 +114,31 @@ export function cachedImage(dir: string, url: string, fetchImpl: typeof fetch): 
       const st = await stat(file).catch(() => null);
       if (st && Date.now() - st.mtimeMs < DAY) return serve(hit);
     }
-    const res = await fetchImpl(u.href, { redirect: 'follow' }).catch(() => null);
-    if (!res || (!res.ok && res.status !== 404)) return { status: 502 } as const; // not remembered: may work next time
-    const body = res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
-    if (body.length && !sniff(body)) return { status: 502 } as const;
+    const tryFetch = async (href: string) => {
+      const res = await fetchImpl(href, { redirect: 'follow' }).catch(() => null);
+      if (!res) return { kind: 'err' as const };
+      if (res.status === 404) return { kind: 'miss' as const };
+      if (!res.ok) return { kind: 'err' as const };
+      const body = Buffer.from(await res.arrayBuffer());
+      return body.length && sniff(body) ? { kind: 'ok' as const, body } : { kind: 'err' as const };
+    };
+
+    let result = await tryFetch(u.href);
+    if (result.kind === 'miss') {
+      const fallbacks: string[] = [];
+      const caaSpecific = /^https:\/\/coverartarchive\.org\/release\/([0-9a-f-]+)\/\d+(?:-(250|500|1200))?\.jpg$/i.exec(u.href);
+      if (caaSpecific) fallbacks.push(`https://coverartarchive.org/release/${caaSpecific[1]}/front-${caaSpecific[2] ?? '500'}`);
+      if (opts?.fallbackUrl) {
+        const fb = isAllowedImageUrl(rewriteImageWidth(opts.fallbackUrl, opts.width));
+        if (fb && fb.href !== u.href && !fallbacks.includes(fb.href)) fallbacks.push(fb.href);
+      }
+      for (const fbUrl of fallbacks) {
+        const next = await tryFetch(fbUrl);
+        if (next.kind === 'ok') { result = next; break; }
+      }
+    }
+    if (result.kind === 'err') return { status: 502 } as const; // not remembered: may work next time
+    const body = result.kind === 'ok' ? result.body : Buffer.alloc(0);
     await mkdir(dirname(file), { recursive: true });
     await writeFile(`${file}.part`, body);
     await rename(`${file}.part`, file);
@@ -242,10 +292,51 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as T;
     },
+    /** Posts to a `/v1/music/*` aggregator endpoint (such as artist-art or acoustid); returns undefined if unavailable/unimplemented. */
+    async musicPost<T>(path: string, body: object): Promise<T | undefined> {
+      if (Date.now() < musicUnsupportedUntil) return undefined;
+      const res = await ask(`${root}${path}`, body, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        musicUnsupportedUntil = Date.now() + 300_000;
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
+    /** Fetches TVDB v4 episode orderings through the aggregator's TVDB key (no local TVDB_API_KEY needed). */
+    async tvdbEpisodes(seriesId: number, order = 'default', page = 0): Promise<{ episodes: Record<string, unknown>[]; hasMore: boolean } | undefined> {
+      const res = await ask(`${root}/v1/tvdb/series/${seriesId}/episodes/${encodeURIComponent(order)}?page=${page}`);
+      if (!res || !res.ok) return undefined;
+      return (await res.json()) as { episodes: Record<string, unknown>[]; hasMore: boolean };
+    },
+    /** Looks up Anime ID crosswalk mappings (AniDB ↔ TVDB ↔ TMDB ↔ MAL ↔ AniList ↔ Kitsu ↔ IMDb). */
+    async animeMap(provider: string, id: string): Promise<{ matches: Record<string, unknown>[] } | undefined> {
+      const res = await ask(`${root}/v1/anime/map/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`);
+      if (!res || !res.ok) return undefined;
+      return (await res.json()) as { matches: Record<string, unknown>[] };
+    },
+    /** Reads protected operational telemetry from GET /v1/admin/stats using the operator's ADMIN_TOKEN. */
+    async adminStats<T = Record<string, unknown>>(adminToken: string): Promise<T> {
+      const res = await f(`${root}/v1/admin/stats`, { headers: { authorization: `Bearer ${adminToken}` }, signal: timeout() });
+      if (!res.ok) throw Object.assign(new Error(`Aggregator admin stats answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
+      return (await res.json()) as T;
+    },
+    /** Triggers an on-demand aggregator refresh via POST /v1/admin/refresh using the operator's ADMIN_TOKEN. */
+    async adminRefresh<T = Record<string, unknown>>(adminToken: string, target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' = 'all'): Promise<T> {
+      const res = await f(`${root}/v1/admin/refresh`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ target }),
+        signal: timeout(60_000),
+      });
+      if (!res.ok) throw Object.assign(new Error(`Aggregator refresh answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
+      return (await res.json()) as T;
+    },
     /** A fetch for provider images: through the aggregator (15s timeout for slow archive.org redirects), else straight from the image host. */
     imageFetch: (async (url: string | URL | Request, fallbackInit?: RequestInit) => {
       const signal = fallbackInit?.signal ?? (url instanceof Request ? url.signal : undefined);
-      const res = await ask(`${root}/v1/img?u=${encodeURIComponent(String(url))}`, undefined, {
+      const res = await ask(`${root}/v1/img?direct=1&u=${encodeURIComponent(String(url))}`, undefined, {
         timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000),
         tripOnTimeout: false,
         signal: signal ?? undefined,

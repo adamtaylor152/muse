@@ -37,7 +37,12 @@ export const STATUS_LABEL: Record<Status, string> = {
 
 const IMG = 'https://image.tmdb.org/t/p';
 /** Provider art, downloaded once by the MUSE server and served from its disk cache after that. */
-export const img = (url: string) => `api/img?u=${encodeURIComponent(url)}`;
+export const img = (url: string, opts?: { w?: number; fallback?: string | null }) => {
+  const params = new URLSearchParams({ u: url });
+  if (opts?.w) params.set('w', String(opts.w));
+  if (opts?.fallback && opts.fallback !== url) params.set('fallback', opts.fallback);
+  return `api/img?${params}`;
+};
 export const tmdbImg = (size: string, path: string) => img(`${IMG}/${size}${path}`);
 
 function hash(s: string): number {
