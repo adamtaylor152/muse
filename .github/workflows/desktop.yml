@@ -25,7 +25,7 @@ on:
         default: all
         options: [all, mac, win, linux]
       publish:
-        description: Attach artifacts to a GitHub Release (requires a vX.Y.Z tag ref)
+        description: Attach artifacts to a GitHub Release (requires a vX.Y.Z tag ref or uses package.json version)
         type: boolean
         default: false
 
@@ -37,42 +37,37 @@ permissions:
   contents: write
 
 jobs:
+  plan:
+    name: Plan build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORM_INPUT: ${{ inputs.platform || 'all' }}
+        run: |
+          node -e "
+            const all = [
+              { os: 'macos-15', platform_group: 'mac', target: 'darwin-arm64', builder_args: '--mac --arm64', smoke: true },
+              { os: 'macos-15', platform_group: 'mac', target: 'darwin-x64', builder_args: '--mac --x64', smoke: false },
+              { os: 'windows-latest', platform_group: 'win', target: 'win32-x64', builder_args: '--win --x64', smoke: true },
+              { os: 'ubuntu-latest', platform_group: 'linux', target: 'linux-x64', builder_args: '--linux --x64', smoke: true },
+              { os: 'ubuntu-24.04-arm', platform_group: 'linux', target: 'linux-arm64', builder_args: '--linux --arm64', smoke: true },
+            ];
+            const filter = process.env.EVENT_NAME === 'workflow_dispatch' ? process.env.PLATFORM_INPUT : 'all';
+            const selected = filter === 'all' ? all : all.filter((x) => x.platform_group === filter);
+            require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'include=' + JSON.stringify(selected) + '\n');
+          "
+
   build-desktop:
     name: Build (${{ matrix.target }})
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            platform_group: mac
-            target: darwin-arm64
-            builder_args: --mac --arm64
-            smoke: true
-          - os: macos-15
-            platform_group: mac
-            target: darwin-x64
-            builder_args: --mac --x64
-            smoke: false
-          - os: windows-latest
-            platform_group: win
-            target: win32-x64
-            builder_args: --win --x64
-            smoke: true
-          - os: ubuntu-latest
-            platform_group: linux
-            target: linux-x64
-            builder_args: --linux --x64
-            smoke: true
-          - os: ubuntu-24.04-arm
-            platform_group: linux
-            target: linux-arm64
-            builder_args: --linux --arm64
-            smoke: true
-
-    if: >-
-      github.event_name != 'workflow_dispatch'
-      || inputs.platform == 'all'
-      || inputs.platform == matrix.platform_group
+        include: ${{ fromJson(needs.plan.outputs.include) }}
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -119,7 +114,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/desktop-bins/${{ matrix.target }}
-          key: desktop-bins-v2-${{ matrix.target }}-${{ hashFiles('scripts/desktop-bins.manifest.json') }}
+          key: desktop-bins-v3-${{ matrix.target }}-${{ hashFiles('scripts/desktop-bins.manifest.json') }}
 
       - name: Fetch and trim sidecar binaries (Node 24, Postgres 17, ffmpeg, fpcalc, 7z)
         run: node scripts/fetch-bins.ts --target ${{ matrix.target }}
@@ -215,10 +210,12 @@ jobs:
 
       - name: Generate merged electron-updater manifests and SHA256SUMS.txt
         shell: bash
+        env:
+          GITHUB_REF_NAME_VAL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           VERSION=$(node -e "
             const fs = require('node:fs');
-            const tag = '${{ github.ref }}'.startsWith('refs/tags/v') ? '${{ github.ref_name }}'.replace(/^v/, '') : '';
+            const tag = (process.env.GITHUB_REF_NAME_VAL || '').replace(/^v/i, '');
             const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
             console.log(tag || pkg.version);
           ")

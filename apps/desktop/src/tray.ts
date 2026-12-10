@@ -1,5 +1,8 @@
 // Native macOS menu bar & Windows/Linux system tray controller for Muse 360 Desktop.
 import { clipboard, Menu, nativeImage, shell, Tray } from 'electron';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { lanUrlFor, type DesktopSettings } from './settings.ts';
 
 export type TrayState = {
@@ -19,13 +22,19 @@ export type TrayActions = {
   quitApp: () => void;
 };
 
-/** Generates a crisp 22x22 SVG tray icon that works across macOS template mode, Windows, and Linux. */
+/**
+ * Loads a raster PNG tray icon (22x22 + automatic @2x HiDPI lookup by Electron's nativeImage.createFromPath).
+ * Uses black template PNG on macOS (so macOS adapts to light/dark menu bars) and color PNG on Windows/Linux.
+ */
 function buildTrayIcon() {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
-    <rect x="2" y="2" width="18" height="18" rx="5" fill="none" stroke="${process.platform === 'darwin' ? '#000000' : '#64d2ff'}" stroke-width="2"/>
-    <path d="M7 15V7l4 4.5L15 7v8" fill="none" stroke="${process.platform === 'darwin' ? '#000000' : '#f4f5f8'}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  </svg>`;
-  const img = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const fileName = process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png';
+  const candidates = [
+    join(dir, fileName),
+    join(dir, '..', 'build', fileName),
+  ];
+  const iconPath = candidates.find((p) => existsSync(p));
+  const img = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
   if (process.platform === 'darwin') img.setTemplateImage(true);
   return img;
 }

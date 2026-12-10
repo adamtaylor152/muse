@@ -65,6 +65,11 @@ async function bundleDesktop() {
     await preloadBuild.write({ file: join(DIST_DIR, 'preload.cjs'), format: 'cjs', codeSplitting: false });
     await preloadBuild.close();
   }
+  // Copy raster PNG tray icons alongside dist/main.mjs so nativeImage.createFromPath finds 1x + @2x variants.
+  for (const name of ['tray.png', 'tray@2x.png', 'trayTemplate.png', 'trayTemplate@2x.png']) {
+    const src = join(DESKTOP_DIR, 'build', name);
+    if (existsSync(src)) await cp(src, join(DIST_DIR, name));
+  }
 }
 
 async function stageAppAssets() {

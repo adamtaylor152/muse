@@ -183,45 +183,7 @@ export async function startPostgres(opts: PostgresManagerOpts): Promise<StartedP
   await ensureConfigIncluded(opts.pgDataDir);
   await writeFile(join(opts.pgDataDir, 'muse-desktop.conf'), buildPostgresConfig(port, opts.logDir, platform), 'utf8');
 
-  // 3. Start PostgreSQL 17
-  opts.onStatus?.('Starting PostgreSQL 17…');
-  const pgBootLog = join(opts.logDir, 'pg_ctl.log');
-  await execFileP(
-    pgCtl,
-    ['-D', opts.pgDataDir, '-l', pgBootLog, '-w', '-t', '30', 'start'],
-    { env, timeout: 45_000 },
-  );
-
-  // 4. Wait until pg_isready confirms accepting connections
-  const deadline = Date.now() + 15_000;
-  let ready = false;
-  while (Date.now() < deadline) {
-    try {
-      await execFileP(pgIsReady, ['-h', '127.0.0.1', '-p', String(port), '-U', PG_USER], { env, timeout: 3000 });
-      ready = true;
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  if (!ready) {
-    throw new Error(`PostgreSQL 17 did not become ready on 127.0.0.1:${port}. Check ${pgBootLog}.`);
-  }
-
-  // 5. Ensure the `muse` database exists (idempotent)
-  try {
-    await execFileP(
-      createdb,
-      ['-h', '127.0.0.1', '-p', String(port), '-U', PG_USER, PG_DB],
-      { env, timeout: 15_000 },
-    );
-  } catch (err) {
-    const stderr = String((err as { stderr?: string }).stderr ?? '');
-    if (!/already exists/i.test(stderr)) {
-      throw new Error(`Failed creating "${PG_DB}" database: ${stderr || (err as Error).message}`);
-    }
-  }
-
+  // 3. Prepare cleanup handler before starting PostgreSQL so partial startup failures never orphan postmaster.
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
@@ -233,6 +195,50 @@ export async function startPostgres(opts: PostgresManagerOpts): Promise<StartedP
       await execFileP(pgCtl, ['-D', opts.pgDataDir, '-m', 'immediate', 'stop'], { env, timeout: 5000 }).catch(() => undefined);
     }
   };
+
+  // 4. Start PostgreSQL 17
+  opts.onStatus?.('Starting PostgreSQL 17…');
+  const pgBootLog = join(opts.logDir, 'pg_ctl.log');
+  await execFileP(
+    pgCtl,
+    ['-D', opts.pgDataDir, '-l', pgBootLog, '-w', '-t', '30', 'start'],
+    { env, timeout: 45_000 },
+  );
+
+  try {
+    // 5. Wait until pg_isready confirms accepting connections
+    const deadline = Date.now() + 15_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        await execFileP(pgIsReady, ['-h', '127.0.0.1', '-p', String(port), '-U', PG_USER], { env, timeout: 3000 });
+        ready = true;
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    if (!ready) {
+      throw new Error(`PostgreSQL 17 did not become ready on 127.0.0.1:${port}. Check ${pgBootLog}.`);
+    }
+
+    // 6. Ensure the `muse` database exists (idempotent)
+    try {
+      await execFileP(
+        createdb,
+        ['-h', '127.0.0.1', '-p', String(port), '-U', PG_USER, PG_DB],
+        { env, timeout: 15_000 },
+      );
+    } catch (err) {
+      const stderr = String((err as { stderr?: string }).stderr ?? '');
+      if (!/already exists/i.test(stderr)) {
+        throw new Error(`Failed creating "${PG_DB}" database: ${stderr || (err as Error).message}`);
+      }
+    }
+  } catch (err) {
+    await stop().catch(() => undefined);
+    throw err;
+  }
 
   return {
     databaseUrl: `postgres://${PG_USER}@127.0.0.1:${port}/${PG_DB}`,

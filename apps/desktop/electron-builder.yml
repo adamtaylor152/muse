@@ -94,9 +94,10 @@ linux:
   synopsis: Movies, TV, and Music. One living-room home.
   description: Self-hosted media library management, quality automation, household requests, watch analytics, Smart Collections, and lossless music in a single PostgreSQL 17 desktop app.
   desktop:
-    Name: Muse 360
-    Comment: Movies, TV, and Music. One living-room home.
-    StartupWMClass: muse-360
+    entry:
+      Name: Muse 360
+      Comment: Movies, TV, and Music. One living-room home.
+      StartupWMClass: muse-360
   target:
     - target: AppImage
       arch:

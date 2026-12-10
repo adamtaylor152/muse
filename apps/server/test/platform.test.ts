@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { resolve7zCandidates, resolveBin } from '../src/bins.ts';
+import { keyFile } from '../src/secrets.ts';
 import {
   cacheDir,
   configDir,
@@ -48,6 +49,35 @@ describe('cross-platform paths', () => {
     assert.equal(isRunningInContainer({ MUSE_DESKTOP: '1' }, 'linux'), false);
     assert.equal(isRunningInContainer({}, 'darwin'), false);
     assert.equal(isRunningInContainer({}, 'win32'), false);
+  });
+
+  it('preserves legacy ~/.config/muse/secret.key when upgrading implicit defaults', () => {
+    const legacyMac = '/Users/alice/.config/muse/secret.key';
+    const newMac = '/Users/alice/Library/Application Support/Muse 360/secret.key';
+
+    // Existing legacy key without new key -> reuse legacy key
+    assert.equal(keyFile({}, 'darwin', '/Users/alice', (p) => p === legacyMac), legacyMac);
+    // Fresh install -> use OS-standard default
+    assert.equal(keyFile({}, 'darwin', '/Users/alice', () => false), newMac);
+    // New key already present -> prefer new key
+    assert.equal(keyFile({}, 'darwin', '/Users/alice', (p) => p === legacyMac || p === newMac), newMac);
+    // Explicit MUSE_CONFIG_DIR override -> always authoritative
+    assert.equal(
+      keyFile({ MUSE_CONFIG_DIR: '/config' }, 'darwin', '/Users/alice', (p) => p === legacyMac),
+      '/config/secret.key',
+    );
+    // Linux with XDG_CONFIG_HOME preserves legacy ~/.config/muse/secret.key
+    const legacyLinux = '/home/alice/.config/muse/secret.key';
+    assert.equal(
+      keyFile({ XDG_CONFIG_HOME: '/srv/xdg' }, 'linux', '/home/alice', (p) => p === legacyLinux),
+      legacyLinux,
+    );
+    // Windows preserves legacy home/.config/muse/secret.key
+    const legacyWin = 'C:\\Users\\alice\\.config\\muse\\secret.key';
+    assert.equal(
+      keyFile({ APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' }, 'win32', 'C:\\Users\\alice', (p) => p === legacyWin),
+      legacyWin,
+    );
   });
 
   it('normalizes POSIX, Windows drive, and UNC root paths safely', () => {

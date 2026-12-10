@@ -116,18 +116,23 @@ export async function startServer(opts: ServerSupervisorOpts): Promise<StartedSe
   child.stderr?.pipe(logStream, { end: false });
 
   let stopping = false;
+  let exited = false;
   child.on('exit', (code, signal) => {
-    logStream.write(`--- Muse 360 Server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}) ---\n`);
-    logStream.end();
+    exited = true;
+    if (!logStream.writableEnded) {
+      logStream.write(`--- Muse 360 Server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}) ---\n`);
+      logStream.end();
+    }
     if (!stopping) opts.onUnexpectedExit?.(code, signal);
   });
-
-  await waitForHealth(url, child, 45_000);
 
   const stop = async () => {
     if (stopping) return;
     stopping = true;
-    if (child.exitCode !== null || child.killed) return;
+    if (exited || child.exitCode !== null || child.killed) {
+      if (!logStream.writableEnded) logStream.end();
+      return;
+    }
 
     await new Promise<void>((resolve) => {
       const killTimer = setTimeout(() => {
@@ -149,7 +154,15 @@ export async function startServer(opts: ServerSupervisorOpts): Promise<StartedSe
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
       }
     });
+    if (!logStream.writableEnded) logStream.end();
   };
+
+  try {
+    await waitForHealth(url, child, 90_000);
+  } catch (err) {
+    await stop().catch(() => undefined);
+    throw err;
+  }
 
   return { port, host, url, logFile, stop };
 }

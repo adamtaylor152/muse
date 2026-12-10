@@ -1,7 +1,8 @@
 // Muse 360 Desktop (macOS, Windows, Linux) — Electron main process.
 // Orchestrates single-instance locking, managed PostgreSQL 17, bundled Node 24 server,
-// splash screen, native window, close-to-tray daemon mode, external browser OAuth, and clean shutdown.
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron';
+// splash screen, native window, close-to-tray daemon mode, isolated OIDC / browser OAuth,
+// origin-checked IPC, serialized lifecycle transitions, and guaranteed clean shutdown.
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron';
 import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -25,9 +26,12 @@ let pgHandle: StartedPostgres | null = null;
 let serverHandle: StartedServer | null = null;
 let mainWindow: BrowserWindow | null = null;
 let splashWindow: BrowserWindow | null = null;
+let authWindow: BrowserWindow | null = null;
 let tray: DesktopTray | null = null;
 let isQuitting = false;
+let shutdownDone = false;
 let currentStatus: 'starting' | 'running' | 'error' = 'starting';
+let lifecycleChain: Promise<void> = Promise.resolve();
 
 // Ensure only a single Muse 360 instance runs per user session.
 if (!isSmokeTest && !app.requestSingleInstanceLock()) {
@@ -38,6 +42,13 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
 app.on('second-instance', () => {
   openOrFocusMainWindow();
 });
+
+/** Serializes all backend boot/restart/stop transitions so concurrent actions can never orphan a server or cluster. */
+function runSerialized(task: () => Promise<void>): Promise<void> {
+  const next = lifecycleChain.then(task, task);
+  lifecycleChain = next.catch(() => undefined);
+  return next;
+}
 
 function setLinuxAutostart(enabled: boolean) {
   const autostartDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'autostart');
@@ -113,6 +124,64 @@ function isLocalAppUrl(raw: string): boolean {
   }
 }
 
+/** Validates that an IPC call originates from the local Muse 360 app window (or optionally the splash window). */
+function assertTrustedSender(event: IpcMainInvokeEvent, allowSplash = false): void {
+  const senderUrl = event.senderFrame?.url ?? '';
+  if (isLocalAppUrl(senderUrl)) return;
+  if (
+    allowSplash
+    && splashWindow
+    && !splashWindow.isDestroyed()
+    && event.sender.id === splashWindow.webContents.id
+    && senderUrl.startsWith('data:text/html')
+  ) {
+    return;
+  }
+  throw new Error('Blocked IPC call from untrusted origin');
+}
+
+/**
+ * Opens an unprivileged BrowserWindow (no preload bridge) for OIDC IdP sign-in so remote identity
+ * providers never receive `window.museDesktop`, while still completing the session cookie callback
+ * inside Electron's shared session.
+ */
+function openUnprivilegedOidcWindow(authUrl: string) {
+  if (authWindow && !authWindow.isDestroyed()) {
+    authWindow.focus();
+    void authWindow.loadURL(authUrl);
+    return;
+  }
+  authWindow = new BrowserWindow({
+    width: 560,
+    height: 700,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    title: 'Sign in to Muse 360',
+    backgroundColor: '#0b0b12',
+    webPreferences: {
+      // Explicitly omit preload so remote IdP pages have zero access to native desktop APIs.
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  const finishIfLocal = (url: string) => {
+    if (!isLocalAppUrl(url)) return;
+    const isCallback = new URL(url).pathname.startsWith('/api/auth/oidc/callback');
+    if (isCallback) return; // Let callback finish setting the session cookie and redirect to `/`
+    authWindow?.close();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      void mainWindow.loadURL(url);
+      mainWindow.focus();
+    }
+  };
+
+  authWindow.webContents.on('did-navigate', (_e, url) => finishIfLocal(url));
+  authWindow.webContents.on('did-redirect-navigation', (_e, url) => finishIfLocal(url));
+  authWindow.on('closed', () => { authWindow = null; });
+  void authWindow.loadURL(authUrl);
+}
+
 function openOrFocusMainWindow() {
   if (!serverHandle) {
     createSplashWindow();
@@ -146,17 +215,31 @@ function openOrFocusMainWindow() {
 
   if (wb.maximized) mainWindow.maximize();
 
-  // Open Plex SSO, OIDC providers, Trakt OAuth, and external links in the user's system browser.
+  // Open Plex SSO, Trakt OAuth, and external links in the user's system browser.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isLocalAppUrl(url)) return { action: 'allow' };
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
 
+  // Never allow the privileged preload-equipped mainWindow to navigate or redirect off-origin.
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isLocalAppUrl(url) && /^https?:\/\//i.test(url)) {
       event.preventDefault();
       void shell.openExternal(url);
+    }
+  });
+
+  mainWindow.webContents.on('will-redirect', (event, url) => {
+    if (!isLocalAppUrl(url) && /^https?:\/\//i.test(url)) {
+      event.preventDefault();
+      // Local /api/auth/oidc/start redirects to external IdP: complete in an unprivileged auth window (no preload).
+      const currentUrl = mainWindow?.webContents.getURL() ?? '';
+      if (isLocalAppUrl(currentUrl) || /oidc|authorize|oauth/i.test(url)) {
+        openUnprivilegedOidcWindow(url);
+      } else {
+        void shell.openExternal(url);
+      }
     }
   });
 
@@ -189,7 +272,7 @@ function openOrFocusMainWindow() {
   void mainWindow.loadURL(serverHandle.url);
 }
 
-async function stopBackend() {
+async function stopBackendUnlocked() {
   if (serverHandle) {
     const s = serverHandle;
     serverHandle = null;
@@ -202,24 +285,31 @@ async function stopBackend() {
   }
 }
 
-async function bootBackend() {
+async function bootBackendUnlocked() {
+  if (isQuitting) return;
   currentStatus = 'starting';
   updateTray();
   try {
-    pgHandle = await startPostgres({
+    const startedPg = await startPostgres({
       pgBinDir: resources.pgBinDir,
       pgDataDir: dirs.pgDataDir,
       logDir: dirs.logDir,
       externalDatabaseUrl: settings.externalDatabaseUrl,
       onStatus: setSplashStatus,
     });
+    pgHandle = startedPg;
 
-    serverHandle = await startServer({
+    if (isQuitting) {
+      await stopBackendUnlocked();
+      return;
+    }
+
+    const startedServer = await startServer({
       dirs,
       resources,
       settings,
-      databaseUrl: pgHandle.databaseUrl,
-      pgBinDir: pgHandle.pgBinDir,
+      databaseUrl: startedPg.databaseUrl,
+      pgBinDir: startedPg.pgBinDir,
       onStatus: setSplashStatus,
       onUnexpectedExit: (code, signal) => {
         if (isQuitting) return;
@@ -228,16 +318,23 @@ async function bootBackend() {
         console.error(`Muse 360 server exited unexpectedly (code=${code}, signal=${signal})`);
       },
     });
+    serverHandle = startedServer;
+
+    if (isQuitting) {
+      await stopBackendUnlocked();
+      return;
+    }
 
     currentStatus = 'running';
     updateTray();
 
     if (isSmokeTest) {
-      const res = await fetch(`${serverHandle.url}/api/health`);
+      const res = await fetch(`${startedServer.url}/api/health`);
       if (!res.ok) throw new Error(`Smoke test health check returned HTTP ${res.status}`);
-      console.log(`SMOKE_OK ${serverHandle.url} managedPostgres=${pgHandle.managed}`);
+      console.log(`SMOKE_OK ${startedServer.url} managedPostgres=${startedPg.managed}`);
       isQuitting = true;
-      await stopBackend();
+      await stopBackendUnlocked();
+      shutdownDone = true;
       app.exit(0);
       return;
     }
@@ -249,28 +346,50 @@ async function bootBackend() {
       splashWindow.close();
     }
   } catch (err) {
+    await stopBackendUnlocked();
     const msg = (err as Error).message || String(err);
     console.error('Muse 360 startup failed:', msg);
     if (isSmokeTest) {
-      await stopBackend();
+      isQuitting = true;
+      shutdownDone = true;
       app.exit(1);
       return;
     }
-    createSplashWindow();
-    setSplashError(msg);
+    if (!isQuitting) {
+      createSplashWindow();
+      setSplashError(msg);
+    }
   }
 }
 
-async function restartBackend() {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
-  createSplashWindow();
-  setSplashStatus('Restarting Muse 360…');
-  await stopBackend();
-  await bootBackend();
+function bootBackend(): Promise<void> {
+  return runSerialized(() => bootBackendUnlocked());
+}
+
+function restartBackend(): Promise<void> {
+  return runSerialized(async () => {
+    if (isQuitting) return;
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    createSplashWindow();
+    setSplashStatus('Restarting Muse 360…');
+    await stopBackendUnlocked();
+    await bootBackendUnlocked();
+  });
+}
+
+async function shutdownAll(): Promise<void> {
+  isQuitting = true;
+  if (authWindow && !authWindow.isDestroyed()) authWindow.close();
+  tray?.destroy();
+  tray = null;
+  // Wait for any in-flight boot/restart to settle before stopping owned handles.
+  await runSerialized(() => stopBackendUnlocked());
+  shutdownDone = true;
 }
 
 function wireIpc() {
-  ipcMain.handle('muse:pick-folder', async (_e, defaultPath?: string) => {
+  ipcMain.handle('muse:pick-folder', async (event, defaultPath?: string) => {
+    assertTrustedSender(event);
     const parent = BrowserWindow.getFocusedWindow() ?? mainWindow ?? undefined;
     const opts: Electron.OpenDialogOptions = {
       properties: ['openDirectory', 'createDirectory'],
@@ -280,38 +399,52 @@ function wireIpc() {
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
 
-  ipcMain.handle('muse:open-path', async (_e, targetPath: string) => {
+  ipcMain.handle('muse:open-path', async (event, targetPath: string) => {
+    assertTrustedSender(event);
     if (typeof targetPath === 'string' && targetPath.trim()) await shell.openPath(targetPath);
   });
 
-  ipcMain.handle('muse:open-external', async (_e, url: string) => {
+  ipcMain.handle('muse:open-external', async (event, url: string) => {
+    assertTrustedSender(event);
     if (typeof url === 'string' && /^https?:\/\//i.test(url)) await shell.openExternal(url);
   });
 
-  ipcMain.handle('muse:open-data-folder', async () => {
+  ipcMain.handle('muse:open-data-folder', async (event) => {
+    assertTrustedSender(event, true);
     await shell.openPath(dirs.dataDir);
   });
 
-  ipcMain.handle('muse:open-logs', async () => {
+  ipcMain.handle('muse:open-logs', async (event) => {
+    assertTrustedSender(event, true);
     const file = serverHandle?.logFile ?? join(dirs.logDir, 'server.log');
     await shell.openPath(existsSync(file) ? file : dirs.logDir);
   });
 
-  ipcMain.handle('muse:get-info', () => ({
-    version: app.getVersion(),
-    platform: process.platform,
-    arch: process.arch,
-    url: serverHandle?.url ?? null,
-    lanUrl: serverHandle ? lanUrlFor(serverHandle.port, settings.lanAccess) : null,
-    lanAccess: settings.lanAccess,
-    startAtLogin: settings.startAtLogin,
-    managedPostgres: Boolean(pgHandle?.managed),
-    dataDir: dirs.dataDir,
-    logFile: serverHandle?.logFile ?? join(dirs.logDir, 'server.log'),
-  }));
+  ipcMain.handle('muse:get-info', (event) => {
+    assertTrustedSender(event);
+    return {
+      version: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      url: serverHandle?.url ?? null,
+      lanUrl: serverHandle ? lanUrlFor(serverHandle.port, settings.lanAccess) : null,
+      lanAccess: settings.lanAccess,
+      startAtLogin: settings.startAtLogin,
+      managedPostgres: Boolean(pgHandle?.managed),
+      dataDir: dirs.dataDir,
+      logFile: serverHandle?.logFile ?? join(dirs.logDir, 'server.log'),
+    };
+  });
 
-  ipcMain.handle('muse:restart-server', () => restartBackend());
-  ipcMain.handle('muse:check-for-updates', () => checkForUpdatesInteractive());
+  ipcMain.handle('muse:restart-server', (event) => {
+    assertTrustedSender(event, true);
+    return restartBackend();
+  });
+
+  ipcMain.handle('muse:check-for-updates', (event) => {
+    assertTrustedSender(event);
+    return checkForUpdatesInteractive();
+  });
 }
 
 function buildAppMenu() {
@@ -352,12 +485,9 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', (event) => {
-  if (isQuitting && !serverHandle && !pgHandle) return;
+  if (shutdownDone) return;
   event.preventDefault();
-  isQuitting = true;
-  tray?.destroy();
-  tray = null;
-  void stopBackend().finally(() => {
+  void shutdownAll().finally(() => {
     app.exit(0);
   });
 });
@@ -389,7 +519,7 @@ app.whenReady().then(async () => {
       },
     });
     if (!process.argv.includes('--hidden')) createSplashWindow();
-    setupAutoUpdater({ prepareForQuit: async () => { isQuitting = true; await stopBackend(); } }, settings.autoCheckUpdates);
+    setupAutoUpdater({ prepareForQuit: () => shutdownAll() }, settings.autoCheckUpdates);
   }
 
   await bootBackend();
