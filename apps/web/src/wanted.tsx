@@ -42,7 +42,7 @@ function BulkProgress() {
 
 export function Wanted() {
   const [tab, setTab] = useState<'missing' | 'upgrades' | 'audit'>('missing');
-  const [type, setType] = useState<'all' | 'movie' | 'tv'>('all');
+  const [type, setType] = useState<'all' | 'movie' | 'tv' | 'music'>('all');
   const [q, setQ] = useState('');
   const [term, setTerm] = useState('');
   const [offset, setOffset] = useState(0);
@@ -93,7 +93,7 @@ export function Wanted() {
       <>
       <div className="toolbar wanted-tools">
         <div className="chips" role="group" aria-label="Kind">
-          {([['all', 'Everything'], ['movie', 'Movies'], ['tv', 'TV']] as const).map(([id, label]) => <button key={id} aria-pressed={type === id} onClick={() => setType(id)}>{label}</button>)}
+          {([['all', 'Everything'], ['movie', 'Movies'], ['tv', 'TV'], ['music', 'Music']] as const).map(([id, label]) => <button key={id} aria-pressed={type === id} onClick={() => setType(id)}>{label}</button>)}
         </div>
         <label className="select-label grow">
           <span className="sr-only">Filter by title</span>
@@ -121,7 +121,10 @@ export function Wanted() {
                 <div className="row-main">
                   <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
                   <small className="muted row-sub">
-                    {r.kind === 'series' ? `${plural(r.count, 'episode')}${tab === 'missing' && r.count > r.labels.length ? ', latest' : ''}: ${r.labels.join(', ')}${r.count > r.labels.length ? '…' : ''}` : tab === 'upgrades' ? `You have ${r.labels[0]}` : 'Movie'}
+                    {r.kind === 'series'
+                      ? `${plural(r.count, 'episode')}${tab === 'missing' && r.count > r.labels.length ? ', latest' : ''}: ${r.labels.join(', ')}${r.count > r.labels.length ? '…' : ''}`
+                      : tab === 'upgrades' ? `You have ${r.labels[0]}`
+                      : r.kind === 'album' ? 'Album' : 'Movie'}
                   </small>
                   <small className={r.notOutUntil ? 's-wanted' : r.downloading ? 's-available' : 'muted'}>
                     {r.downloading ? (r.kind === 'series' && tab === 'missing' ? (r.downloading >= r.count ? 'Downloading all of them now' : `Downloading ${r.downloading} of them now`) : 'Downloading now')

@@ -21,7 +21,7 @@ type Config = {
   sizeMbPerHour?: { min?: number; max?: number; prefer?: 'smaller' | 'larger' };
   sizeAround?: { episodeMb?: number; movieMb?: number };
   upgrade?: { until?: { resolution?: string; source?: string; audio?: string }; stopAfterDays?: number };
-  delay?: { minutes: number };
+  delay?: { minutes: number; protocol?: 'usenet' | 'torrent' };
   criteriaOrder: string[];
   customRules?: CustomRule[];
 };
@@ -292,8 +292,41 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
               </>
             )}
             <label className="select-label">Stop upgrading after (days)<input type="number" value={c.upgrade?.stopAfterDays ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, stopAfterDays: e.target.value === '' ? undefined : Number(e.target.value) } })} /></label>
-            <label className="select-label">Wait for better releases (minutes)<input type="number" value={c.delay?.minutes ?? ''} onChange={(e) => setC({ ...c, delay: e.target.value ? { minutes: Number(e.target.value) } : undefined })} /></label>
           </div>
+          <div className="inline-form" style={{ marginTop: '0.5rem' }}>
+            <label className="select-label">Wait for better releases (minutes)
+              <input
+                type="number"
+                min={0}
+                placeholder="0 (grab immediately)"
+                value={c.delay?.minutes ?? ''}
+                onChange={(e) => setC({
+                  ...c,
+                  delay: Number(e.target.value) > 0
+                    ? { minutes: Number(e.target.value), ...(c.delay?.protocol ? { protocol: c.delay.protocol } : {}) }
+                    : undefined,
+                })}
+              />
+            </label>
+            {c.delay?.minutes ? (
+              <label className="select-label">Only wait on
+                <select
+                  value={c.delay.protocol ?? ''}
+                  onChange={(e) => setC({
+                    ...c,
+                    delay: { minutes: c.delay!.minutes, ...(e.target.value ? { protocol: e.target.value as 'usenet' | 'torrent' } : {}) },
+                  })}
+                >
+                  <option value="">Any protocol (Usenet &amp; Torrent)</option>
+                  <option value="torrent">Torrents only (grab Usenet immediately)</option>
+                  <option value="usenet">Usenet only (grab Torrents immediately)</option>
+                </select>
+              </label>
+            ) : null}
+          </div>
+          {c.delay?.minutes ? (
+            <small className="muted block">Held releases appear in Downloads → Pending with a countdown and a Grab now button. Releases that already hit your upgrade goal skip the wait automatically.</small>
+          ) : null}
         </fieldset>
         <fieldset className="rule-group">
           <legend>Release groups</legend>
