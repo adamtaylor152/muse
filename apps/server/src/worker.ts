@@ -15,6 +15,8 @@ import { enforceShareExpiries } from './plex-sharing.ts';
 import { fetchMissingSubtitles } from './subtitles.ts';
 import { syncSmartCollections } from './smart-collections.ts';
 import { syncMonitoredFranchises } from './franchises.ts';
+import { applyOverlays, getOverlayConfig } from './overlays.ts';
+import { enforceSeedingGoals } from './seeding.ts';
 import { checkReleaseRadar } from './routes-acquire.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
@@ -27,6 +29,8 @@ import type { Aggregator } from '@muse/cache';
 import { librarySnapshot } from './stats.ts';
 import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
+import { pruneLibraryImportSessions } from './library-import.ts';
+import { ffprobeAvailable, mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
 const root = async (db: pg.Pool, id: unknown) =>
@@ -51,22 +55,26 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
     // A few titles per run, so indexers aren't flooded: missing ones first, then upgrades, longest-unsearched first.
-    'search-missing': async () => {
+    'search-missing': async ({ kind }) => {
       const { backgroundSearchesPerRun: n } = await getConfig(db, 'indexing');
       if (!n) return;
+      const scopeKind = kind === 'movie' || kind === 'series' || kind === 'album' ? kind : null;
       const { rows } = await db.query<{ id: string }>(
         `select w.id from work w
          left join (${ALL_FILES}) fs on fs.work_id = w.id
          left join (${ALL_EPISODES}) ep on ep.work_id = w.id
-         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album') and w.status = 'active'
+         where w.added_at is not null and w.monitored
+           and (($2::text is null and w.kind in ('movie', 'series', 'album')) or w.kind = $2)
+           and w.status = 'active'
          order by (coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0)), w.last_search_at nulls first, w.added_at desc
-         limit $1`, [n]);
+         limit $1`, [n, scopeKind]);
       for (const r of rows) await enqueue(db, 'search-work', { workId: r.id }, { dedupeKey: `search-work:${r.id}`, priority: -5 });
     },
     'check-pending': async () => { await processPendingReleases(db, f); },
     'prune-jobs': async () => {
       await pruneJobs(db);
       await pruneApiCache(db);
+      await pruneLibraryImportSessions(db);
     },
     // RSS: each new release on an indexer's feed is judged on its own against the title it names (any of its names).
     'rss-sync': async () => {
@@ -120,6 +128,14 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined }); },
     'sync-smart-collections': async () => { await syncSmartCollections(db, f); },
     'sync-franchises': async () => { await syncMonitoredFranchises(db, tmdb); },
+    'sync-overlays': async () => {
+      const cfg = await getOverlayConfig(db);
+      if (cfg.enabled && cfg.autoSync) await applyOverlays(db, { fetch: f });
+    },
+    'enforce-seeding': async () => {
+      const res = await enforceSeedingGoals(db, f);
+      if (res.errors.length) throw new Error(`Seeding enforcement had ${res.errors.length} error(s): ${res.errors.join('; ')}`);
+    },
     'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
@@ -177,7 +193,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       if (process.env.FEED_URL) await feedSync(db, process.env.FEED_URL, f);
       else if (tmdb) await tmdbDirectChanges(db, tmdb);
     },
-    'sync-episodes': async ({ workId }) => {
+    'sync-episodes': async ({ workId, searchAfter }) => {
       if (!tmdb) return;
       await syncEpisodes(db, tmdb, String(workId));
       // TVDB's absolute and DVD orders via local key or zero-config through the aggregator; failures leave computed orders in place.
@@ -188,6 +204,20 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
           : undefined;
       if (tvdbClient) await syncTvdbOrderings(db, tvdbClient, String(workId)).catch(() => 0);
       await mapFileUnits(db, String(workId));
+      if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
+    },
+    'probe-work': async ({ workId }) => {
+      if (!(await ffprobeAvailable())) return;
+      const { rows } = await db.query<{ id: string; path: string; facts: Record<string, unknown> }>(
+        `select id, path, facts from file where work_id = $1 order by path`,
+        [String(workId)],
+      );
+      for (const file of rows) {
+        const info = await probeFile(file.path);
+        if (!info) continue;
+        const merged = mergeMediaInfo(file.facts ?? {}, info);
+        await db.query(`update file set facts = $2 where id = $1`, [file.id, JSON.stringify(merged)]);
+      }
     },
   };
 }
