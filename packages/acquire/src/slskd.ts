@@ -261,17 +261,23 @@ export class SlskdIndexer {
         if (sleepMs > 0) await new Promise((r) => setTimeout(r, sleepMs));
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        const pollSignal = AbortSignal.timeout(remaining);
+        const pollCtrl = new AbortController();
+        const pollTimer = setTimeout(
+          () => pollCtrl.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+          remaining,
+        );
         let cur: RawSlskdSearch;
         try {
           cur = await slskdJson<RawSlskdSearch>(
             this.#fetch,
             `${this.#base}/api/v0/searches/${encodeURIComponent(search.id)}?includeResponses=true`,
-            { headers, signal: pollSignal },
+            { headers, signal: pollCtrl.signal },
           );
         } catch (err) {
-          if (pollSignal.aborted) break; // configured search window expired normally; preserve partial results
+          if (pollCtrl.signal.aborted) break; // configured search window expired normally; preserve partial results
           throw err;
+        } finally {
+          clearTimeout(pollTimer);
         }
         polls++;
         responses = cur.responses ?? responses;
