@@ -133,7 +133,7 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
         : 'No TMDB match found. Use Library import to match it by hand, or rename the folder to “Title (Year)”.',
       actions: [
         ...(guess ? [{ label: `Use ${guess.title}`, action: 'match-folder', payload: { dir, rootId: root.id, type, tmdbId: Number(guess.id) } }] : []),
-        { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}` } },
+        { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}&autostart=1` } },
         { label: 'Ignore', action: 'dismiss' },
       ],
       dedupeKey: `unmatched:${dir}`,
@@ -258,7 +258,7 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
         title: `${untracked.length} loose movie file${untracked.length === 1 ? '' : 's'} in ${root.path}`,
         detail: `Files sitting directly inside a movie root folder aren’t auto-created by background scans. Review and import them (optionally organizing them into folders) in Library import.`,
         actions: [
-          { label: 'Open Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=movie` } },
+          { label: 'Open Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=movie&autostart=1` } },
           { label: 'Dismiss', action: 'dismiss' },
         ],
         dedupeKey: `loose-files:${root.id}`,

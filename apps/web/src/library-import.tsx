@@ -1,6 +1,6 @@
 // First-class from-scratch Library Import workspace: browse server folders, scan & auto-match
-// thousands of movies, TV shows, or music artists with live SSE progress, review ambiguous matches
-// with poster previews and one-click alternatives, and bulk-import with quality & monitoring defaults.
+// thousands of movies, TV shows, or music artists with live SSE progress, confirm ambiguous
+// multi-match titles with an inline full-cover-art chooser & live search, and bulk-import.
 import { Link } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { api, bytes, useApi, useLive } from './api.ts';
@@ -22,6 +22,7 @@ type MatchCandidate = {
   year: number | null;
   posterPath?: string | null;
   overview?: string | null;
+  rating?: number | null;
   countries?: string[];
   disambiguation?: string | null;
   score: number;
@@ -121,26 +122,42 @@ const formatDuration = (ms: number) => {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
-function readUrlParams(): { path: string; kind: ImportKind } {
+function readUrlParams(): { path: string; kind: ImportKind; autostart: boolean } {
   const hash = location.hash;
   const qIdx = hash.indexOf('?');
   const sp = new URLSearchParams(qIdx >= 0 ? hash.slice(qIdx + 1) : location.search);
   const k = sp.get('kind');
   const kind: ImportKind = k === 'series' || k === 'music' ? k : 'movie';
-  return { path: sp.get('path') ?? '', kind };
+  return { path: sp.get('path') ?? '', kind, autostart: sp.get('autostart') === '1' };
 }
 
-/** Compact poster thumbnail with instant cached TMDB art or generated monogram fallback. */
-function MatchThumb({ title, posterPath, kind }: { title: string; posterPath?: string | null; kind: ImportKind }) {
+function posterUrl(posterPath: string, size: 'w185' | 'w342' = 'w185') {
+  return posterPath.startsWith('http') ? `api/img?u=${encodeURIComponent(posterPath)}` : tmdbImg(size, posterPath);
+}
+
+/** Compact poster thumbnail for list rows. */
+function MatchThumb({ title, posterPath, kind, className = '' }: { title: string; posterPath?: string | null; kind: ImportKind; className?: string }) {
   if (posterPath) {
-    const src = posterPath.startsWith('http') ? `api/img?u=${encodeURIComponent(posterPath)}` : tmdbImg('w185', posterPath);
-    return <img className={`libimp-thumb ${kind === 'music' ? 'libimp-thumb-sq' : ''}`} src={src} alt="" loading="lazy" decoding="async" />;
+    return <img className={`libimp-thumb ${kind === 'music' ? 'libimp-thumb-sq' : ''} ${className}`} src={posterUrl(posterPath, 'w185')} alt="" loading="lazy" decoding="async" />;
   }
   const initials = title.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join('') || '?';
   return (
-    <span className={`libimp-thumb libimp-thumb-fallback ${kind === 'music' ? 'libimp-thumb-sq' : ''}`} style={{ '--h': hue(title) } as CSSProperties} aria-hidden="true">
+    <span className={`libimp-thumb libimp-thumb-fallback ${kind === 'music' ? 'libimp-thumb-sq' : ''} ${className}`} style={{ '--h': hue(title) } as CSSProperties} aria-hidden="true">
       {initials}
     </span>
+  );
+}
+
+/** Full cover art image for the inline confirmation chooser cards. */
+function CoverArt({ title, year, posterPath, kind }: { title: string; year: number | null; posterPath?: string | null; kind: ImportKind }) {
+  if (posterPath) {
+    return <img className="libimp-cover-img" src={posterUrl(posterPath, 'w342')} alt={`${title}${year ? ` (${year})` : ''} cover art`} loading="lazy" decoding="async" />;
+  }
+  return (
+    <div className={`libimp-cover-fallback ${kind === 'music' ? 'is-sq' : ''}`} style={{ '--h': hue(title) } as CSSProperties} aria-hidden="true">
+      <span className="libimp-cover-fallback-title">{title}</span>
+      {year && <span className="libimp-cover-fallback-year">{year}</span>}
+    </div>
   );
 }
 
@@ -214,72 +231,206 @@ function FolderBrowser({ initialPath, onPick, onClose }: { initialPath: string; 
   );
 }
 
-/** Inline live TMDB / MusicBrainz search popover for overriding or fixing any match. */
-function MatchEditor({
-  kind,
-  initialQuery,
+/**
+ * Rich inline "Needs confirmation" full-cover-art pop-up.
+ * Shows all proposed cover-art candidates side by side AND lets the user live-search
+ * by title, year, or TMDB / IMDb / TVDB / MusicBrainz ID in the same cover-art grid.
+ */
+function ConfirmMatchPopup({
+  item,
+  noun,
+  queuePosition,
+  queueTotal,
   onSelect,
+  onSkipNext,
   onClose,
 }: {
-  kind: ImportKind;
-  initialQuery: string;
+  item: ScanItem;
+  noun: string;
+  queuePosition?: number;
+  queueTotal?: number;
   onSelect: (c: MatchCandidate) => void;
+  onSkipNext?: () => void;
   onClose: () => void;
 }) {
-  const [q, setQ] = useState(initialQuery);
-  const [hits, setHits] = useState<MatchCandidate[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<MatchCandidate[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { inputRef.current?.focus(); inputRef.current?.select(); }, []);
+  // Deduplicated list of suggested matches: top match first, followed by ranked alternatives.
+  const suggested = useMemo(() => {
+    const out: MatchCandidate[] = [];
+    const seen = new Set<string>();
+    for (const c of [item.match, ...item.alternatives]) {
+      if (!c) continue;
+      const k = `${c.provider}:${c.id}`;
+      if (!seen.has(k)) { seen.add(k); out.push(c); }
+    }
+    return out;
+  }, [item.match, item.alternatives]);
+
+  // If there are no suggested matches at all, pre-fill the search box with the parsed title so results appear immediately.
+  useEffect(() => {
+    if (!suggested.length && item.parsedTitle) {
+      setQuery(item.parsedYear ? `${item.parsedTitle} ${item.parsedYear}` : item.parsedTitle);
+      inputRef.current?.focus();
+    }
+  }, [item.id, item.parsedTitle, item.parsedYear, suggested.length]);
+
+  // Scroll the inline pop-up gently into view and support Escape to close.
+  useEffect(() => {
+    panelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [item.id, onClose]);
 
   useEffect(() => {
-    const term = q.trim();
-    if (!term) { setHits([]); return; }
+    const term = query.trim();
+    if (!term) {
+      setSearchHits(null);
+      setSearching(false);
+      return;
+    }
     let live = true;
     const t = setTimeout(() => {
-      setBusy(true);
-      api<MatchCandidate[]>(`/library-import/search?kind=${kind}&q=${encodeURIComponent(term)}`)
-        .then((res) => { if (live) setHits(res); })
-        .catch(() => { if (live) setHits([]); })
-        .finally(() => { if (live) setBusy(false); });
+      setSearching(true);
+      api<MatchCandidate[]>(`/library-import/search?kind=${item.kind}&q=${encodeURIComponent(term)}`)
+        .then((res) => { if (live) setSearchHits(res); })
+        .catch(() => { if (live) setSearchHits([]); })
+        .finally(() => { if (live) setSearching(false); });
     }, 220);
     return () => { live = false; clearTimeout(t); };
-  }, [q, kind]);
+  }, [query, item.kind]);
+
+  const isSearchingMode = query.trim().length > 0;
+  const cards = isSearchingMode ? (searchHits ?? []) : suggested;
+  const needsConfirm = item.confidence === 'review' || item.confidence === 'unmatched';
 
   return (
-    <div className="libimp-editor" role="dialog" aria-label="Search for a match">
-      <div className="libimp-editor-bar">
+    <div ref={panelRef} className="libimp-popup" role="dialog" aria-label={`Choose match for ${item.name}`}>
+      <div className="libimp-popup-head">
+        <div className="libimp-popup-title-wrap">
+          <div className="libimp-popup-kicker-row">
+            <span className={`libimp-badge ${needsConfirm ? 'libimp-badge-warn' : 'libimp-badge-manual'}`}>
+              {needsConfirm ? 'Needs confirmation' : 'Change match'}
+            </span>
+            {queuePosition !== undefined && queueTotal !== undefined && queueTotal > 1 && (
+              <span className="muted libimp-popup-step">{queuePosition} of {queueTotal} needing confirmation</span>
+            )}
+          </div>
+          <h3 className="libimp-popup-heading">
+            Which {noun} is <span>“{item.name}”</span>?
+          </h3>
+          <p className="muted libimp-popup-sub">
+            {item.reason || (suggested.length > 1
+              ? `Found ${suggested.length} possible matches on disk — pick the right cover art below, or search for another.`
+              : `Pick the right cover art below or search by title, year, or ID.`)}
+            {item.sampleFiles[0] && item.sampleFiles[0] !== item.name && (
+              <> · File: <code>{item.sampleFiles[0]}</code></>
+            )}
+          </p>
+        </div>
+        <div className="libimp-popup-head-actions">
+          {onSkipNext && (
+            <button type="button" className="pill pill-glass pill-sm" onClick={onSkipNext}>Skip to next →</button>
+          )}
+          <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
+        </div>
+      </div>
+
+      {/* Live Search Input */}
+      <div className="libimp-popup-search">
         <Icon.search />
         <input
           ref={inputRef}
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Escape') onClose(); }}
-          placeholder={kind === 'music' ? 'Search artist name or paste MusicBrainz ID…' : 'Search title, year, tmdb:550, tt0137523, or tvdb:81189…'}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={item.kind === 'music'
+            ? 'Not here? Search artist name or paste a MusicBrainz ID…'
+            : 'Not here? Search title, year, tmdb:550, tt0137523, or tvdb:81189…'}
+          aria-label="Search for the right title"
         />
-        <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Done</button>
-      </div>
-      <div className="libimp-editor-list">
-        {busy && !hits.length && <p className="muted libimp-editor-msg">Searching…</p>}
-        {!busy && !hits.length && q.trim().length > 0 && <p className="muted libimp-editor-msg">No matches for “{q}”. Try the original title or a TMDB / IMDb ID.</p>}
-        {hits.map((h) => (
-          <button key={`${h.provider}:${h.id}`} type="button" className="libimp-editor-hit" onClick={() => { onSelect(h); onClose(); }}>
-            <MatchThumb title={h.title} posterPath={h.posterPath} kind={kind} />
-            <div className="libimp-editor-hit-body">
-              <div className="libimp-editor-hit-top">
-                <strong>{h.title}</strong>
-                {h.year && <span className="muted">{h.year}</span>}
-                {h.countries && h.countries.length > 0 && <span className="tag">{h.countries[0]}</span>}
-                <span className="muted libimp-id-tag">{h.provider === 'tmdb' ? `TMDB #${h.id}` : 'MusicBrainz'}</span>
-              </div>
-              {h.originalTitle && <small className="muted block">Original: {h.originalTitle}</small>}
-              {h.disambiguation && <small className="muted block">{h.disambiguation}</small>}
-              {h.overview && <small className="muted libimp-overview">{h.overview}</small>}
-            </div>
+        {isSearchingMode && (
+          <button type="button" className="pill pill-glass pill-sm" onClick={() => setQuery('')}>
+            {suggested.length > 0 ? 'Show suggested matches' : 'Clear'}
           </button>
-        ))}
+        )}
       </div>
+
+      <div className="libimp-popup-section-label">
+        <span>
+          {isSearchingMode
+            ? (searching ? `Searching for “${query.trim()}”…` : `${plural(cards.length, 'search result')} for “${query.trim()}”`)
+            : `Suggested matches (${cards.length})`}
+        </span>
+        <small className="muted">Click any cover to confirm</small>
+      </div>
+
+      {searching && !cards.length ? (
+        <div className="libimp-cover-grid">
+          {Array.from({ length: 4 }, (_, i) => (
+            <div key={i} className="libimp-cover-card libimp-cover-skeleton">
+              <div className="libimp-cover-media skeleton-poster" />
+              <div className="libimp-cover-body">
+                <div className="skeleton-line" />
+                <div className="skeleton-line short" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : !cards.length ? (
+        <p className="muted libimp-popup-empty">
+          No matches found for “{query.trim() || item.parsedTitle}”. Try the original title, remove the year, or paste a TMDB / IMDb ID.
+        </p>
+      ) : (
+        <div className={`libimp-cover-grid ${item.kind === 'music' ? 'is-music' : ''}`}>
+          {cards.map((c, idx) => {
+            const isCurrent = item.match?.provider === c.provider && item.match?.id === c.id;
+            const isBestGuess = !isSearchingMode && idx === 0;
+            return (
+              <button
+                key={`${c.provider}:${c.id}`}
+                type="button"
+                className={`libimp-cover-card ${isCurrent ? 'is-current' : ''}`}
+                onClick={() => onSelect(c)}
+              >
+                <div className={`libimp-cover-media ${item.kind === 'music' ? 'is-sq' : ''}`}>
+                  <CoverArt title={c.title} year={c.year} posterPath={c.posterPath} kind={item.kind} />
+                  <div className="libimp-cover-top-badges">
+                    {isCurrent && item.confidence === 'manual' ? (
+                      <span className="libimp-cover-pill is-selected"><Icon.check /> Selected</span>
+                    ) : isBestGuess ? (
+                      <span className="libimp-cover-pill is-best">Best guess · {c.score}%</span>
+                    ) : c.score > 0 ? (
+                      <span className="libimp-cover-pill">{c.score}% match</span>
+                    ) : null}
+                    <span className="libimp-cover-top-right">
+                      {c.rating ? <span className="libimp-cover-pill is-rating">★ {c.rating.toFixed(1)}</span> : null}
+                      {c.countries?.[0] ? <span className="libimp-cover-pill">{c.countries[0]}</span> : null}
+                    </span>
+                  </div>
+                  <div className="libimp-cover-hover-cta" aria-hidden="true">
+                    <span>Choose this {noun}</span>
+                  </div>
+                </div>
+                <div className="libimp-cover-body">
+                  <strong className="libimp-cover-title">{c.title}</strong>
+                  <div className="libimp-cover-meta">
+                    <span>{c.year ?? 'Year unknown'}</span>
+                    <span className="muted">{c.provider === 'tmdb' ? `TMDB #${c.id}` : 'MusicBrainz'}</span>
+                  </div>
+                  {c.originalTitle && <small className="muted libimp-cover-orig">{c.originalTitle}</small>}
+                  {c.disambiguation && <small className="muted libimp-cover-orig">{c.disambiguation}</small>}
+                  {c.overview && <p className="libimp-cover-overview">{c.overview}</p>}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -303,6 +454,7 @@ export function LibraryImportPage() {
   const [overrides, setOverrides] = useState<Record<string, MatchCandidate>>({});
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [walkthroughMode, setWalkthroughMode] = useState(false);
 
   // Review filters & pagination
   const [tab, setTab] = useState<FilterTab>('all');
@@ -361,7 +513,7 @@ export function LibraryImportPage() {
     return () => clearInterval(timer);
   }, [summary?.id, summary?.phase, hydrateSession]);
 
-  const startScan = async (e?: FormEvent, overridePath?: string, overrideKind?: ImportKind) => {
+  const startScan = useCallback(async (e?: FormEvent, overridePath?: string, overrideKind?: ImportKind) => {
     e?.preventDefault();
     const targetPath = (overridePath ?? path).trim();
     const targetKind = overrideKind ?? kind;
@@ -373,6 +525,7 @@ export function LibraryImportPage() {
     setOverrides({});
     setSelected({});
     setEditingId(null);
+    setWalkthroughMode(false);
     setTab('all');
     setSearch('');
     setPage(0);
@@ -380,14 +533,21 @@ export function LibraryImportPage() {
       const s = await api<SessionSummary>('/library-import/scan', { json: { path: targetPath, kind: targetKind } });
       localStorage.setItem('muse.libraryImportPath', targetPath);
       setSummary(s);
-      // Fast local scans can finish almost instantly; hydrate right away.
       setTimeout(() => void hydrateSession(s.id).catch(() => undefined), 180);
     } catch (err) {
       setStartError((err as Error).message);
     } finally {
       setStarting(false);
     }
-  };
+  }, [path, kind, hydrateSession]);
+
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (initial.autostart && initial.path && !autoStarted.current) {
+      autoStarted.current = true;
+      void startScan(undefined, initial.path, initial.kind);
+    }
+  }, [initial.autostart, initial.path, initial.kind, startScan]);
 
   const cancelScan = async () => {
     if (!summary) return;
@@ -402,6 +562,7 @@ export function LibraryImportPage() {
     setOverrides({});
     setSelected({});
     setEditingId(null);
+    setWalkthroughMode(false);
   };
 
   // Effective view of each item with manual overrides applied.
@@ -426,6 +587,12 @@ export function LibraryImportPage() {
     const matchPct = newTotal > 0 ? Math.round((autoMatched / newTotal) * 100) : 100;
     return { ready, review, unmatched, existing, loose, totalSize, newTotal, matchPct };
   }, [effectiveItems]);
+
+  // Queue of items needing confirmation (ambiguous multi-match first, then unmatched).
+  const confirmQueue = useMemo(
+    () => effectiveItems.filter((it) => !it.alreadyInLibrary && (it.confidence === 'review' || it.confidence === 'unmatched')),
+    [effectiveItems],
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -457,23 +624,63 @@ export function LibraryImportPage() {
   const selectedBytes = useMemo(() => selectedItems.reduce((s, it) => s + it.totalBytes, 0), [selectedItems]);
   const selectedLoose = useMemo(() => selectedItems.filter((it) => it.isLooseFile).length, [selectedItems]);
 
+  const openConfirmFor = (itemId: string, walk = false) => {
+    setWalkthroughMode(walk);
+    setEditingId(itemId);
+    // Ensure the item is visible in the current tab/page.
+    const targetItem = effectiveItems.find((x) => x.id === itemId);
+    if (!targetItem) return;
+    let nextTab = tab;
+    if (tab !== 'all') {
+      if (targetItem.confidence === 'review' && tab !== 'review') nextTab = 'review';
+      else if (targetItem.confidence === 'unmatched' && tab !== 'unmatched') nextTab = 'unmatched';
+    }
+    if (nextTab !== tab) setTab(nextTab);
+    const listAfterTab = effectiveItems.filter((it) => {
+      if (nextTab === 'ready' && (it.alreadyInLibrary || !['exact', 'high', 'manual'].includes(it.confidence))) return false;
+      if (nextTab === 'review' && (it.alreadyInLibrary || it.confidence !== 'review')) return false;
+      if (nextTab === 'unmatched' && (it.alreadyInLibrary || it.confidence !== 'unmatched')) return false;
+      if (nextTab === 'existing' && !it.alreadyInLibrary) return false;
+      return true;
+    });
+    const idx = listAfterTab.findIndex((x) => x.id === itemId);
+    if (idx >= 0) setPage(Math.floor(idx / PAGE_SIZE));
+  };
+
+  const startConfirmWalkthrough = () => {
+    const first = confirmQueue[0];
+    if (!first) return;
+    setSearch('');
+    setTab(first.confidence === 'review' ? 'review' : 'unmatched');
+    setWalkthroughMode(true);
+    setEditingId(first.id);
+    setPage(0);
+  };
+
   const applyManualMatch = (itemId: string, candidate: MatchCandidate) => {
+    const remaining = confirmQueue.filter((x) => x.id !== itemId);
     setOverrides((o) => ({ ...o, [itemId]: candidate }));
     setSelected((s) => ({ ...s, [itemId]: true }));
+    toast(`Confirmed “${candidate.title}${candidate.year ? ` (${candidate.year})` : ''}”.`);
+    if (walkthroughMode && remaining.length > 0) {
+      openConfirmFor(remaining[0]!.id, true);
+    } else {
+      setEditingId(null);
+      setWalkthroughMode(false);
+    }
+  };
+
+  const skipToNextConfirm = (currentId: string) => {
+    if (confirmQueue.length <= 1) { setEditingId(null); setWalkthroughMode(false); return; }
+    const idx = confirmQueue.findIndex((x) => x.id === currentId);
+    const next = confirmQueue[(idx + 1) % confirmQueue.length]!;
+    openConfirmFor(next.id, true);
   };
 
   const selectAllReady = () => {
     const next = { ...selected };
     for (const it of effectiveItems) {
       if (!it.alreadyInLibrary && it.match && ['exact', 'high', 'manual'].includes(it.confidence)) next[it.id] = true;
-    }
-    setSelected(next);
-  };
-
-  const approveAllReview = () => {
-    const next = { ...selected };
-    for (const it of effectiveItems) {
-      if (!it.alreadyInLibrary && it.match && it.confidence === 'review') next[it.id] = true;
     }
     setSelected(next);
   };
@@ -531,7 +738,7 @@ export function LibraryImportPage() {
         <h1 className="page-title">Import existing library</h1>
       </div>
       <p className="lede">
-        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, nested collections, and loose files, matches every title automatically, and lets you confirm ambiguous ones before importing.
+        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, nested collections, and loose files, matches every title automatically, and lets you confirm ambiguous titles with full cover art before importing.
       </p>
 
       {/* ---------- Stage 1: Setup card ---------- */}
@@ -606,7 +813,7 @@ export function LibraryImportPage() {
           <div className="libimp-features">
             <span><strong>ID &amp; NFO aware</strong> — reads <code>{'{tmdb-…}'}</code>, <code>{'{tvdb-…}'}</code>, <code>tt…</code>, and Kodi/Plex <code>.nfo</code> files</span>
             <span><strong>Messy layouts welcome</strong> — handles loose files, <code>A–Z</code> / collection subfolders, <code>Title, The</code>, editions, and <code>(US)/(UK)</code> tags</span>
-            <span><strong>Non-destructive</strong> — nothing is deleted or changed until you click Import</span>
+            <span><strong>Visual confirmation</strong> — multiple matches pop open full cover art so you pick the right release in one click</span>
           </div>
         </section>
       )}
@@ -645,7 +852,7 @@ export function LibraryImportPage() {
               </div>
               <div className="libimp-stat">
                 <strong className="s-wanted">{summary.counts.review.toLocaleString()}</strong>
-                <small className="muted">Needs review</small>
+                <small className="muted">Needs confirmation</small>
               </div>
               <div className="libimp-stat">
                 <strong className="s-problem">{summary.counts.unmatched.toLocaleString()}</strong>
@@ -718,6 +925,21 @@ export function LibraryImportPage() {
             </div>
           ) : (
             <>
+              {/* Needs confirmation walkthrough callout */}
+              {confirmQueue.length > 0 && (
+                <section className="libimp-confirm-banner" role="region" aria-label="Titles needing confirmation">
+                  <div>
+                    <strong>{plural(confirmQueue.length, kindInfo.noun, kindInfo.plural)} need confirmation</strong>
+                    <p className="muted">
+                      Multiple possible titles were found on disk. Open the cover-art chooser to pick the right one or search manually.
+                    </p>
+                  </div>
+                  <button type="button" className="pill pill-white" onClick={startConfirmWalkthrough}>
+                    Review covers ({confirmQueue.length})
+                  </button>
+                </section>
+              )}
+
               {/* Import Defaults Bar */}
               <section className="libimp-card libimp-defaults">
                 <div className="libimp-default-field">
@@ -756,7 +978,7 @@ export function LibraryImportPage() {
                     Ready <span className="libimp-cnt s-available">{stats.ready.toLocaleString()}</span>
                   </button>
                   <button role="tab" aria-selected={tab === 'review'} aria-pressed={tab === 'review'} onClick={() => setTab('review')}>
-                    Needs review <span className={`libimp-cnt ${stats.review ? 's-wanted' : ''}`}>{stats.review.toLocaleString()}</span>
+                    Needs confirmation <span className={`libimp-cnt ${stats.review ? 's-wanted' : ''}`}>{stats.review.toLocaleString()}</span>
                   </button>
                   <button role="tab" aria-selected={tab === 'unmatched'} aria-pressed={tab === 'unmatched'} onClick={() => setTab('unmatched')}>
                     Unmatched <span className={`libimp-cnt ${stats.unmatched ? 's-problem' : ''}`}>{stats.unmatched.toLocaleString()}</span>
@@ -778,7 +1000,6 @@ export function LibraryImportPage() {
                     aria-label="Filter folders or titles"
                   />
                   <button type="button" className="link-btn" onClick={selectAllReady}>Select matched</button>
-                  {stats.review > 0 && <button type="button" className="link-btn" onClick={approveAllReview}>Approve review</button>}
                   <button type="button" className="link-btn" onClick={clearSelection}>Clear</button>
                 </div>
               </div>
@@ -790,6 +1011,9 @@ export function LibraryImportPage() {
                 ) : visible.map((it) => {
                   const isOn = Boolean(selected[it.id]) && !it.alreadyInLibrary && Boolean(it.match);
                   const isEditing = editingId === it.id;
+                  const needsConfirm = !it.alreadyInLibrary && (it.confidence === 'review' || it.confidence === 'unmatched');
+                  const totalCovers = (it.match ? 1 : 0) + it.alternatives.length;
+                  const queueIdx = confirmQueue.findIndex((x) => x.id === it.id);
                   const metaParts = [
                     it.kind === 'series'
                       ? `${plural(it.seasonCount, 'season')} · ${plural(it.fileCount, 'episode')}`
@@ -800,7 +1024,7 @@ export function LibraryImportPage() {
                   ];
 
                   return (
-                    <article key={it.id} className={`libimp-row ${isOn ? 'is-on' : ''} ${it.alreadyInLibrary ? 'is-existing' : ''} conf-${it.confidence}`}>
+                    <article key={it.id} className={`libimp-row ${isOn ? 'is-on' : ''} ${isEditing ? 'is-expanded' : ''} ${it.alreadyInLibrary ? 'is-existing' : ''} conf-${it.confidence}`}>
                       <div className="libimp-row-check">
                         <input
                           type="checkbox"
@@ -833,91 +1057,97 @@ export function LibraryImportPage() {
                       <div className="libimp-col-match">
                         {it.match ? (
                           <div className="libimp-match-main">
-                            <MatchThumb title={it.match.title} posterPath={it.match.posterPath} kind={it.kind} />
+                            <button
+                              type="button"
+                              className="libimp-thumb-btn"
+                              disabled={it.alreadyInLibrary}
+                              onClick={() => openConfirmFor(it.id, false)}
+                              aria-label={`Choose cover art for ${it.name}`}
+                            >
+                              <MatchThumb title={it.match.title} posterPath={it.match.posterPath} kind={it.kind} />
+                              {needsConfirm && totalCovers > 1 && (
+                                <span className="libimp-thumb-count" aria-hidden="true">+{totalCovers - 1}</span>
+                              )}
+                            </button>
                             <div className="libimp-match-info">
                               <div className="libimp-match-head">
                                 <strong>{it.match.title}</strong>
                                 {it.match.year && <span className="muted">{it.match.year}</span>}
+                                {it.match.rating ? <span className="muted libimp-mini-rating">★ {it.match.rating.toFixed(1)}</span> : null}
                                 {it.match.countries?.[0] && <span className="tag">{it.match.countries[0]}</span>}
                               </div>
                               {it.match.originalTitle && <small className="muted block">{it.match.originalTitle}</small>}
                               {it.match.disambiguation && <small className="muted block">{it.match.disambiguation}</small>}
                               {it.reason && <small className="libimp-reason block">{it.reason}</small>}
-                              {!it.alreadyInLibrary && it.alternatives.length > 0 && (it.confidence === 'review' || it.confidence === 'unmatched') && (
-                                <div className="libimp-alts">
-                                  <span className="muted">Or:</span>
-                                  {it.alternatives.slice(0, 3).map((alt) => (
-                                    <button
-                                      key={`${alt.provider}:${alt.id}`}
-                                      type="button"
-                                      className="libimp-alt-chip"
-                                      onClick={() => applyManualMatch(it.id, alt)}
-                                    >
-                                      {alt.title}{alt.year ? ` (${alt.year})` : ''}{alt.countries?.[0] ? ` · ${alt.countries[0]}` : ''}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
                             </div>
                           </div>
                         ) : (
                           <div className="libimp-unmatched-box">
-                            <span className="s-problem">No automatic match</span>
+                            <span className="s-problem">Needs confirmation — no automatic match</span>
                             {it.reason && <small className="muted block">{it.reason}</small>}
-                            {it.alternatives.length > 0 && (
-                              <div className="libimp-alts">
-                                <span className="muted">Suggestions:</span>
-                                {it.alternatives.slice(0, 3).map((alt) => (
-                                  <button
-                                    key={`${alt.provider}:${alt.id}`}
-                                    type="button"
-                                    className="libimp-alt-chip"
-                                    onClick={() => applyManualMatch(it.id, alt)}
-                                  >
-                                    {alt.title}{alt.year ? ` (${alt.year})` : ''}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
                           </div>
-                        )}
-
-                        {isEditing && (
-                          <MatchEditor
-                            kind={it.kind}
-                            initialQuery={it.parsedTitle}
-                            onSelect={(c) => applyManualMatch(it.id, c)}
-                            onClose={() => setEditingId(null)}
-                          />
                         )}
                       </div>
 
-                      {/* Confidence & override button */}
+                      {/* Confidence & inline cover-chooser trigger */}
                       <div className="libimp-col-status">
                         {it.alreadyInLibrary ? (
                           <span className="libimp-badge libimp-badge-muted">In library</span>
                         ) : it.confidence === 'manual' ? (
-                          <span className="libimp-badge libimp-badge-manual">Matched by you</span>
+                          <span className="libimp-badge libimp-badge-manual">Confirmed</span>
                         ) : it.confidence === 'exact' ? (
                           <span className="libimp-badge libimp-badge-ok">Exact · {it.match?.score ?? 100}%</span>
                         ) : it.confidence === 'high' ? (
                           <span className="libimp-badge libimp-badge-ok">High · {it.match?.score}%</span>
                         ) : it.confidence === 'review' ? (
-                          <span className="libimp-badge libimp-badge-warn">Review · {it.match?.score}%</span>
+                          <button
+                            type="button"
+                            className="libimp-badge libimp-badge-warn libimp-badge-btn"
+                            aria-expanded={isEditing}
+                            onClick={() => isEditing ? setEditingId(null) : openConfirmFor(it.id, false)}
+                          >
+                            Needs confirmation{totalCovers > 1 ? ` · ${totalCovers} matches` : ''}
+                          </button>
                         ) : (
-                          <span className="libimp-badge libimp-badge-err">Unmatched</span>
+                          <button
+                            type="button"
+                            className="libimp-badge libimp-badge-err libimp-badge-btn"
+                            aria-expanded={isEditing}
+                            onClick={() => isEditing ? setEditingId(null) : openConfirmFor(it.id, false)}
+                          >
+                            Needs confirmation
+                          </button>
                         )}
 
                         {!it.alreadyInLibrary && (
                           <button
                             type="button"
-                            className="pill pill-glass pill-sm"
-                            onClick={() => setEditingId(isEditing ? null : it.id)}
+                            className={`pill pill-sm ${needsConfirm && !isEditing ? 'pill-white' : 'pill-glass'}`}
+                            aria-expanded={isEditing}
+                            onClick={() => {
+                              if (isEditing) { setEditingId(null); setWalkthroughMode(false); }
+                              else openConfirmFor(it.id, false);
+                            }}
                           >
-                            {isEditing ? 'Close' : it.match ? 'Change' : 'Find match'}
+                            {isEditing ? 'Close' : needsConfirm ? 'Choose match' : 'Change'}
                           </button>
                         )}
                       </div>
+
+                      {/* Full-width inline cover-art pop-up chooser */}
+                      {isEditing && (
+                        <div className="libimp-popup-slot">
+                          <ConfirmMatchPopup
+                            item={it}
+                            noun={kindInfo.noun}
+                            queuePosition={queueIdx >= 0 ? queueIdx + 1 : undefined}
+                            queueTotal={queueIdx >= 0 ? confirmQueue.length : undefined}
+                            onSelect={(c) => applyManualMatch(it.id, c)}
+                            onSkipNext={queueIdx >= 0 && confirmQueue.length > 1 ? () => skipToNextConfirm(it.id) : undefined}
+                            onClose={() => { setEditingId(null); setWalkthroughMode(false); }}
+                          />
+                        </div>
+                      )}
                     </article>
                   );
                 })}
