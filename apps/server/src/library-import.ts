@@ -11,17 +11,20 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
 import { Tvdb, type Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, removeEmptyFolders, type NamingFormat } from './acquire.ts';
+import { resolveBin } from './bins.ts';
 import { getConfig, type Config } from './config.ts';
 import { enqueue, getSetting, logActivity, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
 import { applyMonitorPreset, upsertWork, type Alias, type MonitorPreset } from './library.ts';
 import { ffprobeAvailable, probeFile, type MediaInfo } from './mediainfo.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums } from './music.ts';
+import { isAbsoluteCrossPlatform, sanitizeFilenameSegment } from './paths.ts';
 import { fromServerPath, normalizeAliases, type FolderMapping } from './routes-mediaserver.ts';
 
 const execFileAsync = promisify(execFile);
@@ -409,7 +412,7 @@ const defaultDurationRunner: DurationRunner = async (filePath) => {
   if (!(await ffprobeAvailable())) return null;
   try {
     const { stdout } = await execFileAsync(
-      'ffprobe',
+      resolveBin('ffprobe'),
       ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format=duration', filePath],
       { timeout: 4000, maxBuffer: 64 * 1024 },
     );
@@ -429,7 +432,7 @@ const defaultTagRunner: TagRunner = async (filePath) => {
   if (!(await ffprobeAvailable())) return null;
   try {
     const { stdout } = await execFileAsync(
-      'ffprobe',
+      resolveBin('ffprobe'),
       ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format_tags:stream_tags', filePath],
       { timeout: 4000, maxBuffer: 512 * 1024 },
     );
@@ -3061,18 +3064,66 @@ export async function searchCandidates(
 
 // ---------- Safe Server Folder Browser ----------
 
+async function listWindowsDrives(): Promise<{ name: string; path: string }[]> {
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const checks = await Promise.all([...letters].map(async (ch) => {
+    const p = `${ch}:\\`;
+    const s = await stat(p).catch(() => undefined);
+    return s?.isDirectory() ? { name: `${ch}:`, path: p } : null;
+  }));
+  return checks.filter((x): x is { name: string; path: string } => Boolean(x));
+}
+
 export async function browseDirectories(db: pg.Pool, rawPath?: string) {
   const roots = (await db.query<{ id: string; path: string; kind: string }>(`select id, path, kind from root_folder order by path`)).rows;
-  const common = ['/media', '/data', '/mnt', '/volumes', '/Volumes', '/movies', '/tv', '/music'];
+  const home = homedir();
+  const isWin = process.platform === 'win32';
+  const winDrives = isWin ? await listWindowsDrives() : [];
+  const common = isWin
+    ? [
+        join(home, 'Videos'),
+        join(home, 'Movies'),
+        join(home, 'Music'),
+        join(home, 'Downloads'),
+        ...winDrives.map((d) => d.path),
+      ]
+    : process.platform === 'darwin'
+      ? [
+          join(home, 'Movies'),
+          join(home, 'Music'),
+          join(home, 'Downloads'),
+          '/Volumes',
+          '/media',
+          '/data',
+        ]
+      : [
+          '/media',
+          '/data',
+          '/mnt',
+          join(home, 'Videos'),
+          join(home, 'Music'),
+          join(home, 'Downloads'),
+          '/movies',
+          '/tv',
+          '/music',
+        ];
   const quick: { path: string; label: string; kind?: string }[] = roots.map((r) => ({ path: r.path, label: r.path, kind: r.kind }));
-  const seen = new Set(quick.map((q) => q.path));
+  const seen = new Set(quick.map((q) => (isWin ? q.path.toLowerCase() : q.path)));
   for (const p of common) {
-    if (seen.has(p)) continue;
+    const key = isWin ? p.toLowerCase() : p;
+    if (seen.has(key)) continue;
     const s = await stat(p).catch(() => undefined);
-    if (s?.isDirectory()) { seen.add(p); quick.push({ path: p, label: p }); }
+    if (s?.isDirectory()) { seen.add(key); quick.push({ path: p, label: p }); }
   }
 
-  const target = rawPath && isAbsolute(rawPath) ? resolvePath(rawPath) : (quick[0]?.path ?? '/');
+  // On Windows, browsing the virtual "Drives" root lists all mounted drive letters.
+  if (isWin && rawPath === '__drives__') {
+    return { path: '', parent: null, entries: winDrives, quick };
+  }
+
+  const target = rawPath && (isAbsolute(rawPath) || isAbsoluteCrossPlatform(rawPath))
+    ? resolvePath(rawPath)
+    : (quick[0]?.path ?? (isWin ? (winDrives[0]?.path ?? home) : '/'));
   const st = await stat(target).catch(() => undefined);
   if (!st?.isDirectory()) throw Object.assign(new Error(`Folder not found: ${target}`), { statusCode: 400 });
 
@@ -3082,14 +3133,14 @@ export async function browseDirectories(db: pg.Pool, rawPath?: string) {
     .slice(0, 300)
     .map((e) => ({ name: e.name, path: join(target, e.name) }));
 
-  const parent = target === '/' ? null : dirname(target);
+  const parentDir = dirname(target);
+  const parent = parentDir === target ? (isWin ? '__drives__' : null) : parentDir;
   return { path: target, parent, entries, quick };
 }
 
 // ---------- Naming Studio Organize Preview & Safe File Mover ----------
 
-const sanitizeFolder = (s: string) =>
-  s.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').replace(/\s+/g, ' ').replace(/\.+$/, '').trim();
+const sanitizeFolder = (s: string) => sanitizeFilenameSegment(s);
 
 const labelToken = (s?: string) => (s ? ({ remux: 'Remux', bluray: 'BluRay', webdl: 'WEB-DL', webrip: 'WEBRip', hdtv: 'HDTV', dvd: 'DVD', h265: 'H.265', h264: 'H.264', av1: 'AV1', dv: 'Dolby Vision', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', truehd: 'TrueHD', 'dts-hd-ma': 'DTS-HD MA', 'dts-x': 'DTS-X', ddp: 'DD+', dd: 'DD', aac: 'AAC', flac: 'FLAC', opus: 'Opus' }[s] ?? s.toUpperCase()) : undefined);
 

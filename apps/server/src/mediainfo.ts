@@ -3,6 +3,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { AudioCodec, Hdr, Release, Resolution, VideoCodec } from '@muse/parser';
+import { resolveBin } from './bins.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -54,12 +55,12 @@ export type ProbeRunner = (filePath: string) => Promise<FfprobeOutput | null>;
 
 let cachedAvailable: boolean | null = null;
 
-/** Checks once whether `ffprobe` is installed on PATH (or disabled via MUSE_FFPROBE=off). */
+/** Checks once whether `ffprobe` is installed on PATH or bundled (or disabled via MUSE_FFPROBE=off). */
 export async function ffprobeAvailable(): Promise<boolean> {
   if (process.env.MUSE_FFPROBE === 'off') return false;
   if (cachedAvailable !== null) return cachedAvailable;
   try {
-    await execFileAsync('ffprobe', ['-version'], { timeout: 3000 });
+    await execFileAsync(resolveBin('ffprobe'), ['-version'], { timeout: 3000 });
     cachedAvailable = true;
   } catch {
     cachedAvailable = false;
@@ -75,7 +76,7 @@ const defaultRunner: ProbeRunner = async (filePath) => {
   if (!(await ffprobeAvailable())) return null;
   try {
     const { stdout } = await execFileAsync(
-      'ffprobe',
+      resolveBin('ffprobe'),
       ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
       { timeout: 8000, maxBuffer: 2 * 1024 * 1024 },
     );

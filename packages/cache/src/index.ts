@@ -64,7 +64,13 @@ const IMAGE_HOSTS = new Set([
   's4.anilist.co',
   'plex.tv', // plex.tv: people's avatars
 ]);
-export const imageDir = () => join(process.env.MUSE_CACHE_DIR ?? join(homedir(), '.cache', 'muse'), 'images');
+const defaultCacheDir = () => {
+  if (process.env.MUSE_CACHE_DIR) return process.env.MUSE_CACHE_DIR;
+  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Caches', 'Muse 360');
+  if (process.platform === 'win32') return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Muse360', 'cache');
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'muse');
+};
+export const imageDir = () => join(defaultCacheDir(), 'images');
 
 const sniff = (b: Buffer) =>
   b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'

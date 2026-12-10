@@ -10,6 +10,7 @@ import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases } from './library.ts';
+import { isPathInside, normalizeRootPath } from './paths.ts';
 import { refreshPlays } from './plays.ts';
 
 /** Hook for turning imported quality profiles into Quality Targets (set by the quality module). */
@@ -65,17 +66,17 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
 
   const roots = new Map<string, string>();
   for (const r of plan.rootFolders) {
-    const path = r.path.replace(/\/+$/, '');
+    const path = normalizeRootPath(r.path);
     const { rows: [row] } = await db.query(`insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set path = excluded.path returning id`, [path, kind]);
     roots.set(path, row.id);
   }
-  const rootFor = (p?: string) => [...roots].find(([r]) => p && (p === r || p.startsWith(`${r}/`)))?.[1] ?? null;
+  const rootFor = (p?: string) => [...roots].find(([r]) => p && isPathInside(r, p))?.[1] ?? null;
   const targets = (await importHooks.qualityProfiles?.(db, plan)) ?? new Map<number, string>();
 
   const sharedFolders: string[] = [];
   for (const w of plan.works) {
     const parentId = w.parent ? await workForAliases(db, [w.parent]) : undefined;
-    let path = w.kind === 'album' ? null : w.path?.replace(/\/+$/, '') ?? null;
+    let path = w.kind === 'album' ? null : (w.path ? normalizeRootPath(w.path) : null);
     // The old app let two titles share one folder (usually a duplicate entry). MUSE keeps one title per folder: the
     // later one comes in without a folder instead of stopping the whole import.
     if (path) {

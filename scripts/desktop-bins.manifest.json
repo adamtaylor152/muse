@@ -1,0 +1,184 @@
+{
+  "$comment": "Pinned upstream tool versions and download URLs for Muse 360 native desktop bundles. Populate sha256 hashes when locking a release.",
+  "versions": {
+    "node": "24.1.0",
+    "postgres": "17.4.0",
+    "chromaprint": "1.6.0",
+    "sevenZip": "24.09",
+    "ffmpeg": "7.1"
+  },
+  "targets": {
+    "darwin-arm64": {
+      "node": {
+        "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-darwin-arm64.tar.gz",
+        "sha256": "",
+        "archive": "tar.gz",
+        "extract": [{ "from": "node-v24.1.0-darwin-arm64/bin/node", "to": "bin/node", "executable": true }]
+      },
+      "postgres": {
+        "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-darwin-arm64v8/17.4.0/embedded-postgres-binaries-darwin-arm64v8-17.4.0.jar",
+        "sha256": "",
+        "archive": "zonky-jar",
+        "toDir": "postgres"
+      },
+      "ffmpeg": {
+        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip",
+        "sha256": "",
+        "archive": "zip",
+        "findBinary": "ffmpeg"
+      },
+      "ffprobe": {
+        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip",
+        "sha256": "",
+        "archive": "zip",
+        "findBinary": "ffprobe"
+      },
+      "fpcalc": {
+        "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-macos-arm64.tar.gz",
+        "sha256": "",
+        "archive": "tar.gz",
+        "findBinary": "fpcalc"
+      },
+      "sevenZip": {
+        "url": "https://www.7-zip.org/a/7z2409-mac.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "findBinary": "7zz"
+      }
+    },
+    "darwin-x64": {
+      "node": {
+        "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-darwin-x64.tar.gz",
+        "sha256": "",
+        "archive": "tar.gz",
+        "extract": [{ "from": "node-v24.1.0-darwin-x64/bin/node", "to": "bin/node", "executable": true }]
+      },
+      "postgres": {
+        "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-darwin-amd64/17.4.0/embedded-postgres-binaries-darwin-amd64-17.4.0.jar",
+        "sha256": "",
+        "archive": "zonky-jar",
+        "toDir": "postgres"
+      },
+      "ffmpeg": {
+        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip",
+        "sha256": "",
+        "archive": "zip",
+        "findBinary": "ffmpeg"
+      },
+      "ffprobe": {
+        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip",
+        "sha256": "",
+        "archive": "zip",
+        "findBinary": "ffprobe"
+      },
+      "fpcalc": {
+        "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-macos-x86_64.tar.gz",
+        "sha256": "",
+        "archive": "tar.gz",
+        "findBinary": "fpcalc"
+      },
+      "sevenZip": {
+        "url": "https://www.7-zip.org/a/7z2409-mac.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "findBinary": "7zz"
+      }
+    },
+    "win32-x64": {
+      "node": {
+        "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-win-x64.zip",
+        "sha256": "",
+        "archive": "zip",
+        "extract": [{ "from": "node-v24.1.0-win-x64/node.exe", "to": "bin/node.exe", "executable": true }]
+      },
+      "postgres": {
+        "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-windows-amd64/17.4.0/embedded-postgres-binaries-windows-amd64-17.4.0.jar",
+        "sha256": "",
+        "archive": "zonky-jar",
+        "toDir": "postgres"
+      },
+      "ffmpeg": {
+        "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip",
+        "sha256": "",
+        "archive": "zip",
+        "findBinaries": ["ffmpeg.exe", "ffprobe.exe"]
+      },
+      "fpcalc": {
+        "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-windows-x86_64.zip",
+        "sha256": "",
+        "archive": "zip",
+        "findBinary": "fpcalc.exe"
+      },
+      "sevenZip": {
+        "url": "https://www.7-zip.org/a/7zr.exe",
+        "sha256": "",
+        "archive": "raw",
+        "toFile": "bin/7z.exe"
+      }
+    },
+    "linux-x64": {
+      "node": {
+        "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-x64.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "extract": [{ "from": "node-v24.1.0-linux-x64/bin/node", "to": "bin/node", "executable": true }]
+      },
+      "postgres": {
+        "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/17.4.0/embedded-postgres-binaries-linux-amd64-17.4.0.jar",
+        "sha256": "",
+        "archive": "zonky-jar",
+        "toDir": "postgres"
+      },
+      "ffmpeg": {
+        "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-lgpl-7.1.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "findBinaries": ["ffmpeg", "ffprobe"]
+      },
+      "fpcalc": {
+        "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-linux-x86_64.tar.gz",
+        "sha256": "",
+        "archive": "tar.gz",
+        "findBinary": "fpcalc"
+      },
+      "sevenZip": {
+        "url": "https://www.7-zip.org/a/7z2409-linux-x64.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "findBinary": "7zz"
+      }
+    },
+    "linux-arm64": {
+      "node": {
+        "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-arm64.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "extract": [{ "from": "node-v24.1.0-linux-arm64/bin/node", "to": "bin/node", "executable": true }]
+      },
+      "postgres": {
+        "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-arm64v8/17.4.0/embedded-postgres-binaries-linux-arm64v8-17.4.0.jar",
+        "sha256": "",
+        "archive": "zonky-jar",
+        "toDir": "postgres"
+      },
+      "ffmpeg": {
+        "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linuxarm64-lgpl-7.1.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "findBinaries": ["ffmpeg", "ffprobe"]
+      },
+      "fpcalc": {
+        "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-linux-arm64.tar.gz",
+        "sha256": "",
+        "archive": "tar.gz",
+        "findBinary": "fpcalc"
+      },
+      "sevenZip": {
+        "url": "https://www.7-zip.org/a/7z2409-linux-arm64.tar.xz",
+        "sha256": "",
+        "archive": "tar.xz",
+        "findBinary": "7zz"
+      }
+    }
+  }
+}

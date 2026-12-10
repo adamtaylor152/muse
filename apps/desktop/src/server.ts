@@ -1,0 +1,155 @@
+// Supervises the bundled Muse 360 Node 24 server process, streams rolling logs, polls /api/health, and shuts down cleanly.
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createWriteStream, existsSync, type WriteStream } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { DesktopDirs, ResourcePaths } from './paths.ts';
+import { findFreePort } from './postgres.ts';
+import type { DesktopSettings } from './settings.ts';
+
+export type ServerSupervisorOpts = {
+  dirs: DesktopDirs;
+  resources: ResourcePaths;
+  settings: DesktopSettings;
+  databaseUrl: string;
+  pgBinDir?: string;
+  onStatus?: (message: string) => void;
+  onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+};
+
+export type StartedServer = {
+  port: number;
+  host: string;
+  url: string;
+  logFile: string;
+  stop: () => Promise<void>;
+};
+
+/** Constructs the isolated environment passed to the bundled Muse 360 Node 24 server process. */
+export function buildServerEnv(opts: {
+  dirs: DesktopDirs;
+  resources: ResourcePaths;
+  databaseUrl: string;
+  pgBinDir?: string;
+  port: number;
+  host: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv {
+  const base = opts.baseEnv ?? process.env;
+  return {
+    ...base,
+    NODE_ENV: 'production',
+    MUSE_DESKTOP: '1',
+    MUSE_APP_DIR: opts.resources.serverDir,
+    MUSE_BIN_DIR: opts.resources.binDir,
+    MUSE_CONFIG_DIR: opts.dirs.configDir,
+    MUSE_DATA_DIR: opts.dirs.dataDir,
+    MUSE_CACHE_DIR: opts.dirs.cacheDir,
+    MUSE_LOG_DIR: opts.dirs.logDir,
+    WEB_DIR: opts.resources.webDir,
+    DATABASE_URL: opts.databaseUrl,
+    ...(opts.pgBinDir ? { PG_BIN: opts.pgBinDir } : {}),
+    HOST: opts.host,
+    PORT: String(opts.port),
+  };
+}
+
+async function waitForHealth(url: string, child: ChildProcess, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let exitReason: string | null = null;
+  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    exitReason = `Muse 360 server exited prematurely (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+  };
+  child.once('exit', onExit);
+
+  try {
+    while (Date.now() < deadline) {
+      if (exitReason) throw new Error(exitReason);
+      try {
+        const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500) });
+        if (res.ok) return;
+      } catch {
+        // Server still running migrations or binding port
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    throw new Error(`Muse 360 server did not respond on ${url}/api/health within ${timeoutMs / 1000}s`);
+  } finally {
+    child.off('exit', onExit);
+  }
+}
+
+export async function startServer(opts: ServerSupervisorOpts): Promise<StartedServer> {
+  if (!existsSync(opts.resources.serverEntry)) {
+    throw new Error(`Server bundle not found at ${opts.resources.serverEntry}. Run the desktop build first.`);
+  }
+
+  await mkdir(opts.dirs.logDir, { recursive: true });
+  await mkdir(opts.dirs.configDir, { recursive: true });
+  await mkdir(opts.dirs.cacheDir, { recursive: true });
+
+  const host = opts.settings.lanAccess ? '0.0.0.0' : '127.0.0.1';
+  const port = await findFreePort(opts.settings.port, '127.0.0.1');
+  const url = `http://127.0.0.1:${port}`;
+  const logFile = join(opts.dirs.logDir, 'server.log');
+  const logStream: WriteStream = createWriteStream(logFile, { flags: 'a' });
+  logStream.write(`\n--- Muse 360 Server starting at ${new Date().toISOString()} on ${host}:${port} ---\n`);
+
+  const env = buildServerEnv({
+    dirs: opts.dirs,
+    resources: opts.resources,
+    databaseUrl: opts.databaseUrl,
+    pgBinDir: opts.pgBinDir,
+    port,
+    host,
+  });
+
+  opts.onStatus?.('Running migrations and starting Muse 360…');
+  const child = spawn(opts.resources.nodeBin, [opts.resources.serverEntry], {
+    cwd: opts.resources.serverDir,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    windowsHide: true,
+  });
+
+  child.stdout?.pipe(logStream, { end: false });
+  child.stderr?.pipe(logStream, { end: false });
+
+  let stopping = false;
+  child.on('exit', (code, signal) => {
+    logStream.write(`--- Muse 360 Server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}) ---\n`);
+    logStream.end();
+    if (!stopping) opts.onUnexpectedExit?.(code, signal);
+  });
+
+  await waitForHealth(url, child, 45_000);
+
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    if (child.exitCode !== null || child.killed) return;
+
+    await new Promise<void>((resolve) => {
+      const killTimer = setTimeout(() => {
+        try { child.kill(process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* exited */ }
+        resolve();
+      }, 6000);
+      killTimer.unref();
+
+      child.once('exit', () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+
+      // Prefer clean IPC shutdown (works reliably on Windows + macOS + Linux), followed by SIGTERM.
+      if (child.connected) {
+        try { child.send({ type: 'shutdown' }); } catch { /* ignore */ }
+      }
+      if (process.platform !== 'win32') {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      }
+    });
+  };
+
+  return { port, host, url, logFile, stop };
+}

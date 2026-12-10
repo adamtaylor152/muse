@@ -3,6 +3,7 @@ import type { ChangeEvent, Tmdb } from '@muse/metadata';
 import { applyAttributePack, type AttributePack } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { resolveServerAsset } from './paths.ts';
 import { attentionActions, undoActions } from './routes-core.ts';
 
 type Fetch = typeof fetch;
@@ -147,7 +148,7 @@ export async function syncAttributePack(db: pg.Pool, feedUrl: string, f: Fetch =
 /** The pack this install uses: the one the feed last sent, or the one shipped with MUSE if that is newer. */
 export async function currentAttributePack(db: pg.Pool) {
   const stored = await getSetting<AttributePack>(db, 'pack.attributes');
-  const bundled = await readFile(new URL('../packs/attributes.json', import.meta.url), 'utf8').then((t) => JSON.parse(t) as AttributePack, () => undefined);
+  const bundled = await readFile(resolveServerAsset('packs', 'attributes.json'), 'utf8').then((t) => JSON.parse(t) as AttributePack, () => undefined);
   return !stored || (bundled && bundled.version > stored.version) ? bundled : stored;
 }
 

@@ -1,12 +1,14 @@
 // Live in-memory log ring buffer (with SSE fan-out), redacted support diagnostics export, and GitHub release update checker.
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type pg from 'pg';
+import { resolveBin } from './bins.ts';
 import { getSetting, logHook, publish, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
+import { resolveServerAsset } from './paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -101,7 +103,10 @@ let cachedVersion: string | undefined;
 export function museVersion(): string {
   if (cachedVersion) return cachedVersion;
   try {
-    const pkgPath = fileURLToPath(new URL('../../../package.json', import.meta.url));
+    const bundledPkg = resolveServerAsset('package.json');
+    const pkgPath = process.env.MUSE_APP_DIR && existsSync(bundledPkg)
+      ? bundledPkg
+      : fileURLToPath(new URL('../../../package.json', import.meta.url));
     const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
     cachedVersion = pkg.version || '0.1.0';
   } catch {
@@ -115,7 +120,7 @@ let cachedFfmpeg: boolean | undefined;
 export async function ffmpegAvailable(): Promise<boolean> {
   if (cachedFfmpeg !== undefined) return cachedFfmpeg;
   try {
-    await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
+    await execFileAsync(resolveBin('ffmpeg'), ['-version'], { timeout: 3000 });
     cachedFfmpeg = true;
   } catch {
     cachedFfmpeg = false;

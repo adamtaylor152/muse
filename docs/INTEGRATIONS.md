@@ -156,10 +156,14 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `ACOUSTID_KEY`, `FPCALC` | Audio fingerprinting |
 | `MUSE_AGGREGATOR_URL`, `MUSE_AGGREGATOR_TOKEN` | Shared cache (`off` to skip); the token replaces the registered one |
 | `FEED_URL` | Change feed, defaults to the aggregator's `/v1` |
-| `MUSE_CACHE_DIR` | Downloaded posters and photos (default `~/.cache/muse`) |
+| `MUSE_CACHE_DIR` | Downloaded posters and photos (defaults to OS cache dir: `~/Library/Caches/Muse 360`, `%LOCALAPPDATA%\Muse360\cache`, or `~/.cache/muse`) |
+| `MUSE_DATA_DIR`, `MUSE_LOG_DIR` | Persistent desktop data/embedded Postgres directory and log directory (OS-standard defaults) |
+| `MUSE_APP_DIR`, `MUSE_BIN_DIR` | Packaged server asset root (`migrations/`, `packs/`, `web/`) and bundled sidecar CLI tools directory |
+| `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_7Z`, `MUSE_UNRAR`, `PG_BIN` | Explicit executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing) |
+| `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |
 | `COOKIE_SECURE` | `true` marks the session cookie Secure |
 | `MUSE_SECRET_KEY` | Key for encrypting stored tokens, keys and passwords (otherwise a key file is made) |
 | `MUSE_PLEX_TV_URL` | Demo only: send plex.tv calls to a stand-in (docs/DEMO.md) |
-| `MUSE_CONFIG_DIR` | Where that key file lives (default `~/.config/muse`); keep it with your backups, separately from the database |
+| `MUSE_CONFIG_DIR` | Where that key file lives (defaults to OS config dir: `~/Library/Application Support/Muse 360`, `%APPDATA%\Muse360`, or `~/.config/muse`); keep it with your backups, separately from the database |
 | `MUSE_DEV_USERNAME`, `MUSE_DEV_PASSWORD` | Sign-in the local preview creates (see [DEMO.md](DEMO.md)) |
