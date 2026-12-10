@@ -10,13 +10,13 @@
 //   Naming Studio organize preview & execution (with sidecar moves and undoable activity history).
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, stat } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
 import { Tvdb, type Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
-import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, type NamingFormat } from './acquire.ts';
+import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, removeEmptyFolders, type NamingFormat } from './acquire.ts';
 import { getConfig, type Config } from './config.ts';
 import { enqueue, getSetting, logActivity, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
 import { applyMonitorPreset, upsertWork, type Alias, type MonitorPreset } from './library.ts';
@@ -44,6 +44,21 @@ export type MatchCandidate = {
   aliases: Alias[];
 };
 
+export type EpisodeAnalysis = {
+  numberingStyle: 'aired' | 'absolute' | 'daily' | 'mixed' | 'unknown';
+  suggestedOrdering: 'aired' | 'absolute';
+  parsedCount: number;
+  unparsedCount: number;
+  parsedSamples: { file: string; label: string }[];
+  unparsedSamples: string[];
+};
+
+export type KindHint = {
+  suggestedKind: ImportKind;
+  confidencePct: number;
+  reason: string;
+};
+
 export type DiscoveredItem = {
   id: string;
   path: string;
@@ -51,10 +66,13 @@ export type DiscoveredItem = {
   name: string;
   kind: ImportKind;
   isLooseFile: boolean;
+  /** Set for full Blu-ray (BDMV) or DVD (VIDEO_TS) folder rips. */
+  discRip?: 'bluray' | 'dvd' | null;
   /** For loose TV show groups, every episode file belonging to this show. */
   loosePaths?: string[];
   primaryFile?: string | null;
   albumFolders?: string[];
+  episodeAnalysis?: EpisodeAnalysis | null;
   fileCount: number;
   seasonCount: number;
   albumCount: number;
@@ -99,11 +117,15 @@ export type ScanCounts = {
   duplicates: number;
 };
 
+export type EpisodeOrdering = 'aired' | 'dvd' | 'absolute';
+
 export type PerItemOverride = {
   targetId?: string | null;
   monitored?: boolean;
   monitorPreset?: MonitorPreset;
+  ordering?: EpisodeOrdering;
   duplicateMode?: DuplicateMode;
+  tags?: string[];
 };
 
 export type SessionEdits = {
@@ -124,6 +146,7 @@ export type ScanSession = {
   total: number;
   current: string;
   counts: ScanCounts;
+  kindHint?: KindHint | null;
   items: ScanItem[];
   edits: SessionEdits;
   importResult?: {
@@ -133,6 +156,8 @@ export type ScanSession = {
     moved: number;
     failed: string[];
     rootFolderId: string | null;
+    workIds?: string[];
+    probeQueued?: number;
   };
   cancelled: boolean;
 };
@@ -140,6 +165,7 @@ export type ScanSession = {
 export type ApplyItemInput = {
   path: string;
   isLooseFile?: boolean;
+  discRip?: 'bluray' | 'dvd' | null;
   loosePaths?: string[];
   match: {
     provider: 'tmdb' | 'musicbrainz';
@@ -152,8 +178,10 @@ export type ApplyItemInput = {
   };
   monitored?: boolean;
   monitorPreset?: MonitorPreset;
+  ordering?: EpisodeOrdering;
   targetId?: string | null;
   duplicateMode?: DuplicateMode;
+  tags?: string[];
 };
 
 export type ApplyLibraryInput = {
@@ -166,13 +194,15 @@ export type ApplyLibraryInput = {
   monitored?: boolean;
   monitorPreset?: MonitorPreset;
   targetId?: string | null;
+  tags?: string[];
+  probeMediaInfo?: boolean;
   items: ApplyItemInput[];
 };
 
 export const VIDEO_RE = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov|mpg|mpeg|flv|vob|iso)$/i;
 export const AUDIO_RE = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf|dff|aiff|wma)$/i;
 export const SAMPLE_RE = /(^|[ ._-])(sample|trailer|preview)([ ._-]|$)/i;
-const EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|subs?|subtitles?|sample|artwork|extrafanart|extrathumbs|bdmv|certificate|video_ts|audio_ts)$/i;
+const EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|subs?|subtitles?|sample|artwork|extrafanart|extrathumbs|certificate|audio_ts)$/i;
 const SEASON_DIR_RE = /^(season[\s._-]*\d+|s\d{1,2}|specials?|ova|extras?)$/i;
 const EPISODE_FILE_RE = /(?<![a-z0-9])(s\d{1,2}[ ._-]?e\d{1,4}|\d{1,2}x\d{2,3})(?![a-z0-9])|\s-\s\d{1,4}(?:v\d)?(?=\s|$|\[|\()/i;
 const NFO_MAX_BYTES = 65_536;
@@ -221,6 +251,27 @@ export type MediaTagInfo = {
 };
 
 export type TagRunner = (filePath: string) => Promise<Record<string, string> | null>;
+export type DurationRunner = (filePath: string) => Promise<number | null>;
+
+const defaultDurationRunner: DurationRunner = async (filePath) => {
+  if (!(await ffprobeAvailable())) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format=duration', filePath],
+      { timeout: 4000, maxBuffer: 64 * 1024 },
+    );
+    const dur = Number((JSON.parse(stdout) as { format?: { duration?: string } }).format?.duration);
+    return Number.isFinite(dur) && dur > 60 ? Math.round(dur / 60) : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Reads a video file's duration in minutes via ffprobe (for runtime tie-breaking on ambiguous movies). */
+export async function readMediaDurationMin(filePath: string, runner: DurationRunner = defaultDurationRunner): Promise<number | null> {
+  return runner(filePath).catch(() => null);
+}
 
 const defaultTagRunner: TagRunner = async (filePath) => {
   if (!(await ffprobeAvailable())) return null;
@@ -649,6 +700,7 @@ export type TmdbSearchRow = {
   popularity?: number;
   vote_count?: number;
   vote_average?: number;
+  runtime?: number | null;
   origin_country?: string[];
 };
 
@@ -848,6 +900,7 @@ export type MatchVideoOptions = {
   cache?: CacheBag;
   tvdb?: Tvdb;
   tagRunner?: TagRunner;
+  durationRunner?: DurationRunner;
   primaryFile?: string | null;
 };
 
@@ -1043,6 +1096,33 @@ export async function matchVideoItem(
           signals: ['Container metadata', ...rescued.signals.filter((s) => s !== 'Container metadata')],
         };
       }
+    }
+  }
+
+  // Stage 4b: Runtime tie-breaker via ffprobe when top movie candidates are closely tied (e.g. short film vs feature).
+  if (item.kind === 'movie' && opts.primaryFile && ranked.length >= 2 && ranked[0]!.score >= 55 && ranked[0]!.score - ranked[1]!.score < 10) {
+    const fileMin = await readMediaDurationMin(opts.primaryFile, opts.durationRunner);
+    if (fileMin && fileMin > 0) {
+      let adjusted = false;
+      for (const r of ranked.slice(0, 3)) {
+        const detail = await cachedTmdbDetail(tmdb, cache, 'movie', String(r.row.id));
+        const candMin = detail?.runtime ?? r.row.runtime ?? null;
+        if (!candMin || candMin <= 0) continue;
+        const diff = Math.abs(fileMin - candMin);
+        if (diff <= 5) {
+          r.score = Math.min(100, r.score + 15);
+          r.signals = [...r.signals, `Runtime match (~${candMin}m)`];
+          adjusted = true;
+        } else if (diff <= 12) {
+          r.score = Math.min(100, r.score + 9);
+          r.signals = [...r.signals, `Runtime ~${candMin}m`];
+          adjusted = true;
+        } else if (diff >= 35) {
+          r.score = Math.max(0, r.score - 18);
+          adjusted = true;
+        }
+      }
+      if (adjusted) ranked.sort((a, b) => b.score - a.score || (b.row.vote_count ?? 0) - (a.row.vote_count ?? 0));
     }
   }
 
@@ -1301,6 +1381,195 @@ function areDistinctMovies(files: string[]): boolean {
   return stems.size >= 2;
 }
 
+/** Detects full Blu-ray (BDMV/STREAM) or DVD (VIDEO_TS) disc-rip movie folders. */
+export async function detectDiscRip(dir: string, subdirNames?: string[]): Promise<{ kind: 'bluray' | 'dvd'; files: { path: string; size: number }[] } | null> {
+  const names = subdirNames ?? (await readdir(dir, { withFileTypes: true }).catch(() => [])).filter((e) => e.isDirectory()).map((e) => e.name);
+  const bdmv = names.find((n) => n.toUpperCase() === 'BDMV');
+  if (bdmv) {
+    const streamDir = join(dir, bdmv, 'STREAM');
+    const streams = await collectMediaFiles(streamDir, /\.m2ts$/i, 1);
+    const files = streams.length ? streams : await collectMediaFiles(join(dir, bdmv), VIDEO_RE, 2);
+    if (files.length) return { kind: 'bluray', files };
+  }
+  const videoTs = names.find((n) => n.toUpperCase() === 'VIDEO_TS');
+  if (videoTs) {
+    const vobs = await collectMediaFiles(join(dir, videoTs), /\.(vob|mpg|mpeg)$/i, 1);
+    if (vobs.length) return { kind: 'dvd', files: vobs };
+  }
+  return null;
+}
+
+/** Analyzes TV episode files for numbering style (aired SxxEyy, anime absolute, daily) and unparseable files. */
+export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
+  let aired = 0;
+  let absolute = 0;
+  let daily = 0;
+  const parsedSamples: { file: string; label: string }[] = [];
+  const unparsedSamples: string[] = [];
+
+  for (const p of filePaths) {
+    const name = basename(p);
+    const stem = basename(p, extname(p));
+    const f = parse(stem);
+    if (f.season !== undefined && f.episodes?.length) {
+      aired++;
+      if (parsedSamples.length < 20) {
+        const eps = f.episodes.map((e) => `E${String(e).padStart(2, '0')}`).join('');
+        parsedSamples.push({ file: name, label: `S${String(f.season).padStart(2, '0')}${eps}` });
+      }
+    } else if (f.absoluteEpisodes?.length) {
+      absolute++;
+      if (parsedSamples.length < 20) {
+        parsedSamples.push({ file: name, label: `Ep ${String(f.absoluteEpisodes[0]).padStart(2, '0')}` });
+      }
+    } else if (f.airDate) {
+      daily++;
+      if (parsedSamples.length < 20) parsedSamples.push({ file: name, label: f.airDate });
+    } else {
+      // Check anime-style bare episode number without leading [Group], e.g. "Show - 042 [1080p].mkv"
+      const bareAbs = stem.match(/\s-\s(\d{1,4})(?:v\d)?(?=\s|$|\[|\()/);
+      if (bareAbs) {
+        absolute++;
+        if (parsedSamples.length < 20) parsedSamples.push({ file: name, label: `Ep ${bareAbs[1]!.padStart(2, '0')}` });
+      } else if (unparsedSamples.length < 15) {
+        unparsedSamples.push(name);
+      }
+    }
+  }
+
+  const parsedCount = aired + absolute + daily;
+  const unparsedCount = Math.max(0, filePaths.length - parsedCount);
+  const styles = [aired > 0 && 'aired', absolute > 0 && 'absolute', daily > 0 && 'daily'].filter(Boolean) as ('aired' | 'absolute' | 'daily')[];
+  const numberingStyle: EpisodeAnalysis['numberingStyle'] =
+    styles.length === 0 ? 'unknown' : styles.length > 1 ? 'mixed' : styles[0]!;
+  const suggestedOrdering: 'aired' | 'absolute' = absolute > aired && absolute >= 2 ? 'absolute' : 'aired';
+  return { numberingStyle, suggestedOrdering, parsedCount, unparsedCount, parsedSamples, unparsedSamples };
+}
+
+/** Detects if the user accidentally scanned a folder with the wrong media type selected. */
+export async function detectKindHint(rootPath: string, kind: ImportKind, items: DiscoveredItem[]): Promise<KindHint | null> {
+  if (kind === 'movie' && items.length >= 1) {
+    const tvLike = items.filter((it) =>
+      it.sampleFiles.some((f) => EPISODE_FILE_RE.test(f)) || EPISODE_FILE_RE.test(it.name) || SEASON_DIR_RE.test(it.name),
+    ).length;
+    const pct = Math.round((tvLike / items.length) * 100);
+    const singleShowSeason = items.length === 1 && tvLike === 1 && (
+      items[0]!.sampleFiles.filter((f) => EPISODE_FILE_RE.test(f)).length >= 2 || SEASON_DIR_RE.test(items[0]!.name)
+    );
+    if ((tvLike >= 2 && pct >= 40) || singleShowSeason) {
+      return { suggestedKind: 'series', confidencePct: pct, reason: `${pct}% of items look like TV episodes (S01E01 / Season folders).` };
+    }
+  }
+  if (kind === 'series' && items.length >= 3) {
+    const movieLike = items.filter((it) =>
+      !it.isLooseFile && it.fileCount <= 2 && it.episodeAnalysis?.parsedCount === 0 && it.parsedYear !== null,
+    ).length;
+    const pct = Math.round((movieLike / items.length) * 100);
+    if (pct >= 60) {
+      return { suggestedKind: 'movie', confidencePct: pct, reason: `${pct}% of folders look like single-file movies rather than TV series.` };
+    }
+  }
+  if (items.length === 0) {
+    const sampleAudio = await collectMediaFiles(rootPath, AUDIO_RE, 3);
+    if (sampleAudio.length >= 3 && kind !== 'music') {
+      return { suggestedKind: 'music', confidencePct: 95, reason: `Found ${sampleAudio.length} audio files here — switch to Music?` };
+    }
+    const sampleVideo = await collectMediaFiles(rootPath, VIDEO_RE, 3);
+    if (sampleVideo.length >= 2 && kind === 'music') {
+      const epCount = sampleVideo.filter((f) => EPISODE_FILE_RE.test(basename(f.path))).length;
+      const suggestedKind: ImportKind = epCount > sampleVideo.length / 2 ? 'series' : 'movie';
+      return { suggestedKind, confidencePct: 90, reason: `Found ${sampleVideo.length} video files here — switch to ${suggestedKind === 'series' ? 'TV shows' : 'Movies'}?` };
+    }
+  }
+  return null;
+}
+
+export type DetectedMediaFolder = {
+  path: string;
+  name: string;
+  kind: ImportKind;
+  estimatedItems: number;
+  reason: string;
+};
+
+/** Inspects child folders of a parent media mount (e.g. `/media`) and classifies each as Movies, TV shows, or Music. */
+export async function detectMediaSubfolders(rootPath: string): Promise<DetectedMediaFolder[]> {
+  const root = rootPath.replace(/\/+$/, '') || '/';
+  const st = await stat(root).catch(() => undefined);
+  if (!st?.isDirectory()) throw Object.assign(new Error(`Folder not found: ${root}`), { statusCode: 400 });
+
+  const entries = (await readdir(root, { withFileTypes: true }).catch(() => []))
+    .filter((e) => e.isDirectory() && !isSystemJunkDir(e.name) && !EXTRA_DIR_RE.test(e.name))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 60);
+
+  const out: DetectedMediaFolder[] = [];
+  for (const e of entries) {
+    const full = join(root, e.name);
+    const children = (await readdir(full, { withFileTypes: true }).catch(() => [])).filter((c) => !isSystemJunkDir(c.name));
+    if (!children.length) continue;
+
+    const lower = e.name.toLowerCase();
+    let audioHits = 0;
+    let videoHits = 0;
+    let epHits = 0;
+    let seasonDirHits = 0;
+
+    for (const c of children.slice(0, 30)) {
+      if (c.isFile()) {
+        if (AUDIO_RE.test(c.name)) audioHits++;
+        else if (VIDEO_RE.test(c.name)) {
+          videoHits++;
+          if (EPISODE_FILE_RE.test(c.name)) epHits++;
+        }
+      } else if (c.isDirectory() && !EXTRA_DIR_RE.test(c.name)) {
+        const sub = (await readdir(join(full, c.name), { withFileTypes: true }).catch(() => [])).filter((x) => !isSystemJunkDir(x.name));
+        for (const s of sub.slice(0, 12)) {
+          if (s.isDirectory() && SEASON_DIR_RE.test(s.name)) seasonDirHits++;
+          else if (s.isFile()) {
+            if (AUDIO_RE.test(s.name)) audioHits++;
+            else if (VIDEO_RE.test(s.name)) {
+              videoHits++;
+              if (EPISODE_FILE_RE.test(s.name)) epHits++;
+            }
+          } else if (s.isDirectory()) {
+            const sub2 = (await readdir(join(full, c.name, s.name), { withFileTypes: true }).catch(() => [])).slice(0, 8);
+            if (sub2.some((x) => x.isFile() && AUDIO_RE.test(x.name))) audioHits++;
+            if (sub2.some((x) => x.isFile() && VIDEO_RE.test(x.name))) {
+              videoHits++;
+              if (sub2.some((x) => x.isFile() && EPISODE_FILE_RE.test(x.name))) epHits++;
+            }
+          }
+        }
+      }
+    }
+
+    const totalHits = audioHits + videoHits + seasonDirHits;
+    if (!totalHits) continue;
+
+    let kind: ImportKind;
+    let reason: string;
+    if (audioHits > videoHits && audioHits >= 2) {
+      kind = 'music';
+      reason = 'Audio tracks & album folders detected';
+    } else if (seasonDirHits >= 1 || epHits >= 2 || /\b(tv|shows?|series|anime|kdrama|documentary series)\b/i.test(lower)) {
+      kind = 'series';
+      reason = seasonDirHits ? `${seasonDirHits} season folder${seasonDirHits === 1 ? '' : 's'} detected` : epHits ? 'Episode naming (SxxEyy) detected' : 'Folder name suggests TV';
+    } else if (/\b(music|audio|flac|mp3|albums?|artists?)\b/i.test(lower) && audioHits > 0) {
+      kind = 'music';
+      reason = 'Music folder name & audio files';
+    } else {
+      kind = 'movie';
+      reason = /\b(movies?|films?|cinema|4k|uhd)\b/i.test(lower) ? 'Movie folder & video files' : 'Video files detected';
+    }
+
+    const estDirs = children.filter((c) => c.isDirectory() && !EXTRA_DIR_RE.test(c.name)).length;
+    const estFiles = children.filter((c) => c.isFile() && (kind === 'music' ? AUDIO_RE.test(c.name) : VIDEO_RE.test(c.name))).length;
+    out.push({ path: full, name: e.name, kind, estimatedItems: Math.max(estDirs, estFiles), reason });
+  }
+  return out;
+}
+
 /**
  * Discovers every movie, TV show (including grouped loose episode files), or music artist under `rootPath`.
  * Automatically skips NAS/OS junk directories and user-ignored folders.
@@ -1329,7 +1598,7 @@ export async function discoverLibraryItems(
 
   const items: DiscoveredItem[] = [];
 
-  const pushMovieDir = async (dir: string, directFiles: { path: string; size: number }[]) => {
+  const pushMovieDir = async (dir: string, directFiles: { path: string; size: number }[], discRip: 'bluray' | 'dvd' | null = null) => {
     if (isIgnored(dir)) return;
     const allFiles = directFiles.length ? directFiles : await collectMediaFiles(dir, VIDEO_RE, 3);
     if (!allFiles.length) return;
@@ -1340,7 +1609,7 @@ export async function discoverLibraryItems(
     const folderIds = extractEmbeddedIds(name, 'movie');
     const fileIds = extractEmbeddedIds(basename(primary), 'movie');
     const embeddedAliases = mergeAliases(mergeAliases(folderIds, nfo.aliases), fileIds);
-    const meta = extractFolderMeta(name, 'movie', primary);
+    const meta = extractFolderMeta(name, 'movie', discRip ? undefined : primary);
     const existing = workByPath.get(dir) ?? workByFile.get(primary);
     items.push({
       id: randomUUID(),
@@ -1349,12 +1618,13 @@ export async function discoverLibraryItems(
       name,
       kind: 'movie',
       isLooseFile: false,
+      discRip,
       primaryFile: primary,
       fileCount: allFiles.length,
       seasonCount: 0,
       albumCount: 0,
       totalBytes: allFiles.reduce((s, f) => s + f.size, 0),
-      quality: bestQualityFromFiles(allFiles.map((f) => f.path)),
+      quality: discRip === 'bluray' ? 'BluRay Disc' : discRip === 'dvd' ? 'DVD Disc' : bestQualityFromFiles(allFiles.map((f) => f.path)),
       sampleFiles: allFiles.slice(0, 3).map((f) => basename(f.path)),
       parsedTitle: meta.title,
       parsedYear: meta.year,
@@ -1433,6 +1703,13 @@ export async function discoverLibraryItems(
       return;
     }
 
+    // Full Blu-ray (BDMV/STREAM) or DVD (VIDEO_TS) folder rip -> treat as one movie folder!
+    const disc = await detectDiscRip(dir, subdirs.map((d) => d.name));
+    if (disc) {
+      await pushMovieDir(dir, disc.files, disc.kind);
+      return;
+    }
+
     if (directVideos.length > 0) {
       if (areDistinctMovies(directVideos.map((v) => v.path))) {
         for (const v of directVideos) await pushLooseMovie(v.path, v.size);
@@ -1481,6 +1758,7 @@ export async function discoverLibraryItems(
         const existing = g.files.map((f) => workByFile.get(f.path)).find(Boolean);
         const embeddedAliases = extractEmbeddedIds(basename(primary), 'series');
         const meta = extractFolderMeta(g.displayTitle, 'series');
+        const looseFilePaths = g.files.map((f) => f.path);
         items.push({
           id: randomUUID(),
           path: primary,
@@ -1488,8 +1766,9 @@ export async function discoverLibraryItems(
           name: g.displayTitle,
           kind: 'series',
           isLooseFile: true,
-          loosePaths: g.files.map((f) => f.path),
+          loosePaths: looseFilePaths,
           primaryFile: primary,
+          episodeAnalysis: analyzeEpisodeFiles(looseFilePaths),
           fileCount: g.files.length,
           seasonCount: seasons.size || 1,
           albumCount: 0,
@@ -1558,6 +1837,7 @@ export async function discoverLibraryItems(
     }
 
     const existing = workByPath.get(dir) ?? workByFile.get(sampleEp);
+    const epAnalysis = analyzeEpisodeFiles(allFiles.map((f) => f.path));
     items.push({
       id: randomUUID(),
       path: dir,
@@ -1566,6 +1846,7 @@ export async function discoverLibraryItems(
       kind: 'series',
       isLooseFile: false,
       primaryFile: sampleEp,
+      episodeAnalysis: epAnalysis,
       fileCount: allFiles.length,
       seasonCount: seasons.size || 1,
       albumCount: 0,
@@ -1732,6 +2013,7 @@ async function persistSession(db: pg.Pool, s: ScanSession) {
     current: s.current,
     error: s.error ?? null,
     counts: s.counts,
+    kindHint: s.kindHint ?? null,
     items: s.items.filter(Boolean),
     edits: s.edits,
     importResult: s.importResult ?? null,
@@ -1742,6 +2024,16 @@ async function persistSession(db: pg.Pool, s: ScanSession) {
      on conflict (id) do update set phase = excluded.phase, state = excluded.state, updated_at = now()`,
     [s.id, s.path, s.kind, s.phase, JSON.stringify(payload)],
   ).catch(() => undefined);
+}
+
+/** Deletes persisted Library Import sessions older than `maxAgeDays` (called by the daily prune-jobs worker). */
+export async function pruneLibraryImportSessions(db: pg.Pool, maxAgeDays = 30): Promise<number> {
+  const { rows } = await db.query<{ id: string }>(
+    `delete from library_import_session where updated_at < now() - make_interval(days => $1) returning id`,
+    [maxAgeDays],
+  ).catch(() => ({ rows: [] as { id: string }[] }));
+  for (const r of rows) sessions.delete(r.id);
+  return rows.length;
 }
 
 export function sessionSummary(s: ScanSession) {
@@ -1758,6 +2050,7 @@ export function sessionSummary(s: ScanSession) {
     total: s.total,
     current: s.current,
     counts: s.counts,
+    kindHint: s.kindHint ?? null,
     elapsedMs,
     etaMs: s.phase === 'matching' && rate > 0 ? Math.round(rate * remaining) : 0,
     edits: s.edits,
@@ -1773,8 +2066,8 @@ export async function getLibraryScan(db: pg.Pool, id: string): Promise<ScanSessi
     id: string; path: string; kind: ImportKind; phase: ScanSession['phase'];
     state: {
       startedAt?: number; finishedAt?: number | null; processed?: number; total?: number;
-      current?: string; error?: string | null; counts?: ScanCounts; items?: ScanItem[];
-      edits?: SessionEdits; importResult?: ScanSession['importResult'] | null;
+      current?: string; error?: string | null; counts?: ScanCounts; kindHint?: KindHint | null;
+      items?: ScanItem[]; edits?: SessionEdits; importResult?: ScanSession['importResult'] | null;
     };
   }>(`select id, path, kind, phase, state from library_import_session where id = $1`, [id]).catch(() => ({ rows: [] }));
   if (!row) return undefined;
@@ -1791,6 +2084,7 @@ export async function getLibraryScan(db: pg.Pool, id: string): Promise<ScanSessi
     total: st.total ?? 0,
     current: st.current ?? '',
     counts: st.counts ?? { total: 0, exact: 0, high: 0, review: 0, unmatched: 0, alreadyInLibrary: 0, duplicates: 0 },
+    kindHint: st.kindHint ?? null,
     items: st.items ?? [],
     edits: st.edits ?? { overrides: {}, selected: {}, perItem: {} },
     importResult: st.importResult ?? undefined,
@@ -1821,15 +2115,285 @@ export async function listRecentLibraryScans(db: pg.Pool) {
   }));
 }
 
-/** Persists manual confirmations, selections, and per-title overrides on a scan session. */
-export async function saveSessionEdits(db: pg.Pool, id: string, patch: Partial<SessionEdits>): Promise<boolean> {
+/** Computes effective items for a session with manual overrides, live duplicates, and ignored paths applied. */
+export function computeEffectiveSessionItems(s: ScanSession, ignoredSet?: Set<string>) {
+  const base = s.items
+    .filter((it): it is ScanItem => Boolean(it) && !(ignoredSet?.has(it.path.replace(/\/+$/, ''))))
+    .map((it) => {
+      const manual = s.edits.overrides[it.id];
+      return manual ? { ...it, match: manual, confidence: 'manual' as MatchConfidence, reason: '' } : it;
+    });
+
+  const byKey = new Map<string, ScanItem[]>();
+  for (const it of base) {
+    if (it.alreadyInLibrary || !it.match?.id) continue;
+    const k = `${it.match.provider}:${it.match.id}`;
+    const list = byKey.get(k) ?? [];
+    list.push(it);
+    byKey.set(k, list);
+  }
+  const bestIdByKey = new Map<string, string>();
+  for (const [k, group] of byKey) {
+    if (group.length > 1) {
+      const sorted = [...group].sort((a, b) => qualityScore(b) - qualityScore(a));
+      bestIdByKey.set(k, sorted[0]!.id);
+    }
+  }
+
+  return base.map((it) => {
+    if (it.alreadyInLibrary || !it.match?.id) return it;
+    const k = `${it.match.provider}:${it.match.id}`;
+    const group = byKey.get(k);
+    if (group && group.length > 1) {
+      return { ...it, duplicateGroupKey: k, recommendedBest: bestIdByKey.get(k) === it.id };
+    }
+    if (it.duplicateOfExistingWorkId) return { ...it, duplicateGroupKey: k, recommendedBest: false };
+    return { ...it, duplicateGroupKey: null, recommendedBest: false };
+  });
+}
+
+function defaultSelectedFor(it: ScanItem): boolean {
+  const skipNonBestDupe = Boolean(it.duplicateGroupKey && !it.duplicateOfExistingWorkId && !it.recommendedBest);
+  return !it.alreadyInLibrary && Boolean(it.match) && (it.confidence === 'exact' || it.confidence === 'high' || it.confidence === 'manual') && !skipNonBestDupe;
+}
+
+export function isItemSelected(s: ScanSession, it: ScanItem): boolean {
+  if (it.alreadyInLibrary || !it.match) return false;
+  if (s.edits.perItem[it.id]?.duplicateMode === 'skip') return false;
+  const explicit = s.edits.selected[it.id];
+  return explicit !== undefined ? explicit : defaultSelectedFor(it);
+}
+
+export type SessionStats = {
+  total: number;
+  ready: number;
+  review: number;
+  unmatched: number;
+  duplicates: number;
+  existing: number;
+  loose: number;
+  totalSize: number;
+  totalFiles: number;
+  matchPct: number;
+  selectedCount: number;
+  selectedFiles: number;
+  selectedBytes: number;
+  selectedLoose: number;
+  confirmCount: number;
+};
+
+/** Server-side paginated, filtered view of a scan session (keeps 25,000+ item libraries instant in the browser). */
+export async function getSessionPage(
+  db: pg.Pool,
+  id: string,
+  opts: { filter?: 'all' | 'ready' | 'review' | 'unmatched' | 'duplicates' | 'existing'; q?: string; offset?: number; limit?: number } = {},
+) {
+  const s = await getLibraryScan(db, id);
+  if (!s) return undefined;
+  const ignoredSet = new Set(await getIgnoredPaths(db));
+  const effective = computeEffectiveSessionItems(s, ignoredSet);
+
+  const stats: SessionStats = {
+    total: effective.length, ready: 0, review: 0, unmatched: 0, duplicates: 0, existing: 0, loose: 0,
+    totalSize: 0, totalFiles: 0, matchPct: 100, selectedCount: 0, selectedFiles: 0, selectedBytes: 0, selectedLoose: 0, confirmCount: 0,
+  };
+  const confirmQueueIds: string[] = [];
+
+  for (const it of effective) {
+    stats.totalSize += it.totalBytes;
+    stats.totalFiles += it.fileCount;
+    if (it.isLooseFile && !it.alreadyInLibrary) stats.loose++;
+    if (!it.alreadyInLibrary && (it.duplicateGroupKey || it.duplicateOfExistingWorkId)) stats.duplicates++;
+    if (it.alreadyInLibrary) {
+      stats.existing++;
+    } else if (it.confidence === 'exact' || it.confidence === 'high' || it.confidence === 'manual') {
+      stats.ready++;
+    } else if (it.confidence === 'review') {
+      stats.review++;
+      stats.confirmCount++;
+      if (confirmQueueIds.length < 200) confirmQueueIds.push(it.id);
+    } else {
+      stats.unmatched++;
+      stats.confirmCount++;
+      if (confirmQueueIds.length < 200) confirmQueueIds.push(it.id);
+    }
+    if (isItemSelected(s, it)) {
+      stats.selectedCount++;
+      stats.selectedFiles += it.fileCount;
+      stats.selectedBytes += it.totalBytes;
+      if (it.isLooseFile) stats.selectedLoose++;
+    }
+  }
+  const newTotal = stats.total - stats.existing;
+  stats.matchPct = newTotal > 0 ? Math.round((stats.ready / newTotal) * 100) : 100;
+
+  const filter = opts.filter ?? 'all';
+  const needle = (opts.q ?? '').trim().toLowerCase();
+  let list = effective.filter((it) => {
+    if (filter === 'ready') return !it.alreadyInLibrary && (it.confidence === 'exact' || it.confidence === 'high' || it.confidence === 'manual');
+    if (filter === 'review') return !it.alreadyInLibrary && it.confidence === 'review';
+    if (filter === 'unmatched') return !it.alreadyInLibrary && it.confidence === 'unmatched';
+    if (filter === 'duplicates') return !it.alreadyInLibrary && Boolean(it.duplicateGroupKey || it.duplicateOfExistingWorkId);
+    if (filter === 'existing') return it.alreadyInLibrary;
+    return true;
+  });
+  if (needle) {
+    list = list.filter((it) =>
+      it.name.toLowerCase().includes(needle)
+      || it.relPath.toLowerCase().includes(needle)
+      || it.parsedTitle.toLowerCase().includes(needle)
+      || (it.match?.title.toLowerCase().includes(needle) ?? false),
+    );
+  }
+
+  const offset = opts.offset ?? 0;
+  const limit = opts.limit ?? 5000;
+  const slice = list.slice(offset, offset + limit).map((it) => ({
+    ...it,
+    selected: isItemSelected(s, it),
+    perItem: s.edits.perItem[it.id] ?? null,
+  }));
+
+  return {
+    ...sessionSummary(s),
+    stats,
+    confirmQueueIds,
+    filteredTotal: list.length,
+    items: slice,
+  };
+}
+
+export type SessionEditDelta = {
+  overrides?: Record<string, MatchCandidate>;
+  removeOverrides?: string[];
+  selected?: Record<string, boolean>;
+  perItem?: Record<string, PerItemOverride>;
+  bulkAction?: 'select-matched' | 'keep-best-duplicates' | 'deselect-all';
+  /** When true, replaces maps wholesale (backwards compatible); default merges deltas. */
+  replace?: boolean;
+};
+
+/** Persists delta edits (confirmations, selections, per-title overrides, or bulk actions) on a scan session. */
+export async function saveSessionEdits(db: pg.Pool, id: string, patch: SessionEditDelta): Promise<boolean> {
   const s = await getLibraryScan(db, id);
   if (!s) return false;
-  if (patch.overrides) s.edits.overrides = patch.overrides;
-  if (patch.selected) s.edits.selected = patch.selected;
-  if (patch.perItem) s.edits.perItem = patch.perItem;
+
+  if (patch.replace) {
+    if (patch.overrides) s.edits.overrides = patch.overrides;
+    if (patch.selected) s.edits.selected = patch.selected;
+    if (patch.perItem) s.edits.perItem = patch.perItem;
+  } else {
+    if (patch.overrides) Object.assign(s.edits.overrides, patch.overrides);
+    for (const k of patch.removeOverrides ?? []) delete s.edits.overrides[k];
+    if (patch.selected) Object.assign(s.edits.selected, patch.selected);
+    if (patch.perItem) {
+      for (const [k, v] of Object.entries(patch.perItem)) {
+        s.edits.perItem[k] = { ...(s.edits.perItem[k] ?? {}), ...v };
+      }
+    }
+  }
+
+  if (patch.bulkAction) {
+    const ignoredSet = new Set(await getIgnoredPaths(db));
+    const effective = computeEffectiveSessionItems(s, ignoredSet);
+    if (patch.bulkAction === 'select-matched') {
+      for (const it of effective) {
+        if (!it.alreadyInLibrary && it.match && ['exact', 'high', 'manual'].includes(it.confidence)) {
+          s.edits.selected[it.id] = true;
+          if (s.edits.perItem[it.id]?.duplicateMode === 'skip') s.edits.perItem[it.id]!.duplicateMode = 'replace';
+        }
+      }
+    } else if (patch.bulkAction === 'deselect-all') {
+      for (const it of effective) s.edits.selected[it.id] = false;
+    } else if (patch.bulkAction === 'keep-best-duplicates') {
+      for (const it of effective) {
+        if (!it.duplicateGroupKey && !it.duplicateOfExistingWorkId) continue;
+        if (it.duplicateOfExistingWorkId) {
+          s.edits.selected[it.id] = false;
+          s.edits.perItem[it.id] = { ...(s.edits.perItem[it.id] ?? {}), duplicateMode: 'skip' };
+        } else if (it.recommendedBest) {
+          s.edits.selected[it.id] = true;
+          s.edits.perItem[it.id] = { ...(s.edits.perItem[it.id] ?? {}), duplicateMode: 'replace' };
+        } else {
+          s.edits.selected[it.id] = false;
+          s.edits.perItem[it.id] = { ...(s.edits.perItem[it.id] ?? {}), duplicateMode: 'skip' };
+        }
+      }
+    }
+  }
+
   await persistSession(db, s);
   return true;
+}
+
+/** Builds ApplyItemInput[] directly on the server from a persisted session's selected items (supports 25k+ libraries). */
+export async function selectedItemsFromSession(db: pg.Pool, id: string): Promise<{ session: ScanSession; items: ApplyItemInput[] } | undefined> {
+  const s = await getLibraryScan(db, id);
+  if (!s) return undefined;
+  const ignoredSet = new Set(await getIgnoredPaths(db));
+  const effective = computeEffectiveSessionItems(s, ignoredSet);
+  const items: ApplyItemInput[] = [];
+  for (const it of effective) {
+    if (!isItemSelected(s, it) || !it.match) continue;
+    const ov = s.edits.perItem[it.id];
+    const ordering = ov?.ordering ?? (it.kind === 'series' && it.episodeAnalysis?.suggestedOrdering === 'absolute' ? 'absolute' : undefined);
+    items.push({
+      path: it.path,
+      isLooseFile: it.isLooseFile,
+      discRip: it.discRip ?? null,
+      ...(it.loosePaths?.length ? { loosePaths: it.loosePaths } : {}),
+      ...(ov?.targetId !== undefined ? { targetId: ov.targetId } : {}),
+      ...(ov?.monitored !== undefined ? { monitored: ov.monitored } : {}),
+      ...(ov?.monitorPreset ? { monitorPreset: ov.monitorPreset } : {}),
+      ...(ordering ? { ordering } : {}),
+      ...(ov?.duplicateMode ? { duplicateMode: ov.duplicateMode } : {}),
+      ...(ov?.tags?.length ? { tags: ov.tags } : {}),
+      match: {
+        provider: it.match.provider,
+        id: it.match.id,
+        title: it.match.title,
+        year: it.match.year,
+        posterPath: it.match.posterPath ?? null,
+        overview: it.match.overview ?? null,
+        aliases: it.match.aliases,
+      },
+    });
+  }
+  return { session: s, items };
+}
+
+/** Returns live background enrichment progress (refresh-metadata, sync-episodes, probe-work) for a completed import. */
+export async function getEnrichmentStatus(db: pg.Pool, sessionId: string) {
+  const s = await getLibraryScan(db, sessionId);
+  if (!s?.importResult?.workIds?.length) {
+    return { total: 0, done: 0, running: 0, queued: 0, failed: 0, pct: 100, breakdown: { metadata: { done: 0, total: 0 }, episodes: { done: 0, total: 0 }, probe: { done: 0, total: 0 } } };
+  }
+  const workIds = s.importResult.workIds;
+  const keys = workIds.flatMap((id) => [`refresh-metadata:${id}`, `sync-episodes:${id}`, `probe-work:${id}`]);
+  const { rows } = await db.query<{ kind: string; status: string; n: number }>(
+    `select kind, status, count(*)::int as n from job where dedupe_key = any ($1::text[]) group by kind, status`,
+    [keys],
+  );
+  let total = 0, done = 0, running = 0, queued = 0, failed = 0;
+  const breakdown = {
+    metadata: { done: 0, total: 0 },
+    episodes: { done: 0, total: 0 },
+    probe: { done: 0, total: 0 },
+  };
+  for (const r of rows) {
+    total += r.n;
+    if (r.status === 'done') done += r.n;
+    else if (r.status === 'running') running += r.n;
+    else if (r.status === 'queued') queued += r.n;
+    else if (r.status === 'failed') failed += r.n;
+    const bucket = r.kind === 'refresh-metadata' ? breakdown.metadata : r.kind === 'sync-episodes' ? breakdown.episodes : r.kind === 'probe-work' ? breakdown.probe : null;
+    if (bucket) {
+      bucket.total += r.n;
+      if (r.status === 'done') bucket.done += r.n;
+    }
+  }
+  const pct = total > 0 ? Math.round(((done + failed) / total) * 100) : 100;
+  return { total, done, running, queued, failed, pct, breakdown };
 }
 
 export async function cancelLibraryScan(db: pg.Pool, id: string): Promise<boolean> {
@@ -1849,7 +2413,7 @@ export async function cancelLibraryScan(db: pg.Pool, id: string): Promise<boolea
 export async function startLibraryScan(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
-  opts: { path: string; kind: ImportKind; fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner },
+  opts: { path: string; kind: ImportKind; fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner; durationRunner?: DurationRunner },
 ): Promise<ScanSession> {
   const cleanPath = opts.path.replace(/\/+$/, '') || '/';
   if (!isAbsolute(cleanPath)) throw Object.assign(new Error('Use a full path starting with /, like /media/movies.'), { statusCode: 400 });
@@ -1882,7 +2446,7 @@ async function runScanSession(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
   session: ScanSession,
-  opts: { fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner },
+  opts: { fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner; durationRunner?: DurationRunner },
 ) {
   let lastEmit = 0;
   const emit = (force = false) => {
@@ -1901,6 +2465,7 @@ async function runScanSession(
     });
     if (session.cancelled) return;
 
+    session.kindHint = (await detectKindHint(session.path, session.kind, discovered)) ?? undefined;
     session.total = discovered.length;
     session.counts.total = discovered.length;
     session.phase = 'matching';
@@ -1938,7 +2503,7 @@ async function runScanSession(
         } else {
           outcome = session.kind === 'music'
             ? await matchMusicItem(item, { fetch: opts.fetch, tagRunner: opts.tagRunner })
-            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, { cache, tvdb: opts.tvdb, tagRunner: opts.tagRunner, primaryFile: item.primaryFile });
+            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, { cache, tvdb: opts.tvdb, tagRunner: opts.tagRunner, durationRunner: opts.durationRunner, primaryFile: item.primaryFile });
           if (outcome.confidence === 'exact') session.counts.exact++;
           else if (outcome.confidence === 'high') session.counts.high++;
           else if (outcome.confidence === 'review') session.counts.review++;
@@ -2160,7 +2725,7 @@ export async function previewLibraryOrganize(
   let conflictCount = 0;
 
   for (const it of input.items) {
-    if (it.duplicateMode === 'skip') continue;
+    if (it.duplicateMode === 'skip' || it.discRip) continue;
     const files = it.isLooseFile
       ? (it.loosePaths?.length ? it.loosePaths : [it.path])
       : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
@@ -2185,12 +2750,29 @@ export async function previewLibraryOrganize(
   return { moves, changedCount, unchangedCount, conflictCount };
 }
 
+/** Moves a file, falling back to verified copy+unlink when source and destination span different filesystems (EXDEV). */
+export async function safeMoveFile(src: string, dst: string): Promise<void> {
+  try {
+    await rename(src, dst);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+    const srcStat = await stat(src);
+    await copyFile(src, dst);
+    const dstStat = await stat(dst);
+    if (dstStat.size !== srcStat.size) {
+      await unlink(dst).catch(() => undefined);
+      throw new Error(`Cross-device copy size mismatch for ${basename(src)}`);
+    }
+    await unlink(src);
+  }
+}
+
 /** Moves a media file plus matching stem sidecars (.srt, .nfo, artwork) safely. Never overwrites existing files. */
-async function moveFileWithSidecars(srcFile: string, dstFile: string): Promise<boolean> {
+async function moveFileWithSidecars(srcFile: string, dstFile: string, cleanupStopAt?: string): Promise<boolean> {
   if (srcFile === dstFile) return false;
   if (await stat(dstFile).catch(() => undefined)) return false;
   await mkdir(dirname(dstFile), { recursive: true });
-  await rename(srcFile, dstFile);
+  await safeMoveFile(srcFile, dstFile);
 
   const srcDir = dirname(srcFile);
   const dstDir = dirname(dstFile);
@@ -2205,11 +2787,21 @@ async function moveFileWithSidecars(srcFile: string, dstFile: string): Promise<b
     const suffix = e.name.slice(srcStem.length); // preserves e.g. ".en.srt"
     const dstSidecar = join(dstDir, `${dstStem}${suffix}`);
     if (!(await stat(dstSidecar).catch(() => undefined))) {
-      await rename(join(srcDir, e.name), dstSidecar).catch(() => undefined);
+      await safeMoveFile(join(srcDir, e.name), dstSidecar).catch(() => undefined);
     }
+  }
+  if (cleanupStopAt && srcDir !== dstDir) {
+    await removeEmptyFolders(srcDir, cleanupStopAt).catch(() => undefined);
   }
   return true;
 }
+
+const normalizeImportTags = (lists: (string[] | undefined)[]): string[] =>
+  [...new Set(
+    lists.flatMap((l) => l ?? [])
+      .map((t) => t.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, ''))
+      .filter(Boolean),
+  )].slice(0, 20);
 
 // ---------- Bulk Apply ----------
 
@@ -2248,6 +2840,8 @@ export async function applyLibraryImport(
   let skipped = 0;
   let totalFiles = 0;
   let moved = 0;
+  let probeQueued = 0;
+  const workIds: string[] = [];
   const undoMoves: { from: string; to: string }[] = [];
   const failed: string[] = [];
   const workKind = input.kind === 'music' ? 'artist' : input.kind;
@@ -2264,6 +2858,7 @@ export async function applyLibraryImport(
     const preset: MonitorPreset | undefined = input.kind === 'series' ? (it.monitorPreset ?? input.monitorPreset) : undefined;
     const monitored = preset ? preset !== 'none' : (it.monitored ?? input.monitored ?? true);
     const targetId = it.targetId !== undefined ? it.targetId : (input.targetId ?? null);
+    const mergedTags = normalizeImportTags([input.tags, it.tags]);
 
     try {
       let workPath: string | null = it.isLooseFile ? null : it.path;
@@ -2273,11 +2868,11 @@ export async function applyLibraryImport(
         ? (it.loosePaths?.length ? it.loosePaths : [it.path])
         : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
 
-      if (input.organizeWithNaming && naming && media) {
+      if (input.organizeWithNaming && naming && media && !it.discRip) {
         for (const src of rawFilePaths) {
           const target = await computeNamingTargetPath(rootPath, input.kind, it.match, src, naming, media.colonReplacement, media.multiEpisodeStyle);
           let finalPath = src;
-          if (await moveFileWithSidecars(src, target.filePath)) {
+          if (await moveFileWithSidecars(src, target.filePath, rootPath)) {
             finalPath = target.filePath;
             workPath = target.dir;
             moved++;
@@ -2298,7 +2893,7 @@ export async function applyLibraryImport(
               const seasonNum = epFacts.season ?? 1;
               dstFile = join(baseDir, `Season ${String(seasonNum).padStart(2, '0')}`, basename(src));
             }
-            if (await moveFileWithSidecars(src, dstFile)) {
+            if (await moveFileWithSidecars(src, dstFile, rootPath)) {
               finalPath = dstFile;
               workPath = baseDir;
               moved++;
@@ -2343,15 +2938,24 @@ export async function applyLibraryImport(
         rootFolderId,
         monitored,
       });
+      workIds.push(workId);
 
       if (targetId && !isExtraVersion) {
         await db.query(`update work set target_id = $2 where id = $1`, [workId, targetId]);
+      }
+      if (mergedTags.length) {
+        await db.query(
+          `update work set tags = (select array_agg(distinct t order by t) from unnest(coalesce(tags, '{}'::text[]) || $2::text[]) as t) where id = $1`,
+          [workId, mergedTags],
+        );
       }
 
       const metaPatch: Record<string, unknown> = {};
       if (it.match.posterPath) metaPatch.poster_path = it.match.posterPath;
       if (it.match.overview) metaPatch.overview = it.match.overview;
       if (preset) metaPatch.importedMonitorPreset = preset;
+      if (input.kind === 'series' && it.ordering) metaPatch.ordering = it.ordering;
+      if (it.discRip) metaPatch.discRip = it.discRip;
       if (isExtraVersion && targetId) {
         // Add targetId to work.metadata.versions array for multi-version tracking.
         await db.query(
@@ -2397,6 +3001,11 @@ export async function applyLibraryImport(
         await mapMusicFiles(db, workId).catch(() => undefined);
       }
 
+      if (input.probeMediaInfo && filesToRecord.length) {
+        await enqueue(db, 'probe-work', { workId }, { dedupeKey: `probe-work:${workId}`, priority: -15 });
+        probeQueued++;
+      }
+
       if (created) imported++;
       else skipped++;
     } catch (err) {
@@ -2416,7 +3025,7 @@ export async function applyLibraryImport(
 
   if (rootFolderId) await resolveAttention(db, `loose-files:${rootFolderId}`);
 
-  const result = { imported, skipped, files: totalFiles, moved, failed, rootFolderId };
+  const result = { imported, skipped, files: totalFiles, moved, failed, rootFolderId, workIds, probeQueued };
   await logActivity(db, {
     kind: 'library-import',
     message: `Imported ${imported} ${input.kind === 'movie' ? 'movie' : input.kind === 'series' ? 'show' : 'artist'}${imported === 1 ? '' : 's'} (${totalFiles} files)${moved ? `, organized ${moved} file${moved === 1 ? '' : 's'}` : ''} from ${rootPath}`,

@@ -191,16 +191,20 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts, filtering NAS/OS system junk). |
-| GET | `/api/library-import/sessions` | Admin. List recent persisted scan sessions in Postgres so large reviews can be resumed across reloads. |
-| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo`, container/audio tags, TVDB fallback, MusicBrainz discography disambiguation, loose movies & grouped TV episodes, duplicate detection). Streams progress via SSE `library-import`. |
-| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|duplicates\|existing&q&offset&limit`: scan progress, counts, duplicate annotations, saved edits, and proposed matches with ranked alternatives. |
-| PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, selected?, perItem? }`: persist manual cover-art confirmations, selections, and per-title overrides on a session. |
+| GET | `/api/library-import/detect` | Admin. `?path`: inspect child folders of a parent mount (e.g. `/media`) and auto-detect Movies, TV shows, and Music library subfolders with item counts. |
+| GET | `/api/library-import/sessions` | Admin. List recent persisted scan sessions in Postgres so large reviews can be resumed across reloads (old sessions pruned automatically). |
+| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo`, container/audio tags, `ffprobe` runtime tie-breaking, TVDB fallback, MusicBrainz discography disambiguation, Blu-ray `BDMV`/DVD `VIDEO_TS` disc rips, loose movies & grouped TV episodes, episode-pattern analysis, wrong media-type hint, and duplicate detection). Streams progress via SSE `library-import`. |
+| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|duplicates\|existing&q&offset&limit`: server-side paginated scan items (with `selected`, `perItem`, `episodeAnalysis`, `discRip`), live `stats`, `confirmQueueIds`, and optional `kindHint`. |
+| PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, removeOverrides?, selected?, perItem?, bulkAction?: select-matched\|keep-best-duplicates\|deselect-all, replace? }`: persist delta edits or bulk selection actions on a session and return refreshed `{ stats, confirmQueueIds }`. |
 | DELETE | `/api/library-import/:id` | Admin. Cancel a running Library Import scan. |
 | GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. |
 | GET, DELETE | `/api/library-import/ignored` | Admin. List or remove (`?path`) persistently ignored folders skipped by Library Import and background scans. |
 | POST | `/api/library-import/ignore` | Admin. `{ path }`: permanently ignore a folder from Library Import and background root scans. |
-| POST | `/api/library-import/organize-preview` | Admin. `{ rootPath, kind, items }`: dry-run Naming Studio rename preview showing before/after paths and collision checks. |
-| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, async?, items }`: bulk-import confirmed titles (supporting TV monitoring presets, multi-version duplicates, loose-file or Naming Studio organization with undoable activity moves). |
+| POST | `/api/library-import/organize-preview` | Admin. `{ rootPath, kind, items, limit? }`: dry-run Naming Studio rename preview showing before/after paths and collision checks (keeps `BDMV`/`VIDEO_TS` disc rips intact). |
+| POST | `/api/library-import/:id/organize-preview` | Admin. `{ limit? }`: server-side Naming Studio rename preview built directly from the session's selected items. |
+| POST | `/api/library-import/:id/apply-session` | Admin. `{ addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, tags?, probeMediaInfo?, async? }`: server-side bulk import from a persisted session's selected items (supports 25k+ libraries, cross-drive `EXDEV`-safe moves + empty-folder cleanup, bulk `tags`, anime/DVD episode `ordering`, and background `probe-work` MediaInfo jobs). |
+| GET | `/api/library-import/:id/enrichment` | Admin. Live background enrichment progress (`{ total, done, running, queued, failed, pct, breakdown: { metadata, episodes, probe } }`) for an imported session. |
+| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, tags?, probeMediaInfo?, async?, items }`: bulk-import an explicit list of confirmed titles (same safety, tags, ordering, and MediaInfo probe options as `apply-session`). |
 
 ### Calendar
 | Method | Path | What it does |
