@@ -447,4 +447,42 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/hooks/:id/test` | Admin. `{ event? }`: execute a hook immediately with a sample event payload and record the result. |
 | GET | `/api/hooks/:id/runs` | Admin. Recent execution logs (`status`, `statusCode`, `durationMs`, `output`) for a hook. |
 
+### TRaSH Guides quality packs & release debugger (`quality-packs.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/quality-packs` | List versioned TRaSH-aligned community quality packs (synced from the MUSE Aggregator with built-in fallback) and any linked local Quality Targets. |
+| POST | `/api/quality-packs/:id/preview` | Admin. Preview field-level diff before creating or updating a Quality Target from a pack. |
+| POST | `/api/quality-packs/:id/apply` | Admin. Create or sync a Quality Target from a TRaSH pack and record its synced version. |
+| POST | `/api/quality-targets/:id/test-release` | Interactive release debugger: parse and score any release title against a Quality Target (with optional upgrade comparison). |
+
+### Queue rescue & manual import studio (`queue-rescue.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/queue/rescue` | Admin. List failed, stuck, or active grabs available for manual rescue. |
+| GET | `/api/queue/rescue/:grabId` | Admin. Inspect a grab's local download folder (`?path=` optional) with guessed file-to-episode/work mappings. |
+| POST | `/api/queue/rescue/:grabId/import` | Admin. Manually import confirmed file-to-unit mappings into the library, mark the grab imported, and resolve attention items. |
+| POST | `/api/queue/rescue/:grabId/retry-next` | Admin. Blocklist the bad release, optionally remove it from the download client, and queue a search for the next best release. |
+
+### Storage intelligence & disk runway (`storage-intel.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/storage/overview` | Admin. Live per-root disk capacity (`statfs`), growth-velocity runway forecast, space hogs, unwatched 4K remuxes, extra versions, and untracked orphan files. |
+| POST | `/api/storage/reclaim/plan` | Admin. Build a safe space reclamation preview across `extra-versions`, `unwatched-4k`, `old-unwatched`, and `orphan-files` while respecting H&R and keep-forever protection. |
+| POST | `/api/storage/reclaim/execute` | Admin. Recycle selected reclaim candidates safely and return reclaimed bytes. |
+
+### Anime & scene numbering / XEM (`xem.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/works/:id/scene-mappings` | List active XEM and custom manual scene-to-TVDB season/episode mapping rules for a series. |
+| POST | `/api/works/:id/scene-mappings/sync` | Admin. Pull XEM scene numbering rules via the Aggregator API (with direct `thexem.info` fallback) and re-map files. |
+| POST, DELETE | `/api/works/:id/scene-mappings`, `/api/works/:id/scene-mappings/:mapId` | Admin. Add or delete custom scene-to-canonical season/episode/absolute mapping rules. |
+
+### Personalized "For You" discovery & Movie Night (`discovery-personal.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/discover/for-you` | Personalized unwatched library picks and "Because you watched" recommendations derived from real play history, respecting viewer rating caps. |
+| GET | `/api/movie-night/participants` | List household users and rating caps for Watch-Together selection. |
+| POST | `/api/movie-night/pick` | Household Movie Night picker: enforces strictest participant rating cap, filters unwatched-by-all, ranks by shared taste, and includes direct Plex/Jellyfin Play URLs. |
+| GET, POST | `/api/movie-night/sessions`, `/api/movie-night/sessions/:id/vote` | Create a shareable household Movie Night ballot and cast live votes to pick tonight's winner. |
+
 Everything outside `/api` serves the web app (`web.ts`).

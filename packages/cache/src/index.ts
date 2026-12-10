@@ -378,6 +378,32 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as { id: string; provider: string; format: 'srt' | 'ass' | 'vtt'; content: string; cached?: boolean };
     },
+    /** Fetches versioned TRaSH-aligned community quality rule packs from the aggregator. */
+    async qualityPacks<T = { version: string; packs: Record<string, unknown>[] }>(): Promise<T | undefined> {
+      const key = '/v1/quality-packs';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
+    /** Fetches cached XEM scene-to-TVDB season/episode range mappings from the aggregator. */
+    async xemMap<T = { tvdbId: number; source: 'xem' | 'builtin' | 'none'; rules: Record<string, unknown>[] }>(tvdbId: number, origin: 'tvdb' | 'scene' | 'anidb' = 'tvdb'): Promise<T | undefined> {
+      const key = '/v1/xem/map';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}?tvdb=${encodeURIComponent(String(tvdbId))}&origin=${encodeURIComponent(origin)}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
     /** Reads protected operational telemetry from GET /v1/admin/stats using the operator's ADMIN_TOKEN. */
     async adminStats<T = Record<string, unknown>>(adminToken: string): Promise<T> {
       const res = await f(`${root}/v1/admin/stats`, { headers: { authorization: `Bearer ${adminToken}` }, signal: timeout() });

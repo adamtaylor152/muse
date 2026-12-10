@@ -8,6 +8,7 @@ import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Identify } from './work.tsx';
 import { img, tmdbImg } from './data.ts';
+import { QueueRescueDrawer } from './power-intelligence-panels.tsx';
 
 
 // ---------- Activity ----------
@@ -281,6 +282,7 @@ export function Queue() {
   const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
   const [clientFilter, setClientFilter] = useState('');
   const [busy, setBusy] = useState(false);
+  const [rescueGrabId, setRescueGrabId] = useState<string | null>(null);
 
   const grabPending = async (p: PendingReleaseRow) => {
     try {
@@ -382,6 +384,13 @@ export function Queue() {
           </div>
         )}
       </div>
+      {admin && rescueGrabId && (
+        <QueueRescueDrawer
+          grabId={rescueGrabId}
+          onClose={() => setRescueGrabId(null)}
+          onDone={() => { reload(); reloadPending(); }}
+        />
+      )}
       {(pending?.length ?? 0) > 0 && (
         <section className="panel" aria-labelledby="pending-heading" style={{ marginBottom: '1rem' }}>
           <div className="toolbar" style={{ marginBottom: '0.5rem' }}>
@@ -447,13 +456,15 @@ export function Queue() {
               {['grabbed', 'downloading'].includes(q.status) && (
                 <div className="row-actions">
                   {(q.state === 'completed' || q.state === 'seeding') && <button className="pill pill-white" onClick={() => api(`/queue/${q.id}/import`, { method: 'POST' }).then(reload, (e: Error) => toast(e.message))}>Import</button>}
+                  {admin && <button className="pill pill-glass" onClick={() => setRescueGrabId(q.id)}>Manual import</button>}
                   <button className="pill pill-glass" onClick={() => remove(q, true)}>Try another release</button>
                   <button className="pill pill-glass" onClick={() => remove(q, false)}>Cancel</button>
                 </div>
               )}
-              {admin && q.status === 'failed' && (
+              {admin && (q.status === 'failed' || q.status === 'importing') && (
                 <div className="row-actions">
-                  <button className="pill pill-white pill-sm" onClick={() => void retryOne(q)}>Retry another release</button>
+                  <button className="pill pill-white pill-sm" onClick={() => setRescueGrabId(q.id)}>Rescue / manual import</button>
+                  {q.status === 'failed' && <button className="pill pill-glass pill-sm" onClick={() => void retryOne(q)}>Retry another release</button>}
                 </div>
               )}
             </li>

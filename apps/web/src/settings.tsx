@@ -12,6 +12,16 @@ import { MODES, type Subscription } from './lists.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
 import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, IndexerHealthPanel, MediaOptimizerPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
+import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
+
+function QualitySection() {
+  return (
+    <>
+      <QualityTargets />
+      <QualityPacksAndDebuggerPanel />
+    </>
+  );
+}
 
 const GROUPS = [
   ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
@@ -58,7 +68,8 @@ const PANELS: Partial<Record<SectionId, string[]>> = {
   people: ['People', 'Invites', 'Request routing rules', 'Household request voting'],
   notifications: ['Notifications', 'Automated stream policies'],
   health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks', 'Live logs'],
-  cleanup: ['Clean-up & Leaving Soon', 'Backup'],
+  cleanup: ['Storage intelligence & disk runway', 'Clean-up & Leaving Soon', 'Backup'],
+  quality: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger'],
   lists: ['Your subscriptions', 'Excluded titles'],
   account: ['Your account', 'Connected services', 'Sign-in & security'],
 };
@@ -158,7 +169,7 @@ export function Settings() {
   };
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
       <div className="page-title-block">
@@ -2145,6 +2156,7 @@ function Cleanup() {
           </div>
         )}
       </Panel>
+      <StorageIntelPanel />
       <Backup />
     </>
   );
