@@ -277,6 +277,7 @@ export function Queue() {
   const admin = canDo(useMe(), 'admin');
   const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
   const { data: pending, reload: reloadPending } = useApi<PendingReleaseRow[]>('/queue/pending', ['queue', 'activity']);
+  const { data: throttle, reload: reloadThrottle } = useApi<{ enabled: boolean; remoteOnly: boolean; limitKbps: number; limited: boolean; activeStreams: number }>('/downloads/throttle', ['queue', 'activity']);
   const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
   const [clientFilter, setClientFilter] = useState('');
   const [busy, setBusy] = useState(false);
@@ -354,10 +355,30 @@ export function Queue() {
           <h1 className="page-title">Downloads</h1>
           <p className="lede">What Muse 360 is downloading right now — with why each release was chosen and one-click recovery.</p>
         </div>
-        {admin && failedCount > 0 && (
+        {admin && (
           <div className="toolbar">
-            <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void retryAllFailed()}>Retry all failed ({failedCount})</button>
-            <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void clearFailed()}>Clear failed</button>
+            {throttle && (
+              <button
+                className={throttle.limited ? 'pill pill-white pill-sm' : 'pill pill-glass pill-sm'}
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const r = await api<{ limited: boolean; limitKbps: number }>('/downloads/throttle', { method: 'POST', json: { limited: !throttle.limited } });
+                    toast(r.limited ? (r.limitKbps > 0 ? `Slowed downloads to ${r.limitKbps} KB/s.` : 'Slowed downloads.') : 'Restored full download speed.');
+                    reloadThrottle();
+                  } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+                }}
+              >
+                {throttle.limited ? `Throttled${throttle.limitKbps ? ` (${throttle.limitKbps} KB/s)` : ''} · Resume full speed` : 'Slow down downloads'}
+              </button>
+            )}
+            {failedCount > 0 && (
+              <>
+                <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void retryAllFailed()}>Retry all failed ({failedCount})</button>
+                <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void clearFailed()}>Clear failed</button>
+              </>
+            )}
           </div>
         )}
       </div>

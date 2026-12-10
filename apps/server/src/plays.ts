@@ -2,7 +2,7 @@
 import { HttpError, plexUser, type Fetch, type PlexServer, type JellyfinServer, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { notifyHook } from './acquire.ts';
+import { notifyHook, removeServerStreamThrottle, syncServerStreamThrottle } from './acquire.ts';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
@@ -223,6 +223,12 @@ export class ServerActivity {
       stopped = true;
     }
     if (stopped) await refreshPlaysSoon(this.db);
+    await syncServerStreamThrottle(
+      this.db,
+      this.row.id,
+      [...this.active.values()].map((l) => ({ state: l.state, local: l.last.player?.local })),
+      this.f,
+    ).catch(() => undefined);
   }
 
   async #isExempt(acct: string, policy: PlaybackPolicy): Promise<boolean> {
@@ -389,7 +395,13 @@ const watchers = new Map<string, ServerActivity>();
 export function startActivity(db: pg.Pool, f?: Fetch) {
   const sync = async () => {
     const { rows } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('plex', 'jellyfin', 'emby')`);
-    for (const [id, w] of watchers) if (!rows.some((r) => r.id === id)) { w.stop(); watchers.delete(id); }
+    for (const [id, w] of watchers) {
+      if (!rows.some((r) => r.id === id)) {
+        w.stop();
+        watchers.delete(id);
+        await removeServerStreamThrottle(db, id, f).catch(() => undefined);
+      }
+    }
     for (const row of rows) {
       const w = watchers.get(row.id);
       if (!w) { const n = new ServerActivity(db, row, f); watchers.set(row.id, n); n.start(); } else w.row = row;

@@ -4,7 +4,7 @@ import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { enqueue, logActivity } from './jobs.ts';
+import { logActivity } from './jobs.ts';
 import { addToLibrary } from './library.ts';
 
 type TmdbCollectionPart = {
@@ -48,7 +48,7 @@ export type FranchiseSummary = {
   parts: FranchisePart[];
 };
 
-async function fetchCollection(db: pg.Pool, tmdb: Tmdb | undefined, collectionId: number): Promise<TmdbCollectionPayload | null> {
+async function fetchCollection(db: pg.Pool, tmdb: Tmdb | undefined, collectionId: number, opts: { fresh?: boolean } = {}): Promise<TmdbCollectionPayload | null> {
   // Check local source_record / api_cache first via cachedJson when tmdb is available.
   if (!tmdb) {
     const { rows: [cached] } = await db.query<{ payload: TmdbCollectionPayload }>(
@@ -57,7 +57,18 @@ async function fetchCollection(db: pg.Pool, tmdb: Tmdb | undefined, collectionId
     ).catch(() => ({ rows: [] as { payload: TmdbCollectionPayload }[] }));
     return cached?.payload ?? null;
   }
-  return cachedJson<TmdbCollectionPayload>(db, `/collection/${collectionId}`, {}, () => tmdb.get(`/collection/${collectionId}`), 'title').catch(() => null);
+  if (opts.fresh) {
+    const live = await tmdb.get<TmdbCollectionPayload>(`/collection/${collectionId}`).catch(() => null);
+    if (live) {
+      await db.query(
+        `insert into api_cache (key, payload, expires_at) values ($1, $2, now() + interval '24 hours')
+         on conflict (key) do update set payload = excluded.payload, expires_at = excluded.expires_at`,
+        [`/collection/${collectionId}`, live],
+      ).catch(() => undefined);
+      return live;
+    }
+  }
+  return cachedJson<TmdbCollectionPayload>(db, `/collection/${collectionId}`, {}, () => tmdb.get(`/collection/${collectionId}`), 'list').catch(() => null);
 }
 
 /** Lists all TMDB movie franchises present in the user's library (or explicitly monitored), enriched with missing parts. */
@@ -218,15 +229,12 @@ export function franchiseRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Poo
       );
       for (const part of remote.parts) {
         if (existing.has(part.id)) continue;
-        const entry = await addToLibrary(db, tmdb, 'movie', part.id).catch(() => null);
+        const entry = await addToLibrary(db, tmdb, 'movie', part.id, {
+          targetId: req.body.targetId ?? null,
+          rootFolderId: req.body.rootFolderId ?? null,
+        }).catch(() => null);
         if (!entry) continue;
-        if (req.body.targetId || req.body.rootFolderId) {
-          await db.query(
-            `update work set target_id = coalesce($2, target_id), root_folder_id = coalesce($3, root_folder_id) where id = $1`,
-            [entry.id, req.body.targetId ?? null, req.body.rootFolderId ?? null],
-          );
-        }
-        await enqueue(db, 'search-work', { workId: entry.id }, { dedupeKey: `search-work:${entry.id}` });
+        existing.add(part.id);
         added++;
       }
       if (added) await logActivity(db, { kind: 'collection', message: `Added ${added} missing movie${added === 1 ? '' : 's'} from ${name}` });
@@ -234,4 +242,40 @@ export function franchiseRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Poo
 
     return { ok: true, collectionId: colId, name, monitored: req.body.monitored, added };
   });
+}
+
+/** Daily background sync: checks every monitored TMDB movie franchise and adds/searches any missing sequels. */
+export async function syncMonitoredFranchises(db: pg.Pool, tmdb?: Tmdb): Promise<{ franchises: number; added: number }> {
+  if (!tmdb) return { franchises: 0, added: 0 };
+  const { rows: monitored } = await db.query<{ tmdb_collection_id: number; name: string; target_id: string | null; root_folder_id: string | null }>(
+    `select tmdb_collection_id, name, target_id, root_folder_id from movie_collection_monitor where monitored = true`,
+  );
+  if (!monitored.length) return { franchises: 0, added: 0 };
+  const existing = new Set(
+    (await db.query<{ value: string }>(
+      `select e.value from external_id e join work w on w.id = e.work_id
+       where e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current' and w.added_at is not null and w.status = 'active'`,
+    )).rows.map((r) => Number(r.value)),
+  );
+  let added = 0;
+  for (const mon of monitored) {
+    const remote = await fetchCollection(db, tmdb, mon.tmdb_collection_id, { fresh: true });
+    if (!remote?.parts?.length) continue;
+    let addedHere = 0;
+    for (const part of remote.parts) {
+      if (existing.has(part.id)) continue;
+      const entry = await addToLibrary(db, tmdb, 'movie', part.id, {
+        targetId: mon.target_id,
+        rootFolderId: mon.root_folder_id,
+      }).catch(() => null);
+      if (!entry) continue;
+      existing.add(part.id);
+      added++;
+      addedHere++;
+    }
+    if (addedHere) {
+      await logActivity(db, { kind: 'collection', message: `Franchise sync added ${addedHere} new movie${addedHere === 1 ? '' : 's'} from ${mon.name}` });
+    }
+  }
+  return { franchises: monitored.length, added };
 }

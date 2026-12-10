@@ -227,8 +227,20 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
     return { queued: 0, expired: 0, recycled: 0 };
   }
 
-  // Drop queued items whose files are already gone.
+  // Drop queued items whose files are already gone or whose tags are now excluded.
   await db.query(`delete from retention_item ri where ri.status = 'queued' and not exists (select 1 from file f where f.work_id = ri.work_id)`);
+  const excludedTags = cfg.excludeTags ?? [];
+  if (excludedTags.length) {
+    const { rows: rescuedByTag } = await db.query<{ work_id: string; title: string }>(
+      `delete from retention_item ri using work w
+       where ri.work_id = w.id and ri.status = 'queued' and w.tags && $1::text[]
+       returning ri.work_id, w.title`,
+      [excludedTags],
+    );
+    for (const r of rescuedByTag) {
+      await logActivity(db, { kind: 'retention-rescued', workId: r.work_id, message: `Rescued ${r.title} from ${cfg.collectionName} (excluded tag)` });
+    }
+  }
 
   // Rescue queued items that received a play after being queued.
   if (cfg.rescueOnPlay) {
@@ -244,7 +256,6 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
   }
 
   // Find candidate titles past keepDaysAfterWatched (excluding kept titles, excluded tags, and titles with an unwatched request by their requester).
-  const excludedTags = cfg.excludeTags ?? [];
   const { rows } = await db.query<{ id: string; title: string; watched: number | null; views: number; added: Date }>(
     `select w.id, w.title,
        greatest((w.metadata->'watch'->>'lastViewedAt')::bigint, extract(epoch from p.last)::bigint) as watched,
@@ -280,11 +291,13 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
     );
   }
 
-  // Handle items whose grace period has elapsed.
+  // Handle items whose grace period has elapsed (double-checking excluded tags).
   const { rows: expired } = await db.query<{ work_id: string; title: string }>(
     `select ri.work_id, w.title from retention_item ri join work w on w.id = ri.work_id
-     where ri.status = 'queued' and ri.expires_at <= to_timestamp($1::double precision / 1000) order by ri.expires_at`,
-    [nowMs],
+     where ri.status = 'queued' and ri.expires_at <= to_timestamp($1::double precision / 1000)
+       and ($2::text[] = '{}' or not (w.tags && $2::text[]))
+     order by ri.expires_at`,
+    [nowMs, excludedTags],
   );
 
   let recycled = 0;
