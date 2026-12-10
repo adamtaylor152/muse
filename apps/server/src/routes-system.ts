@@ -18,6 +18,7 @@ export const SYSTEM_TASKS = [
   { kind: 'media-sync', label: 'Media server sync', description: 'Sync library state and availability with Plex, Jellyfin, and Emby', interval: 'Every 6 hours' },
   { kind: 'fetch-subtitles', label: 'Automatic subtitles', description: 'Download missing SRT subtitles via OpenSubtitles', interval: 'Every 6 hours' },
   { kind: 'sync-smart-collections', label: 'Smart collections', description: 'Refresh rule-based & seasonal collections and home pins', interval: 'Every 6 hours' },
+  { kind: 'sync-franchises', label: 'Movie franchises sync', description: 'Check monitored TMDB movie franchises for newly announced sequels', interval: 'Daily' },
   { kind: 'release-radar', label: 'Release radar', description: 'Check newly dropped digital & physical releases', interval: 'Daily' },
   { kind: 'sync-watchlists', label: 'Watchlist sync', description: 'Sync user Plex and Trakt watchlists', interval: 'Every 30 min' },
   { kind: 'sync-lists', label: 'Subscribed lists', description: 'Refresh Trakt, TMDB, and MUSE chart subscriptions', interval: 'Every 3 hours' },
@@ -399,7 +400,7 @@ export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     ]);
     const c = counts.rows[0]!;
     const steps = [
-      { id: 'folders', title: 'Add a library folder', detail: 'Point Muse 360 to your Movies, TV, or Music folders.', done: c.folders > 0, to: '/settings?s=folders', optional: false },
+      { id: 'folders', title: 'Import or add a library folder', detail: 'Scan existing Movies, TV, or Music folders and match every title automatically.', done: c.folders > 0, to: '/library-import', optional: false },
       { id: 'server', title: 'Connect Plex, Jellyfin, or Emby', detail: 'Sync watch history, live streams, and instant library scans.', done: c.servers > 0, to: '/settings?s=servers', optional: false },
       { id: 'indexer', title: 'Add an indexer or Prowlarr', detail: 'Connect Torznab/Newznab indexers or import all of Prowlarr in one click.', done: c.indexers > 0, to: '/settings?s=indexers', optional: false },
       { id: 'client', title: 'Connect a download client', detail: 'Hook up qBittorrent, SABnzbd, NZBGet, Transmission, Deluge, or rTorrent.', done: c.clients > 0, to: '/settings?s=clients', optional: false },

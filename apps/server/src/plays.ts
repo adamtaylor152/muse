@@ -2,7 +2,7 @@
 import { HttpError, plexUser, type Fetch, type PlexServer, type JellyfinServer, type PlexHistoryEntry, type PlexSession } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { notifyHook } from './acquire.ts';
+import { notifyHook, syncStreamThrottle } from './acquire.ts';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
@@ -223,6 +223,11 @@ export class ServerActivity {
       stopped = true;
     }
     if (stopped) await refreshPlaysSoon(this.db);
+    await syncStreamThrottle(
+      this.db,
+      [...this.active.values()].map((l) => ({ state: l.state, local: l.last.player?.local })),
+      this.f,
+    ).catch(() => undefined);
   }
 
   async #isExempt(acct: string, policy: PlaybackPolicy): Promise<boolean> {

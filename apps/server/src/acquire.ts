@@ -5,7 +5,7 @@ import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type IndexerFlag, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
-import { enqueue, getSetting, logActivity, publish, raise, resolve } from './jobs.ts';
+import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
@@ -1235,6 +1235,75 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
     }
   }
   return bestRejection ?? { matched: true, workId: candidates[0]!.id, workTitle: candidates[0]!.title, decision: 'ignored', verdict: 'Title is not currently looking for releases.', rejections: [] };
+}
+
+export type StreamThrottleState = {
+  limited: boolean;
+  activeStreams: number;
+  limitKbps: number;
+  updatedAt: string;
+  clientsUpdated: number;
+};
+
+/** Applies or releases speed throttling across every enabled download client that supports it. */
+export async function applyDownloadThrottle(
+  db: pg.Pool,
+  limited: boolean,
+  opts: { limitKbps?: number; activeStreams?: number; reason?: string; fetch?: Fetch } = {},
+): Promise<StreamThrottleState> {
+  const cfg = await getConfig(db, 'downloads');
+  const limitKbps = opts.limitKbps ?? cfg.throttleLimitKbps;
+  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by name`);
+  let clientsUpdated = 0;
+  for (const row of rows) {
+    const cli = clientFor(row, opts.fetch);
+    if (!cli.setThrottle) continue;
+    try {
+      await cli.setThrottle(limited, limitKbps);
+      clientsUpdated++;
+    } catch {
+      // One unreachable client shouldn't stop throttling the others.
+    }
+  }
+  const state: StreamThrottleState = {
+    limited,
+    activeStreams: opts.activeStreams ?? 0,
+    limitKbps,
+    updatedAt: new Date().toISOString(),
+    clientsUpdated,
+  };
+  await setSetting(db, 'downloads.throttleState', state);
+  publish('queue', { throttle: state });
+  if (clientsUpdated > 0) {
+    await logActivity(db, {
+      kind: 'throttle',
+      message: limited
+        ? `Slowed downloads${limitKbps > 0 ? ` to ${limitKbps} KB/s` : ' (alt-speed)'}${opts.reason ? ` — ${opts.reason}` : ''}`
+        : `Restored full download speed${opts.reason ? ` — ${opts.reason}` : ''}`,
+      data: state,
+    });
+  }
+  return state;
+}
+
+/**
+ * Streaming-aware QoS: engages download throttling while media playback is active and restores full speed
+ * once playback finishes. Only calls download clients when the desired throttle state transitions.
+ */
+export async function syncStreamThrottle(
+  db: pg.Pool,
+  sessions: { state?: string; local?: boolean }[],
+  f?: Fetch,
+): Promise<StreamThrottleState | null> {
+  const cfg = await getConfig(db, 'downloads');
+  const prev = await getSetting<StreamThrottleState>(db, 'downloads.throttleState');
+  const matching = sessions.filter((s) => s.state !== 'paused' && (!cfg.throttleRemoteOnly || s.local === false));
+  const wantLimited = cfg.throttleWhileStreaming && matching.length > 0;
+  if (Boolean(prev?.limited) === wantLimited) return prev ?? null;
+  const reason = wantLimited
+    ? `${matching.length} active ${cfg.throttleRemoteOnly ? 'remote ' : ''}stream${matching.length === 1 ? '' : 's'}`
+    : 'no active streams';
+  return applyDownloadThrottle(db, wantLimited, { limitKbps: cfg.throttleLimitKbps, activeStreams: matching.length, reason, fetch: f });
 }
 
 export { evaluate };

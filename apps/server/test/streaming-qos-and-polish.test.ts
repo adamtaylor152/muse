@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type pg from 'pg';
+import type { Tmdb } from '@muse/metadata';
+import { buildApp } from '../src/app.ts';
+import { syncStreamThrottle } from '../src/acquire.ts';
+import { syncMonitoredFranchises } from '../src/franchises.ts';
+import { setSetting } from '../src/jobs.ts';
+import { skip, testDb } from './db.ts';
+
+async function withDb(name: string, fn: (db: pg.Pool) => Promise<void>) {
+  const ctx = await testDb(name);
+  try {
+    await fn(ctx.db);
+  } finally {
+    await ctx.drop();
+  }
+}
+
+test('Streaming-aware Download Throttling: toggles qBittorrent/SABnzbd on remote streams and restores on stop', { skip }, () =>
+  withDb('stream_qos', async (db) => {
+    await db.query(
+      `insert into download_client (name, implementation, settings, enabled) values
+         ('Qbit', 'qbittorrent', '{"url":"http://qbit.local"}'::jsonb, true),
+         ('SAB', 'sabnzbd', '{"url":"http://sab.local","apiKey":"k"}'::jsonb, true)`,
+    );
+
+    const calls: string[] = [];
+    let qbitAltMode = 0;
+    const mockFetch = (async (url: string | URL) => {
+      const s = String(url);
+      calls.push(s);
+      if (s.includes('/auth/login')) return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=1' } });
+      if (s.includes('transfer/speedLimitsMode')) return new Response(String(qbitAltMode), { status: 200 });
+      if (s.includes('transfer/toggleSpeedLimitsMode')) { qbitAltMode = qbitAltMode ? 0 : 1; return new Response('Ok.', { status: 200 }); }
+      if (s.includes('sab.local')) return Response.json({ status: true });
+      return new Response('Ok.', { status: 200 });
+    }) as typeof fetch;
+
+    const app = buildApp({ db, fetch: mockFetch });
+    await app.inject({
+      method: 'PUT',
+      url: '/api/settings/config/downloads',
+      payload: { throttleWhileStreaming: true, throttleRemoteOnly: true, throttleLimitKbps: 0 },
+    });
+
+    // Local LAN stream should NOT throttle when throttleRemoteOnly = true
+    await syncStreamThrottle(db, [{ state: 'playing', local: true }], mockFetch);
+    assert.equal(qbitAltMode, 0);
+
+    // Remote WAN stream triggers throttling on both clients!
+    const s1 = await syncStreamThrottle(db, [{ state: 'playing', local: false }], mockFetch);
+    assert.equal(s1?.limited, true);
+    assert.equal(s1?.clientsUpdated, 2);
+    assert.equal(qbitAltMode, 1);
+    assert.ok(calls.some((c) => c.includes('sab.local') && c.includes('speedlimit') && c.includes('value=25')));
+
+    // No active streams restores full speed!
+    const s2 = await syncStreamThrottle(db, [], mockFetch);
+    assert.equal(s2?.limited, false);
+    assert.equal(qbitAltMode, 0);
+    assert.ok(calls.some((c) => c.includes('sab.local') && c.includes('speedlimit') && c.includes('value=100')));
+
+    // GET / POST /api/downloads/throttle manual override works
+    const manual = await app.inject({ method: 'POST', url: '/api/downloads/throttle', payload: { limited: true } });
+    assert.equal(manual.statusCode, 200);
+    assert.equal(manual.json().limited, true);
+    assert.equal(qbitAltMode, 1);
+
+    const status = await app.inject({ method: 'GET', url: '/api/downloads/throttle' });
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.json().limited, true);
+    assert.equal(status.json().enabled, true);
+    await app.close();
+  }));
+
+test('Interactive Subtitle Manager per work: list embedded/sidecars, search, download, and safe delete', { skip }, () =>
+  withDb('interactive_subs', async (db) => {
+    const dir = await mkdtemp(join(tmpdir(), 'muse-subs-'));
+    try {
+      const movieDir = join(dir, 'Dune (2021)');
+      await mkdir(movieDir, { recursive: true });
+      const videoPath = join(movieDir, 'Dune (2021) [2160p].mkv');
+      await writeFile(videoPath, 'fake video');
+      const existingSrt = join(movieDir, 'Dune (2021) [2160p].es.srt');
+      await writeFile(existingSrt, '1\n00:00:01,000 --> 00:00:02,000\nHola\n');
+
+      const { rows: [work] } = await db.query<{ id: string }>(
+        `insert into work (kind, title, year, monitored, added_at) values ('movie', 'Dune', 2021, true, now()) returning id`,
+      );
+      await db.query(
+        `insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', 'movie', '438631', $1, 'current')`,
+        [work!.id],
+      );
+      const { rows: [fileRow] } = await db.query<{ id: string }>(
+        `insert into file (work_id, path, size, facts)
+         values ($1, $2, 5000, '{"resolution":"2160p","mediaInfo":{"subtitleLanguages":["eng"],"embeddedSubCodecs":["hdmv_pgs_subtitle"],"hasImageSubtitles":true}}'::jsonb)
+         returning id`,
+        [work!.id, videoPath],
+      );
+      await setSetting(db, 'metadataKeys', { opensubtitles: 'test-os-key' });
+
+      const mockFetch = (async (url: string | URL) => {
+        const s = String(url);
+        if (s.includes('/subtitles?')) {
+          return Response.json({
+            data: [
+              {
+                attributes: {
+                  release: 'Dune.2021.2160p.WEB-DL-FLUX',
+                  language: 'en',
+                  hearing_impaired: false,
+                  download_count: 9001,
+                  ratings: 9.5,
+                  from_trusted: true,
+                  files: [{ file_id: 777 }],
+                },
+              },
+            ],
+          });
+        }
+        if (s.includes('/download')) {
+          return Response.json({ link: 'https://dl.opensubtitles.test/dune-en.srt' });
+        }
+        if (s.includes('dune-en.srt')) {
+          return new Response('1\n00:00:01,000 --> 00:00:03,000\nDreams are messages from the deep.\n', { status: 200 });
+        }
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+
+      const app = buildApp({ db, fetch: mockFetch });
+
+      // 1. List embedded + sidecar subtitles
+      const listRes = await app.inject({ method: 'GET', url: `/api/works/${work!.id}/subtitles` });
+      assert.equal(listRes.statusCode, 200);
+      const list = listRes.json();
+      assert.equal(list.configured, true);
+      assert.equal(list.files.length, 1);
+      assert.equal(list.files[0].hasImageSubtitles, true);
+      assert.equal(list.files[0].sidecars.length, 1);
+      assert.equal(list.files[0].sidecars[0].language, 'es');
+
+      // 2. Search OpenSubtitles interactively
+      const searchRes = await app.inject({ method: 'GET', url: `/api/works/${work!.id}/subtitles/search?language=en` });
+      assert.equal(searchRes.statusCode, 200);
+      assert.equal(searchRes.json().results.length, 1);
+      assert.equal(searchRes.json().results[0].fileId, 777);
+
+      // 3. Download chosen SRT next to video file
+      const dlRes = await app.inject({
+        method: 'POST',
+        url: `/api/works/${work!.id}/subtitles/download`,
+        payload: { targetFileId: fileRow!.id, fileId: 777, language: 'en' },
+      });
+      assert.equal(dlRes.statusCode, 200);
+      const enPath = join(movieDir, 'Dune (2021) [2160p].en.srt');
+      assert.match(await readFile(enPath, 'utf8'), /Dreams are messages/);
+
+      // 4. Delete guard rejects files outside work's folder; valid delete removes sidecar
+      const badDel = await app.inject({ method: 'DELETE', url: `/api/works/${work!.id}/subtitles`, payload: { path: join(dir, 'outside.srt') } });
+      assert.equal(badDel.statusCode, 400);
+
+      const okDel = await app.inject({ method: 'DELETE', url: `/api/works/${work!.id}/subtitles`, payload: { path: existingSrt } });
+      assert.equal(okDel.statusCode, 204);
+      assert.equal(await stat(existingSrt).then(() => true, () => false), false);
+      await app.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }));
+
+test('Automatic Franchise Sequel Sync (syncMonitoredFranchises)', { skip }, () =>
+  withDb('franchise_sync', async (db) => {
+    const mockTmdb = {
+      async movie(id: number) {
+        return { id, title: id === 202 ? 'Sequel Two' : 'Movie One', release_date: '2026-05-01' };
+      },
+      async get(path: string) {
+        if (path === '/collection/9001') {
+          return {
+            id: 9001,
+            name: 'Test Trilogy',
+            parts: [
+              { id: 201, title: 'Movie One', release_date: '2023-05-01' },
+              { id: 202, title: 'Sequel Two', release_date: '2026-05-01' },
+            ],
+          };
+        }
+        return {};
+      },
+    } as unknown as Tmdb;
+
+    const { rows: [m1] } = await db.query<{ id: string }>(
+      `insert into work (kind, title, year, monitored, added_at) values ('movie', 'Movie One', 2023, true, now()) returning id`,
+    );
+    await db.query(
+      `insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', 'movie', '201', $1, 'current')`,
+      [m1!.id],
+    );
+    await db.query(
+      `insert into movie_collection_monitor (tmdb_collection_id, name, monitored) values (9001, 'Test Trilogy', true)`,
+    );
+
+    const res = await syncMonitoredFranchises(db, mockTmdb);
+    assert.equal(res.franchises, 1);
+    assert.equal(res.added, 1);
+
+    // Second run is idempotent (already in library)
+    const res2 = await syncMonitoredFranchises(db, mockTmdb);
+    assert.equal(res2.added, 0);
+  }));
