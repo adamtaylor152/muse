@@ -684,6 +684,13 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
   }, async (req) => {
     const next = { ...(await getRetentionConfig(db)), ...req.body };
     await setSetting(db, 'retention', next);
+    if (next.excludeTags?.length) {
+      const removed = await db.query(
+        `delete from retention_item ri using work w where ri.work_id = w.id and ri.status = 'queued' and w.tags && $1::text[]`,
+        [next.excludeTags],
+      );
+      if (removed.rowCount) await syncLeavingSoonCollections(db, f).catch(() => undefined);
+    }
     return next;
   });
   app.get('/api/retention/queue', async () => {

@@ -1,13 +1,15 @@
 // Automated background & on-demand SRT subtitle fetching via OpenSubtitles (Bazarr replacement).
-import { access, writeFile } from 'node:fs/promises';
-import { dirname, extname } from 'node:path';
+import { access, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
+import { entryById } from './library.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
+import { allowedRatings } from './routes-people.ts';
 
 const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
 
@@ -294,5 +296,118 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
       return reply.code(400).send({ error: 'Set OPENSUBTITLES_API_KEY (or add it in Settings → Metadata keys) first.' });
     }
     return fetchMissingSubtitles(db, f, { workId: req.body?.workId, limit: req.body?.limit, force: true });
+  });
+
+  // ---------- Interactive Subtitle Manager per Work (Bazarr UI parity) ----------
+  const SUB_EXT = /\.(srt|ass|ssa|vtt|sub)$/i;
+  const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+
+  app.get<{ Params: { id: string } }>('/api/works/:id/subtitles', { schema: { params: uuidParam } }, async (req, reply) => {
+    const visible = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+    if (!visible) return reply.code(404).send({ error: 'Title not found' });
+    const [policy, key, { rows: files }] = await Promise.all([
+      getSubtitlePolicy(db),
+      openSubtitlesKey(db),
+      db.query<{
+        id: string; path: string; facts: { mediaInfo?: { subtitleLanguages?: string[]; embeddedSubCodecs?: string[]; hasImageSubtitles?: boolean; hasTextSubtitles?: boolean } };
+        season: number | null; episode: number | null;
+      }>(
+        `select f.id, f.path, f.facts,
+                (u.numbering->'aired'->>'season')::int as season,
+                (u.numbering->'aired'->>'episode')::int as episode
+         from file f left join unit u on u.id = f.unit_ids[1]
+         where f.work_id = $1 order by f.path`,
+        [req.params.id],
+      ),
+    ]);
+
+    const dirCache = new Map<string, Promise<string[]>>();
+    const readDirOnce = (dir: string) => {
+      let p = dirCache.get(dir);
+      if (!p) { p = readdir(dir).catch(() => []); dirCache.set(dir, p); }
+      return p;
+    };
+
+    const items = await Promise.all(files.map(async (file) => {
+      const dir = dirname(file.path);
+      const stem = basename(file.path, extname(file.path));
+      const entries = await readDirOnce(dir);
+      const sidecars: { path: string; name: string; language: string; format: string; size: number }[] = [];
+      for (const name of entries) {
+        if (!SUB_EXT.test(name) || !name.startsWith(`${stem}.`)) continue;
+        const full = join(dir, name);
+        const s = await stat(full).catch(() => null);
+        if (!s?.isFile()) continue;
+        const rest = name.slice(stem.length).replace(/\.[^.]+$/, '');
+        const langMatch = rest.match(/\.([a-z]{2,3})(?:\.|$)/i);
+        sidecars.push({
+          path: full,
+          name,
+          language: (langMatch?.[1] ?? 'und').toLowerCase(),
+          format: extname(name).slice(1).toLowerCase(),
+          size: s.size,
+        });
+      }
+      const mi = file.facts?.mediaInfo;
+      return {
+        fileId: file.id,
+        path: file.path,
+        name: basename(file.path),
+        season: file.season,
+        episode: file.episode,
+        embeddedLanguages: mi?.subtitleLanguages ?? [],
+        embeddedCodecs: mi?.embeddedSubCodecs ?? [],
+        hasImageSubtitles: Boolean(mi?.hasImageSubtitles),
+        hasTextSubtitles: Boolean(mi?.hasTextSubtitles),
+        sidecars,
+      };
+    }));
+
+    return { configured: Boolean(key), languages: policy.languages, files: items };
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { language?: string; season?: string; episode?: string } }>('/api/works/:id/subtitles/search', {
+    schema: {
+      params: uuidParam,
+      querystring: {
+        type: 'object',
+        properties: {
+          language: { type: 'string', pattern: '^[a-z]{2,3}$' },
+          season: { type: 'string', pattern: '^\\d+$' },
+          episode: { type: 'string', pattern: '^\\d+$' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search subtitles' });
+    const lang = req.query.language ?? 'en';
+    const opts = req.query.season && req.query.episode ? { season: Number(req.query.season), episode: Number(req.query.episode) } : {};
+    const res = await searchOpenSubtitles(db, req.params.id, lang, f, opts);
+    if (!res.ok) return reply.code(res.status).send({ error: res.error });
+    return { language: lang, results: res.results };
+  });
+
+  app.delete<{ Params: { id: string }; Body: { path: string } }>('/api/works/:id/subtitles', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['path'],
+        additionalProperties: false,
+        properties: { path: { type: 'string', minLength: 1, maxLength: 2000 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can remove subtitles' });
+    const target = resolve(req.body.path);
+    if (!SUB_EXT.test(target)) return reply.code(400).send({ error: 'Only subtitle sidecar files (.srt, .ass, .vtt, .sub) can be deleted here' });
+    const { rows: files } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [req.params.id]);
+    const allowedDirs = new Set(files.map((x) => resolve(dirname(x.path))));
+    if (!allowedDirs.has(resolve(dirname(target)))) {
+      return reply.code(400).send({ error: 'Subtitle file does not belong to this title’s folder' });
+    }
+    await unlink(target).catch(() => { throw Object.assign(new Error('Subtitle file not found'), { statusCode: 404 }); });
+    await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Removed subtitle ${basename(target)}` });
+    return reply.code(204).send();
   });
 }

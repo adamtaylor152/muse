@@ -18,6 +18,7 @@ export const SYSTEM_TASKS = [
   { kind: 'media-sync', label: 'Media server sync', description: 'Sync library state and availability with Plex, Jellyfin, and Emby', interval: 'Every 6 hours' },
   { kind: 'fetch-subtitles', label: 'Automatic subtitles', description: 'Download missing SRT subtitles via OpenSubtitles', interval: 'Every 6 hours' },
   { kind: 'sync-smart-collections', label: 'Smart collections', description: 'Refresh rule-based & seasonal collections and home pins', interval: 'Every 6 hours' },
+  { kind: 'sync-franchises', label: 'Movie franchises sync', description: 'Check monitored TMDB movie franchises for newly announced sequels', interval: 'Daily' },
   { kind: 'release-radar', label: 'Release radar', description: 'Check newly dropped digital & physical releases', interval: 'Daily' },
   { kind: 'sync-watchlists', label: 'Watchlist sync', description: 'Sync user Plex and Trakt watchlists', interval: 'Every 30 min' },
   { kind: 'sync-lists', label: 'Subscribed lists', description: 'Refresh Trakt, TMDB, and MUSE chart subscriptions', interval: 'Every 3 hours' },

@@ -1,4 +1,4 @@
-import { Link, useParams, useSearch } from '@tanstack/react-router';
+import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
@@ -291,8 +291,28 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const admin = canDo(me, 'admin');
   const c = useCatalog();
   const lib = useLibrary();
-  const { genre } = useSearch({ strict: false }) as { genre?: unknown };
-  const [f, setF] = useState<Filters>(() => (genre ? { ...NO_FILTERS, genre: String(genre) } : NO_FILTERS));
+  const navigate = useNavigate();
+  const { genre, tag } = useSearch({ strict: false }) as { genre?: unknown; tag?: unknown };
+  const routeTag = tag ? String(tag) : undefined;
+  const routeGenre = genre ? String(genre) : undefined;
+  const [f, setF] = useState<Filters>(() => ({
+    ...NO_FILTERS,
+    ...(routeGenre ? { genre: routeGenre } : {}),
+    ...(routeTag ? { tag: routeTag } : {}),
+  }));
+  useEffect(() => {
+    setF((prev) => (prev.tag === routeTag && prev.genre === routeGenre ? prev : { ...prev, tag: routeTag, genre: routeGenre }));
+  }, [routeTag, routeGenre]);
+  const setTagFilter = (nextTag?: string) => {
+    setF((prev) => ({ ...prev, tag: nextTag }));
+    void navigate({ search: (prev: Record<string, unknown>) => { const { tag: _old, ...rest } = prev; return nextTag ? { ...rest, tag: nextTag } : rest; }, replace: true } as never);
+  };
+  const clearFilters = () => {
+    setF(NO_FILTERS);
+    if (routeTag || routeGenre) {
+      void navigate({ search: {} as never, replace: true } as never);
+    }
+  };
   const { data: views, setData: setViews } = useApi<SavedView[]>('/me/views');
   const [view, setView] = useState<'posters' | 'list'>(() => (localStorage.getItem('muse.view') as 'list') ?? 'posters');
   const [selecting, setSelecting] = useState(false);
@@ -397,7 +417,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
           </select>
         )}
         {tags.length > 0 && (
-          <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setF({ ...f, tag: e.target.value || undefined })}>
+          <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setTagFilter(e.target.value || undefined)}>
             <option value="">Any tag</option>{tags.map((t) => <option key={t} value={t}>#{t}</option>)}
           </select>
         )}
@@ -410,7 +430,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
           <option value="added">Recently added</option><option value="title">Title</option><option value="year">Newest first</option>
           {!offline && <option value="size">Largest first</option>}
         </select>
-        {filtered && <button className="link-btn" onClick={() => setF(NO_FILTERS)}>Clear</button>}
+        {filtered && <button className="link-btn" onClick={clearFilters}>Clear</button>}
         {filtered && !offline && <button className="link-btn" onClick={saveView}>Save this view</button>}
         {!offline && total > 0 && <span className="muted filter-count">{total} {total === 1 ? 'title' : 'titles'}</span>}
         {!offline && admin && count > 0 && (

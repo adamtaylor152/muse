@@ -116,6 +116,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/works/:id/monitor-preset` | Admin. `{ preset: all \| future \| missing \| first-season \| latest-season \| none }`: apply a Sonarr-style monitoring preset across a series' seasons and episodes. |
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
 | POST | `/api/works/:id/probe` | Admin. Run `ffprobe` across all files for a work and persist real codec, HDR, audio, bitrate, and subtitle MediaInfo into `file.facts`. |
+| GET, DELETE | `/api/works/:id/subtitles` | List embedded & sidecar subtitle tracks per video file; DELETE (admin) `{ path }` removes a sidecar subtitle inside the work's folder. |
+| GET | `/api/works/:id/subtitles/search` | Admin. `?language&season&episode`: search OpenSubtitles candidates for interactive download. |
+| POST | `/api/works/:id/subtitles/download` | Admin. `{ targetFileId, fileId, language? }`: download a chosen OpenSubtitles `.srt` next to a video file. |
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
 | POST | `/api/works/:id/match` | `{ type, tmdbId }` (movie/tv) or `{ type, mbid }` (artist/album): identify a title MUSE couldn't match. |
 | PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
@@ -200,6 +203,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/queue/pending` | Releases currently held by a Quality Target's release delay ("waiting for a better release"). |
 | POST | `/api/queue/pending/:id/grab` | Admin. Bypass the release delay and grab a pending release immediately. |
 | DELETE | `/api/queue/pending/:id` | Admin. Cancel a pending delayed release. |
+| GET, POST | `/api/downloads/throttle` | Streaming-aware QoS status; POST (admin) `{ limited, limitKbps? }` manually engages or releases download throttling across enabled clients. |
 | GET | `/api/naming/presets` | Built-in naming format presets (`standard`, `plex`, `jellyfin`, `mediainfo`) and supported filename/folder tokens. |
 | POST | `/api/naming/preview` | `{ naming, colonReplacement? }`: render live Movie, TV, and Music sample paths for a naming format. |
 | GET, POST | `/api/rename/library` | Admin. Dry-run preview (`?limit`) or apply bulk renames (`{ workIds? }`) across the library to match the configured naming format. |

@@ -218,8 +218,20 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     return entryById(db, req.params.id);
   });
 
-  app.get('/api/tags', async () => (await db.query<{ tag: string; count: number }>(
-    `select tag, count(*)::int as count from (select unnest(tags) as tag from work where added_at is not null and status = 'active') t group by tag order by count desc, tag asc`,
+  app.get('/api/tags', async () => (await db.query<{ tag: string; count: number; primaryType: 'movie' | 'tv' | 'music' }>(
+    `with tagged as (
+       select unnest(tags) as tag,
+              case when kind = 'movie' then 'movie' when kind = 'series' then 'tv' else 'music' end as media_type
+       from work where added_at is not null and status = 'active'
+     ),
+     per_type as (
+       select tag, media_type, count(*)::int as n,
+              row_number() over (partition by tag order by count(*) desc, media_type asc) as rn
+       from tagged group by tag, media_type
+     )
+     select t.tag, count(*)::int as count, p.media_type as "primaryType"
+     from tagged t join per_type p on p.tag = t.tag and p.rn = 1
+     group by t.tag, p.media_type order by count desc, t.tag asc`,
   )).rows);
 
   /** Monitoring a season monitors its episodes too. */
