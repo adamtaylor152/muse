@@ -15,6 +15,8 @@
 
 <p>
   <a href="https://muse360.tv"><img src="https://img.shields.io/badge/Website-muse360.tv-64d2ff?style=flat-square&labelColor=0b0b12" alt="Website" /></a>
+  <a href="https://github.com/adamtaylor152/muse/releases/latest"><img src="https://img.shields.io/github/v/release/adamtaylor152/muse?style=flat-square&labelColor=0b0b12&color=30d158" alt="Latest Release" /></a>
+  <a href="https://github.com/adamtaylor152/muse/pkgs/container/muse"><img src="https://img.shields.io/badge/GHCR-ghcr.io%2Fadamtaylor152%2Fmuse-64d2ff?style=flat-square&labelColor=0b0b12&logo=docker&logoColor=white" alt="Docker Image" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22.18-7d7aff?style=flat-square&labelColor=0b0b12" alt="Node.js >= 22.18" />
   <img src="https://img.shields.io/badge/React-19-64d2ff?style=flat-square&labelColor=0b0b12" alt="React 19" />
   <img src="https://img.shields.io/badge/PostgreSQL-17-bf5af2?style=flat-square&labelColor=0b0b12" alt="PostgreSQL 17" />
@@ -204,10 +206,11 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
    ```
    Edit `.env` to set your timezone (`TZ`), database password, and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
 
-2. **Start PostgreSQL 17 and Muse 360:**
+2. **Start PostgreSQL 17 and Muse 360 (prebuilt multi-arch `amd64`/`arm64` image from GHCR):**
    ```bash
-   docker compose --profile app up -d --build
+   docker compose --profile app up -d
    ```
+   Pulls `ghcr.io/adamtaylor152/muse:latest` automatically. Set `MUSE_IMAGE_TAG=0.1.254` to pin a specific release, or append `--build` to build locally from source.
 
 3. **Open Muse 360:**
    Visit **`http://localhost:4000`** (migrations run automatically).
