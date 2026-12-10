@@ -163,8 +163,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/music/artists/:id/refresh` | Admin. Refresh an artist's MusicBrainz metadata, bio, genres, portrait, and discography. |
 | POST | `/api/music/artists/:id/search-missing` | Admin. Queue searches for all monitored albums of an artist missing files. |
 | GET | `/api/music/albums/:id/editions` | An album's editions (releases), including per-pressing Cover Art Archive URLs (`coverUrl`, `fallbackCoverUrl`, `currentCover`). |
-| PUT | `/api/music/albums/:id/edition` | `{ mbid \| null, coverUrl? }`: follow this edition's track list (optionally switching cover art), or let MUSE choose. |
-| PUT | `/api/music/albums/:id/cover` | Admin. `{ coverUrl \| null }`: switch an album's Cover Art Archive sleeve (or reset to default) and rewrite local `cover.jpg` on disk. |
+| PUT | `/api/music/albums/:id/edition` | `{ mbid \| null, coverUrl? }`: follow this edition's track list (optionally switching cover art after validating the Cover Art Archive image), or let MUSE choose. Returns `204` when `coverUrl` is omitted, or `200` `{ coverUrl, customCover, writtenToDisk }` when `coverUrl` is provided (best-effort local `cover.jpg` rewrite). |
+| PUT | `/api/music/albums/:id/cover` | Admin. `{ coverUrl \| null }`: switch an album's Cover Art Archive sleeve (validating image availability first) or reset to default (`null`). Returns `200` `{ coverUrl, customCover, writtenToDisk }`; rewriting local `cover.jpg` is best-effort (`writtenToDisk` reports whether `cover.jpg` changed, and the route still returns `200` after updating metadata if the album has no local folder or the disk write fails). |
 | GET | `/api/music/lists` | Featured music charts (ListenBrainz weekly/monthly/all-time & fresh releases) and curated MusicBrainz Series. |
 | GET | `/api/music/lists/search` | `?q`: search built-in music charts and MusicBrainz Series. |
 | GET | `/api/music/lists/resolve` | `?url`: resolve a MusicBrainz Series/Collection or ListenBrainz Playlist link to a music list ID. |

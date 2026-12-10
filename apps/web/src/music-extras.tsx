@@ -34,6 +34,7 @@ type PlayerState = {
   url?: string;
   loading: boolean;
   playing: boolean;
+  error?: string | null;
   progress: number;
   currentTimeSec: number;
   durationSec: number;
@@ -106,8 +107,23 @@ function ensureAudioEl(): HTMLAudioElement {
     if (!previewState || !audioEl?.getAttribute('src')) return;
     previewSeq += 1;
     const wasFull = previewState.isFullTrack;
-    setPreview(null);
-    toast(wasFull ? 'Couldn’t stream this audio file.' : 'Couldn’t play audio preview.');
+    const errMsg = wasFull ? 'Couldn’t stream this audio file.' : 'Couldn’t play audio preview.';
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+    if (previewState.queue.length > 1) {
+      setPreview({
+        ...previewState,
+        url: undefined,
+        loading: false,
+        playing: false,
+        error: errMsg,
+        progress: 0,
+        currentTimeSec: 0,
+      });
+    } else {
+      setPreview(null);
+    }
+    toast(errMsg);
   });
   return audioEl;
 }
@@ -124,6 +140,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
     isFullTrack,
     loading: true,
     playing: false,
+    error: null,
     progress: 0,
     currentTimeSec: 0,
     durationSec: estDur,
@@ -131,6 +148,32 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
     queueIndex: index,
     lyricsOpen: keepLyricsOpen,
   });
+
+  const handleFailure = (msg: string) => {
+    if (audioEl) {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+    }
+    if (queue.length > 1) {
+      setPreview({
+        ...track,
+        isFullTrack,
+        url: undefined,
+        loading: false,
+        playing: false,
+        error: msg,
+        progress: 0,
+        currentTimeSec: 0,
+        durationSec: estDur,
+        queue,
+        queueIndex: index,
+        lyricsOpen: previewState?.lyricsOpen ?? keepLyricsOpen,
+      });
+    } else {
+      setPreview(null);
+    }
+    toast(msg);
+  };
 
   try {
     let streamUrl: string | null = null;
@@ -142,8 +185,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
       streamUrl = res.previewUrl ?? null;
     }
     if (!streamUrl) {
-      setPreview(null);
-      toast(`No 30-second preview available for “${track.title}”.`);
+      handleFailure(`No 30-second preview available for “${track.title}”.`);
       return;
     }
     const el = ensureAudioEl();
@@ -159,17 +201,17 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
       url: streamUrl,
       loading: false,
       playing: true,
+      error: null,
       progress: 0,
       currentTimeSec: 0,
       durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : estDur,
       queue,
       queueIndex: index,
-      lyricsOpen: keepLyricsOpen,
+      lyricsOpen: previewState?.lyricsOpen ?? keepLyricsOpen,
     });
   } catch {
     if (seq !== previewSeq) return;
-    setPreview(null);
-    toast(isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`);
+    handleFailure(isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`);
   }
 }
 
@@ -220,17 +262,22 @@ export async function playMusicQueue(tracks: PlayableTrack[], startIndex = 0) {
 
 export async function toggleMusicPreview(opts: PlayableTrack, queue?: PlayableTrack[]) {
   if (previewState?.key === opts.key) {
-    if (audioEl && !previewState.loading) {
+    if (previewState.loading) return;
+    if (previewState.error || !previewState.url || !audioEl?.getAttribute('src')) {
+      await startQueueIndex(previewState.queue, previewState.queueIndex, previewState.lyricsOpen);
+      return;
+    }
+    if (audioEl) {
       if (audioEl.paused) {
         const seq = previewSeq;
         try {
           await audioEl.play();
           if (seq === previewSeq && previewState?.key === opts.key && !audioEl.paused) {
-            setPreview({ ...previewState, playing: true });
+            setPreview({ ...previewState, playing: true, error: null });
           }
         } catch {
           if (seq === previewSeq && previewState?.key === opts.key) {
-            setPreview({ ...previewState, playing: false });
+            setPreview({ ...previewState, playing: false, error: `Couldn’t resume “${opts.title}”.` });
             toast(`Couldn’t resume “${opts.title}”.`);
           }
         }
@@ -286,27 +333,50 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
 }
 
 function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean }) {
-  const qs = new URLSearchParams({
+  const qs = useMemo(() => new URLSearchParams({
     artist: track.artist,
     title: track.title,
     ...(track.album ? { album: track.album } : {}),
     ...(track.durationMs ? { duration: String(Math.round(track.durationMs / 1000)) } : {}),
-  }).toString();
-  const { data: lyrics, error, reload } = useApi<LyricsRes>(track.artist && track.title ? `/music/lyrics?${qs}` : null);
+  }).toString(), [track.artist, track.title, track.album, track.durationMs]);
+  const [retryToken, setRetryToken] = useState(0);
+  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes; error?: string }>({ trackKey: track.key });
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const reqSeq = ++reqSeqRef.current;
+    setState({ trackKey: track.key });
+    if (!track.artist || !track.title) return;
+    let cancelled = false;
+    api<LyricsRes>(`/music/lyrics?${qs}`).then(
+      (d) => {
+        if (!cancelled && reqSeq === reqSeqRef.current) setState({ trackKey: track.key, lyrics: d });
+      },
+      (e: Error) => {
+        if (!cancelled && reqSeq === reqSeqRef.current) setState({ trackKey: track.key, error: e.message });
+      },
+    );
+    return () => { cancelled = true; };
+  }, [track.key, track.artist, track.title, qs, retryToken]);
+
+  const lyrics = state.trackKey === track.key ? state.lyrics : undefined;
+  const error = state.trackKey === track.key ? state.error : undefined;
+  const reload = () => setRetryToken((n) => n + 1);
+
   const parsed = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
   const activeIdx = useMemo(() => {
-    if (!parsed.length) return -1;
+    if (!isFullTrack || !parsed.length) return -1;
     let idx = -1;
     for (let i = 0; i < parsed.length; i++) {
       if (parsed[i]!.timeSec <= currentTimeSec + 0.25) idx = i;
       else break;
     }
     return idx;
-  }, [parsed, currentTimeSec]);
+  }, [isFullTrack, parsed, currentTimeSec]);
   const activeRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [activeIdx, track.key]);
+    if (isFullTrack && activeIdx >= 0) activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [isFullTrack, activeIdx, track.key]);
 
   return (
     <div className="lyrics-drawer" role="region" aria-label={`Lyrics for ${track.title}`}>
@@ -334,7 +404,7 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
               key={`${line.timeSec}-${i}`}
               ref={i === activeIdx ? activeRef : undefined}
               type="button"
-              className={`karaoke-line${i === activeIdx ? ' active' : i < activeIdx ? ' past' : ''}`}
+              className={`karaoke-line${i === activeIdx ? ' active' : activeIdx >= 0 && i < activeIdx ? ' past' : ''}`}
               onClick={() => isFullTrack && seekMusicPlayer(line.timeSec)}
               title={isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
             >
@@ -369,8 +439,8 @@ export function MusicPreviewBar() {
               {cur.isFullTrack ? 'Full track' : '30s preview'}
             </span>
           </div>
-          <small className="muted">
-            {cur.artist}{hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}
+          <small className={cur.error ? 's-problem' : 'muted'}>
+            {cur.error ?? `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`}
           </small>
           <div className="preview-scrub">
             <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
@@ -382,6 +452,7 @@ export function MusicPreviewBar() {
               max={Math.max(1, cur.durationSec || 1)}
               step={0.25}
               value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
+              disabled={Boolean(cur.error)}
               onChange={(e) => seekMusicPlayer(Number(e.target.value))}
             />
             <span className="preview-time">{fmtClock(cur.durationSec)}</span>
@@ -398,7 +469,7 @@ export function MusicPreviewBar() {
             className="pill pill-white pill-sm"
             onClick={() => void toggleMusicPreview({ key: cur.key, title: cur.title, artist: cur.artist, album: cur.album, coverUrl: cur.coverUrl, fileId: cur.fileId, durationMs: cur.durationMs }, cur.queue)}
           >
-            {cur.loading ? '…' : cur.playing ? 'Pause' : 'Play'}
+            {cur.loading ? '…' : cur.playing ? 'Pause' : cur.error ? 'Retry' : 'Play'}
           </button>
           {hasQueue && (
             <button type="button" className="pill pill-glass pill-sm" aria-label="Next track" disabled={!hasNext} onClick={nextMusicTrack}>
@@ -443,7 +514,7 @@ export function MusicMixesShelf() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data } = useApi<{ mixes: SmartMusicMix[]; hasMediaServers: boolean }>('/music/mixes', ['activity']);
-  const [syncing, setSyncing] = useState<string>();
+  const [syncingSlugs, setSyncingSlugs] = useState<ReadonlySet<string>>(() => new Set());
   if (!data?.mixes.length) return null;
 
   const playMix = (mix: SmartMusicMix) => {
@@ -460,10 +531,16 @@ export function MusicMixesShelf() {
   };
 
   const syncMix = async (mix: SmartMusicMix) => {
-    setSyncing(mix.slug);
+    setSyncingSlugs((prev) => {
+      const next = new Set(prev);
+      next.add(mix.slug);
+      return next;
+    });
     try {
       const r = await api<{ synced: number; servers: string[]; error?: string }>(`/music/mixes/${mix.slug}/sync`, { method: 'POST' });
-      if (r.synced > 0) {
+      if (r.synced > 0 && r.error) {
+        toast(`Synced “Muse Mix: ${mix.title}” to ${r.servers.join(', ')}, but failed on another server: ${r.error}`);
+      } else if (r.synced > 0) {
         toast(`Synced “Muse Mix: ${mix.title}” to ${r.servers.join(', ')}.`);
       } else if (r.error) {
         toast(`Couldn’t sync mix: ${r.error}`);
@@ -473,7 +550,11 @@ export function MusicMixesShelf() {
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setSyncing(undefined);
+      setSyncingSlugs((prev) => {
+        const next = new Set(prev);
+        next.delete(mix.slug);
+        return next;
+      });
     }
   };
 
@@ -509,10 +590,10 @@ export function MusicMixesShelf() {
                   <button
                     type="button"
                     className="pill pill-glass pill-sm"
-                    disabled={syncing === mix.slug}
+                    disabled={syncingSlugs.has(mix.slug)}
                     onClick={() => void syncMix(mix)}
                   >
-                    {syncing === mix.slug ? 'Syncing…' : 'Sync to servers'}
+                    {syncingSlugs.has(mix.slug) ? 'Syncing…' : 'Sync to servers'}
                   </button>
                 )}
               </div>
@@ -642,20 +723,21 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
   const { data: lyrics, error: lyricsError, reload: reloadLyrics } = useApi<LyricsRes>(open ? `/music/lyrics?${qs}` : null);
   useEffect(() => { setOpen(false); }, [artistName, title]);
 
+  const isFullTrackPlayingThis = isPlayingThis && Boolean(player?.isFullTrack);
   const parsedLrc = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
   const activeIdx = useMemo(() => {
-    if (!isPlayingThis || !player || !parsedLrc.length) return -1;
+    if (!isFullTrackPlayingThis || !player || !parsedLrc.length) return -1;
     let idx = -1;
     for (let i = 0; i < parsedLrc.length; i++) {
       if (parsedLrc[i]!.timeSec <= player.currentTimeSec + 0.25) idx = i;
       else break;
     }
     return idx;
-  }, [isPlayingThis, player?.currentTimeSec, parsedLrc]);
+  }, [isFullTrackPlayingThis, player?.currentTimeSec, parsedLrc]);
   const activeRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    if (isPlayingThis && activeIdx >= 0) activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [isPlayingThis, activeIdx]);
+    if (isFullTrackPlayingThis && activeIdx >= 0) activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [isFullTrackPlayingThis, activeIdx]);
 
   const showKaraoke = syncedView && parsedLrc.length > 0;
   const plainText = lyrics?.plainLyrics ?? lyrics?.syncedLyrics ?? null;
