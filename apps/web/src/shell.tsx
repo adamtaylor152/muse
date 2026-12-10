@@ -19,6 +19,7 @@ const TABS = [
 ];
 /** The More menu. */
 const MORE = [
+  { path: '/movie-night', label: 'Movie Night' },
   { path: '/lists', label: 'Lists' },
   { path: '/requests', label: 'Requests' },
   { path: '/stats', label: 'Stats' },

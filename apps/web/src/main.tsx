@@ -17,6 +17,7 @@ import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
 import { MusicAlbumPage, MusicArtistPage, MusicHub, MusicListPage, MusicSongPage } from './music.tsx';
+import { MovieNightPage } from './power-intelligence-panels.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
 
@@ -39,6 +40,7 @@ const routeTree = root.addChildren([
   page('/work/$id', WorkPage),
   page('/work/$id/season/$season', SeasonPage),
   page('/requests', Requests),
+  page('/movie-night', MovieNightPage),
   page('/watchlist', WatchlistPage),
   page('/lists', ListsPage),
   page('/lists/music/$id', MusicListPage),
