@@ -26,14 +26,16 @@ const LANG_OPTIONS: [string, string][] = [
 ];
 
 export function SubtitlesTab({ workId }: { workId: string }) {
-  const { data, reload } = useApi<SubListRes>(`/works/${workId}/subtitles`, ['activity']);
+  const { data, error, reload } = useApi<SubListRes>(`/works/${workId}/subtitles`, ['activity']);
   const [lang, setLang] = useState('en');
   const [searchingFile, setSearchingFile] = useState<SubFileRow | null>(null);
+  const [searchedLang, setSearchedLang] = useState<string>('en');
   const [candidates, setCandidates] = useState<SubCandidate[] | null>(null);
   const [busy, setBusy] = useState(false);
 
   const searchFor = async (file: SubFileRow, targetLang = lang) => {
     setSearchingFile(file);
+    setSearchedLang(targetLang);
     setCandidates(null);
     setBusy(true);
     try {
@@ -80,6 +82,14 @@ export function SubtitlesTab({ workId }: { workId: string }) {
     }
   };
 
+  if (error) {
+    return (
+      <div className="callout">
+        <p className="s-problem">{error}</p>
+        <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+      </div>
+    );
+  }
   if (!data) return <p className="hub-empty muted">Checking subtitle tracks…</p>;
   if (!data.files.length) return <p className="hub-empty muted">No video files on disk yet.</p>;
 
@@ -88,7 +98,7 @@ export function SubtitlesTab({ workId }: { workId: string }) {
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
         <label className="select-label">
           <span>Search language</span>
-          <select value={lang} onChange={(e) => setLang(e.target.value)}>
+          <select value={lang} onChange={(e) => { setLang(e.target.value); setSearchingFile(null); setCandidates(null); }}>
             {LANG_OPTIONS.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
           </select>
         </label>
@@ -137,13 +147,13 @@ export function SubtitlesTab({ workId }: { workId: string }) {
       {searchingFile && (
         <div className="callout">
           <div className="toolbar" style={{ marginBottom: '0.5rem' }}>
-            <strong>OpenSubtitles ({lang.toUpperCase()}) for {searchingFile.name}</strong>
+            <strong>OpenSubtitles ({searchedLang.toUpperCase()}) for {searchingFile.name}</strong>
             <button type="button" className="pill pill-glass pill-sm" onClick={() => { setSearchingFile(null); setCandidates(null); }}>Close</button>
           </div>
           {candidates === null ? (
             <p className="muted">Searching OpenSubtitles…</p>
           ) : !candidates.length ? (
-            <p className="muted">No matching subtitles found for {lang.toUpperCase()}.</p>
+            <p className="muted">No matching subtitles found for {searchedLang.toUpperCase()}.</p>
           ) : (
             <ul className="rows">
               {candidates.slice(0, 10).map((c) => (

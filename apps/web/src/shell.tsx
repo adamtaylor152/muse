@@ -191,7 +191,7 @@ function Toaster() {
 type PaletteEntry =
   | { kind: 'page'; id: string; label: string; sub: string; path: string; hash?: string }
   | { kind: 'action'; id: string; label: string; sub: string; run: () => Promise<void> }
-  | { kind: 'tag'; id: string; label: string; sub: string; tag: string };
+  | { kind: 'tag'; id: string; label: string; sub: string; tag: string; to: '/movies' | '/tv' | '/music' };
 
 /** Command Palette (⌘K): jump to any screen or settings panel, filter by #tag, run admin tasks, or search library + TMDB. */
 function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -203,7 +203,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [q, setQ] = useState('');
   const [remote, setRemote] = useState<Item[]>([]);
   const [mine, setMine] = useState<Item[]>([]);
-  const [tags, setTags] = useState<{ tag: string; count: number }[]>([]);
+  const [tags, setTags] = useState<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>([]);
   const [active, setActive] = useState(0);
 
   useEffect(() => {
@@ -215,7 +215,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       setMine([]);
       setActive(0);
       d.showModal();
-      void api<{ tag: string; count: number }[]>('/tags').then(setTags, () => setTags([]));
+      void api<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>('/tags').then(setTags, () => setTags([]));
     } else if (!open && d.open) d.close();
   }, [open]);
 
@@ -281,9 +281,11 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const matchedPages = needle ? allPages.filter((p) => `${p.label} ${p.sub}`.toLowerCase().includes(needle)).slice(0, 4) : [];
   const matchedActions = needle ? adminActions.filter((a) => `${a.label} ${a.sub}`.toLowerCase().includes(needle)).slice(0, 3) : [];
   const matchedTags: PaletteEntry[] = (needle.startsWith('#') || needle.length >= 2)
-    ? tags.filter((t) => !tagNeedle || t.tag.toLowerCase().includes(tagNeedle)).slice(0, 4).map((t) => ({
-      kind: 'tag', id: `tag-${t.tag}`, label: `#${t.tag}`, sub: `Filter library · ${t.count} ${t.count === 1 ? 'title' : 'titles'}`, tag: t.tag,
-    }))
+    ? tags.filter((t) => !tagNeedle || t.tag.toLowerCase().includes(tagNeedle)).slice(0, 4).map((t) => {
+      const to = t.primaryType === 'tv' ? '/tv' : t.primaryType === 'music' ? '/music' : '/movies';
+      const area = t.primaryType === 'tv' ? 'TV' : t.primaryType === 'music' ? 'Music' : 'Movies';
+      return { kind: 'tag', id: `tag-${t.tag}`, label: `#${t.tag}`, sub: `Open ${area} · ${t.count} ${t.count === 1 ? 'title' : 'titles'}`, tag: t.tag, to };
+    })
     : [];
 
   const quickPages: PaletteEntry[] = [
@@ -309,7 +311,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       if (row.kind === 'action') {
         void row.run().catch((e: Error) => toast(e.message));
       } else if (row.kind === 'tag') {
-        void navigate({ to: '/movies', search: { tag: row.tag } as never });
+        void navigate({ to: row.to, search: { tag: row.tag } as never });
       } else if (row.hash) {
         location.hash = row.hash;
       } else {

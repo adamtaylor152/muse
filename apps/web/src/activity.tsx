@@ -364,8 +364,8 @@ export function Queue() {
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    await api('/downloads/throttle', { method: 'POST', json: { limited: !throttle.limited } });
-                    toast(throttle.limited ? 'Restored full download speed.' : 'Slowed downloads (alt-speed enabled).');
+                    const r = await api<{ limited: boolean; limitKbps: number }>('/downloads/throttle', { method: 'POST', json: { limited: !throttle.limited } });
+                    toast(r.limited ? (r.limitKbps > 0 ? `Slowed downloads to ${r.limitKbps} KB/s.` : 'Slowed downloads.') : 'Restored full download speed.');
                     reloadThrottle();
                   } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
                 }}

@@ -318,7 +318,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
             </div>
 
             <div className="hub-card-body">
-              {activeTab === 'subtitles' && admin && <SubtitlesTab workId={workId} />}
+              {activeTab === 'subtitles' && admin && <SubtitlesTab key={workId} workId={workId} />}
               {activeTab === 'plex' && admin && <PlexWorkTab workId={workId} files={data.files} />}
               {activeTab === 'file' && !series && (
                 data.files.length > 0 ? (
