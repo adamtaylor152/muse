@@ -624,6 +624,113 @@ export function MusicRadarShelf() {
   );
 }
 
+// ---------- 2B. Artist Concerts & Library Tour Radar ----------
+export type ConcertEvent = {
+  mbid: string;
+  name: string;
+  type: string | null;
+  date: string | null;
+  endDate: string | null;
+  time: string | null;
+  cancelled: boolean;
+  venue: string | null;
+  address: string | null;
+  city: string | null;
+  upcoming: boolean;
+};
+
+type LibraryConcert = ConcertEvent & {
+  artistMbid: string;
+  artistName: string;
+  artistWorkId: string;
+  artistImage: string | null;
+};
+
+function splitConcertDate(iso: string | null): { mon: string; day: string; year: string } {
+  if (!iso) return { mon: 'TBA', day: '—', year: '' };
+  const parsed = Date.parse(iso.length === 10 ? `${iso}T12:00:00Z` : iso);
+  if (!Number.isFinite(parsed)) return { mon: iso.slice(0, 4), day: '', year: '' };
+  const d = new Date(parsed);
+  return {
+    mon: d.toLocaleDateString(undefined, { month: 'short' }).toUpperCase(),
+    day: String(d.getDate()),
+    year: String(d.getFullYear()),
+  };
+}
+
+export function ArtistConcertsBand({ mbid, artistName }: { mbid: string; artistName: string }) {
+  const { data } = useApi<{ artistMbid: string; upcomingCount: number; upcoming: ConcertEvent[] }>(`/music/artist/${mbid}/events`);
+  const shows = (data?.upcoming ?? []).slice(0, 10);
+  if (!shows.length) return null;
+  return (
+    <section className="title-band" aria-labelledby="concerts-heading">
+      <div className="band-head">
+        <div className="band-title-group">
+          <span className="section-kicker kicker-music">Music · Live</span>
+          <div className="band-title-row">
+            <h2 id="concerts-heading">Upcoming shows</h2>
+            <span className="band-meta muted">{data?.upcomingCount ?? shows.length} scheduled for {artistName}</span>
+          </div>
+        </div>
+      </div>
+      <ul className="concert-list">
+        {shows.map((s) => {
+          const dt = splitConcertDate(s.date);
+          return (
+            <li key={s.mbid} className={`concert-row${s.cancelled ? ' concert-cancelled' : ''}`}>
+              <div className="concert-date-badge" aria-hidden="true">
+                <span className="concert-mon">{dt.mon}</span>
+                <strong className="concert-day">{dt.day}</strong>
+              </div>
+              <div className="concert-info">
+                <strong className="concert-name">
+                  {s.name}
+                  {s.cancelled && <span className="tag" style={{ marginLeft: 8 }}>Cancelled</span>}
+                </strong>
+                <span className="muted concert-where">
+                  {[s.venue, s.city, s.time].filter(Boolean).join(' · ') || s.date || 'Date TBA'}
+                </span>
+              </div>
+              {s.type && <span className="tag">{s.type}</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+export function MusicConcertsShelf() {
+  const { data } = useApi<{ shows: LibraryConcert[]; artistsChecked: number }>('/music/concerts');
+  if (!data?.shows.length) return null;
+  return (
+    <section className="shelf" aria-label="Live shows from your artists">
+      <div className="shelf-head">
+        <h2>Live shows from your artists</h2>
+        <span className="muted" style={{ fontSize: 13 }}>Upcoming concerts from your music library</span>
+      </div>
+      <div className="concerts-grid">
+        {data.shows.slice(0, 8).map((s) => {
+          const dt = splitConcertDate(s.date);
+          return (
+            <Link key={`${s.artistMbid}-${s.mbid}`} to="/music/artist/$mbid" params={{ mbid: s.artistMbid }} className="panel concert-card">
+              <div className="concert-date-badge" aria-hidden="true">
+                <span className="concert-mon">{dt.mon}</span>
+                <strong className="concert-day">{dt.day}</strong>
+              </div>
+              <div className="concert-info">
+                <strong className="concert-artist">{s.artistName}</strong>
+                <span className="concert-name">{s.name}</span>
+                <span className="muted concert-where">{[s.venue, s.city].filter(Boolean).join(' · ') || s.date}</span>
+              </div>
+            </Link>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 // ---------- 3. Smart Single → Album Folding Banners ----------
 type FoldableAlbum = {
   albumMbid: string; albumTitle: string; artistName: string; artistMbid: string | null;

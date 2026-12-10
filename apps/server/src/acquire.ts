@@ -1,6 +1,7 @@
 import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { createDownloadClient, createIndexer, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
+import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type IndexerFlag, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
@@ -147,10 +148,49 @@ export function availableFrom(r: ReleaseInfo | null, mode: Config['indexing']['m
   return new Date(at - daysEarly * DAY);
 }
 
+/** Optional aggregator street-date lookup used to enrich movie availability when local TMDB payload lacks digital/Blu-ray dates. */
+export const releaseDatesHook: { lookup?: (tmdbId: number) => Promise<MovieReleaseDates | undefined> } = {};
+
+/** Merges normalized aggregator street dates (premiere/theatrical/digital/physical/TV) into a TMDB ReleaseInfo payload. */
+export function mergeReleaseDates(
+  r: ReleaseInfo | null,
+  agg?: Pick<MovieReleaseDates, 'premiere' | 'theatrical' | 'digital' | 'physical' | 'tv'> | null,
+): ReleaseInfo | null {
+  if (!agg) return r;
+  const injected: { type: number; release_date: string }[] = [];
+  if (agg.premiere) injected.push({ type: 1, release_date: agg.premiere });
+  if (agg.theatrical) injected.push({ type: 3, release_date: agg.theatrical });
+  if (agg.digital) injected.push({ type: 4, release_date: agg.digital });
+  if (agg.physical) injected.push({ type: 5, release_date: agg.physical });
+  if (agg.tv) injected.push({ type: 6, release_date: agg.tv });
+  if (!injected.length) return r;
+  const existing = r?.release_dates?.results ?? [];
+  return {
+    ...(r ?? {}),
+    release_dates: { results: [...existing, { release_dates: injected }] },
+  };
+}
+
 async function movieAvailable(db: pg.Pool, w: WorkInfo) {
   if (w.kind !== 'movie' || !w.release) return true; // no TMDB record: nothing to go on, so search
   const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
-  const at = availableFrom(w.release, movieAvailability, availabilityDaysEarly);
+  let release: ReleaseInfo | null = w.release;
+  const existingDates = (release.release_dates?.results ?? []).flatMap((c) => c.release_dates);
+  const hasHomeDate = existingDates.some((d) => d.type === 4 || d.type === 5 || d.type === 6);
+  if (!hasHomeDate && movieAvailability === 'released' && releaseDatesHook.lookup) {
+    const tmdbId = Number(w.aliases.find((a) => a.provider === 'tmdb')?.value);
+    if (Number.isInteger(tmdbId) && tmdbId > 0) {
+      const aggDates = await cachedJson(
+        db,
+        `/releases/dates/${tmdbId}`,
+        { region: 'US' },
+        async () => (await releaseDatesHook.lookup?.(tmdbId)) ?? null,
+        'releases',
+      ).catch(() => null);
+      release = mergeReleaseDates(release, aggDates);
+    }
+  }
+  const at = availableFrom(release, movieAvailability, availabilityDaysEarly);
   return Boolean(at && at.getTime() <= Date.now());
 }
 

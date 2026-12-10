@@ -9,6 +9,7 @@ import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
+import { releaseDatesHook } from './acquire.ts';
 import { authRoutes, can } from './auth.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
@@ -42,7 +43,17 @@ import { xemRoutes } from './xem.ts';
 import { discoveryPersonalRoutes } from './discovery-personal.ts';
 import { recordLog } from './diagnostics.ts';
 import { enqueue } from './jobs.ts';
-import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
+import {
+  aggregator,
+  type Aggregator,
+  type AggregatorArtwork,
+  type AnimeRelations,
+  assembleTitle,
+  cachedImage,
+  cachedJson,
+  imageDir,
+  type MovieReleaseDates,
+} from '@muse/cache';
 import { getSetting } from './jobs.ts';
 import { openFields } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
@@ -139,6 +150,7 @@ export function buildApp({
   );
 
   const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
+  releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
   authRoutes(app, { db, fetch: fetchImpl });
   coreRoutes(app, { db, tmdb });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
@@ -291,6 +303,155 @@ export function buildApp({
     if (!agg) return { provider: req.params.provider, id: req.params.id, matches: [] };
     const data = await agg.animeMap(req.params.provider, req.params.id).catch(() => undefined);
     return { provider: req.params.provider, id: req.params.id, matches: data?.matches ?? [] };
+  });
+
+  // Transparent ClearLogos, Fanart.tv backdrops/banners, and HD artist portraits from the shared aggregator.
+  app.get<{ Params: { kind: 'movie' | 'tv' | 'artist' | 'album'; id: string }; Querystring: { tmdb?: number } }>('/api/artwork/:kind/:id', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: {
+          kind: { enum: ['movie', 'tv', 'artist', 'album'] },
+          id: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[0-9a-fA-F-]+$' },
+        },
+      },
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { tmdb: { type: 'integer', minimum: 1 } },
+      },
+    },
+  }, async (req) => {
+    const { kind, id } = req.params;
+    const tmdb = req.query.tmdb;
+    const empty: AggregatorArtwork = { kind, id, source: 'none', clearLogo: null, clearArt: null, banner: null, thumb: null, backdrop: null, discArt: null, posters: [] };
+    if (!agg) return empty;
+    const hit = await cachedJson<AggregatorArtwork | null>(
+      db,
+      `/artwork/${kind}/${id}`,
+      tmdb ? { tmdb: String(tmdb) } : {},
+      async () => (await agg.artwork(kind, id, tmdb).catch(() => undefined)) ?? null,
+      'artwork',
+    ).catch(() => null);
+    return hit ?? empty;
+  });
+
+  // AniList franchise & watch-order timeline, annotated with TMDB links and local library ownership.
+  app.get<{ Params: { provider: string; id: string } }>('/api/anime/relations/:provider/:id', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: {
+          provider: { enum: ['anidb', 'tvdb', 'tmdb', 'mal', 'anilist', 'kitsu', 'imdb'] },
+          id: { type: 'string', pattern: '^(tt\\d+|\\d{1,10})$' },
+        },
+      },
+    },
+  }, async (req) => {
+    if (!agg) return { found: false as const };
+    const rel = await cachedJson<AnimeRelations | null>(
+      db,
+      `/anime/relations/${req.params.provider}/${req.params.id}`,
+      {},
+      async () => (await agg.animeRelations(req.params.provider, req.params.id).catch(() => undefined)) ?? null,
+      'anime',
+    ).catch(() => null);
+    if (!rel) return { found: false as const };
+
+    // Resolve TMDB IDs (via in-memory crosswalk on the aggregator) and local library status in parallel.
+    const entries = (rel.watchOrder ?? []).slice(0, 20);
+    const mapped = await Promise.all(entries.map(async (e) => {
+      const m = await agg.animeMap('anilist', String(e.anilistId)).catch(() => undefined);
+      const first = m?.matches?.[0] as { tmdb?: number | null; type?: string | null } | undefined;
+      const tmdbId = typeof first?.tmdb === 'number' && first.tmdb > 0 ? first.tmdb : null;
+      const mediaType: 'movie' | 'tv' = (first?.type === 'MOVIE' || e.format === 'MOVIE') ? 'movie' : 'tv';
+      return { ...e, tmdbId, mediaType };
+    }));
+
+    const tmdbIds = [...new Set(mapped.map((e) => e.tmdbId).filter((v): v is number => v !== null).map(String))];
+    const ownedByTmdb = new Map<string, { workId: string; status: 'available' | 'wanted' | 'skipped' }>();
+    if (tmdbIds.length) {
+      const { rows } = await db.query<{ namespace: string; value: string; id: string; monitored: boolean; has_files: boolean }>(
+        `select e.namespace, e.value, w.id, w.monitored, exists (select 1 from file f where f.work_id = w.id) as has_files
+         from external_id e join work w on w.id = e.work_id
+         where e.provider = 'tmdb' and e.namespace in ('movie', 'tv') and e.value = any ($1::text[]) and w.added_at is not null and w.status = 'active'`,
+        [tmdbIds],
+      );
+      for (const r of rows) {
+        ownedByTmdb.set(`${r.namespace}:${r.value}`, {
+          workId: r.id,
+          status: r.has_files ? 'available' : r.monitored ? 'wanted' : 'skipped',
+        });
+      }
+    }
+
+    return {
+      found: true as const,
+      ...rel,
+      watchOrder: mapped.map((e) => {
+        const hit = e.tmdbId ? (ownedByTmdb.get(`${e.mediaType}:${e.tmdbId}`) ?? ownedByTmdb.get(`tv:${e.tmdbId}`) ?? ownedByTmdb.get(`movie:${e.tmdbId}`)) : undefined;
+        return {
+          ...e,
+          inLibrary: Boolean(hit),
+          workId: hit?.workId ?? null,
+          libraryStatus: hit?.status ?? ('none' as const),
+        };
+      }),
+    };
+  });
+
+  // Exact Theatrical, Digital, and Physical (Blu-ray) street dates + streaming providers for a movie.
+  app.get<{ Params: { tmdbId: number }; Querystring: { region?: string } }>('/api/releases/dates/:tmdbId', {
+    schema: {
+      params: { type: 'object', properties: { tmdbId: { type: 'integer', minimum: 1 } } },
+      querystring: { type: 'object', additionalProperties: false, properties: { region: { type: 'string', pattern: '^[A-Za-z]{2}$' } } },
+    },
+  }, async (req) => {
+    const tmdbId = req.params.tmdbId;
+    const region = (req.query.region ?? 'US').toUpperCase();
+    const empty: MovieReleaseDates = {
+      tmdbId, region, premiere: null, theatrical: null, digital: null, physical: null, tv: null,
+      bestAvailableDate: null, releasedDigitally: false, certification: null, streamingProviders: [],
+    };
+    if (!agg) return empty;
+    const hit = await cachedJson<MovieReleaseDates | null>(
+      db,
+      `/releases/dates/${tmdbId}`,
+      { region },
+      async () => (await agg.releaseDates(tmdbId, region).catch(() => undefined)) ?? null,
+      'releases',
+    ).catch(() => null);
+    return hit ?? empty;
+  });
+
+  // 1-call batch hydration for movie/TV titles or music artists/albums through the aggregator.
+  app.post<{ Body: { kind: 'titles' | 'music'; items: Record<string, unknown>[]; cacheOnly?: boolean; language?: string } }>('/api/aggregator/batch', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['kind', 'items'],
+        additionalProperties: false,
+        properties: {
+          kind: { enum: ['titles', 'music'] },
+          items: { type: 'array', maxItems: 50, items: { type: 'object' } },
+          cacheOnly: { type: 'boolean' },
+          language: { type: 'string', pattern: '^[a-zA-Z-]{2,10}$' },
+        },
+      },
+    },
+  }, async (req) => {
+    if (!agg || !req.body.items.length) return { requested: req.body.items.length, items: {} };
+    if (req.body.kind === 'titles') {
+      const valid = req.body.items
+        .filter((i): i is { kind: 'movie' | 'tv'; id: number } => (i.kind === 'movie' || i.kind === 'tv') && typeof i.id === 'number' && Number.isInteger(i.id) && i.id > 0);
+      if (!valid.length) return { requested: 0, hydrated: 0, cacheHits: 0, items: {} };
+      return (await agg.titlesBatch(valid, { cacheOnly: req.body.cacheOnly, language: req.body.language }).catch(() => undefined))
+        ?? { requested: valid.length, hydrated: 0, cacheHits: 0, items: {} };
+    }
+    const valid = req.body.items
+      .filter((i): i is { kind: 'artist' | 'album'; mbid: string } => (i.kind === 'artist' || i.kind === 'album') && typeof i.mbid === 'string' && /^[0-9a-f-]{36}$/i.test(i.mbid));
+    if (!valid.length) return { requested: 0, items: {} };
+    return (await agg.musicBatch(valid).catch(() => undefined)) ?? { requested: valid.length, items: {} };
   });
 
   // Admin: cloud metadata cache (aggregator) operational telemetry & on-demand refresh.
