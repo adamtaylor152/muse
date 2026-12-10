@@ -1,7 +1,7 @@
 // Storage Intelligence & Disk Runway Planner:
 // Per-root capacity gauges (statfs), growth-velocity runway forecasts from library_snapshot,
 // space hogs, unwatched 4K remuxes, extra versions, orphan files on disk, and safe H&R-aware space reclamation.
-import { lstat, readdir, realpath, statfs } from 'node:fs/promises';
+import { lstat, readdir, realpath, stat, statfs } from 'node:fs/promises';
 import { basename, dirname, join, resolve as resolvePath, sep } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -64,14 +64,15 @@ async function findOrphanFiles(
   roots: { id: string; path: string; kind: string }[],
   trackedPaths: Set<string>,
   maxFiles = 100,
-): Promise<{ path: string; rootId: string; rootPath: string; size: number; modifiedAt: string }[]> {
+): Promise<{ items: { path: string; rootId: string; rootPath: string; size: number; modifiedAt: string }[]; truncated: boolean }> {
   const orphans: { path: string; rootId: string; rootPath: string; size: number; modifiedAt: string }[] = [];
+  let truncated = false;
 
   const walk = async (dir: string, rootId: string, rootPath: string, mediaRe: RegExp, depth: number) => {
-    if (depth > 4 || orphans.length >= maxFiles) return;
+    if (depth > 4 || truncated) return;
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
-      if (orphans.length >= maxFiles) break;
+      if (truncated) break;
       if (e.name.startsWith('.') || isSystemJunkDir(e.name) || e.isSymbolicLink()) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) {
@@ -81,17 +82,22 @@ async function findOrphanFiles(
         if (trackedPaths.has(resolved)) continue;
         const st = await lstat(resolved).catch(() => null);
         if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+        if (orphans.length >= maxFiles) {
+          truncated = true;
+          break;
+        }
         orphans.push({ path: resolved, rootId, rootPath, size: st.size, modifiedAt: st.mtime.toISOString() });
       }
     }
   };
 
   for (const r of roots) {
+    if (truncated) break;
     const mediaRe = r.kind === 'music' ? AUDIO : VIDEO;
     await walk(resolvePath(r.path), r.id, resolvePath(r.path), mediaRe, 0);
   }
   orphans.sort((a, b) => b.size - a.size);
-  return orphans;
+  return { items: orphans, truncated };
 }
 
 export async function getStorageOverview(db: pg.Pool, opts: { includeOrphans?: boolean } = {}) {
@@ -101,21 +107,26 @@ export async function getStorageOverview(db: pg.Pool, opts: { includeOrphans?: b
       `select w.root_folder_id, coalesce(sum(f.size), 0)::text as bytes, count(f.id)::int as files
        from file f join work w on w.id = f.work_id group by w.root_folder_id`,
     ),
-    db.query<{ at: Date; total_bytes: string }>(
-      `select at, total_bytes::text from library_snapshot where at >= now() - interval '90 days' order by at asc`,
-    ).catch(() => ({ rows: [] as { at: Date; total_bytes: string }[] })),
+    db.query<{ at: string | Date; total_bytes: string }>(
+      `select day::text as at, bytes::text as total_bytes from library_snapshot where day >= current_date - 90 order by day asc`,
+    ).catch(() => ({ rows: [] as { at: string | Date; total_bytes: string }[] })),
     db.query<{
       workId: string; title: string; year: number | null; kind: string; totalBytes: string; fileCount: number;
       lastWatched: Date | null; addedAt: Date | null; tags: string[];
     }>(
       `select w.id as "workId", w.title, w.year, w.kind,
               coalesce(sum(f.size), 0)::text as "totalBytes", count(f.id)::int as "fileCount",
-              max(p.stopped_at) as "lastWatched", w.added_at as "addedAt", coalesce(w.tags, '{}') as tags
+              p.last_watched as "lastWatched", w.added_at as "addedAt", coalesce(w.tags, '{}') as tags
        from work w
        join file f on f.work_id = w.id
-       left join play_history p on p.work_id = w.id and p.complete
+       left join (
+         select work_id, max(stopped_at) as last_watched
+         from play_history
+         where complete
+         group by work_id
+       ) p on p.work_id = w.id
        where w.added_at is not null and w.status = 'active'
-       group by w.id
+       group by w.id, p.last_watched
        order by sum(f.size) desc
        limit 25`,
     ),
@@ -155,14 +166,17 @@ export async function getStorageOverview(db: pg.Pool, opts: { includeOrphans?: b
 
   for (const r of rootsRes.rows) {
     const tracked = trackedByRoot.get(r.id) ?? { bytes: 0, files: 0 };
-    const sf = await statfs(r.path).catch(() => null);
+    const [sf, st] = await Promise.all([
+      statfs(r.path).catch(() => null),
+      stat(r.path).catch(() => null),
+    ]);
     if (sf) {
       const totalBytes = Number(sf.bsize) * Number(sf.blocks);
       const freeBytes = Number(sf.bsize) * Number(sf.bavail);
       const usedBytes = Math.max(0, totalBytes - freeBytes);
       const usedPct = totalBytes > 0 ? Number(((usedBytes / totalBytes) * 100).toFixed(1)) : 0;
-      // Deduplicate identical volumes when aggregating total/free across multiple roots on the same disk.
-      const volKey = `${totalBytes}:${Math.round(freeBytes / (1024 * 1024 * 64))}`;
+      // Deduplicate identical filesystems by device ID so two roots on the same disk aren't double-counted.
+      const volKey = st ? String(st.dev) : `${totalBytes}:${r.path}`;
       if (!seenFs.has(volKey)) {
         seenFs.add(volKey);
         sumTotal += totalBytes;
@@ -175,14 +189,18 @@ export async function getStorageOverview(db: pg.Pool, opts: { includeOrphans?: b
   }
 
   const runway = computeRunwayForecast(
-    snapshotsRes.rows.map((s) => ({ at: s.at, bytes: Number(s.total_bytes) })),
+    snapshotsRes.rows.map((s) => ({
+      at: s.at instanceof Date ? s.at : new Date(`${String(s.at).slice(0, 10)}T00:00:00Z`),
+      bytes: Number(s.total_bytes),
+    })),
     sumTotal,
     sumFree,
   );
 
-  const orphans = opts.includeOrphans !== false
+  const orphanRes = opts.includeOrphans !== false
     ? await findOrphanFiles(rootsRes.rows, new Set(allFilesRes.rows.map((f) => resolvePath(f.path))))
-    : [];
+    : { items: [], truncated: false };
+  const orphans = orphanRes.items;
 
   return {
     summary: {
@@ -209,6 +227,7 @@ export async function getStorageOverview(db: pg.Pool, opts: { includeOrphans?: b
     })),
     extraVersions: extraVersionsRes.rows.map((v) => ({ ...v, size: Number(v.size) })),
     orphans,
+    orphansTruncated: orphanRes.truncated,
   };
 }
 
@@ -293,7 +312,7 @@ export async function buildReclaimPlan(
       db.query<{ path: string }>(`select path from file`),
     ]);
     const orphans = await findOrphanFiles(rootsRes.rows, new Set(filesRes.rows.map((f) => resolvePath(f.path))), 50);
-    for (const o of orphans) {
+    for (const o of orphans.items) {
       candidates.push({
         id: `orphan:${o.path}`,
         strategy: 'orphan-files',
@@ -305,11 +324,19 @@ export async function buildReclaimPlan(
     }
   }
 
+  // Deduplicate overlapping extra-version candidates whose whole work is already selected for reclaim.
+  const wholeWorkIds = new Set(
+    candidates
+      .filter((c) => (c.strategy === 'unwatched-4k' || c.strategy === 'old-unwatched') && c.workId)
+      .map((c) => c.workId!),
+  );
+  const dedupedCandidates = candidates.filter((c) => !(c.strategy === 'extra-versions' && c.workId && wholeWorkIds.has(c.workId)));
+
   // Enforce private tracker Hit-and-Run protection on every work candidate!
-  const workIds = [...new Set(candidates.map((c) => c.workId).filter((id): id is string => Boolean(id)))];
+  const workIds = [...new Set(dedupedCandidates.map((c) => c.workId).filter((id): id is string => Boolean(id)))];
   const hnrProtected = await hitAndRunProtectedWorkIds(db, workIds, opts.fetch);
   const safe: ReclaimCandidate[] = [];
-  for (const c of candidates) {
+  for (const c of dedupedCandidates) {
     if (c.workId && hnrProtected.has(c.workId)) {
       skippedProtected++;
       continue;
@@ -322,6 +349,7 @@ export async function buildReclaimPlan(
   const picked: ReclaimCandidate[] = [];
   let acc = 0;
   for (const c of safe) {
+    if (picked.length >= 100) break;
     picked.push(c);
     acc += c.bytes;
     if (targetBytes > 0 && acc >= targetBytes) break;
@@ -385,13 +413,22 @@ export function storageIntelRoutes(app: FastifyInstance, { db, fetch: f }: { db:
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can execute storage reclamation' });
     const retCfg = await getRetentionConfig(db);
     const excludeTags = new Set((retCfg.excludeTags ?? ['keep-forever']).map((t) => t.toLowerCase()));
-    const workIds = [...new Set(req.body.items.map((i) => i.workId).filter((id): id is string => Boolean(id)))];
+
+    // Resolve work_id for every extra-versions fileId up front so H&R protection applies even when caller omits workId.
+    const fileIds = [...new Set(req.body.items.filter((i) => i.strategy === 'extra-versions' && i.fileId).map((i) => i.fileId!))];
+    const fileWorkIds = fileIds.length
+      ? (await db.query<{ work_id: string }>(`select distinct work_id from file where id = any ($1::uuid[])`, [fileIds])).rows.map((r) => r.work_id)
+      : [];
+    const workIds = [...new Set([
+      ...req.body.items.map((i) => i.workId).filter((id): id is string => Boolean(id)),
+      ...fileWorkIds,
+    ])];
     const hnrProtected = await hitAndRunProtectedWorkIds(db, workIds, f);
 
     const { rows: rootRows } = await db.query<{ path: string }>(`select path from root_folder`);
-    const rootReals = (await Promise.all(rootRows.map((r) => realpath(r.path).catch(() => resolvePath(r.path)))));
+    const rootReals = await Promise.all(rootRows.map((r) => realpath(r.path).catch(() => resolvePath(r.path))));
 
-    let reclaimedBytes = 0;
+    let recycledBytes = 0;
     let processed = 0;
     let skipped = 0;
     const touchedDirs = new Set<string>();
@@ -403,24 +440,44 @@ export function storageIntelRoutes(app: FastifyInstance, { db, fetch: f }: { db:
         const { rows: [fileRow] } = await db.query<{ id: string; work_id: string; path: string; size: string; root: string | null; tags: string[] }>(
           `select f.id, f.work_id, f.path, f.size::text, r.path as root, coalesce(w.tags, '{}') as tags
            from file f join work w on w.id = f.work_id left join root_folder r on r.id = w.root_folder_id
-           where f.id = $1 and f.facts ? 'version'`,
+           where f.id = $1 and f.facts ? 'version' and coalesce(f.facts->>'version', '') <> ''
+             and not exists (select 1 from retention_item ri where ri.work_id = w.id and ri.status = 'kept')`,
           [item.fileId],
         );
         if (!fileRow || fileRow.tags.some((t) => excludeTags.has(t.toLowerCase())) || hnrProtected.has(fileRow.work_id)) { skipped++; continue; }
-        await recycle(db, fileRow.path, fileRow.root).catch(() => undefined);
+        try {
+          await recycle(db, fileRow.path, fileRow.root);
+        } catch {
+          skipped++;
+          continue;
+        }
+        const stillThere = await lstat(fileRow.path).then(() => true, () => false);
+        if (stillThere) { skipped++; continue; }
         await db.query(`delete from file where id = $1`, [fileRow.id]);
-        reclaimedBytes += Number(fileRow.size);
+        recycledBytes += Number(fileRow.size);
         touchedDirs.add(dirname(fileRow.path));
         processed++;
       } else if ((item.strategy === 'unwatched-4k' || item.strategy === 'old-unwatched') && item.workId) {
         const { rows: [wk] } = await db.query<{ id: string; tags: string[]; bytes: string }>(
           `select w.id, coalesce(w.tags, '{}') as tags, coalesce((select sum(size) from file where work_id = w.id), 0)::text as bytes
-           from work w where w.id = $1 and not exists (select 1 from retention_item ri where ri.work_id = w.id and ri.status = 'kept')`,
-          [item.workId],
+           from work w
+           where w.id = $1
+             and w.added_at is not null and w.status = 'active'
+             and not exists (select 1 from play_history p where p.work_id = w.id and p.complete)
+             and not exists (select 1 from retention_item ri where ri.work_id = w.id and ri.status = 'kept')
+             and ($2::text <> 'unwatched-4k' or exists (
+               select 1 from file f where f.work_id = w.id and (f.facts->>'resolution' = '2160p' or f.facts->>'source' = 'remux')
+             ))`,
+          [item.workId, item.strategy],
         );
         if (!wk || wk.tags.some((t) => excludeTags.has(t.toLowerCase()))) { skipped++; continue; }
-        await recycleWork(db, wk.id);
-        reclaimedBytes += Number(wk.bytes);
+        try {
+          await recycleWork(db, wk.id);
+        } catch {
+          skipped++;
+          continue;
+        }
+        recycledBytes += Number(wk.bytes);
         processed++;
       } else if (item.strategy === 'orphan-files' && item.path) {
         const target = resolvePath(item.path);
@@ -431,8 +488,15 @@ export function storageIntelRoutes(app: FastifyInstance, { db, fetch: f }: { db:
         if (!ownerRoot) { skipped++; continue; }
         const tracked = await db.query(`select 1 from file where path = $1`, [target]);
         if (tracked.rowCount) { skipped++; continue; }
-        await recycle(db, target, ownerRoot);
-        reclaimedBytes += st.size;
+        try {
+          await recycle(db, target, ownerRoot);
+        } catch {
+          skipped++;
+          continue;
+        }
+        const stillThere = await lstat(target).then(() => true, () => false);
+        if (stillThere) { skipped++; continue; }
+        recycledBytes += st.size;
         touchedDirs.add(dirname(target));
         processed++;
       } else {
@@ -441,7 +505,7 @@ export function storageIntelRoutes(app: FastifyInstance, { db, fetch: f }: { db:
     }
 
     if (touchedDirs.size) await refreshHook.refresh?.(db, [...touchedDirs]).catch(() => undefined);
-    await logActivity(db, { kind: 'storage-reclaim', message: `Reclaimed ${(reclaimedBytes / (1024 ** 3)).toFixed(2)} GB across ${processed} item(s)` });
-    return { ok: true, processed, skipped, reclaimedBytes };
+    await logActivity(db, { kind: 'storage-reclaim', message: `Moved ${(recycledBytes / (1024 ** 3)).toFixed(2)} GB to recycle bin across ${processed} item(s)` });
+    return { ok: true, processed, skipped, reclaimedBytes: recycledBytes, recycledBytes };
   });
 }

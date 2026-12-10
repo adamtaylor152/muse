@@ -1,13 +1,14 @@
 // Interactive Queue Rescue & Manual Import Studio:
 // Inspect failed, stalled, or ambiguous downloads, preview/override file-to-work/episode mappings inline,
 // import with one click (auto-unpacking archives safely if needed), or blocklist + grab next best release.
+import { randomUUID } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve as resolvePath, sep } from 'node:path';
 import type { IndexerRelease } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { AUDIO, clientFor, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow } from './acquire.ts';
+import { AUDIO, clientFor, finalizeImportedWorkRequests, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, logActivity, publish, resolve as resolveAttention } from './jobs.ts';
@@ -15,6 +16,29 @@ import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
 import { findArchives, unpackDownloadArchives } from './unpack.ts';
 import { getSceneMappings, sceneToCanonical } from './xem.ts';
+
+type StagedUnpack = {
+  grabId: string;
+  dir: string;
+  cleanup: () => Promise<void>;
+  timer: NodeJS.Timeout;
+};
+const rescueStaging = new Map<string, StagedUnpack>();
+const STAGING_TTL_MS = 15 * 60_000;
+
+async function releaseStaging(stagingId: string) {
+  const entry = rescueStaging.get(stagingId);
+  if (!entry) return;
+  rescueStaging.delete(stagingId);
+  clearTimeout(entry.timer);
+  await entry.cleanup().catch(() => undefined);
+}
+
+async function clearGrabStaging(grabId: string) {
+  for (const [id, entry] of rescueStaging) {
+    if (entry.grabId === grabId) await releaseStaging(id);
+  }
+}
 
 export type RescueFileGuess = {
   path: string;
@@ -137,10 +161,17 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   });
 
   /** Inspects a grab's download folder and returns Muse's guessed file-to-episode/work mappings for manual confirmation. */
-  app.get<{ Params: { grabId: string }; Querystring: { path?: string } }>('/api/queue/rescue/:grabId', {
+  app.get<{ Params: { grabId: string }; Querystring: { path?: string; unpack?: string } }>('/api/queue/rescue/:grabId', {
     schema: {
       params: uuidParam,
-      querystring: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', maxLength: 1000 } } },
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', maxLength: 1000 },
+          unpack: { type: 'string', enum: ['0', '1', 'true', 'false'] },
+        },
+      },
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect download files' });
@@ -166,43 +197,76 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       if (u.season !== null && u.episode !== null) unitBySE.set(`${u.season}:${u.episode}`, u.id);
     }
 
+    const buildGuess = (item: { path: string; size: number; mediaKind: 'video' | 'audio' }, fromArchive = false): RescueFileGuess => {
+      const parsed = parse(basename(item.path, extname(item.path)));
+      const rawSeason = parsed.season ?? null;
+      const rawEps = parsed.episodes ?? [];
+      const rawAbs = parsed.absoluteEpisodes ?? [];
+
+      const pairs: { season: number; episode: number }[] = [];
+      if (mappings.length && rawSeason !== null && rawEps.length > 0) {
+        for (const ep of rawEps) {
+          const translated = sceneToCanonical(mappings, { season: rawSeason, episode: ep });
+          pairs.push(translated ?? { season: rawSeason, episode: ep });
+        }
+      } else if (mappings.length && rawAbs.length > 0) {
+        for (const abs of rawAbs) {
+          const translated = sceneToCanonical(mappings, { absolute: abs });
+          if (translated) pairs.push(translated);
+        }
+      } else if (rawSeason !== null && rawEps.length > 0) {
+        for (const ep of rawEps) pairs.push({ season: rawSeason, episode: ep });
+      }
+
+      const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
+      const mappedSeason = pairs.length > 0
+        ? (distinctSeasons.length === 1 ? distinctSeasons[0]! : null)
+        : rawSeason;
+      const mappedEpisodes = pairs.length > 0 ? pairs.map((p) => p.episode) : [...rawEps];
+      const suggestedUnitIds = [...new Set(
+        pairs
+          .map((p) => unitBySE.get(`${p.season}:${p.episode}`))
+          .filter((id): id is string => Boolean(id)),
+      )];
+
+      return {
+        path: item.path,
+        name: basename(item.path),
+        size: item.size,
+        mediaKind: item.mediaKind,
+        parsedTitle: parsed.title || basename(item.path),
+        quality: qualityLabel(parsed),
+        season: rawSeason,
+        episodes: rawEps,
+        mappedSeason,
+        mappedEpisodes,
+        suggestedUnitIds,
+        ...(fromArchive ? { fromArchive: true } : {}),
+      };
+    };
+
     const files: RescueFileGuess[] = [];
     let archiveCount = 0;
+    let stagingId: string | null = null;
     if (resolvedPath) {
       const scanned = await scanDownloadMedia(resolvedPath);
       const archives = await findArchives(resolvedPath);
       archiveCount = archives.length;
-      for (const item of scanned) {
-        const parsed = parse(basename(item.path, extname(item.path)));
-        const rawSeason = parsed.season ?? null;
-        const rawEps = parsed.episodes ?? [];
-        let mappedSeason = rawSeason;
-        let mappedEpisodes = [...rawEps];
-        if (mappings.length && rawSeason !== null && rawEps.length > 0) {
-          const translated = rawEps
-            .map((ep) => sceneToCanonical(mappings, { season: rawSeason, episode: ep }))
-            .filter((x): x is NonNullable<typeof x> => Boolean(x));
-          if (translated.length === rawEps.length) {
-            mappedSeason = translated[0]!.season;
-            mappedEpisodes = translated.map((t) => t.episode);
-          }
+      for (const item of scanned) files.push(buildGuess(item, false));
+
+      const wantUnpack = req.query.unpack === '1' || req.query.unpack === 'true';
+      if (wantUnpack && archiveCount > 0) {
+        await clearGrabStaging(g.id);
+        const unpacked = await unpackDownloadArchives(resolvedPath);
+        if (unpacked) {
+          const id = randomUUID();
+          const timer = setTimeout(() => { void releaseStaging(id); }, STAGING_TTL_MS);
+          timer.unref();
+          rescueStaging.set(id, { grabId: g.id, dir: unpacked.stagingDir, cleanup: unpacked.cleanup, timer });
+          stagingId = id;
+          const extracted = await scanDownloadMedia(unpacked.stagingDir);
+          for (const item of extracted) files.push(buildGuess(item, true));
         }
-        const suggestedUnitIds = mappedSeason !== null
-          ? mappedEpisodes.map((ep) => unitBySE.get(`${mappedSeason}:${ep}`)).filter((id): id is string => Boolean(id))
-          : [];
-        files.push({
-          path: item.path,
-          name: basename(item.path),
-          size: item.size,
-          mediaKind: item.mediaKind,
-          parsedTitle: parsed.title || basename(item.path),
-          quality: qualityLabel(parsed),
-          season: rawSeason,
-          episodes: rawEps,
-          mappedSeason,
-          mappedEpisodes,
-          suggestedUnitIds,
-        });
       }
     }
 
@@ -218,6 +282,7 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       },
       downloadPath: resolvedPath,
       archiveCount,
+      stagingId,
       units: unitsRes.rows,
       files,
     };
@@ -228,8 +293,10 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     Params: { grabId: string };
     Body: {
       downloadPath?: string;
+      stagingId?: string;
       mode?: 'keep' | 'move';
       unpackArchives?: boolean;
+      force?: boolean;
       items: { filePath: string; workId?: string; season?: number; episodes?: number[]; unitIds?: string[] }[];
     };
   }>('/api/queue/rescue/:grabId/import', {
@@ -241,8 +308,10 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         additionalProperties: false,
         properties: {
           downloadPath: { type: 'string', maxLength: 1000 },
+          stagingId: { type: 'string', format: 'uuid' },
           mode: { enum: ['keep', 'move'] },
           unpackArchives: { type: 'boolean' },
+          force: { type: 'boolean' },
           items: {
             type: 'array',
             minItems: 1,
@@ -266,35 +335,76 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run manual import rescue' });
     const { rows: [g] } = await db.query<{
-      id: string; work_id: string; client_id: string | null; client_item_id: string | null; release: IndexerRelease & { version?: string };
-    }>(`select id, work_id, client_id, client_item_id, release from grab where id = $1`, [req.params.grabId]);
+      id: string; work_id: string; status: string; client_id: string | null; client_item_id: string | null; release: IndexerRelease & { version?: string };
+    }>(`select id, work_id, status, client_id, client_item_id, release from grab where id = $1`, [req.params.grabId]);
     if (!g) return reply.code(404).send({ error: 'Grab not found' });
+    if (g.status === 'imported') return reply.code(409).send({ error: 'This grab has already been imported' });
+
+    // Guard against importing partial/in-flight client downloads unless explicitly forced.
+    if ((g.status === 'grabbed' || g.status === 'downloading') && g.client_id && g.client_item_id && !req.body.force) {
+      const { rows: [dc] } = await db.query<IntegrationRow>(
+        `select id, name, implementation, settings, options, enabled, category from download_client where id = $1`,
+        [g.client_id],
+      );
+      if (dc) {
+        const items = await clientFor(dc, f).list(dc.category).catch(() => []);
+        const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
+        if (hit && hit.state !== 'completed' && hit.state !== 'seeding') {
+          return reply.code(409).send({ error: `Download is still ${hit.state} on ${dc.name} — wait until completed or pass force: true` });
+        }
+      }
+    }
 
     const baseDir = await resolveGrabLocalPath(db, g, req.body.downloadPath, f);
     if (!baseDir) return reply.code(400).send({ error: 'Provide the local downloadPath to import from' });
     const realBase = await realpath(baseDir).catch(() => null);
     if (!realBase) return reply.code(404).send({ error: `Download path not found on disk: ${baseDir}` });
 
+    const staged = req.body.stagingId ? rescueStaging.get(req.body.stagingId) : undefined;
+    if (req.body.stagingId && (!staged || staged.grabId !== g.id)) {
+      return reply.code(400).send({ error: 'Archive staging preview expired — unpack archives again before importing' });
+    }
+
     let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
+    let shouldReleaseStaging = false;
     try {
-      if (req.body.unpackArchives) {
+      if (req.body.unpackArchives && !staged) {
         unpacked = await unpackDownloadArchives(baseDir).catch(() => null);
       }
-      const allowedRoots = [realBase, ...(unpacked ? [await realpath(unpacked.stagingDir).catch(() => unpacked!.stagingDir)] : [])];
-      const imported: string[] = [];
-      const touchedWorks = new Set<string>();
-      const releaseFacts = parse(g.release?.title ?? '');
-      const mode = req.body.mode ?? 'keep';
+      const allowedRoots = [
+        realBase,
+        ...(staged ? [await realpath(staged.dir).catch(() => staged.dir)] : []),
+        ...(unpacked ? [await realpath(unpacked.stagingDir).catch(() => unpacked!.stagingDir)] : []),
+      ];
+
+      // Preflight every item BEFORE moving any files or claiming the grab.
+      const workCache = new Map<string, WorkInfo>();
+      const prepared: {
+        work: WorkInfo;
+        absFile: string;
+        unitIds: string[];
+        season?: number;
+        episodes?: number[];
+        manual: boolean;
+      }[] = [];
 
       for (const item of req.body.items) {
         const targetWorkId = item.workId ?? g.work_id;
-        const w = await workInfo(db, targetWorkId);
-        if (!w) return reply.code(404).send({ error: `Work ${targetWorkId} not found` });
+        let w = workCache.get(targetWorkId);
+        if (!w) {
+          const found = await workInfo(db, targetWorkId);
+          if (!found) return reply.code(404).send({ error: `Work ${targetWorkId} not found` });
+          w = found;
+          workCache.set(targetWorkId, w);
+        }
 
         const absFile = resolvePath(item.filePath);
         const st = await lstat(absFile).catch(() => null);
         if (!st || !st.isFile() || st.isSymbolicLink()) {
           return reply.code(400).send({ error: `File not found or invalid: ${basename(absFile)}` });
+        }
+        if (!VIDEO.test(absFile) && !AUDIO.test(absFile)) {
+          return reply.code(400).send({ error: `File is not a supported video or audio file: ${basename(absFile)}` });
         }
         const realFile = await realpath(absFile);
         const inside = allowedRoots.some((r) => realFile === r || realFile.startsWith(r + sep));
@@ -302,30 +412,82 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
           return reply.code(400).send({ error: `File ${basename(absFile)} is outside this download folder` });
         }
 
-        const own = parse(basename(absFile, extname(absFile)));
-        const facts = {
-          ...releaseFacts,
-          ...own,
-          ...(item.season !== undefined ? { season: item.season } : {}),
-          ...(item.episodes?.length ? { episodes: item.episodes } : {}),
-          ...(w.kind === 'album' || w.kind === 'track' ? { file: basename(absFile, extname(absFile)) } : {}),
-          ...(g.release?.version ? { version: g.release.version } : {}),
-          ...(item.unitIds?.length ? { manual: true } : {}),
-        };
-        const dest = await importFile(db, w, absFile, g.release?.title ?? basename(absFile), facts, mode);
-        if (item.unitIds?.length) {
-          await db.query(`update file set unit_ids = $2 where path = $1 and work_id = $3`, [dest, item.unitIds, w.id]);
+        const uniqueUnitIds = item.unitIds?.length ? [...new Set(item.unitIds)] : [];
+        let season = item.season;
+        let episodes = item.episodes?.length ? item.episodes : undefined;
+
+        if (uniqueUnitIds.length) {
+          const { rows: unitRows } = await db.query<{ id: string; season: number | null; episode: number | null }>(
+            `select id, (numbering->'aired'->>'season')::int as season, (numbering->'aired'->>'episode')::int as episode
+             from unit where work_id = $1 and id = any ($2::uuid[]) order by 2, 3`,
+            [targetWorkId, uniqueUnitIds],
+          );
+          if (unitRows.length !== uniqueUnitIds.length) {
+            return reply.code(400).send({ error: `One or more selected episodes do not belong to ${w.title}` });
+          }
+          // Derive canonical season/episodes from confirmed unit rows before placement so rename-on-import targets the exact destination.
+          const numbered = unitRows.filter((u) => u.season !== null && u.episode !== null);
+          if (numbered.length) {
+            const targetSeason = season ?? numbered[0]!.season!;
+            if (season === undefined) season = targetSeason;
+            if (!episodes) {
+              const epsInSeason = numbered.filter((u) => u.season === targetSeason).map((u) => u.episode!);
+              if (epsInSeason.length) episodes = epsInSeason;
+            }
+          }
         }
-        imported.push(dest);
-        touchedWorks.add(w.id);
+
+        const manual = uniqueUnitIds.length > 0 || item.season !== undefined || Boolean(item.episodes?.length);
+        prepared.push({ work: w, absFile, unitIds: uniqueUnitIds, season, episodes, manual });
       }
 
-      for (const wid of touchedWorks) {
+      // Atomically claim the grab so concurrent automated/manual imports cannot race.
+      const claimed = await db.query(
+        `update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported' returning id`,
+        [g.id],
+      );
+      if (!claimed.rowCount) return reply.code(409).send({ error: 'This grab has already been imported' });
+
+      shouldReleaseStaging = Boolean(req.body.stagingId);
+      const imported: string[] = [];
+      const touchedWorks = new Map<string, WorkInfo>();
+      const releaseFacts = parse(g.release?.title ?? '');
+      const mode = req.body.mode ?? 'keep';
+
+      try {
+        for (const p of prepared) {
+          const own = parse(basename(p.absFile, extname(p.absFile)));
+          const facts = {
+            ...releaseFacts,
+            ...own,
+            ...(p.season !== undefined ? { season: p.season } : {}),
+            ...(p.episodes?.length ? { episodes: p.episodes } : {}),
+            ...(p.work.kind === 'album' || p.work.kind === 'track' ? { file: basename(p.absFile, extname(p.absFile)) } : {}),
+            ...(g.release?.version ? { version: g.release.version } : {}),
+            ...(p.manual ? { manual: true } : {}),
+          };
+          const dest = await importFile(db, p.work, p.absFile, g.release?.title ?? basename(p.absFile), facts, mode);
+          if (p.unitIds.length) {
+            await db.query(`update file set unit_ids = $2 where path = $1 and work_id = $3`, [dest, p.unitIds, p.work.id]);
+          }
+          imported.push(dest);
+          touchedWorks.set(p.work.id, p.work);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, msg]);
+        return reply.code(500).send({ error: msg, imported });
+      }
+
+      for (const [wid] of touchedWorks) {
         await mapFileUnits(db, wid).catch(() => undefined);
         await mapMusicFiles(db, wid).catch(() => undefined);
       }
 
       await db.query(`update grab set status = 'imported', error = null, updated_at = now() where id = $1`, [g.id]);
+      for (const [, w] of touchedWorks) {
+        await finalizeImportedWorkRequests(db, w, releaseFacts);
+      }
       await resolveAttention(db, `import:${g.id}`).catch(() => undefined);
       await logActivity(db, { kind: 'imported', workId: g.work_id, message: `Manually rescued and imported ${imported.length} file(s) from ${g.release?.title ?? 'download'}`, data: { files: imported } });
       await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
@@ -333,6 +495,7 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       publish('queue', { rescued: g.id });
       return { ok: true, grabId: g.id, imported };
     } finally {
+      if (shouldReleaseStaging && req.body.stagingId) await releaseStaging(req.body.stagingId);
       await unpacked?.cleanup();
     }
   });
@@ -370,7 +533,7 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       if (dc) await clientFor(dc, f).remove(g.client_item_id, true).catch(() => undefined);
     }
     await resolveAttention(db, `import:${g.id}`).catch(() => undefined);
-    await enqueue(db, 'search-work', { workId: g.work_id, manual: true }, { dedupeKey: `search-work:${g.work_id}` });
+    await enqueue(db, 'search-work', { workId: g.work_id, manual: true }, { dedupeKey: `search-work:${g.work_id}:retry:${g.id}` });
     await logActivity(db, { kind: 'failed', workId: g.work_id, message: `Blocklisted ${g.release?.title ?? 'download'} and queued search for next best release` });
     publish('queue', { retried: g.id });
     return { ok: true, grabId: g.id, workId: g.work_id, queuedSearch: true };

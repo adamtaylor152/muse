@@ -4,8 +4,9 @@
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { publish } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
-import { allowedRatings, capTop, withinCap } from './routes-people.ts';
+import { allowedRatings, capTop, certification, withinCap } from './routes-people.ts';
 
 async function playUrlForWork(db: pg.Pool, workId: string): Promise<string | null> {
   const { rows: [m] } = await db.query<{ kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; settings: { url: string; token: string; machineId?: string }; key: string }>(
@@ -19,16 +20,47 @@ async function playUrlForWork(db: pg.Pool, workId: string): Promise<string | nul
 }
 
 const RATING_CAP_ORDER = ['G', 'PG', 'PG-13', 'R', 'NC-17'] as const;
+const TV_TO_MPAA_CAP: Record<string, (typeof RATING_CAP_ORDER)[number]> = {
+  'TV-Y': 'G',
+  'TV-Y7': 'G',
+  'TV-G': 'G',
+  'TV-PG': 'PG',
+  'TV-14': 'PG-13',
+  'TV-MA': 'R',
+};
 
-/** Intersects multiple users' rating caps so the strictest cap in the room wins for Movie Night. */
+/** Intersects multiple users' rating caps (MPAA and TV) so the strictest cap in the room wins for Movie Night. */
 export function strictestRatingCap(caps: (string | null | undefined)[]): string | null {
   let strictestIdx = -1;
   for (const raw of caps) {
     if (!raw) continue;
-    const idx = RATING_CAP_ORDER.indexOf(raw.toUpperCase() as (typeof RATING_CAP_ORDER)[number]);
+    const upper = raw.trim().toUpperCase();
+    const mapped = TV_TO_MPAA_CAP[upper] ?? upper;
+    const idx = RATING_CAP_ORDER.indexOf(mapped as (typeof RATING_CAP_ORDER)[number]);
     if (idx >= 0 && (strictestIdx < 0 || idx < strictestIdx)) strictestIdx = idx;
   }
   return strictestIdx >= 0 ? RATING_CAP_ORDER[strictestIdx]! : null;
+}
+
+/** Computes the exact set of certifications permitted for ALL provided rating caps (null if uncapped). */
+function intersectAllowedRatings(caps: (string | null | undefined)[]): string[] | null {
+  let acc: Set<string> | null = null;
+  for (const raw of caps) {
+    if (!raw) continue;
+    const list = allowedRatings(raw.trim().toUpperCase());
+    if (!list) continue;
+    if (acc === null) acc = new Set(list);
+    else acc = new Set(list.filter((r) => acc!.has(r)));
+  }
+  const normalized = strictestRatingCap(caps);
+  if (normalized) {
+    const normList = allowedRatings(normalized);
+    if (normList) {
+      if (acc === null) acc = new Set(normList);
+      else acc = new Set(normList.filter((r) => acc!.has(r)));
+    }
+  }
+  return acc ? [...acc] : null;
 }
 
 type LibraryPickRow = {
@@ -63,20 +95,24 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       accounts = [u?.plex_id, u?.jellyfin_id].filter((x): x is string => Boolean(x));
     }
 
-    // 1. Recent completed plays for this user (or whole household when anonymous/no personal plays yet).
+    // 1. Recent completed plays for this user (or whole household when anonymous/no personal plays yet),
+    // filtered by viewer's rating cap so capped profiles never get over-cap household seeds.
     const recentPlaysQuery = (accts: string[]) => db.query<{
       workId: string; title: string; kind: 'movie' | 'series'; genres: string[]; tmdbId: string | null;
     }>(
       `select w.id as "workId", w.title, w.kind, coalesce(w.genres, '{}') as genres,
-              (select value from external_id where work_id = w.id and provider = 'tmdb' and status = 'current' limit 1) as "tmdbId"
+              max(e.value) as "tmdbId"
        from play_history p
        join work w on w.id = p.work_id
+       left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+       left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
        where p.complete and w.kind in ('movie', 'series')
          and ($1::text[] = '{}' or p.account = any ($1::text[]))
+         and ($2::text[] is null or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($2::text[]))
        group by w.id
        order by max(p.stopped_at) desc
        limit 25`,
-      [accts],
+      [accts, allowed],
     );
 
     let { rows: history } = await recentPlaysQuery(accounts);
@@ -86,9 +122,17 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       scope = 'household';
     }
 
+    // Exclude ALL previously completed plays for the active scope (not just the top-25 taste window).
+    const activeAccounts = scope === 'personal' ? accounts : [];
+    const { rows: allWatchedRows } = await db.query<{ work_id: string }>(
+      `select distinct work_id from play_history
+       where complete and ($1::text[] = '{}' or account = any ($1::text[]))`,
+      [activeAccounts],
+    );
+
     // Build genre affinity weights from watched titles.
     const genreScores = new Map<string, number>();
-    const watchedIds = new Set<string>();
+    const watchedIds = new Set<string>(allWatchedRows.map((r) => r.work_id));
     for (let i = 0; i < history.length; i++) {
       const h = history[i]!;
       watchedIds.add(h.workId);
@@ -98,6 +142,7 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
     const topGenres = [...genreScores.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([g]) => g);
 
     // 2. Unwatched in-library gems ranked by genre taste affinity + rating.
+    const watchedList = [...watchedIds];
     const { rows: libraryCandidates } = await db.query<LibraryPickRow>(
       `select w.id, w.kind, w.title, w.year, coalesce(w.genres, '{}') as genres,
               coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as certification,
@@ -113,9 +158,10 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
        left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
        where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
          and exists (select 1 from file f where f.work_id = w.id)
+         and not (w.id = any ($2::uuid[]))
          and ($1::text[] is null or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($1::text[]))
        limit 250`,
-      [allowed],
+      [allowed, watchedList],
     );
 
     const scoreWork = (w: LibraryPickRow) => {
@@ -152,12 +198,34 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       const raw = (recs.results ?? []).slice(0, 14);
       const tmdbIds = raw.map((r) => String(r.id));
       const { rows: existing } = tmdbIds.length
-        ? await db.query<{ value: string; work_id: string }>(`select value, work_id from external_id where provider = 'tmdb' and value = any ($1::text[]) and status = 'current'`, [tmdbIds])
+        ? await db.query<{ value: string; work_id: string; cert: string | null }>(
+            `select e.value, e.work_id, coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as cert
+             from external_id e
+             join work w on w.id = e.work_id
+             left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+             where e.provider = 'tmdb' and e.value = any ($1::text[]) and e.status = 'current'`,
+            [tmdbIds],
+          )
         : { rows: [] };
-      const byTmdb = new Map(existing.map((e) => [e.value, e.work_id]));
+      const byTmdb = new Map(existing.map((e) => [e.value, { workId: e.work_id, cert: e.cert }]));
+      const viewerCap = req.user?.ratingCap ?? null;
+
       for (const r of raw) {
+        const hit = byTmdb.get(String(r.id));
+        if (viewerCap) {
+          let cert = hit?.cert ?? undefined;
+          if (!cert) {
+            const detail = await tmdb
+              .get<Record<string, unknown>>(`/${tmdbType}/${r.id}`, {
+                append_to_response: tmdbType === 'movie' ? 'release_dates' : 'content_ratings',
+              })
+              .catch(() => null);
+            cert = detail ? certification(detail) : undefined;
+          }
+          if (!withinCap(cert, viewerCap)) continue;
+        }
         const dt = r.release_date || r.first_air_date;
-        const wid = byTmdb.get(String(r.id));
+        const wid = hit?.workId;
         becauseItems.push({
           tmdbId: r.id,
           type: tmdbType,
@@ -241,8 +309,9 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
         )
       : { rows: [] };
 
-    const effectiveCap = strictestRatingCap([req.user?.ratingCap, ...users.map((u) => u.rating_cap)]);
-    const allowed = allowedRatings(effectiveCap);
+    const allCaps = [req.user?.ratingCap, ...users.map((u) => u.rating_cap)];
+    const effectiveCap = strictestRatingCap(allCaps);
+    const allowed = intersectAllowedRatings(allCaps);
     const accounts = users.flatMap((u) => [u.plex_id, u.jellyfin_id]).filter((x): x is string => Boolean(x));
 
     // Watched works + taste genres for the selected participants.
@@ -262,6 +331,10 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
     }
 
     const kinds = b.kind === 'movie' ? ['movie'] : b.kind === 'series' ? ['series'] : ['movie', 'series'];
+    const wantedGenres = [...new Set((b.genres ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean))];
+    const unwatchedByAll = b.unwatchedByAll ?? true;
+    const excludeWatched = unwatchedByAll ? [...watchedSet] : [];
+
     const { rows: pool } = await db.query<LibraryPickRow>(
       `select w.id, w.kind, w.title, w.year, coalesce(w.genres, '{}') as genres,
               coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as certification,
@@ -278,17 +351,20 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
        where w.added_at is not null and w.status = 'active' and w.kind = any ($1::text[])
          and exists (select 1 from file f where f.work_id = w.id)
          and ($2::text[] is null or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($2::text[]))
+         and not (w.id = any ($3::uuid[]))
+         and ($4::int is null or coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int, 0) <= $4::int)
+         and ($5::text[] = '{}' or exists (
+           select 1 from unnest(coalesce(w.genres, '{}')) g where lower(g) = any ($5::text[])
+         ))
+       order by (s.payload->>'vote_average')::float8 desc nulls last, w.added_at desc
        limit 400`,
-      [kinds, allowed],
+      [kinds, allowed, excludeWatched, b.maxRuntimeMinutes ?? null, wantedGenres],
     );
 
-    const wantedGenres = new Set((b.genres ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean));
-    const unwatchedByAll = b.unwatchedByAll ?? true;
+    const allowedSet = allowed ? new Set(allowed) : null;
     const filtered = pool.filter((w) => {
       if (effectiveCap && !withinCap(w.certification ?? undefined, effectiveCap)) return false;
-      if (unwatchedByAll && watchedSet.has(w.id)) return false;
-      if (b.maxRuntimeMinutes && w.runtime && w.runtime > b.maxRuntimeMinutes) return false;
-      if (wantedGenres.size && !w.genres.some((g) => wantedGenres.has(g.toLowerCase()))) return false;
+      if (allowedSet && (!w.certification || !allowedSet.has(w.certification))) return false;
       return true;
     });
 
@@ -349,16 +425,43 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
     },
   }, async (req, reply) => {
     const ids = [...new Set(req.body.candidateWorkIds)];
-    const { rows: works } = await db.query<{ id: string; title: string; year: number | null; kind: string }>(
-      `select id, title, year, kind from work where id = any ($1::uuid[])`,
+    const participantIds = [...new Set(req.body.participantIds ?? [])];
+    const { rows: pUsers } = participantIds.length
+      ? await db.query<{ rating_cap: string | null }>(`select rating_cap from app_user where id = any ($1::uuid[])`, [participantIds])
+      : { rows: [] };
+    const allCaps = [req.user?.ratingCap, ...pUsers.map((u) => u.rating_cap)];
+    const effectiveCap = strictestRatingCap(allCaps);
+    const allowedSet = (() => {
+      const list = intersectAllowedRatings(allCaps);
+      return list ? new Set(list) : null;
+    })();
+
+    const { rows: works } = await db.query<{ id: string; title: string; year: number | null; kind: string; certification: string | null }>(
+      `select w.id, w.title, w.year, w.kind,
+              coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as certification
+       from work w
+       left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+       left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+       where w.id = any ($1::uuid[])`,
       [ids],
     );
     if (works.length < 2) return reply.code(400).send({ error: 'Pick at least 2 valid library titles for Movie Night' });
+    if (effectiveCap || allowedSet) {
+      const disallowed = works.filter((w) =>
+        (effectiveCap && !withinCap(w.certification ?? undefined, effectiveCap))
+        || (allowedSet && (!w.certification || !allowedSet.has(w.certification))),
+      );
+      if (disallowed.length) {
+        return reply.code(400).send({ error: `Titles exceed the household rating cap (${effectiveCap ?? 'restricted'}): ${disallowed.map((w) => w.title).join(', ')}` });
+      }
+    }
+
     const candidates = works.map((w) => ({ workId: w.id, title: w.title, year: w.year, kind: w.kind }));
     const { rows: [session] } = await db.query<{ id: string; title: string; created_at: Date }>(
       `insert into movie_night_session (title, created_by, participant_ids, candidates) values ($1, $2, $3, $4) returning id, title, created_at`,
-      [req.body.title?.trim() || 'Movie Night', req.user?.id ?? null, req.body.participantIds ?? [], JSON.stringify(candidates)],
+      [req.body.title?.trim() || 'Movie Night', req.user?.id ?? null, participantIds, JSON.stringify(candidates)],
     );
+    publish('activity', { kind: 'movie-night', sessionId: session!.id });
     return reply.code(201).send({
       id: session!.id,
       title: session!.title,
@@ -369,21 +472,60 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
     });
   });
 
-  app.get('/api/movie-night/sessions', async () => {
+  app.get('/api/movie-night/sessions', async (req) => {
     const { rows } = await db.query<{
       id: string; title: string; candidates: { workId: string; title: string; year: number | null; kind: string }[];
       votes: Record<string, string>; winner_work_id: string | null; created_at: Date;
     }>(`select id, title, candidates, votes, winner_work_id, created_at from movie_night_session order by created_at desc limit 10`);
-    return {
-      sessions: rows.map((r) => ({
-        id: r.id,
-        title: r.title,
-        candidates: r.candidates,
-        votes: r.votes,
-        winnerWorkId: r.winner_work_id,
-        createdAt: r.created_at.toISOString(),
-      })),
-    };
+
+    const viewerCap = req.user?.ratingCap ?? null;
+    if (!viewerCap) {
+      return {
+        sessions: rows.map((r) => ({
+          id: r.id,
+          title: r.title,
+          candidates: r.candidates,
+          votes: r.votes,
+          winnerWorkId: r.winner_work_id,
+          createdAt: r.created_at.toISOString(),
+        })),
+      };
+    }
+
+    const allWorkIds = [...new Set(rows.flatMap((r) => r.candidates.map((c) => c.workId)))];
+    const { rows: certRows } = allWorkIds.length
+      ? await db.query<{ id: string; cert: string | null }>(
+          `select w.id, coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as cert
+           from work w
+           left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+           left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+           where w.id = any ($1::uuid[])`,
+          [allWorkIds],
+        )
+      : { rows: [] };
+    const certByWork = new Map(certRows.map((c) => [c.id, c.cert]));
+    const allowedSet = new Set(allowedRatings(viewerCap) ?? []);
+
+    const sessions = rows
+      .map((r) => {
+        const visibleCandidates = r.candidates.filter((c) => {
+          const cert = certByWork.get(c.workId) ?? undefined;
+          return withinCap(cert, viewerCap) && (!allowedSet.size || (cert ? allowedSet.has(cert) : false));
+        });
+        const visibleIds = new Set(visibleCandidates.map((c) => c.workId));
+        const filteredVotes = Object.fromEntries(Object.entries(r.votes ?? {}).filter(([, wid]) => visibleIds.has(wid)));
+        return {
+          id: r.id,
+          title: r.title,
+          candidates: visibleCandidates,
+          votes: filteredVotes,
+          winnerWorkId: r.winner_work_id && visibleIds.has(r.winner_work_id) ? r.winner_work_id : null,
+          createdAt: r.created_at.toISOString(),
+        };
+      })
+      .filter((s) => s.candidates.length > 0);
+
+    return { sessions };
   });
 
   /** Cast a household vote in a Movie Night session and compute the live leader. */
@@ -398,29 +540,69 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       },
     },
   }, async (req, reply) => {
-    const { rows: [s] } = await db.query<{
-      id: string; candidates: { workId: string; title: string }[]; votes: Record<string, string>;
-    }>(`select id, candidates, votes from movie_night_session where id = $1`, [req.params.id]);
-    if (!s) return reply.code(404).send({ error: 'Movie Night session not found' });
-    if (!s.candidates.some((c) => c.workId === req.body.workId)) {
-      return reply.code(400).send({ error: 'That title is not on this Movie Night ballot' });
+    const viewerCap = req.user?.ratingCap ?? null;
+    if (viewerCap) {
+      const { rows: [wk] } = await db.query<{ cert: string | null }>(
+        `select coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as cert
+         from work w
+         left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+         where w.id = $1`,
+        [req.body.workId],
+      );
+      if (!withinCap(wk?.cert ?? undefined, viewerCap)) {
+        return reply.code(403).send({ error: 'That title exceeds your profile rating cap' });
+      }
     }
-    const voterKey = req.user?.id ?? req.body.voterName?.trim() ?? 'guest';
-    const nextVotes = { ...(s.votes ?? {}), [voterKey]: req.body.workId };
-    const counts = new Map<string, number>();
-    for (const wid of Object.values(nextVotes)) counts.set(wid, (counts.get(wid) ?? 0) + 1);
-    const leader = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
 
-    await db.query(
-      `update movie_night_session set votes = $2, winner_work_id = $3, updated_at = now() where id = $1`,
-      [s.id, JSON.stringify(nextVotes), leader],
-    );
+    const client = await db.connect();
+    let result: { id: string; votes: Record<string, string>; tallies: Record<string, number>; winnerWorkId: string | null } | null = null;
+    let errorStatus: number | null = null;
+    let errorMsg = '';
+    try {
+      await client.query('begin');
+      const { rows: [s] } = await client.query<{
+        id: string; candidates: { workId: string; title: string }[]; votes: Record<string, string>;
+      }>(`select id, candidates, votes from movie_night_session where id = $1 for update`, [req.params.id]);
+      if (!s) {
+        await client.query('rollback');
+        errorStatus = 404;
+        errorMsg = 'Movie Night session not found';
+      } else if (!s.candidates.some((c) => c.workId === req.body.workId)) {
+        await client.query('rollback');
+        errorStatus = 400;
+        errorMsg = 'That title is not on this Movie Night ballot';
+      } else {
+        const voterKey = req.user?.id ?? req.body.voterName?.trim() ?? 'guest';
+        const nextVotes = { ...(s.votes ?? {}), [voterKey]: req.body.workId };
+        const counts = new Map<string, number>();
+        for (const wid of Object.values(nextVotes)) counts.set(wid, (counts.get(wid) ?? 0) + 1);
+        const leader = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+
+        await client.query(
+          `update movie_night_session set votes = $2, winner_work_id = $3, updated_at = now() where id = $1`,
+          [s.id, JSON.stringify(nextVotes), leader],
+        );
+        await client.query('commit');
+        result = {
+          id: s.id,
+          votes: nextVotes,
+          tallies: Object.fromEntries(counts),
+          winnerWorkId: leader,
+        };
+      }
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    if (errorStatus) return reply.code(errorStatus).send({ error: errorMsg });
+    publish('activity', { kind: 'movie-night', sessionId: result!.id });
     return {
-      id: s.id,
-      votes: nextVotes,
-      tallies: Object.fromEntries(counts),
-      winnerWorkId: leader,
-      playUrl: leader ? await playUrlForWork(db, leader).catch(() => null) : null,
+      ...result!,
+      playUrl: result!.winnerWorkId ? await playUrlForWork(db, result!.winnerWorkId).catch(() => null) : null,
     };
   });
 }

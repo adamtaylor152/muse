@@ -386,6 +386,7 @@ export function Queue() {
       </div>
       {admin && rescueGrabId && (
         <QueueRescueDrawer
+          key={rescueGrabId}
           grabId={rescueGrabId}
           onClose={() => setRescueGrabId(null)}
           onDone={() => { reload(); reloadPending(); }}

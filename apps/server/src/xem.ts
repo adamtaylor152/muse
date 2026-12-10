@@ -5,7 +5,7 @@ import type { Aggregator } from '@muse/cache';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { logActivity } from './jobs.ts';
+import { logActivity, publish } from './jobs.ts';
 import { mapFileUnits } from './scanner.ts';
 
 export type SceneMappingRule = {
@@ -20,6 +20,25 @@ export type SceneMappingRule = {
   note?: string | null;
 };
 
+function isValidSceneRule(r: unknown): r is Omit<SceneMappingRule, 'id' | 'source'> {
+  if (!r || typeof r !== 'object') return false;
+  const x = r as Record<string, unknown>;
+  const ss = x.sceneSeason;
+  const se1 = x.sceneEpisodeStart;
+  const se2 = x.sceneEpisodeEnd ?? null;
+  const cs = x.canonicalSeason;
+  const ce1 = x.canonicalEpisodeStart;
+  const abs = x.absoluteStart ?? null;
+  return (
+    typeof ss === 'number' && Number.isInteger(ss) && ss >= 0
+    && typeof se1 === 'number' && Number.isInteger(se1) && se1 >= 1
+    && (se2 === null || (typeof se2 === 'number' && Number.isInteger(se2) && se2 >= se1))
+    && typeof cs === 'number' && Number.isInteger(cs) && cs >= 0
+    && typeof ce1 === 'number' && Number.isInteger(ce1) && ce1 >= 1
+    && (abs === null || (typeof abs === 'number' && Number.isInteger(abs) && abs >= 1))
+  );
+}
+
 /**
  * Translates a scene release's (season, episode) or absolute episode number into canonical TVDB/TMDB (season, episode).
  * Manual rules take precedence over synced XEM rules.
@@ -29,7 +48,6 @@ export function sceneToCanonical(
   input: { season?: number; episode?: number; absolute?: number },
 ): { season: number; episode: number; matched: boolean } | null {
   if (!rules.length) return null;
-  // Sort so manual rules always override synced XEM rules.
   const ordered = [...rules].sort((a, b) => (a.source === 'manual' ? 0 : 1) - (b.source === 'manual' ? 0 : 1));
 
   if (input.season !== undefined && input.episode !== undefined) {
@@ -66,6 +84,7 @@ export function sceneToCanonical(
 
 /**
  * Translates a canonical TVDB/TMDB (season, episode) into the scene release numbering used by indexers.
+ * Verifies each reverse candidate against the effective forward mapping so shadowed XEM rules are never returned.
  */
 export function canonicalToScene(
   rules: SceneMappingRule[],
@@ -80,9 +99,13 @@ export function canonicalToScene(
     if (offset < 0) continue;
     const span = r.sceneEpisodeEnd !== null ? (r.sceneEpisodeEnd - r.sceneEpisodeStart) : null;
     if (span !== null && offset > span) continue;
+    const sceneSeason = r.sceneSeason;
+    const sceneEpisode = r.sceneEpisodeStart + offset;
+    const fwd = sceneToCanonical(ordered, { season: sceneSeason, episode: sceneEpisode });
+    if (fwd && (fwd.season !== canonicalSeason || fwd.episode !== canonicalEpisode)) continue;
     return {
-      sceneSeason: r.sceneSeason,
-      sceneEpisode: r.sceneEpisodeStart + offset,
+      sceneSeason,
+      sceneEpisode,
       absolute: r.absoluteStart !== null ? r.absoluteStart + offset : null,
     };
   }
@@ -135,16 +158,16 @@ export async function syncXemForWork(
   let rules: Omit<SceneMappingRule, 'id' | 'source'>[] = [];
   let source: 'aggregator' | 'direct' | 'none' = 'none';
 
-  // 1. Try MUSE Aggregator XEM cache first.
+  // 1. Try MUSE Aggregator XEM cache first and validate every rule against DB constraints.
   if (opts.agg) {
-    const aggRes = await opts.agg.xemMap<{ tvdbId: number; source: string; rules: Omit<SceneMappingRule, 'id' | 'source'>[] }>(tvdbId, 'tvdb').catch(() => undefined);
-    if (aggRes && Array.isArray(aggRes.rules) && aggRes.rules.length > 0) {
+    const aggRes = await opts.agg.xemMap<{ tvdbId: number; source: string; rules: unknown[] }>(tvdbId, 'tvdb').catch(() => undefined);
+    if (aggRes && Array.isArray(aggRes.rules) && aggRes.rules.length > 0 && aggRes.rules.every(isValidSceneRule)) {
       rules = aggRes.rules;
       source = 'aggregator';
     }
   }
 
-  // 2. Fallback to direct thexem.info when aggregator is unavailable or returned empty.
+  // 2. Fallback to direct thexem.info when aggregator is unavailable or returned no valid rules.
   if (!rules.length) {
     const f = opts.fetch ?? fetch;
     try {
@@ -159,25 +182,36 @@ export async function syncXemForWork(
         };
         if (body.result === 'success' && Array.isArray(body.data)) {
           const valid = body.data
-            .filter((p) => Number.isInteger(p.tvdb?.season) && Number.isInteger(p.tvdb?.episode) && Number.isInteger(p.scene?.season) && Number.isInteger(p.scene?.episode))
+            .filter((p) =>
+              Number.isInteger(p.tvdb?.season) && (p.tvdb!.season! >= 0)
+              && Number.isInteger(p.tvdb?.episode) && (p.tvdb!.episode! >= 1)
+              && Number.isInteger(p.scene?.season) && (p.scene!.season! >= 0)
+              && Number.isInteger(p.scene?.episode) && (p.scene!.episode! >= 1),
+            )
             .map((p) => ({
               sceneSeason: p.scene!.season!,
               sceneEpisode: p.scene!.episode!,
               canonicalSeason: p.tvdb!.season!,
               canonicalEpisode: p.tvdb!.episode!,
-              absolute: Number.isInteger(p.tvdb?.absolute) ? p.tvdb!.absolute! : null,
+              absolute: Number.isInteger(p.tvdb?.absolute) && p.tvdb!.absolute! >= 1 ? p.tvdb!.absolute! : null,
             }))
             .sort((a, b) => a.sceneSeason - b.sceneSeason || a.sceneEpisode - b.sceneEpisode);
 
           for (const row of valid) {
             const prev = rules[rules.length - 1];
+            const span = prev && prev.sceneEpisodeEnd !== null ? (prev.sceneEpisodeEnd - prev.sceneEpisodeStart) : -1;
+            const absMatches = !prev || (
+              (prev.absoluteStart === null && row.absolute === null)
+              || (prev.absoluteStart !== null && row.absolute !== null && row.absolute === prev.absoluteStart + span + 1)
+            );
             if (
               prev
               && prev.sceneSeason === row.sceneSeason
               && prev.canonicalSeason === row.canonicalSeason
               && prev.sceneEpisodeEnd !== null
               && row.sceneEpisode === prev.sceneEpisodeEnd + 1
-              && row.canonicalEpisode === prev.canonicalEpisodeStart + (prev.sceneEpisodeEnd - prev.sceneEpisodeStart) + 1
+              && row.canonicalEpisode === prev.canonicalEpisodeStart + span + 1
+              && absMatches
             ) {
               prev.sceneEpisodeEnd = row.sceneEpisode;
             } else {
@@ -220,7 +254,7 @@ export async function syncXemForWork(
     client.release();
   }
 
-  await mapFileUnits(db, workId).catch(() => undefined);
+  await mapFileUnits(db, workId);
   await logActivity(db, { kind: 'xem-sync', workId, message: `Synced ${rules.length} XEM scene numbering rule(s) from ${source}` });
   return { synced: rules.length, source, tvdbId };
 }
@@ -290,7 +324,7 @@ export function xemRoutes(app: FastifyInstance, { db, agg, fetch: f }: { db: pg.
        values ($1, 'manual', $2, $3, $4, $5, $6, $7, $8) returning id`,
       [w.id, b.sceneSeason, b.sceneEpisodeStart, b.sceneEpisodeEnd ?? null, b.canonicalSeason, b.canonicalEpisodeStart, b.absoluteStart ?? null, b.note?.trim() || null],
     );
-    await mapFileUnits(db, w.id).catch(() => undefined);
+    await mapFileUnits(db, w.id);
     await logActivity(db, { kind: 'xem-mapping', workId: w.id, message: `Added scene mapping S${b.sceneSeason}E${b.sceneEpisodeStart} → S${b.canonicalSeason}E${b.canonicalEpisodeStart}` });
     return reply.code(201).send({ id: created!.id, mappings: await getSceneMappings(db, w.id) });
   });
@@ -301,7 +335,8 @@ export function xemRoutes(app: FastifyInstance, { db, agg, fetch: f }: { db: pg.
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can remove scene mappings' });
     const r = await db.query(`delete from scene_mapping where id = $1 and work_id = $2`, [req.params.mapId, req.params.id]);
     if (!r.rowCount) return reply.code(404).send({ error: 'Scene mapping not found' });
-    await mapFileUnits(db, req.params.id).catch(() => undefined);
+    await mapFileUnits(db, req.params.id);
+    publish('activity', { kind: 'xem-mapping', workId: req.params.id });
     return reply.code(204).send();
   });
 }

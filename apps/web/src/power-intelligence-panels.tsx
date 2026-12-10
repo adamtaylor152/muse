@@ -32,6 +32,7 @@ type PackPreview = {
   mode: 'create' | 'update';
   targetId: string | null;
   targetName: string;
+  configHash: string;
   changedFields: number;
   diffs: { field: string; before: unknown; after: unknown }[];
 };
@@ -91,12 +92,15 @@ export function QualityPacksAndDebuggerPanel() {
     }
   };
 
-  const applyPack = async (packId: string, targetId?: string | null) => {
+  const applyPack = async (packId: string, targetId?: string | null, expectedHash?: string) => {
     setBusyPack(packId);
     try {
       const res = await api<{ targetName: string; version: string }>(`/quality-packs/${packId}/apply`, {
         method: 'POST',
-        json: targetId ? { targetId } : {},
+        json: {
+          ...(targetId ? { targetId } : {}),
+          ...(expectedHash ? { expectedHash } : {}),
+        },
       });
       toast(`Synced “${res.targetName}” with TRaSH pack ${res.version}.`);
       setPreview(null);
@@ -189,7 +193,7 @@ export function QualityPacksAndDebuggerPanel() {
                 {preview.mode === 'update' ? `Diff for “${preview.targetName}”` : `New target “${preview.targetName}”`} · {preview.changedFields} field(s)
               </strong>
               <div className="toolbar" style={{ gap: '0.35rem' }}>
-                <button type="button" className="pill pill-white pill-sm" onClick={() => void applyPack(preview.pack.id, preview.targetId)}>Confirm & apply</button>
+                <button type="button" className="pill pill-white pill-sm" onClick={() => void applyPack(preview.pack.id, preview.targetId, preview.configHash)}>Confirm & apply</button>
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => setPreview(null)}>Close</button>
               </div>
             </div>
@@ -298,6 +302,7 @@ type RescueInspectRes = {
   grab: { id: string; workId: string; workTitle: string; workKind: string; status: string; error: string | null; releaseTitle: string };
   downloadPath: string | null;
   archiveCount: number;
+  stagingId?: string | null;
   units: { id: string; title: string | null; season: number | null; episode: number | null }[];
   files: {
     path: string;
@@ -310,17 +315,32 @@ type RescueInspectRes = {
     mappedSeason: number | null;
     mappedEpisodes: number[];
     suggestedUnitIds: string[];
+    fromArchive?: boolean;
   }[];
 };
 
 export function QueueRescueDrawer({ grabId, onClose, onDone }: { grabId: string; onClose: () => void; onDone: () => void }) {
   const [customPath, setCustomPath] = useState('');
   const [queryPath, setQueryPath] = useState('');
-  const { data, error, reload } = useApi<RescueInspectRes>(`/queue/rescue/${grabId}${queryPath ? `?path=${encodeURIComponent(queryPath)}` : ''}`);
+  const [wantUnpack, setWantUnpack] = useState(false);
+  const qs = new URLSearchParams();
+  if (queryPath) qs.set('path', queryPath);
+  if (wantUnpack) qs.set('unpack', '1');
+  const qsStr = qs.toString();
+  const { data, error, reload } = useApi<RescueInspectRes>(`/queue/rescue/${grabId}${qsStr ? `?${qsStr}` : ''}`);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [unitOverrides, setUnitOverrides] = useState<Record<string, string>>({});
   const [mode, setMode] = useState<'keep' | 'move'>('keep');
   const [busy, setBusy] = useState(false);
+
+  const scanFolder = () => {
+    const trimmed = customPath.trim();
+    if (trimmed === queryPath && !wantUnpack) reload();
+    else {
+      setWantUnpack(false);
+      setQueryPath(trimmed);
+    }
+  };
 
   const importNow = async () => {
     if (!data) return;
@@ -333,14 +353,19 @@ export function QueueRescueDrawer({ grabId, onClose, onDone }: { grabId: string;
         const unitIds = overrideUnit ? [overrideUnit] : f.suggestedUnitIds;
         return {
           filePath: f.path,
-          ...(f.mappedSeason !== null ? { season: f.mappedSeason } : {}),
-          ...(f.mappedEpisodes.length ? { episodes: f.mappedEpisodes } : {}),
+          ...(!overrideUnit && f.mappedSeason !== null ? { season: f.mappedSeason } : {}),
+          ...(!overrideUnit && f.mappedEpisodes.length ? { episodes: f.mappedEpisodes } : {}),
           ...(unitIds.length ? { unitIds } : {}),
         };
       });
       const r = await api<{ imported: string[] }>(`/queue/rescue/${grabId}/import`, {
         method: 'POST',
-        json: { downloadPath: data.downloadPath ?? (customPath || undefined), mode, items },
+        json: {
+          downloadPath: data.downloadPath ?? (customPath || undefined),
+          ...(data.stagingId ? { stagingId: data.stagingId } : {}),
+          mode,
+          items,
+        },
       });
       toast(`Rescued and imported ${r.imported.length} file(s).`);
       onDone();
@@ -393,9 +418,14 @@ export function QueueRescueDrawer({ grabId, onClose, onDone }: { grabId: string;
           value={customPath}
           onChange={(e) => setCustomPath(e.target.value)}
         />
-        <button type="button" className="pill pill-glass pill-sm" onClick={() => { setQueryPath(customPath.trim()); reload(); }}>
+        <button type="button" className="pill pill-glass pill-sm" onClick={scanFolder}>
           Scan folder
         </button>
+        {data && data.archiveCount > 0 && !wantUnpack && (
+          <button type="button" className="pill pill-glass pill-sm" onClick={() => setWantUnpack(true)}>
+            Unpack archives ({data.archiveCount})
+          </button>
+        )}
         <select value={mode} onChange={(e) => setMode(e.target.value as 'keep' | 'move')}>
           <option value="keep">Hardlink / copy (keep seeding)</option>
           <option value="move">Move into library</option>
@@ -403,11 +433,11 @@ export function QueueRescueDrawer({ grabId, onClose, onDone }: { grabId: string;
       </div>
 
       {!data ? (
-        <p className="muted">Inspecting download folder…</p>
+        <p className="muted">{wantUnpack ? 'Unpacking archives and inspecting files…' : 'Inspecting download folder…'}</p>
       ) : data.files.length === 0 ? (
         <p className="muted">
           No media files detected at {data.downloadPath ?? 'resolved path'}
-          {data.archiveCount > 0 ? ` (${data.archiveCount} archive(s) found — verify auto-unpack or enter the extracted folder path above).` : '. Enter the local download folder path above to scan.'}
+          {data.archiveCount > 0 ? ` (${data.archiveCount} archive(s) found — click “Unpack archives” above to inspect and import their contents).` : '. Enter the local download folder path above to scan.'}
         </p>
       ) : (
         <>
@@ -424,7 +454,7 @@ export function QueueRescueDrawer({ grabId, onClose, onDone }: { grabId: string;
                       onChange={(e) => setSelected((prev) => ({ ...prev, [f.path]: e.target.checked }))}
                     />
                     <span>
-                      <span className="row-title">{f.name}</span>
+                      <span className="row-title">{f.name}{f.fromArchive ? ' (archive)' : ''}</span>
                       <small className="muted row-sub">
                         {bytes(f.size)} · {f.quality || f.mediaKind}
                         {f.mappedSeason !== null && f.mappedEpisodes.length > 0 ? ` · Mapped S${String(f.mappedSeason).padStart(2, '0')}E${f.mappedEpisodes.map((e) => String(e).padStart(2, '0')).join('E')}` : ''}
@@ -451,7 +481,7 @@ export function QueueRescueDrawer({ grabId, onClose, onDone }: { grabId: string;
             })}
           </ul>
           <div className="toolbar" style={{ marginTop: '0.7rem', justifyContent: 'flex-end' }}>
-            <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => void importNow()}>
+            <button type="button" className="pill pill-white pill-sm" disabled={busy || !data} onClick={() => void importNow()}>
               {busy ? 'Importing…' : 'Import selected files'}
             </button>
           </div>
@@ -469,6 +499,7 @@ type StorageOverviewRes = {
   roots: { id: string; path: string; kind: string; totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number; trackedBytes: number; fileCount: number; accessible: boolean }[];
   spaceHogs: { workId: string; title: string; year: number | null; kind: string; totalBytes: number; fileCount: number; lastWatched: string | null }[];
   orphans: { path: string; rootPath: string; size: number }[];
+  orphansTruncated?: boolean;
 };
 
 type ReclaimPlanRes = {
@@ -507,7 +538,7 @@ export function StorageIntelPanel() {
     if (!confirm(`Move ${chosen.length} item(s) (${bytes(chosen.reduce((s, x) => s + x.bytes, 0))}) to the recycle bin?`)) return;
     setBusy(true);
     try {
-      const r = await api<{ processed: number; reclaimedBytes: number }>('/storage/reclaim/execute', {
+      const r = await api<{ processed: number; reclaimedBytes: number; recycledBytes?: number }>('/storage/reclaim/execute', {
         method: 'POST',
         json: {
           items: chosen.map((c) => ({
@@ -518,7 +549,7 @@ export function StorageIntelPanel() {
           })),
         },
       });
-      toast(`Reclaimed ${bytes(r.reclaimedBytes)} across ${r.processed} item(s).`);
+      toast(`Moved ${bytes(r.recycledBytes ?? r.reclaimedBytes)} to recycle bin across ${r.processed} item(s).`);
       setPlan(null);
       reload();
     } catch (e) {
@@ -543,7 +574,7 @@ export function StorageIntelPanel() {
             <div className="kpi-card"><dt>Free space</dt><dd>{bytes(data.summary.freeBytes)}</dd></div>
             <div className="kpi-card"><dt>Growth rate</dt><dd>{data.runway.bytesPerDay > 0 ? `${bytes(data.runway.bytesPerDay)}/day` : 'Steady'}</dd></div>
             <div className="kpi-card"><dt>Unwatched 4K</dt><dd>{bytes(data.summary.unwatched4kBytes)}</dd></div>
-            <div className="kpi-card"><dt>Orphan files</dt><dd>{bytes(data.summary.orphanBytes)}</dd></div>
+            <div className="kpi-card"><dt>Orphan files{data.orphansTruncated ? ' (first 100)' : ''}</dt><dd>{bytes(data.summary.orphanBytes)}</dd></div>
           </dl>
 
           {data.roots.length > 0 && (
@@ -607,7 +638,7 @@ export function StorageIntelPanel() {
                 {plan.items.length > 0 && (
                   <>
                     <ul className="rows">
-                      {plan.items.slice(0, 15).map((item) => (
+                      {plan.items.map((item) => (
                         <li key={item.id} className="row">
                           <label className="row-main" style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer' }}>
                             <input
@@ -841,7 +872,7 @@ type MovieNightPickRes = {
 
 export function MovieNightPage() {
   const { data: people } = useApi<{ users: { id: string; username: string; ratingCap: string | null }[] }>('/movie-night/participants');
-  const { data: sessions, reload: reloadSessions } = useApi<{ sessions: { id: string; title: string; candidates: { workId: string; title: string; year: number | null }[]; votes: Record<string, string>; winnerWorkId: string | null }[] }>('/movie-night/sessions');
+  const { data: sessions, reload: reloadSessions } = useApi<{ sessions: { id: string; title: string; candidates: { workId: string; title: string; year: number | null }[]; votes: Record<string, string>; winnerWorkId: string | null }[] }>('/movie-night/sessions', ['activity']);
   const [selectedUsers, setSelectedUsers] = useState<string[]>([]);
   const [kind, setKind] = useState<'movie' | 'series' | 'both'>('movie');
   const [maxRuntime, setMaxRuntime] = useState('');
@@ -921,7 +952,10 @@ export function MovieNightPage() {
                     key={u.id}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => setSelectedUsers((prev) => (active ? prev.filter((x) => x !== u.id) : [...prev, u.id]))}
+                    onClick={() => {
+                      setSelectedUsers((prev) => (active ? prev.filter((x) => x !== u.id) : [...prev, u.id]));
+                      setResult(null);
+                    }}
                   >
                     {u.username}{u.ratingCap ? ` (≤ ${u.ratingCap})` : ''}
                   </button>

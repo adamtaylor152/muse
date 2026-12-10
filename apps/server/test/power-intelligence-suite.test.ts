@@ -57,6 +57,9 @@ test('pure helpers: XEM scene translation, storage runway forecast, and Movie Ni
   assert.deepEqual(sceneToCanonical(rules, { season: 2, episode: 2 }), { season: 1, episode: 15, matched: true });
   assert.deepEqual(sceneToCanonical(rules, { absolute: 16 }), { season: 1, episode: 16, matched: true });
   assert.deepEqual(canonicalToScene([rules[0]!], 1, 16), { sceneSeason: 2, sceneEpisode: 3, absolute: 16 });
+  // Reverse lookup skips XEM candidate S02E01 that is shadowed by manual override (S02E01 -> S01E15)
+  assert.equal(canonicalToScene(rules, 1, 14), null);
+  assert.deepEqual(canonicalToScene(rules, 1, 15), { sceneSeason: 2, sceneEpisode: 1, absolute: 15 });
 
   // Runway forecast: +100 GB over 10 days = 10 GB/day; 150 GB free of 1000 GB → 100 GB until 95% (10d), 15d until full
   const GB = 1024 ** 3;
@@ -73,8 +76,10 @@ test('pure helpers: XEM scene translation, storage runway forecast, and Movie Ni
   assert.equal(forecast.daysTo95Pct, 10);
   assert.equal(forecast.daysToFull, 15);
 
-  // Strictest rating cap intersection
+  // Strictest rating cap intersection (MPAA + TV caps)
   assert.equal(strictestRatingCap(['R', 'PG-13', 'PG']), 'PG');
+  assert.equal(strictestRatingCap(['R', 'TV-PG']), 'PG');
+  assert.equal(strictestRatingCap(['TV-14', 'R']), 'PG-13');
   assert.equal(strictestRatingCap([null, 'R', undefined]), 'R');
   assert.equal(strictestRatingCap([null, undefined]), null);
 });
@@ -121,10 +126,49 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     assert.equal(previewRes.statusCode, 200);
     assert.equal(previewRes.json().mode, 'create');
     assert.ok(previewRes.json().changedFields > 0);
+    const previewHash = previewRes.json().configHash as string;
+    assert.ok(previewHash && previewHash.length >= 16);
 
-    const applyRes = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/apply', payload: {} });
+    // Stale expectedHash returns 409
+    const staleApply = await app.inject({
+      method: 'POST',
+      url: '/api/quality-packs/trash-4k-remux-hdr/apply',
+      payload: { expectedHash: '0000000000000000' },
+    });
+    assert.equal(staleApply.statusCode, 409);
+
+    const applyRes = await app.inject({
+      method: 'POST',
+      url: '/api/quality-packs/trash-4k-remux-hdr/apply',
+      payload: { expectedHash: previewHash },
+    });
     assert.equal(applyRes.statusCode, 200);
     const targetId = applyRes.json().targetId as string;
+
+    // Duplicate create without targetId returns 409 instead of silently overwriting
+    const dupApply = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/apply', payload: {} });
+    assert.equal(dupApply.statusCode, 409);
+
+    // Verify 4K WEB-DL rejects DV-only without HDR10 and Hi-Res Music requires lossless (rejects MP3 V2)
+    const webdlApply = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-webdl/apply', payload: {} });
+    assert.equal(webdlApply.statusCode, 200);
+    const webdlDvOnly = await app.inject({
+      method: 'POST',
+      url: `/api/quality-targets/${webdlApply.json().targetId}/test-release`,
+      payload: { releaseTitle: 'Dune.Part.Two.2024.2160p.WEB-DL.DV.DDP5.1.H.265-FLUX' },
+    });
+    assert.equal(webdlDvOnly.statusCode, 200);
+    assert.equal(webdlDvOnly.json().evaluation.accepted, false);
+
+    const musicApply = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-hires-music/apply', payload: {} });
+    assert.equal(musicApply.statusCode, 200);
+    const musicMp3 = await app.inject({
+      method: 'POST',
+      url: `/api/quality-targets/${musicApply.json().targetId}/test-release`,
+      payload: { releaseTitle: 'Radiohead - In Rainbows (2007) [MP3 V2]' },
+    });
+    assert.equal(musicMp3.statusCode, 200);
+    assert.equal(musicMp3.json().evaluation.accepted, false);
 
     const testGood = await app.inject({
       method: 'POST',
@@ -159,6 +203,8 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     );
     const rescueSrc = join(dlDir, 'Interstellar.2014.1080p.BluRay.mkv');
     await writeFile(rescueSrc, Buffer.alloc(4096, 0x42));
+    const rescueTxt = join(dlDir, 'readme.txt');
+    await writeFile(rescueTxt, 'not a video');
 
     const { rows: [gFailed] } = await db.query<{ id: string }>(
       `insert into grab (work_id, status, error, release) values ($1, 'failed', 'Ambiguous file match', '{"title":"Interstellar.2014.1080p.BluRay-SPARKS"}') returning id`,
@@ -167,6 +213,22 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     const inspectRes = await app.inject({ url: `/api/queue/rescue/${gFailed!.id}?path=${encodeURIComponent(dlDir)}` });
     assert.equal(inspectRes.statusCode, 200);
     assert.equal(inspectRes.json().files.length, 1);
+
+    // Rejects non-media files with 400
+    const badMediaImp = await app.inject({
+      method: 'POST',
+      url: `/api/queue/rescue/${gFailed!.id}/import`,
+      payload: { downloadPath: dlDir, mode: 'keep', items: [{ filePath: rescueTxt }] },
+    });
+    assert.equal(badMediaImp.statusCode, 400);
+
+    // Rejects foreign unitId with 400
+    const badUnitImp = await app.inject({
+      method: 'POST',
+      url: `/api/queue/rescue/${gFailed!.id}/import`,
+      payload: { downloadPath: dlDir, mode: 'keep', items: [{ filePath: rescueSrc, unitIds: ['00000000-0000-4000-8000-000000000099'] }] },
+    });
+    assert.equal(badUnitImp.statusCode, 400);
 
     const manualImp = await app.inject({
       method: 'POST',
@@ -205,10 +267,19 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     const orphanFile = join(movieRoot, 'untracked-orphan.mkv');
     await writeFile(orphanFile, Buffer.alloc(5000, 0x77));
 
+    // Seed real library_snapshot rows (day, bytes) to verify growth runway reads the live schema
+    await db.query(
+      `insert into library_snapshot (day, titles, by_kind, episodes, files, bytes, by_resolution)
+       values (current_date - 10, 5, '{}'::jsonb, 0, 5, 1000000000, '{}'::jsonb),
+              (current_date, 8, '{}'::jsonb, 0, 8, 2000000000, '{}'::jsonb)
+       on conflict (day) do update set bytes = excluded.bytes`,
+    );
+
     const storageRes = await app.inject({ url: '/api/storage/overview' });
     assert.equal(storageRes.statusCode, 200);
     assert.ok(storageRes.json().roots.length >= 2);
     assert.ok(storageRes.json().orphans.some((o: { path: string }) => o.path === orphanFile));
+    assert.ok(storageRes.json().runway.bytesPerDay > 0, 'runway forecast computed from real library_snapshot day/bytes columns');
 
     const planRes = await app.inject({
       method: 'POST',
@@ -267,10 +338,13 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
       `insert into app_user (username, roles, rating_cap, plex_id, api_key) values ('alex', array['admin'], 'R', 'plex-alex', $1) returning id`,
       [alexKeyHash],
     );
+    const samKeyHash = createHash('sha256').update('sam-test-key').digest('hex');
     const { rows: [uKid] } = await db.query<{ id: string }>(
-      `insert into app_user (username, roles, rating_cap, plex_id) values ('sam', array['request'], 'PG', 'plex-sam') returning id`,
+      `insert into app_user (username, roles, rating_cap, plex_id, api_key) values ('sam', array['request'], 'PG', 'plex-sam', $1) returning id`,
+      [samKeyHash],
     );
     const authHeaders = { 'x-api-key': 'alex-test-key' };
+    const kidHeaders = { 'x-api-key': 'sam-test-key' };
     // Alex already watched Interstellar (Sci-Fi) via real play_event → play_history materialized view
     const { rows: [ms] } = await db.query<{ id: string }>(
       `insert into media_server (name, kind, settings) values ('Home Plex', 'plex', '{"url":"http://plex.test:32400","token":"t","machineId":"m1"}') returning id`,
@@ -299,7 +373,15 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     assert.equal(pickRes.json().tonightsPick.workId, mKeep!.id);
     assert.ok(!pickRes.json().candidates.some((c: { workId: string }) => c.workId === mR!.id), 'R-rated movie excluded by kid rating cap');
 
-    // Household ballot creation & voting
+    // Household ballot creation & voting (enforces participant + viewer rating caps)
+    const badBallot = await app.inject({
+      method: 'POST',
+      url: '/api/movie-night/sessions',
+      headers: authHeaders,
+      payload: { title: 'Blocked Kid Ballot', participantIds: [uAdult!.id, uKid!.id], candidateWorkIds: [mKeep!.id, mR!.id] },
+    });
+    assert.equal(badBallot.statusCode, 400, 'ballot with R-rated title rejected when PG participant is included');
+
     const ballotRes = await app.inject({
       method: 'POST',
       url: '/api/movie-night/sessions',
@@ -308,6 +390,13 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     });
     assert.equal(ballotRes.statusCode, 201);
     const sessId = ballotRes.json().id as string;
+
+    // PG viewer only sees PG-eligible ballot candidates (PG-13 Interstellar hidden from Sam)
+    const kidSessions = await app.inject({ url: '/api/movie-night/sessions', headers: kidHeaders });
+    assert.equal(kidSessions.statusCode, 200);
+    const fridayForKid = kidSessions.json().sessions.find((s: { id: string }) => s.id === sessId);
+    assert.ok(fridayForKid);
+    assert.deepEqual(fridayForKid.candidates.map((c: { workId: string }) => c.workId), [mKeep!.id]);
 
     const voteRes = await app.inject({
       method: 'POST',
