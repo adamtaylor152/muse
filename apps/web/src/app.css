@@ -2677,3 +2677,52 @@ span.row-poster { display: block; }
   transition: border-color 140ms var(--ease), transform 140ms var(--ease);
 }
 .concert-card:hover { border-color: rgb(167 139 250 / 0.5); transform: translateY(-1px); }
+
+/* ---------- Music Player Polish: Play Queue Drawer & Smart Mix Auto-Sync ---------- */
+.queue-list {
+  list-style: none; margin: 0; padding: 0;
+  overflow-y: auto; display: grid; gap: 4px;
+}
+.queue-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 8px; border-radius: 8px;
+  transition: background 140ms var(--ease);
+}
+.queue-item:hover { background: rgb(255 255 255 / 0.06); }
+.queue-item.active { background: rgb(139 92 246 / 0.22); }
+.queue-item-main {
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px;
+  background: transparent; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; padding: 0;
+}
+.queue-idx {
+  flex: 0 0 20px; text-align: center; font-size: 11px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.queue-item.active .queue-idx { color: var(--brand-violet); }
+.queue-text { flex: 1 1 auto; min-width: 0; display: grid; gap: 1px; }
+.queue-text strong, .queue-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-text strong { font-size: 13px; }
+.queue-item-actions { display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.queue-icon-btn {
+  width: 24px; height: 24px; border-radius: 6px; border: 0;
+  background: transparent; color: var(--muted); cursor: pointer; font-size: 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.queue-icon-btn:hover:not(:disabled) { background: rgb(255 255 255 / 0.1); color: #fff; }
+.queue-icon-btn:disabled { opacity: 0.3; cursor: default; }
+
+.queue-mini-btn {
+  padding: 2px 8px; border-radius: 999px; border: 1px solid var(--hairline);
+  background: transparent; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+.queue-mini-btn:hover { background: rgb(255 255 255 / 0.08); color: #fff; border-color: rgb(255 255 255 / 0.24); }
+
+.mix-autosync-bar {
+  display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.mix-autosync-bar select {
+  height: 30px; padding: 0 24px 0 10px; border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--hairline);
+  color: inherit; font: inherit; font-size: 12px;
+}

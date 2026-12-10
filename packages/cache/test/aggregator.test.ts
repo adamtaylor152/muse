@@ -85,3 +85,31 @@ test('aggregator musicFetch preserves caller AbortSignal without tripping breake
   assert.equal(ok.ok, true);
   assert.equal(aggCalls, 2);
 });
+
+test('aggregator quotas failures do not trip the metadata circuit breaker', async () => {
+  const calls: string[] = [];
+  const aggFetch = (async (input: string | URL) => {
+    const u = String(input);
+    calls.push(u);
+    if (u.endsWith('/v1/quotas')) {
+      return new Response(JSON.stringify({ error: 'boom' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+      });
+    }
+    return new Response(JSON.stringify({ id: 99 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+    });
+  }) as typeof fetch;
+
+  const agg = aggregator('https://agg.test', { token: 'tok', fetch: aggFetch });
+
+  const q = await agg.quotas();
+  assert.equal(q, undefined);
+
+  // Metadata requests must still hit the aggregator even after /v1/quotas returned 500
+  const tmdb = await agg.json<{ id: number }>('/v1/tmdb/movie/99');
+  assert.equal(tmdb.id, 99);
+  assert.equal(calls.length, 2);
+});
