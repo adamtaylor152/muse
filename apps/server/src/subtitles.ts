@@ -6,8 +6,10 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
+import { entryById } from './library.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
+import { allowedRatings } from './routes-people.ts';
 
 const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
 
@@ -300,7 +302,9 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
   const SUB_EXT = /\.(srt|ass|ssa|vtt|sub)$/i;
   const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
-  app.get<{ Params: { id: string } }>('/api/works/:id/subtitles', { schema: { params: uuidParam } }, async (req) => {
+  app.get<{ Params: { id: string } }>('/api/works/:id/subtitles', { schema: { params: uuidParam } }, async (req, reply) => {
+    const visible = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+    if (!visible) return reply.code(404).send({ error: 'Title not found' });
     const [policy, key, { rows: files }] = await Promise.all([
       getSubtitlePolicy(db),
       openSubtitlesKey(db),
@@ -317,13 +321,20 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
       ),
     ]);
 
+    const dirCache = new Map<string, Promise<string[]>>();
+    const readDirOnce = (dir: string) => {
+      let p = dirCache.get(dir);
+      if (!p) { p = readdir(dir).catch(() => []); dirCache.set(dir, p); }
+      return p;
+    };
+
     const items = await Promise.all(files.map(async (file) => {
       const dir = dirname(file.path);
       const stem = basename(file.path, extname(file.path));
-      const entries = await readdir(dir).catch(() => []);
+      const entries = await readDirOnce(dir);
       const sidecars: { path: string; name: string; language: string; format: string; size: number }[] = [];
       for (const name of entries) {
-        if (!SUB_EXT.test(name) || !name.startsWith(stem)) continue;
+        if (!SUB_EXT.test(name) || !name.startsWith(`${stem}.`)) continue;
         const full = join(dir, name);
         const s = await stat(full).catch(() => null);
         if (!s?.isFile()) continue;

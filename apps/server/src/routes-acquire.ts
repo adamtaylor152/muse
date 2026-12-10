@@ -377,9 +377,12 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return {
       enabled: cfg.throttleWhileStreaming,
       remoteOnly: cfg.throttleRemoteOnly,
-      limitKbps: cfg.throttleLimitKbps,
+      limitKbps: state?.limited ? state.limitKbps : cfg.throttleLimitKbps,
+      configuredLimitKbps: cfg.throttleLimitKbps,
+      mechanism: state?.mechanism ?? (cfg.throttleLimitKbps > 0 ? 'cap' : 'alt'),
       limited: Boolean(state?.limited),
       activeStreams: state?.activeStreams ?? 0,
+      pendingClients: state?.pendingClients?.length ?? 0,
       updatedAt: state?.updatedAt ?? null,
     };
   });

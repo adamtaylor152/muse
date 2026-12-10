@@ -6,7 +6,7 @@ import test from 'node:test';
 import type pg from 'pg';
 import type { Tmdb } from '@muse/metadata';
 import { buildApp } from '../src/app.ts';
-import { syncStreamThrottle } from '../src/acquire.ts';
+import { removeServerStreamThrottle, syncServerStreamThrottle, syncStreamThrottle } from '../src/acquire.ts';
 import { syncMonitoredFranchises } from '../src/franchises.ts';
 import { setSetting } from '../src/jobs.ts';
 import { skip, testDb } from './db.ts';
@@ -74,6 +74,37 @@ test('Streaming-aware Download Throttling: toggles qBittorrent/SABnzbd on remote
     assert.equal(status.statusCode, 200);
     assert.equal(status.json().limited, true);
     assert.equal(status.json().enabled, true);
+
+    // Release manual override, then engage with explicit cap 500 (when configured default is 0) and release via { limited: false }
+    await app.inject({ method: 'POST', url: '/api/downloads/throttle', payload: { limited: false } });
+    let lastQbitCap: string | null = null;
+    const capFetch = (async (url: string | URL, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('/auth/login')) return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=1' } });
+      if (s.includes('transfer/setDownloadLimit')) {
+        lastQbitCap = String(init?.body ?? '');
+        return new Response('Ok.', { status: 200 });
+      }
+      if (s.includes('sab.local')) return Response.json({ status: true });
+      return new Response('Ok.', { status: 200 });
+    }) as typeof fetch;
+    const appCap = buildApp({ db, fetch: capFetch });
+    await appCap.inject({ method: 'POST', url: '/api/downloads/throttle', payload: { limited: true, limitKbps: 500 } });
+    assert.equal(lastQbitCap, 'limit=512000');
+    const getCap = await appCap.inject({ method: 'GET', url: '/api/downloads/throttle' });
+    assert.equal(getCap.json().limitKbps, 500);
+    await appCap.inject({ method: 'POST', url: '/api/downloads/throttle', payload: { limited: false } });
+    assert.equal(lastQbitCap, 'limit=0');
+
+    // Multi-server aggregation: server A playing + server B idle stays throttled until server A stops/is removed
+    await syncServerStreamThrottle(db, 'srv-a', [{ state: 'playing', local: false }], mockFetch);
+    const afterIdleB = await syncServerStreamThrottle(db, 'srv-b', [], mockFetch);
+    assert.equal(afterIdleB?.limited, true);
+    const afterRemoveA = await removeServerStreamThrottle(db, 'srv-a', mockFetch);
+    assert.equal(afterRemoveA?.limited, false);
+    await removeServerStreamThrottle(db, 'srv-b', mockFetch);
+
+    await appCap.close();
     await app.close();
   }));
 
@@ -87,6 +118,9 @@ test('Interactive Subtitle Manager per work: list embedded/sidecars, search, dow
       await writeFile(videoPath, 'fake video');
       const existingSrt = join(movieDir, 'Dune (2021) [2160p].es.srt');
       await writeFile(existingSrt, '1\n00:00:01,000 --> 00:00:02,000\nHola\n');
+      // Prefix-collision decoy (missing '.' separator after stem) must NOT attach to this file!
+      const decoySrt = join(movieDir, 'Dune (2021) [2160p]0.fr.srt');
+      await writeFile(decoySrt, '1\n00:00:01,000 --> 00:00:02,000\nBonjour\n');
 
       const { rows: [work] } = await db.query<{ id: string }>(
         `insert into work (kind, title, year, monitored, added_at) values ('movie', 'Dune', 2021, true, now()) returning id`,
