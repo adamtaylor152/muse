@@ -345,10 +345,11 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
   const ask = async (
     url: string,
     body?: object,
-    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
+    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; tripBreaker?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
   ): Promise<Response | undefined> => {
     askOpts.signal?.throwIfAborted();
-    if (Date.now() < downUntil) return undefined;
+    const tripBreaker = askOpts.tripBreaker !== false;
+    if (tripBreaker && Date.now() < downUntil) return undefined;
     try {
       const t = await currentToken();
       askOpts.signal?.throwIfAborted();
@@ -364,7 +365,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           return undefined;
         }
         if (res.status === 429 || res.status === 403) {
-          downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
+          if (tripBreaker) downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
           return undefined;
         }
         if (res.status < 500 || (askOpts.allow501 && res.status === 501)) return res;
@@ -374,7 +375,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       // A single slow image redirect timing out must not knock out the aggregator for all JSON/TMDB requests.
       if (askOpts.tripOnTimeout === false && (err as { name?: string })?.name === 'TimeoutError') return undefined;
     }
-    downUntil = Date.now() + 60_000;
+    if (tripBreaker) downUntil = Date.now() + 60_000;
     return undefined;
   };
   return {
@@ -578,9 +579,9 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as T;
     },
-    /** Reads public non-secret upstream quota telemetry from GET /v1/quotas. */
+    /** Reads public non-secret upstream quota telemetry from GET /v1/quotas without tripping the metadata breaker. */
     async quotas<T = { day: string; buckets: Record<string, unknown>[] }>(): Promise<T | undefined> {
-      const res = await ask(`${root}/v1/quotas`, undefined, { allow501: true });
+      const res = await ask(`${root}/v1/quotas`, undefined, { allow501: true, tripBreaker: false });
       if (!res || !res.ok) return undefined;
       return (await res.json()) as T;
     },

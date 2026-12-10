@@ -484,9 +484,8 @@ function AggregatorOpsPanel() {
   if (!data || !data.enabled || (!data.stats && !data.quotas)) return null;
   const s = data.stats;
   const quotas = data.quotas?.buckets ?? [];
-  const visibleQuotas = showAllQuotas
-    ? quotas
-    : quotas.filter((b) => b.usedToday > 0 || b.exhausted || b.reserveOnly || ['omdb', 'opensubtitles:download', 'subdl:search', 'subdl:download', 'tmdb', 'musicbrainz'].includes(b.bucket));
+  const filteredQuotas = quotas.filter((b) => b.usedToday > 0 || b.exhausted || b.reserveOnly || ['omdb', 'opensubtitles:download', 'subdl:search', 'subdl:download', 'tmdb', 'musicbrainz'].includes(b.bucket));
+  const visibleQuotas = showAllQuotas ? quotas : filteredQuotas;
   const totalCacheRows = s ? s.apiCache.reduce((n, r) => n + r.rows, 0) : 0;
   const totalCacheBytes = s ? s.apiCache.reduce((n, r) => n + r.bytes, 0) : 0;
   const portraits = s ? (s.artistArt.wikimedia ?? 0) + (s.artistArt.caa ?? 0) : 0;
@@ -508,7 +507,13 @@ function AggregatorOpsPanel() {
     <Panel
       title="Cloud metadata cache"
       lede="Live upstream API quotas, store-once cache telemetry, and refresh triggers for the shared MUSE aggregator."
-      badge={s ? <StatusPill tone="ok">{s.installs.active7d} active installs (7d)</StatusPill> : data.quotas ? <StatusPill tone="ok">Connected · {data.quotas.day}</StatusPill> : undefined}
+      badge={s
+        ? <StatusPill tone="ok">{s.installs.active7d} active installs (7d)</StatusPill>
+        : data.statsError
+          ? <StatusPill tone="warn">Stats unavailable{data.quotas ? ` · ${data.quotas.day}` : ''}</StatusPill>
+          : data.quotas
+            ? <StatusPill tone="ok">Connected · {data.quotas.day}</StatusPill>
+            : undefined}
       actions={s ? (
         <div className="toolbar">
           <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('music')}>{busy === 'music' ? 'Refreshing…' : 'Refresh music'}</button>
@@ -520,6 +525,12 @@ function AggregatorOpsPanel() {
         <button type="button" className="pill pill-glass" onClick={reload}>Refresh</button>
       )}
     >
+      {!s && data.statsError && (
+        <div className="callout callout-warn" style={{ marginBottom: quotas.length > 0 ? '0.9rem' : 0 }}>
+          <span className="s-wanted">Admin stats and controls are unavailable: {data.statsError}</span>
+        </div>
+      )}
+
       {s && (
         <div className="stat-strip" style={{ marginBottom: '0.9rem' }}>
           <div className="stat-tile"><strong>{totalCacheRows.toLocaleString()}</strong><small>Cached records ({bytes(totalCacheBytes)})</small></div>
@@ -534,7 +545,7 @@ function AggregatorOpsPanel() {
         <div className="panel-sub" style={{ marginBottom: s ? '0.9rem' : 0 }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <h3 className="sub-label" style={{ margin: 0 }}>Upstream API daily quotas ({data.quotas?.day} UTC)</h3>
-            {quotas.length > visibleQuotas.length && (
+            {quotas.length > filteredQuotas.length && (
               <button type="button" className="link-btn" onClick={() => setShowAllQuotas((v) => !v)}>
                 {showAllQuotas ? 'Show active & strict only' : `Show all ${quotas.length} providers`}
               </button>
