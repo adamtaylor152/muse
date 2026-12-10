@@ -2273,3 +2273,70 @@ span.row-poster { display: block; }
 .libimp-preview-panel { margin-bottom: 16px; }
 .libimp-preview-table { font-size: 13px; }
 .libimp-path-cell { font-size: 12px; word-break: break-all; }
+
+/* Library import v3 additions: multi-folder auto-detect, wrong-type guard, bulk tags, episode preview & live enrichment */
+.libimp-detect-grid {
+  display: grid; gap: 10px; padding: 14px 16px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid var(--hairline-strong);
+}
+.libimp-detect-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.libimp-detect-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.libimp-detect-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 14px; border-radius: 12px; background: var(--surface-1); border: 1px solid var(--hairline);
+}
+.libimp-detect-title { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+
+.libimp-kind-hint-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+  max-width: 1240px; padding: 14px 20px; margin-bottom: 14px; border-radius: 16px;
+  background: linear-gradient(115deg, rgb(255 184 0 / 0.16), rgb(255 120 0 / 0.08) 65%, var(--surface-1));
+  border: 1px solid rgb(255 184 0 / 0.42); box-shadow: var(--rim);
+}
+.libimp-kind-hint-banner strong { font-family: var(--font-display); font-size: 15px; color: var(--wanted); }
+.libimp-kind-hint-banner p { font-size: 13px; margin-top: 2px; }
+
+.libimp-tag-field { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 220px; }
+.libimp-tag-field label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.libimp-tag-input-wrap {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1; min-height: 36px; padding: 4px 10px;
+  border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hairline);
+}
+.libimp-tag-input-wrap:focus-within { border-color: var(--brand-indigo); }
+.libimp-tag-input-wrap input {
+  flex: 1 1 110px; min-width: 90px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; outline: none; padding: 2px 0;
+}
+.libimp-tag-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+  background: rgb(125 122 255 / 0.18); border: 1px solid rgb(125 122 255 / 0.36); color: var(--text); font-size: 12px; font-weight: 500;
+}
+.libimp-tag-chip button {
+  border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1;
+}
+.libimp-tag-chip button:hover { color: var(--text); }
+
+.libimp-list.is-loading { opacity: 0.72; transition: opacity 0.15s var(--ease); }
+
+.libimp-disk-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.libimp-ep-toggle { font-size: 12px; padding: 0; }
+
+.libimp-ep-drawer {
+  grid-column: 1 / -1; display: grid; gap: 10px; padding: 12px 14px; margin-top: 4px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--hairline);
+}
+.libimp-ep-summary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; }
+.libimp-ep-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px 12px; }
+.libimp-ep-chip { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; }
+.libimp-ep-chip code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.libimp-ep-unparsed { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--hairline); font-size: 12px; }
+.libimp-ep-unparsed-file {
+  padding: 4px 8px; border-radius: 8px; background: rgb(255 184 0 / 0.08); border: 1px solid rgb(255 184 0 / 0.25);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.libimp-enrich-box {
+  width: 100%; max-width: 560px; display: grid; gap: 8px; padding: 14px 16px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid var(--hairline); text-align: left;
+}
+.libimp-enrich-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.libimp-enrich-pills { display: flex; flex-wrap: wrap; gap: 6px; }
