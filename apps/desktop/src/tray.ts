@@ -39,6 +39,17 @@ function buildTrayIcon() {
   return img;
 }
 
+function runningPortFromUrl(url: string | null, fallbackPort: number): number {
+  if (!url) return fallbackPort;
+  try {
+    const parsed = new URL(url);
+    if (parsed.port) return Number(parsed.port);
+    return parsed.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return fallbackPort;
+  }
+}
+
 export class DesktopTray {
   private tray: Tray;
   private actions: TrayActions;
@@ -61,7 +72,7 @@ export class DesktopTray {
           ? 'Server error — click View logs'
           : 'Starting Muse 360…';
 
-    const lanUrl = state.url ? lanUrlFor(state.settings.port, state.settings.lanAccess) : null;
+    const lanUrl = state.url ? lanUrlFor(runningPortFromUrl(state.url, state.settings.port), state.settings.lanAccess) : null;
 
     const menu = Menu.buildFromTemplate([
       { label: `Muse 360 — ${statusLabel}`, enabled: false },

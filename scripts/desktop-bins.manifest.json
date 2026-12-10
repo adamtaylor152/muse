@@ -1,5 +1,5 @@
 {
-  "$comment": "Pinned upstream tool versions and verified immutable release URLs for Muse 360 native desktop bundles.",
+  "$comment": "Pinned upstream tool versions, immutable download URLs, and verified SHA-256 digests for Muse 360 native desktop bundles.",
   "versions": {
     "node": "24.1.0",
     "postgres": "17.4.0",
@@ -11,37 +11,37 @@
     "darwin-arm64": {
       "node": {
         "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-darwin-arm64.tar.gz",
-        "sha256": "",
+        "sha256": "d474192c55b9f54ead37310dfab54431b9ba841fb8abdf8ca800e7a227afc1fb",
         "archive": "tar.gz",
         "extract": [{ "from": "node-v24.1.0-darwin-arm64/bin/node", "to": "bin/node", "executable": true }]
       },
       "postgres": {
         "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-darwin-arm64v8/17.4.0/embedded-postgres-binaries-darwin-arm64v8-17.4.0.jar",
-        "sha256": "",
+        "sha256": "686fb3585077fcbb8b894305fda2b2278552a0a1c497ce53d9373b7c524b615e",
         "archive": "zonky-jar",
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip",
-        "sha256": "",
+        "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip",
+        "sha256": "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
         "archive": "zip",
         "findBinary": "ffmpeg"
       },
       "ffprobe": {
-        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip",
-        "sha256": "",
+        "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip",
+        "sha256": "6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd",
         "archive": "zip",
         "findBinary": "ffprobe"
       },
       "fpcalc": {
         "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-macos-arm64.tar.gz",
-        "sha256": "",
+        "sha256": "f3bc56cb42d89a01237bb3f3629329e4ec75f7c1b0217acf6e9bf952ac47979b",
         "archive": "tar.gz",
         "findBinary": "fpcalc"
       },
       "sevenZip": {
         "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz",
-        "sha256": "",
+        "sha256": "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd",
         "archive": "tar.xz",
         "findBinary": "7zz"
       }
@@ -49,37 +49,37 @@
     "darwin-x64": {
       "node": {
         "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-darwin-x64.tar.gz",
-        "sha256": "",
+        "sha256": "cdb47a43209c2fa4b6d9ccf7b71e59096448d172d0034aa213284f8931ef0946",
         "archive": "tar.gz",
         "extract": [{ "from": "node-v24.1.0-darwin-x64/bin/node", "to": "bin/node", "executable": true }]
       },
       "postgres": {
         "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-darwin-amd64/17.4.0/embedded-postgres-binaries-darwin-amd64-17.4.0.jar",
-        "sha256": "",
+        "sha256": "de6af0c49aa8b72befd4b07488bf5c67037f09c5807d12e161cd605fe8edc851",
         "archive": "zonky-jar",
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip",
-        "sha256": "",
+        "url": "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip",
+        "sha256": "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e",
         "archive": "zip",
         "findBinary": "ffmpeg"
       },
       "ffprobe": {
-        "url": "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip",
-        "sha256": "",
+        "url": "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffprobe.zip",
+        "sha256": "41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad",
         "archive": "zip",
         "findBinary": "ffprobe"
       },
       "fpcalc": {
         "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-macos-x86_64.tar.gz",
-        "sha256": "",
+        "sha256": "5f7b21964163e9e1719ca76d89e71873e2bdba87e9c01d1bcb06da67132da2bb",
         "archive": "tar.gz",
         "findBinary": "fpcalc"
       },
       "sevenZip": {
         "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac-x64.tar.xz",
-        "sha256": "",
+        "sha256": "3af68b124052da7fc2a246c96b0bea6a68bfee389baa788f4cead1a133445586",
         "archive": "tar.xz",
         "findBinary": "7zz"
       }
@@ -87,31 +87,31 @@
     "win32-x64": {
       "node": {
         "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-win-x64.zip",
-        "sha256": "",
+        "sha256": "81d6774f5c1581c7ddd32fb25cf6138f68755dfbb245025d05a249aafa35ea9d",
         "archive": "zip",
         "extract": [{ "from": "node-v24.1.0-win-x64/node.exe", "to": "bin/node.exe", "executable": true }]
       },
       "postgres": {
         "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-windows-amd64/17.4.0/embedded-postgres-binaries-windows-amd64-17.4.0.jar",
-        "sha256": "",
+        "sha256": "629ec928dacc0c86738ad8f798dffb3e375a16c4b843c7321a4695242cd50523",
         "archive": "zonky-jar",
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-8.1.zip",
-        "sha256": "",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-8.1.zip",
+        "sha256": "a38f0e8a61686838186ac51e7b81afe3e23a5950b5e9346b38114689da8e02bc",
         "archive": "zip",
         "findBinaries": ["ffmpeg.exe", "ffprobe.exe"]
       },
       "fpcalc": {
         "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-windows-x86_64.zip",
-        "sha256": "",
+        "sha256": "b74369726676670af3ab0eadff45f960cf969fdf4a87a971ba37eaf8d530e874",
         "archive": "zip",
         "findBinary": "fpcalc.exe"
       },
       "sevenZip": {
         "url": "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe",
-        "sha256": "",
+        "sha256": "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc",
         "archive": "raw",
         "toFile": "bin/7z.exe"
       }
@@ -119,31 +119,31 @@
     "linux-x64": {
       "node": {
         "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-x64.tar.xz",
-        "sha256": "",
+        "sha256": "76b77c43f97a7c4cf60917e24c5e212faaf8ca664e433759ef98d12f268b6b49",
         "archive": "tar.xz",
         "extract": [{ "from": "node-v24.1.0-linux-x64/bin/node", "to": "bin/node", "executable": true }]
       },
       "postgres": {
         "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/17.4.0/embedded-postgres-binaries-linux-amd64-17.4.0.jar",
-        "sha256": "",
+        "sha256": "d9d216d3c1c119ad31b8a8de60b3cf2826516f711a04d3745ef4f1913f21a938",
         "archive": "zonky-jar",
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-8.1.tar.xz",
-        "sha256": "",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-8.1.tar.xz",
+        "sha256": "254dbd9798cfd2248168239121a3385f06c6d41919051ebe11a5317c2ac2af5e",
         "archive": "tar.xz",
         "findBinaries": ["ffmpeg", "ffprobe"]
       },
       "fpcalc": {
         "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-linux-x86_64.tar.gz",
-        "sha256": "",
+        "sha256": "c968ad4a0821592a79b158fb2e1f46cbe0a22a0a1dbc0743c67d68e75d15d2bb",
         "archive": "tar.gz",
         "findBinary": "fpcalc"
       },
       "sevenZip": {
         "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz",
-        "sha256": "",
+        "sha256": "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e",
         "archive": "tar.xz",
         "findBinary": "7zz"
       }
@@ -151,31 +151,31 @@
     "linux-arm64": {
       "node": {
         "url": "https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-arm64.tar.xz",
-        "sha256": "",
+        "sha256": "ff5a3a68781794a473f59a727f35314723785eff6f48aaf983361fadf0eadf36",
         "archive": "tar.xz",
         "extract": [{ "from": "node-v24.1.0-linux-arm64/bin/node", "to": "bin/node", "executable": true }]
       },
       "postgres": {
         "url": "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-arm64v8/17.4.0/embedded-postgres-binaries-linux-arm64v8-17.4.0.jar",
-        "sha256": "",
+        "sha256": "28d7265e7f049ffc9f80867f2f99ebfe92eadec3dd3c8e819f3136c3b2e86a05",
         "archive": "zonky-jar",
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linuxarm64-lgpl-8.1.tar.xz",
-        "sha256": "",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linuxarm64-lgpl-8.1.tar.xz",
+        "sha256": "7bb6b61d7b6883f65ad77a674872e2884cbac6de4537bea9d7c99c99642c207c",
         "archive": "tar.xz",
         "findBinaries": ["ffmpeg", "ffprobe"]
       },
       "fpcalc": {
         "url": "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-linux-arm64.tar.gz",
-        "sha256": "",
+        "sha256": "3aa1498126ed272d805bc9d081c77965c9e1e1a0891bb112c13b56ef2ad47bad",
         "archive": "tar.gz",
         "findBinary": "fpcalc"
       },
       "sevenZip": {
         "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-arm64.tar.xz",
-        "sha256": "",
+        "sha256": "edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627",
         "archive": "tar.xz",
         "findBinary": "7zz"
       }

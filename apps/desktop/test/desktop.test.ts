@@ -49,8 +49,30 @@ describe('desktop paths and settings', () => {
       const reloaded = await loadSettings(file);
       assert.equal(reloaded.port, 4123);
       assert.equal(reloaded.lanAccess, true);
+
+      // Concurrent saves to the same target file must serialize without ENOENT temp collisions.
+      await Promise.all(
+        Array.from({ length: 30 }, (_, i) =>
+          saveSettings(file, { ...DEFAULT_SETTINGS, port: 4000 + i, lanAccess: i % 2 === 0 }),
+        ),
+      );
+      const afterConcurrent = await loadSettings(file);
+      assert.equal(afterConcurrent.port, 4029);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('pins immutable release URLs and SHA-256 digests in desktop-bins.manifest.json', async () => {
+    const manifestPath = join(import.meta.dirname, '..', '..', '..', 'scripts', 'desktop-bins.manifest.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      targets: Record<string, Record<string, { url: string; sha256: string }>>;
+    };
+    for (const [target, tools] of Object.entries(manifest.targets)) {
+      for (const [tool, entry] of Object.entries(tools)) {
+        assert.doesNotMatch(entry.url, /\/(download|redirect)\/latest\//, `${target}.${tool} must not use a rolling latest URL`);
+        assert.match(entry.sha256, /^[0-9a-f]{64}$/, `${target}.${tool} must pin a 64-char sha256 digest`);
+      }
     }
   });
 });

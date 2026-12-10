@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { resolve7zCandidates, resolveBin } from '../src/bins.ts';
+import { buildScriptInvocation } from '../src/hooks.ts';
 import { keyFile } from '../src/secrets.ts';
 import {
   cacheDir,
@@ -91,6 +92,7 @@ describe('cross-platform paths', () => {
   it('checks path containment across separators and Windows drive casing', () => {
     assert.equal(isPathInside('/media/movies', '/media/movies/Dune (2021)', 'linux'), true);
     assert.equal(isPathInside('/media/movies', '/media/movies2/Dune (2021)', 'linux'), false);
+    assert.equal(isPathInside('/media/movies', '/media/movies\\Dune/x', 'linux'), false);
     assert.equal(isPathInside('D:\\Movies', 'd:\\movies\\Dune (2021)\\Dune.mkv', 'win32'), true);
     assert.equal(isPathInside('D:\\', 'D:\\Movies', 'win32'), true);
     assert.equal(isPathInside('D:\\Movies', 'D:\\MoviesExtra\\Film', 'win32'), false);
@@ -108,10 +110,32 @@ describe('cross-platform paths', () => {
     assert.equal(sanitizeFilenameSegment('Dune: Part Two? '), 'Dune Part Two');
     assert.equal(sanitizeFilenameSegment('Trailing dots...'), 'Trailing dots');
     assert.equal(sanitizeFilenameSegment('CON'), 'CON_');
-    assert.equal(sanitizeFilenameSegment('aux.mkv'), 'aux.mkv_');
+    assert.equal(sanitizeFilenameSegment('aux.mkv'), 'aux_.mkv');
+    assert.equal(sanitizeFilenameSegment('aux.tar.gz'), 'aux_.tar.gz');
     assert.equal(sanitizeFilenameSegment('NUL'), 'NUL_');
     assert.equal(sanitizeFilenameSegment('COM1'), 'COM1_');
     assert.equal(sanitizeFilenameSegment('Normal Title (2024)'), 'Normal Title (2024)');
+  });
+
+  it('dispatches Windows script hooks via explicit interpreters and POSIX/native binaries directly', () => {
+    const cmd = buildScriptInvocation('C:\\Hooks\\import.cmd', ['Dune', '100%'], 'win32', { ComSpec: 'C:\\Windows\\System32\\cmd.exe' });
+    assert.equal(cmd.file, 'C:\\Windows\\System32\\cmd.exe');
+    assert.equal(cmd.windowsVerbatimArguments, true);
+    assert.deepEqual(cmd.args.slice(0, 3), ['/d', '/s', '/c']);
+    assert.match(cmd.args[3]!, /import\.cmd/);
+    assert.match(cmd.args[3]!, /100%%/);
+
+    const ps1 = buildScriptInvocation('C:\\Hooks\\import.ps1', ['arg1'], 'win32', {});
+    assert.equal(ps1.file, 'powershell.exe');
+    assert.deepEqual(ps1.args, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\Hooks\\import.ps1', 'arg1']);
+
+    const exe = buildScriptInvocation('C:\\Hooks\\import.exe', ['arg1'], 'win32', {});
+    assert.equal(exe.file, 'C:\\Hooks\\import.exe');
+    assert.deepEqual(exe.args, ['arg1']);
+
+    const sh = buildScriptInvocation('/usr/local/bin/import.sh', ['arg1'], 'linux', {});
+    assert.equal(sh.file, '/usr/local/bin/import.sh');
+    assert.deepEqual(sh.args, ['arg1']);
   });
 });
 

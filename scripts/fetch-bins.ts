@@ -249,8 +249,9 @@ async function main() {
   for (const [toolName, entry] of Object.entries(spec)) {
     const envOverride = process.env[`MUSE_${toolName.toUpperCase()}_ARCHIVE_URL`];
     const url = envOverride || entry.url;
+    const urlHash = createHash('sha256').update(url).digest('hex').slice(0, 12);
     const fileName = basename(new URL(url).pathname);
-    const cacheFile = join(CACHE_ROOT, target, `${toolName}-${fileName}`);
+    const cacheFile = join(CACHE_ROOT, target, `${toolName}-${urlHash}-${fileName}`);
     const staging = join(CACHE_ROOT, target, `_stage-${toolName}`);
 
     try {

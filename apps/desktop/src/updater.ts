@@ -25,7 +25,7 @@ export function setupAutoUpdater(hooks: UpdaterHooks, enabled: boolean) {
         cancelId: 1,
         title: 'Muse 360 Update Ready',
         message: `Muse 360 ${info.version} has been downloaded.`,
-        detail: 'Restart Muse 360 to install the update. Your library, database, and settings are preserved.',
+        detail: 'Choose Restart & Update to install the update. Your library, database, and settings are preserved.',
       });
       if (result.response === 0) {
         await hooks.prepareForQuit();

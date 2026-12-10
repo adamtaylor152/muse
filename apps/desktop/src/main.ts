@@ -98,7 +98,7 @@ function createSplashWindow() {
   if (isSmokeTest || (splashWindow && !splashWindow.isDestroyed())) return;
   splashWindow = new BrowserWindow({
     width: 440,
-    height: 320,
+    height: 360,
     resizable: false,
     frame: false,
     show: true,
@@ -272,17 +272,21 @@ function openOrFocusMainWindow() {
   void mainWindow.loadURL(serverHandle.url);
 }
 
-async function stopBackendUnlocked() {
+async function stopBackendUnlocked(): Promise<boolean> {
+  let clean = true;
   if (serverHandle) {
     const s = serverHandle;
     serverHandle = null;
-    await s.stop().catch(() => undefined);
+    const ok = await s.stop().catch(() => false);
+    if (!ok) clean = false;
   }
   if (pgHandle) {
     const p = pgHandle;
     pgHandle = null;
-    await p.stop().catch(() => undefined);
+    const ok = await p.stop().catch(() => false);
+    if (!ok) clean = false;
   }
+  return clean;
 }
 
 async function bootBackendUnlocked() {
@@ -333,8 +337,13 @@ async function bootBackendUnlocked() {
       if (!res.ok) throw new Error(`Smoke test health check returned HTTP ${res.status}`);
       console.log(`SMOKE_OK ${startedServer.url} managedPostgres=${startedPg.managed}`);
       isQuitting = true;
-      await stopBackendUnlocked();
+      const clean = await stopBackendUnlocked();
       shutdownDone = true;
+      if (!clean) {
+        console.error('Muse 360 smoke test shutdown did not complete cleanly.');
+        app.exit(1);
+        return;
+      }
       app.exit(0);
       return;
     }
@@ -369,9 +378,10 @@ function bootBackend(): Promise<void> {
 function restartBackend(): Promise<void> {
   return runSerialized(async () => {
     if (isQuitting) return;
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    // Create the replacement splash window before closing mainWindow so window-all-closed never quits on macOS.
     createSplashWindow();
     setSplashStatus('Restarting Muse 360…');
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
     await stopBackendUnlocked();
     await bootBackendUnlocked();
   });
@@ -383,7 +393,7 @@ async function shutdownAll(): Promise<void> {
   tray?.destroy();
   tray = null;
   // Wait for any in-flight boot/restart to settle before stopping owned handles.
-  await runSerialized(() => stopBackendUnlocked());
+  await runSerialized(async () => { await stopBackendUnlocked(); });
   shutdownDone = true;
 }
 
@@ -498,6 +508,7 @@ app.whenReady().then(async () => {
   wireIpc();
 
   if (!isSmokeTest) {
+    await applyLoginItem(settings.startAtLogin);
     tray = new DesktopTray({
       openWindow: () => openOrFocusMainWindow(),
       toggleLanAccess: async (enabled) => {

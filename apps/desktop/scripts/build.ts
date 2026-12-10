@@ -73,7 +73,7 @@ async function bundleDesktop() {
 }
 
 async function stageAppAssets() {
-  const serverDist = join(REPO_ROOT, 'apps', 'server', 'dist');
+  const serverDist = process.env.MUSE_SERVER_OUT ? resolve(process.env.MUSE_SERVER_OUT) : join(REPO_ROOT, 'apps', 'server', 'dist');
   const webDist = join(REPO_ROOT, 'apps', 'web', 'dist');
 
   if (existsSync(join(serverDist, 'main.mjs'))) {

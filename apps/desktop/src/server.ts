@@ -22,7 +22,8 @@ export type StartedServer = {
   host: string;
   url: string;
   logFile: string;
-  stop: () => Promise<void>;
+  /** Stops the server child process. Resolves `true` on clean exit, `false` on forced kill or error exit. */
+  stop: () => Promise<boolean>;
 };
 
 /** Constructs the isolated environment passed to the bundled Muse 360 Node 24 server process. */
@@ -54,16 +55,27 @@ export function buildServerEnv(opts: {
   };
 }
 
-async function waitForHealth(url: string, child: ChildProcess, timeoutMs = 30_000): Promise<void> {
+async function waitForHealth(
+  url: string,
+  child: ChildProcess,
+  getSpawnError: () => Error | null,
+  timeoutMs = 30_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let exitReason: string | null = null;
   const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
     exitReason = `Muse 360 server exited prematurely (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
   };
+  const onError = (err: Error) => {
+    exitReason = `Failed to launch Muse 360 server: ${err.message}`;
+  };
   child.once('exit', onExit);
+  child.once('error', onError);
 
   try {
     while (Date.now() < deadline) {
+      const spawnErr = getSpawnError();
+      if (spawnErr) throw new Error(`Failed to launch Muse 360 server: ${spawnErr.message}`);
       if (exitReason) throw new Error(exitReason);
       try {
         const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500) });
@@ -76,6 +88,7 @@ async function waitForHealth(url: string, child: ChildProcess, timeoutMs = 30_00
     throw new Error(`Muse 360 server did not respond on ${url}/api/health within ${timeoutMs / 1000}s`);
   } finally {
     child.off('exit', onExit);
+    child.off('error', onError);
   }
 }
 
@@ -115,52 +128,78 @@ export async function startServer(opts: ServerSupervisorOpts): Promise<StartedSe
   child.stdout?.pipe(logStream, { end: false });
   child.stderr?.pipe(logStream, { end: false });
 
-  let stopping = false;
-  let exited = false;
-  child.on('exit', (code, signal) => {
-    exited = true;
-    if (!logStream.writableEnded) {
-      logStream.write(`--- Muse 360 Server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}) ---\n`);
-      logStream.end();
-    }
-    if (!stopping) opts.onUnexpectedExit?.(code, signal);
-  });
-
-  const stop = async () => {
-    if (stopping) return;
-    stopping = true;
-    if (exited || child.exitCode !== null || child.killed) {
-      if (!logStream.writableEnded) logStream.end();
-      return;
-    }
-
-    await new Promise<void>((resolve) => {
-      const killTimer = setTimeout(() => {
-        try { child.kill(process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* exited */ }
-        resolve();
-      }, 6000);
-      killTimer.unref();
-
-      child.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-
-      // Prefer clean IPC shutdown (works reliably on Windows + macOS + Linux), followed by SIGTERM.
-      if (child.connected) {
-        try { child.send({ type: 'shutdown' }); } catch { /* ignore */ }
-      }
-      if (process.platform !== 'win32') {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      }
-    });
+  let logClosed = false;
+  const closeLogStream = () => {
+    if (logClosed) return;
+    logClosed = true;
     if (!logStream.writableEnded) logStream.end();
   };
 
+  let stopping = false;
+  let exited = false;
+  let spawnError: Error | null = null;
+  child.once('error', (err) => {
+    spawnError = err;
+    if (!logClosed && !logStream.writableEnded) {
+      logStream.write(`--- Muse 360 Server failed to spawn: ${err.message} ---\n`);
+    }
+    closeLogStream();
+  });
+
+  child.on('exit', (code, signal) => {
+    exited = true;
+    if (!logClosed && !logStream.writableEnded) {
+      logStream.write(`--- Muse 360 Server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'}) ---\n`);
+    }
+    closeLogStream();
+    if (!stopping) opts.onUnexpectedExit?.(code, signal);
+  });
+
+  let stopPromise: Promise<boolean> | null = null;
+  const stop = (): Promise<boolean> => {
+    if (stopPromise) return stopPromise;
+    stopping = true;
+    stopPromise = (async () => {
+      if (spawnError) {
+        closeLogStream();
+        return false;
+      }
+      if (exited || child.exitCode !== null || child.killed) {
+        closeLogStream();
+        return child.exitCode === 0;
+      }
+
+      const clean = await new Promise<boolean>((resolve) => {
+        const killTimer = setTimeout(() => {
+          try { child.kill(process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* exited */ }
+          resolve(false);
+        }, 6000);
+        killTimer.unref();
+
+        child.once('exit', (code, signal) => {
+          clearTimeout(killTimer);
+          resolve(code === 0 && signal === null);
+        });
+
+        // Prefer clean IPC shutdown (works reliably on Windows + macOS + Linux), followed by SIGTERM.
+        if (child.connected) {
+          try { child.send({ type: 'shutdown' }); } catch { /* ignore */ }
+        }
+        if (process.platform !== 'win32') {
+          try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        }
+      });
+      closeLogStream();
+      return clean;
+    })();
+    return stopPromise;
+  };
+
   try {
-    await waitForHealth(url, child, 90_000);
+    await waitForHealth(url, child, () => spawnError, 90_000);
   } catch (err) {
-    await stop().catch(() => undefined);
+    await stop().catch(() => false);
+    closeLogStream();
     throw err;
   }
 

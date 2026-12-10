@@ -56,7 +56,7 @@ node scripts/fetch-bins.ts --target linux-arm64  && pnpm --dir apps/desktop dist
 
 ## Release Signing & Auto-Updates
 
-Tagging a release (`vX.Y.Z`) triggers `.github/workflows/desktop.yml`, which builds installers across macOS, Windows, and Linux, runs the automated `--smoke-test` (embedded Postgres 17 init → 36 migrations → `/api/health` → clean shutdown), and publishes artifacts to GitHub Releases.
+Tagging a release (`vX.Y.Z`) triggers `.github/workflows/desktop.yml`, which builds installers across macOS, Windows, and Linux, runs the automated `--smoke-test` (embedded Postgres 17 init → SQL migrations → `/api/health` → verified clean server and PostgreSQL fast shutdown, failing if shutdown is forced or errors), and publishes artifacts to GitHub Releases.
 
 Optional signing repository secrets:
 - **macOS:** `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`

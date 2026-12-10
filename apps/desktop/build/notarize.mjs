@@ -17,22 +17,30 @@ export default async function afterSign(context) {
   console.log(`Submitting ${appPath} to Apple notarytool…`);
   execFileSync('ditto', ['-c', '-k', '--keepParent', appPath, zipPath], { stdio: 'inherit' });
   try {
-    execFileSync(
-      'xcrun',
-      [
-        'notarytool',
-        'submit',
-        zipPath,
-        '--apple-id',
-        APPLE_ID,
-        '--password',
-        APPLE_APP_SPECIFIC_PASSWORD,
-        '--team-id',
-        APPLE_TEAM_ID,
-        '--wait',
-      ],
-      { stdio: 'inherit' },
-    );
+    try {
+      execFileSync(
+        'xcrun',
+        [
+          'notarytool',
+          'submit',
+          zipPath,
+          '--apple-id',
+          APPLE_ID,
+          '--password',
+          APPLE_APP_SPECIFIC_PASSWORD,
+          '--team-id',
+          APPLE_TEAM_ID,
+          '--wait',
+        ],
+        { stdio: 'inherit' },
+      );
+    } catch {
+      const sanitized = new Error(
+        'macOS notarization failed (check APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD, and notarytool output above).',
+      );
+      sanitized.stack = sanitized.message;
+      throw sanitized;
+    }
     execFileSync('xcrun', ['stapler', 'staple', appPath], { stdio: 'inherit' });
     console.log('macOS notarization and stapling complete.');
   } finally {
