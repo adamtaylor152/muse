@@ -75,3 +75,59 @@ test('library pages list and filter by genre, from TMDB details or imported meta
   assert.deepEqual(await genresOf('Heat'), ['Crime', 'Drama'], 'TMDB ID attached later wins over imported metadata');
   await app.close();
 });
+
+test('file stats triggers keep work totals and episode availability accurate across writes', { skip }, async () => {
+  const app = buildApp({ db });
+  await db.query(`delete from work`);
+  const { rows: [show] } = await db.query(`insert into work (kind, title, added_at, monitored) values ('series', 'Tracked Show', now(), true) returning id`);
+  const { rows: [other] } = await db.query(`insert into work (kind, title, added_at, monitored) values ('movie', 'Other Film', now(), true) returning id`);
+  const { rows: [ep1] } = await db.query(`insert into unit (work_id, kind, title, air_date, monitored) values ($1, 'episode', 'E1', current_date - 10, true) returning id`, [show.id]);
+  const { rows: [ep2] } = await db.query(`insert into unit (work_id, kind, title, air_date, monitored) values ($1, 'episode', 'E2', current_date - 5, true) returning id`, [show.id]);
+  const statusOf = async (id: string) => {
+    const idx = (await app.inject({ url: '/api/library/index' })).json() as { id: string; status: string }[];
+    return idx.find((e) => e.id === id)?.status;
+  };
+  const statsOf = async (id: string) => (await db.query(`select file_count, size_on_disk::bigint as size from work_file_stats where work_id = $1`, [id])).rows[0] ?? null;
+
+  assert.equal(await statusOf(show.id), 'wanted', 'no files yet');
+
+  // Insert files covering both episodes, plus a second (multi-version) copy of ep1.
+  const { rows: [f1] } = await db.query(`insert into file (work_id, unit_ids, path, size) values ($1, array[$2]::uuid[], '/tv/e1-1080p.mkv', 1000) returning id`, [show.id, ep1.id]);
+  const { rows: [f1b] } = await db.query(`insert into file (work_id, unit_ids, path, size) values ($1, array[$2]::uuid[], '/tv/e1-4k.mkv', 3000) returning id`, [show.id, ep1.id]);
+  assert.equal(await statusOf(show.id), 'wanted', 'ep2 still missing');
+
+  const { rows: [f2] } = await db.query(`insert into file (work_id, unit_ids, path, size) values ($1, array[$2]::uuid[], '/tv/e2.mkv', 2000) returning id`, [show.id, ep2.id]);
+  assert.equal(await statusOf(show.id), 'available', 'all aired monitored episodes have a file');
+  assert.deepEqual(await statsOf(show.id), { file_count: 3, size: '6000' });
+
+  // Delete one of the two copies of ep1: ep1 still has a file so the show stays available.
+  await db.query(`delete from file where id = $1`, [f1b.id]);
+  assert.equal(await statusOf(show.id), 'available', 'second copy still covers ep1');
+  assert.deepEqual(await statsOf(show.id), { file_count: 2, size: '3000' });
+
+  // Update size and unlink ep2 via unit_ids update.
+  await db.query(`update file set size = 1500 where id = $1`, [f1.id]);
+  await db.query(`update file set unit_ids = '{}' where id = $1`, [f2.id]);
+  assert.equal(await statusOf(show.id), 'wanted', 'ep2 unlinked');
+  assert.deepEqual(await statsOf(show.id), { file_count: 2, size: '3500' });
+
+  // Unmonitoring the missing episode or pushing its air_date to the future makes the show available again.
+  await db.query(`update unit set monitored = false where id = $1`, [ep2.id]);
+  assert.equal(await statusOf(show.id), 'available', 'unmonitored missing episode no longer blocks availability');
+  await db.query(`update unit set monitored = true, air_date = current_date + 30 where id = $1`, [ep2.id]);
+  assert.equal(await statusOf(show.id), 'available', 'unaired missing episode no longer blocks availability');
+  await db.query(`update unit set air_date = current_date - 1 where id = $1`, [ep2.id]);
+  assert.equal(await statusOf(show.id), 'wanted', 'aired missing episode blocks availability again');
+
+  // Move f2 to another work: old work loses count/size, new work gains them.
+  await db.query(`update file set work_id = $2 where id = $1`, [f2.id, other.id]);
+  assert.deepEqual(await statsOf(show.id), { file_count: 1, size: '1500' });
+  assert.deepEqual(await statsOf(other.id), { file_count: 1, size: '2000' });
+  assert.equal(await statusOf(other.id), 'available');
+
+  // Deleting the last file removes the work_file_stats row cleanly.
+  await db.query(`delete from file where id = $1`, [f1.id]);
+  assert.equal(await statsOf(show.id), null);
+  assert.equal(await statusOf(show.id), 'wanted');
+  await app.close();
+});
