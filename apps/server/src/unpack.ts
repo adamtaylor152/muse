@@ -28,7 +28,7 @@ async function ensureWritableTree(dir: string): Promise<void> {
   }
 }
 
-/** Removes any symbolic links extracted by external tools and restores directory permissions so traversal/cleanup never fails. */
+/** Removes any symbolic links extracted by external tools and restores directory/file permissions so traversal, import, and cleanup never fail. */
 async function sanitizeExtractedTree(dir: string): Promise<void> {
   await chmod(dir, 0o700).catch(() => undefined);
   const entries = await readdir(dir).catch(() => []);
@@ -40,6 +40,8 @@ async function sanitizeExtractedTree(dir: string): Promise<void> {
       await unlink(full).catch(() => undefined);
     } else if (st.isDirectory()) {
       await sanitizeExtractedTree(full);
+    } else if (st.isFile() && (st.mode & 0o400) === 0) {
+      await chmod(full, 0o600).catch(() => undefined);
     }
   }
 }
