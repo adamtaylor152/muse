@@ -1,12 +1,13 @@
 import { join } from 'node:path';
 import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
 import { prowlarrIndexers, type IndexerRelease } from '@muse/acquire';
-import { fromArrProfile, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
+import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, notifyHook, queueSnapshot, renamePlan, type IntegrationRow, unitsFor as unitsForSeason } from './acquire.ts';
-import { enqueue, getSetting, raise, setSetting } from './jobs.ts';
+import { can } from './auth.ts';
+import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
@@ -167,8 +168,15 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return r.rowCount ? reply.code(204).send() : reply.code(400).send({ error: 'Pick another default before deleting this one' });
   });
 
-  /** "Test this target": replays recently seen releases and the current library against an unsaved target. */
-  app.post<{ Body: { config: QualityTarget } }>('/api/quality/test', async (req) => {
+  /** "Test this target": replays recently seen releases, the current library, and any pasted sample titles against an unsaved target. */
+  app.post<{ Body: { config: QualityTarget; sampleTitles?: string[] } }>('/api/quality/test', async (req) => {
+    const samples = (req.body.sampleTitles ?? []).map((s) => s.trim()).filter(Boolean);
+    if (samples.length) {
+      return testTarget(
+        req.body.config,
+        samples.map((title) => ({ release: parse(title), title })),
+      );
+    }
     const { rows } = await db.query<{ title: string; size: number | null }>(
       `select distinct on (t) t as title, s as size from (
          select jsonb_array_elements(data->'top')->>'title' as t, null::float8 as s from activity where kind = 'search'
@@ -197,8 +205,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const { decisions } = await findReleases(db, req.params.id, want, f, req.query.version ?? null, 'interactive', text ? { text, anyTitle: true } : {});
     const body = decisions.map((d, i) => {
       const r = d.candidate.release;
+      const music = parseMusic(d.release.title);
       return {
         rank: i + 1, release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
+        music: music.formats.length ? music : null,
         // What the name says, for the sortable columns and for which episodes a release covers.
         facts: {
           quality: [r.resolution, r.source].filter(Boolean).join(' '), resolution: r.resolution ?? null, source: r.source ?? null, codec: r.videoCodec ?? null,
@@ -209,6 +219,39 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     recent.set(key, { at: Date.now(), body });
     if (recent.size > 200) recent.delete(recent.keys().next().value!);
     return body;
+  });
+
+  /** Admin: blocklist a bad/fake release directly from Interactive Search without downloading it first. */
+  app.post<{ Params: { id: string }; Body: { title: string; guid?: string; reason?: string } }>('/api/works/:id/blocklist', {
+    schema: {
+      params: uuidParam,
+      body: { type: 'object', required: ['title'], additionalProperties: false, properties: { title: { type: 'string', minLength: 1, maxLength: 500 }, guid: { type: 'string', maxLength: 500 }, reason: { type: 'string', maxLength: 300 } } },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can blocklist releases' });
+    await db.query(
+      `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, $4)`,
+      [req.params.id, req.body.title, req.body.guid ?? null, req.body.reason?.trim() || 'Blocked from interactive search'],
+    );
+    for (const k of [...recent.keys()]) if (k.includes(req.params.id)) recent.delete(k);
+    await logActivity(db, { kind: 'blocklisted', workId: req.params.id, message: `Blocklisted ${req.body.title}` });
+    return reply.code(201).send({ ok: true });
+  });
+
+  /** Admin: trigger an immediate automatic search for a single season (picks the best season pack or missing episodes). */
+  app.post<{ Params: { id: string; season: string } }>('/api/works/:id/season/:season/search', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, season: { type: 'string', pattern: '^\\d+$' } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search seasons' });
+    const season = Number(req.params.season);
+    const unitIds = await unitsFor(req.params.id, season);
+    if (!unitIds.length) return reply.code(404).send({ error: `No episodes found for season ${season}` });
+    const { decisions } = await findReleases(db, req.params.id, { season, unitIds, label: `Season ${season}` }, f, null, 'automatic');
+    const best = decisions.find((d) => d.accepted);
+    if (!best) return { grabbed: false, searched: decisions.length, message: `Searched ${decisions.length} releases for Season ${season}; none fit your Quality Target.` };
+    const grabId = await grab(db, req.params.id, unitIds, { release: best.release, verdict: best.verdict }, f, null);
+    if (!grabId) return reply.code(409).send({ error: 'No download client configured for this release protocol.' });
+    return reply.code(201).send({ grabbed: true, grabId, release: best.release.title, verdict: best.verdict });
   });
 
   /** Grabs a release. `season`/`episodes` say which episodes it covers when the name doesn't (or says it wrong). */
@@ -247,6 +290,51 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const remote = item.savePath ? join(item.savePath, item.name) : null;
     await enqueue(db, 'import-download', { grabId: req.params.id, path: remote && g ? await localPath(db, g.client_id, remote) : remote, remote }, { dedupeKey: `import-download:${req.params.id}` });
     return reply.code(202).send({ queued: true });
+  });
+
+  /** Admin: blocklist one failed/stalled grab and immediately queue a search for a replacement release. */
+  app.post<{ Params: { id: string } }>('/api/queue/:id/retry', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can retry downloads' });
+    const { rows: [g] } = await db.query<{ work_id: string; release: { title?: string; guid?: string }; client_item_id: string | null; cid: string | null; name: string | null; implementation: string | null; settings: Record<string, unknown> | null; enabled: boolean | null }>(
+      `select g.work_id, g.release, g.client_item_id, c.id as cid, c.name, c.implementation, c.settings, c.enabled
+       from grab g left join download_client c on c.id = g.client_id where g.id = $1`,
+      [req.params.id],
+    );
+    if (!g) return reply.code(404).send({ error: 'Not in the queue' });
+    if (g.cid && g.client_item_id) {
+      await clientFor({ id: g.cid, name: g.name!, implementation: g.implementation!, settings: g.settings!, enabled: Boolean(g.enabled) }, f).remove(g.client_item_id, true).catch(() => undefined);
+    }
+    if (g.release?.title) {
+      await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Retried from download queue')`, [g.work_id, g.release.title, g.release.guid ?? null]);
+    }
+    await db.query(`delete from grab where id = $1`, [req.params.id]);
+    await enqueue(db, 'search-work', { workId: g.work_id, manual: true }, { dedupeKey: `search-work:${g.work_id}` });
+    return reply.code(202).send({ queued: true });
+  });
+
+  /** Admin: blocklist all recent failed grabs and queue replacement searches in one click. */
+  app.post('/api/queue/retry-failed', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can retry downloads' });
+    const { rows } = await db.query<{ id: string; work_id: string; release: { title?: string; guid?: string } }>(
+      `select id, work_id, release from grab where status = 'failed' and updated_at > now() - interval '7 days'`,
+    );
+    const works = new Set<string>();
+    for (const g of rows) {
+      if (g.release?.title) {
+        await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Batch retry of failed downloads')`, [g.work_id, g.release.title, g.release.guid ?? null]);
+      }
+      works.add(g.work_id);
+    }
+    if (rows.length) await db.query(`delete from grab where id = any ($1::uuid[])`, [rows.map((r) => r.id)]);
+    for (const workId of works) await enqueue(db, 'search-work', { workId, manual: true }, { dedupeKey: `search-work:${workId}` });
+    return { retried: rows.length, works: works.size };
+  });
+
+  /** Admin: clear completed/failed history items from the active download queue view. */
+  app.delete('/api/queue/failed', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can clear failed downloads' });
+    const r = await db.query(`delete from grab where status = 'failed'`);
+    return { cleared: r.rowCount ?? 0 };
   });
 
   // ---------- Rename ----------

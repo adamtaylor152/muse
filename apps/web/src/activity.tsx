@@ -250,7 +250,7 @@ function DuplicateCopies() {
 }
 
 // ---------- Downloads ----------
-export type QueueRow = { id: string; workId: string; unitIds: string[]; title: string; release: string; status: string; error: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
+export type QueueRow = { id: string; workId: string; unitIds: string[]; title: string; release: string; status: string; error: string | null; verdict?: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
 
 export const queueLabel = (q: QueueRow) =>
   q.status === 'failed' ? `Failed: ${q.error ?? 'unknown error'}`
@@ -262,7 +262,12 @@ export const queueLabel = (q: QueueRow) =>
     : `${Math.round(q.progress * 100)}%${q.etaSeconds ? `, ${q.etaSeconds > 3600 ? `${Math.round(q.etaSeconds / 3600)} hr` : `${Math.max(1, Math.round(q.etaSeconds / 60))} min`} left` : ''}`;
 
 export function Queue() {
+  const admin = canDo(useMe(), 'admin');
   const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
+  const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
+  const [clientFilter, setClientFilter] = useState('');
+  const [busy, setBusy] = useState(false);
+
   const remove = async (q: QueueRow, blocklist: boolean) => {
     if (!confirm(`Remove ${q.release} from downloads?${blocklist ? ' Muse 360 won’t pick this release again and will look for another.' : ''}`)) return;
     try {
@@ -273,25 +278,90 @@ export function Queue() {
       toast((e as Error).message);
     }
   };
+  const retryOne = async (q: QueueRow) => {
+    try {
+      await api(`/queue/${q.id}/retry`, { method: 'POST' });
+      toast(`Blocklisted failed release and searching for another copy of ${q.title}.`);
+      reload();
+    } catch (e) { toast((e as Error).message); }
+  };
+  const retryAllFailed = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ retried: number; works: number }>('/queue/retry-failed', { method: 'POST' });
+      toast(r.retried ? `Retrying ${r.works} ${r.works === 1 ? 'title' : 'titles'} (${r.retried} failed ${r.retried === 1 ? 'release' : 'releases'} blocklisted).` : 'No failed downloads to retry.');
+      reload();
+    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
+  const clearFailed = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ cleared: number }>('/queue/failed', { method: 'DELETE' });
+      toast(`Cleared ${r.cleared} failed ${r.cleared === 1 ? 'download' : 'downloads'}.`);
+      reload();
+    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
+
+  const rows = data ?? [];
+  const clients = [...new Set(rows.map((q) => q.client).filter((c): c is string => Boolean(c)))].sort();
+  const activeCount = rows.filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status) && q.state !== 'stalled').length;
+  const stalledCount = rows.filter((q) => q.state === 'stalled').length;
+  const failedCount = rows.filter((q) => q.status === 'failed').length;
+  const shown = rows
+    .filter((q) => !clientFilter || q.client === clientFilter)
+    .filter((q) => {
+      if (filter === 'active') return ['grabbed', 'downloading', 'importing'].includes(q.status) && q.state !== 'stalled';
+      if (filter === 'stalled') return q.state === 'stalled';
+      if (filter === 'failed') return q.status === 'failed';
+      if (filter === 'completed') return q.status === 'imported' || q.state === 'completed' || q.state === 'seeding';
+      return true;
+    });
+
   return (
     <div className="page">
-      <div className="page-title-block">
-        <span className="page-kicker">Activity · Queue</span>
-        <h1 className="page-title">Downloads</h1>
+      <div className="page-head">
+        <div className="page-title-block">
+          <span className="page-kicker">Activity · Queue</span>
+          <h1 className="page-title">Downloads</h1>
+          <p className="lede">What Muse 360 is downloading right now — with why each release was chosen and one-click recovery.</p>
+        </div>
+        {admin && failedCount > 0 && (
+          <div className="toolbar">
+            <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void retryAllFailed()}>Retry all failed ({failedCount})</button>
+            <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void clearFailed()}>Clear failed</button>
+          </div>
+        )}
       </div>
-      <p className="lede">What Muse 360 is downloading right now. Progress updates live.</p>
-      {!data ? <p className="empty">Loading…</p> : !data.length ? (
+      {rows.length > 0 && (
+        <div className="toolbar" style={{ marginBottom: '0.85rem' }}>
+          <div className="chips" role="group" aria-label="Filter downloads">
+            <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All ({rows.length})</button>
+            <button aria-pressed={filter === 'active'} onClick={() => setFilter('active')}>Active ({activeCount})</button>
+            {stalledCount > 0 && <button aria-pressed={filter === 'stalled'} onClick={() => setFilter('stalled')}>Stalled ({stalledCount})</button>}
+            {failedCount > 0 && <button aria-pressed={filter === 'failed'} onClick={() => setFilter('failed')}>Failed ({failedCount})</button>}
+            <button aria-pressed={filter === 'completed'} onClick={() => setFilter('completed')}>Completed</button>
+          </div>
+          {clients.length > 1 && (
+            <select aria-label="Download client" value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
+              <option value="">All clients</option>
+              {clients.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+      {!data ? <p className="empty">Loading…</p> : !shown.length ? (
         <div className="empty-card">
           <LogoMark size={28} />
-          <p className="empty">Nothing downloading right now. Muse 360 checks your indexers regularly for wanted titles.</p>
+          <p className="empty">{rows.length ? 'No downloads match this filter.' : 'Nothing downloading right now. Muse 360 checks your indexers regularly for wanted titles.'}</p>
         </div>
       ) : (
         <ul className="rows">
-          {data.map((q) => (
+          {shown.map((q) => (
             <li key={q.id} className="row">
               <div className="row-main">
                 <Link to="/work/$id" params={{ id: q.workId }} className="row-title">{q.title}</Link>
                 <small className="muted row-sub">{q.release}{q.client ? `, via ${q.client}` : ''}{q.sizeBytes ? `, ${bytes(q.sizeBytes)}` : ''}</small>
+                {q.verdict && <small className="muted">Picked: {q.verdict}</small>}
                 <div className={q.status === 'failed' || q.state === 'stalled' ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${q.title} progress`} aria-valuenow={Math.round(q.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
                   <span style={{ width: `${q.progress * 100}%` }} />
                 </div>
@@ -302,6 +372,11 @@ export function Queue() {
                   {(q.state === 'completed' || q.state === 'seeding') && <button className="pill pill-white" onClick={() => api(`/queue/${q.id}/import`, { method: 'POST' }).then(reload, (e: Error) => toast(e.message))}>Import</button>}
                   <button className="pill pill-glass" onClick={() => remove(q, true)}>Try another release</button>
                   <button className="pill pill-glass" onClick={() => remove(q, false)}>Cancel</button>
+                </div>
+              )}
+              {admin && q.status === 'failed' && (
+                <div className="row-actions">
+                  <button className="pill pill-white pill-sm" onClick={() => void retryOne(q)}>Retry another release</button>
                 </div>
               )}
             </li>

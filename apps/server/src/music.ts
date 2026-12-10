@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { AcoustId, MusicBrainz, type AcoustIdMatch, type Fetch } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { can } from './auth.ts';
 import { enqueue, logActivity } from './jobs.ts';
 import { upsertWork } from './library.ts';
 
@@ -344,5 +345,42 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
        from work w where w.kind = 'album' and w.metadata->>'parentWorkId' = $1 order by w.year desc nulls last, w.title`, [req.params.id],
     );
     return { artist, albums };
+  });
+
+  /** Admin: change an artist's album monitoring strategy ('all', 'future', 'none') and optionally apply to existing albums. */
+  app.patch<{ Params: { id: string }; Body: { monitorAlbums: MonitorAlbums; applyToExisting?: boolean } }>('/api/music/artists/:id/monitor', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', required: ['monitorAlbums'], additionalProperties: false, properties: { monitorAlbums: { enum: ['all', 'future', 'none'] }, applyToExisting: { type: 'boolean' } } },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can update artist monitoring' });
+    const r = await db.query(`update work set metadata = metadata || jsonb_build_object('monitorAlbums', $2::text), updated_at = now() where id = $1 and kind = 'artist'`, [req.params.id, req.body.monitorAlbums]);
+    if (!r.rowCount) return reply.code(404).send({ error: 'Artist not found' });
+    let albumsUpdated = 0;
+    if (req.body.applyToExisting) {
+      const today = new Date().toISOString().slice(0, 10);
+      const u = req.body.monitorAlbums === 'all'
+        ? await db.query(`update work set monitored = true where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
+        : req.body.monitorAlbums === 'none'
+          ? await db.query(`update work set monitored = false where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
+          : await db.query(`update work set monitored = (metadata->>'releaseDate' is null or metadata->>'releaseDate' > $2) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id, today]);
+      albumsUpdated = u.rowCount ?? 0;
+    }
+    return { ok: true, monitorAlbums: req.body.monitorAlbums, albumsUpdated };
+  });
+
+  /** Admin: queue automatic release searches for every monitored album of an artist that is missing files. */
+  app.post<{ Params: { id: string } }>('/api/music/artists/:id/search-missing', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search albums' });
+    const { rows } = await db.query<{ id: string }>(
+      `select w.id from work w where w.kind = 'album' and w.monitored and w.metadata->>'parentWorkId' = $1
+         and not exists (select 1 from file f where f.work_id = w.id)`,
+      [req.params.id],
+    );
+    for (const a of rows) await enqueue(db, 'search-work', { workId: a.id, manual: true }, { dedupeKey: `search-work:${a.id}` });
+    return reply.code(202).send({ queued: rows.length });
   });
 }
