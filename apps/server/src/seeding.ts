@@ -61,6 +61,78 @@ function indexerOpts(row: { options?: Record<string, unknown> }): IndexerOptions
   return { ...INDEXER_OPTIONS, ...(row.options ?? {}) };
 }
 
+/** Evaluates whether a torrent is still within its tracker's Hit-and-Run (H&R) minimum obligation. */
+export function evaluateHitAndRun(
+  ratio: number | null | undefined,
+  seedingMinutes: number,
+  opts: Partial<IndexerOptions>,
+): { protected: boolean; remainingMinutes: number; remainingRatio: number } {
+  const minRatio = Number(opts.minSeedRatio ?? 0);
+  const minTime = Number(opts.minSeedTimeMinutes ?? 0);
+  if (minRatio <= 0 && minTime <= 0) return { protected: false, remainingMinutes: 0, remainingRatio: 0 };
+  const curRatio = ratio ?? 0;
+  const metRatio = minRatio > 0 && curRatio >= minRatio;
+  const metTime = minTime > 0 && seedingMinutes >= minTime;
+  // Most private trackers clear H&R once either ratio >= minRatio OR seed time >= minTime (or whichever is configured).
+  if (metRatio || metTime) return { protected: false, remainingMinutes: 0, remainingRatio: 0 };
+  return {
+    protected: true,
+    remainingMinutes: minTime > 0 ? Math.max(0, minTime - seedingMinutes) : 0,
+    remainingRatio: minRatio > 0 ? Math.max(0, Number((minRatio - curRatio).toFixed(2))) : 0,
+  };
+}
+
+/** Returns the set of workIds that currently have an actively seeding torrent protected by Hit-and-Run rules. */
+export async function hitAndRunProtectedWorkIds(db: pg.Pool, workIds: string[], f?: typeof fetch): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!workIds.length) return out;
+  const [clientsRes, indexersRes, grabsRes] = await Promise.all([
+    db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled`),
+    db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`),
+    db.query<{ work_id: string; client_id: string; client_item_id: string; release: IndexerRelease }>(
+      `select work_id, client_id, client_item_id, release from grab
+       where work_id = any ($1::uuid[]) and client_id is not null and client_item_id is not null and status in ('grabbed', 'downloading', 'imported')`,
+      [workIds],
+    ),
+  ]);
+  if (!grabsRes.rows.length) return out;
+
+  const byIndexer = new Map(indexersRes.rows.map((i) => [i.name, indexerOpts(i)]));
+  const relevantGrabs = grabsRes.rows.filter((g) => {
+    const o = byIndexer.get(g.release?.indexer ?? '') ?? INDEXER_OPTIONS;
+    return Number(o.minSeedRatio ?? 0) > 0 || Number(o.minSeedTimeMinutes ?? 0) > 0;
+  });
+  if (!relevantGrabs.length) return out;
+
+  const grabsByClient = new Map<string, Map<string, typeof relevantGrabs[number]>>();
+  for (const g of relevantGrabs) {
+    let m = grabsByClient.get(g.client_id);
+    if (!m) { m = new Map(); grabsByClient.set(g.client_id, m); }
+    m.set(g.client_item_id.toLowerCase(), g);
+  }
+
+  for (const row of clientsRes.rows) {
+    const clientGrabs = grabsByClient.get(row.id);
+    if (!clientGrabs?.size) continue;
+    const client = clientFor(row, f);
+    if (client.protocol !== 'torrent') continue;
+    const items = await client.list().catch(() => null);
+    if (!items) {
+      // Fail-safe: if the torrent client is temporarily unreachable, protect works with active H&R obligations from deletion.
+      for (const g of clientGrabs.values()) out.add(g.work_id);
+      continue;
+    }
+    for (const item of items) {
+      const g = clientGrabs.get(item.id.toLowerCase());
+      if (!g) continue;
+      const o = byIndexer.get(g.release?.indexer ?? '') ?? INDEXER_OPTIONS;
+      const hnr = evaluateHitAndRun(item.ratio, Math.floor((item.seedingSeconds ?? 0) / 60), o);
+      if (hnr.protected) out.add(g.work_id);
+    }
+  }
+  return out;
+}
+
 /**
  * Evaluates all completed/imported torrent grabs against their indexer's seedRatioLimit and seedTimeMinutes.
  * Removes torrents whose ratio OR seed-time goal is met (keeping library hardlinks intact).
@@ -132,6 +204,11 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
 
       const ratio = item.ratio ?? 0;
       const seedingMinutes = Math.floor((item.seedingSeconds ?? 0) / 60);
+      const hnr = evaluateHitAndRun(ratio, seedingMinutes, opts);
+      if (hnr.protected) {
+        skipped++;
+        continue;
+      }
       const metRatio = ratioLimit > 0 && ratio >= ratioLimit;
       const metTime = timeLimitMin > 0 && seedingMinutes >= timeLimitMin;
 
@@ -177,14 +254,18 @@ export type AuditedTorrent = {
   workId: string | null;
   workTitle: string | null;
   indexer: string | null;
+  hnrProtected: boolean;
+  hnrRemainingMinutes: number;
+  hnrRemainingRatio: number;
   issue: 'tracker-error' | 'orphaned' | null;
   issueDetail: string | null;
 };
 
-/** Inspects every enabled torrent client for orphaned torrents and unregistered/failing trackers. */
+/** Inspects every enabled torrent client for orphaned torrents, unregistered trackers, and active H&R obligations. */
 export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
-  const [clientsRes, grabsRes, filesRes] = await Promise.all([
+  const [clientsRes, indexersRes, grabsRes, filesRes] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by name`),
+    db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`),
     db.query<{ client_id: string; client_item_id: string; work_id: string; work_title: string; indexer: string | null }>(
       `select g.client_id, g.client_item_id, g.work_id, w.title as work_title, g.release->>'indexer' as indexer
        from grab g join work w on w.id = g.work_id where g.client_item_id is not null`,
@@ -193,6 +274,7 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
       `select work_id, path, size::text, release_title from file`,
     ),
   ]);
+  const byIndexer = new Map(indexersRes.rows.map((i) => [i.name, indexerOpts(i)]));
 
   const grabMap = new Map<string, { workId: string; workTitle: string; indexer: string | null }>();
   for (const g of grabsRes.rows) {
@@ -251,6 +333,10 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
         ? 'tracker-error'
         : (!matchesLibraryFile && !isActiveDownload ? 'orphaned' : null);
 
+      const seedingMinutes = Math.floor((item.seedingSeconds ?? 0) / 60);
+      const ixOpts = byIndexer.get(grabHit?.indexer ?? '') ?? INDEXER_OPTIONS;
+      const hnr = evaluateHitAndRun(item.ratio, seedingMinutes, ixOpts);
+
       torrents.push({
         clientId: row.id,
         clientName: row.name,
@@ -259,12 +345,15 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
         sizeBytes: item.sizeBytes,
         state: item.state,
         ratio: item.ratio ?? null,
-        seedingMinutes: Math.floor((item.seedingSeconds ?? 0) / 60),
+        seedingMinutes,
         category: item.category ?? null,
         savePath: item.savePath ?? null,
         workId: grabHit?.workId ?? null,
         workTitle: grabHit?.workTitle ?? null,
         indexer: grabHit?.indexer ?? null,
+        hnrProtected: hnr.protected,
+        hnrRemainingMinutes: hnr.remainingMinutes,
+        hnrRemainingRatio: hnr.remainingRatio,
         issue,
         issueDetail: trackerErr ?? (issue === 'orphaned' ? 'Not linked to any Muse 360 download or library file' : null),
       });
@@ -281,6 +370,7 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
     summary: {
       total: torrents.length,
       seeding: torrents.filter((t) => t.state === 'seeding').length,
+      hnrProtected: torrents.filter((t) => t.hnrProtected).length,
       orphaned: orphaned.length,
       trackerErrors: trackerErrors.length,
       reclaimableBytes,

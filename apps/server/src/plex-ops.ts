@@ -5,7 +5,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { logActivity } from './jobs.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
-import { downloadOpenSubtitle, openSubtitlesKey, searchOpenSubtitles, type SubtitleCandidate } from './subtitles.ts';
+import { openSubtitlesKey, type SubtitleCandidate } from './subtitles.ts';
 
 export type { SubtitleCandidate };
 
@@ -127,30 +127,6 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     }
     await logActivity(db, { kind: 'plex-action', workId: req.params.id, message: `Requested ${req.body.action === 'analyze' ? 'analysis' : 'metadata refresh'} on ${row.name}` });
     return { ok: true };
-  });
-
-  /** Search OpenSubtitles REST API for clean SRT subtitles matching this work (by IMDb/TMDB ID or title). */
-  app.post<{ Params: { id: string }; Body: { language?: string } }>('/api/works/:id/subtitles/search', {
-    schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: { language: { type: 'string', pattern: '^[a-z]{2,3}$' } } } },
-  }, async (req, reply) => {
-    const res = await searchOpenSubtitles(db, req.params.id, req.body?.language ?? 'en', fetchImpl);
-    if (!res.ok) return reply.code(res.status).send({ error: res.error });
-    return { results: res.results };
-  });
-
-  /** Admin: download an OpenSubtitles SRT right next to a library video file and ask media servers to refresh that folder. */
-  app.post<{ Params: { id: string }; Body: { fileId: number; targetFileId: string; language?: string } }>('/api/works/:id/subtitles/download', {
-    schema: {
-      params: uuidParam,
-      body: { type: 'object', required: ['fileId', 'targetFileId'], additionalProperties: false, properties: { fileId: { type: 'integer', minimum: 1 }, targetFileId: { type: 'string', format: 'uuid' }, language: { type: 'string', pattern: '^[a-z]{2,3}$' } } },
-    },
-  }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can save subtitle files' });
-    const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
-    if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
-    const dl = await downloadOpenSubtitle(db, req.params.id, file.path, req.body.fileId, req.body.language ?? 'en', fetchImpl);
-    if (!dl.ok) return reply.code(dl.status).send({ error: dl.error });
-    return dl;
   });
 
   // ---------- 3. Artwork & Metadata Curation ----------

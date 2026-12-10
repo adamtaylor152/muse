@@ -1,6 +1,13 @@
-// Automated background & on-demand SRT subtitle fetching via OpenSubtitles (Bazarr replacement).
-import { access, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+// Full Bazarr-grade Subtitle Studio:
+// pulls multi-provider subtitles (OpenSubtitles, Subdl, Podnapisi, AnimeTosho) from MUSE's Aggregator API first
+// (zero local API key required) with direct OpenSubtitles fallback, plus HI/ad cleaning, ±ms timing shift,
+// embedded MKV/MP4 SRT extraction, and ffsubsync/alass audio timing alignment.
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { access, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import type { Aggregator } from '@muse/cache';
 import type { Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -11,13 +18,16 @@ import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 import { allowedRatings } from './routes-people.ts';
 
+const execFileP = promisify(execFile);
 const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
+const SUB_EXT = /\.(srt|ass|ssa|vtt|sub)$/i;
 
 export type SubtitlePolicy = {
   enabled: boolean;
   languages: string[];
   fix4kBurnIn: boolean;
   hearingImpaired: boolean;
+  autoClean: boolean;
 };
 
 export const DEFAULT_SUBTITLE_POLICY: SubtitlePolicy = {
@@ -25,16 +35,22 @@ export const DEFAULT_SUBTITLE_POLICY: SubtitlePolicy = {
   languages: ['en'],
   fix4kBurnIn: true,
   hearingImpaired: false,
+  autoClean: false,
 };
 
 export type SubtitleCandidate = {
-  fileId: number;
+  id: string;
+  provider: 'opensubtitles' | 'subdl' | 'podnapisi' | 'animetosho';
+  fileId?: number;
   release: string;
   language: string;
+  format: 'srt' | 'ass' | 'vtt';
   hearingImpaired: boolean;
+  forced?: boolean;
   downloadCount: number;
   ratings: number;
   fromTrusted: boolean;
+  score?: number;
 };
 
 export async function openSubtitlesKey(db: pg.Pool): Promise<string | undefined> {
@@ -52,33 +68,149 @@ export async function getSubtitlePolicy(db: pg.Pool): Promise<SubtitlePolicy> {
     languages: langs.length ? langs : DEFAULT_SUBTITLE_POLICY.languages,
     fix4kBurnIn: raw.fix4kBurnIn ?? DEFAULT_SUBTITLE_POLICY.fix4kBurnIn,
     hearingImpaired: Boolean(raw.hearingImpaired),
+    autoClean: Boolean(raw.autoClean),
   };
 }
 
-export function subtitlePathFor(videoPath: string, language: string): string {
+export function subtitlePathFor(videoPath: string, language: string, format: 'srt' | 'ass' | 'vtt' = 'srt'): string {
   const ext = extname(videoPath);
   const stem = ext ? videoPath.slice(0, -ext.length) : videoPath;
-  return `${stem}.${language.toLowerCase()}.srt`;
+  return `${stem}.${language.toLowerCase()}.${format}`;
 }
+
+async function writeAtomicText(destPath: string, content: string): Promise<void> {
+  const tmp = join(dirname(destPath), `.sub-${randomUUID()}.tmp`);
+  try {
+    await writeFile(tmp, content, 'utf8');
+    await rename(tmp, destPath);
+  } catch (err) {
+    await unlink(tmp).catch(() => undefined);
+    throw err;
+  }
+}
+
+// ---------- Subtitle Cleaning & Timestamp Shifting Utilities ----------
+
+const AD_CUE_RE = /(opensubtitles\.org|subscene\.com|addic7ed\.com|podnapisi\.net|subdl\.com|yify\s*subtitles|sync(?:ed)?\s*(?:&|and)\s*correct(?:ed)?\s*by|subtitles?\s*by\b|advertise your product|support us and become vip)/i;
+
+/** Strips hearing-impaired sound/speaker cues (`[music playing]`, `(sighs)`, `♪ ... ♪`) and watermark/ad cues from an SRT. */
+export function cleanSubtitleContent(raw: string): { content: string; removedCues: number; cleanedLines: number } {
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\uFEFF/, '');
+  const blocks = normalized.split(/\n{2,}/);
+  const kept: string[] = [];
+  let removedCues = 0;
+  let cleanedLines = 0;
+  let seq = 1;
+
+  for (const block of blocks) {
+    const lines = block.split('\n');
+    const tsIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tsIdx < 0) continue;
+    const timing = lines[tsIdx]!;
+    const textLines = lines.slice(tsIdx + 1);
+    const joined = textLines.join(' ');
+    if (AD_CUE_RE.test(joined)) {
+      removedCues++;
+      continue;
+    }
+
+    const outLines: string[] = [];
+    for (const line of textLines) {
+      let next = line
+        // Strip bracketed / parenthesized HI annotations like [music playing], (sighs)
+        .replace(/\[[^\]]*\]/g, '')
+        .replace(/\([^)]*\)/g, '')
+        // Strip music-note-only cues
+        .replace(/^[\s♪♫#*]+$/g, '')
+        // Strip ALL-CAPS speaker prefixes like "PAUL: " or "- CHANI: "
+        .replace(/^(\s*-?\s*)[A-Z][A-Z0-9 .'-]{1,22}:\s+/, '$1')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      if (next === '-' || next === '♪' || next === '♫') next = '';
+      if (next !== line.trim()) cleanedLines++;
+      if (next) outLines.push(next);
+    }
+
+    if (!outLines.length) {
+      removedCues++;
+      continue;
+    }
+    kept.push(`${seq++}\n${timing}\n${outLines.join('\n')}`);
+  }
+
+  return { content: kept.length ? `${kept.join('\n\n')}\n` : '', removedCues, cleanedLines };
+}
+
+const formatSrtTs = (ms: number, sep: ',' | '.'): string => {
+  const clamped = Math.max(0, Math.round(ms));
+  const h = Math.floor(clamped / 3_600_000);
+  const m = Math.floor((clamped % 3_600_000) / 60_000);
+  const s = Math.floor((clamped % 60_000) / 1000);
+  const rem = clamped % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(rem).padStart(3, '0')}`;
+};
+
+/** Shifts all SRT/VTT cue timestamps by `offsetMs` (positive delays, negative advances, clamped at 00:00:00). */
+export function shiftSubtitleContent(raw: string, offsetMs: number): { content: string; shiftedCues: number } {
+  let shiftedCues = 0;
+  const content = raw.replace(
+    /(\d{2}):(\d{2}):(\d{2})([,.])(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})([,.])(\d{3})/g,
+    (_, h1: string, m1: string, s1: string, sep1: ',' | '.', ms1: string, h2: string, m2: string, s2: string, sep2: ',' | '.', ms2: string) => {
+      shiftedCues++;
+      const t1 = Number(h1) * 3_600_000 + Number(m1) * 60_000 + Number(s1) * 1000 + Number(ms1) + offsetMs;
+      const t2 = Number(h2) * 3_600_000 + Number(m2) * 60_000 + Number(s2) * 1000 + Number(ms2) + offsetMs;
+      return `${formatSrtTs(t1, sep1)} --> ${formatSrtTs(t2, sep2)}`;
+    },
+  );
+  return { content, shiftedCues };
+}
+
+// ---------- Search & Download (Aggregator-first, direct OpenSubtitles fallback) ----------
 
 export async function searchOpenSubtitles(
   db: pg.Pool,
   workId: string,
   language: string,
   fetchImpl: Fetch = fetch,
-  opts: { season?: number; episode?: number } = {},
-): Promise<{ ok: true; results: SubtitleCandidate[] } | { ok: false; status: number; error: string }> {
-  const apiKey = await openSubtitlesKey(db);
-  if (!apiKey) return { ok: false, status: 400, error: 'Set OPENSUBTITLES_API_KEY (or add it in Settings → Metadata keys) to search subtitles.' };
-
-  const { rows: [w] } = await db.query<{ title: string; year: number | null; kind: string; imdb: string | null; tmdb: string | null }>(
+  opts: { season?: number; episode?: number; agg?: Aggregator; providers?: string } = {},
+): Promise<{ ok: true; source: 'aggregator' | 'direct'; providersQueried?: string[]; results: SubtitleCandidate[] } | { ok: false; status: number; error: string }> {
+  const { rows: [w] } = await db.query<{ title: string; year: number | null; kind: string; imdb: string | null; tmdb: string | null; anidb: string | null }>(
     `select w.title, w.year, w.kind,
        (select value from external_id where work_id = w.id and provider = 'imdb' and status = 'current' limit 1) as imdb,
-       (select value from external_id where work_id = w.id and provider = 'tmdb' and status = 'current' limit 1) as tmdb
+       (select value from external_id where work_id = w.id and provider = 'tmdb' and status = 'current' limit 1) as tmdb,
+       (select value from external_id where work_id = w.id and provider = 'anidb' and status = 'current' limit 1) as anidb
      from work w where w.id = $1`,
     [workId],
   );
   if (!w) return { ok: false, status: 404, error: 'Title not found' };
+
+  // 1. Try MUSE Aggregator API first (zero local API keys, multi-provider + shared Postgres cache).
+  if (opts.agg) {
+    const aggParams: Record<string, string> = {
+      language: language.toLowerCase(),
+      query: w.title,
+      ...(w.imdb ? { imdb: w.imdb } : {}),
+      ...(w.tmdb ? { tmdb: w.tmdb } : {}),
+      ...(w.anidb ? { anidb: w.anidb, anime: '1' } : {}),
+      ...(opts.season !== undefined ? { season: String(opts.season) } : {}),
+      ...(opts.episode !== undefined ? { episode: String(opts.episode) } : {}),
+      ...(opts.providers ? { providers: opts.providers } : {}),
+    };
+    const aggRes = await opts.agg.subtitlesSearch<{
+      language: string;
+      providersQueried: string[];
+      results: SubtitleCandidate[];
+    }>(aggParams);
+    if (aggRes && Array.isArray(aggRes.results)) {
+      return { ok: true, source: 'aggregator', providersQueried: aggRes.providersQueried ?? [], results: aggRes.results };
+    }
+  }
+
+  // 2. Fallback to direct OpenSubtitles API when a local key is configured.
+  const apiKey = await openSubtitlesKey(db);
+  if (!apiKey) {
+    return { ok: false, status: 400, error: 'Set OPENSUBTITLES_API_KEY (or connect the MUSE Aggregator) to search subtitles.' };
+  }
 
   const qs = new URLSearchParams({ languages: language });
   if (w.imdb) {
@@ -114,16 +246,59 @@ export async function searchOpenSubtitles(
     .map((d) => d.attributes)
     .filter((a): a is NonNullable<typeof a> => Boolean(a?.files?.[0]?.file_id))
     .slice(0, 15)
-    .map((a) => ({
-      fileId: Number(a.files![0]!.file_id),
-      release: String(a.release ?? w.title),
-      language: String(a.language ?? language),
-      hearingImpaired: Boolean(a.hearing_impaired),
-      downloadCount: Number(a.download_count ?? 0),
-      ratings: Number(a.ratings ?? 0),
-      fromTrusted: Boolean(a.from_trusted),
-    }));
-  return { ok: true, results };
+    .map((a) => {
+      const fid = Number(a.files![0]!.file_id);
+      return {
+        id: `opensubtitles:${fid}`,
+        provider: 'opensubtitles' as const,
+        fileId: fid,
+        release: String(a.release ?? w.title),
+        language: String(a.language ?? language),
+        format: 'srt' as const,
+        hearingImpaired: Boolean(a.hearing_impaired),
+        downloadCount: Number(a.download_count ?? 0),
+        ratings: Number(a.ratings ?? 0),
+        fromTrusted: Boolean(a.from_trusted),
+      };
+    });
+  return { ok: true, source: 'direct', providersQueried: ['opensubtitles'], results };
+}
+
+export async function downloadSubtitleCandidate(
+  db: pg.Pool,
+  workId: string,
+  videoPath: string,
+  candidateId: string,
+  language: string,
+  fetchImpl: Fetch = fetch,
+  opts: { agg?: Aggregator; format?: 'srt' | 'ass' | 'vtt' } = {},
+): Promise<{ ok: true; path: string; provider: string; cached?: boolean } | { ok: false; status: number; error: string }> {
+  const policy = await getSubtitlePolicy(db);
+  const preferredFmt = opts.format ?? 'srt';
+
+  // 1. Try MUSE Aggregator download first (serves cached subtitle payload across all installs).
+  if (opts.agg) {
+    const dl = await opts.agg.subtitlesDownload(candidateId, preferredFmt);
+    if (dl?.content) {
+      const finalContent = policy.autoClean && dl.format === 'srt' ? cleanSubtitleContent(dl.content).content : dl.content;
+      const outPath = subtitlePathFor(videoPath, language, dl.format);
+      await writeAtomicText(outPath, finalContent);
+      await refreshMediaServers(db, [dirname(outPath)], fetchImpl).catch(() => {});
+      await logActivity(db, {
+        kind: 'subtitle-downloaded',
+        workId,
+        message: `Saved ${language.toUpperCase()} ${dl.format.toUpperCase()} subtitle from ${dl.provider} next to ${basename(videoPath)}`,
+      });
+      return { ok: true, path: outPath, provider: dl.provider, cached: dl.cached };
+    }
+  }
+
+  // 2. Fallback to direct OpenSubtitles when candidate is an OpenSubtitles numeric ID and local key is configured.
+  const osMatch = /^opensubtitles:(\d+)$/.exec(candidateId);
+  if (osMatch) {
+    return downloadOpenSubtitle(db, workId, videoPath, Number(osMatch[1]), language, fetchImpl);
+  }
+  return { ok: false, status: 502, error: 'Could not download subtitle from the MUSE Aggregator' };
 }
 
 export async function downloadOpenSubtitle(
@@ -133,7 +308,7 @@ export async function downloadOpenSubtitle(
   fileId: number,
   language: string,
   fetchImpl: Fetch = fetch,
-): Promise<{ ok: true; path: string } | { ok: false; status: number; error: string }> {
+): Promise<{ ok: true; path: string; provider: 'opensubtitles' } | { ok: false; status: number; error: string }> {
   const apiKey = await openSubtitlesKey(db);
   if (!apiKey) return { ok: false, status: 400, error: 'OpenSubtitles API key not configured.' };
 
@@ -148,17 +323,19 @@ export async function downloadOpenSubtitle(
 
   const srtRes = await fetchImpl(link, { headers: { 'User-Agent': 'Muse360 v1.0' } });
   if (!srtRes.ok) return { ok: false, status: 502, error: `Couldn’t fetch subtitle file (HTTP ${srtRes.status})` };
-  const srtText = await srtRes.text();
+  const rawText = await srtRes.text();
+  const policy = await getSubtitlePolicy(db);
+  const srtText = policy.autoClean ? cleanSubtitleContent(rawText).content : rawText;
 
   const outPath = subtitlePathFor(videoPath, language);
-  await writeFile(outPath, srtText, 'utf8');
+  await writeAtomicText(outPath, srtText);
   await refreshMediaServers(db, [dirname(outPath)], fetchImpl).catch(() => {});
   await logActivity(db, {
     kind: 'subtitle-downloaded',
     workId,
     message: `Saved ${language.toUpperCase()} SRT subtitle next to ${videoPath.split('/').pop()}`,
   });
-  return { ok: true, path: outPath };
+  return { ok: true, path: outPath, provider: 'opensubtitles' };
 }
 
 function pickBestCandidate(candidates: SubtitleCandidate[], preferHi: boolean): SubtitleCandidate | undefined {
@@ -166,6 +343,7 @@ function pickBestCandidate(candidates: SubtitleCandidate[], preferHi: boolean): 
   return [...candidates].sort((a, b) => {
     const hiScore = (c: SubtitleCandidate) => (preferHi ? (c.hearingImpaired ? 1 : 0) : (c.hearingImpaired ? 0 : 1));
     if (hiScore(b) !== hiScore(a)) return hiScore(b) - hiScore(a);
+    if ((b.score ?? 0) !== (a.score ?? 0)) return (b.score ?? 0) - (a.score ?? 0);
     if (Number(b.fromTrusted) !== Number(a.fromTrusted)) return Number(b.fromTrusted) - Number(a.fromTrusted);
     if (b.ratings !== a.ratings) return b.ratings - a.ratings;
     return b.downloadCount - a.downloadCount;
@@ -174,16 +352,16 @@ function pickBestCandidate(candidates: SubtitleCandidate[], preferHi: boolean): 
 
 /**
  * Background / post-import subtitle scanner: checks library video files for missing preferred-language SRT sidecars
- * and downloads the highest-scoring clean SRT from OpenSubtitles next to each file.
+ * and downloads the highest-scoring clean subtitle from the Aggregator API (or direct OpenSubtitles fallback).
  */
 export async function fetchMissingSubtitles(
   db: pg.Pool,
   fetchImpl: Fetch = fetch,
-  opts: { workId?: string; force?: boolean; limit?: number } = {},
+  opts: { workId?: string; force?: boolean; limit?: number; agg?: Aggregator } = {},
 ): Promise<{ scanned: number; downloaded: number; skipped: number; errors: number }> {
   const policy = await getSubtitlePolicy(db);
   if (!policy.enabled && !opts.force) return { scanned: 0, downloaded: 0, skipped: 0, errors: 0 };
-  if (!(await openSubtitlesKey(db))) return { scanned: 0, downloaded: 0, skipped: 0, errors: 0 };
+  if (!opts.agg && !(await openSubtitlesKey(db))) return { scanned: 0, downloaded: 0, skipped: 0, errors: 0 };
 
   const limit = Math.max(1, Math.min(100, opts.limit ?? 20));
   const { rows: files } = await db.query<{
@@ -213,7 +391,6 @@ export async function fetchMissingSubtitles(
 
   for (const file of files) {
     scanned++;
-    // Skip files that don't actually exist on this host's filesystem.
     try {
       await access(file.path);
     } catch {
@@ -232,7 +409,10 @@ export async function fetchMissingSubtitles(
         file.workId,
         lang,
         fetchImpl,
-        file.kind === 'series' && file.season !== null && file.episode !== null ? { season: file.season, episode: file.episode } : {},
+        {
+          agg: opts.agg,
+          ...(file.kind === 'series' && file.season !== null && file.episode !== null ? { season: file.season, episode: file.episode } : {}),
+        },
       ).catch(() => ({ ok: false as const, status: 502, error: 'search failed' }));
       if (!search.ok) {
         errors++;
@@ -243,7 +423,8 @@ export async function fetchMissingSubtitles(
         skipped++;
         continue;
       }
-      const dl = await downloadOpenSubtitle(db, file.workId, file.path, best.fileId, lang, fetchImpl).catch(() => ({ ok: false as const, status: 502, error: 'download failed' }));
+      const dl = await downloadSubtitleCandidate(db, file.workId, file.path, best.id, lang, fetchImpl, { agg: opts.agg, format: best.format })
+        .catch(() => ({ ok: false as const, status: 502, error: 'download failed' }));
       if (dl.ok) downloaded++;
       else errors++;
     }
@@ -252,11 +433,41 @@ export async function fetchMissingSubtitles(
   return { scanned, downloaded, skipped, errors };
 }
 
-export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
-  app.get('/api/settings/subtitles', async () => ({
-    ...(await getSubtitlePolicy(db)),
-    configured: Boolean(await openSubtitlesKey(db)),
-  }));
+export type SubtitleToolRunner = (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
+const defaultToolRunner: SubtitleToolRunner = (bin, args, timeoutMs) => execFileP(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+
+async function assertSidecarOwnedByWork(db: pg.Pool, workId: string, rawPath: string): Promise<string> {
+  const target = resolve(rawPath);
+  if (!SUB_EXT.test(target)) {
+    throw Object.assign(new Error('Only subtitle sidecar files (.srt, .ass, .vtt, .sub) are allowed here'), { statusCode: 400 });
+  }
+  const { rows: files } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [workId]);
+  const allowedDirs = new Set(files.map((x) => resolve(dirname(x.path))));
+  if (!allowedDirs.has(resolve(dirname(target)))) {
+    throw Object.assign(new Error('Subtitle file does not belong to this title’s folder'), { statusCode: 400 });
+  }
+  return target;
+}
+
+export function subtitleRoutes(
+  app: FastifyInstance,
+  { db, fetch: f, agg, runner = defaultToolRunner }: { db: pg.Pool; fetch?: Fetch; agg?: Aggregator; runner?: SubtitleToolRunner },
+) {
+  const isConfigured = async () => Boolean(agg || (await openSubtitlesKey(db)));
+
+  app.get('/api/settings/subtitles', async () => {
+    const [policy, localKey, aggProviders] = await Promise.all([
+      getSubtitlePolicy(db),
+      openSubtitlesKey(db),
+      agg?.subtitlesProviders().catch(() => undefined),
+    ]);
+    return {
+      ...policy,
+      configured: Boolean(agg || localKey),
+      source: agg ? 'aggregator' : localKey ? 'direct' : 'none',
+      providers: aggProviders?.providers ?? (localKey ? [{ name: 'opensubtitles', configured: true, available: true, cooldownRemainingSec: 0 }] : []),
+    };
+  });
 
   app.put<{ Body: Partial<SubtitlePolicy> }>('/api/settings/subtitles', {
     schema: {
@@ -268,6 +479,7 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
           languages: { type: 'array', maxItems: 10, items: { type: 'string', pattern: '^[a-z]{2,3}$' } },
           fix4kBurnIn: { type: 'boolean' },
           hearingImpaired: { type: 'boolean' },
+          autoClean: { type: 'boolean' },
         },
       },
     },
@@ -276,7 +488,7 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
     const next = { ...(await getSubtitlePolicy(db)), ...req.body };
     if (!next.languages.length) next.languages = ['en'];
     await setSetting(db, 'subtitles.policy', next);
-    return { ...next, configured: Boolean(await openSubtitlesKey(db)) };
+    return { ...next, configured: await isConfigured(), source: agg ? 'aggregator' : (await openSubtitlesKey(db)) ? 'direct' : 'none' };
   });
 
   app.post<{ Body?: { workId?: string; limit?: number } }>('/api/subtitles/sync', {
@@ -292,22 +504,21 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run subtitle sync' });
-    if (!(await openSubtitlesKey(db))) {
-      return reply.code(400).send({ error: 'Set OPENSUBTITLES_API_KEY (or add it in Settings → Metadata keys) first.' });
+    if (!(await isConfigured())) {
+      return reply.code(400).send({ error: 'Set OPENSUBTITLES_API_KEY (or connect the MUSE Aggregator) first.' });
     }
-    return fetchMissingSubtitles(db, f, { workId: req.body?.workId, limit: req.body?.limit, force: true });
+    return fetchMissingSubtitles(db, f, { workId: req.body?.workId, limit: req.body?.limit, force: true, agg });
   });
 
-  // ---------- Interactive Subtitle Manager per Work (Bazarr UI parity) ----------
-  const SUB_EXT = /\.(srt|ass|ssa|vtt|sub)$/i;
+  // ---------- Interactive Subtitle Studio per Work ----------
   const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
   app.get<{ Params: { id: string } }>('/api/works/:id/subtitles', { schema: { params: uuidParam } }, async (req, reply) => {
     const visible = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
     if (!visible) return reply.code(404).send({ error: 'Title not found' });
-    const [policy, key, { rows: files }] = await Promise.all([
+    const [policy, configured, { rows: files }] = await Promise.all([
       getSubtitlePolicy(db),
-      openSubtitlesKey(db),
+      isConfigured(),
       db.query<{
         id: string; path: string; facts: { mediaInfo?: { subtitleLanguages?: string[]; embeddedSubCodecs?: string[]; hasImageSubtitles?: boolean; hasTextSubtitles?: boolean } };
         season: number | null; episode: number | null;
@@ -363,10 +574,10 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
       };
     }));
 
-    return { configured: Boolean(key), languages: policy.languages, files: items };
+    return { configured, source: agg ? 'aggregator' : 'direct', languages: policy.languages, files: items };
   });
 
-  app.get<{ Params: { id: string }; Querystring: { language?: string; season?: string; episode?: string } }>('/api/works/:id/subtitles/search', {
+  app.get<{ Params: { id: string }; Querystring: { language?: string; season?: string; episode?: string; providers?: string } }>('/api/works/:id/subtitles/search', {
     schema: {
       params: uuidParam,
       querystring: {
@@ -375,16 +586,173 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
           language: { type: 'string', pattern: '^[a-z]{2,3}$' },
           season: { type: 'string', pattern: '^\\d+$' },
           episode: { type: 'string', pattern: '^\\d+$' },
+          providers: { type: 'string', maxLength: 120 },
         },
       },
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search subtitles' });
     const lang = req.query.language ?? 'en';
-    const opts = req.query.season && req.query.episode ? { season: Number(req.query.season), episode: Number(req.query.episode) } : {};
+    const opts = {
+      agg,
+      providers: req.query.providers,
+      ...(req.query.season && req.query.episode ? { season: Number(req.query.season), episode: Number(req.query.episode) } : {}),
+    };
     const res = await searchOpenSubtitles(db, req.params.id, lang, f, opts);
     if (!res.ok) return reply.code(res.status).send({ error: res.error });
-    return { language: lang, results: res.results };
+    return { language: lang, source: res.source, providersQueried: res.providersQueried ?? [], results: res.results };
+  });
+
+  /** Backwards-compatible POST search route (used by Plex stream inspector). */
+  app.post<{ Params: { id: string }; Body?: { language?: string } }>('/api/works/:id/subtitles/search', {
+    schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: { language: { type: 'string', pattern: '^[a-z]{2,3}$' } } } },
+  }, async (req, reply) => {
+    const res = await searchOpenSubtitles(db, req.params.id, req.body?.language ?? 'en', f, { agg });
+    if (!res.ok) return reply.code(res.status).send({ error: res.error });
+    return { source: res.source, providersQueried: res.providersQueried ?? [], results: res.results };
+  });
+
+  /** Download a subtitle candidate (supports both aggregator candidateId and legacy numeric OpenSubtitles fileId). */
+  app.post<{
+    Params: { id: string };
+    Body: { candidateId?: string; fileId?: number; targetFileId: string; language?: string; format?: 'srt' | 'ass' | 'vtt' };
+  }>('/api/works/:id/subtitles/download', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['targetFileId'],
+        additionalProperties: false,
+        properties: {
+          candidateId: { type: 'string', minLength: 3, maxLength: 600 },
+          fileId: { type: 'integer', minimum: 1 },
+          targetFileId: { type: 'string', format: 'uuid' },
+          language: { type: 'string', pattern: '^[a-z]{2,3}$' },
+          format: { enum: ['srt', 'ass', 'vtt'] },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can save subtitle files' });
+    const candidateId = req.body.candidateId ?? (req.body.fileId ? `opensubtitles:${req.body.fileId}` : '');
+    if (!candidateId) return reply.code(400).send({ error: 'Provide candidateId or fileId' });
+    const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
+    if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
+    const dl = await downloadSubtitleCandidate(db, req.params.id, file.path, candidateId, req.body.language ?? 'en', f, { agg, format: req.body.format });
+    if (!dl.ok) return reply.code(dl.status).send({ error: dl.error });
+    return dl;
+  });
+
+  /** Shift timing of a sidecar SRT/VTT by offsetMs (e.g. -500 or +1200 ms). */
+  app.post<{ Params: { id: string }; Body: { path: string; offsetMs: number } }>('/api/works/:id/subtitles/shift', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['path', 'offsetMs'],
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', minLength: 1, maxLength: 2000 },
+          offsetMs: { type: 'integer', minimum: -600_000, maximum: 600_000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can edit subtitles' });
+    const target = await assertSidecarOwnedByWork(db, req.params.id, req.body.path);
+    const raw = await readFile(target, 'utf8').catch(() => { throw Object.assign(new Error('Subtitle file not found'), { statusCode: 404 }); });
+    const { content, shiftedCues } = shiftSubtitleContent(raw, req.body.offsetMs);
+    await writeAtomicText(target, content);
+    await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Shifted ${basename(target)} by ${req.body.offsetMs > 0 ? '+' : ''}${req.body.offsetMs}ms (${shiftedCues} cues)` });
+    return { path: target, offsetMs: req.body.offsetMs, shiftedCues };
+  });
+
+  /** Strip hearing-impaired sound/speaker cues and watermark/ad lines from a sidecar SRT. */
+  app.post<{ Params: { id: string }; Body: { path: string } }>('/api/works/:id/subtitles/clean', {
+    schema: {
+      params: uuidParam,
+      body: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1, maxLength: 2000 } } },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can clean subtitles' });
+    const target = await assertSidecarOwnedByWork(db, req.params.id, req.body.path);
+    const raw = await readFile(target, 'utf8').catch(() => { throw Object.assign(new Error('Subtitle file not found'), { statusCode: 404 }); });
+    const cleaned = cleanSubtitleContent(raw);
+    await writeAtomicText(target, cleaned.content);
+    await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Cleaned HI/ads from ${basename(target)} (${cleaned.removedCues} cues removed, ${cleaned.cleanedLines} lines cleaned)` });
+    return { path: target, removedCues: cleaned.removedCues, cleanedLines: cleaned.cleanedLines };
+  });
+
+  /** Extract an embedded text subtitle track from a library MKV/MP4 into a clean sidecar .srt using ffmpeg. */
+  app.post<{ Params: { id: string }; Body: { targetFileId: string; language?: string; streamIndex?: number } }>('/api/works/:id/subtitles/extract', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['targetFileId'],
+        additionalProperties: false,
+        properties: {
+          targetFileId: { type: 'string', format: 'uuid' },
+          language: { type: 'string', pattern: '^[a-z]{2,3}$' },
+          streamIndex: { type: 'integer', minimum: 0, maximum: 50 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can extract subtitles' });
+    const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
+    if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
+    const lang = (req.body.language ?? 'en').toLowerCase();
+    const streamIdx = req.body.streamIndex ?? 0;
+    const outPath = subtitlePathFor(file.path, lang, 'srt');
+    const tmpPath = join(dirname(outPath), `.sub-ext-${randomUUID()}.srt`);
+    try {
+      await runner('ffmpeg', ['-y', '-v', 'error', '-i', file.path, '-map', `0:s:${streamIdx}`, '-c:s', 'srt', tmpPath], 60_000);
+      await rename(tmpPath, outPath);
+      await refreshMediaServers(db, [dirname(outPath)], f).catch(() => {});
+      await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Extracted embedded ${lang.toUpperCase()} SRT from ${basename(file.path)}` });
+      return { ok: true, path: outPath, language: lang };
+    } catch (err) {
+      await unlink(tmpPath).catch(() => undefined);
+      return reply.code(502).send({ error: `Could not extract embedded text subtitle (ffmpeg required, text sub track #${streamIdx}): ${(err as Error).message}` });
+    }
+  });
+
+  /** Auto-sync a sidecar subtitle to the video's audio track using ffsubsync or alass when installed. */
+  app.post<{ Params: { id: string }; Body: { targetFileId: string; path: string } }>('/api/works/:id/subtitles/sync-audio', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['targetFileId', 'path'],
+        additionalProperties: false,
+        properties: { targetFileId: { type: 'string', format: 'uuid' }, path: { type: 'string', minLength: 1, maxLength: 2000 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can sync subtitles' });
+    const target = await assertSidecarOwnedByWork(db, req.params.id, req.body.path);
+    const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
+    if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
+
+    const tmpPath = join(dirname(target), `.sub-sync-${randomUUID()}${extname(target)}`);
+    const tools: [string, string[]][] = [
+      ['ffsubsync', [file.path, '-i', target, '-o', tmpPath]],
+      ['alass', [file.path, target, tmpPath]],
+    ];
+    let lastErr = '';
+    for (const [bin, args] of tools) {
+      try {
+        await runner(bin, args, 120_000);
+        await rename(tmpPath, target);
+        await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Auto-synced ${basename(target)} against audio using ${bin}` });
+        return { ok: true, tool: bin, path: target };
+      } catch (err) {
+        await unlink(tmpPath).catch(() => undefined);
+        lastErr = (err as Error).message;
+      }
+    }
+    return reply.code(501).send({ error: `Audio auto-sync requires ffsubsync or alass on PATH (${lastErr || 'neither binary found'}). Use manual ±ms shift instead.` });
   });
 
   app.delete<{ Params: { id: string }; Body: { path: string } }>('/api/works/:id/subtitles', {
@@ -399,13 +767,7 @@ export function subtitleRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can remove subtitles' });
-    const target = resolve(req.body.path);
-    if (!SUB_EXT.test(target)) return reply.code(400).send({ error: 'Only subtitle sidecar files (.srt, .ass, .vtt, .sub) can be deleted here' });
-    const { rows: files } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [req.params.id]);
-    const allowedDirs = new Set(files.map((x) => resolve(dirname(x.path))));
-    if (!allowedDirs.has(resolve(dirname(target)))) {
-      return reply.code(400).send({ error: 'Subtitle file does not belong to this title’s folder' });
-    }
+    const target = await assertSidecarOwnedByWork(db, req.params.id, req.body.path);
     await unlink(target).catch(() => { throw Object.assign(new Error('Subtitle file not found'), { statusCode: 404 }); });
     await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Removed subtitle ${basename(target)}` });
     return reply.code(204).send();
