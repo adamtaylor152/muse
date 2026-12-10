@@ -1,20 +1,33 @@
-// High-accuracy from-scratch Library Import: discovers movies, TV shows, and music across messy real-world
-// folder layouts (subfolders, nested grouping folders, loose movie files, .nfo files), identifies each item
-// using a multi-signal matcher (embedded IDs, NFO IDs, multi-query TMDB/MusicBrainz search, roman numerals,
-// trailing articles, country disambiguators, sequel guards, year tolerance, and popularity tie-breaking),
-// streams live scan progress over SSE, and imports confirmed titles in bulk.
+// High-accuracy from-scratch Library Import (v2):
+// - Discovers movies, TV shows (including grouped loose episode files), and music across messy folder layouts
+//   while filtering NAS/OS system junk (@eaDir, #recycle, $RECYCLE.BIN, etc.) and user-ignored folders.
+// - Multi-signal auto-matching: embedded IDs, .nfo files, cascading TMDB queries, TMDB alternative_titles,
+//   optional TVDB romaji/international fallback, ffprobe container-metadata rescue for unparseable videos,
+//   and ffprobe audio-tag + MusicBrainz album-discography disambiguation for music.
+// - Duplicate & multi-version detection (both within a scan and against existing library titles).
+// - Persistent resumable scan sessions in Postgres with live SSE progress and saved manual confirmations.
+// - Bulk apply with TV monitoring presets, per-title overrides, loose-file organization, and optional
+//   Naming Studio organize preview & execution (with sidecar moves and undoable activity history).
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path';
-import type { Tmdb } from '@muse/metadata';
+import { promisify } from 'node:util';
+import { Tvdb, type Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
-import { enqueue, logActivity, publish, resolve as resolveAttention } from './jobs.ts';
-import { upsertWork, type Alias } from './library.ts';
+import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, type NamingFormat } from './acquire.ts';
+import { getConfig, type Config } from './config.ts';
+import { enqueue, getSetting, logActivity, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
+import { applyMonitorPreset, upsertWork, type Alias, type MonitorPreset } from './library.ts';
+import { ffprobeAvailable } from './mediainfo.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums } from './music.ts';
+
+const execFileAsync = promisify(execFile);
 
 export type ImportKind = 'movie' | 'series' | 'music';
 export type MatchConfidence = 'exact' | 'high' | 'review' | 'unmatched' | 'manual';
+export type DuplicateMode = 'replace' | 'version' | 'skip';
 
 export type MatchCandidate = {
   provider: 'tmdb' | 'musicbrainz';
@@ -38,6 +51,10 @@ export type DiscoveredItem = {
   name: string;
   kind: ImportKind;
   isLooseFile: boolean;
+  /** For loose TV show groups, every episode file belonging to this show. */
+  loosePaths?: string[];
+  primaryFile?: string | null;
+  albumFolders?: string[];
   fileCount: number;
   seasonCount: number;
   albumCount: number;
@@ -63,6 +80,13 @@ export type ScanItem = DiscoveredItem & {
   alternatives: MatchCandidate[];
   signals: string[];
   reason: string;
+  /** Shared `provider:id` key when >=2 scanned items match the same title. */
+  duplicateGroupKey?: string | null;
+  /** Set when a new folder matches a TMDB/MBID already in the library at a different path. */
+  duplicateOfExistingWorkId?: string | null;
+  duplicateOfExistingTitle?: string | null;
+  /** True for the highest-quality / largest copy inside a duplicate group. */
+  recommendedBest?: boolean;
 };
 
 export type ScanCounts = {
@@ -72,6 +96,20 @@ export type ScanCounts = {
   review: number;
   unmatched: number;
   alreadyInLibrary: number;
+  duplicates: number;
+};
+
+export type PerItemOverride = {
+  targetId?: string | null;
+  monitored?: boolean;
+  monitorPreset?: MonitorPreset;
+  duplicateMode?: DuplicateMode;
+};
+
+export type SessionEdits = {
+  overrides: Record<string, MatchCandidate>;
+  selected: Record<string, boolean>;
+  perItem: Record<string, PerItemOverride>;
 };
 
 export type ScanSession = {
@@ -87,6 +125,7 @@ export type ScanSession = {
   current: string;
   counts: ScanCounts;
   items: ScanItem[];
+  edits: SessionEdits;
   importResult?: {
     imported: number;
     skipped: number;
@@ -101,6 +140,7 @@ export type ScanSession = {
 export type ApplyItemInput = {
   path: string;
   isLooseFile?: boolean;
+  loosePaths?: string[];
   match: {
     provider: 'tmdb' | 'musicbrainz';
     id: string;
@@ -111,7 +151,9 @@ export type ApplyItemInput = {
     aliases?: Alias[];
   };
   monitored?: boolean;
+  monitorPreset?: MonitorPreset;
   targetId?: string | null;
+  duplicateMode?: DuplicateMode;
 };
 
 export type ApplyLibraryInput = {
@@ -120,7 +162,9 @@ export type ApplyLibraryInput = {
   kind: ImportKind;
   addRootFolder?: boolean;
   organizeLooseFiles?: boolean;
+  organizeWithNaming?: boolean;
   monitored?: boolean;
+  monitorPreset?: MonitorPreset;
   targetId?: string | null;
   items: ApplyItemInput[];
 };
@@ -133,9 +177,124 @@ const SEASON_DIR_RE = /^(season[\s._-]*\d+|s\d{1,2}|specials?|ova|extras?)$/i;
 const EPISODE_FILE_RE = /(?<![a-z0-9])(s\d{1,2}[ ._-]?e\d{1,4}|\d{1,2}x\d{2,3})(?![a-z0-9])|\s-\s\d{1,4}(?:v\d)?(?=\s|$|\[|\()/i;
 const NFO_MAX_BYTES = 65_536;
 
-// ---------- ID extraction (folder names, file names, .nfo files) ----------
+// Built-in NAS / OS junk folder filter (Synology, QNAP, Windows, macOS, Plex/arr internals).
+const SYSTEM_JUNK_RE = /^(@eaDir|#recycle|@Recycle|\$RECYCLE\.BIN|System Volume Information|lost\+found|\.@__thumb|Thumbs\.db|Plex Versions|_UNPACK_.*|_FAILED_.*|TemporaryItems|Network Trash Folder)$/i;
+
+/** Returns true for dotfiles and Synology/QNAP/Windows/macOS system junk folders that should never be scanned as media. */
+export function isSystemJunkDir(name: string): boolean {
+  return name.startsWith('.') || SYSTEM_JUNK_RE.test(name);
+}
+
+// ---------- Persistent Ignored Folders ----------
+
+const IGNORED_SETTING = 'libraryImport.ignoredPaths';
+
+export async function getIgnoredPaths(db: pg.Pool): Promise<string[]> {
+  const list = (await getSetting<string[]>(db, IGNORED_SETTING)) ?? [];
+  return [...new Set(list.map((p) => p.replace(/\/+$/, '')).filter(Boolean))].sort();
+}
+
+export async function addIgnoredPath(db: pg.Pool, rawPath: string): Promise<string[]> {
+  const clean = rawPath.replace(/\/+$/, '');
+  if (!clean || !isAbsolute(clean)) throw Object.assign(new Error('Use a full path starting with /'), { statusCode: 400 });
+  const next = [...new Set([...(await getIgnoredPaths(db)), clean])].sort();
+  await setSetting(db, IGNORED_SETTING, next);
+  return next;
+}
+
+export async function removeIgnoredPath(db: pg.Pool, rawPath: string): Promise<string[]> {
+  const clean = rawPath.replace(/\/+$/, '');
+  const next = (await getIgnoredPaths(db)).filter((p) => p !== clean);
+  await setSetting(db, IGNORED_SETTING, next);
+  return next;
+}
+
+// ---------- Media Container / Audio Tag Inspection (ffprobe fallback) ----------
+
+export type MediaTagInfo = {
+  title?: string;
+  year?: number;
+  artist?: string;
+  albumArtist?: string;
+  album?: string;
+  aliases: Alias[];
+};
+
+export type TagRunner = (filePath: string) => Promise<Record<string, string> | null>;
+
+const defaultTagRunner: TagRunner = async (filePath) => {
+  if (!(await ffprobeAvailable())) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format_tags:stream_tags', filePath],
+      { timeout: 4000, maxBuffer: 512 * 1024 },
+    );
+    const data = JSON.parse(stdout) as { format?: { tags?: Record<string, string> }; streams?: { tags?: Record<string, string> }[] };
+    const merged: Record<string, string> = {};
+    for (const s of data.streams ?? []) {
+      for (const [k, v] of Object.entries(s.tags ?? {})) {
+        if (typeof v === 'string' && v.trim()) merged[k.toLowerCase()] = v.trim();
+      }
+    }
+    for (const [k, v] of Object.entries(data.format?.tags ?? {})) {
+      if (typeof v === 'string' && v.trim()) merged[k.toLowerCase()] = v.trim();
+    }
+    return Object.keys(merged).length ? merged : null;
+  } catch {
+    return null;
+  }
+};
 
 const UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+
+/** Reads embedded MKV/MP4/FLAC/MP3 tags (title, year, artist, MusicBrainz/IMDb/TMDB IDs) via ffprobe. */
+export async function readMediaTags(filePath: string, kind: ImportKind, runner: TagRunner = defaultTagRunner): Promise<MediaTagInfo | null> {
+  const tags = await runner(filePath).catch(() => null);
+  if (!tags) return null;
+  const aliases: Alias[] = [];
+  const seen = new Set<string>();
+  const add = (provider: string, namespace: string, value: string) => {
+    const v = value.trim();
+    if (!v) return;
+    const k = `${provider}:${namespace}:${v.toLowerCase()}`;
+    if (!seen.has(k)) { seen.add(k); aliases.push({ provider, namespace, value: provider === 'imdb' || provider === 'musicbrainz' ? v.toLowerCase() : v }); }
+  };
+
+  if (kind === 'music') {
+    for (const key of ['musicbrainz_albumartistid', 'musicbrainz album artist id', 'musicbrainz_artistid', 'musicbrainz artist id']) {
+      const m = tags[key]?.match(new RegExp(UUID_RE, 'i'));
+      if (m) add('musicbrainz', 'artist', m[0]!);
+    }
+    return {
+      artist: tags.artist,
+      albumArtist: tags.album_artist ?? tags.albumartist,
+      album: tags.album,
+      aliases,
+    };
+  }
+
+  const ns = kind === 'movie' ? 'movie' : 'series';
+  const tmdbNs = kind === 'movie' ? 'movie' : 'tv';
+  if (tags.tmdb && /^\d+$/.test(tags.tmdb)) add('tmdb', tmdbNs, tags.tmdb);
+  if (tags.imdb && /^tt\d{6,10}$/i.test(tags.imdb)) add('imdb', ns, tags.imdb);
+  if (tags.tvdb && /^\d+$/.test(tags.tvdb)) add('tvdb', ns, tags.tvdb);
+  for (const field of [tags.comment, tags.description, tags.title]) {
+    if (!field) continue;
+    for (const a of extractEmbeddedIds(field, kind)) add(a.provider, a.namespace, a.value);
+  }
+  const rawTitle = tags.title?.trim();
+  const cleanTitle = rawTitle && rawTitle.length >= 2 && !/^(title_t\d+|video|movie|disc\s*\d+|track\s*\d+)$/i.test(rawTitle) ? rawTitle : undefined;
+  const dateStr = tags.date ?? tags.year ?? tags.creation_time ?? '';
+  const ym = dateStr.match(/\b((?:19|20)\d{2})\b/);
+  return {
+    ...(cleanTitle ? { title: cleanTitle } : {}),
+    ...(ym ? { year: Number(ym[1]) } : {}),
+    aliases,
+  };
+}
+
+// ---------- ID extraction (folder names, file names, .nfo files) ----------
 
 /** Extracts TMDB, TVDB, IMDb, and MusicBrainz IDs embedded in folder or file names. */
 export function extractEmbeddedIds(name: string, kind: ImportKind): Alias[] {
@@ -299,12 +458,9 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
   let country: string | null = null;
   const altTitles: string[] = [];
 
-  // Strip embedded ID tags first, e.g. {tmdb-123}, [imdbid-tt1234567].
   let work = rawName.replace(/[{\[](?:tmdb|tvdb|imdb|mb|mbid|musicbrainz)(?:id)?[-_:=][^}\]]+[}\]]/gi, ' ').trim();
-  // Strip leading release group tags like "[YTS.MX] Inception (2010)" or "[SubsPlease] Show".
   work = work.replace(/^\[[^\]]+\]\s*/, '');
 
-  // Capture explicit country disambiguator like "The Office (US)" or "Shameless (UK)".
   work = work.replace(/\(([A-Za-z]{2,3})\)/g, (full, code: string) => {
     const mapped = COUNTRY_TAGS[code.toLowerCase()];
     if (mapped) {
@@ -314,8 +470,6 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     return full;
   });
 
-  // Extract year from explicit trailing/parenthesized "(2019)" or "[2019]" BEFORE general parsing,
-  // so titles that start with or contain a 4-digit number ("1917 (2019)", "Blade Runner 2049 (2017)") stay intact!
   let year: number | null = null;
   const parenYears = [...work.matchAll(/[(\[]\s*((?:19|20)\d{2})\s*[)\]]/g)];
   if (parenYears.length) {
@@ -327,7 +481,6 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     }
   }
 
-  // Capture parenthetical alternate/foreign title like "Parasite (Gisaengchung)" or "Spirited Away (Sen to Chihiro)".
   work = work.replace(/\(([^()]{2,80})\)/g, (_full, inner: string) => {
     const trimmed = inner.trim();
     if (!/^\d{4}$/.test(trimmed) && !TECH_NOISE.test(trimmed) && !EDITION_NOISE.test(trimmed)) {
@@ -338,10 +491,8 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     return ' ';
   });
 
-  // Drop square-bracket metadata tags like [1080p] [x265] [BluRay].
   work = work.replace(/\[[^\]]*\]/g, ' ');
 
-  // Use @muse/parser if the name looks like a scene/release name (dots/underscores or tech tags) or still has an unparenthesized year.
   const looksLikeRelease = /\.\d{4}\.|_\d{4}_|\b(?:2160p|1080p|720p|480p|bluray|web-?dl|webrip|remux|hdtv|x264|x265|hevc|s\d{2}e\d{2})\b/i.test(work);
   if (looksLikeRelease || year === null) {
     const parsed = parse(work);
@@ -353,7 +504,6 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     }
   }
 
-  // Clean separators and leftover edition/tech noise.
   let clean = work
     .replace(EDITION_NOISE, ' ')
     .replace(TECH_NOISE, ' ')
@@ -362,24 +512,20 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     .replace(/\s+/g, ' ')
     .trim();
 
-  // If stripping left nothing (e.g. a film literally called "Extended" or "2012"), fall back to pre-stripped title.
   if (!clean) clean = rawName.replace(/[{\[][^}\]]*[}\]]/g, '').replace(/\((?:19|20)\d{2}\)/g, '').replace(/[._]/g, ' ').trim();
 
   clean = fixTrailingArticle(clean);
 
-  // Dual title split on " / " or " AKA " (e.g. "La Casa de Papel / Money Heist").
   const aka = clean.split(/\s+(?:\/|aka)\s+/i).map((s) => s.trim()).filter(Boolean);
   if (aka.length > 1) {
     clean = fixTrailingArticle(aka[0]!);
     for (const extra of aka.slice(1)) altTitles.push(fixTrailingArticle(extra));
   }
 
-  // Cross-check the primary media filename: great rescue when a folder is abbreviated ("LOTR 1", "hp1")
-  // while the file inside has the full scene title ("The.Lord.of.the.Rings...2001.1080p.mkv").
   if (sampleFile) {
     const fileParsed = parse(basename(sampleFile, extname(sampleFile)));
     const fileTitle = fixTrailingArticle(fileParsed.title.replace(EDITION_NOISE, ' ').replace(/\s+/g, ' ').trim());
-    if (fileTitle.length >= 3 && !/^(movie|video|film|disc\s*\d|cd\s*\d|part\s*\d|s\d+e\d+)$/i.test(fileTitle)) {
+    if (fileTitle.length >= 3 && !/^(movie|video|film|disc\s*\d|cd\s*\d|part\s*\d|s\d+e\d+|title\s*t\d+)$/i.test(fileTitle)) {
       if (canonicalize(fileTitle) !== canonicalize(clean)) altTitles.push(fileTitle);
       if (year === null && fileParsed.year) year = fileParsed.year;
     }
@@ -400,9 +546,7 @@ export function canonicalize(s: string): string {
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
   const tokens = base.split(/\s+/).filter(Boolean).map((tok, idx, arr) => {
-    // Convert roman numerals when not the first word (avoids turning "I, Robot" into "1 Robot" or "V for Vendetta" into "5")
     if (idx > 0 && ROMAN_MAP[tok]) return ROMAN_MAP[tok]!;
-    // Convert "part two" / "chapter three" / "episode four" → "part 2" etc.
     if (idx > 0 && /^(part|pt|chapter|vol|volume|episode|ep|book|act)$/.test(arr[idx - 1]!) && WORD_NUM[tok]) return WORD_NUM[tok]!;
     return tok;
   });
@@ -412,14 +556,12 @@ export function canonicalize(s: string): string {
 const stripArticle = (canon: string) => canon.replace(/^(?:the|a|an)\s+/, '');
 const compact = (canon: string) => canon.replace(/\s+/g, '');
 
-/** Extracts sequel/part numbers (ignoring 4-digit years and leading title numbers like "1917" or "28 Days Later"). */
 function sequelNumbers(canon: string): string[] {
   const toks = canon.split(' ');
   const out: string[] = [];
   for (let i = 1; i < toks.length; i++) {
     const t = toks[i]!;
     if (/^\d{1,2}$/.test(t) && Number(t) >= 2 && Number(t) <= 20) {
-      // Ignore things like "500 Days" or "21 Jump" (already skipped at i=0), keep trailing or after part/chapter/episode
       if (i === toks.length - 1 || /^(part|pt|chapter|vol|volume|episode|ep|season|book)$/.test(toks[i - 1]!)) {
         out.push(t);
       }
@@ -477,8 +619,6 @@ export function titleSimilarity(rawA: string, rawB: string): number {
   if (aa === bb) return 0.97;
   if (compact(aa) === compact(bb)) return 0.95;
 
-  // Check subtitle-stripped match (e.g. "Mission: Impossible - Fallout" vs "Mission: Impossible Fallout" already caught above;
-  // this catches "Léon" vs "Léon: The Professional" or "The Lord of the Rings: Fellowship of the Ring" vs "Fellowship of the Ring").
   const ta = new Set(aa.split(' ').filter(Boolean));
   const tb = new Set(bb.split(' ').filter(Boolean));
   let inter = 0;
@@ -489,7 +629,6 @@ export function titleSimilarity(rawA: string, rawB: string): number {
   const lev = levenshteinSim(aa, bb);
 
   let sim = jaccard * 0.42 + dice * 0.34 + lev * 0.24;
-  // Boost when every word of the shorter title appears inside the longer one, scaled by length ratio.
   if (containment === 1 && Math.min(ta.size, tb.size) >= 2) {
     const ratio = Math.min(aa.length, bb.length) / Math.max(aa.length, bb.length);
     sim = Math.max(sim, 0.62 + ratio * 0.32);
@@ -517,6 +656,7 @@ export function scoreTmdbCandidate(
   query: { title: string; altTitles: string[]; year: number | null; country: string | null; nfoTitle?: string | null; nfoYear?: number | null },
   cand: TmdbSearchRow,
   kind: 'movie' | 'series',
+  extraCandidateTitles: string[] = [],
 ): { score: number; titleSim: number; yearDelta: number | null; signals: string[] } {
   const candTitle = cand.title ?? cand.name ?? '';
   const candOrig = cand.original_title ?? cand.original_name ?? '';
@@ -528,31 +668,37 @@ export function scoreTmdbCandidate(
     ...(query.nfoTitle ? [{ text: query.nfoTitle, weight: 1.0, label: 'nfo' }] : []),
     ...query.altTitles.map((text) => ({ text, weight: 0.97, label: 'alt' })),
   ];
-  const candTitles = [candTitle, ...(candOrig && candOrig !== candTitle ? [candOrig] : [])].filter(Boolean);
+  const candTitles = [
+    { text: candTitle, isAlt: false },
+    ...(candOrig && candOrig !== candTitle ? [{ text: candOrig, isAlt: false }] : []),
+    ...extraCandidateTitles.map((text) => ({ text, isAlt: true })),
+  ].filter((c) => Boolean(c.text));
 
   let bestSim = 0;
   let bestQuery = query.title;
   let bestCand = candTitle;
   let usedAlt = false;
+  let usedCandAlt = false;
 
   for (const qt of queryTitles) {
     for (const ct of candTitles) {
-      const s = titleSimilarity(qt.text, ct) * qt.weight;
+      const s = titleSimilarity(qt.text, ct.text) * qt.weight;
       if (s > bestSim) {
         bestSim = s;
         bestQuery = qt.text;
-        bestCand = ct;
+        bestCand = ct.text;
         usedAlt = qt.label === 'alt';
+        usedCandAlt = ct.isAlt;
       }
     }
   }
 
   let score = bestSim * 65;
   const signals: string[] = [];
-  if (bestSim >= 0.96) signals.push(usedAlt ? 'Filename/alt title match' : 'Exact title');
+  if (usedCandAlt && bestSim >= 0.9) signals.push('Alternative title');
+  else if (bestSim >= 0.96) signals.push(usedAlt ? 'Filename/alt title match' : 'Exact title');
   else if (bestSim >= 0.8) signals.push('Strong title match');
 
-  // Sequel number guard: prevent "Dune" matching "Dune: Part Two" or "Shrek 2" matching "Shrek 3".
   const qSeq = sequelNumbers(canonicalize(bestQuery));
   const cSeq = sequelNumbers(canonicalize(bestCand));
   if ((qSeq.length || cSeq.length) && qSeq.join(',') !== cSeq.join(',')) {
@@ -560,7 +706,6 @@ export function scoreTmdbCandidate(
     signals.push('Sequel mismatch');
   }
 
-  // Year signal.
   const effectiveYear = query.year ?? query.nfoYear ?? null;
   let yearDelta: number | null = null;
   if (effectiveYear !== null && candYear !== null) {
@@ -580,11 +725,9 @@ export function scoreTmdbCandidate(
       score -= 26;
     }
   } else if (effectiveYear === null && candYear !== null) {
-    // No year on disk: slightly cap confidence via smaller ceiling, rely on title + popularity + margin.
     score += 4;
   }
 
-  // Country disambiguation (especially TV: "The Office (US)" vs "The Office (UK)").
   if (query.country && cand.origin_country?.length) {
     if (cand.origin_country.includes(query.country)) {
       score += 15;
@@ -595,14 +738,11 @@ export function scoreTmdbCandidate(
     }
   }
 
-  // Popularity & vote-count tie-breaker (bounded 0–10 so it resolves duplicates/shorts without beating better titles).
   const votes = cand.vote_count ?? 0;
   const pop = cand.popularity ?? 0;
   const popBonus = Math.min(10, Math.log10(votes + 1) * 2.1 + Math.log10(pop + 1) * 1.1);
   score += popBonus;
-  // Obscure zero-vote entry penalty when we have no year to confirm it.
   if (effectiveYear === null && votes === 0 && pop < 1) score -= 8;
-  // Slightly prefer matching kind's primary name over original when tied.
   if (kind === 'series' && bestSim < 0.6) score -= 10;
 
   return { score: Math.max(0, Math.min(100, Math.round(score))), titleSim: bestSim, yearDelta, signals };
@@ -629,7 +769,7 @@ function toTmdbCandidate(cand: TmdbSearchRow, kind: 'movie' | 'series', score: n
   };
 }
 
-// ---------- Multi-stage TMDB & MusicBrainz matcher ----------
+// ---------- Multi-stage TMDB, TVDB, Container-Tag & MusicBrainz Matcher ----------
 
 export type MatchOutcome = {
   confidence: MatchConfidence;
@@ -643,10 +783,11 @@ type CacheBag = {
   search: Map<string, Promise<TmdbSearchRow[]>>;
   find: Map<string, Promise<{ movie_results: TmdbSearchRow[]; tv_results: TmdbSearchRow[] }>>;
   detail: Map<string, Promise<TmdbSearchRow | null>>;
+  altTitles: Map<string, Promise<string[]>>;
 };
 
 export function createMatchCache(): CacheBag {
-  return { search: new Map(), find: new Map(), detail: new Map() };
+  return { search: new Map(), find: new Map(), detail: new Map(), altTitles: new Map() };
 }
 
 async function cachedTmdbSearch(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv', query: string, year?: number | null): Promise<TmdbSearchRow[]> {
@@ -691,11 +832,31 @@ async function cachedTmdbDetail(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv
   return p;
 }
 
+async function cachedTmdbAltTitles(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv', id: number): Promise<string[]> {
+  const key = `${type}:${id}`;
+  let p = cache.altTitles.get(key);
+  if (!p) {
+    p = tmdb.get<{ titles?: { title?: string }[]; results?: { title?: string }[] }>(`/${type}/${id}/alternative_titles`)
+      .then((r) => [...(r.titles ?? []), ...(r.results ?? [])].map((t) => t.title ?? '').filter(Boolean))
+      .catch(() => []);
+    cache.altTitles.set(key, p);
+  }
+  return p;
+}
+
+export type MatchVideoOptions = {
+  cache?: CacheBag;
+  tvdb?: Tvdb;
+  tagRunner?: TagRunner;
+  primaryFile?: string | null;
+};
+
 /**
  * Multi-stage matcher for one discovered movie/TV folder or loose file.
  * Stage 1: Deterministic IDs from folder name, filename, or .nfo.
- * Stage 2: Cascading TMDB queries (clean title + year -> title without year -> alt/filename titles -> normalized variants).
- * Stage 3: Multi-signal ranking + margin ambiguity detection.
+ * Stage 2: Cascading TMDB queries + TMDB alternative_titles verification.
+ * Stage 3: TVDB fallback (for anime romaji / international series when TVDB is configured).
+ * Stage 4: Container metadata (ffprobe) rescue when filename/folder failed to identify.
  */
 export async function matchVideoItem(
   tmdb: Tmdb | undefined,
@@ -710,8 +871,11 @@ export async function matchVideoItem(
     nfoTitle?: string | null;
     nfoYear?: number | null;
   },
-  cache: CacheBag = createMatchCache(),
+  optsOrCache: CacheBag | MatchVideoOptions = createMatchCache(),
+  _fromContainerRescue = false,
 ): Promise<MatchOutcome> {
+  const opts: MatchVideoOptions = 'search' in optsOrCache ? { cache: optsOrCache } : optsOrCache;
+  const cache = opts.cache ?? createMatchCache();
   const type = item.kind === 'movie' ? 'movie' : 'tv';
 
   // Stage 1: Deterministic ID resolution (folder tag, filename tag, or .nfo).
@@ -719,7 +883,7 @@ export async function matchVideoItem(
     const tmdbAlias = item.embeddedAliases.find((a) => a.provider === 'tmdb');
     const imdbAlias = item.embeddedAliases.find((a) => a.provider === 'imdb');
     const tvdbAlias = item.embeddedAliases.find((a) => a.provider === 'tvdb');
-    const srcLabel = item.nfoSource ? 'NFO ID' : 'Embedded ID';
+    const srcLabel = _fromContainerRescue ? 'Container ID' : item.nfoSource ? 'NFO ID' : 'Embedded ID';
 
     if (tmdb && tmdbAlias) {
       const detail = await cachedTmdbDetail(tmdb, cache, type, tmdbAlias.value);
@@ -743,7 +907,6 @@ export async function matchVideoItem(
         }
       }
     }
-    // Even without TMDB configured, an embedded ID is still an exact ID match!
     const primary = tmdbAlias ?? tvdbAlias ?? imdbAlias!;
     return {
       confidence: 'exact',
@@ -771,41 +934,39 @@ export async function matchVideoItem(
     };
   }
 
-  // Stage 2: Cascading TMDB queries (early exit as soon as we have a very strong match).
+  // Stage 2: Cascading TMDB queries.
   const byId = new Map<number, TmdbSearchRow>();
+  const extraAltMap = new Map<number, string[]>();
+  const tvdbAliasMap = new Map<number, Alias[]>();
   const addRows = (rows: TmdbSearchRow[]) => {
     for (const r of rows) if (!byId.has(r.id)) byId.set(r.id, r);
   };
 
   const primaryYear = item.parsedYear ?? item.nfoYear ?? null;
+  const queryObj = { title: item.parsedTitle, altTitles: item.altTitles, year: item.parsedYear, country: item.parsedCountry, nfoTitle: item.nfoTitle, nfoYear: item.nfoYear };
   const rankAll = () =>
     [...byId.values()]
-      .map((row) => ({ row, ...scoreTmdbCandidate({ title: item.parsedTitle, altTitles: item.altTitles, year: item.parsedYear, country: item.parsedCountry, nfoTitle: item.nfoTitle, nfoYear: item.nfoYear }, row, item.kind) }))
+      .map((row) => ({ row, ...scoreTmdbCandidate(queryObj, row, item.kind, extraAltMap.get(row.id) ?? []) }))
       .sort((a, b) => b.score - a.score || (b.row.vote_count ?? 0) - (a.row.vote_count ?? 0));
 
-  // Query 1: Clean folder title + year (if known).
   if (primaryYear) addRows(await cachedTmdbSearch(tmdb, cache, type, item.parsedTitle, primaryYear));
   let ranked = rankAll();
 
-  // Query 2: Clean folder title WITHOUT year filter (rescues ±1 yr festival releases and bad year tags, or discovers remakes for margin check!).
   if (!ranked.length || ranked[0]!.score < 92 || !primaryYear) {
     addRows(await cachedTmdbSearch(tmdb, cache, type, item.parsedTitle, null));
     ranked = rankAll();
   }
 
-  // Query 3: NFO title or alternate/filename titles when top score isn't yet locked in.
   if (!ranked.length || ranked[0]!.score < 85) {
     const extraQueries: string[] = [];
     if (item.nfoTitle && canonicalize(item.nfoTitle) !== canonicalize(item.parsedTitle)) extraQueries.push(item.nfoTitle);
     for (const alt of item.altTitles.slice(0, 3)) extraQueries.push(alt);
-    // Also try hyphen-free / roman-to-arabic variant if different from parsedTitle.
     const dehyphen = item.parsedTitle.replace(/[-–—:]/g, ' ').replace(/\s+/g, ' ').trim();
     if (dehyphen.toLowerCase() !== item.parsedTitle.toLowerCase()) extraQueries.push(dehyphen);
     const romanNormalized = canonicalize(item.parsedTitle);
     if (romanNormalized !== item.parsedTitle.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()) {
       extraQueries.push(romanNormalized);
     }
-    // If title has a colon/dash subtitle, also try the part before it if nothing matched at all.
     const beforeSub = item.parsedTitle.split(/\s*[:–—-]\s*/)[0]?.trim();
     if (!ranked.length && beforeSub && beforeSub.length >= 4 && beforeSub !== item.parsedTitle) extraQueries.push(beforeSub);
 
@@ -819,42 +980,112 @@ export async function matchVideoItem(
     }
   }
 
+  // Stage 2b: Check TMDB alternative_titles on top 2 candidates when international/localized title may have lowered the score.
+  if (ranked.length && ranked[0]!.score < 78) {
+    for (const c of ranked.slice(0, 2)) {
+      const alts = await cachedTmdbAltTitles(tmdb, cache, type, c.row.id);
+      if (alts.length) extraAltMap.set(c.row.id, alts);
+    }
+    ranked = rankAll();
+  }
+
+  // Stage 3: TVDB fallback for anime romaji / international series when TMDB didn't find a confident match.
+  let usedTvdbFallback = false;
+  const tvdb = opts.tvdb ?? (process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY }) : undefined);
+  if (item.kind === 'series' && tvdb && (!ranked.length || ranked[0]!.score < 76)) {
+    const tvdbHits = await tvdb.search(item.parsedTitle, { type: 'series', year: primaryYear ?? undefined, limit: 5 }).catch(() => []);
+    for (const hit of tvdbHits.slice(0, 3)) {
+      const names = [hit.name, ...Object.values(hit.translations ?? {}), ...(hit.aliases ?? [])].filter((s): s is string => Boolean(s));
+      const bestTvdbSim = Math.max(0, ...names.map((n) => titleSimilarity(item.parsedTitle, n)));
+      if (bestTvdbSim < 0.72) continue;
+      const tvdbId = String(hit.tvdb_id ?? hit.id?.replace(/^series-/, '') ?? '').replace(/\D+/g, '');
+      const imdbRemote = hit.remote_ids?.find((r) => /^tt\d{6,10}$/i.test(r.id))?.id?.toLowerCase();
+      let foundRow: TmdbSearchRow | undefined;
+      if (tvdbId) {
+        foundRow = (await cachedTmdbFind(tmdb, cache, tvdbId, 'tvdb_id')).tv_results[0];
+      }
+      if (!foundRow && imdbRemote) {
+        foundRow = (await cachedTmdbFind(tmdb, cache, imdbRemote, 'imdb_id')).tv_results[0];
+      }
+      if (foundRow) {
+        addRows([foundRow]);
+        extraAltMap.set(foundRow.id, [...(extraAltMap.get(foundRow.id) ?? []), ...names]);
+        const extraAliases: Alias[] = [];
+        if (tvdbId) extraAliases.push({ provider: 'tvdb', namespace: 'series', value: tvdbId });
+        if (imdbRemote) extraAliases.push({ provider: 'imdb', namespace: 'series', value: imdbRemote });
+        tvdbAliasMap.set(foundRow.id, extraAliases);
+        usedTvdbFallback = true;
+        break;
+      }
+    }
+    if (usedTvdbFallback) ranked = rankAll();
+  }
+
+  // Stage 4: Container metadata (ffprobe) rescue when filename/folder failed to identify clearly.
+  if (!_fromContainerRescue && opts.primaryFile && (!ranked.length || ranked[0]!.score < 68)) {
+    const tags = await readMediaTags(opts.primaryFile, item.kind, opts.tagRunner);
+    if (tags && (tags.aliases.length || (tags.title && canonicalize(tags.title) !== canonicalize(item.parsedTitle)))) {
+      const rescued = await matchVideoItem(
+        tmdb,
+        {
+          ...item,
+          parsedTitle: tags.title ?? item.parsedTitle,
+          parsedYear: tags.year ?? item.parsedYear,
+          altTitles: tags.title ? [item.parsedTitle, ...item.altTitles] : item.altTitles,
+          embeddedAliases: tags.aliases,
+        },
+        opts,
+        true,
+      );
+      if (rescued.match && (!ranked.length || rescued.match.score > ranked[0]!.score + 5)) {
+        return {
+          ...rescued,
+          signals: ['Container metadata', ...rescued.signals.filter((s) => s !== 'Container metadata')],
+        };
+      }
+    }
+  }
+
   if (!ranked.length) {
     return { confidence: 'unmatched', match: null, alternatives: [], signals: [], reason: `No TMDB results found for “${item.parsedTitle}”.` };
   }
 
-  // Stage 3: Evaluate top match, runner-up margin, and confidence tier.
   const top = ranked[0]!;
   const second = ranked[1];
   const margin = second ? top.score - second.score : 99;
   const topCand = toTmdbCandidate(top.row, item.kind, top.score);
-  const alternatives = ranked.slice(1, 6).filter((r) => r.score >= 25).map((r) => toTmdbCandidate(r.row, item.kind, r.score));
+  if (tvdbAliasMap.has(top.row.id)) topCand.aliases = mergeAliases(topCand.aliases, tvdbAliasMap.get(top.row.id)!);
+  const alternatives = ranked.slice(1, 6).filter((r) => r.score >= 25).map((r) => {
+    const c = toTmdbCandidate(r.row, item.kind, r.score);
+    if (tvdbAliasMap.has(r.row.id)) c.aliases = mergeAliases(c.aliases, tvdbAliasMap.get(r.row.id)!);
+    return c;
+  });
+  const signals = usedTvdbFallback ? ['TVDB fallback', ...top.signals] : top.signals;
 
   if (top.score < 48 || top.titleSim < 0.42) {
     return {
       confidence: 'unmatched',
       match: null,
       alternatives: [topCand, ...alternatives].slice(0, 6),
-      signals: top.signals,
+      signals,
       reason: `Closest result “${topCand.title}${topCand.year ? ` (${topCand.year})` : ''}” doesn’t match closely enough.`,
     };
   }
 
-  // Check for ambiguity / conflict that should trigger user review rather than blind auto-import.
   const yearConflict = top.yearDelta !== null && top.yearDelta >= 2;
   const closeTie = second !== undefined && margin < 7 && top.score < 94;
   const sequelConflict = top.signals.includes('Sequel mismatch');
   const countryConflict = top.signals.some((s) => s.startsWith('Country conflict'));
 
   if (top.score >= 92 && !yearConflict && !sequelConflict && !countryConflict && margin >= 6) {
-    return { confidence: 'exact', match: topCand, alternatives, signals: top.signals, reason: '' };
+    return { confidence: 'exact', match: topCand, alternatives, signals, reason: '' };
   }
   if (top.score >= 76 && !yearConflict && !sequelConflict && !countryConflict && !closeTie) {
     return {
       confidence: 'high',
       match: topCand,
       alternatives,
-      signals: top.signals,
+      signals,
       reason: top.yearDelta === 1 ? `Folder says ${primaryYear}, TMDB lists ${topCand.year} (±1 yr).` : '',
     };
   }
@@ -871,40 +1102,60 @@ export async function matchVideoItem(
     confidence: 'review',
     match: topCand,
     alternatives,
-    signals: top.signals,
+    signals,
     reason: reasons.join(' '),
   };
 }
 
-/** Matches a music artist folder using NFO MBID or MusicBrainz search (with album-folder cross-checks). */
-async function matchMusicItem(
-  item: DiscoveredItem,
-  fetchImpl?: typeof fetch,
+/**
+ * Matches a music artist folder using:
+ * 1. NFO / folder MBID
+ * 2. Embedded audio file MUSICBRAINZ_ARTISTID / ALBUMARTIST tag (via ffprobe)
+ * 3. MusicBrainz search + album-folder discography cross-checking when multiple artists share a name.
+ */
+export async function matchMusicItem(
+  item: Pick<DiscoveredItem, 'parsedTitle' | 'embeddedAliases' | 'nfoSource' | 'nfoTitle' | 'primaryFile' | 'albumFolders'>,
+  opts: { fetch?: typeof fetch; tagRunner?: TagRunner } = {},
 ): Promise<MatchOutcome> {
-  const mb = musicBrainz(fetchImpl);
-  const mbAlias = item.embeddedAliases.find((a) => a.provider === 'musicbrainz');
+  const mb = musicBrainz(opts.fetch);
+
+  // Check audio file tags for deterministic MBID or cleaner album_artist tag.
+  let audioTags: MediaTagInfo | null = null;
+  if (!item.embeddedAliases.length && item.primaryFile) {
+    audioTags = await readMediaTags(item.primaryFile, 'music', opts.tagRunner);
+  }
+
+  const allAliases = mergeAliases(item.embeddedAliases, audioTags?.aliases ?? []);
+  const mbAlias = allAliases.find((a) => a.provider === 'musicbrainz');
   if (mbAlias) {
     const artist = await mb.artist(mbAlias.value).catch(() => null);
     const cand: MatchCandidate = {
       provider: 'musicbrainz',
       id: artist?.mbid ?? mbAlias.value,
-      title: artist?.name ?? item.nfoTitle ?? item.parsedTitle,
+      title: artist?.name ?? item.nfoTitle ?? audioTags?.albumArtist ?? item.parsedTitle,
       year: artist?.begin ? Number(artist.begin.slice(0, 4)) || null : null,
       countries: artist?.country ? [artist.country] : [],
       disambiguation: artist?.disambiguation || null,
       score: 100,
       aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: artist?.mbid ?? mbAlias.value }],
     };
-    return { confidence: 'exact', match: cand, alternatives: [], signals: [item.nfoSource ? 'NFO MBID' : 'Embedded MBID'], reason: '' };
+    const sig = item.embeddedAliases.length ? (item.nfoSource ? 'NFO MBID' : 'Embedded MBID') : 'Audio tag MBID';
+    return { confidence: 'exact', match: cand, alternatives: [], signals: [sig], reason: '' };
   }
 
-  const hits = await mb.searchArtists(item.parsedTitle, { limit: 6 }).catch(() => []);
+  const searchTerm = audioTags?.albumArtist && titleSimilarity(audioTags.albumArtist, item.parsedTitle) < 0.8
+    ? audioTags.albumArtist
+    : item.parsedTitle;
+  const hits = await mb.searchArtists(searchTerm, { limit: 6 }).catch(() => []);
   if (!hits.length) {
-    return { confidence: 'unmatched', match: null, alternatives: [], signals: [], reason: `No MusicBrainz artist found for “${item.parsedTitle}”.` };
+    return { confidence: 'unmatched', match: null, alternatives: [], signals: [], reason: `No MusicBrainz artist found for “${searchTerm}”.` };
   }
 
   const scored = hits.map((a) => {
-    const sim = titleSimilarity(item.parsedTitle, a.name);
+    const sim = Math.max(
+      titleSimilarity(item.parsedTitle, a.name),
+      audioTags?.albumArtist ? titleSimilarity(audioTags.albumArtist, a.name) : 0,
+    );
     const mbScore = (a.score ?? 50) / 100;
     const score = Math.round(Math.min(100, sim * 75 + mbScore * 25));
     const cand: MatchCandidate = {
@@ -917,16 +1168,51 @@ async function matchMusicItem(
       score,
       aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: a.mbid }],
     };
-    return { cand, sim };
+    return { cand, sim, albumHits: 0 };
   }).sort((a, b) => b.cand.score - a.cand.score);
+
+  // Disambiguate same-name artists (e.g. Nirvana US vs Nirvana UK) by checking on-disk album folders against each candidate's discography!
+  const diskAlbums = (item.albumFolders ?? [])
+    .map((f) => canonicalize(f.replace(/\(?\b(19|20)\d{2}\b\)?/g, '').replace(/\[[^\]]*\]/g, '').trim()))
+    .filter((s) => s.length >= 2);
+  const exactCount = scored.filter((s) => s.sim >= 0.94).length;
+  const needsDisambig = diskAlbums.length > 0 && (exactCount > 1 || (scored.length > 1 && scored[0]!.cand.score - scored[1]!.cand.score < 12));
+  let discographyMatched = false;
+
+  if (needsDisambig) {
+    for (const entry of scored.slice(0, 3)) {
+      const rgs = await mb.releaseGroups(entry.cand.id, { types: ['album', 'ep'] }).catch(() => []);
+      if (!rgs.length) continue;
+      let matchedAlbums = 0;
+      for (const da of diskAlbums) {
+        if (rgs.some((rg) => titleSimilarity(da, rg.title) >= 0.85)) matchedAlbums++;
+      }
+      entry.albumHits = matchedAlbums;
+      if (matchedAlbums > 0) {
+        entry.cand.score = Math.min(100, Math.round(entry.cand.score * 0.85 + 15 + Math.min(12, matchedAlbums * 4)));
+      }
+    }
+    scored.sort((a, b) => b.albumHits - a.albumHits || b.cand.score - a.cand.score);
+    if (scored[0]!.albumHits > 0 && scored[0]!.albumHits > (scored[1]?.albumHits ?? 0)) {
+      discographyMatched = true;
+    }
+  }
 
   const top = scored[0]!;
   const second = scored[1];
-  const alternatives = scored.slice(1, 5).map((s) => s.cand);
-  const exactCount = scored.filter((s) => s.sim >= 0.96).length;
+  const alternatives = scored.slice(1, 6).map((s) => s.cand);
 
   if (top.cand.score < 50) {
-    return { confidence: 'unmatched', match: null, alternatives: [top.cand, ...alternatives].slice(0, 4), signals: [], reason: `Closest artist “${top.cand.title}” doesn’t match closely enough.` };
+    return { confidence: 'unmatched', match: null, alternatives: [top.cand, ...alternatives].slice(0, 6), signals: [], reason: `Closest artist “${top.cand.title}” doesn’t match closely enough.` };
+  }
+  if (discographyMatched) {
+    return {
+      confidence: 'exact',
+      match: top.cand,
+      alternatives,
+      signals: [`Album discography (${top.albumHits} matched)`],
+      reason: '',
+    };
   }
   if (top.sim >= 0.96 && exactCount === 1) {
     return { confidence: 'exact', match: top.cand, alternatives, signals: ['Exact artist name'], reason: '' };
@@ -955,12 +1241,13 @@ function mergeAliases(a: Alias[], b: Alias[]): Alias[] {
 
 // ---------- Smart Filesystem Discovery ----------
 
+const RES_RANK: Record<string, number> = { '2160p': 5, '1080p': 4, '720p': 3, '576p': 2, '480p': 1 };
+
 function bestQualityFromFiles(files: string[]): string | null {
-  const rank: Record<string, number> = { '2160p': 5, '1080p': 4, '720p': 3, '576p': 2, '480p': 1 };
   let best: { score: number; label: string } | null = null;
   for (const f of files.slice(0, 10)) {
     const p = parse(basename(f, extname(f)));
-    const r = p.resolution ? (rank[p.resolution] ?? 0) : 0;
+    const r = p.resolution ? (RES_RANK[p.resolution] ?? 0) : 0;
     const parts: string[] = [];
     if (p.resolution) parts.push(p.resolution === '2160p' ? '4K' : p.resolution);
     if (p.hdr.length) parts.push(p.hdr[0] === 'dv' ? 'DV' : 'HDR');
@@ -972,13 +1259,21 @@ function bestQualityFromFiles(files: string[]): string | null {
   return best?.label ?? null;
 }
 
+function qualityScore(item: Pick<ScanItem, 'quality' | 'totalBytes'>): number {
+  const q = item.quality ?? '';
+  const res = q.includes('4K') ? 500 : q.includes('1080p') ? 400 : q.includes('720p') ? 300 : q.includes('576p') ? 200 : q.includes('480p') ? 100 : 0;
+  const src = q.includes('Remux') ? 40 : q.includes('BluRay') ? 30 : q.includes('WEB-DL') ? 20 : 0;
+  const hdr = q.includes('DV') ? 12 : q.includes('HDR') ? 8 : 0;
+  return res + src + hdr + Math.min(50, item.totalBytes / 1e9);
+}
+
 async function collectMediaFiles(dir: string, mediaRe: RegExp, maxDepth = 6): Promise<{ path: string; size: number }[]> {
   const out: { path: string; size: number }[] = [];
   const walk = async (cur: string, depth: number) => {
     if (depth > maxDepth) return;
     const entries = await readdir(cur, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
+      if (isSystemJunkDir(e.name)) continue;
       const full = join(cur, e.name);
       if (e.isDirectory()) {
         if (EXTRA_DIR_RE.test(e.name)) continue;
@@ -995,7 +1290,6 @@ async function collectMediaFiles(dir: string, mediaRe: RegExp, maxDepth = 6): Pr
   return out;
 }
 
-/** Checks if multiple loose video files in one directory look like distinct movies rather than multi-version/multi-part copies of one movie. */
 function areDistinctMovies(files: string[]): boolean {
   if (files.length <= 1) return false;
   const stems = new Set<string>();
@@ -1008,9 +1302,8 @@ function areDistinctMovies(files: string[]): boolean {
 }
 
 /**
- * Discovers every movie, TV show, or music artist under `rootPath`.
- * Handles standard subfolders, loose movie files at root or inside grouping folders,
- * and nested grouping folders (A-Z, Collections, Genres, 4K) up to depth 3.
+ * Discovers every movie, TV show (including grouped loose episode files), or music artist under `rootPath`.
+ * Automatically skips NAS/OS junk directories and user-ignored folders.
  */
 export async function discoverLibraryItems(
   db: pg.Pool,
@@ -1024,17 +1317,20 @@ export async function discoverLibraryItems(
     throw Object.assign(new Error(`Muse 360 can’t see a folder at ${root}. Check the path and permissions.`), { statusCode: 400 });
   }
 
-  // Known library paths + file paths for instant "Already in library" detection.
-  const [knownWorks, knownFiles] = await Promise.all([
+  const [knownWorks, knownFiles, ignoredList] = await Promise.all([
     db.query<{ id: string; title: string; path: string }>(`select id, title, path from work where path is not null and added_at is not null and status = 'active'`),
     db.query<{ path: string; work_id: string; title: string }>(`select f.path, f.work_id, w.title from file f join work w on w.id = f.work_id where w.added_at is not null and w.status = 'active'`),
+    getIgnoredPaths(db),
   ]);
   const workByPath = new Map(knownWorks.rows.map((w) => [w.path.replace(/\/+$/, ''), w]));
   const workByFile = new Map(knownFiles.rows.map((f) => [f.path, f]));
+  const ignored = new Set(ignoredList);
+  const isIgnored = (p: string) => ignored.has(p.replace(/\/+$/, ''));
 
   const items: DiscoveredItem[] = [];
 
   const pushMovieDir = async (dir: string, directFiles: { path: string; size: number }[]) => {
+    if (isIgnored(dir)) return;
     const allFiles = directFiles.length ? directFiles : await collectMediaFiles(dir, VIDEO_RE, 3);
     if (!allFiles.length) return;
     allFiles.sort((a, b) => b.size - a.size);
@@ -1053,6 +1349,7 @@ export async function discoverLibraryItems(
       name,
       kind: 'movie',
       isLooseFile: false,
+      primaryFile: primary,
       fileCount: allFiles.length,
       seasonCount: 0,
       albumCount: 0,
@@ -1075,9 +1372,9 @@ export async function discoverLibraryItems(
   };
 
   const pushLooseMovie = async (filePath: string, size: number) => {
+    if (isIgnored(filePath)) return;
     const name = basename(filePath);
     const stem = basename(filePath, extname(filePath));
-    // Check matching <stem>.nfo beside the loose movie file.
     const nfoPath = join(dirname(filePath), `${stem}.nfo`);
     const nfoText = await readFile(nfoPath, 'utf8').catch(() => '');
     const nfo = nfoText ? parseNfoContent(nfoText, 'movie') : { aliases: [] };
@@ -1092,6 +1389,7 @@ export async function discoverLibraryItems(
       name,
       kind: 'movie',
       isLooseFile: true,
+      primaryFile: filePath,
       fileCount: 1,
       seasonCount: 0,
       albumCount: 0,
@@ -1114,8 +1412,9 @@ export async function discoverLibraryItems(
   };
 
   const walkMovies = async (dir: string, depth: number) => {
+    if (depth > 0 && isIgnored(dir)) return;
     const entries = (await readdir(dir, { withFileTypes: true }).catch(() => []))
-      .filter((e) => !e.name.startsWith('.'))
+      .filter((e) => !isSystemJunkDir(e.name))
       .sort((a, b) => a.name.localeCompare(b.name));
     const subdirs = entries.filter((e) => e.isDirectory() && !EXTRA_DIR_RE.test(e.name));
     const directVideos: { path: string; size: number }[] = [];
@@ -1128,16 +1427,12 @@ export async function discoverLibraryItems(
       directVideos.push({ path: full, size: s.size });
     }
 
-    // At root level (depth 0): every loose video file is its own loose movie; every subdir is inspected.
     if (depth === 0) {
       for (const v of directVideos) await pushLooseMovie(v.path, v.size);
       for (const d of subdirs) await walkMovies(join(dir, d.name), 1);
       return;
     }
 
-    // Inside a subdir (depth >= 1):
-    // Case A: Contains direct video files. If they are multiple distinct movies AND there are no extra movie markers,
-    // treat it as a flat genre/collection folder; otherwise it's a single movie folder!
     if (directVideos.length > 0) {
       if (areDistinctMovies(directVideos.map((v) => v.path))) {
         for (const v of directVideos) await pushLooseMovie(v.path, v.size);
@@ -1148,22 +1443,72 @@ export async function discoverLibraryItems(
       return;
     }
 
-    // Case B: No direct videos, only subdirs -> grouping folder (e.g., "A", "Marvel", "4K") or empty folder.
     if (subdirs.length > 0 && depth < 3) {
       for (const d of subdirs) await walkMovies(join(dir, d.name), depth + 1);
     } else if (subdirs.length > 0) {
-      // Depth limit reached: collect any videos inside as one movie folder.
       await pushMovieDir(dir, []);
     }
   };
 
   const walkSeries = async (dir: string, depth: number) => {
+    if (depth > 0 && isIgnored(dir)) return;
     const entries = (await readdir(dir, { withFileTypes: true }).catch(() => []))
-      .filter((e) => !e.name.startsWith('.'))
+      .filter((e) => !isSystemJunkDir(e.name))
       .sort((a, b) => a.name.localeCompare(b.name));
     const subdirs = entries.filter((e) => e.isDirectory() && !EXTRA_DIR_RE.test(e.name));
 
     if (depth === 0) {
+      // Group any loose TV episode files sitting directly in the TV root folder by parsed show title!
+      const looseGroups = new Map<string, { displayTitle: string; year: number | null; files: { path: string; size: number; season: number }[] }>();
+      for (const e of entries) {
+        if (!e.isFile() || !VIDEO_RE.test(e.name) || SAMPLE_RE.test(e.name)) continue;
+        const full = join(dir, e.name);
+        if (isIgnored(full)) continue;
+        const s = await stat(full).catch(() => undefined);
+        if (!s) continue;
+        const p = parse(basename(e.name, extname(e.name)));
+        const title = fixTrailingArticle(p.title || basename(e.name, extname(e.name)));
+        const key = stripArticle(canonicalize(title)) || e.name.toLowerCase();
+        const g = looseGroups.get(key) ?? { displayTitle: title, year: p.year ?? null, files: [] };
+        if (!g.year && p.year) g.year = p.year;
+        g.files.push({ path: full, size: s.size, season: p.season ?? 1 });
+        looseGroups.set(key, g);
+      }
+      for (const g of looseGroups.values()) {
+        g.files.sort((a, b) => a.path.localeCompare(b.path));
+        const primary = g.files[0]!.path;
+        const seasons = new Set(g.files.map((f) => f.season));
+        const existing = g.files.map((f) => workByFile.get(f.path)).find(Boolean);
+        const embeddedAliases = extractEmbeddedIds(basename(primary), 'series');
+        const meta = extractFolderMeta(g.displayTitle, 'series');
+        items.push({
+          id: randomUUID(),
+          path: primary,
+          relPath: `${g.displayTitle} (${g.files.length} loose episode${g.files.length === 1 ? '' : 's'})`,
+          name: g.displayTitle,
+          kind: 'series',
+          isLooseFile: true,
+          loosePaths: g.files.map((f) => f.path),
+          primaryFile: primary,
+          fileCount: g.files.length,
+          seasonCount: seasons.size || 1,
+          albumCount: 0,
+          totalBytes: g.files.reduce((sum, f) => sum + f.size, 0),
+          quality: bestQualityFromFiles(g.files.map((f) => f.path)),
+          sampleFiles: g.files.slice(0, 3).map((f) => basename(f.path)),
+          parsedTitle: meta.title,
+          parsedYear: g.year ?? meta.year,
+          parsedCountry: meta.country,
+          altTitles: meta.altTitles,
+          embeddedAliases,
+          nfoSource: false,
+          alreadyInLibrary: Boolean(existing),
+          existingWorkId: existing?.work_id ?? null,
+          existingTitle: existing?.title ?? null,
+        });
+        onProgress?.(items.length, g.displayTitle);
+      }
+
       for (const d of subdirs) await walkSeries(join(dir, d.name), 1);
       return;
     }
@@ -1173,9 +1518,7 @@ export async function discoverLibraryItems(
     const hasTvshowNfo = entries.some((e) => e.isFile() && e.name.toLowerCase() === 'tvshow.nfo');
     const hasEpisodeFiles = directVideos.some((f) => EPISODE_FILE_RE.test(f.name));
 
-    // If it has no season folders, no tvshow.nfo, no direct videos, and has child folders, it's a grouping folder (e.g. "/tv/Anime" or "/tv/A").
     if (!hasSeasonDirs && !hasTvshowNfo && !directVideos.length && subdirs.length > 0 && depth < 2) {
-      // Peek: if any child itself has Season folders or video files, recurse as a grouping folder!
       let looksLikeGroup = false;
       for (const child of subdirs.slice(0, 5)) {
         const sub = await readdir(join(dir, child.name), { withFileTypes: true }).catch(() => []);
@@ -1201,7 +1544,6 @@ export async function discoverLibraryItems(
     const embeddedAliases = mergeAliases(folderIds, nfo.aliases);
     const meta = extractFolderMeta(name, 'series', sampleEp);
 
-    // Count distinct seasons from directory names or parsed filenames.
     const seasons = new Set<number>();
     for (const d of subdirs) {
       const m = d.name.match(/^(?:season[\s._-]*|s)(\d{1,2})$/i);
@@ -1223,6 +1565,7 @@ export async function discoverLibraryItems(
       name,
       kind: 'series',
       isLooseFile: false,
+      primaryFile: sampleEp,
       fileCount: allFiles.length,
       seasonCount: seasons.size || 1,
       albumCount: 0,
@@ -1246,13 +1589,16 @@ export async function discoverLibraryItems(
 
   const walkMusic = async (dir: string) => {
     const entries = (await readdir(dir, { withFileTypes: true }).catch(() => []))
-      .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !EXTRA_DIR_RE.test(e.name))
+      .filter((e) => e.isDirectory() && !isSystemJunkDir(e.name) && !EXTRA_DIR_RE.test(e.name))
       .sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
       const full = join(dir, e.name);
+      if (isIgnored(full)) continue;
       const allFiles = await collectMediaFiles(full, AUDIO_RE, 4);
       if (!allFiles.length) continue;
-      const subdirs = (await readdir(full, { withFileTypes: true }).catch(() => [])).filter((d) => d.isDirectory() && !d.name.startsWith('.'));
+      const subdirs = (await readdir(full, { withFileTypes: true }).catch(() => []))
+        .filter((d) => d.isDirectory() && !isSystemJunkDir(d.name))
+        .map((d) => d.name);
       const nfo = await readFolderNfo(full, 'music');
       const folderIds = extractEmbeddedIds(e.name, 'music');
       const embeddedAliases = mergeAliases(folderIds, nfo.aliases);
@@ -1265,12 +1611,14 @@ export async function discoverLibraryItems(
         name: e.name,
         kind: 'music',
         isLooseFile: false,
+        primaryFile: allFiles[0]!.path,
+        albumFolders: subdirs,
         fileCount: allFiles.length,
         seasonCount: 0,
         albumCount: subdirs.length || 1,
         totalBytes: allFiles.reduce((s, f) => s + f.size, 0),
         quality: extname(allFiles[0]!.path).replace(/^\./, '').toUpperCase() || null,
-        sampleFiles: subdirs.slice(0, 3).map((d) => d.name),
+        sampleFiles: subdirs.slice(0, 3),
         parsedTitle: meta.title,
         parsedYear: null,
         parsedCountry: null,
@@ -1294,12 +1642,76 @@ export async function discoverLibraryItems(
   return items;
 }
 
-// ---------- Live Scan Session Manager ----------
+// ---------- Duplicate & Multi-Version Detection ----------
+
+/**
+ * Annotates scanned items with in-scan duplicates (e.g. 1080p + 4K copy of the same film)
+ * and existing library ID conflicts (same TMDB/MBID already in MUSE at another path).
+ */
+export async function annotateDuplicates(db: pg.Pool, items: ScanItem[], kind: ImportKind): Promise<number> {
+  const matched = items.filter((it) => !it.alreadyInLibrary && it.match?.id);
+  if (!matched.length) return 0;
+
+  // 1. Check against external_ids already in the active library.
+  const provider = kind === 'music' ? 'musicbrainz' : 'tmdb';
+  const namespace = kind === 'music' ? 'artist' : kind === 'movie' ? 'movie' : 'tv';
+  const ids = [...new Set(matched.map((it) => it.match!.id))];
+  const { rows: existingRows } = await db.query<{ value: string; work_id: string; title: string }>(
+    `select e.value, e.work_id, w.title
+     from external_id e join work w on w.id = e.work_id
+     where e.provider = $1 and e.namespace = $2 and e.value = any ($3::text[])
+       and e.status = 'current' and w.added_at is not null and w.status = 'active'`,
+    [provider, namespace, ids],
+  );
+  const existingById = new Map(existingRows.map((r) => [r.value, r]));
+
+  // 2. Group within this scan by matched provider:id.
+  const groups = new Map<string, ScanItem[]>();
+  for (const it of matched) {
+    const k = `${it.match!.provider}:${it.match!.id}`;
+    const list = groups.get(k) ?? [];
+    list.push(it);
+    groups.set(k, list);
+  }
+
+  let duplicateCount = 0;
+  for (const it of items) {
+    it.duplicateGroupKey = null;
+    it.duplicateOfExistingWorkId = null;
+    it.duplicateOfExistingTitle = null;
+    it.recommendedBest = false;
+  }
+
+  for (const [k, group] of groups) {
+    const existing = existingById.get(group[0]!.match!.id);
+    if (group.length > 1) {
+      const sorted = [...group].sort((a, b) => qualityScore(b) - qualityScore(a));
+      sorted[0]!.recommendedBest = true;
+      for (const it of group) {
+        it.duplicateGroupKey = k;
+        if (existing) {
+          it.duplicateOfExistingWorkId = existing.work_id;
+          it.duplicateOfExistingTitle = existing.title;
+        }
+        duplicateCount++;
+      }
+    } else if (existing) {
+      const it = group[0]!;
+      it.duplicateGroupKey = k;
+      it.duplicateOfExistingWorkId = existing.work_id;
+      it.duplicateOfExistingTitle = existing.title;
+      duplicateCount++;
+    }
+  }
+  return duplicateCount;
+}
+
+// ---------- Persistent Scan Session Manager ----------
 
 const sessions = new Map<string, ScanSession>();
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 
-function pruneSessions() {
+function pruneMemorySessions() {
   const now = Date.now();
   for (const [id, s] of sessions) {
     if (s.finishedAt && now - s.finishedAt > SESSION_TTL_MS) sessions.delete(id);
@@ -1309,6 +1721,27 @@ function pruneSessions() {
     if (oldest) sessions.delete(oldest);
     else break;
   }
+}
+
+async function persistSession(db: pg.Pool, s: ScanSession) {
+  const payload = {
+    startedAt: s.startedAt,
+    finishedAt: s.finishedAt ?? null,
+    processed: s.processed,
+    total: s.total,
+    current: s.current,
+    error: s.error ?? null,
+    counts: s.counts,
+    items: s.items.filter(Boolean),
+    edits: s.edits,
+    importResult: s.importResult ?? null,
+  };
+  await db.query(
+    `insert into library_import_session (id, path, kind, phase, state, updated_at)
+     values ($1, $2, $3, $4, $5::jsonb, now())
+     on conflict (id) do update set phase = excluded.phase, state = excluded.state, updated_at = now()`,
+    [s.id, s.path, s.kind, s.phase, JSON.stringify(payload)],
+  ).catch(() => undefined);
 }
 
 export function sessionSummary(s: ScanSession) {
@@ -1327,38 +1760,103 @@ export function sessionSummary(s: ScanSession) {
     counts: s.counts,
     elapsedMs,
     etaMs: s.phase === 'matching' && rate > 0 ? Math.round(rate * remaining) : 0,
+    edits: s.edits,
     importResult: s.importResult,
   };
 }
 
-export function getLibraryScan(id: string): ScanSession | undefined {
-  return sessions.get(id);
+/** Loads an active or persisted Library Import session (memory first, Postgres fallback). */
+export async function getLibraryScan(db: pg.Pool, id: string): Promise<ScanSession | undefined> {
+  const cached = sessions.get(id);
+  if (cached) return cached;
+  const { rows: [row] } = await db.query<{
+    id: string; path: string; kind: ImportKind; phase: ScanSession['phase'];
+    state: {
+      startedAt?: number; finishedAt?: number | null; processed?: number; total?: number;
+      current?: string; error?: string | null; counts?: ScanCounts; items?: ScanItem[];
+      edits?: SessionEdits; importResult?: ScanSession['importResult'] | null;
+    };
+  }>(`select id, path, kind, phase, state from library_import_session where id = $1`, [id]).catch(() => ({ rows: [] }));
+  if (!row) return undefined;
+  const st = row.state ?? {};
+  const loaded: ScanSession = {
+    id: row.id,
+    path: row.path,
+    kind: row.kind,
+    phase: row.phase,
+    error: st.error ?? undefined,
+    startedAt: st.startedAt ?? Date.now(),
+    finishedAt: st.finishedAt ?? undefined,
+    processed: st.processed ?? 0,
+    total: st.total ?? 0,
+    current: st.current ?? '',
+    counts: st.counts ?? { total: 0, exact: 0, high: 0, review: 0, unmatched: 0, alreadyInLibrary: 0, duplicates: 0 },
+    items: st.items ?? [],
+    edits: st.edits ?? { overrides: {}, selected: {}, perItem: {} },
+    importResult: st.importResult ?? undefined,
+    cancelled: row.phase === 'cancelled',
+  };
+  sessions.set(loaded.id, loaded);
+  return loaded;
 }
 
-export function cancelLibraryScan(id: string): boolean {
-  const s = sessions.get(id);
+/** Lists recent persisted scan sessions so users can resume a large review after reloading. */
+export async function listRecentLibraryScans(db: pg.Pool) {
+  const { rows } = await db.query<{
+    id: string; path: string; kind: ImportKind; phase: string; updated_at: Date;
+    counts: ScanCounts | null;
+  }>(
+    `select id, path, kind, phase, updated_at, state->'counts' as counts
+     from library_import_session
+     where phase in ('ready', 'done', 'matching', 'importing')
+     order by updated_at desc limit 8`,
+  ).catch(() => ({ rows: [] }));
+  return rows.map((r) => ({
+    id: r.id,
+    path: r.path,
+    kind: r.kind,
+    phase: r.phase,
+    updatedAt: r.updated_at.toISOString(),
+    counts: r.counts ?? { total: 0, exact: 0, high: 0, review: 0, unmatched: 0, alreadyInLibrary: 0, duplicates: 0 },
+  }));
+}
+
+/** Persists manual confirmations, selections, and per-title overrides on a scan session. */
+export async function saveSessionEdits(db: pg.Pool, id: string, patch: Partial<SessionEdits>): Promise<boolean> {
+  const s = await getLibraryScan(db, id);
+  if (!s) return false;
+  if (patch.overrides) s.edits.overrides = patch.overrides;
+  if (patch.selected) s.edits.selected = patch.selected;
+  if (patch.perItem) s.edits.perItem = patch.perItem;
+  await persistSession(db, s);
+  return true;
+}
+
+export async function cancelLibraryScan(db: pg.Pool, id: string): Promise<boolean> {
+  const s = await getLibraryScan(db, id);
   if (!s) return false;
   s.cancelled = true;
   if (s.phase === 'discovering' || s.phase === 'matching') {
     s.phase = 'cancelled';
     s.finishedAt = Date.now();
     publish('library-import', sessionSummary(s));
+    await persistSession(db, s);
   }
   return true;
 }
 
-/** Starts an asynchronous discover + match scan session, streaming live updates via SSE. */
+/** Starts an asynchronous discover + multi-signal match scan session, streaming live updates via SSE. */
 export async function startLibraryScan(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
-  opts: { path: string; kind: ImportKind; fetch?: typeof fetch },
+  opts: { path: string; kind: ImportKind; fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner },
 ): Promise<ScanSession> {
   const cleanPath = opts.path.replace(/\/+$/, '') || '/';
   if (!isAbsolute(cleanPath)) throw Object.assign(new Error('Use a full path starting with /, like /media/movies.'), { statusCode: 400 });
   const st = await stat(cleanPath).catch(() => undefined);
   if (!st?.isDirectory()) throw Object.assign(new Error(`Muse 360 can’t see a folder at ${cleanPath}. Check the path and permissions.`), { statusCode: 400 });
 
-  pruneSessions();
+  pruneMemorySessions();
   const session: ScanSession = {
     id: randomUUID(),
     path: cleanPath,
@@ -1368,19 +1866,24 @@ export async function startLibraryScan(
     processed: 0,
     total: 0,
     current: cleanPath,
-    counts: { total: 0, exact: 0, high: 0, review: 0, unmatched: 0, alreadyInLibrary: 0 },
+    counts: { total: 0, exact: 0, high: 0, review: 0, unmatched: 0, alreadyInLibrary: 0, duplicates: 0 },
     items: [],
+    edits: { overrides: {}, selected: {}, perItem: {} },
     cancelled: false,
   };
   sessions.set(session.id, session);
   publish('library-import', sessionSummary(session));
 
-  // Run discovery & matching asynchronously so HTTP returns immediately and streams progress.
-  void runScanSession(db, tmdb, session, opts.fetch);
+  void runScanSession(db, tmdb, session, opts);
   return session;
 }
 
-async function runScanSession(db: pg.Pool, tmdb: Tmdb | undefined, session: ScanSession, fetchImpl?: typeof fetch) {
+async function runScanSession(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  session: ScanSession,
+  opts: { fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner },
+) {
   let lastEmit = 0;
   const emit = (force = false) => {
     const now = Date.now();
@@ -1434,8 +1937,8 @@ async function runScanSession(db: pg.Pool, tmdb: Tmdb | undefined, session: Scan
           session.counts.alreadyInLibrary++;
         } else {
           outcome = session.kind === 'music'
-            ? await matchMusicItem(item, fetchImpl)
-            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, cache);
+            ? await matchMusicItem(item, { fetch: opts.fetch, tagRunner: opts.tagRunner })
+            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, { cache, tvdb: opts.tvdb, tagRunner: opts.tagRunner, primaryFile: item.primaryFile });
           if (outcome.confidence === 'exact') session.counts.exact++;
           else if (outcome.confidence === 'high') session.counts.high++;
           else if (outcome.confidence === 'review') session.counts.review++;
@@ -1451,19 +1954,22 @@ async function runScanSession(db: pg.Pool, tmdb: Tmdb | undefined, session: Scan
     await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, discovered.length)) }, () => worker()));
     if (session.cancelled) return;
 
+    session.counts.duplicates = await annotateDuplicates(db, session.items, session.kind);
     session.phase = 'ready';
     session.finishedAt = Date.now();
     session.current = '';
+    await persistSession(db, session);
     emit(true);
   } catch (err) {
     session.phase = 'error';
     session.error = (err as Error).message;
     session.finishedAt = Date.now();
+    await persistSession(db, session);
     emit(true);
   }
 }
 
-// ---------- Inline Manual Match Search (supports names, years, TMDB/IMDb/TVDB IDs, and MusicBrainz) ----------
+// ---------- Inline Manual Match Search ----------
 
 export async function searchCandidates(
   tmdb: Tmdb | undefined,
@@ -1499,7 +2005,6 @@ export async function searchCandidates(
   const type = kind === 'movie' ? 'movie' : 'tv';
   const cache = createMatchCache();
 
-  // Direct ID shortcuts: "tmdb:550", "550", "tt0137523", "imdb:tt0137523", "tvdb:81189"
   const tmdbId = q.match(/^(?:tmdb[:#-]?)?(\d{1,8})$/i)?.[1];
   if (tmdbId) {
     const d = await cachedTmdbDetail(tmdb, cache, type, tmdbId);
@@ -1530,7 +2035,6 @@ export async function searchCandidates(
     }
   }
 
-  // Extract optional trailing year like "Dune 2021" or "The Office (2005)"
   const yearMatch = q.match(/^(.*?)\s*\(?((?:19|20)\d{2})\)?$/);
   const queryTitle = yearMatch && yearMatch[1]!.trim().length >= 2 ? yearMatch[1]!.trim() : q;
   const queryYear = yearMatch && yearMatch[1]!.trim().length >= 2 ? Number(yearMatch[2]) : null;
@@ -1563,7 +2067,7 @@ export async function browseDirectories(db: pg.Pool, rawPath?: string) {
   if (!st?.isDirectory()) throw Object.assign(new Error(`Folder not found: ${target}`), { statusCode: 400 });
 
   const entries = (await readdir(target, { withFileTypes: true }).catch(() => []))
-    .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+    .filter((e) => e.isDirectory() && !isSystemJunkDir(e.name))
     .sort((a, b) => a.name.localeCompare(b.name))
     .slice(0, 300)
     .map((e) => ({ name: e.name, path: join(target, e.name) }));
@@ -1572,39 +2076,142 @@ export async function browseDirectories(db: pg.Pool, rawPath?: string) {
   return { path: target, parent, entries, quick };
 }
 
-// ---------- Bulk Apply (fast, idempotent, safe loose-file organizer) ----------
+// ---------- Naming Studio Organize Preview & Safe File Mover ----------
 
 const sanitizeFolder = (s: string) =>
   s.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').replace(/\s+/g, ' ').replace(/\.+$/, '').trim();
 
-/** Moves a loose movie file (and matching stem sidecars like .srt/.nfo) into `<root>/<Title> (<Year>)/`. Never overwrites. */
-async function organizeLooseMovieFile(rootPath: string, filePath: string, title: string, year: number | null): Promise<{ dir: string; filePath: string; moved: boolean }> {
-  const label = sanitizeFolder(year ? `${title} (${year})` : title) || sanitizeFolder(basename(filePath, extname(filePath)));
-  const targetDir = join(rootPath, label);
-  const targetFile = join(targetDir, basename(filePath));
-  if (targetFile === filePath) return { dir: targetDir, filePath, moved: false };
-  if (await stat(targetFile).catch(() => undefined)) return { dir: dirname(filePath), filePath, moved: false };
+const labelToken = (s?: string) => (s ? ({ remux: 'Remux', bluray: 'BluRay', webdl: 'WEB-DL', webrip: 'WEBRip', hdtv: 'HDTV', dvd: 'DVD', h265: 'H.265', h264: 'H.264', av1: 'AV1', dv: 'Dolby Vision', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', truehd: 'TrueHD', 'dts-hd-ma': 'DTS-HD MA', 'dts-x': 'DTS-X', ddp: 'DD+', dd: 'DD', aac: 'AAC', flac: 'FLAC', opus: 'Opus' }[s] ?? s.toUpperCase()) : undefined);
 
-  await mkdir(targetDir, { recursive: true });
-  await rename(filePath, targetFile);
+async function computeNamingTargetPath(
+  rootPath: string,
+  kind: ImportKind,
+  match: ApplyItemInput['match'],
+  filePath: string,
+  naming: NamingFormat,
+  colons: Config['media']['colonReplacement'],
+  multiStyle: Config['media']['multiEpisodeStyle'],
+): Promise<{ dir: string; filePath: string }> {
+  const ext = extname(filePath);
+  const facts = parse(basename(filePath, ext));
+  const idOf = (p: string) => match.aliases?.find((a) => a.provider === p)?.value ?? (match.provider === p ? match.id : undefined);
+  const vars: Record<string, string | number | undefined> = {
+    title: match.title,
+    year: match.year ?? undefined,
+    quality: qualityLabel(facts),
+    resolution: facts.resolution,
+    source: labelToken(facts.source),
+    hdr: labelToken(facts.hdr[0]),
+    videoCodec: labelToken(facts.videoCodec),
+    audioCodec: facts.atmos ? 'Atmos' : labelToken(facts.audioCodecs[0]),
+    audioChannels: facts.audioChannels,
+    edition: facts.edition,
+    releaseGroup: facts.releaseGroup,
+    tmdbId: idOf('tmdb'),
+    tvdbId: idOf('tvdb'),
+    imdbId: idOf('imdb'),
+  };
 
-  // Bring along sidecar subtitles / nfo / artwork with the exact same stem.
-  const srcDir = dirname(filePath);
-  const stem = basename(filePath, extname(filePath));
-  const siblings = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
-  for (const e of siblings) {
-    if (!e.isFile()) continue;
-    if (!e.name.startsWith(`${stem}.`)) continue;
-    if (e.name === basename(filePath)) continue;
-    const ext = extname(e.name).toLowerCase();
-    if (!/^\.(srt|ass|ssa|sub|idx|vtt|nfo|jpg|jpeg|png|webp)$/.test(ext)) continue;
-    const dst = join(targetDir, e.name);
-    if (!(await stat(dst).catch(() => undefined))) {
-      await rename(join(srcDir, e.name), dst).catch(() => undefined);
+  if (kind === 'movie') {
+    const folderName = formatName(naming.movieFolder, vars, colons) || sanitizeFolder(match.year ? `${match.title} (${match.year})` : match.title);
+    const fileName = formatName(naming.movieFile, vars, colons) || basename(filePath, ext);
+    const dir = join(rootPath, folderName);
+    return { dir, filePath: join(dir, `${fileName}${ext}`) };
+  }
+
+  if (kind === 'series') {
+    const season = facts.season ?? facts.seasons?.[0] ?? 1;
+    const eps = facts.episodes ?? [];
+    const showDir = join(rootPath, formatName(naming.seriesFolder, vars, colons) || sanitizeFolder(match.year ? `${match.title} (${match.year})` : match.title));
+    const seasonDir = join(showDir, formatName(naming.seasonFolder, { ...vars, season }, colons) || `Season ${String(season).padStart(2, '0')}`);
+    let fileName = formatName(naming.episodeFile, { ...vars, season, episode: eps[0] }, colons);
+    if (eps.length > 1) fileName = fileName.replace(/S\d+E\d+/i, multiEpisode(season, eps, multiStyle));
+    return { dir: showDir, filePath: join(seasonDir, `${fileName || basename(filePath, ext)}${ext}`) };
+  }
+
+  // Music: keep album subfolder & filename under formatted artist folder.
+  const artistDir = join(rootPath, formatName(naming.artistFolder ?? '{artist}', { artist: match.title, title: match.title }, colons) || sanitizeFolder(match.title));
+  const albumName = basename(dirname(filePath));
+  return { dir: artistDir, filePath: join(artistDir, albumName, basename(filePath)) };
+}
+
+export type OrganizePreviewRow = {
+  itemTitle: string;
+  from: string;
+  to: string;
+  changed: boolean;
+  conflict: boolean;
+};
+
+/** Dry-run Naming Studio rename preview before importing. */
+export async function previewLibraryOrganize(
+  db: pg.Pool,
+  input: { rootPath: string; kind: ImportKind; items: ApplyItemInput[]; limit?: number },
+): Promise<{ moves: OrganizePreviewRow[]; changedCount: number; unchangedCount: number; conflictCount: number }> {
+  const rootPath = input.rootPath.replace(/\/+$/, '') || '/';
+  const naming = { ...DEFAULT_NAMING, ...(await getSetting<Partial<NamingFormat>>(db, 'naming')) };
+  const media = await getConfig(db, 'media');
+  const mediaRe = input.kind === 'music' ? AUDIO_RE : VIDEO_RE;
+  const limit = input.limit ?? 500;
+  const moves: OrganizePreviewRow[] = [];
+  const plannedDests = new Set<string>();
+  let changedCount = 0;
+  let unchangedCount = 0;
+  let conflictCount = 0;
+
+  for (const it of input.items) {
+    if (it.duplicateMode === 'skip') continue;
+    const files = it.isLooseFile
+      ? (it.loosePaths?.length ? it.loosePaths : [it.path])
+      : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
+
+    for (const f of files) {
+      const target = await computeNamingTargetPath(rootPath, input.kind, it.match, f, naming, media.colonReplacement, media.multiEpisodeStyle);
+      const changed = target.filePath !== f;
+      const existsOnDisk = changed && Boolean(await stat(target.filePath).catch(() => undefined));
+      const conflict = changed && (existsOnDisk || plannedDests.has(target.filePath));
+      if (changed) {
+        plannedDests.add(target.filePath);
+        if (conflict) conflictCount++;
+        else changedCount++;
+      } else {
+        unchangedCount++;
+      }
+      if (moves.length < limit) {
+        moves.push({ itemTitle: it.match.title, from: f, to: target.filePath, changed, conflict });
+      }
     }
   }
-  return { dir: targetDir, filePath: targetFile, moved: true };
+  return { moves, changedCount, unchangedCount, conflictCount };
 }
+
+/** Moves a media file plus matching stem sidecars (.srt, .nfo, artwork) safely. Never overwrites existing files. */
+async function moveFileWithSidecars(srcFile: string, dstFile: string): Promise<boolean> {
+  if (srcFile === dstFile) return false;
+  if (await stat(dstFile).catch(() => undefined)) return false;
+  await mkdir(dirname(dstFile), { recursive: true });
+  await rename(srcFile, dstFile);
+
+  const srcDir = dirname(srcFile);
+  const dstDir = dirname(dstFile);
+  const srcStem = basename(srcFile, extname(srcFile));
+  const dstStem = basename(dstFile, extname(dstFile));
+  const siblings = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
+  for (const e of siblings) {
+    if (!e.isFile() || e.name === basename(srcFile)) continue;
+    if (!e.name.startsWith(`${srcStem}.`)) continue;
+    const ext = extname(e.name).toLowerCase();
+    if (!/^\.(srt|ass|ssa|sub|idx|vtt|nfo|jpg|jpeg|png|webp)$/.test(ext)) continue;
+    const suffix = e.name.slice(srcStem.length); // preserves e.g. ".en.srt"
+    const dstSidecar = join(dstDir, `${dstStem}${suffix}`);
+    if (!(await stat(dstSidecar).catch(() => undefined))) {
+      await rename(join(srcDir, e.name), dstSidecar).catch(() => undefined);
+    }
+  }
+  return true;
+}
+
+// ---------- Bulk Apply ----------
 
 /** Imports confirmed items from a Library Import review into MUSE. Idempotent and safe (never deletes files). */
 export async function applyLibraryImport(
@@ -1613,7 +2220,7 @@ export async function applyLibraryImport(
   opts: { watchRoots?: () => void; fetch?: typeof fetch } = {},
 ) {
   const rootPath = input.rootPath.replace(/\/+$/, '') || '/';
-  const session = input.sessionId ? sessions.get(input.sessionId) : undefined;
+  const session = input.sessionId ? await getLibraryScan(db, input.sessionId) : undefined;
   if (session) {
     session.phase = 'importing';
     session.processed = 0;
@@ -1621,7 +2228,6 @@ export async function applyLibraryImport(
     publish('library-import', sessionSummary(session));
   }
 
-  // Register root folder if requested (or look up existing one).
   let rootFolderId: string | null = null;
   if (input.addRootFolder !== false) {
     const { rows: [r] } = await db.query<{ id: string }>(
@@ -1635,10 +2241,14 @@ export async function applyLibraryImport(
     rootFolderId = r?.id ?? null;
   }
 
+  const naming = input.organizeWithNaming ? { ...DEFAULT_NAMING, ...(await getSetting<Partial<NamingFormat>>(db, 'naming')) } : undefined;
+  const media = input.organizeWithNaming ? await getConfig(db, 'media') : undefined;
+
   let imported = 0;
   let skipped = 0;
   let totalFiles = 0;
   let moved = 0;
+  const undoMoves: { from: string; to: string }[] = [];
   const failed: string[] = [];
   const workKind = input.kind === 'music' ? 'artist' : input.kind;
   const mediaRe = input.kind === 'music' ? AUDIO_RE : VIDEO_RE;
@@ -1647,34 +2257,64 @@ export async function applyLibraryImport(
   let lastEmit = 0;
   for (let i = 0; i < input.items.length; i++) {
     const it = input.items[i]!;
-    const monitored = it.monitored ?? input.monitored ?? true;
+    if (it.duplicateMode === 'skip') {
+      skipped++;
+      continue;
+    }
+    const preset: MonitorPreset | undefined = input.kind === 'series' ? (it.monitorPreset ?? input.monitorPreset) : undefined;
+    const monitored = preset ? preset !== 'none' : (it.monitored ?? input.monitored ?? true);
     const targetId = it.targetId !== undefined ? it.targetId : (input.targetId ?? null);
 
     try {
-      let itemPath = it.path;
       let workPath: string | null = it.isLooseFile ? null : it.path;
       let filesToRecord: { path: string; size: number; mtime: Date }[] = [];
 
-      if (it.isLooseFile) {
-        if (input.organizeLooseFiles && input.kind === 'movie') {
-          const org = await organizeLooseMovieFile(rootPath, it.path, it.match.title, it.match.year ?? null);
-          itemPath = org.filePath;
-          if (org.moved) {
-            workPath = org.dir;
+      const rawFilePaths = it.isLooseFile
+        ? (it.loosePaths?.length ? it.loosePaths : [it.path])
+        : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
+
+      if (input.organizeWithNaming && naming && media) {
+        for (const src of rawFilePaths) {
+          const target = await computeNamingTargetPath(rootPath, input.kind, it.match, src, naming, media.colonReplacement, media.multiEpisodeStyle);
+          let finalPath = src;
+          if (await moveFileWithSidecars(src, target.filePath)) {
+            finalPath = target.filePath;
+            workPath = target.dir;
             moved++;
+            undoMoves.push({ from: target.filePath, to: src });
           }
+          const s = await stat(finalPath).catch(() => undefined);
+          if (s?.isFile()) filesToRecord.push({ path: finalPath, size: s.size, mtime: s.mtime });
         }
-        const s = await stat(itemPath).catch(() => undefined);
-        if (s?.isFile()) filesToRecord = [{ path: itemPath, size: s.size, mtime: s.mtime }];
+      } else if (it.isLooseFile) {
+        for (const src of rawFilePaths) {
+          let finalPath = src;
+          if (input.organizeLooseFiles && (input.kind === 'movie' || input.kind === 'series')) {
+            const label = sanitizeFolder(it.match.year ? `${it.match.title} (${it.match.year})` : it.match.title) || sanitizeFolder(basename(src, extname(src)));
+            const baseDir = join(rootPath, label);
+            let dstFile = join(baseDir, basename(src));
+            if (input.kind === 'series') {
+              const epFacts = parse(basename(src, extname(src)));
+              const seasonNum = epFacts.season ?? 1;
+              dstFile = join(baseDir, `Season ${String(seasonNum).padStart(2, '0')}`, basename(src));
+            }
+            if (await moveFileWithSidecars(src, dstFile)) {
+              finalPath = dstFile;
+              workPath = baseDir;
+              moved++;
+              undoMoves.push({ from: dstFile, to: src });
+            }
+          }
+          const s = await stat(finalPath).catch(() => undefined);
+          if (s?.isFile()) filesToRecord.push({ path: finalPath, size: s.size, mtime: s.mtime });
+        }
       } else {
-        const found = await collectMediaFiles(itemPath, mediaRe, input.kind === 'series' ? 4 : 3);
-        filesToRecord = await Promise.all(found.map(async (f) => {
-          const s = await stat(f.path).catch(() => undefined);
-          return { path: f.path, size: f.size, mtime: s?.mtime ?? new Date() };
-        }));
+        filesToRecord = (await Promise.all(rawFilePaths.map(async (p) => {
+          const s = await stat(p).catch(() => undefined);
+          return s?.isFile() ? { path: p, size: s.size, mtime: s.mtime } : null;
+        }))).filter((x): x is { path: string; size: number; mtime: Date } => Boolean(x));
       }
 
-      // Avoid unique-path conflict if another work already claims this exact folder.
       const aliases: Alias[] = it.match.aliases?.length
         ? it.match.aliases
         : [{
@@ -1683,10 +2323,12 @@ export async function applyLibraryImport(
           value: String(it.match.id),
         }];
 
+      const isExtraVersion = it.duplicateMode === 'version';
+      if (isExtraVersion) workPath = null;
+
       if (workPath) {
         const holder = (await db.query<{ id: string }>(`select id from work where path = $1`, [workPath])).rows[0]?.id;
         if (holder) {
-          // Already imported at this path; ensure aliases/target/monitoring are updated.
           const { id } = await upsertWork(db, { kind: workKind, title: it.match.title, year: it.match.year ?? null, aliases, monitored });
           if (id !== holder) workPath = null;
         }
@@ -1702,29 +2344,37 @@ export async function applyLibraryImport(
         monitored,
       });
 
-      if (targetId) {
+      if (targetId && !isExtraVersion) {
         await db.query(`update work set target_id = $2 where id = $1`, [workId, targetId]);
       }
 
-      // Seed quick poster/overview metadata if available so the library grid looks rich immediately.
-      if (it.match.posterPath || it.match.overview) {
-        const patch: Record<string, unknown> = {};
-        if (it.match.posterPath) patch.poster_path = it.match.posterPath;
-        if (it.match.overview) patch.overview = it.match.overview;
-        await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [workId, patch]);
+      const metaPatch: Record<string, unknown> = {};
+      if (it.match.posterPath) metaPatch.poster_path = it.match.posterPath;
+      if (it.match.overview) metaPatch.overview = it.match.overview;
+      if (preset) metaPatch.importedMonitorPreset = preset;
+      if (isExtraVersion && targetId) {
+        // Add targetId to work.metadata.versions array for multi-version tracking.
+        await db.query(
+          `update work set metadata = jsonb_set(metadata, '{versions}', coalesce(metadata->'versions', '[]'::jsonb) || to_jsonb($2::text))
+           where id = $1 and not (coalesce(metadata->'versions', '[]'::jsonb) ? $2)`,
+          [workId, targetId],
+        );
+      }
+      if (Object.keys(metaPatch).length) {
+        await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [workId, metaPatch]);
       }
 
-      // Batch-insert discovered media files.
       if (filesToRecord.length) {
+        const versionTag = isExtraVersion && targetId ? { version: targetId } : {};
         const factsList = filesToRecord.map((f) => {
           const own = parse(basename(f.path).replace(/\.[^.]+$/, ''));
           const facts = own.resolution || own.episodes ? own : { ...parse(basename(dirname(f.path))), ...own };
-          return JSON.stringify(facts);
+          return JSON.stringify({ ...facts, ...versionTag });
         });
         await db.query(
           `insert into file (work_id, path, size, mtime, release_title, facts)
            select $1, p, s, m, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::timestamptz[], $5::text[], $6::text[]) as t(p, s, m, r, f)
-           on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime`,
+           on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime, facts = excluded.facts`,
           [workId, filesToRecord.map((f) => f.path), filesToRecord.map((f) => f.size), filesToRecord.map((f) => f.mtime), filesToRecord.map((f) => basename(f.path)), factsList],
         );
         totalFiles += filesToRecord.length;
@@ -1736,6 +2386,10 @@ export async function applyLibraryImport(
         if (input.kind === 'series') {
           const { mapFileUnits } = await import('./scanner.ts');
           await mapFileUnits(db, workId);
+          if (preset) {
+            const { rows: [hasUnits] } = await db.query<{ n: number }>(`select count(*)::int as n from unit where work_id = $1`, [workId]);
+            if (hasUnits && hasUnits.n > 0) await applyMonitorPreset(db, workId, preset);
+          }
         }
         await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
       } else if (input.kind === 'music' && mb) {
@@ -1765,8 +2419,9 @@ export async function applyLibraryImport(
   const result = { imported, skipped, files: totalFiles, moved, failed, rootFolderId };
   await logActivity(db, {
     kind: 'library-import',
-    message: `Imported ${imported} ${input.kind === 'movie' ? 'movie' : input.kind === 'series' ? 'show' : 'artist'}${imported === 1 ? '' : 's'} (${totalFiles} files)${moved ? `, organized ${moved} loose file${moved === 1 ? '' : 's'}` : ''} from ${rootPath}`,
+    message: `Imported ${imported} ${input.kind === 'movie' ? 'movie' : input.kind === 'series' ? 'show' : 'artist'}${imported === 1 ? '' : 's'} (${totalFiles} files)${moved ? `, organized ${moved} file${moved === 1 ? '' : 's'}` : ''} from ${rootPath}`,
     data: result,
+    ...(undoMoves.length ? { undo: { action: 'rename-back', moves: undoMoves } } : {}),
   });
 
   if (session) {
@@ -1774,7 +2429,12 @@ export async function applyLibraryImport(
     session.importResult = result;
     session.finishedAt = Date.now();
     session.current = '';
-    publish('library-import', sessionSummary(session));
+    await persistSession(db, session);
+    emitSessionDone(session);
   }
   return result;
+}
+
+function emitSessionDone(session: ScanSession) {
+  publish('library-import', sessionSummary(session));
 }

@@ -412,6 +412,29 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
 
 type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };
 
+export type MonitorPreset = 'all' | 'future' | 'missing' | 'first-season' | 'latest-season' | 'none';
+
+/** Applies a Sonarr-style monitoring preset across a series' seasons and episodes. */
+export async function applyMonitorPreset(db: Db, workId: string, preset: MonitorPreset) {
+  if (preset === 'all') {
+    await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int > 0) where work_id = $1 and kind in ('season', 'episode')`, [workId]);
+  } else if (preset === 'none') {
+    await db.query(`update unit set monitored = false where work_id = $1 and kind in ('season', 'episode')`, [workId]);
+  } else if (preset === 'future') {
+    await db.query(`update unit set monitored = (air_date is null or air_date > current_date) where work_id = $1 and kind = 'episode'`, [workId]);
+    await db.query(`update unit s set monitored = exists (select 1 from unit e where e.parent_id = s.id and e.monitored) where s.work_id = $1 and s.kind = 'season'`, [workId]);
+  } else if (preset === 'missing') {
+    await db.query(`update unit u set monitored = ((u.numbering->'aired'->>'season')::int > 0 and not exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids))) where u.work_id = $1 and u.kind = 'episode'`, [workId]);
+    await db.query(`update unit s set monitored = exists (select 1 from unit e where e.parent_id = s.id and e.monitored) where s.work_id = $1 and s.kind = 'season'`, [workId]);
+  } else if (preset === 'first-season' || preset === 'latest-season') {
+    const agg = preset === 'first-season' ? 'min' : 'max';
+    const { rows: [sn] } = await db.query<{ s: number | null }>(`select ${agg}((numbering->'aired'->>'season')::int) as s from unit where work_id = $1 and kind = 'season' and (numbering->'aired'->>'season')::int > 0`, [workId]);
+    const targetSeason = sn?.s ?? 1;
+    await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int = $2) where work_id = $1 and kind in ('season', 'episode')`, [workId, targetSeason]);
+  }
+  await db.query(`update work set monitored = $2, updated_at = now() where id = $1`, [workId, preset !== 'none']);
+}
+
 /** Creates/updates season and episode units from TMDB. Episodes gone upstream are marked orphaned, never deleted. */
 export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   const { rows: [t] } = await db.query<{ value: string }>(
@@ -421,7 +444,9 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   if (!t) return;
   const show = await tmdb.get<{ seasons: TmdbSeason[] }>(`/tv/${t.value}`);
   // Season monitoring carried over from an import applies when the units are first created.
-  const { rows: [w] } = await db.query<{ m: Record<string, boolean> | null }>(`select metadata->'importedMonitoring' as m from work where id = $1`, [workId]);
+  const { rows: [w] } = await db.query<{ m: Record<string, boolean> | null; preset: MonitorPreset | null }>(
+    `select metadata->'importedMonitoring' as m, metadata->>'importedMonitorPreset' as preset from work where id = $1`, [workId],
+  );
   const monitoredSeason = (n: number) => w?.m?.[n] ?? n > 0;
   const seen = new Set<string>();
   for (const s of show.seasons) {
@@ -437,6 +462,14 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   }
   await db.query(`update unit set status = 'orphaned' where work_id = $1 and status = 'active' and not (id = any ($2::uuid[]))`, [workId, [...seen]]);
   await computeAbsolute(db, workId);
+  if (w?.preset) {
+    if (w.preset === 'missing') {
+      const { mapFileUnits } = await import('./scanner.ts');
+      await mapFileUnits(db, workId);
+    }
+    await applyMonitorPreset(db, workId, w.preset);
+    await db.query(`update work set metadata = metadata - 'importedMonitorPreset' where id = $1`, [workId]);
+  }
 }
 
 /** Absolute numbers (anime) from aired order: specials excluded, counting across seasons. TVDB's own numbers replace these when available. */

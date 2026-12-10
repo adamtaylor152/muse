@@ -400,7 +400,7 @@ export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     ]);
     const c = counts.rows[0]!;
     const steps = [
-      { id: 'folders', title: 'Add a library folder', detail: 'Point Muse 360 to your Movies, TV, or Music folders (or use Import library for existing files).', done: c.folders > 0, to: '/settings?s=folders', optional: false },
+      { id: 'folders', title: 'Import or add a library folder', detail: 'Scan existing Movies, TV, or Music folders and match every title automatically.', done: c.folders > 0, to: '/library-import', optional: false },
       { id: 'server', title: 'Connect Plex, Jellyfin, or Emby', detail: 'Sync watch history, live streams, and instant library scans.', done: c.servers > 0, to: '/settings?s=servers', optional: false },
       { id: 'indexer', title: 'Add an indexer or Prowlarr', detail: 'Connect Torznab/Newznab indexers or import all of Prowlarr in one click.', done: c.indexers > 0, to: '/settings?s=indexers', optional: false },
       { id: 'client', title: 'Connect a download client', detail: 'Hook up qBittorrent, SABnzbd, NZBGet, Transmission, Deluge, or rTorrent.', done: c.clients > 0, to: '/settings?s=clients', optional: false },
