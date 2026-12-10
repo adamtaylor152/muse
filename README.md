@@ -17,7 +17,7 @@
   <a href="https://muse360.tv"><img src="https://img.shields.io/badge/Website-muse360.tv-64d2ff?style=flat-square&labelColor=0b0b12" alt="Website" /></a>
   <a href="https://github.com/adamtaylor152/muse/releases/latest"><img src="https://img.shields.io/github/v/release/adamtaylor152/muse?style=flat-square&labelColor=0b0b12&color=30d158" alt="Latest Release" /></a>
   <a href="https://github.com/adamtaylor152/muse/pkgs/container/muse"><img src="https://img.shields.io/badge/GHCR-ghcr.io%2Fadamtaylor152%2Fmuse-64d2ff?style=flat-square&labelColor=0b0b12&logo=docker&logoColor=white" alt="Docker Image" /></a>
-  <a href="templates/muse360.xml"><img src="https://img.shields.io/badge/Unraid-Community%20App-f15a2c?style=flat-square&labelColor=0b0b12&logo=unraid&logoColor=white" alt="Unraid Community App" /></a>
+  <a href="https://github.com/adamtaylor152/unraid-templates"><img src="https://img.shields.io/badge/Unraid-Community%20App-f15a2c?style=flat-square&labelColor=0b0b12&logo=unraid&logoColor=white" alt="Unraid Community App" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-bf5af2?style=flat-square&labelColor=0b0b12" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22.18-7d7aff?style=flat-square&labelColor=0b0b12" alt="Node.js >= 22.18" />
   <img src="https://img.shields.io/badge/React-19-64d2ff?style=flat-square&labelColor=0b0b12" alt="React 19" />
@@ -223,7 +223,7 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
 
 ### Unraid
 
-Install **Muse360** from the official Unraid Community Applications template repository ([`templates/muse360.xml`](templates/muse360.xml)). Point `DATABASE_URL` at a PostgreSQL 17 container and map your unified media/downloads share (e.g. `/mnt/user/data`) to `/media` for instant hardlinks.
+Install **Muse360** from the official Unraid Community Applications template repository ([`adamtaylor152/unraid-templates`](https://github.com/adamtaylor152/unraid-templates)). Point `DATABASE_URL` at a PostgreSQL 17 container and map your unified media/downloads share (e.g. `/mnt/user/data`) to `/media` for instant hardlinks.
 
 ---
 
