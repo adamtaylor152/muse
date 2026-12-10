@@ -1,12 +1,24 @@
 // One fetch helper and one live connection for every screen.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 export async function api<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, ...rest } = init ?? {};
   // Fastify rejects a JSON content-type with an empty body (DELETE), so only send it with one.
   const res = await fetch(`api${path}`, json !== undefined ? { ...rest, method: rest.method ?? 'POST', body: JSON.stringify(json), headers: { 'content-type': 'application/json', ...rest.headers } } : rest);
   if (res.status === 401 && !path.startsWith('/auth')) window.dispatchEvent(new Event('muse:signed-out'));
-  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string; message?: string }).error ?? `Request failed (${res.status})`);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new ApiError(body.error ?? body.message ?? `Request failed (${res.status})`, res.status);
+  }
   return (res.status === 204 || res.status === 202 && res.headers.get('content-length') === '0' ? undefined : await res.json()) as T;
 }
 
@@ -35,17 +47,44 @@ export function useLive(fn: Listener) {
   }, [fn]);
 }
 
-/** GET a path; reload when any of `on` live events arrives. */
+/** GET a path; reload when any of `on` live events arrives. Cancels superseded requests and ignores stale responses. */
 export function useApi<T>(path: string | null, on: string[] = []) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string>();
-  const reload = useCallback(() => {
+  const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const reload = useCallback(async () => {
+    const seq = ++seqRef.current;
+    abortRef.current?.abort();
+    abortRef.current = null;
     if (!path) return;
-    api<T>(path).then((d) => { setData(d); setError(undefined); }, (e: Error) => setError(e.message));
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    try {
+      const d = await api<T>(path, { signal: ctrl.signal });
+      if (seq !== seqRef.current) return;
+      setData(d);
+      setError(undefined);
+    } catch (e) {
+      if (seq !== seqRef.current || ctrl.signal.aborted || (e as Error)?.name === 'AbortError') return;
+      setError((e as Error).message);
+    } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
+    }
   }, [path]);
-  useEffect(reload, [reload]);
+
+  useEffect(() => {
+    void reload();
+    return () => {
+      seqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [reload]);
+
   const key = on.join();
-  useLive(useCallback((type: string) => { if (key.split(',').includes(type)) reload(); }, [key, reload]));
+  useLive(useCallback((type: string) => { if (key.split(',').includes(type)) void reload(); }, [key, reload]));
   return { data, error, reload, setData };
 }
 

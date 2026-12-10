@@ -382,10 +382,6 @@ export async function upsertWork(db: Db, w: { kind: string; title: string; year?
   return { id, created: !known };
 }
 
-async function markAdded(db: Db, workId: string) {
-  await db.query(`update work set added_at = coalesce(added_at, now()), monitored = true, updated_at = now() where id = $1`, [workId]);
-}
-
 type TmdbDetails = {
   id: number;
   title?: string;
@@ -417,16 +413,53 @@ export async function addToLibrary(
   tmdb: Tmdb,
   type: TmdbType,
   tmdbId: number,
-  opts: { targetId?: string | null; rootFolderId?: string | null } = {},
+  opts: {
+    targetId?: string | null;
+    rootFolderId?: string | null;
+    monitored?: boolean;
+    search?: boolean;
+    searchAfterSync?: boolean;
+  } = {},
 ): Promise<LibraryEntry> {
+  const monitored = opts.monitored ?? true;
+  const shouldSearch = opts.search ?? (opts.monitored !== false);
+  const searchAfterSync = Boolean(opts.searchAfterSync);
+  const enqueueWorkJobs = async (c: pg.ClientBase, workId: string) => {
+    if (type === 'tv') {
+      await enqueue(
+        c,
+        'sync-episodes',
+        searchAfterSync ? { workId, searchAfter: true } : { workId },
+        { dedupeKey: `sync-episodes:${workId}`, ...(searchAfterSync ? { priority: 10 } : {}) },
+      );
+    }
+    if (shouldSearch && !(type === 'tv' && searchAfterSync)) {
+      await enqueue(c, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
+    }
+  };
+
   const known = await workForAlias(db, type, tmdbId);
   if (known) {
-    await markAdded(db, known);
-    if (opts.targetId || opts.rootFolderId) {
-      await db.query(
-        `update work set target_id = coalesce($2, target_id), root_folder_id = coalesce($3, root_folder_id), updated_at = now() where id = $1`,
-        [known, opts.targetId ?? null, opts.rootFolderId ?? null],
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      await client.query(
+        `update work
+         set added_at = coalesce(added_at, now()),
+             monitored = $2,
+             target_id = coalesce($3, target_id),
+             root_folder_id = coalesce($4, root_folder_id),
+             updated_at = now()
+         where id = $1`,
+        [known, monitored, opts.targetId ?? null, opts.rootFolderId ?? null],
       );
+      await enqueueWorkJobs(client, known);
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback');
+      throw err;
+    } finally {
+      client.release();
     }
     return (await entryById(db, known))!;
   }
@@ -445,22 +478,27 @@ export async function addToLibrary(
     if (!workId) {
       const date = details.release_date || details.first_air_date;
       const ins = await client.query<{ id: string }>(
-        `insert into work (kind, title, year, target_id, root_folder_id) values ($1, $2, $3, $4, $5) returning id`,
-        [KIND[type], details.title ?? details.name ?? 'Untitled', date ? Number(date.slice(0, 4)) : null, opts.targetId ?? null, opts.rootFolderId ?? null],
+        `insert into work (kind, title, year, target_id, root_folder_id, added_at, monitored)
+         values ($1, $2, $3, $4, $5, now(), $6) returning id`,
+        [KIND[type], details.title ?? details.name ?? 'Untitled', date ? Number(date.slice(0, 4)) : null, opts.targetId ?? null, opts.rootFolderId ?? null, monitored],
       );
       workId = ins.rows[0]!.id;
-    } else if (opts.targetId || opts.rootFolderId) {
+    } else {
       await client.query(
-        `update work set target_id = coalesce($2, target_id), root_folder_id = coalesce($3, root_folder_id), updated_at = now() where id = $1`,
-        [workId, opts.targetId ?? null, opts.rootFolderId ?? null],
+        `update work
+         set added_at = coalesce(added_at, now()),
+             monitored = $2,
+             target_id = coalesce($3, target_id),
+             root_folder_id = coalesce($4, root_folder_id),
+             updated_at = now()
+         where id = $1`,
+        [workId, monitored, opts.targetId ?? null, opts.rootFolderId ?? null],
       );
     }
     await attachAliases(client, workId, tmdbAliases(type, details));
     if (redirectedTo) await attachAliases(client, workId, [{ provider: 'tmdb', namespace: type, value: String(tmdbId), status: 'redirected', redirectTo: String(redirectedTo) }]);
     await saveTmdbRecord(client, type, details);
-    await markAdded(client, workId);
-    if (type === 'tv') await enqueue(client, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
-    await enqueue(client, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
+    await enqueueWorkJobs(client, workId);
     await client.query('commit');
   } catch (err) {
     await client.query('rollback');

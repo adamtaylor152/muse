@@ -833,7 +833,7 @@ const toForm = (fields: Field[], values: Record<string, unknown>) =>
 const fromForm = (fields: Field[], v: Record<string, string>) =>
   Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' || f.type === 'size' ? Number(v[f.name] || 0) : v[f.name] === '' && f.type === 'select' ? null : v[f.name] ?? '']));
 
-function IntegrationList({ base, rows, reload, label, options, emptyText }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[]; emptyText?: string }) {
+function IntegrationList({ base, rows, reload, label, options, emptyText }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[] | ((r: Integration) => Field[]); emptyText?: string }) {
   const [editing, setEditing] = useState<string>();
   const test = async (r: Integration) => {
     const res = await api<{ ok: boolean; error?: string }>(`${base}/${r.id}/test`, { method: 'POST' });
@@ -851,6 +851,7 @@ function IntegrationList({ base, rows, reload, label, options, emptyText }: { ba
     <ul className="rows">
       {rows?.map((r) => {
         const failing = Boolean(r.disabledUntil && new Date(r.disabledUntil) > new Date());
+        const rowOptions = typeof options === 'function' ? options(r) : options;
         return (
           <li key={r.id} className={`row${editing === r.id ? ' row-open' : ''}`}>
             <div className="row-main">
@@ -868,15 +869,15 @@ function IntegrationList({ base, rows, reload, label, options, emptyText }: { ba
               )}
             </div>
             <div className="row-actions">
-              {options && <button className="pill pill-glass" aria-expanded={editing === r.id} onClick={() => setEditing(editing === r.id ? undefined : r.id)}>Options</button>}
+              {rowOptions && rowOptions.length > 0 && <button className="pill pill-glass" aria-expanded={editing === r.id} onClick={() => setEditing(editing === r.id ? undefined : r.id)}>Options</button>}
               <button className="pill pill-glass" onClick={() => test(r)}>Test</button>
               <button className="pill pill-glass" onClick={() => toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
               <button className="pill pill-glass pill-danger" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
             </div>
-            {options && editing === r.id && (
+            {rowOptions && rowOptions.length > 0 && editing === r.id && (
               <div className="row-detail">
-                <Form submit="Save options" onCancel={() => setEditing(undefined)} fields={options} initial={toForm(options, r.options ?? {})}
-                  onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(options, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+                <Form submit="Save options" onCancel={() => setEditing(undefined)} fields={rowOptions} initial={toForm(rowOptions, r.options ?? {})}
+                  onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(rowOptions, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
               </div>
             )}
           </li>
@@ -979,7 +980,7 @@ function Clients() {
         base="/download-clients"
         rows={data}
         reload={reload}
-        options={CLIENT_OPTION_FIELDS}
+        options={(r) => (r.implementation === 'slskd' ? CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused') : CLIENT_OPTION_FIELDS)}
         emptyText="No download clients connected yet. Pick a torrent or Usenet client below to add one."
         label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`}
       />
@@ -1326,12 +1327,22 @@ type PlaybackPolicyCfg = {
 function PlaybackPolicies() {
   const { data, reload } = useApi<PlaybackPolicyCfg>('/settings/playback');
   const { data: users } = useApi<{ id: string; username: string }[]>('/users');
+  const [exemptBusy, setExemptBusy] = useState(false);
   if (!data) return null;
+  const { exemptUserIds: _exemptUserIds, ...policyFields } = data;
   const toggleExempt = async (uid: string) => {
-    const next = data.exemptUserIds.includes(uid) ? data.exemptUserIds.filter((x) => x !== uid) : [...data.exemptUserIds, uid];
-    await api('/settings/playback', { method: 'PUT', json: { exemptUserIds: next } });
-    toast('Updated exempt users.');
-    reload();
+    if (exemptBusy) return;
+    setExemptBusy(true);
+    try {
+      const next = data.exemptUserIds.includes(uid) ? data.exemptUserIds.filter((x) => x !== uid) : [...data.exemptUserIds, uid];
+      await api('/settings/playback', { method: 'PUT', json: { exemptUserIds: next } });
+      await reload();
+      toast('Updated exempt users.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setExemptBusy(false);
+    }
   };
   return (
     <Panel
@@ -1340,7 +1351,7 @@ function PlaybackPolicies() {
       badge={data.dryRun ? <StatusPill tone="warn">Dry run</StatusPill> : <StatusPill tone="ok">Enforcing</StatusPill>}
     >
       <Form
-        key={JSON.stringify(data)}
+        key={JSON.stringify(policyFields)}
         submit="Save stream policies"
         initial={{
           dryRun: data.dryRun ? 'true' : '',
@@ -1396,7 +1407,7 @@ function PlaybackPolicies() {
           </div>
           <div className="chips" role="group" aria-label="Exempt users">
             {users.map((u) => (
-              <button key={u.id} type="button" aria-pressed={data.exemptUserIds.includes(u.id)} onClick={() => void toggleExempt(u.id)}>
+              <button key={u.id} type="button" disabled={exemptBusy} aria-pressed={data.exemptUserIds.includes(u.id)} onClick={() => void toggleExempt(u.id)}>
                 {u.username}
               </button>
             ))}
@@ -1956,15 +1967,23 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
   const { data, reload } = useApi<LifecycleRes>('/plex/lifecycle');
   if (!data || (!data.expiring.length && !data.inactive.length)) return null;
   const extend = async (userId: string, cur: string) => {
-    const next = new Date(Math.max(Date.now(), Date.parse(cur)) + 30 * 86_400_000).toISOString();
-    await api(`/users/${userId}/plex-expiry`, { method: 'PUT', json: { expiresAt: next } });
-    toast('Extended Plex access by 30 days.');
-    reload();
+    try {
+      const next = new Date(Math.max(Date.now(), Date.parse(cur)) + 30 * 86_400_000).toISOString();
+      await api(`/users/${userId}/plex-expiry`, { method: 'PUT', json: { expiresAt: next } });
+      toast('Extended Plex access by 30 days.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   const clearExpiry = async (userId: string) => {
-    await api(`/users/${userId}/plex-expiry`, { method: 'PUT', json: { expiresAt: null } });
-    toast('Removed access expiration.');
-    reload();
+    try {
+      await api(`/users/${userId}/plex-expiry`, { method: 'PUT', json: { expiresAt: null } });
+      toast('Removed access expiration.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   const unshare = async (userId: string, name: string) => {
     if (!confirm(`Stop sharing Plex with ${name}?`)) return;

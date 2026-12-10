@@ -34,6 +34,13 @@ const SECRET_TEXT_PATTERNS: [RegExp, string][] = [
   [/(authorization|x-api-key|x-plex-token)\s*[:=]\s*(?:Bearer\s+|Basic\s+)?\S+/gi, '$1=[REDACTED]'],
 ];
 
+const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+
+/** Anonymizes email addresses before sharing support diagnostic bundles. */
+export function redactEmails(input: string): string {
+  return input.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
+}
+
 /** Scrubs tokens, API keys, passwords, and basic-auth URLs from arbitrary log or error strings. */
 export function redactText(input: string): string {
   let out = input;
@@ -234,9 +241,19 @@ export async function buildRedactedDiagnostics(db: pg.Pool) {
       kind: j.kind,
       attempts: j.attempts,
       finishedAt: j.finished_at,
-      error: j.error ? redactText(j.error) : null,
+      error: j.error ? redactEmails(redactText(j.error)) : null,
     })),
-    recentLogs: getLogs({ limit: 100 }),
+    recentLogs: getLogs({ limit: 100 }).map((entry) => ({
+      ...entry,
+      message: redactEmails(entry.message),
+      ...(entry.data
+        ? {
+            data: Object.fromEntries(
+              Object.entries(entry.data).map(([k, v]) => [k, typeof v === 'string' ? redactEmails(v) : v]),
+            ),
+          }
+        : {}),
+    })),
   };
 }
 

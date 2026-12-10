@@ -203,15 +203,74 @@ function withOverlayItemLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+const OVERLAY_CFG_PREFIX = '__cfg:';
+
+function overlayFingerprintTokens(badges: OverlayBadge[], cfg: OverlayConfig): string[] {
+  return [...badges.map((b) => b.label), `${OVERLAY_CFG_PREFIX}${cfg.corner}:${cfg.style}`];
+}
+
+function visibleAppliedBadges(tokens: string[] | null | undefined): string[] {
+  return (tokens ?? []).filter((t) => !t.startsWith(OVERLAY_CFG_PREFIX));
+}
+
+function sameTokens(a: string[] | null | undefined, b: string[]): boolean {
+  return Boolean(a && a.length === b.length && a.every((v, i) => v === b[i]));
+}
+
+async function restoreOverlayItem(
+  db: pg.Pool,
+  server: ServerRow,
+  workId: string,
+  itemKey: string,
+  title: string,
+  fetchFn?: typeof fetch,
+  opts: { onlyIfApplied?: boolean } = {},
+): Promise<'restored' | 'missing' | string> {
+  return withOverlayItemLock(`${server.id}:${itemKey}`, async (): Promise<'restored' | 'missing' | string> => {
+    try {
+      const { rows: [cur] } = await db.query<{ original_poster_url: string | null; original_poster_b64: string | null; applied_badges: string[] }>(
+        `select original_poster_url, original_poster_b64, applied_badges from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
+        [workId, server.id, itemKey],
+      );
+      if (!cur) return 'missing';
+      if (opts.onlyIfApplied && !cur.applied_badges?.length) return 'missing';
+      await withPlex(db, server, fetchFn, async (p) => {
+        if (cur.original_poster_b64) {
+          await p.uploadPoster(itemKey, new Uint8Array(Buffer.from(cur.original_poster_b64, 'base64')), 'image/jpeg');
+        } else if (cur.original_poster_url && /^https?:\/\//i.test(cur.original_poster_url)) {
+          await p.setPoster(itemKey, cur.original_poster_url);
+        }
+      });
+      await db.query(
+        `delete from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
+        [workId, server.id, itemKey],
+      );
+      return 'restored';
+    } catch (err) {
+      return `${title}: ${(err as Error).message}`;
+    }
+  });
+}
+
 async function queryOverlayCandidates(db: pg.Pool, opts: { workIds?: string[]; limit?: number; offset?: number; plexOnly?: boolean } = {}): Promise<CandidateRow[]> {
   const { rows } = await db.query<CandidateRow>(
     `with file_facts as (
        select f.work_id,
-              max(case
-                when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '2160|4k' then '2160p'
-                when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '1080' then '1080p'
-                else coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution')
-              end) as resolution,
+              (array_agg(
+                case
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '2160|4k' then '2160p'
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '1080' then '1080p'
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '720' then '720p'
+                  else coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution')
+                end
+                order by case
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '2160|4k' then 4
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '1080' then 3
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '720' then 2
+                  when coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') ~* '576|480' then 1
+                  else 0
+                end desc
+              ) filter (where coalesce(f.facts->>'resolution', f.facts->'mediaInfo'->'video'->>'resolution') is not null))[1] as resolution,
               bool_or(
                 coalesce((f.facts->>'atmos')::boolean, false)
                 or coalesce(f.facts->'mediaInfo'->'audio'->0->>'title', '') ~* 'atmos'
@@ -258,9 +317,9 @@ async function queryOverlayCandidates(db: pg.Pool, opts: { workIds?: string[]; l
 export async function applyOverlays(
   db: pg.Pool,
   opts: { workIds?: string[]; fetch?: typeof fetch; runner?: OverlayRenderer } = {},
-): Promise<{ applied: number; skipped: number; failed: number; errors: string[] }> {
+): Promise<{ applied: number; restored: number; skipped: number; failed: number; errors: string[] }> {
   const cfg = await getOverlayConfig(db);
-  let applied = 0, skipped = 0, failed = 0;
+  let applied = 0, restored = 0, skipped = 0, failed = 0;
   const errors: string[] = [];
   const pageSize = 250;
 
@@ -277,12 +336,6 @@ export async function applyOverlays(
         voteAverage: row.voteAverage,
         leavingSoon: row.leavingSoon,
       }, cfg);
-      const badgeLabels = badges.map((b) => b.label);
-
-      if (!badges.length) {
-        skipped++;
-        continue;
-      }
 
       const server: ServerRow = {
         id: row.serverId,
@@ -291,6 +344,23 @@ export async function applyOverlays(
         settings: row.serverSettings as ServerRow['settings'],
       };
 
+      if (!badges.length) {
+        if (!row.appliedBadges?.length) {
+          skipped++;
+          continue;
+        }
+        const outcome = await restoreOverlayItem(db, server, row.workId, row.itemKey, row.title, opts.fetch, { onlyIfApplied: true });
+        if (outcome === 'restored') restored++;
+        else if (outcome === 'missing') skipped++;
+        else {
+          failed++;
+          errors.push(outcome);
+        }
+        continue;
+      }
+
+      const desiredTokens = overlayFingerprintTokens(badges, cfg);
+
       const outcome = await withOverlayItemLock(`${row.serverId}:${row.itemKey}`, async (): Promise<'applied' | 'skipped' | string> => {
         try {
           const { rows: [existing] } = await db.query<{ original_poster_b64: string | null; original_poster_url: string | null; applied_badges: string[] }>(
@@ -298,7 +368,7 @@ export async function applyOverlays(
             [row.workId, row.serverId, row.itemKey],
           );
 
-          if (existing?.applied_badges?.length && existing.applied_badges.join('|') === badgeLabels.join('|')) {
+          if (sameTokens(existing?.applied_badges, desiredTokens)) {
             return 'skipped';
           }
 
@@ -342,7 +412,7 @@ export async function applyOverlays(
           await db.query(
             `update poster_overlay_backup set applied_badges = $4, applied_at = now()
              where work_id = $1 and server_id = $2 and item_key = $3`,
-            [row.workId, row.serverId, row.itemKey, badgeLabels],
+            [row.workId, row.serverId, row.itemKey, desiredTokens],
           );
           return 'applied';
         } catch (err) {
@@ -361,10 +431,13 @@ export async function applyOverlays(
     if (candidates.length < pageSize) break;
   }
 
-  if (applied > 0) {
-    await logActivity(db, { kind: 'overlays', message: `Applied poster overlays to ${applied} ${applied === 1 ? 'title' : 'titles'} on Plex` });
+  if (applied > 0 || restored > 0) {
+    const parts: string[] = [];
+    if (applied > 0) parts.push(`Applied poster overlays to ${applied} ${applied === 1 ? 'title' : 'titles'}`);
+    if (restored > 0) parts.push(`restored ${restored} ${restored === 1 ? 'poster' : 'posters'} with no remaining badges`);
+    await logActivity(db, { kind: 'overlays', message: `${parts.join(' and ')} on Plex` });
   }
-  return { applied, skipped, failed, errors: errors.slice(0, 10) };
+  return { applied, restored, skipped, failed, errors: errors.slice(0, 10) };
 }
 
 /** Restores clean original posters from `poster_overlay_backup` back to Plex and removes the backup rows. */
@@ -390,29 +463,7 @@ export async function restoreOverlays(
 
   for (const r of rows) {
     const server: ServerRow = { id: r.server_id, kind: 'plex', name: r.server_name, settings: r.server_settings };
-    const outcome = await withOverlayItemLock(`${r.server_id}:${r.item_key}`, async (): Promise<'restored' | 'missing' | string> => {
-      try {
-        const { rows: [cur] } = await db.query<{ original_poster_url: string | null; original_poster_b64: string | null }>(
-          `select original_poster_url, original_poster_b64 from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
-          [r.work_id, r.server_id, r.item_key],
-        );
-        if (!cur) return 'missing';
-        await withPlex(db, server, opts.fetch, async (p) => {
-          if (cur.original_poster_b64) {
-            await p.uploadPoster(r.item_key, new Uint8Array(Buffer.from(cur.original_poster_b64, 'base64')), 'image/jpeg');
-          } else if (cur.original_poster_url && /^https?:\/\//i.test(cur.original_poster_url)) {
-            await p.setPoster(r.item_key, cur.original_poster_url);
-          }
-        });
-        await db.query(
-          `delete from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
-          [r.work_id, r.server_id, r.item_key],
-        );
-        return 'restored';
-      } catch (err) {
-        return `${r.title}: ${(err as Error).message}`;
-      }
-    });
+    const outcome = await restoreOverlayItem(db, server, r.work_id, r.item_key, r.title, opts.fetch);
     if (outcome === 'restored') restored++;
     else if (outcome !== 'missing') {
       failed++;
@@ -488,7 +539,7 @@ export function overlayRoutes(app: FastifyInstance, { db, fetch: f, runner }: { 
         kind: r.kind,
         posterPath: r.posterPath,
         onPlex: Boolean(r.serverId && r.itemKey),
-        appliedBadges: r.appliedBadges ?? [],
+        appliedBadges: visibleAppliedBadges(r.appliedBadges),
         badges: badgesForWork({
           resolution: r.resolution,
           hdr: r.hdr ?? [],

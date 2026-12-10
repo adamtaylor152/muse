@@ -1,5 +1,6 @@
 // Unified System Health, Task Runner, Disk Space, Hardlink Verifier, and Recycle Bin Browser.
-import { copyFile, mkdir, readdir, rename, rmdir, stat, statfs, unlink } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, link, lstat, mkdir, readdir, realpath, rmdir, stat, statfs, unlink } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -60,10 +61,53 @@ async function recycleBins(db: pg.Pool): Promise<{ bins: BinSpec[]; retentionDay
   };
 }
 
-function findContainingBin(targetPath: string, bins: BinSpec[]): { bin: BinSpec; resolved: string } | null {
+/** Canonicalizes a path by resolving symlinks on its deepest existing ancestor while preserving missing trailing segments. */
+async function realpathWithExistingAncestor(p: string): Promise<string | null> {
+  const abs = resolve(p);
+  let cur = abs;
+  const tail: string[] = [];
+  for (;;) {
+    const real = await realpath(cur).catch(() => null);
+    if (real) return tail.length ? join(real, ...tail) : real;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+}
+
+async function findContainingBin(targetPath: string, bins: BinSpec[]): Promise<{ bin: BinSpec; resolved: string; realBinDir: string; realPath: string } | null> {
   const resolved = resolve(targetPath);
   for (const bin of bins) {
-    if (resolved.startsWith(bin.binDir + sep)) return { bin, resolved };
+    if (!resolved.startsWith(bin.binDir + sep)) continue;
+    const realBinDir = await realpathWithExistingAncestor(bin.binDir);
+    const realPath = await realpathWithExistingAncestor(resolved);
+    if (!realBinDir || !realPath || !realPath.startsWith(realBinDir + sep)) return null;
+    return { bin, resolved, realBinDir, realPath };
+  }
+  return null;
+}
+
+async function findContainingRoot(
+  destPath: string,
+  roots: { id: string; path: string }[],
+  bins: BinSpec[],
+): Promise<{ id: string; path: string; realRoot: string; realDest: string } | null> {
+  const resolvedDest = resolve(destPath);
+  const realDest = await realpathWithExistingAncestor(resolvedDest);
+  if (!realDest) return null;
+  // Never allow restoring back into a recycle bin directory.
+  for (const bin of bins) {
+    const realBin = await realpathWithExistingAncestor(bin.binDir);
+    if (resolvedDest === bin.binDir || resolvedDest.startsWith(bin.binDir + sep)) return null;
+    if (realBin && (realDest === realBin || realDest.startsWith(realBin + sep))) return null;
+  }
+  for (const root of roots) {
+    const resolvedRoot = resolve(root.path);
+    if (!resolvedDest.startsWith(resolvedRoot + sep)) continue;
+    const realRoot = await realpathWithExistingAncestor(resolvedRoot);
+    if (!realRoot || !realDest.startsWith(realRoot + sep)) continue;
+    return { id: root.id, path: resolvedRoot, realRoot, realDest };
   }
   return null;
 }
@@ -207,7 +251,7 @@ export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
     if (!requireAdmin(req, reply)) return;
     const { kind } = req.params;
     if (!ALLOWED_TASKS.has(kind)) return reply.code(400).send({ error: `Unknown task: ${kind}` });
-    await enqueue(db, kind, {}, { dedupeKey: `manual:${kind}`, priority: 10 });
+    await enqueue(db, kind, kind === 'rss-sync' ? { manual: true } : {}, { dedupeKey: `manual:${kind}`, priority: 10 });
     return reply.code(202).send({ queued: true, kind });
   });
 
@@ -330,31 +374,78 @@ export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const { bins } = await recycleBins(db);
-    const hit = findContainingBin(req.body.path, bins);
+    const hit = await findContainingBin(req.body.path, bins);
     if (!hit) return reply.code(400).send({ error: 'File is not inside a configured recycle bin' });
-    const exists = await stat(hit.resolved).catch(() => null);
+    const exists = await lstat(hit.realPath).catch(() => null);
     if (!exists?.isFile()) return reply.code(404).send({ error: 'Recycled file no longer exists' });
 
-    const rel = relative(hit.bin.binDir, hit.resolved);
+    const rel = relative(hit.realBinDir, hit.realPath);
     const dest = req.body.destination ? resolve(req.body.destination) : hit.bin.rootPath ? join(hit.bin.rootPath, rel) : null;
     if (!dest) return reply.code(400).send({ error: 'Set a destination folder when restoring from a custom recycle bin path' });
 
-    await mkdir(dirname(dest), { recursive: true });
-    try {
-      await rename(hit.resolved, dest);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
-      await copyFile(hit.resolved, dest);
-      await unlink(hit.resolved);
+    const { rows: roots } = await db.query<{ id: string; path: string }>(`select id, path from root_folder order by path`);
+    const destRoot = await findContainingRoot(dest, roots, bins);
+    if (!destRoot) {
+      return reply.code(400).send({ error: 'Restore destination must be inside a configured library root folder' });
     }
-    await removeEmptyFolders(dirname(hit.resolved), hit.bin.binDir);
 
-    if (hit.bin.rootId && hit.bin.rootPath) {
-      const top = relative(hit.bin.rootPath, dest).split(sep)[0];
-      if (top && top !== '..') {
-        const dir = join(hit.bin.rootPath, top);
-        await enqueue(db, 'scan-folder', { rootId: hit.bin.rootId, dir }, { dedupeKey: `scan-folder:${dir}` });
+    const occupied = await lstat(destRoot.realDest).then(() => true, (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return false;
+      throw err;
+    });
+    if (occupied) {
+      return reply.code(409).send({ error: 'A file already exists at the restore destination' });
+    }
+
+    await mkdir(dirname(destRoot.realDest), { recursive: true });
+    // Atomic no-clobber restore: neither link nor COPYFILE_EXCL can overwrite an occupied destination.
+    try {
+      await link(hit.realPath, destRoot.realDest);
+      await unlink(hit.realPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        return reply.code(409).send({ error: 'A file already exists at the restore destination' });
       }
+      if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP') {
+        try {
+          await copyFile(hit.realPath, destRoot.realDest, fsConstants.COPYFILE_EXCL);
+        } catch (copyErr) {
+          if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') {
+            return reply.code(409).send({ error: 'A file already exists at the restore destination' });
+          }
+          throw copyErr;
+        }
+        await unlink(hit.realPath);
+      } else {
+        throw err;
+      }
+    }
+    await removeEmptyFolders(dirname(hit.realPath), hit.realBinDir);
+
+    // Reactivate a title whose added_at was cleared by retention cleanup; leave already-active titles untouched.
+    const ancestorDirs = new Set<string>();
+    for (const [d, r] of [[dest, destRoot.path], [destRoot.realDest, destRoot.realRoot]] as const) {
+      let cur = dirname(d);
+      while (cur !== r && cur.startsWith(r + sep)) {
+        ancestorDirs.add(cur);
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+    if (ancestorDirs.size) {
+      await db.query(
+        `update work set added_at = now(), updated_at = now()
+         where added_at is null and status = 'active' and path = any ($1::text[])`,
+        [[...ancestorDirs]],
+      );
+    }
+
+    const top = relative(destRoot.path, dest).split(sep)[0];
+    if (top && top !== '..') {
+      const dir = join(destRoot.path, top);
+      await enqueue(db, 'scan-folder', { rootId: destRoot.id, dir }, { dedupeKey: `scan-folder:${dir}` });
     }
     await logActivity(db, { kind: 'restore', message: `Restored ${basename(dest)} from the recycle bin` });
     return { restored: true, to: dest };
@@ -374,12 +465,12 @@ export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
     const { bins } = await recycleBins(db);
     const singlePath = req.body?.path;
     if (singlePath) {
-      const hit = findContainingBin(singlePath, bins);
+      const hit = await findContainingBin(singlePath, bins);
       if (!hit) return reply.code(400).send({ error: 'File is not inside a configured recycle bin' });
-      const s = await stat(hit.resolved).catch(() => null);
+      const s = await lstat(hit.realPath).catch(() => null);
       if (!s?.isFile()) return reply.code(404).send({ error: 'Recycled file not found' });
-      await unlink(hit.resolved);
-      await removeEmptyFolders(dirname(hit.resolved), hit.bin.binDir);
+      await unlink(hit.realPath);
+      await removeEmptyFolders(dirname(hit.realPath), hit.realBinDir);
       return { removed: 1, freedBytes: s.size };
     }
     const items = await listRecycledItems(bins);
