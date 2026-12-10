@@ -35,6 +35,8 @@ export interface QueueItem {
   savePath?: string;
   category?: string;
   ratio?: number;
+  seedingSeconds?: number;
+  trackerError?: string;
   errorMessage?: string;
 }
 
@@ -59,6 +61,8 @@ export interface DownloadClient {
   remove(id: string, deleteData: boolean): Promise<void>;
   /** Engage or release bandwidth throttling (e.g. while media playback is active). */
   setThrottle?(limited: boolean, limitKbps?: number): Promise<void>;
+  /** Inspect tracker statuses for a torrent hash (for detecting unregistered/failing trackers). */
+  trackers?(id: string): Promise<{ url: string; working: boolean; message?: string }[]>;
 }
 
 export interface ClientSettings {

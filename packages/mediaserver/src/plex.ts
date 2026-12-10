@@ -957,6 +957,28 @@ export class PlexServer {
     await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/posters${query({ url })}`, { method: 'POST', headers: this.#headers() });
   }
 
+  /** Upload raw poster image bytes directly to Plex and select it as the active poster. */
+  async uploadPoster(ratingKey: string, bytes: Uint8Array, contentType = 'image/jpeg'): Promise<void> {
+    const url = `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/posters`;
+    const res = await this.#fetch(url, {
+      method: 'POST',
+      headers: { ...this.#headers(), 'content-type': contentType },
+      body: bytes as unknown as BodyInit,
+    });
+    if (!res.ok) throw new HttpError(res.status, url, await res.text());
+  }
+
+  /** Download raw artwork bytes from a Plex thumb path (e.g. /library/metadata/123/thumb/456). */
+  async downloadThumb(thumbPath: string): Promise<{ bytes: Uint8Array; contentType: string }> {
+    const path = thumbPath.startsWith('http') ? thumbPath : `${this.url}${thumbPath.startsWith('/') ? '' : '/'}${thumbPath}`;
+    const res = await this.#fetch(path, { headers: this.#headers() });
+    if (!res.ok) throw new HttpError(res.status, path, await res.text());
+    return {
+      bytes: new Uint8Array(await res.arrayBuffer()),
+      contentType: res.headers.get('content-type') || 'image/jpeg',
+    };
+  }
+
   /** Upload/select background artwork by URL and lock it on Plex. */
   async setArt(ratingKey: string, url: string): Promise<void> {
     await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/arts${query({ url })}`, { method: 'POST', headers: this.#headers() });

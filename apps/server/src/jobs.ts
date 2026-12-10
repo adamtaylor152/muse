@@ -8,6 +8,7 @@ export type Handler = (payload: Record<string, unknown>) => Promise<void>;
 export const events = new EventEmitter();
 events.setMaxListeners(0);
 export const publish = (type: string, data: unknown) => events.emit('event', { type, data });
+export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: string, message: string) => void } = {};
 
 // ---------- Jobs: a small Postgres queue (SKIP LOCKED) ----------
 // ponytail: single-process worker; pg-boss or LISTEN/NOTIFY if several MUSE instances ever share a database.
@@ -50,6 +51,7 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
     await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
   } catch (err) {
     const msg = (err as Error).message;
+    logHook.record?.('error', `job:${job.kind}`, msg);
     const retry = job.attempts < MAX_ATTEMPTS;
     await db.query(
       retry
@@ -89,6 +91,7 @@ export async function logActivity(db: Db, a: { kind: string; message: string; wo
     [a.kind, a.workId ?? null, a.message, a.data ?? {}, a.undo ?? null],
   );
   publish('activity', row);
+  logHook.record?.('info', a.kind, a.message);
 }
 
 // ---------- Needs attention ----------
@@ -101,6 +104,7 @@ export async function raise(db: Db, a: { kind: string; title: string; detail?: s
     [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, a.detail ?? '', JSON.stringify(a.actions ?? []), a.dedupeKey],
   );
   publish('attention', { dedupeKey: a.dedupeKey });
+  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, a.detail ? `${a.title} — ${a.detail}` : a.title);
 }
 
 export async function resolve(db: Db, dedupeKey: string) {
