@@ -12,6 +12,7 @@ import type { Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import { resolveBin, type ManagedTool } from './bins.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
 import { entryById } from './library.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
@@ -397,7 +398,7 @@ export async function downloadOpenSubtitle(
   await logActivity(db, {
     kind: 'subtitle-downloaded',
     workId,
-    message: `Saved ${language.toUpperCase()} ${format.toUpperCase()} subtitle next to ${videoPath.split('/').pop()}`,
+    message: `Saved ${language.toUpperCase()} ${format.toUpperCase()} subtitle next to ${basename(videoPath)}`,
   });
   return { ok: true, path: outPath, provider: 'opensubtitles', ...(written.backupPath ? { backupPath: written.backupPath } : {}) };
 }
@@ -499,7 +500,10 @@ export async function fetchMissingSubtitles(
 }
 
 export type SubtitleToolRunner = (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
-const defaultToolRunner: SubtitleToolRunner = (bin, args, timeoutMs) => execFileP(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+const defaultToolRunner: SubtitleToolRunner = (bin, args, timeoutMs) => {
+  const resolved = bin === 'ffmpeg' || bin === 'ffprobe' ? resolveBin(bin as ManagedTool) : bin;
+  return execFileP(resolved, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+};
 
 async function assertSidecarOwnedByWork(db: pg.Pool, workId: string, rawPath: string): Promise<string> {
   const target = resolve(rawPath);

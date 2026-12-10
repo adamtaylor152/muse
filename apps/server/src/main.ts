@@ -17,6 +17,7 @@ import { queueRefresh } from './routes-mediaserver.ts';
 import { startActivity } from './plays.ts';
 import { plexClientId, sealStoredTokens } from './identity.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
+import { resolveServerAsset } from './paths.ts';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
 // Set TZ in containers, e.g. TZ=America/Chicago.
@@ -68,7 +69,7 @@ const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
-if (workerOn) startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
+const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'check-pending', everyMs: 60_000 },
@@ -104,7 +105,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },
   { kind: 'feed-sync', everyMs: process.env.FEED_URL ? HOUR / 4 : 24 * HOUR },
-]);
+]) : () => {};
 
 // Filesystem watcher, re-armed whenever root folders change.
 let unwatch = () => {};
@@ -116,12 +117,49 @@ app.watchRoots = () => {
 };
 if (workerOn) app.watchRoots();
 // Live play recording from every Plex server.
-if (workerOn) startActivity(db);
+const stopActivity = workerOn ? startActivity(db) : () => {};
 
 // The built web app (pnpm build), served from the same port so one process is all a deployment needs.
-const web = resolve(process.env.WEB_DIR ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));
+const bundledWeb = resolveServerAsset('web');
+const web = resolve(
+  process.env.WEB_DIR
+    ?? (process.env.MUSE_APP_DIR && existsSync(join(bundledWeb, 'index.html'))
+      ? bundledWeb
+      : fileURLToPath(new URL('../../web/dist', import.meta.url))),
+);
 if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(scope, web));
 
 const port = Number(process.env.PORT ?? 4000);
-await app.listen({ port, host: process.env.HOST ?? '127.0.0.1' });
+const host = process.env.HOST ?? '127.0.0.1';
+await app.listen({ port, host });
 console.log(`MUSE server on http://localhost:${port}${tmdb ? '' : ' (no TMDB_API_KEY and the metadata cache is off: discovery and adding are disabled)'}`);
+process.send?.({ type: 'ready', port, host });
+
+// Graceful shutdown for native desktop, systemd, launchd, Windows, and Docker stops.
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`MUSE server stopping (${signal})…`);
+  const hardExit = setTimeout(() => process.exit(1), 8000);
+  hardExit.unref();
+  try {
+    stopWorker();
+    stopActivity();
+    unwatch();
+    await app.close();
+    await db.end();
+  } catch (err) {
+    console.error('Shutdown error:', (err as Error).message);
+  }
+  clearTimeout(hardExit);
+  process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('message', (msg) => {
+  if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'shutdown') {
+    void shutdown('ipc');
+  }
+});

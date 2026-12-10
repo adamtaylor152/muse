@@ -400,7 +400,17 @@ export function watchRoots(db: pg.Pool, roots: RootFolder[]): () => void {
         // Wait for copies to settle before scanning.
         timers.set(dir, setTimeout(() => void enqueue(db, 'scan-folder', { rootId: root.id, dir }, { dedupeKey: `scan-folder:${dir}` }), 5000));
       }));
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOSPC' && process.platform === 'linux') {
+        void raise(db, {
+          kind: 'watch-limit',
+          tone: 'info',
+          title: `Live folder watching reached the Linux inotify limit for ${root.path}`,
+          detail: 'Increase fs.inotify.max_user_watches (for example: sudo sysctl -w fs.inotify.max_user_watches=524288) for instant folder updates. Scheduled scans still run automatically.',
+          actions: [{ label: 'Dismiss', action: 'dismiss' }],
+          dedupeKey: `watch-limit:${root.id}`,
+        }).catch(() => undefined);
+      }
       // ponytail: unwatchable roots (some network shares) rely on the scheduled full scan.
     }
   }

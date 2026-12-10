@@ -10,6 +10,7 @@ import { getConfig } from './config.ts';
 import { buildRedactedDiagnostics, checkReleaseUpdate, getLogs, museVersion } from './diagnostics.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
+import { isRunningInContainer } from './paths.ts';
 
 export const SYSTEM_TASKS = [
   { kind: 'rss-sync', label: 'RSS feed sync', description: 'Check enabled indexers for newly posted releases', interval: 'Every 15 min' },
@@ -303,7 +304,9 @@ export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
             mappingId: m.id, clientName: m.clientName, remotePath: m.remote, localPath: m.local,
             rootId: r.id, rootPath: r.path, rootKind: r.kind,
             sameFilesystem: false, status: 'copy-warning',
-            message: 'Different filesystems — imports will copy files and double disk usage while seeding. Mount one shared parent volume (e.g. /data) in Docker.',
+            message: isRunningInContainer()
+              ? 'Different filesystems — imports will copy files and double disk usage while seeding. Mount one shared parent volume (e.g. /data) in Docker.'
+              : 'Different filesystems — imports will copy files and double disk usage while seeding. Keep downloads and media libraries on the same drive or volume for instant hardlinks.',
           });
         }
       }

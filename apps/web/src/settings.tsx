@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router';
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { absolute, announce, api, bytes, useApi } from './api.ts';
 import { plexPopup, signOut, useMe } from './auth.tsx';
+import { desktopBridge } from './desktop.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
 import { Face } from './history.tsx';
@@ -382,6 +383,8 @@ const clean = (v: Record<string, string | undefined>) => Object.fromEntries(Obje
 function Folders() {
   const { data, reload } = useApi<{ id: string; path: string; kind: string; works: number }[]>('/root-folders', ['activity']);
   const [adding, setAdding] = useState(false);
+  const [pickedPath, setPickedPath] = useState('');
+  const desktop = desktopBridge();
   return (
     <Panel
       title="Library folders"
@@ -389,7 +392,7 @@ function Folders() {
       actions={
         <>
           <a className="pill pill-brand" href="#/library-import">Import existing library</a>
-          {!adding && <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a folder</button>}
+          {!adding && <button className="pill pill-glass" onClick={() => { setPickedPath(''); setAdding(true); }}>Add a folder</button>}
         </>
       }
     >
@@ -405,6 +408,7 @@ function Folders() {
                 <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small>
               </div>
               <div className="row-actions">
+                {desktop && <button className="pill pill-glass" onClick={() => void desktop.openPath(r.path)}>Show folder</button>}
                 <a className="pill pill-glass" href={`#/library-import?path=${encodeURIComponent(r.path)}&kind=${r.kind}`}>Review &amp; import</a>
                 <button className="pill pill-glass" onClick={async () => { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }}>Scan now</button>
                 <button className="pill pill-glass pill-danger" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
@@ -421,15 +425,29 @@ function Folders() {
         <div className="settings-subcard">
           <div className="subcard-head">
             <strong>Add a library folder</strong>
+            {desktop && (
+              <button
+                type="button"
+                className="pill pill-glass pill-sm"
+                onClick={async () => {
+                  const chosen = await desktop.pickFolder(pickedPath || undefined);
+                  if (chosen) setPickedPath(chosen);
+                }}
+              >
+                Choose folder…
+              </button>
+            )}
           </div>
           <Form
+            key={pickedPath}
             submit="Add folder"
-            onCancel={() => setAdding(false)}
+            onCancel={() => { setAdding(false); setPickedPath(''); }}
+            initial={pickedPath ? { path: pickedPath } : undefined}
             fields={[
-              { name: 'path', label: 'Folder', placeholder: '/media/movies', required: true, mono: true },
+              { name: 'path', label: 'Folder', placeholder: desktop ? 'Click “Choose folder…” or enter a full path' : '/media/movies', required: true, mono: true },
               { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] },
             ]}
-            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); reload(); void reloadLibrary(); }}
+            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); setPickedPath(''); reload(); void reloadLibrary(); }}
           />
         </div>
       )}

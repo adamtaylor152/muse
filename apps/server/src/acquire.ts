@@ -12,6 +12,7 @@ import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveInde
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
+import { sanitizeFilenameSegment } from './paths.ts';
 import { mapFileUnits } from './scanner.ts';
 import { unpackDownloadArchives } from './unpack.ts';
 import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
@@ -1144,7 +1145,7 @@ const sideFiles = (m: Config['media']) => {
   const exts = m.extraFileExtensions.split(',').map((e) => e.trim().replace(/^\./, '').toLowerCase()).filter((e) => /^[a-z0-9]{1,8}$/.test(e));
   return m.importExtraFiles && exts.length ? new RegExp(`\\.(${exts.join('|')})$`, 'i') : undefined;
 };
-const unsafe = (s: string) => s.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+const unsafe = (s: string) => sanitizeFilenameSegment(s);
 
 /** Colons in titles become what Settings → Files and import says (file systems don't allow them). */
 export function replaceColons(s: string, mode: Config['media']['colonReplacement']) {
