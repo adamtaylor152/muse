@@ -12,6 +12,7 @@ import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
 import { ffprobeAvailable, mergeMediaInfo, probeFile } from './mediainfo.ts';
+import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
@@ -56,7 +57,7 @@ export const attentionActions: Record<string, (db: pg.Pool, payload: Record<stri
   'match-folder': async (db, p) => {
     const { dir, rootId, type, tmdbId } = p as { dir: string; rootId: string; type: 'movie' | 'tv'; tmdbId: number };
     const kind = type === 'movie' ? 'movie' : 'series';
-    const w = await upsertWork(db, { kind, title: dir.split('/').pop()!, aliases: [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }], path: dir, rootFolderId: rootId });
+    const w = await upsertWork(db, { kind, title: basename(dir), aliases: [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }], path: dir, rootFolderId: rootId });
     await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
     await enqueue(db, 'scan-folder', { rootId, dir }, { dedupeKey: `scan-folder:${dir}` });
     return 'Matched. MUSE is reading the folder now.';
@@ -72,8 +73,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
     schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
   }, async (req, reply) => {
-    const path = req.body.path.replace(/\/+$/, '') || '/';
-    if (!isAbsolute(path)) return reply.code(400).send({ error: 'Use a full path, like /media/movies' });
+    const path = normalizeRootPath(req.body.path);
+    if (!isAbsoluteCrossPlatform(path)) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
     const s = await stat(path).catch(() => undefined);
     if (!s?.isDirectory()) return reply.code(400).send({ error: `MUSE can’t see a folder at ${path}. Check the path and that MUSE has permission to read it.` });
     const { rows: [row] } = await db.query(`insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set kind = excluded.kind returning id, path, kind`, [path, req.body.kind]);

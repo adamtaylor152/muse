@@ -9,6 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { notifyHook, recycle, type NotifyPayload } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
+import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
@@ -950,10 +951,10 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
   });
 }
 
-/** Postgres client tools; PG_BIN points at a folder whose versions match the server. */
-const pgBin = (name: string) => (process.env.PG_BIN ? join(process.env.PG_BIN, name) : name);
+/** Postgres client tools; resolves PG_BIN, MUSE_PG_BIN, bundled desktop postgres/bin, or PATH. */
+const pgBin = (name: 'pg_dump' | 'pg_restore') => resolveBin(name);
 
-function runPg(name: string, args: string[], out?: NodeJS.WritableStream): Promise<void> {
+function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJS.WritableStream): Promise<void> {
   return new Promise((res, rej) => {
     const p = spawn(pgBin(name), args, { stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'] });
     let err = '';

@@ -7,6 +7,7 @@ import { AcoustId, ListenBrainz, MusicBrainz, type AcoustIdMatch, type Fetch, ty
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import { resolveBin } from './bins.ts';
 import { enqueue, logActivity } from './jobs.ts';
 import { upsertWork } from './library.ts';
 
@@ -527,7 +528,7 @@ export function envFingerprinter(f?: Fetch, agg?: Aggregator): Fingerprinter | n
   if (!key && !agg) return null;
   const acoustid = key ? new AcoustId({ clientKey: key, fetch: f }) : null;
   return async (path) => {
-    const { stdout } = await promisify(execFile)(process.env.FPCALC || 'fpcalc', ['-json', path], { timeout: 60_000 });
+    const { stdout } = await promisify(execFile)(resolveBin('fpcalc'), ['-json', path], { timeout: 60_000 });
     const { fingerprint, duration } = JSON.parse(stdout) as { fingerprint: string; duration: number };
     if (agg) {
       const fromAgg = await agg.musicPost<{ matches?: AcoustIdMatch[] }>('/v1/music/acoustid', { fingerprint, duration }).catch(() => undefined);
