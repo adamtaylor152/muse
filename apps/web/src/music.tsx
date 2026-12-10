@@ -11,6 +11,7 @@ import { LogoMark } from './logo.tsx';
 import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, type PlayableTrack } from './music-extras.tsx';
+import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -619,7 +620,9 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
 
   return (
     <div className="shelves music-shelves">
+      <ListeningNowStrip />
       <FoldSuggestionsBanner />
+      <MusicPlaylistsShelf />
       <MusicRadarShelf />
       <MusicConcertsShelf />
       <MusicMixesShelf />
@@ -1846,6 +1849,19 @@ export function MusicAlbumPage() {
                       >
                         + Queue
                       </button>
+                      <AddToPlaylistButton
+                        track={{
+                          workId: t.trackWorkId ?? lib?.workId ?? null,
+                          fileId: t.fileId,
+                          mbid: t.recordingMbid,
+                          albumMbid: data.mbid,
+                          title: t.title,
+                          artistName: data.artistName,
+                          albumTitle: data.title,
+                          coverUrl: data.coverUrl,
+                          durationMs: t.lengthMs,
+                        }}
+                      />
                       {t.hasFile ? (
                         <span className="s-available track-state">{Icon.check()} Have</span>
                       ) : t.trackWorkId && t.recordingMbid ? (
@@ -2124,6 +2140,20 @@ export function MusicSongPage() {
             >
               Play next
             </button>
+            <AddToPlaylistButton
+              compact={false}
+              track={{
+                workId: standaloneWorkId ?? lib?.albumWorkId ?? null,
+                fileId: data.streamFileId,
+                mbid: data.mbid,
+                albumMbid: data.albumMbid,
+                title: data.title,
+                artistName: data.artistName,
+                albumTitle: data.albumTitle,
+                coverUrl: data.coverUrl,
+                durationMs: data.lengthMs,
+              }}
+            />
             <button
               type="button"
               className="pill pill-glass pill-lg"

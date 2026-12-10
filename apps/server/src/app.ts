@@ -27,6 +27,7 @@ import { musicRoutes } from './music.ts';
 import { musicDiscoverRoutes } from './music-discover.ts';
 import { musicListRoutes } from './music-lists.ts';
 import { musicPowerRoutes } from './music-power.ts';
+import { musicSocialRoutes } from './music-social.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
 import { franchiseRoutes } from './franchises.ts';
@@ -182,6 +183,7 @@ export function buildApp({
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });
   musicListRoutes(app, { db, fetch: musicFetch, agg });
   musicPowerRoutes(app, { db, fetch: musicFetch, agg });
+  musicSocialRoutes(app, { db });
   systemRoutes(app, { db, fetch: fetchImpl });
   franchiseRoutes(app, { db, tmdb });
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
