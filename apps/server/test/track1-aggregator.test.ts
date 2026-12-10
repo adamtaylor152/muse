@@ -127,7 +127,8 @@ test('Track 1: MUSE client consumes assembled hero pages, artist-art, popular mu
 
     const trk = (await app.inject({ url: `/api/music/track/${REC_1}` })).json();
     assert.equal(trk.title, 'Paranoid Android');
-    assert.equal(trk.credits[0].name, 'Nigel Godrich');
+    assert.equal(trk.credits[0].artistName, 'Nigel Godrich');
+    assert.equal(trk.credits[0].artistMbid, ART_2);
 
     // 3. Popular music, popularity-ranked genre & decade charts
     const pop = (await app.inject({ url: '/api/popular/music?kind=album&days=7' })).json();

@@ -513,9 +513,9 @@ export function envFingerprinter(f?: Fetch, agg?: Aggregator): Fingerprinter | n
     const { fingerprint, duration } = JSON.parse(stdout) as { fingerprint: string; duration: number };
     if (agg) {
       const fromAgg = await agg.musicPost<{ matches?: AcoustIdMatch[] }>('/v1/music/acoustid', { fingerprint, duration }).catch(() => undefined);
-      if (fromAgg?.matches) return fromAgg.matches;
+      if (Array.isArray(fromAgg?.matches)) return fromAgg.matches;
     }
-    if (!acoustid) return [];
+    if (!acoustid) throw new Error('Audio fingerprint lookup unavailable (aggregator unreachable and ACOUSTID_KEY not set)');
     const wait = last + 350 - Date.now(); // ponytail: per-process throttle for AcoustID's 3 req/s limit
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     last = Date.now();
