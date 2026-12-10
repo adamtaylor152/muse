@@ -8,24 +8,38 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import {
   addIgnoredPath,
+  analyzeEpisodeFiles,
   annotateDuplicates,
   applyLibraryImport,
+  buildMediaServerIndex,
   canonicalize,
+  compileIgnorePatterns,
+  detectDiscRip,
+  detectKindHint,
+  detectMediaSubfolders,
   discoverLibraryItems,
   extractEmbeddedIds,
   extractFolderMeta,
+  getEnrichmentStatus,
   getIgnoredPaths,
+  getIgnorePatterns,
   getLibraryScan,
+  getSessionPage,
   isSystemJunkDir,
   listRecentLibraryScans,
+  lookupMediaServerHint,
+  matchesIgnorePattern,
   matchMusicItem,
   matchVideoItem,
   parseNfoContent,
   previewLibraryOrganize,
+  pruneLibraryImportSessions,
   removeIgnoredPath,
+  safeMoveFile,
   saveSessionEdits,
   scoreTmdbCandidate,
   searchCandidates,
+  setIgnorePatterns,
   titleSimilarity,
 } from '../src/library-import.ts';
 import { scanRoot, type RootFolder } from '../src/scanner.ts';
@@ -578,4 +592,393 @@ test('v2 integration: loose TV grouping, NAS junk & ignored folders, duplicate v
   assert.ok(recent.some((r) => r.id === sessId));
   const fetched = await getLibraryScan(db, sessId);
   assert.equal(fetched?.edits.selected['item-1'], true);
+});
+
+// ---------- Importer v3 tests ----------
+
+test('analyzeEpisodeFiles classifies aired, anime absolute, daily, and unparsed episode files', () => {
+  const aired = analyzeEpisodeFiles([
+    'Severance.S01E01.1080p.WEB-DL.mkv',
+    'Severance.S01E02.1080p.WEB-DL.mkv',
+    'Severance.S01E03.1080p.WEB-DL.mkv',
+  ]);
+  assert.equal(aired.numberingStyle, 'aired');
+  assert.equal(aired.parsedCount, 3);
+  assert.equal(aired.unparsedCount, 0);
+  assert.equal(aired.suggestedOrdering, 'aired');
+  assert.equal(aired.parsedSamples[0]?.label, 'S01E01');
+
+  const anime = analyzeEpisodeFiles([
+    '[SubsPlease] Frieren - 01 (1080p).mkv',
+    '[SubsPlease] Frieren - 02 (1080p).mkv',
+    '[SubsPlease] Frieren - 03 (1080p).mkv',
+    'random_extra_clip.mkv',
+  ]);
+  assert.equal(anime.numberingStyle, 'absolute');
+  assert.equal(anime.suggestedOrdering, 'absolute');
+  assert.equal(anime.parsedCount, 3);
+  assert.equal(anime.unparsedCount, 1);
+  assert.deepEqual(anime.unparsedSamples, ['random_extra_clip.mkv']);
+
+  const daily = analyzeEpisodeFiles([
+    'The.Daily.Show.2024.03.14.1080p.mkv',
+    'The.Daily.Show.2024.03.15.1080p.mkv',
+  ]);
+  assert.equal(daily.numberingStyle, 'daily');
+  assert.equal(daily.parsedCount, 2);
+});
+
+test('matchVideoItem breaks close movie candidate ties using ffprobe runtime', async () => {
+  const tmdb = new Tmdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.endsWith('/search/movie')) {
+        return Response.json({
+          results: [
+            { id: 101, title: 'Echoes', release_date: '2022-02-01', vote_average: 6.8, vote_count: 80, popularity: 12 },
+            { id: 202, title: 'Echoes', release_date: '2022-09-10', vote_average: 6.9, vote_count: 85, popularity: 13 },
+          ],
+        });
+      }
+      if (u.pathname.endsWith('/movie/101')) {
+        return Response.json({ id: 101, title: 'Echoes', release_date: '2022-02-01', runtime: 14, vote_average: 6.8, vote_count: 80 });
+      }
+      if (u.pathname.endsWith('/movie/202')) {
+        return Response.json({ id: 202, title: 'Echoes', release_date: '2022-09-10', runtime: 118, vote_average: 6.9, vote_count: 85 });
+      }
+      return Response.json({ results: [] });
+    },
+  });
+
+  const outcome = await matchVideoItem(
+    tmdb,
+    { kind: 'movie', parsedTitle: 'Echoes', parsedYear: 2022, parsedCountry: null, altTitles: [], embeddedAliases: [], nfoSource: false },
+    { primaryFile: '/fake/Echoes (2022)/Echoes.mkv', durationRunner: async () => 117 },
+  );
+  assert.equal(outcome.match?.id, '202', 'feature film (118 min) wins over short film (14 min) when file is 117 min');
+  assert.ok(outcome.signals.some((s) => s.includes('Runtime')), 'includes runtime match signal');
+  assert.ok(outcome.confidence === 'exact' || outcome.confidence === 'high');
+});
+
+test('detectDiscRip, detectMediaSubfolders, and safeMoveFile work on disk layouts', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'muse-v3-unit-'));
+  try {
+    // Disc rips
+    const bdDir = join(tmp, 'Interstellar (2014)');
+    await touch(join(bdDir, 'BDMV', 'STREAM', '00001.m2ts'), Buffer.alloc(4096));
+    assert.equal((await detectDiscRip(bdDir))?.kind, 'bluray');
+
+    const dvdDir = join(tmp, 'Classic Film (1995)');
+    await touch(join(dvdDir, 'VIDEO_TS', 'VTS_01_1.VOB'), Buffer.alloc(2048));
+    assert.equal((await detectDiscRip(dvdDir))?.kind, 'dvd');
+
+    // Multi-folder /media auto-detect
+    const mediaRoot = join(tmp, 'media');
+    await touch(join(mediaRoot, 'Movies', 'Dune (2021)', 'Dune.mkv'));
+    await touch(join(mediaRoot, 'TV Shows', 'Severance', 'Season 01', 'Severance.S01E01.mkv'));
+    await touch(join(mediaRoot, 'Music', 'Radiohead', 'OK Computer', '01 Airbag.flac'));
+    const detected = await detectMediaSubfolders(mediaRoot);
+    assert.equal(detected.length, 3);
+    assert.equal(detected.find((d) => d.name === 'Movies')?.kind, 'movie');
+    assert.equal(detected.find((d) => d.name === 'TV Shows')?.kind, 'series');
+    assert.equal(detected.find((d) => d.name === 'Music')?.kind, 'music');
+
+    // safeMoveFile
+    const src = join(tmp, 'src.mkv');
+    const dst = join(tmp, 'dst.mkv');
+    await touch(src, 'hello-video');
+    await safeMoveFile(src, dst);
+    assert.ok((await stat(dst)).isFile());
+    await assert.rejects(() => stat(src));
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v3 integration: BDMV disc rips, wrong-type guard, server pagination, delta edits, apply-session, bulk tags, anime ordering, probe-work, enrichment & pruning', { skip }, async () => {
+  // 1. Blu-ray BDMV disc rip + normal movie with Naming Studio empty-folder cleanup
+  const movieRoot = join(dir, 'movies-v3');
+  await touch(join(movieRoot, 'Avatar (2009)', 'BDMV', 'STREAM', '00001.m2ts'), Buffer.alloc(8192));
+  await touch(join(movieRoot, 'Old Folder Name', 'Arrival.2016.1080p.BluRay.mkv'), Buffer.alloc(2048));
+
+  const discoveredMovies = await discoverLibraryItems(db, movieRoot, 'movie');
+  assert.equal(discoveredMovies.length, 2, 'discovers both BDMV disc rip and regular movie');
+  const bdItem = discoveredMovies.find((d) => d.name === 'Avatar (2009)')!;
+  const arrivalItem = discoveredMovies.find((d) => d.name === 'Old Folder Name')!;
+  assert.equal(bdItem.discRip, 'bluray');
+  assert.equal(arrivalItem.discRip ?? null, null);
+
+  // Naming preview skips BDMV disc rips cleanly while renaming regular movie
+  const preview = await previewLibraryOrganize(db, {
+    rootPath: movieRoot,
+    kind: 'movie',
+    items: [
+      { path: bdItem.path, discRip: 'bluray', match: { provider: 'tmdb', id: '19995', title: 'Avatar', year: 2009 } },
+      { path: arrivalItem.path, match: { provider: 'tmdb', id: '329865', title: 'Arrival', year: 2016 } },
+    ],
+  });
+  assert.equal(preview.changedCount, 1, 'BDMV disc rip skipped by Naming Studio preview');
+
+  // Apply with organizeWithNaming, bulk tags, and probeMediaInfo
+  const res = await applyLibraryImport(db, {
+    rootPath: movieRoot,
+    kind: 'movie',
+    organizeWithNaming: true,
+    tags: ['4K-Remux', 'Sci-Fi', '  4k-remux  '],
+    probeMediaInfo: true,
+    items: [
+      { path: bdItem.path, discRip: 'bluray', match: { provider: 'tmdb', id: '19995', title: 'Avatar', year: 2009 } },
+      { path: arrivalItem.path, match: { provider: 'tmdb', id: '329865', title: 'Arrival', year: 2016 } },
+    ],
+  });
+  assert.equal(res.imported, 2);
+  assert.equal(res.moved, 1, 'regular movie moved; BDMV disc rip kept intact');
+  assert.equal(res.probeQueued, 2, 'queued background MediaInfo probe jobs');
+  assert.ok((await stat(join(movieRoot, 'Avatar (2009)', 'BDMV', 'STREAM', '00001.m2ts'))).isFile(), 'BDMV structure untouched');
+  await assert.rejects(() => stat(join(movieRoot, 'Old Folder Name')), 'leftover empty source folder removed after organize');
+
+  const { rows: [arrivalRow] } = await db.query<{ id: string; tags: string[] }>(`select id, tags from work where title = 'Arrival'`);
+  assert.deepEqual(arrivalRow?.tags, ['4k-remux', 'sci-fi'], 'bulk tags normalized and stored in work.tags');
+  const { rows: [probeJob] } = await db.query<{ kind: string }>(`select kind from job where dedupe_key = $1`, [`probe-work:${arrivalRow!.id}`]);
+  assert.equal(probeJob?.kind, 'probe-work');
+
+  // 2. Wrong media-type guard: TV episodes scanned as Movies triggers suggestion
+  const tvInWrong = join(dir, 'tv-as-movies-v3');
+  await touch(join(tvInWrong, 'Breaking Bad', 'Season 01', 'Breaking.Bad.S01E01.mkv'));
+  await touch(join(tvInWrong, 'Breaking Bad', 'Season 01', 'Breaking.Bad.S01E02.mkv'));
+  const wrongDiscovered = await discoverLibraryItems(db, tvInWrong, 'movie');
+  const hint = await detectKindHint(tvInWrong, 'movie', wrongDiscovered);
+  assert.equal(hint?.suggestedKind, 'series');
+
+  // 3. HTTP routes: /detect, paginated GET /:id, delta PATCH /:id/edits, POST /:id/apply-session, GET /:id/enrichment, and session pruning
+  const animeRoot = join(dir, 'anime-v3');
+  await touch(join(animeRoot, 'Frieren', '[SubsPlease] Frieren - 01 (1080p).mkv'));
+  await touch(join(animeRoot, 'Frieren', '[SubsPlease] Frieren - 02 (1080p).mkv'));
+  await touch(join(animeRoot, 'Mob Psycho 100', '[SubsPlease] Mob Psycho 100 - 01 (1080p).mkv'));
+
+  const app = buildApp({ db });
+  const detectRes = await app.inject({ method: 'GET', url: `/api/library-import/detect?path=${encodeURIComponent(dir)}` });
+  assert.equal(detectRes.statusCode, 200);
+  assert.ok(Array.isArray(detectRes.json().folders));
+
+  const scanRes = await app.inject({ method: 'POST', url: '/api/library-import/scan', payload: { path: animeRoot, kind: 'series' } });
+  assert.equal(scanRes.statusCode, 202);
+  const { id: sessId } = scanRes.json();
+
+  let page1: Awaited<ReturnType<typeof getSessionPage>>;
+  for (let i = 0; i < 40; i++) {
+    const r = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}?offset=0&limit=1` });
+    const body = r.json();
+    if (body.phase === 'ready') { page1 = body; break; }
+    await new Promise((ok) => setTimeout(ok, 25));
+  }
+  assert.ok(page1);
+  assert.equal(page1.items.length, 1, 'server-side pagination limits returned slice to 1');
+  assert.equal(page1.filteredTotal, 2);
+  assert.equal(page1.stats.total, 2);
+
+  // Confirm match via delta PATCH /:id/edits (without sending full maps)
+  const firstId = page1.items[0]!.id;
+  assert.equal(page1.items[0]!.episodeAnalysis?.suggestedOrdering, 'absolute');
+  const patchRes = await app.inject({
+    method: 'PATCH',
+    url: `/api/library-import/${sessId}/edits`,
+    payload: {
+      overrides: {
+        [firstId]: { provider: 'tmdb', id: '209867', title: 'Frieren: Beyond Journey’s End', year: 2023, score: 100, aliases: [{ provider: 'tmdb', namespace: 'tv', value: '209867' }] },
+      },
+      selected: { [firstId]: true },
+    },
+  });
+  assert.equal(patchRes.statusCode, 200);
+  assert.equal(patchRes.json().stats.selectedCount, 1);
+
+  // Server-side apply-session builds selected items on the server and applies auto anime absolute ordering + tags
+  const applyRes = await app.inject({
+    method: 'POST',
+    url: `/api/library-import/${sessId}/apply-session`,
+    payload: { tags: ['anime'], probeMediaInfo: true },
+  });
+  assert.equal(applyRes.statusCode, 200);
+  const applied = applyRes.json();
+  assert.equal(applied.imported, 1);
+  assert.equal(applied.workIds.length, 1);
+  assert.equal(applied.probeQueued, 1);
+
+  const { rows: [frieren] } = await db.query<{ ordering: string | null; tags: string[] }>(
+    `select metadata->>'ordering' as ordering, tags from work where id = $1`,
+    [applied.workIds[0]],
+  );
+  assert.equal(frieren?.ordering, 'absolute', 'auto-detected anime absolute ordering persisted on series');
+  assert.deepEqual(frieren?.tags, ['anime']);
+
+  // Live enrichment progress endpoint
+  const enrichRes = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/enrichment` });
+  assert.equal(enrichRes.statusCode, 200);
+  const enrich = enrichRes.json();
+  assert.ok(enrich.total >= 2, 'tracks refresh-metadata + probe-work jobs');
+  assert.equal(enrich.breakdown.metadata.total, 1);
+  assert.equal(enrich.breakdown.probe.total, 1);
+
+  // Session table pruning deletes expired sessions
+  await db.query(`update library_import_session set updated_at = now() - interval '30 days' where id = $1`, [sessId]);
+  const pruned = await pruneLibraryImportSessions(db, 14);
+  assert.ok(pruned >= 1, 'old sessions pruned by pruneLibraryImportSessions');
+  const enrichAfter = await getEnrichmentStatus(db, sessId);
+  assert.equal(enrichAfter.total, 0);
+});
+
+// ---------- Importer v4 tests ----------
+
+test('v4 unit: custom glob ignore patterns and Various Artists compilation matching', async () => {
+  const compiled = compileIgnorePatterns(['*_sample.*', 'Unsorted*', 'Trailers']);
+  assert.equal(matchesIgnorePattern('movie_sample.mkv', compiled), true);
+  assert.equal(matchesIgnorePattern('Unsorted_2024', compiled), true);
+  assert.equal(matchesIgnorePattern('trailers', compiled), true);
+  assert.equal(matchesIgnorePattern('Dune (2021)', compiled), false);
+
+  const comp = await matchMusicItem({
+    parsedTitle: 'Various Artists',
+    embeddedAliases: [],
+    nfoSource: false,
+    isCompilation: true,
+  });
+  assert.equal(comp.confidence, 'exact');
+  assert.equal(comp.match?.id, '89ad4ac3-39f7-470e-963a-56509c546377');
+  assert.ok(comp.signals.includes('Compilation / Soundtracks'));
+});
+
+test('v4 integration: Plex match rescue, flat music & compilations, local extras organize, popup inspector, CSV/JSON export, glob patterns & unmapped episodes', { skip }, async () => {
+  // 1. Custom glob ignore patterns skip matching folders in discovery
+  const patRoot = join(dir, 'patterns-v4');
+  await touch(join(patRoot, 'Unsorted_Temp', 'clip.mkv'));
+  await touch(join(patRoot, 'Dune (2021)', 'Dune.2021.1080p.mkv'));
+  await setIgnorePatterns(db, ['Unsorted*']);
+  assert.deepEqual(await getIgnorePatterns(db), ['Unsorted*']);
+  const patDiscovered = await discoverLibraryItems(db, patRoot, 'movie');
+  assert.equal(patDiscovered.length, 1);
+  assert.equal(patDiscovered[0]!.name, 'Dune (2021)');
+  await setIgnorePatterns(db, []);
+
+  // 2. Plex / Jellyfin / Emby match rescue via media_server folder mappings + media_item
+  const plexRoot = join(dir, 'plex-rescue-v4');
+  const crypticDir = join(plexRoot, 'Cryptic_Rip_99');
+  await touch(join(crypticDir, 'rip_001.mkv'), Buffer.alloc(2048));
+  const { rows: [srv] } = await db.query<{ id: string }>(
+    `insert into media_server (kind, name, settings) values ('plex', 'Home Plex', $1::jsonb) returning id`,
+    [JSON.stringify({ url: 'http://127.0.0.1:32400', folders: [{ from: plexRoot, to: '/plex-data/movies' }] })],
+  );
+  await db.query(
+    `insert into media_item (server_id, key, section_key, type, title, year, guids, files)
+     values ($1, 'rk-42', '1', 'movie', 'Blade Runner 2049', 2017, $2::jsonb, $3::text[])`,
+    [srv!.id, JSON.stringify([{ provider: 'tmdb', namespace: 'movie', value: '335984' }]), ['/plex-data/movies/Cryptic_Rip_99/rip_001.mkv']],
+  );
+  const msIndex = await buildMediaServerIndex(db, 'movie');
+  const plexItems = await discoverLibraryItems(db, plexRoot, 'movie');
+  const msHint = lookupMediaServerHint(msIndex, plexItems[0]!);
+  assert.ok(msHint, 'media server index matched cryptic folder through folder mapping');
+  assert.equal(msHint!.serverName, 'Home Plex');
+  const rescued = await matchVideoItem(undefined, { ...plexItems[0]!, kind: 'movie' }, { mediaServerHint: msHint });
+  assert.equal(rescued.confidence, 'exact');
+  assert.equal(rescued.match?.id, '335984');
+  assert.equal(rescued.match?.title, 'Blade Runner 2049');
+  assert.ok(rescued.signals.includes('Matched via Home Plex'));
+
+  // 3. Music flat "Artist - Album" grouping + Various Artists / Soundtracks
+  const musicRoot = join(dir, 'music-v4');
+  await touch(join(musicRoot, 'Radiohead - OK Computer (1997)', '01 Airbag.flac'));
+  await touch(join(musicRoot, 'Radiohead - Kid A (2000)', '01 Everything.flac'));
+  await touch(join(musicRoot, 'Soundtracks', 'Interstellar OST', '01 Dreaming.flac'));
+  const musicDiscovered = await discoverLibraryItems(db, musicRoot, 'music');
+  assert.equal(musicDiscovered.length, 2, 'groups 2 flat Radiohead album folders into 1 artist + 1 Soundtracks compilation');
+  const rh = musicDiscovered.find((m) => m.name === 'Radiohead')!;
+  const ost = musicDiscovered.find((m) => m.name === 'Soundtracks')!;
+  assert.equal(rh.flatAlbumDirs?.length, 2);
+  assert.equal(rh.albumCount, 2);
+  assert.equal(rh.fileCount, 2);
+  assert.equal(ost.isCompilation, true);
+
+  // 4. Local extras (Featurettes, Subs, poster.jpg) preserved during Naming Studio organize
+  const extrasRoot = join(dir, 'extras-v4');
+  const messyDir = join(extrasRoot, 'Messy_Film_Folder');
+  await touch(join(messyDir, 'Inception.2010.1080p.BluRay.mkv'), Buffer.alloc(4096));
+  await touch(join(messyDir, 'Featurettes', 'Making_Of.mkv'), 'extra-vid');
+  await touch(join(messyDir, 'Subs', 'English.srt'), '1\n00:00:01,000 --> 00:00:02,000\nSub');
+  await touch(join(messyDir, 'poster.jpg'), 'jpg-bytes');
+
+  const appliedExtras = await applyLibraryImport(db, {
+    rootPath: extrasRoot,
+    kind: 'movie',
+    organizeWithNaming: true,
+    items: [{ path: messyDir, match: { provider: 'tmdb', id: '27205', title: 'Inception', year: 2010 } }],
+  });
+  assert.ok(appliedExtras.moved >= 4, 'moved main video + Featurettes + Subs + poster.jpg');
+  const newDir = join(extrasRoot, 'Inception (2010)');
+  assert.ok((await stat(join(newDir, 'Featurettes', 'Making_Of.mkv'))).isFile());
+  assert.ok((await stat(join(newDir, 'Subs', 'English.srt'))).isFile());
+  assert.ok((await stat(join(newDir, 'poster.jpg'))).isFile());
+  await assert.rejects(() => stat(messyDir), 'old messy folder cleaned up after extras moved');
+
+  // 5. HTTP endpoints: ignore-patterns, popup /inspect/:itemId, /export (CSV & JSON), and /unmapped episodes cleanup
+  const tvUnmappedRoot = join(dir, 'tv-unmapped-v4');
+  await touch(join(tvUnmappedRoot, 'Chernobyl', 'Chernobyl.S01E01.1080p.mkv'), Buffer.alloc(1024));
+  await touch(join(tvUnmappedRoot, 'Chernobyl', 'special_bonus_ova.mkv'), Buffer.alloc(512));
+
+  const app = buildApp({ db });
+  const putPat = await app.inject({ method: 'PUT', url: '/api/library-import/ignore-patterns', payload: { patterns: ['*.part'] } });
+  assert.equal(putPat.statusCode, 200);
+  assert.deepEqual(putPat.json().patterns, ['*.part']);
+  await app.inject({ method: 'PUT', url: '/api/library-import/ignore-patterns', payload: { patterns: [] } });
+
+  const scanRes = await app.inject({ method: 'POST', url: '/api/library-import/scan', payload: { path: tvUnmappedRoot, kind: 'series' } });
+  const { id: sessId } = scanRes.json();
+  let page: Awaited<ReturnType<typeof getSessionPage>>;
+  for (let i = 0; i < 40; i++) {
+    const r = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}` });
+    if (r.json().phase === 'ready') { page = r.json(); break; }
+    await new Promise((ok) => setTimeout(ok, 25));
+  }
+  const itemId = page!.items[0]!.id;
+
+  // Inspect popup endpoint
+  const inspectRes = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/inspect/${itemId}` });
+  assert.equal(inspectRes.statusCode, 200);
+  assert.equal(inspectRes.json().files.length, 2);
+
+  // Export CSV & JSON endpoints
+  const csvRes = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/export?format=csv` });
+  assert.equal(csvRes.statusCode, 200);
+  assert.match(csvRes.headers['content-type'] as string, /text\/csv/);
+  assert.match(csvRes.body, /Chernobyl/);
+  const jsonRes = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/export?format=json` });
+  assert.equal(jsonRes.statusCode, 200);
+  assert.equal(jsonRes.json().items.length, 1);
+
+  // Confirm + apply-session, then verify /unmapped detects unmapped bonus OVA file and PATCH /api/files/:id resolves it
+  await app.inject({
+    method: 'PATCH',
+    url: `/api/library-import/${sessId}/edits`,
+    payload: {
+      overrides: { [itemId]: { provider: 'tmdb', id: '87108', title: 'Chernobyl', year: 2019, score: 100, aliases: [{ provider: 'tmdb', namespace: 'tv', value: '87108' }] } },
+      selected: { [itemId]: true },
+    },
+  });
+  const applyTv = await app.inject({ method: 'POST', url: `/api/library-import/${sessId}/apply-session`, payload: {} });
+  const workId = applyTv.json().workIds[0] as string;
+  const { rows: [epUnit] } = await db.query<{ id: string }>(
+    `insert into unit (work_id, kind, title, numbering) values ($1, 'episode', 'Special Bonus', '{"aired":{"season":0,"episode":1}}') returning id`,
+    [workId],
+  );
+  const unmappedRes = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/unmapped` });
+  assert.equal(unmappedRes.statusCode, 200);
+  const unmappedBody = unmappedRes.json();
+  assert.ok(unmappedBody.unmappedCount >= 1);
+  const ovaFile = unmappedBody.groups[0].files.find((f: { name: string }) => f.name === 'special_bonus_ova.mkv');
+  assert.ok(ovaFile, 'unmapped endpoint surfaces special_bonus_ova.mkv');
+
+  const mapRes = await app.inject({ method: 'PATCH', url: `/api/files/${ovaFile.id}`, payload: { unitIds: [epUnit!.id] } });
+  assert.equal(mapRes.statusCode, 204);
+  const unmappedAfter = (await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/unmapped` })).json();
+  assert.equal(unmappedAfter.groups[0]?.files.some((f: { name: string }) => f.name === 'special_bonus_ova.mkv') ?? false, false);
 });
