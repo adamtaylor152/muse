@@ -9,6 +9,7 @@ import { LogoMark } from './logo.tsx';
 
 type Rules = {
   genres?: string[];
+  tags?: string[];
   resolution?: string;
   hdr?: string;
   minRating?: number;
@@ -62,6 +63,7 @@ function ruleChips(c: SmartCollectionRow): string[] {
   if (r.resolution) out.push(r.resolution === '2160p' ? '4K' : r.resolution);
   if (r.hdr) out.push(r.hdr === 'any' ? 'Any HDR' : r.hdr);
   if (r.genres?.length) out.push(r.genres.join(', '));
+  if (r.tags?.length) out.push(r.tags.map((t) => `#${t}`).join(' '));
   if (r.minRating) out.push(`★ ${r.minRating}+`);
   if (r.yearMin || r.yearMax) out.push(`${r.yearMin ?? '…'}–${r.yearMax ?? '…'}`);
   if (r.unwatchedOnly) out.push('Unwatched');
@@ -84,6 +86,7 @@ export function SmartCollectionsPanel() {
   const [name, setName] = useState('');
   const [mediaType, setMediaType] = useState<'movie' | 'series'>('movie');
   const [genres, setGenres] = useState('');
+  const [tags, setTags] = useState('');
   const [resolution, setResolution] = useState('');
   const [hdr, setHdr] = useState('');
   const [minRating, setMinRating] = useState('');
@@ -99,6 +102,7 @@ export function SmartCollectionsPanel() {
 
   const buildRules = (): Rules => ({
     ...(genres.trim() ? { genres: genres.split(',').map((g) => g.trim()).filter(Boolean) } : {}),
+    ...(tags.trim() ? { tags: tags.split(',').map((t) => t.trim().toLowerCase().replace(/^#/, '')).filter(Boolean) } : {}),
     ...(resolution ? { resolution } : {}),
     ...(hdr ? { hdr } : {}),
     ...(minRating ? { minRating: Number(minRating) } : {}),
@@ -115,7 +119,7 @@ export function SmartCollectionsPanel() {
       }).then(setPreview, () => setPreview(undefined));
     }, 220);
     return () => clearTimeout(t);
-  }, [creating, mediaType, genres, resolution, hdr, minRating, yearMin, yearMax, unwatchedOnly, sortBy]);
+  }, [creating, mediaType, genres, tags, resolution, hdr, minRating, yearMin, yearMax, unwatchedOnly, sortBy]);
 
   const save = async () => {
     if (!name.trim()) return;
@@ -224,6 +228,7 @@ export function SmartCollectionsPanel() {
                 </select>
               </label>
               <label>Genres (comma separated)<input placeholder="Sci-Fi, Thriller" value={genres} onChange={(e) => setGenres(e.target.value)} /></label>
+              <label>Tags (comma separated)<input placeholder="anime, keep-forever" value={tags} onChange={(e) => setTags(e.target.value)} /></label>
               <label className="select-label">Resolution
                 <select value={resolution} onChange={(e) => setResolution(e.target.value)}>
                   <option value="">Any resolution</option>

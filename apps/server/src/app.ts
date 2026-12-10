@@ -24,6 +24,7 @@ import { ratingsRoutes } from './ratings.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
+import { franchiseRoutes } from './franchises.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
@@ -86,7 +87,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
       type: { enum: ['movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
-      decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, monitored: { type: 'boolean' },
+      decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, tag: { type: 'string', maxLength: 60 }, monitored: { type: 'boolean' },
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },
@@ -136,6 +137,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });
   systemRoutes(app, { db });
+  franchiseRoutes(app, { db, tmdb });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 

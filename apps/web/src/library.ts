@@ -29,6 +29,7 @@ export type Entry = IndexEntry & {
   backdropPath: string | null;
   /** What most of its files are, e.g. 1080p. */
   resolution: string | null;
+  tags?: string[];
 };
 
 /** What the screens have asked about so far: an entry, or null for "not in the library". Missing keys aren't known yet. */

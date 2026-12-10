@@ -5,7 +5,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, localPath, notifyHook, queueSnapshot, renamePlan, type IntegrationRow, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
@@ -368,9 +368,83 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return ok ? reply.code(204).send() : reply.code(404).send({ error: 'Pending release not found' });
   });
 
-  // ---------- Rename ----------
+  // ---------- Rename & Naming Format Studio 2.0 ----------
+  app.get('/api/naming/presets', async () => ({
+    presets: Object.entries(NAMING_PRESETS).map(([id, p]) => ({ id, ...p })),
+    tokens: {
+      movie: ['{title}', '{year}', '{quality}', '{resolution}', '{source}', '{hdr}', '{videoCodec}', '{audioCodec}', '{audioChannels}', '{edition}', '{releaseGroup}', '{tmdbId}', '{imdbId}'],
+      series: ['{title}', '{year}', '{season:00}', '{episode:00}', '{episodeTitle}', '{quality}', '{resolution}', '{source}', '{hdr}', '{videoCodec}', '{audioCodec}', '{audioChannels}', '{releaseGroup}', '{tvdbId}', '{tmdbId}', '{imdbId}'],
+      music: ['{artist}', '{album}', '{year}', '{track:00}', '{trackTitle}', '{audioFormat}'],
+    },
+  }));
+
+  app.post<{ Body: { naming: Partial<NamingFormat>; colonReplacement?: Config['media']['colonReplacement'] } }>('/api/naming/preview', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['naming'],
+        additionalProperties: false,
+        properties: {
+          naming: { type: 'object' },
+          colonReplacement: { enum: ['delete', 'dash', 'spaceDash', 'smart'] },
+        },
+      },
+    },
+  }, async (req) => {
+    const media = await getConfig(db, 'media');
+    return previewNaming(req.body.naming, req.body.colonReplacement ?? media.colonReplacement);
+  });
+
+  app.get<{ Querystring: { limit?: number } }>('/api/rename/library', {
+    schema: { querystring: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 500 } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can preview library renames' });
+    return libraryRenamePlan(db, req.query.limit ?? 200);
+  });
+
+  app.post<{ Body?: { workIds?: string[] } }>('/api/rename/library', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: { workIds: { type: 'array', maxItems: 500, items: { type: 'string', format: 'uuid' } } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can rename library files' });
+    return applyLibraryRename(db, req.body?.workIds);
+  });
+
   app.get<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => renamePlan(db, req.params.id));
   app.post<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => ({ renamed: await applyRename(db, req.params.id) }));
+
+  // ---------- Release Push (autobrr / cross-seed / IRC announce bots) ----------
+  app.post<{ Body: PushReleaseInput }>('/api/release/push', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['title', 'downloadUrl', 'protocol'],
+        additionalProperties: false,
+        properties: {
+          title: { type: 'string', minLength: 1, maxLength: 500 },
+          downloadUrl: { type: 'string', minLength: 1, maxLength: 2000 },
+          protocol: { enum: ['torrent', 'usenet'] },
+          indexer: { type: 'string', maxLength: 200 },
+          sizeBytes: { type: 'number', minimum: 0 },
+          seeders: { type: 'integer', minimum: 0 },
+          publishDate: { type: 'string', maxLength: 100 },
+          infoHash: { type: 'string', maxLength: 128 },
+          guid: { type: 'string', maxLength: 500 },
+          categories: { type: 'array', items: { type: 'integer' } },
+          flags: { type: 'array', items: { type: 'string' } },
+          dryRun: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can push releases' });
+    return pushRelease(db, req.body, f);
+  });
 
   // ---------- Calendar, Personal Watchlist Feed & Release Radar ----------
   const userScope = async (userId: string) => {

@@ -13,6 +13,7 @@ import { Watchers } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
+import { FranchisesView, SetupChecklist } from './franchises.tsx';
 import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Provider } from './title-facts.ts';
 
 
@@ -75,6 +76,7 @@ export function Home() {
     <>
       <Hero items={heroItems} />
       <div className="shelves">
+        <SetupChecklist />
         {cont?.some((x) => entryOf(x.workId, lib)) && (
           <Shelf title="Continue watching">
             {cont.map((x) => {
@@ -226,10 +228,10 @@ const FILTERS: (Status | 'all')[] = ['all', 'available', 'wanted', 'skipped'];
 const OFFLINE_FILTERS: (Status | 'all')[] = ['all', 'available', 'pending', 'wanted', 'problem'];
 
 type Sort = 'added' | 'title' | 'year' | 'size';
-type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
+type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; tag?: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
 type SavedView = { name: string; type: string; filters: Filters };
-type LibPage = { total: number; items: Entry[]; decades: number[]; genres: string[] };
+type LibPage = { total: number; items: Entry[]; decades: number[]; genres: string[]; tags?: string[] };
 const PAGE = 60;
 
 /** Pages of one library tab from the server; more load as the end of the grid scrolls into view. */
@@ -239,7 +241,7 @@ function useLibraryPages(type: 'movie' | 'tv' | 'music', f: Filters, enabled: bo
   const qs = new URLSearchParams({
     type, sort: f.sort, ...(f.dir ? { dir: f.dir } : {}), ...(q.trim() ? { q: q.trim() } : {}),
     ...(f.status === 'available' || f.status === 'wanted' || f.status === 'skipped' ? { status: f.status } : {}),
-    ...(f.decade ? { decade: f.decade } : {}), ...(f.genre ? { genre: f.genre } : {}), ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
+    ...(f.decade ? { decade: f.decade } : {}), ...(f.genre ? { genre: f.genre } : {}), ...(f.tag ? { tag: f.tag } : {}), ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
   }).toString();
   const [page, setPage] = useState<LibPage & { qs: string; loading: boolean }>();
   const shown = useRef(PAGE);
@@ -294,13 +296,15 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const [bulkTarget, setBulkTarget] = useState('');
   const [bulkRoot, setBulkRoot] = useState('');
   const [bulkCol, setBulkCol] = useState('');
+  const [bulkTag, setBulkTag] = useState('');
+  const [movieTab, setMovieTab] = useState<'all' | 'franchises'>('all');
   const [bulkBusy, setBulkBusy] = useState(false);
   const { data: targets } = useApi<{ id: string; name: string }[]>(selecting && admin ? '/quality/targets' : null);
-  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>(selecting && admin ? '/roots' : null);
+  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>(selecting && admin ? '/root-folders' : null);
   const { data: smartCols } = useApi<{ id: string; name: string }[]>(selecting && admin ? '/smart-collections' : null);
   const pickView = (v: 'posters' | 'list') => { setView(v); localStorage.setItem('muse.view', v); };
   const togglePick = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
-  const runBulk = async (action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection', extra: Record<string, unknown> = {}) => {
+  const runBulk = async (action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag', extra: Record<string, unknown> = {}) => {
     if (!picked.size) return;
     setBulkBusy(true);
     try {
@@ -328,6 +332,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const total = sample ? sample.length : page?.total ?? 0;
   const decades = sample ? [...new Set(sample.map((i) => i.year && Math.floor(i.year / 10) * 10).filter(Boolean))].sort().reverse() as number[] : page?.decades ?? [];
   const genres = sample ? [] : page?.genres ?? [];
+  const tags = sample ? [] : page?.tags ?? [];
   const mine = (views ?? []).filter((v) => v.type === type);
   const saveViews = async (next: SavedView[]) => {
     setViews(next);
@@ -347,10 +352,19 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
     : `Your ${noun} library is empty. Add ${type === 'movie' ? 'films' : 'shows'} from Home or search with ⌘K.`;
   return (
     <div className="page">
-      <div className="page-title-block">
-        <span className={`page-kicker kicker-${type}`}>{kicker}</span>
-        <h1 className="page-title">{title}</h1>
+      <div className="page-head">
+        <div className="page-title-block">
+          <span className={`page-kicker kicker-${type}`}>{kicker}</span>
+          <h1 className="page-title">{title}</h1>
+        </div>
+        {type === 'movie' && !offline && (
+          <div className="chips" role="tablist" aria-label="Movies view">
+            <button role="tab" aria-selected={movieTab === 'all'} aria-pressed={movieTab === 'all'} onClick={() => setMovieTab('all')}>All movies</button>
+            <button role="tab" aria-selected={movieTab === 'franchises'} aria-pressed={movieTab === 'franchises'} onClick={() => setMovieTab('franchises')}>Franchises</button>
+          </div>
+        )}
       </div>
+      {type === 'movie' && movieTab === 'franchises' && !offline ? <FranchisesView /> : <>
       {lib.error && type !== 'music' && <p className="lede">{lib.error} Showing sample titles.</p>}
       {type === 'music' && (canDo(me, 'admin') || canDo(me, 'request')) && <AddArtist />}
       {mine.length > 0 && (
@@ -376,6 +390,11 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         {genres.length > 0 && (
           <select aria-label="Genre" value={f.genre ?? ''} onChange={(e) => setF({ ...f, genre: e.target.value || undefined })}>
             <option value="">Any genre</option>{genres.map((g) => <option key={g}>{g}</option>)}
+          </select>
+        )}
+        {tags.length > 0 && (
+          <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setF({ ...f, tag: e.target.value || undefined })}>
+            <option value="">Any tag</option>{tags.map((t) => <option key={t} value={t}>#{t}</option>)}
           </select>
         )}
         {!offline && (
@@ -440,6 +459,15 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
                 {bulkCol && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('add-collection', { collectionId: bulkCol })}>Add</button>}
               </span>
             )}
+            <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <input aria-label="Bulk tag" placeholder="Tag (e.g. keep-forever)" value={bulkTag} onChange={(e) => setBulkTag(e.target.value)} style={{ width: '10.5rem', fontSize: '0.82rem', padding: '0.3rem 0.5rem' }} />
+              {bulkTag.trim() && (
+                <>
+                  <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => { const t = bulkTag.trim(); setBulkTag(''); void runBulk('add-tag', { tag: t }); }}>+ Tag</button>
+                  <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => { const t = bulkTag.trim(); setBulkTag(''); void runBulk('remove-tag', { tag: t }); }}>− Tag</button>
+                </>
+              )}
+            </span>
           </div>
         </div>
       )}
@@ -478,6 +506,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         </div>
       )}
       {!sample && page && count < total && <LoadMore onVisible={() => void more()} />}
+      </>}
     </div>
   );
 }
