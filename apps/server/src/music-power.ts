@@ -17,10 +17,10 @@ import { JellyfinServer, PlexServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { getSetting, logActivity, publish, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { addAlbum, AUDIO_MIME, CAA_RELEASE_COVER, COVER, envFingerprinter, listenBrainz, mapMusicFiles, musicBrainz, pickPrimaryRelease, streamableAudioSql, syncAlbumTracks } from './music.ts';
 import { annotateMusicCards, type MusicCard } from './music-discover.ts';
-import { visibleTo } from './plays.ts';
+import { refreshPlays, visibleTo } from './plays.ts';
 import { openFields } from './secrets.ts';
 import { sendNotification } from './routes-people.ts';
 
@@ -454,15 +454,15 @@ export async function syncListenBrainzScrobbles(db: pg.Pool, f?: Fetch, onlyUser
       `select plex_id, jellyfin_id from app_user where id = $1`,
       [userId],
     );
-    if (!u || (!u.plex_id && !u.jellyfin_id)) continue;
+    if (!u) continue;
     const { rows: plays } = await db.query<{
       play_key: string; started_at: Date; title: string; show_title: string; album_title: string | null; duration_ms: number | null; recording_mbid: string | null;
     }>(
-      `select (p.server_id::text || ':' || coalesce(p.account, '') || ':' || p.item_key || ':' || extract(epoch from p.started_at)::bigint::text) as play_key,
+      `select (coalesce(p.server_id::text, 'muse') || ':' || coalesce(p.account, '') || ':' || p.item_key || ':' || extract(epoch from p.started_at)::bigint::text) as play_key,
               p.started_at, p.title, p.show_title, p.album_title, p.duration_ms,
               coalesce(u.metadata->>'recordingMbid', e.value) as recording_mbid
        from play_history p
-       join media_server ms on ms.id = p.server_id
+       left join media_server ms on ms.id = p.server_id
        left join unit u on u.id = p.unit_id
        left join lateral (
          select value from external_id
@@ -473,12 +473,13 @@ export async function syncListenBrainzScrobbles(db: pg.Pool, f?: Fetch, onlyUser
          and nullif(trim(p.show_title), '') is not null
          and nullif(trim(p.title), '') is not null
          and (
-           (ms.kind = 'plex' and $2::text is not null and p.account = $2)
+           (p.source = 'muse_player' and p.account = ('muse:' || $1::text))
+           or (ms.kind = 'plex' and $2::text is not null and p.account = $2)
            or (ms.kind in ('jellyfin', 'emby') and $3::text is not null and p.account = $3)
          )
          and not exists (
            select 1 from listenbrainz_scrobble s
-           where s.user_id = $1 and s.play_key = (p.server_id::text || ':' || coalesce(p.account, '') || ':' || p.item_key || ':' || extract(epoch from p.started_at)::bigint::text)
+           where s.user_id = $1::uuid and s.play_key = (coalesce(p.server_id::text, 'muse') || ':' || coalesce(p.account, '') || ':' || p.item_key || ':' || extract(epoch from p.started_at)::bigint::text)
          )
        order by p.started_at asc limit 200`,
       [userId, u.plex_id, u.jellyfin_id],
@@ -1451,6 +1452,82 @@ export async function syncSmartMusicMix(
   return { slug, title, trackCount: mix.trackCount, synced: syncedServers.length, servers: syncedServers, ...(lastError ? { error: lastError } : {}) };
 }
 
+export const ALL_SMART_MIX_SLUGS: SmartMixSlug[] = ['forgotten-favorites', 'unplayed-albums', 'new-arrivals', 'lossless-showcase'];
+
+export type SmartMixAutoSyncConfig = {
+  enabled: boolean;
+  slugs: SmartMixSlug[];
+  everyHours: number;
+  lastRunAt: string | null;
+  lastSummary: string | null;
+};
+
+export const DEFAULT_MIX_AUTOSYNC: SmartMixAutoSyncConfig = {
+  enabled: false,
+  slugs: [...ALL_SMART_MIX_SLUGS],
+  everyHours: 24,
+  lastRunAt: null,
+  lastSummary: null,
+};
+
+export async function getSmartMixAutoSyncConfig(db: pg.Pool): Promise<SmartMixAutoSyncConfig> {
+  const saved = (await getSetting<Partial<SmartMixAutoSyncConfig>>(db, 'music.mixes.autoSync')) ?? {};
+  const validSlugs = Array.isArray(saved.slugs)
+    ? saved.slugs.filter((s): s is SmartMixSlug => ALL_SMART_MIX_SLUGS.includes(s as SmartMixSlug))
+    : DEFAULT_MIX_AUTOSYNC.slugs;
+  const everyHours = Math.max(1, Math.min(168, Number(saved.everyHours) || DEFAULT_MIX_AUTOSYNC.everyHours));
+  return {
+    enabled: Boolean(saved.enabled),
+    slugs: validSlugs.length ? [...new Set(validSlugs)] : [...ALL_SMART_MIX_SLUGS],
+    everyHours,
+    lastRunAt: typeof saved.lastRunAt === 'string' ? saved.lastRunAt : null,
+    lastSummary: typeof saved.lastSummary === 'string' ? saved.lastSummary : null,
+  };
+}
+
+/** Scheduled worker job: refreshes enabled `Muse Mix:*` playlists on connected Plex / Jellyfin / Emby / Navidrome servers. */
+export async function runScheduledSmartMixSync(
+  db: pg.Pool,
+  f?: Fetch,
+  opts: { force?: boolean } = {},
+): Promise<{ ran: boolean; syncedMixes: number; totalServerUpdates: number; errors: string[] }> {
+  const cfg = await getSmartMixAutoSyncConfig(db);
+  if (!opts.force) {
+    if (!cfg.enabled) return { ran: false, syncedMixes: 0, totalServerUpdates: 0, errors: [] };
+    if (cfg.lastRunAt) {
+      const elapsedMs = Date.now() - Date.parse(cfg.lastRunAt);
+      if (Number.isFinite(elapsedMs) && elapsedMs < cfg.everyHours * 3_600_000 - 60_000) {
+        return { ran: false, syncedMixes: 0, totalServerUpdates: 0, errors: [] };
+      }
+    }
+  }
+  let syncedMixes = 0;
+  let totalServerUpdates = 0;
+  const errors: string[] = [];
+  for (const slug of cfg.slugs) {
+    const res = await syncSmartMusicMix(db, slug, null, f);
+    if (res.synced > 0) {
+      syncedMixes++;
+      totalServerUpdates += res.synced;
+    }
+    if (res.error) errors.push(`${slug}: ${res.error}`);
+  }
+  const summary = errors.length
+    ? `Updated ${syncedMixes} ${syncedMixes === 1 ? 'mix' : 'mixes'} (${errors.length} ${errors.length === 1 ? 'error' : 'errors'})`
+    : syncedMixes > 0
+      ? `Updated ${syncedMixes} ${syncedMixes === 1 ? 'mix' : 'mixes'} across ${totalServerUpdates} server ${totalServerUpdates === 1 ? 'playlist' : 'playlists'}`
+      : 'No matching server tracks to sync';
+  await setSetting(db, 'music.mixes.autoSync', {
+    ...cfg,
+    lastRunAt: new Date().toISOString(),
+    lastSummary: summary,
+  });
+  if (syncedMixes > 0) {
+    await logActivity(db, { kind: 'playlist-sync', message: `Smart Mix auto-sync: ${summary}` });
+  }
+  return { ran: true, syncedMixes, totalServerUpdates, errors };
+}
+
 // ---------- 8. Routes ----------
 export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { db: pg.Pool; fetch?: Fetch; agg?: Aggregator }) {
   const mb = musicBrainz(f);
@@ -1532,6 +1609,129 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can sync mixes to media servers' });
     return syncSmartMusicMix(db, req.params.slug, null, f);
+  });
+
+  /** Admin: sync all enabled Smart Mixes to connected media servers right now. */
+  app.post('/api/music/mixes/sync-all', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can sync mixes to media servers' });
+    return runScheduledSmartMixSync(db, f, { force: true });
+  });
+
+  /** Auto-scheduled Smart Mix playlist sync settings. */
+  app.get('/api/settings/music-mixes', async () => getSmartMixAutoSyncConfig(db));
+  app.put<{ Body: { enabled?: boolean; slugs?: SmartMixSlug[]; everyHours?: number } }>('/api/settings/music-mixes', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          enabled: { type: 'boolean' },
+          slugs: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 4,
+            items: { enum: ['forgotten-favorites', 'unplayed-albums', 'new-arrivals', 'lossless-showcase'] },
+          },
+          everyHours: { type: 'integer', minimum: 1, maximum: 168 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change Smart Mix auto-sync settings' });
+    const cur = await getSmartMixAutoSyncConfig(db);
+    const next: SmartMixAutoSyncConfig = {
+      ...cur,
+      ...(req.body.enabled !== undefined ? { enabled: req.body.enabled } : {}),
+      ...(req.body.slugs?.length ? { slugs: [...new Set(req.body.slugs)] } : {}),
+      ...(req.body.everyHours !== undefined ? { everyHours: req.body.everyHours } : {}),
+    };
+    await setSetting(db, 'music.mixes.autoSync', next);
+    return next;
+  });
+
+  /** Records a completed full-track in-app playback into local play_event/play_history (feeds Music Stats, Smart Mixes & ListenBrainz). */
+  app.post<{
+    Body: {
+      fileId: string;
+      listenedMs: number;
+      durationMs?: number | null;
+      title?: string;
+      artistName?: string;
+      albumTitle?: string | null;
+    };
+  }>('/api/music/scrobble-play', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['fileId', 'listenedMs'],
+        additionalProperties: false,
+        properties: {
+          fileId: { type: 'string', format: 'uuid' },
+          listenedMs: { type: 'integer', minimum: 1000, maximum: 86_400_000 },
+          durationMs: { type: ['integer', 'null'], minimum: 0, maximum: 86_400_000 },
+          title: { type: 'string', maxLength: 300 },
+          artistName: { type: 'string', maxLength: 300 },
+          albumTitle: { type: ['string', 'null'], maxLength: 300 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const { rows: [row] } = await db.query<{
+      file_id: string; work_id: string; unit_id: string | null; title: string; artist_name: string; album_title: string | null; length_ms: number | null;
+    }>(
+      `select f.id as file_id, w.id as work_id, u.id as unit_id,
+              coalesce(u.title, case when w.kind = 'track' then w.title end, regexp_replace(regexp_replace(f.path, '^.*/', ''), '\\.[^.]+$', '')) as title,
+              coalesce(nullif(w.metadata->>'artistName', ''), '') as artist_name,
+              case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end as album_title,
+              coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as length_ms
+       from file f
+       join work w on w.id = f.work_id
+       left join unit u on u.id = f.unit_ids[1]
+       where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+      [req.body.fileId],
+    );
+    if (!row) return reply.code(404).send({ error: 'Audio file not found' });
+
+    const durationMs = req.body.durationMs && req.body.durationMs > 0 ? req.body.durationMs : (row.length_ms ?? req.body.listenedMs);
+    const minListen = durationMs > 0 ? Math.min(30_000, Math.round(durationMs * 0.5)) : 15_000;
+    if (req.body.listenedMs < Math.max(5_000, minListen)) {
+      return { recorded: false, reason: 'Track play was too short to scrobble' };
+    }
+
+    const title = row.title || req.body.title?.trim() || 'Unknown track';
+    const artistName = row.artist_name || req.body.artistName?.trim() || 'Unknown artist';
+    const albumTitle = row.album_title ?? req.body.albumTitle?.trim() ?? null;
+    const account = req.user ? `muse:${req.user.id}` : 'muse:local';
+    const accountName = req.user?.username ?? 'Muse Player';
+    const session = `muse:${randomUUID()}`;
+
+    await db.query(
+      `insert into play_event (
+         server_id, session, item_key, account, account_name, media_type,
+         title, show_title, album_title, work_id, unit_id,
+         state, position_ms, duration_ms, watched_ms, decision, player, source
+       ) values (
+         null, $1, $2, $3, $4, 'track',
+         $5, $6, $7, $8, $9,
+         'stopped', $10, $11, $12, 'direct play', $13::jsonb, 'muse_player'
+       )`,
+      [
+        session, `file:${row.file_id}`, account, accountName,
+        title, artistName, albumTitle, row.work_id, row.unit_id,
+        req.body.listenedMs, durationMs, req.body.listenedMs,
+        JSON.stringify({ title: 'Muse Web Player', product: 'MUSE' }),
+      ],
+    );
+    await refreshPlays(db);
+
+    if (req.user) {
+      const lbCfg = await getSetting<{ scrobble?: boolean }>(db, `listenbrainz:${req.user.id}`).catch(() => null);
+      if (lbCfg?.scrobble) {
+        await enqueue(db, 'listenbrainz-scrobble', {}, { dedupeKey: 'listenbrainz-scrobble', runAfter: new Date(Date.now() + 5_000) }).catch(() => undefined);
+      }
+    }
+
+    return { recorded: true, workId: row.work_id, unitId: row.unit_id, title, artistName, albumTitle };
   });
 
   /** Release Radar: new and upcoming releases from artists in your library. */
