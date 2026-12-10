@@ -186,12 +186,17 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Library Import (from disk, `routes-library-import.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts) for picking an existing library folder. |
-| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo` files, nested grouping folders, loose files). Streams live progress via SSE event `library-import`. |
-| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|existing&q&offset&limit`: scan progress, match breakdown counts, and proposed matches with ranked alternatives. |
+| GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts, filtering NAS/OS system junk). |
+| GET | `/api/library-import/sessions` | Admin. List recent persisted scan sessions in Postgres so large reviews can be resumed across reloads. |
+| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo`, container/audio tags, TVDB fallback, MusicBrainz discography disambiguation, loose movies & grouped TV episodes, duplicate detection). Streams progress via SSE `library-import`. |
+| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|duplicates\|existing&q&offset&limit`: scan progress, counts, duplicate annotations, saved edits, and proposed matches with ranked alternatives. |
+| PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, selected?, perItem? }`: persist manual cover-art confirmations, selections, and per-title overrides on a session. |
 | DELETE | `/api/library-import/:id` | Admin. Cancel a running Library Import scan. |
 | GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. |
-| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, monitored?, targetId?, async?, items }`: bulk-import confirmed titles, index files, optionally organize loose movie files (with sidecars) into `Title (Year)/` folders, and queue metadata refreshes. |
+| GET, DELETE | `/api/library-import/ignored` | Admin. List or remove (`?path`) persistently ignored folders skipped by Library Import and background scans. |
+| POST | `/api/library-import/ignore` | Admin. `{ path }`: permanently ignore a folder from Library Import and background root scans. |
+| POST | `/api/library-import/organize-preview` | Admin. `{ rootPath, kind, items }`: dry-run Naming Studio rename preview showing before/after paths and collision checks. |
+| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, async?, items }`: bulk-import confirmed titles (supporting TV monitoring presets, multi-version duplicates, loose-file or Naming Studio organization with undoable activity moves). |
 
 ### Calendar
 | Method | Path | What it does |
