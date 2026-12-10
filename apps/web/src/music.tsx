@@ -11,6 +11,7 @@ import { LogoMark } from './logo.tsx';
 import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, type PlayableTrack } from './music-extras.tsx';
+import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -619,7 +620,9 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
 
   return (
     <div className="shelves music-shelves">
+      <ListeningNowStrip />
       <FoldSuggestionsBanner />
+      <MusicPlaylistsShelf />
       <MusicRadarShelf />
       <MusicConcertsShelf />
       <MusicMixesShelf />
@@ -1604,7 +1607,15 @@ type AlbumDetail = {
   tracks: AlbumTrack[];
   library: {
     workId: string; artistWorkId: string | null; status: Status; monitored: boolean; sizeOnDisk: number;
-    audioFormat: string | null; tracks: { have: number; total: number } | null; tags: string[];
+    audioFormat: string | null;
+    audioQuality?: {
+      tier: 'hires' | 'lossless' | 'high' | 'standard' | 'unknown';
+      label: string | null;
+      detail: string | null;
+      isLossless: boolean;
+      upgradeEligible: boolean;
+    } | null;
+    tracks: { have: number; total: number } | null; tags: string[];
     play: { server: string; kind: string; url: string }[];
   } | null;
   moreByArtist: MusicCardData[];
@@ -1653,6 +1664,25 @@ export function MusicAlbumPage() {
       await api(`/library/${lib.workId}`, { method: 'DELETE' });
       toast(`Removed ${data.title} from your library.`);
       void reloadLibrary();
+      reload();
+    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
+
+  const requestLosslessUpgrade = async () => {
+    if (!lib) return;
+    setBusy(true);
+    try {
+      const r = await api<{ mode: 'searching' | 'requested'; targetName?: string | null; alreadyRequested?: boolean }>(
+        `/music/albums/${lib.workId}/upgrade-lossless`,
+        { method: 'POST' },
+      );
+      toast(
+        r.mode === 'searching'
+          ? (r.targetName ? `Searching for a lossless copy using ${r.targetName}.` : `Searching for a lossless copy of ${data.title}.`)
+          : r.alreadyRequested
+            ? `A lossless upgrade for ${data.title} is already pending.`
+            : `Requested a lossless (FLAC) upgrade for ${data.title}.`,
+      );
       reload();
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
   };
@@ -1735,7 +1765,17 @@ export function MusicAlbumPage() {
       <div className="title-body">
         <div className="title-poster title-poster-square"><Art item={heroItem} kind="poster" /></div>
         <div className="title-info">
-          <Badge status={lib?.status ?? 'none'} resolution={lib?.audioFormat} />
+          <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <Badge status={lib?.status ?? 'none'} resolution={lib?.audioQuality?.label ? undefined : lib?.audioFormat} />
+            {lib?.audioQuality?.label && (
+              <span
+                className={`tag ${lib.audioQuality.tier === 'hires' ? 'tag-hires' : lib.audioQuality.tier === 'lossless' ? 'tag-lossless' : 'tag-res'}`}
+                title={lib.audioQuality.detail ?? undefined}
+              >
+                {lib.audioQuality.label}
+              </span>
+            )}
+          </div>
           <h1>{data.title}</h1>
           <p className="album-byline">
             by {data.artistMbid ? <Link to="/music/artist/$mbid" params={{ mbid: data.artistMbid }}>{data.artistName}</Link> : data.artistName}
@@ -1760,14 +1800,23 @@ export function MusicAlbumPage() {
                   <Icon.plus /> {busy ? 'Working…' : admin ? 'Add album' : canDo(me, 'auto_approve') ? 'Add album' : 'Ask for album'}
                 </button>
               )
-            ) : admin && (
+            ) : admin ? (
               <>
                 <button className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
+                {lib.audioQuality?.upgradeEligible && (
+                  <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void requestLosslessUpgrade()}>
+                    Upgrade to lossless
+                  </button>
+                )}
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions &amp; cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
-            )}
+            ) : lib.audioQuality?.upgradeEligible && canDo(me, 'request') ? (
+              <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void requestLosslessUpgrade()}>
+                Request lossless upgrade
+              </button>
+            ) : null}
             <MusicWantlistButton kind="album" mbid={data.mbid} title={data.title} artistName={data.artistName} year={data.year} coverUrl={data.coverUrl} />
           </div>
         </div>
@@ -1846,6 +1895,19 @@ export function MusicAlbumPage() {
                       >
                         + Queue
                       </button>
+                      <AddToPlaylistButton
+                        track={{
+                          workId: t.trackWorkId ?? lib?.workId ?? null,
+                          fileId: t.fileId,
+                          mbid: t.recordingMbid,
+                          albumMbid: data.mbid,
+                          title: t.title,
+                          artistName: data.artistName,
+                          albumTitle: data.title,
+                          coverUrl: data.coverUrl,
+                          durationMs: t.lengthMs,
+                        }}
+                      />
                       {t.hasFile ? (
                         <span className="s-available track-state">{Icon.check()} Have</span>
                       ) : t.trackWorkId && t.recordingMbid ? (
@@ -1952,6 +2014,13 @@ type SongDetail = {
     monitored: boolean;
     sizeOnDisk: number;
     audioFormat: string | null;
+    audioQuality?: {
+      tier: 'hires' | 'lossless' | 'high' | 'standard' | 'unknown';
+      label: string | null;
+      detail: string | null;
+      isLossless: boolean;
+      upgradeEligible: boolean;
+    } | null;
     tags: string[];
     play: { server: string; kind: string; url: string }[];
   } | null;
@@ -2062,7 +2131,17 @@ export function MusicSongPage() {
       <div className="title-body">
         <div className="title-poster title-poster-square"><Art item={heroItem} kind="poster" /></div>
         <div className="title-info">
-          <Badge status={lib?.status ?? 'none'} resolution={lib?.audioFormat} />
+          <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <Badge status={lib?.status ?? 'none'} resolution={lib?.audioQuality?.label ? undefined : lib?.audioFormat} />
+            {lib?.audioQuality?.label && (
+              <span
+                className={`tag ${lib.audioQuality.tier === 'hires' ? 'tag-hires' : lib.audioQuality.tier === 'lossless' ? 'tag-lossless' : 'tag-res'}`}
+                title={lib.audioQuality.detail ?? undefined}
+              >
+                {lib.audioQuality.label}
+              </span>
+            )}
+          </div>
           <h1>{data.title}</h1>
           <p className="album-byline">
             by {data.artistMbid ? <Link to="/music/artist/$mbid" params={{ mbid: data.artistMbid }}>{data.artistName}</Link> : data.artistName}
@@ -2124,6 +2203,20 @@ export function MusicSongPage() {
             >
               Play next
             </button>
+            <AddToPlaylistButton
+              compact={false}
+              track={{
+                workId: standaloneWorkId ?? lib?.albumWorkId ?? null,
+                fileId: data.streamFileId,
+                mbid: data.mbid,
+                albumMbid: data.albumMbid,
+                title: data.title,
+                artistName: data.artistName,
+                albumTitle: data.albumTitle,
+                coverUrl: data.coverUrl,
+                durationMs: data.lengthMs,
+              }}
+            />
             <button
               type="button"
               className="pill pill-glass pill-lg"

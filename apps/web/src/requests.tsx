@@ -6,6 +6,7 @@ import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { img, tmdbImg } from './data.ts';
+import { IssueAutoFixBar } from './autonomy-ops-panels.tsx';
 
 
 type RequestRow = {
@@ -234,9 +235,9 @@ function Issues() {
             <button className="link-btn" onClick={() => setOpen(open === i.id ? undefined : i.id)}>{open === i.id ? 'Hide replies' : `Replies (${i.comments})`}</button>
             {open === i.id && <Comments id={i.id} />}
           </div>
-          <div className="row-actions">
+          <div className="row-actions" style={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}>
             {i.status === 'resolved' ? <span className="s-available">Fixed</span> : manager && <>
-              <button className="pill pill-white" onClick={() => act(i, 'replace')}>Download a different release</button>
+              <IssueAutoFixBar issueId={i.id} onFixed={reload} />
               <button className="pill pill-glass" onClick={() => act(i, 'resolve')}>Mark fixed</button>
             </>}
           </div>

@@ -76,6 +76,9 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
   { kind: 'empty-recycle-bin', everyMs: 24 * HOUR },
   { kind: 'prune-jobs', everyMs: 24 * HOUR },
   { kind: 'search-missing', everyMs: 6 * HOUR },
+  { kind: 'backlog-hunter', everyMs: HOUR / 4 }, // runs at the interval configured in Backlog Hunter
+  { kind: 'sync-companion-4k', everyMs: 6 * HOUR },
+  { kind: 'sync-prowlarr', everyMs: 6 * HOUR },
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
   { kind: 'refresh-plays', everyMs: 5 * 60_000 },

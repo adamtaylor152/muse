@@ -53,8 +53,8 @@ export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, s
   });
 }
 
-/** Only the art hosts MUSE links to; anything else would turn the endpoint into an open proxy. */
-const IMAGE_HOSTS = new Set([
+/** Art hosts backed by the shared aggregator & R2 edge CDN (excludes private per-user hosts like plex.tv). */
+export const AGGREGATOR_IMAGE_HOSTS = new Set([
   'image.tmdb.org',
   'artworks.thetvdb.com',
   'coverartarchive.org',
@@ -62,9 +62,30 @@ const IMAGE_HOSTS = new Set([
   'thumb.wikimedia.org',
   'assets.fanart.tv',
   's4.anilist.co',
+]);
+
+/** Only the art hosts MUSE links to; anything else would turn the endpoint into an open proxy. */
+const IMAGE_HOSTS = new Set([
+  ...AGGREGATOR_IMAGE_HOSTS,
   'plex.tv', // plex.tv: people's avatars
 ]);
 export const imageDir = () => join(process.env.MUSE_CACHE_DIR ?? join(homedir(), '.cache', 'muse'), 'images');
+
+/** True when `raw` is an HTTPS artwork URL eligible for direct aggregator / R2 edge CDN delivery. */
+export function isAggregatorImageUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && AGGREGATOR_IMAGE_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Builds a direct aggregator `/v1/img` edge URL (which 302s to R2 public CDN when mirrored), applying native width rewriting. */
+export function aggregatorImageUrl(aggregatorBase: string, raw: string, width?: number): string {
+  const effective = rewriteImageWidth(raw, width);
+  return `${aggregatorBase.replace(/\/+$/, '')}/v1/img?u=${encodeURIComponent(effective)}`;
+}
 
 const sniff = (b: Buffer) =>
   b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'
@@ -573,6 +594,24 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const key = '/v1/xem/map';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
       const res = await ask(`${root}${key}?tvdb=${encodeURIComponent(String(tvdbId))}&origin=${encodeURIComponent(origin)}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
+    /** Fetches curated Torznab/Newznab indexer presets from the aggregator. */
+    async indexerPresets<T = { version: string; count: number; presets: Record<string, unknown>[] }>(
+      filters: { protocol?: string; privacy?: string; category?: string } = {},
+    ): Promise<T | undefined> {
+      const key = '/v1/indexer-presets';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams(
+        Object.entries(filters).filter((e): e is [string, string] => Boolean(e[1])),
+      ).toString();
+      const res = await ask(`${root}${key}${qs ? `?${qs}` : ''}`, undefined, { allow501: true });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);

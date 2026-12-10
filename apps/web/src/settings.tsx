@@ -13,12 +13,14 @@ import { SystemHealthPanel } from './system-panel.tsx';
 import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, IndexerHealthPanel, MediaOptimizerPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
+import { BacklogHunterPanel, Companion4kPanel, IndexerOpsPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
 
 function QualitySection() {
   return (
     <>
       <QualityTargets />
       <QualityPacksAndDebuggerPanel />
+      <Companion4kPanel />
     </>
   );
 }
@@ -63,13 +65,13 @@ function NavIcon({ id }: { id: SectionId }) {
 const PANELS: Partial<Record<SectionId, string[]>> = {
   servers: ['Plex and Jellyfin', 'Poster overlays'],
   files: ['Naming', 'Automatic subtitles', 'Importing files'],
-  indexers: ['Indexers', 'Release push', 'External app bridge (*arr v3)', 'Release searching'],
+  indexers: ['Indexers', 'Prowlarr live auto-sync', 'Curated indexer presets', 'Multi-indexer diagnostic search', 'Smart Backlog Hunter', 'Release push', 'External app bridge (*arr v3)', 'Release searching'],
   clients: ['Download clients', 'Seeding and cross-seed manager', 'Folder names', 'Download handling'],
   people: ['People', 'Invites', 'Request routing rules', 'Household request voting'],
-  notifications: ['Notifications', 'Automated stream policies'],
+  notifications: ['Notifications', 'Household newsletter & digest studio', 'Automated stream policies'],
   health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks', 'Live logs'],
   cleanup: ['Storage intelligence & disk runway', 'Clean-up & Leaving Soon', 'Backup'],
-  quality: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger'],
+  quality: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger', 'Dual-version 4K + 1080p companion manager'],
   lists: ['Your subscriptions', 'Excluded titles'],
   account: ['Your account', 'Connected services', 'Sign-in & security'],
 };
@@ -881,6 +883,8 @@ function Indexers() {
     { name: 'minSeedTimeMinutes', label: 'Hit-and-Run min seed time', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Protect active torrents from removal/retention until seeded at least this many minutes.' },
     { name: 'dailyApiLimit', label: 'Daily API search budget', type: 'number', zero: 'Unlimited', hint: 'Pause automatic searches on this indexer after this many UTC daily requests.' },
     { name: 'dailyGrabLimit', label: 'Daily grab limit', type: 'number', zero: 'Unlimited', hint: 'Maximum downloads grabbed per UTC day from this indexer.' },
+    { name: 'flaresolverrUrl', label: 'FlareSolverr URL', type: 'url', placeholder: 'http://flaresolverr:8191/v1', hint: 'Optional FlareSolverr v1 endpoint used automatically on Cloudflare 403/503 challenges.' },
+    { name: 'proxyUrl', label: 'Proxy URL', type: 'url', placeholder: 'http://proxy:8080', hint: 'Optional HTTP proxy passed to FlareSolverr for this indexer.' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
   ];
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
@@ -928,6 +932,8 @@ function Indexers() {
       )}
     </Panel>
     <IndexerHealthPanel />
+    <IndexerOpsPanel onIndexersChanged={reload} />
+    <BacklogHunterPanel />
     <ReleasePushPanel />
     <ExternalAppsBridgePanel />
     <ConfigPanel section="indexing" />
@@ -1468,6 +1474,7 @@ function Notifications() {
         )}
       </div>
     </Panel>
+    <NewsletterStudioPanel />
     <PlaybackPolicies />
     </>
   );

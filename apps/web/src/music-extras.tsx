@@ -22,6 +22,45 @@ export type PlayableTrack = {
   durationMs?: number | null;
 };
 
+export type RepeatMode = 'off' | 'all' | 'one';
+export type PlayerPrefs = {
+  crossfadeSec: 0 | 2 | 4 | 6 | 8;
+  repeat: RepeatMode;
+  shuffle: boolean;
+  volume: number;
+  muted: boolean;
+};
+
+const PREFS_KEY = 'muse.music.prefs';
+function loadPrefs(): PlayerPrefs {
+  const def: PlayerPrefs = { crossfadeSec: 0, repeat: 'off', shuffle: false, volume: 1, muted: false };
+  if (typeof window === 'undefined') return def;
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(PREFS_KEY) || '{}') as Partial<PlayerPrefs>;
+    const cf = ([0, 2, 4, 6, 8] as const).includes(raw.crossfadeSec as 0) ? (raw.crossfadeSec as PlayerPrefs['crossfadeSec']) : 0;
+    const rep = raw.repeat === 'all' || raw.repeat === 'one' ? raw.repeat : 'off';
+    const vol = typeof raw.volume === 'number' && Number.isFinite(raw.volume) ? Math.max(0, Math.min(1, raw.volume)) : 1;
+    return { crossfadeSec: cf, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted) };
+  } catch {
+    return def;
+  }
+}
+
+let playerPrefs: PlayerPrefs = loadPrefs();
+function savePrefs(patch: Partial<PlayerPrefs>) {
+  playerPrefs = { ...playerPrefs, ...patch };
+  try { window.localStorage.setItem(PREFS_KEY, JSON.stringify(playerPrefs)); } catch { /* quota */ }
+  const effVol = playerPrefs.muted ? 0 : playerPrefs.volume;
+  if (audioEl && !crossfadeTimer) audioEl.volume = effVol;
+  if (previewState) setPreview({ ...previewState, ...playerPrefs });
+}
+
+export const setPlayerCrossfade = (crossfadeSec: PlayerPrefs['crossfadeSec']) => savePrefs({ crossfadeSec });
+export const togglePlayerShuffle = () => savePrefs({ shuffle: !playerPrefs.shuffle });
+export const cyclePlayerRepeat = () => savePrefs({ repeat: playerPrefs.repeat === 'off' ? 'all' : playerPrefs.repeat === 'all' ? 'one' : 'off' });
+export const setPlayerVolume = (volume: number) => savePrefs({ volume: Math.max(0, Math.min(1, volume)), muted: volume <= 0 });
+export const togglePlayerMute = () => savePrefs({ muted: !playerPrefs.muted });
+
 type PlayerState = {
   key: string;
   title: string;
@@ -42,6 +81,11 @@ type PlayerState = {
   queueIndex: number;
   lyricsOpen: boolean;
   queueOpen: boolean;
+  crossfadeSec: PlayerPrefs['crossfadeSec'];
+  repeat: RepeatMode;
+  shuffle: boolean;
+  volume: number;
+  muted: boolean;
 };
 
 export type LrcLine = { timeSec: number; text: string };
@@ -72,11 +116,48 @@ function fmtClock(sec: number): string {
 
 let previewState: PlayerState | null = null;
 let audioEl: HTMLAudioElement | null = null;
+let preloadEl: HTMLAudioElement | null = null;
+let preloadedNextIndex = -1;
+let preloadedNextUrl = '';
+let crossfadeTimer: ReturnType<typeof setInterval> | null = null;
+let crossfadingFromEl: HTMLAudioElement | null = null;
 let previewSeq = 0;
 let scrobbledSeq = -1;
+let lastPresenceAt = 0;
+let lastPresenceSig = '';
 let mediaSessionBound = false;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
+
+function reportListeningPresence(state: PlayerState | null, force = false) {
+  if (typeof window === 'undefined') return;
+  if (!state) {
+    if (!lastPresenceSig) return;
+    lastPresenceSig = '';
+    lastPresenceAt = 0;
+    void api('/music/listening', { json: { active: false } }).catch(() => undefined);
+    return;
+  }
+  if (state.loading || state.error) return;
+  const sig = `${state.key}|${state.playing ? 1 : 0}`;
+  const now = Date.now();
+  if (!force && sig === lastPresenceSig && now - lastPresenceAt < 25_000) return;
+  lastPresenceSig = sig;
+  lastPresenceAt = now;
+  void api('/music/listening', {
+    json: {
+      active: true,
+      title: state.title,
+      artistName: state.artist,
+      albumTitle: state.album ?? null,
+      coverUrl: state.coverUrl ?? null,
+      fileId: state.fileId ?? null,
+      progressSec: Math.round(state.currentTimeSec),
+      durationSec: state.durationSec > 0 ? Math.round(state.durationSec) : null,
+      isPlaying: state.playing,
+    },
+  }).catch(() => undefined);
+}
 
 function syncMediaSession(state: PlayerState | null) {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -148,22 +229,95 @@ function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) 
 const setPreview = (next: PlayerState | null) => {
   previewState = next;
   syncMediaSession(next);
+  reportListeningPresence(next);
   emitPreview();
 };
 
-function ensureAudioEl(): HTMLAudioElement {
-  if (audioEl) return audioEl;
-  audioEl = new Audio();
-  audioEl.addEventListener('loadedmetadata', () => {
-    if (!previewState || !audioEl) return;
-    const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : previewState.durationSec;
+function cancelCrossfade() {
+  if (crossfadeTimer) {
+    clearInterval(crossfadeTimer);
+    crossfadeTimer = null;
+  }
+  if (crossfadingFromEl) {
+    crossfadingFromEl.pause();
+    crossfadingFromEl.removeAttribute('src');
+    crossfadingFromEl = null;
+  }
+}
+
+function clearPreloadDeck() {
+  preloadedNextIndex = -1;
+  preloadedNextUrl = '';
+  if (preloadEl) {
+    preloadEl.pause();
+    preloadEl.removeAttribute('src');
+  }
+}
+
+function resolveNextQueueIndex(state: PlayerState, manual = false): number {
+  const len = state.queue.length;
+  if (len <= 0) return -1;
+  if (!manual && playerPrefs.repeat === 'one') return state.queueIndex;
+  if (playerPrefs.shuffle && len > 1) {
+    let pick = state.queueIndex;
+    for (let tries = 0; tries < 6 && pick === state.queueIndex; tries++) {
+      pick = Math.floor(Math.random() * len);
+    }
+    return pick;
+  }
+  if (state.queueIndex + 1 < len) return state.queueIndex + 1;
+  if (playerPrefs.repeat === 'all' && len > 0) return 0;
+  return -1;
+}
+
+function maybePreloadNext(state: PlayerState) {
+  if (typeof Audio === 'undefined' || !state.playing || crossfadeTimer) return;
+  const nextIdx = resolveNextQueueIndex(state, false);
+  if (nextIdx < 0 || nextIdx === state.queueIndex) return;
+  const nextTrack = state.queue[nextIdx];
+  if (!nextTrack?.fileId) return;
+  const nextUrl = `api/music/stream/${encodeURIComponent(nextTrack.fileId)}`;
+  if (preloadedNextIndex === nextIdx && preloadedNextUrl === nextUrl) return;
+  if (!preloadEl) preloadEl = new Audio();
+  preloadEl.preload = 'auto';
+  preloadEl.src = nextUrl;
+  preloadEl.load();
+  preloadedNextIndex = nextIdx;
+  preloadedNextUrl = nextUrl;
+}
+
+function attachAudioListeners(el: HTMLAudioElement) {
+  el.addEventListener('loadedmetadata', () => {
+    if (!previewState || audioEl !== el) return;
+    const dur = Number.isFinite(el.duration) ? el.duration : previewState.durationSec;
     setPreview({ ...previewState, durationSec: dur });
   });
-  audioEl.addEventListener('timeupdate', () => {
-    if (!previewState || !audioEl) return;
-    const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
-    const cur = audioEl.currentTime;
+  el.addEventListener('timeupdate', () => {
+    if (!previewState || audioEl !== el) return;
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : previewState.durationSec;
+    const cur = el.currentTime;
     maybeScrobbleCurrent(cur, dur, false);
+    const remaining = dur > 0 ? dur - cur : Infinity;
+    if (remaining <= Math.max(10, playerPrefs.crossfadeSec + 4)) maybePreloadNext(previewState);
+    // Smooth dual-deck crossfade when configured and next full track is ready.
+    if (
+      playerPrefs.crossfadeSec > 0
+      && !crossfadeTimer
+      && previewState.playing
+      && dur > playerPrefs.crossfadeSec + 2
+      && remaining > 0.25
+      && remaining <= playerPrefs.crossfadeSec
+    ) {
+      const nextIdx = resolveNextQueueIndex(previewState, false);
+      const nextTrack = nextIdx >= 0 ? previewState.queue[nextIdx] : undefined;
+      if (nextTrack?.fileId && nextIdx !== previewState.queueIndex) {
+        void crossfadeToIndex(previewState.queue, nextIdx, playerPrefs.crossfadeSec, {
+          lyricsOpen: previewState.lyricsOpen,
+          queueOpen: previewState.queueOpen,
+        });
+        return;
+      }
+    }
     setPreview({
       ...previewState,
       currentTimeSec: cur,
@@ -171,12 +325,19 @@ function ensureAudioEl(): HTMLAudioElement {
       progress: dur > 0 ? Math.min(1, cur / dur) : 0,
     });
   });
-  audioEl.addEventListener('ended', () => {
-    if (!previewState) return;
-    const dur = audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
-    maybeScrobbleCurrent(audioEl?.currentTime ?? dur, dur, true);
-    if (previewState.queueIndex + 1 < previewState.queue.length) {
-      void startQueueIndex(previewState.queue, previewState.queueIndex + 1, {
+  el.addEventListener('ended', () => {
+    if (!previewState || audioEl !== el) return;
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : previewState.durationSec;
+    maybeScrobbleCurrent(el.currentTime ?? dur, dur, true);
+    if (playerPrefs.repeat === 'one') {
+      el.currentTime = 0;
+      void el.play().catch(() => undefined);
+      setPreview({ ...previewState, currentTimeSec: 0, progress: 0, playing: true });
+      return;
+    }
+    const nextIdx = resolveNextQueueIndex(previewState, false);
+    if (nextIdx >= 0) {
+      void startQueueIndex(previewState.queue, nextIdx, {
         lyricsOpen: previewState.lyricsOpen,
         queueOpen: previewState.queueOpen,
       });
@@ -184,13 +345,13 @@ function ensureAudioEl(): HTMLAudioElement {
       setPreview({ ...previewState, playing: false, progress: 1 });
     }
   });
-  audioEl.addEventListener('error', () => {
-    if (!previewState || !audioEl?.getAttribute('src')) return;
+  el.addEventListener('error', () => {
+    if (!previewState || audioEl !== el || !el.getAttribute('src')) return;
     previewSeq += 1;
     const wasFull = previewState.isFullTrack;
     const errMsg = wasFull ? 'Couldn’t stream this audio file.' : 'Couldn’t play audio preview.';
-    audioEl.pause();
-    audioEl.removeAttribute('src');
+    el.pause();
+    el.removeAttribute('src');
     if (previewState.queue.length > 1) {
       setPreview({
         ...previewState,
@@ -206,13 +367,92 @@ function ensureAudioEl(): HTMLAudioElement {
     }
     toast(errMsg);
   });
+}
+
+function ensureAudioEl(): HTMLAudioElement {
+  if (audioEl) return audioEl;
+  audioEl = new Audio();
+  audioEl.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
+  attachAudioListeners(audioEl);
   return audioEl;
+}
+
+async function crossfadeToIndex(
+  queue: PlayableTrack[],
+  index: number,
+  fadeSec: number,
+  drawers: { lyricsOpen?: boolean; queueOpen?: boolean },
+) {
+  const track = queue[index];
+  if (!track?.fileId || !audioEl) return;
+  const outgoing = audioEl;
+  const streamUrl = `api/music/stream/${encodeURIComponent(track.fileId)}`;
+  const incoming = preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl
+    ? preloadEl
+    : new Audio();
+  if (incoming === preloadEl) {
+    preloadEl = null;
+    preloadedNextIndex = -1;
+    preloadedNextUrl = '';
+  } else {
+    incoming.src = streamUrl;
+  }
+  const targetVol = playerPrefs.muted ? 0 : playerPrefs.volume;
+  incoming.volume = 0;
+  attachAudioListeners(incoming);
+
+  const seq = ++previewSeq;
+  try {
+    await incoming.play();
+  } catch {
+    return;
+  }
+  if (seq !== previewSeq) {
+    incoming.pause();
+    return;
+  }
+
+  audioEl = incoming;
+  crossfadingFromEl = outgoing;
+  const estDur = track.durationMs ? track.durationMs / 1000 : 0;
+  setPreview({
+    ...track,
+    ...playerPrefs,
+    isFullTrack: true,
+    url: streamUrl,
+    loading: false,
+    playing: true,
+    error: null,
+    progress: 0,
+    currentTimeSec: 0,
+    durationSec: Number.isFinite(incoming.duration) && incoming.duration > 0 ? incoming.duration : estDur,
+    queue,
+    queueIndex: index,
+    lyricsOpen: previewState?.lyricsOpen ?? Boolean(drawers.lyricsOpen),
+    queueOpen: previewState?.queueOpen ?? Boolean(drawers.queueOpen),
+  });
+
+  const startedAt = Date.now();
+  const fadeMs = Math.max(500, fadeSec * 1000);
+  crossfadeTimer = setInterval(() => {
+    const t = Math.min(1, (Date.now() - startedAt) / fadeMs);
+    const v = playerPrefs.muted ? 0 : playerPrefs.volume;
+    outgoing.volume = Math.max(0, v * (1 - t));
+    incoming.volume = Math.min(v, v * t);
+    if (t >= 1) {
+      cancelCrossfade();
+      incoming.volume = v;
+    }
+  }, 80);
+  // Ensure outgoing keeps its final targetVol reference clean if muted toggled mid-fade.
+  void targetVol;
 }
 
 async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: { lyricsOpen?: boolean; queueOpen?: boolean } = {}) {
   const track = queue[index];
   if (!track) return;
   const seq = ++previewSeq;
+  cancelCrossfade();
   if (audioEl) audioEl.pause();
   const isFullTrack = Boolean(track.fileId);
   const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
@@ -220,6 +460,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
   setPreview({
     ...track,
+    ...playerPrefs,
     isFullTrack,
     loading: true,
     playing: false,
@@ -241,6 +482,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     if (queue.length > 1) {
       setPreview({
         ...track,
+        ...playerPrefs,
         isFullTrack,
         url: undefined,
         loading: false,
@@ -273,8 +515,21 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       handleFailure(`No 30-second preview available for “${track.title}”.`);
       return;
     }
-    const el = ensureAudioEl();
-    el.src = streamUrl;
+    // Gapless cutover: reuse preloaded deck when ready for zero fetch latency.
+    let el: HTMLAudioElement;
+    if (preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl) {
+      el = preloadEl;
+      preloadEl = null;
+      preloadedNextIndex = -1;
+      preloadedNextUrl = '';
+      audioEl = el;
+      attachAudioListeners(el);
+    } else {
+      clearPreloadDeck();
+      el = ensureAudioEl();
+      el.src = streamUrl;
+    }
+    el.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
     await el.play();
     if (seq !== previewSeq) {
       if (el.getAttribute('src') === streamUrl) el.pause();
@@ -282,6 +537,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     }
     setPreview({
       ...track,
+      ...playerPrefs,
       isFullTrack,
       url: streamUrl,
       loading: false,
@@ -303,6 +559,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
 
 export function stopMusicPreview() {
   previewSeq += 1;
+  cancelCrossfade();
+  clearPreloadDeck();
   setPreview(null);
   if (audioEl) {
     audioEl.pause();
@@ -320,8 +578,10 @@ export function seekMusicPlayer(sec: number) {
 }
 
 export function nextMusicTrack() {
-  if (!previewState || previewState.queueIndex + 1 >= previewState.queue.length) return;
-  void startQueueIndex(previewState.queue, previewState.queueIndex + 1, {
+  if (!previewState) return;
+  const nextIdx = resolveNextQueueIndex(previewState, true);
+  if (nextIdx < 0) return;
+  void startQueueIndex(previewState.queue, nextIdx, {
     lyricsOpen: previewState.lyricsOpen,
     queueOpen: previewState.queueOpen,
   });
@@ -603,6 +863,35 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
 
 function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; currentIndex: number }) {
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
+  const [savingPl, setSavingPl] = useState(false);
+  const saveQueueAsPlaylist = async () => {
+    if (!queue.length) return;
+    const title = window.prompt('Save queue as playlist:', `${queue[0]?.artist ?? 'Muse'} Queue`);
+    if (!title?.trim()) return;
+    setSavingPl(true);
+    try {
+      await api('/music/playlists', {
+        json: {
+          title: title.trim(),
+          collaborative: true,
+          isShared: true,
+          tracks: queue.map((t) => ({
+            fileId: t.fileId ?? null,
+            title: t.title,
+            artistName: t.artist,
+            albumTitle: t.album ?? null,
+            coverUrl: t.coverUrl ?? null,
+            durationMs: t.durationMs ?? null,
+          })),
+        },
+      });
+      toast(`Saved ${queue.length} tracks as “${title.trim()}”.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSavingPl(false);
+    }
+  };
   return (
     <div className="lyrics-drawer queue-drawer" role="region" aria-label="Play queue">
       <div className="lyrics-drawer-head">
@@ -611,6 +900,11 @@ function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; cu
           <small className="muted"> · {queue.length} {queue.length === 1 ? 'track' : 'tracks'}</small>
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
+          {queue.length > 0 && (
+            <button type="button" className="link-btn" disabled={savingPl} onClick={() => void saveQueueAsPlaylist()}>
+              {savingPl ? 'Saving…' : 'Save as playlist'}
+            </button>
+          )}
           {upNextCount > 0 && (
             <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
           )}
@@ -665,6 +959,9 @@ export function MusicPreviewBar() {
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         if (previewState) seekMusicPlayer(previewState.currentTimeSec + 10);
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        togglePlayerMute();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -674,7 +971,7 @@ export function MusicPreviewBar() {
   if (!cur) return null;
   const hasQueue = cur.queue.length > 1;
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
-  const hasNext = hasQueue && cur.queueIndex + 1 < cur.queue.length;
+  const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   return (
     <div className="preview-dock">
       {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
@@ -709,6 +1006,17 @@ export function MusicPreviewBar() {
         </div>
         <div className="preview-controls">
           {hasQueue && (
+            <button
+              type="button"
+              className={`pill ${cur.shuffle ? 'pill-white' : 'pill-glass'} pill-sm`}
+              aria-pressed={cur.shuffle}
+              title={cur.shuffle ? 'Shuffle on' : 'Shuffle off'}
+              onClick={togglePlayerShuffle}
+            >
+              ⇄
+            </button>
+          )}
+          {hasQueue && (
             <button type="button" className="pill pill-glass pill-sm" aria-label="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>
               ‹‹
             </button>
@@ -726,6 +1034,51 @@ export function MusicPreviewBar() {
               ››
             </button>
           )}
+          <button
+            type="button"
+            className={`pill ${cur.repeat !== 'off' ? 'pill-white' : 'pill-glass'} pill-sm`}
+            aria-pressed={cur.repeat !== 'off'}
+            title={`Repeat: ${cur.repeat}`}
+            onClick={cyclePlayerRepeat}
+          >
+            {cur.repeat === 'one' ? '↻1' : '↻'}
+          </button>
+          {cur.isFullTrack && (
+            <select
+              className="player-xfade-select"
+              aria-label="Track transition crossfade"
+              title="Gapless preload or smooth crossfade duration"
+              value={cur.crossfadeSec}
+              onChange={(e) => setPlayerCrossfade(Number(e.target.value) as PlayerPrefs['crossfadeSec'])}
+            >
+              <option value={0}>Gapless</option>
+              <option value={2}>Fade 2s</option>
+              <option value={4}>Fade 4s</option>
+              <option value={6}>Fade 6s</option>
+              <option value={8}>Fade 8s</option>
+            </select>
+          )}
+          <span className="player-volume-wrap">
+            <button
+              type="button"
+              className="queue-icon-btn"
+              aria-label={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+              title={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+              onClick={togglePlayerMute}
+            >
+              {cur.muted || cur.volume === 0 ? '🔇' : cur.volume < 0.5 ? '🔉' : '🔊'}
+            </button>
+            <input
+              type="range"
+              aria-label="Player volume"
+              className="player-volume-range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={cur.muted ? 0 : cur.volume}
+              onChange={(e) => setPlayerVolume(Number(e.target.value))}
+            />
+          </span>
           <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
             Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
           </button>
@@ -1498,8 +1851,16 @@ export function MusicHealthTab() {
                   <small className="muted">{a.artistName} · {a.format.toUpperCase()} · {bytes(a.size)}</small>
                 </div>
                 {admin && (
-                  <button className="pill pill-glass pill-sm" onClick={async () => { try { await api(`/works/${a.id}/search`, { method: 'POST' }); toast(`Searching for an upgrade for ${a.title}…`); } catch (e) { toast((e as Error).message); } }}>
-                    Search upgrade
+                  <button
+                    className="pill pill-glass pill-sm"
+                    onClick={async () => {
+                      try {
+                        const r = await api<{ mode: string; targetName?: string | null }>(`/music/albums/${a.id}/upgrade-lossless`, { method: 'POST' });
+                        toast(r.targetName ? `Upgrading ${a.title} using ${r.targetName}…` : `Searching for a lossless upgrade for ${a.title}…`);
+                      } catch (e) { toast((e as Error).message); }
+                    }}
+                  >
+                    Upgrade to FLAC
                   </button>
                 )}
               </li>
