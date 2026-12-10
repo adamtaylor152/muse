@@ -1,0 +1,241 @@
+# Build, smoke-test, sign, and publish Muse 360 Desktop installers for macOS, Windows, and Linux.
+# - Push tag vX.Y.Z: builds all 5 targets, smoke-tests embedded Postgres 17 + server boot, generates
+#   merged electron-updater manifests (latest-mac.yml, latest.yml, latest-linux*.yml) + SHA256SUMS.txt,
+#   and attaches all installers to the GitHub Release.
+# - Pull requests touching desktop/build files: validates full packaging & smoke tests without publishing.
+# - Manual dispatch: build all or a single OS (mac / win / linux), optionally publishing to a release.
+name: Desktop Build & Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'scripts/build-server.ts'
+      - 'scripts/fetch-bins.ts'
+      - 'scripts/desktop-bins.manifest.json'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform(s) to build
+        type: choice
+        default: all
+        options: [all, mac, win, linux]
+      publish:
+        description: Attach artifacts to a GitHub Release (requires a vX.Y.Z tag ref)
+        type: boolean
+        default: false
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform_group: mac
+            target: darwin-arm64
+            builder_args: --mac --arm64
+            smoke: true
+          - os: macos-15
+            platform_group: mac
+            target: darwin-x64
+            builder_args: --mac --x64
+            smoke: false
+          - os: windows-latest
+            platform_group: win
+            target: win32-x64
+            builder_args: --win --x64
+            smoke: true
+          - os: ubuntu-latest
+            platform_group: linux
+            target: linux-x64
+            builder_args: --linux --x64
+            smoke: true
+          - os: ubuntu-24.04-arm
+            platform_group: linux
+            target: linux-arm64
+            builder_args: --linux --arm64
+            smoke: true
+
+    if: >-
+      github.event_name != 'workflow_dispatch'
+      || inputs.platform == 'all'
+      || inputs.platform == matrix.platform_group
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Linux RPM packaging tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Sync desktop package version
+        shell: bash
+        env:
+          GITHUB_REF_NAME_VAL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const root = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const tag = (process.env.GITHUB_REF_NAME_VAL || '').replace(/^v/i, '');
+            const ver = tag || root.version;
+            const desk = JSON.parse(fs.readFileSync('apps/desktop/package.json', 'utf8'));
+            desk.version = ver;
+            fs.writeFileSync('apps/desktop/package.json', JSON.stringify(desk, null, 2) + '\n');
+            console.log('Desktop build version:', ver);
+          "
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web SPA and self-contained server bundle
+        run: |
+          pnpm build
+          pnpm build:server
+
+      - name: Cache native sidecar binaries
+        uses: actions/cache@v4
+        with:
+          path: .cache/desktop-bins/${{ matrix.target }}
+          key: desktop-bins-v2-${{ matrix.target }}-${{ hashFiles('scripts/desktop-bins.manifest.json') }}
+
+      - name: Fetch and trim sidecar binaries (Node 24, Postgres 17, ffmpeg, fpcalc, 7z)
+        run: node scripts/fetch-bins.ts --target ${{ matrix.target }}
+
+      - name: Install desktop shell dependencies
+        working-directory: apps/desktop
+        run: pnpm install
+
+      - name: Build desktop main/preload and stage resources
+        working-directory: apps/desktop
+        run: pnpm build
+
+      - name: Smoke-test embedded PostgreSQL 17 + Muse 360 server boot and clean shutdown
+        if: ${{ matrix.smoke }}
+        shell: bash
+        env:
+          ELECTRON_ENABLE_LOGGING: '1'
+        run: |
+          SMOKE_DATA=$(mktemp -d)
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            SMOKE_NATIVE=$(cygpath -w "$SMOKE_DATA")
+            export MUSE_DATA_DIR="$SMOKE_NATIVE"
+            export MUSE_CONFIG_DIR="$SMOKE_NATIVE"
+            export MUSE_CACHE_DIR="$SMOKE_NATIVE\\cache"
+            export MUSE_LOG_DIR="$SMOKE_NATIVE\\logs"
+          else
+            export MUSE_DATA_DIR="$SMOKE_DATA"
+            export MUSE_CONFIG_DIR="$SMOKE_DATA"
+            export MUSE_CACHE_DIR="$SMOKE_DATA/cache"
+            export MUSE_LOG_DIR="$SMOKE_DATA/logs"
+          fi
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            xvfb-run --auto-servernum pnpm --dir apps/desktop exec electron dist/main.mjs --smoke-test --no-sandbox
+          else
+            pnpm --dir apps/desktop exec electron dist/main.mjs --smoke-test
+          fi
+          rm -rf "$SMOKE_DATA"
+
+      - name: Package native installers
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          if [ -z "${CSC_LINK:-}" ] && [ -z "${WIN_CSC_LINK:-}" ]; then
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          pnpm exec electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+
+      - name: Upload built installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse360-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+            apps/desktop/release/*.rpm
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: >-
+      always()
+      && needs.build-desktop.result == 'success'
+      && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: muse360-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate merged electron-updater manifests and SHA256SUMS.txt
+        shell: bash
+        run: |
+          VERSION=$(node -e "
+            const fs = require('node:fs');
+            const tag = '${{ github.ref }}'.startsWith('refs/tags/v') ? '${{ github.ref_name }}'.replace(/^v/, '') : '';
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            console.log(tag || pkg.version);
+          ")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=v$VERSION" >> "$GITHUB_ENV"
+          node apps/desktop/scripts/gen-update-manifests.ts release-assets "$VERSION"
+          ls -lh release-assets
+
+      - name: Attach installers and update manifests to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Muse 360 $TAG" \
+              --generate-notes
+          fi

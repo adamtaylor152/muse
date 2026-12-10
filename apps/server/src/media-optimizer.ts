@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import { resolveBin, type ManagedTool } from './bins.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile, type MediaInfo } from './mediainfo.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
@@ -39,8 +40,10 @@ export const DEFAULT_OPTIMIZER_POLICY: OptimizerPolicy = {
 
 export type OptimizerRunner = (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
 
-const defaultRunner: OptimizerRunner = async (bin, args, timeoutMs) =>
-  execFileP(bin, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
+const defaultRunner: OptimizerRunner = async (bin, args, timeoutMs) => {
+  const resolved = bin === 'ffmpeg' || bin === 'ffprobe' ? resolveBin(bin as ManagedTool) : bin;
+  return execFileP(resolved, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
+};
 
 const LEGACY_CONTAINERS = new Set(['.avi', '.wmv', '.ts', '.m2ts', '.flv', '.mov']);
 const LOSSLESS_ONLY_AUDIO = new Set(['TrueHD', 'DTS-HD MA', 'DTS-HD', 'DTS', 'FLAC', 'PCM']);

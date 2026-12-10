@@ -9,6 +9,7 @@ import { Link } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ago, api, bytes, useApi, useLive } from './api.ts';
 import { hue, tmdbImg } from './data.ts';
+import { desktopBridge } from './desktop.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { Icon } from './ui.tsx';
 
@@ -370,9 +371,21 @@ function FolderBrowser({
           {data?.parent && (
             <button type="button" className="pill pill-glass pill-sm" onClick={() => void load(data.parent!)}>↑ Up</button>
           )}
-          <code className="libimp-code">{data?.path ?? (cur || '/')}</code>
+          <code className="libimp-code">{data ? (data.path || 'Drives') : (cur || '/')}</code>
         </div>
         <div className="libimp-browser-actions">
+          {desktopBridge() && (
+            <button
+              type="button"
+              className="pill pill-glass pill-sm"
+              onClick={async () => {
+                const chosen = await desktopBridge()!.pickFolder(data?.path || undefined);
+                if (chosen) { onPick(chosen); onClose(); }
+              }}
+            >
+              Choose folder…
+            </button>
+          )}
           {data?.path && (
             <button type="button" className="pill pill-glass pill-sm" onClick={() => { onPick(data.path); onDetect(data.path); onClose(); }}>
               Detect subfolders

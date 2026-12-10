@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { resolve7zCandidates, resolveBin } from '../src/bins.ts';
+import {
+  cacheDir,
+  configDir,
+  dataDir,
+  isAbsoluteCrossPlatform,
+  isPathInside,
+  isRunningInContainer,
+  logDir,
+  normalizeRootPath,
+  sanitizeFilenameSegment,
+} from '../src/paths.ts';
+
+describe('cross-platform paths', () => {
+  it('resolves OS-standard config, data, cache, and log directories', () => {
+    assert.equal(configDir({}, 'darwin', '/Users/alice'), '/Users/alice/Library/Application Support/Muse 360');
+    assert.equal(cacheDir({}, 'darwin', '/Users/alice'), '/Users/alice/Library/Caches/Muse 360');
+    assert.equal(logDir({}, 'darwin', '/Users/alice'), '/Users/alice/Library/Logs/Muse 360');
+
+    assert.equal(
+      configDir({ APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' }, 'win32', 'C:\\Users\\alice'),
+      'C:\\Users\\alice\\AppData\\Roaming\\Muse360',
+    );
+    assert.equal(
+      dataDir({ LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' }, 'win32', 'C:\\Users\\alice'),
+      'C:\\Users\\alice\\AppData\\Local\\Muse360',
+    );
+    assert.equal(
+      cacheDir({ LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' }, 'win32', 'C:\\Users\\alice'),
+      'C:\\Users\\alice\\AppData\\Local\\Muse360\\cache',
+    );
+
+    assert.equal(configDir({}, 'linux', '/home/alice'), '/home/alice/.config/muse');
+    assert.equal(dataDir({}, 'linux', '/home/alice'), '/home/alice/.local/share/muse');
+    assert.equal(cacheDir({}, 'linux', '/home/alice'), '/home/alice/.cache/muse');
+    assert.equal(
+      configDir({ XDG_CONFIG_HOME: '/srv/xdg' }, 'linux', '/home/alice'),
+      '/srv/xdg/muse',
+    );
+  });
+
+  it('honors explicit Docker / desktop env overrides', () => {
+    assert.equal(configDir({ MUSE_CONFIG_DIR: '/config' }, 'darwin', '/Users/alice'), '/config');
+    assert.equal(cacheDir({ MUSE_CACHE_DIR: '/cache' }, 'win32', 'C:\\Users\\alice'), '/cache');
+    assert.equal(configDir({ MUSE_DATA_DIR: '/opt/muse-data' }, 'linux', '/home/alice'), '/opt/muse-data');
+    assert.equal(isRunningInContainer({ MUSE_DESKTOP: '1' }, 'linux'), false);
+    assert.equal(isRunningInContainer({}, 'darwin'), false);
+    assert.equal(isRunningInContainer({}, 'win32'), false);
+  });
+
+  it('normalizes POSIX, Windows drive, and UNC root paths safely', () => {
+    assert.equal(normalizeRootPath('/media/movies///', 'linux'), '/media/movies');
+    assert.equal(normalizeRootPath('/', 'linux'), '/');
+    assert.equal(normalizeRootPath('c:\\', 'win32'), 'C:\\');
+    assert.equal(normalizeRootPath('D:\\Media\\Movies\\', 'win32'), 'D:\\Media\\Movies');
+    assert.equal(normalizeRootPath('\\\\nas\\media\\', 'win32'), '\\\\nas\\media');
+  });
+
+  it('checks path containment across separators and Windows drive casing', () => {
+    assert.equal(isPathInside('/media/movies', '/media/movies/Dune (2021)', 'linux'), true);
+    assert.equal(isPathInside('/media/movies', '/media/movies2/Dune (2021)', 'linux'), false);
+    assert.equal(isPathInside('D:\\Movies', 'd:\\movies\\Dune (2021)\\Dune.mkv', 'win32'), true);
+    assert.equal(isPathInside('D:\\', 'D:\\Movies', 'win32'), true);
+    assert.equal(isPathInside('D:\\Movies', 'D:\\MoviesExtra\\Film', 'win32'), false);
+  });
+
+  it('recognizes absolute paths on POSIX and Windows', () => {
+    assert.equal(isAbsoluteCrossPlatform('/usr/local/bin/hook.sh'), true);
+    assert.equal(isAbsoluteCrossPlatform('C:\\scripts\\hook.ps1'), true);
+    assert.equal(isAbsoluteCrossPlatform('\\\\server\\share\\hook.cmd'), true);
+    assert.equal(isAbsoluteCrossPlatform('relative/hook.sh'), false);
+    assert.equal(isAbsoluteCrossPlatform(''), false);
+  });
+
+  it('sanitizes filenames for macOS, Linux, and Windows NTFS', () => {
+    assert.equal(sanitizeFilenameSegment('Dune: Part Two? '), 'Dune Part Two');
+    assert.equal(sanitizeFilenameSegment('Trailing dots...'), 'Trailing dots');
+    assert.equal(sanitizeFilenameSegment('CON'), 'CON_');
+    assert.equal(sanitizeFilenameSegment('aux.mkv'), 'aux.mkv_');
+    assert.equal(sanitizeFilenameSegment('NUL'), 'NUL_');
+    assert.equal(sanitizeFilenameSegment('COM1'), 'COM1_');
+    assert.equal(sanitizeFilenameSegment('Normal Title (2024)'), 'Normal Title (2024)');
+  });
+});
+
+describe('cross-platform binary resolver', () => {
+  it('prefers explicit env vars, then bundled MUSE_BIN_DIR, then PATH', () => {
+    assert.equal(
+      resolveBin('ffmpeg', { env: { MUSE_FFMPEG: '/custom/ffmpeg', MUSE_BIN_DIR: '/app/bin' }, platform: 'darwin', exists: () => true }),
+      '/custom/ffmpeg',
+    );
+    assert.equal(
+      resolveBin('ffmpeg', { env: { MUSE_BIN_DIR: '/app/bin' }, platform: 'darwin', exists: (p) => p === '/app/bin/ffmpeg' }),
+      '/app/bin/ffmpeg',
+    );
+    assert.equal(
+      resolveBin('ffprobe', { env: { MUSE_BIN_DIR: 'C:\\App\\bin' }, platform: 'win32', exists: (p) => p.endsWith('ffprobe.exe') }),
+      'C:\\App\\bin\\ffprobe.exe',
+    );
+    assert.equal(
+      resolveBin('fpcalc', { env: {}, platform: 'linux', exists: () => false }),
+      'fpcalc',
+    );
+    assert.equal(
+      resolveBin('bsdtar', { env: {}, platform: 'win32', exists: () => false }),
+      'tar.exe',
+    );
+  });
+
+  it('resolves 7zz/7z and bundled postgres client tools', () => {
+    const sevenZ = resolve7zCandidates({
+      env: { MUSE_BIN_DIR: '/app/bin' },
+      platform: 'darwin',
+      exists: (p) => p === '/app/bin/7zz',
+    });
+    assert.equal(sevenZ[0], '/app/bin/7zz');
+    assert.ok(sevenZ.includes('7z'));
+
+    assert.equal(
+      resolveBin('pg_dump', {
+        env: { MUSE_BIN_DIR: '/app/resources/bin' },
+        platform: 'darwin',
+        exists: (p) => p === '/app/resources/postgres/bin/pg_dump',
+      }),
+      '/app/resources/postgres/bin/pg_dump',
+    );
+    assert.equal(
+      resolveBin('pg_restore', {
+        env: { PG_BIN: 'C:\\Muse\\postgres\\bin' },
+        platform: 'win32',
+        exists: (p) => p === 'C:\\Muse\\postgres\\bin\\pg_restore.exe',
+      }),
+      'C:\\Muse\\postgres\\bin\\pg_restore.exe',
+    );
+  });
+});

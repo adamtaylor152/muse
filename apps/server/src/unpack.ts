@@ -6,6 +6,7 @@ import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, wri
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { crc32, inflateRawSync } from 'node:zlib';
+import { resolve7zCandidates, resolveBin } from './bins.ts';
 
 const execFileP = promisify(execFile);
 
@@ -150,20 +151,25 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
 
 async function tryExternalExtract(archivePath: string, destDir: string): Promise<{ ok: boolean; missingAllTools: boolean }> {
   const ext = extname(archivePath).toLowerCase();
+  const sevenZ = resolve7zCandidates();
+  const unrar = resolveBin('unrar');
+  const bsdtar = resolveBin('bsdtar');
+  const unzip = resolveBin('unzip');
+  const sevenZAttempts: [string, string[]][] = sevenZ.map((bin) => [bin, ['x', '-y', `-o${destDir}`, archivePath]]);
   const attempts: [string, string[]][] = ext === '.rar'
     ? [
-        ['unrar', ['x', '-o+', '-y', archivePath, `${destDir}${sep}`]],
-        ['7z', ['x', '-y', `-o${destDir}`, archivePath]],
-        ['bsdtar', ['-xf', archivePath, '-C', destDir]],
+        [unrar, ['x', '-o+', '-y', archivePath, `${destDir}${sep}`]],
+        ...sevenZAttempts,
+        [bsdtar, ['-xf', archivePath, '-C', destDir]],
       ]
     : ext === '.7z'
       ? [
-          ['7z', ['x', '-y', `-o${destDir}`, archivePath]],
-          ['bsdtar', ['-xf', archivePath, '-C', destDir]],
+          ...sevenZAttempts,
+          [bsdtar, ['-xf', archivePath, '-C', destDir]],
         ]
       : [
-          ['unzip', ['-o', '-q', archivePath, '-d', destDir]],
-          ['7z', ['x', '-y', `-o${destDir}`, archivePath]],
+          [unzip, ['-o', '-q', archivePath, '-d', destDir]],
+          ...sevenZAttempts,
         ];
 
   let missingCount = 0;

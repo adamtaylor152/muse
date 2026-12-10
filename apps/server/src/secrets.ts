@@ -2,13 +2,13 @@
 // The key lives outside the database: MUSE_SECRET_KEY, or a key file MUSE makes on first use.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { configDir } from './paths.ts';
 
 const PREFIX = 'v1:';
 let key: Buffer | undefined;
 
-export const keyFile = () => join(process.env.MUSE_CONFIG_DIR ?? join(homedir(), '.config', 'muse'), 'secret.key');
+export const keyFile = () => join(configDir(), 'secret.key');
 
 function secretKey() {
   if (key) return key;
@@ -19,7 +19,9 @@ function secretKey() {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, randomBytes(32).toString('base64'), { mode: 0o600, flag: 'wx' });
   }
-  chmodSync(file, 0o600);
+  if (process.platform !== 'win32') {
+    try { chmodSync(file, 0o600); } catch { /* ignore on non-POSIX filesystems */ }
+  }
   return (key = createHash('sha256').update(readFileSync(file, 'utf8').trim()).digest());
 }
 

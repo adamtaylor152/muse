@@ -1,12 +1,14 @@
 import { readdir, readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { resolveServerAsset } from './paths.ts';
 
-const MIGRATIONS = fileURLToPath(new URL('../migrations/', import.meta.url));
+const defaultMigrationsDir = () => resolveServerAsset('migrations');
 const LOCK_ID = 7_306_001; // any constant; serialises concurrent migrators
 
 /** Applies pending migrations/*.sql in name order, each in its own transaction. */
-export async function migrate(client: pg.ClientBase, dir = MIGRATIONS): Promise<string[]> {
+export async function migrate(client: pg.ClientBase, dir = defaultMigrationsDir()): Promise<string[]> {
   await client.query('select pg_advisory_lock($1)', [LOCK_ID]);
   try {
     await client.query(
@@ -17,7 +19,7 @@ export async function migrate(client: pg.ClientBase, dir = MIGRATIONS): Promise<
     const applied: string[] = [];
     for (const file of files) {
       if (done.has(file)) continue;
-      const sql = await readFile(dir + file, 'utf8');
+      const sql = await readFile(join(dir, file), 'utf8');
       await client.query('begin');
       try {
         await client.query(sql);
@@ -35,7 +37,7 @@ export async function migrate(client: pg.ClientBase, dir = MIGRATIONS): Promise<
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
   try {

@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { healthHook, logActivity } from './jobs.ts';
+import { isAbsoluteCrossPlatform } from './paths.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 
@@ -81,9 +82,9 @@ const defaultScriptRunner: ScriptRunner = (scriptPath, args, env, timeoutMs) =>
     );
     const termTimer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
+      try { child.kill(process.platform === 'win32' ? undefined : 'SIGTERM'); } catch { /* already exited */ }
       killTimer = setTimeout(() => {
-        child.kill('SIGKILL');
+        try { child.kill(process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* already exited */ }
         if (!settled) {
           settled = true;
           reject(Object.assign(new Error(`Hook script timed out after ${timeoutMs}ms (SIGKILL)`), { name: 'TimeoutError', killed: true }));
@@ -172,9 +173,10 @@ export async function executeHook(
       if (!res.ok) status = 'error';
     } else {
       const scriptPath = (hook.config.scriptPath ?? '').trim();
-      if (!scriptPath || !scriptPath.startsWith('/')) throw new Error('Script path must be an absolute path');
+      if (!scriptPath || !isAbsoluteCrossPlatform(scriptPath)) throw new Error('Script path must be an absolute path');
       if (runScript === defaultScriptRunner) {
-        await access(scriptPath, constants.X_OK).catch(() => { throw new Error(`Script is not executable or not found: ${scriptPath}`); });
+        const mode = process.platform === 'win32' ? constants.F_OK : constants.X_OK;
+        await access(scriptPath, mode).catch(() => { throw new Error(`Script is not executable or not found: ${scriptPath}`); });
       }
       const env: Record<string, string> = {
         MUSE_EVENT: payload.event,
@@ -351,7 +353,7 @@ export function hookRoutes(
     if (b.kind === 'webhook' && (!b.config.url || !isAllowedWebhookUrl(b.config.url))) {
       return reply.code(400).send({ error: 'Webhook hook requires a valid http(s) URL' });
     }
-    if (b.kind === 'script' && (!b.config.scriptPath || !b.config.scriptPath.startsWith('/'))) {
+    if (b.kind === 'script' && (!b.config.scriptPath || !isAbsoluteCrossPlatform(b.config.scriptPath))) {
       return reply.code(400).send({ error: 'Script hook requires an absolute script path' });
     }
     const { rows: [created] } = await db.query(
@@ -374,7 +376,7 @@ export function hookRoutes(
     if (kind === 'webhook' && (!config?.url || !isAllowedWebhookUrl(config.url))) {
       return reply.code(400).send({ error: 'Webhook hook requires a valid http(s) URL' });
     }
-    if (kind === 'script' && (!config?.scriptPath || !config.scriptPath.startsWith('/'))) {
+    if (kind === 'script' && (!config?.scriptPath || !isAbsoluteCrossPlatform(config.scriptPath))) {
       return reply.code(400).send({ error: 'Script hook requires an absolute script path' });
     }
     const { rows: [updated] } = await db.query(

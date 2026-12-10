@@ -17,6 +17,7 @@ import { JellyfinServer, PlexServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import { resolveBin } from './bins.ts';
 import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { addAlbum, AUDIO_MIME, CAA_RELEASE_COVER, COVER, envFingerprinter, listenBrainz, mapMusicFiles, musicBrainz, pickPrimaryRelease, streamableAudioSql, syncAlbumTracks } from './music.ts';
 import { annotateMusicCards, type MusicCard } from './music-discover.ts';
@@ -184,7 +185,7 @@ async function writeAudioTags(filePath: string, meta: Record<string, string | nu
   const tmp = `${filePath}.muse-tag-${randomUUID()}${extname(filePath)}`;
   args.push(tmp);
   try {
-    await execFileP('ffmpeg', args, { timeout: 15_000 });
+    await execFileP(resolveBin('ffmpeg'), args, { timeout: 15_000 });
     await rename(tmp, filePath);
     return true;
   } catch {

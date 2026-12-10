@@ -1,0 +1,113 @@
+appId: tv.muse360.desktop
+productName: Muse 360
+copyright: Copyright © 2026 Muse 360
+directories:
+  buildResources: build
+  output: release
+
+files:
+  - dist/**/*
+  - package.json
+
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - '**/*'
+  - from: resources/postgres
+    to: postgres
+    filter:
+      - '**/*'
+  - from: resources/server
+    to: server
+    filter:
+      - '**/*'
+  - from: resources/web
+    to: web
+    filter:
+      - '**/*'
+  - from: resources/THIRD_PARTY_NOTICES.txt
+    to: THIRD_PARTY_NOTICES.txt
+
+publish:
+  provider: github
+  owner: adamtaylor152
+  repo: muse
+  releaseType: release
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.entertainment
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSLocalNetworkUsageDescription: Muse 360 accesses your local network to connect with Plex, Jellyfin, Emby, download clients, and serve the Mobile PWA to devices on your Wi-Fi.
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: Muse360-${version}-mac-${arch}.${ext}
+
+afterSign: build/notarize.mjs
+
+dmg:
+  title: Muse 360 ${version}
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+  artifactName: Muse360-${version}-win-${arch}.${ext}
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Muse 360
+  uninstallDisplayName: Muse 360
+
+linux:
+  icon: build/icon.png
+  category: AudioVideo
+  maintainer: Muse 360 <hello@muse360.tv>
+  synopsis: Movies, TV, and Music. One living-room home.
+  description: Self-hosted media library management, quality automation, household requests, watch analytics, Smart Collections, and lossless music in a single PostgreSQL 17 desktop app.
+  desktop:
+    Name: Muse 360
+    Comment: Movies, TV, and Music. One living-room home.
+    StartupWMClass: muse-360
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64
+    - target: rpm
+      arch:
+        - x64
+        - arm64
+  artifactName: Muse360-${version}-linux-${arch}.${ext}
