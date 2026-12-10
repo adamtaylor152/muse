@@ -7,6 +7,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
+import { resetIndexerHealth } from './indexer-health.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
@@ -91,6 +92,12 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
         : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category), options = options || $6 where id = $1`,
       [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null, req.body.options ?? {}],
     );
+    if (table === 'indexer' && next.name !== cur.name) {
+      await db.query(
+        `update grab set release = jsonb_set(release, '{indexer}', to_jsonb($2::text)) where release->>'indexer' = $1`,
+        [cur.name, next.name],
+      );
+    }
     return { ok: true };
   });
 
@@ -110,7 +117,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   integrationRoutes(app, db, 'download_client', f);
 
   attentionActions['indexer-retry'] = async (d, p) => {
-    await d.query(`update indexer set disabled_until = null where id = $1`, [p.id]);
+    await resetIndexerHealth(d, String(p.id));
     return 'MUSE will use it on the next search.';
   };
 

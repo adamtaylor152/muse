@@ -492,6 +492,8 @@ export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolea
        and exists (select 1 from music_list_subscription_item i where i.kind = case when e.namespace = 'release_group' then 'album' when e.namespace = 'recording' then 'track' else 'artist' end and lower(i.mbid) = lower(e.value) and i.acted in ('added', 'requested'))
      on conflict do nothing`, [id]);
   await logActivity(db, { kind: 'removed', workId: id, message: `Removed ${r.rows[0]!.title} from the library`, undo: { action: 'readd', workId: id } });
+  const { dispatchAutomationHooks } = await import('./hooks.ts');
+  void dispatchAutomationHooks(db, { event: 'delete', workId: id, title: r.rows[0]!.title, message: `Removed ${r.rows[0]!.title} from the library` }).catch(() => undefined);
   return true;
 }
 

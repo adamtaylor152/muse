@@ -10,7 +10,7 @@ import { OnboardingGuide } from './plex-panel.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
-import { ExternalAppsBridgePanel, HouseholdVotingPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
+import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, IndexerHealthPanel, MediaOptimizerPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 
 const GROUPS = [
@@ -865,6 +865,10 @@ function Indexers() {
     { name: 'minimumSeeders', label: 'Minimum seeders', type: 'number', zero: 'Any', hint: 'Torrents with fewer are skipped.' },
     { name: 'seedRatioLimit', label: 'Seed ratio goal', type: 'number', zero: 'Keep seeding', hint: 'Remove imported torrents from the client once upload ratio reaches this (e.g. 2).' },
     { name: 'seedTimeMinutes', label: 'Seed time goal', type: 'number', unit: 'minutes', zero: 'Keep seeding', hint: 'Remove imported torrents once seeded this many minutes (e.g. 10080 for 7 days).' },
+    { name: 'minSeedRatio', label: 'Hit-and-Run min ratio', type: 'number', zero: 'Off', hint: 'Protect active torrents from auto-removal or retention until upload ratio reaches this floor.' },
+    { name: 'minSeedTimeMinutes', label: 'Hit-and-Run min seed time', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Protect active torrents from removal/retention until seeded at least this many minutes.' },
+    { name: 'dailyApiLimit', label: 'Daily API search budget', type: 'number', zero: 'Unlimited', hint: 'Pause automatic searches on this indexer after this many UTC daily requests.' },
+    { name: 'dailyGrabLimit', label: 'Daily grab limit', type: 'number', zero: 'Unlimited', hint: 'Maximum downloads grabbed per UTC day from this indexer.' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
   ];
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
@@ -911,6 +915,7 @@ function Indexers() {
         </div>
       )}
     </Panel>
+    <IndexerHealthPanel />
     <ReleasePushPanel />
     <ExternalAppsBridgePanel />
     <ConfigPanel section="indexing" />
@@ -1032,6 +1037,7 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
     lede: 'What happens when a download finishes, fails or stalls.',
     fields: [
       { group: 'Completed & failed downloads', name: 'completedHandling', label: 'Import finished downloads automatically', type: 'checkbox', hint: 'Off: they wait for you under Downloads.' },
+      { name: 'autoUnpack', label: 'Automatically unpack .zip, .rar, and .7z scene archives on import', type: 'checkbox', hint: 'Extracts safely into a temporary staging folder and cleans up after import.' },
       { name: 'redownloadFailed', label: 'When a download fails, look for another release', type: 'checkbox' },
       { name: 'removeFailed', label: 'Remove failed downloads from the client', type: 'checkbox', hint: 'Their data goes too.' },
       { name: 'stallMinutes', label: 'Give up on a stalled download after', type: 'number', unit: 'minutes', zero: 'Never' },
@@ -1123,15 +1129,17 @@ function Files() {
   return (
     <>
       <NamingStudio />
+      <MediaOptimizerPanel />
       <SubtitlesPanel />
       <ConfigPanel section="media" />
       <MusicPostProcessPanel />
+      <AutomationHooksPanel />
     </>
   );
 }
 
 const SUB_LANGS: [string, string][] = [['en', 'English'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['ja', 'Japanese'], ['pt', 'Portuguese'], ['it', 'Italian'], ['ko', 'Korean']];
-type SubPolicyRes = { enabled: boolean; languages: string[]; fix4kBurnIn: boolean; hearingImpaired: boolean; configured: boolean };
+type SubPolicyRes = { enabled: boolean; languages: string[]; fix4kBurnIn: boolean; hearingImpaired: boolean; autoClean?: boolean; configured: boolean; source?: 'aggregator' | 'direct' | 'none'; providers?: { name: string; available: boolean }[] };
 
 function SubtitlesPanel() {
   const { data, reload } = useApi<SubPolicyRes>('/settings/subtitles');
@@ -1170,8 +1178,8 @@ function SubtitlesPanel() {
   return (
     <Panel
       title="Automatic subtitles"
-      lede="Fetch clean SRT sidecar subtitles via OpenSubtitles after imports and on a 6-hour schedule so Plex and Jellyfin direct play instead of burning in image subtitles."
-      badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.configured ? (data.enabled ? 'Active' : 'Off') : 'Key needed'}</StatusPill>}
+      lede="Fetch clean SRT sidecar subtitles through the Muse Aggregator (multi-provider, zero local keys required) or your own OpenSubtitles key after imports and on a 6-hour schedule."
+      badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.source === 'aggregator' ? (data.enabled ? 'Aggregator · Active' : 'Aggregator · Ready') : data.configured ? (data.enabled ? 'Active' : 'Off') : 'Key needed'}</StatusPill>}
       actions={
         <button type="button" className="pill pill-glass" disabled={syncing || !data.configured} onClick={() => void runNow()}>
           {syncing ? 'Scanning library…' : 'Scan for missing subtitles now'}
@@ -1211,6 +1219,13 @@ function SubtitlesPanel() {
             <small className="muted">Prevents image subtitles from forcing expensive 4K HDR video transcodes.</small>
           </span>
           <input type="checkbox" checked={data.fix4kBurnIn} disabled={busy} onChange={(e) => void save({ fix4kBurnIn: e.target.checked })} />
+        </label>
+        <label className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Automatically strip HI cues &amp; ad watermarks on download</span>
+            <small className="muted">Cleans bracketed sound tags like [music playing] and uploader ads from downloaded SRTs.</small>
+          </span>
+          <input type="checkbox" checked={Boolean(data.autoClean)} disabled={busy} onChange={(e) => void save({ autoClean: e.target.checked })} />
         </label>
         <label className="setting-row is-switch switch">
           <span className="setting-row-main">
