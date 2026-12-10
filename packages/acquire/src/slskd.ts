@@ -62,12 +62,66 @@ type RawTransferUser = {
   directories?: RawTransferDir[];
 };
 
-const baseName = (p: string) => p.replace(/^.*[/\\]/, '');
+const normPath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+const baseName = (p: string) => normPath(p).replace(/^.*\//, '');
 const dirName = (p: string) => {
-  const norm = p.replace(/\\/g, '/');
+  const norm = normPath(p);
   const idx = norm.lastIndexOf('/');
-  return idx > 0 ? norm.slice(0, idx) : '';
+  return idx > 0 ? norm.slice(0, idx) : idx === 0 ? '/' : '';
 };
+
+const normText = (s: string) => s.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const GENERIC_DIR = /^(music|audio|flac|mp3|lossless|albums?|tracks?|songs?|downloads?|shared|complete|media|library|soulseek|slsk|users?|home|mnt|data|share|public|@@[^/]+|[a-z]:)$/i;
+const DISC_DIR = /^(cd|disc|disk)\s*\d+$/i;
+
+/**
+ * Extracts meaningful artist/album path segments from a peer's directory path without injecting unverified metadata.
+ * Preserves parent and grandparent segments (skipping disc subfolders and generic root folders) plus any earlier
+ * path segment that explicitly matches `hintArtist`.
+ */
+function peerPathSegments(dir: string, hintArtist?: string): string[] {
+  const raw = normPath(dir).split('/').filter(Boolean);
+  const picked: string[] = [];
+  for (let i = raw.length - 1; i >= 0 && picked.length < 2; i--) {
+    const seg = raw[i]!;
+    if (DISC_DIR.test(seg)) continue;
+    if (GENERIC_DIR.test(seg)) {
+      if (picked.length > 0) break;
+      continue;
+    }
+    picked.unshift(seg);
+  }
+  const normHint = hintArtist ? normText(hintArtist) : '';
+  if (normHint && !picked.some((s) => normText(s).includes(normHint))) {
+    const verified = raw.find((s) => !GENERIC_DIR.test(s) && !DISC_DIR.test(s) && normText(s).includes(normHint));
+    if (verified) picked.unshift(verified);
+  }
+  const deduped: string[] = [];
+  for (const seg of picked) {
+    const ns = normText(seg);
+    if (!ns) continue;
+    if (deduped.some((prev) => normText(prev).includes(ns))) continue;
+    while (deduped.length && ns.includes(normText(deduped[deduped.length - 1]!))) deduped.pop();
+    deduped.push(seg);
+  }
+  return deduped;
+}
+
+function peerAlbumLabel(dir: string, fallbackFile: string, hintArtist?: string): string {
+  const segs = peerPathSegments(dir, hintArtist);
+  if (segs.length) return segs.join(' - ');
+  return baseName(dir) || baseName(fallbackFile).replace(AUDIO_EXT, '');
+}
+
+function peerTrackLabel(filename: string, hintArtist?: string): string {
+  const fileStem = baseName(filename).replace(AUDIO_EXT, '');
+  const stemNorm = normText(fileStem);
+  const segs = peerPathSegments(dirName(filename), hintArtist).filter((s) => {
+    const ns = normText(s);
+    return Boolean(ns) && !stemNorm.includes(ns);
+  });
+  return segs.length ? `${segs.join(' - ')} - ${fileStem}` : fileStem;
+}
 
 function formatTag(files: RawSlskdFile[]): string {
   const f = files[0];
@@ -109,10 +163,29 @@ function slskdHeaders(apiKey?: string): Record<string, string> {
   return h;
 }
 
+async function readTextBounded(res: Response, signal?: AbortSignal | null): Promise<string> {
+  if (!signal) return res.text();
+  if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    res.text().then(
+      (text) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(text);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function slskdJson<T>(fetchFn: FetchFn, url: string, init: RequestInit): Promise<T> {
   const res = await send(fetchFn, url, init);
   expectOk(res, 'slskd');
-  const text = await res.text();
+  const text = await readTextBounded(res, init.signal);
   return (text ? JSON.parse(text) : {}) as T;
 }
 
@@ -178,23 +251,47 @@ export class SlskdIndexer {
     if (!search.id) return [];
 
     let responses: RawSlskdResponse[] = search.responses ?? [];
-    const deadline = Date.now() + this.#waitMs;
-    while (!search.isComplete && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, Math.min(400, Math.max(50, deadline - Date.now()))));
-      const cur = await slskdJson<RawSlskdSearch>(
-        this.#fetch,
-        `${this.#base}/api/v0/searches/${encodeURIComponent(search.id)}?includeResponses=true`,
-        { headers },
-      ).catch(() => null);
-      if (!cur) break;
-      responses = cur.responses ?? responses;
-      if (cur.isComplete || (responses.length >= 15 && Date.now() - started > 1200)) break;
+    try {
+      const deadline = Date.now() + this.#waitMs;
+      let polls = 0;
+      while (!search.isComplete) {
+        const remBeforeSleep = deadline - Date.now();
+        if (remBeforeSleep <= 0 || (remBeforeSleep < 15 && polls > 0)) break;
+        const sleepMs = Math.min(400, Math.floor(remBeforeSleep / 2));
+        if (sleepMs > 0) await new Promise((r) => setTimeout(r, sleepMs));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const pollSignal = AbortSignal.timeout(remaining);
+        let cur: RawSlskdSearch;
+        try {
+          cur = await slskdJson<RawSlskdSearch>(
+            this.#fetch,
+            `${this.#base}/api/v0/searches/${encodeURIComponent(search.id)}?includeResponses=true`,
+            { headers, signal: pollSignal },
+          );
+        } catch (err) {
+          if (pollSignal.aborted) break; // configured search window expired normally; preserve partial results
+          throw err;
+        }
+        polls++;
+        responses = cur.responses ?? responses;
+        if (cur.isComplete || (responses.length >= 15 && Date.now() - started > 1200)) break;
+      }
+      this.lastLatencyMs = Date.now() - started;
+    } finally {
+      void send(this.#fetch, `${this.#base}/api/v0/searches/${encodeURIComponent(search.id)}`, { method: 'DELETE', headers }).catch(() => undefined);
     }
-    this.lastLatencyMs = Date.now() - started;
-    void send(this.#fetch, `${this.#base}/api/v0/searches/${encodeURIComponent(search.id)}`, { method: 'DELETE', headers }).catch(() => undefined);
 
     const releases: IndexerRelease[] = [];
     const isAlbumSearch = Boolean(q.album);
+    const normArtist = q.artist ? normText(q.artist) : '';
+    const normTerm = normText(term);
+    const requestedTrack = normArtist && normTerm.startsWith(`${normArtist} `)
+      ? normTerm.slice(normArtist.length).trim()
+      : normArtist && normTerm.endsWith(` ${normArtist}`)
+        ? normTerm.slice(0, -normArtist.length).trim()
+        : normTerm;
+    const requestedTokens = requestedTrack.split(' ').filter(Boolean);
 
     for (const peer of responses) {
       const audio = (peer.files ?? []).filter((f) => AUDIO_EXT.test(f.filename) && f.size > 0);
@@ -202,17 +299,17 @@ export class SlskdIndexer {
       if (isAlbumSearch) {
         const byDir = new Map<string, RawSlskdFile[]>();
         for (const f of audio) {
-          const d = dirName(f.filename) || 'root';
+          const d = dirName(f.filename);
           const list = byDir.get(d) ?? [];
           list.push(f);
           byDir.set(d, list);
         }
         for (const [dir, files] of byDir) {
-          const folderLabel = baseName(dir) || term;
+          const folderLabel = peerAlbumLabel(dir, files[0]!.filename, q.artist);
           const fmt = formatTag(files);
           const totalBytes = files.reduce((s, f) => s + f.size, 0);
           releases.push({
-            guid: `slskd:${peer.username}:${dir}`,
+            guid: `slskd:${peer.username}:${dir || normPath(files[0]!.filename)}`,
             title: `${folderLabel} [${fmt}] (${files.length} tracks · @${peer.username})`,
             downloadUrl: encodeSlskdUrl(peer.username, files.map((f) => ({ filename: f.filename, size: f.size }))),
             sizeBytes: totalBytes,
@@ -225,15 +322,28 @@ export class SlskdIndexer {
           });
         }
       } else {
-        for (const f of audio.slice(0, 3)) {
+        const candidates = audio.map((f) => {
           const fileStem = baseName(f.filename).replace(AUDIO_EXT, '');
+          const label = peerTrackLabel(f.filename, q.artist);
+          const stemNorm = normText(fileStem);
+          const labelNorm = normText(label);
+          const artistOk = !normArtist || labelNorm.includes(normArtist);
+          const exactStem = Boolean(requestedTrack) && stemNorm === requestedTrack;
+          const stemMatch = Boolean(requestedTrack) && stemNorm.includes(requestedTrack);
+          const labelMatch = Boolean(requestedTrack) && (
+            labelNorm.includes(requestedTrack)
+            || (!normArtist && requestedTokens.length > 0 && requestedTokens.every((t) => labelNorm.includes(t)))
+          );
+          const rank = artistOk ? (exactStem ? 3 : stemMatch ? 2 : labelMatch ? 1 : 0) : 0;
+          return { f, label, rank };
+        });
+        const matched = candidates.filter((c) => c.rank > 0).sort((a, b) => b.rank - a.rank);
+        const unmatched = candidates.filter((c) => c.rank === 0);
+        const selected = [...matched, ...unmatched.slice(0, Math.max(0, 3 - matched.length))];
+        for (const { f, label } of selected) {
           const fmt = formatTag([f]);
-          const parent = baseName(dirName(f.filename));
-          const label = parent && !fileStem.toLowerCase().includes((q.artist ?? '').toLowerCase())
-            ? `${parent} - ${fileStem}`
-            : fileStem;
           releases.push({
-            guid: `slskd:${peer.username}:${f.filename}`,
+            guid: `slskd:${peer.username}:${normPath(f.filename)}`,
             title: `${label} [${fmt}] (@${peer.username})`,
             downloadUrl: encodeSlskdUrl(peer.username, [{ filename: f.filename, size: f.size }]),
             sizeBytes: f.size,
@@ -254,8 +364,8 @@ export class SlskdIndexer {
 
 function mapSlskdState(raw = ''): QueueState {
   const s = raw.toLowerCase();
-  if (s.includes('succeeded') || s.includes('completed')) return 'completed';
   if (s.includes('errored') || s.includes('rejected') || s.includes('cancelled') || s.includes('aborted') || s.includes('timedout')) return 'failed';
+  if (s.includes('succeeded') || s.includes('completed')) return 'completed';
   if (s.includes('inprogress') || s.includes('initializing')) return 'downloading';
   if (s.includes('queued')) return 'queued';
   return 'queued';
@@ -285,6 +395,7 @@ export class SlskdClient implements DownloadClient {
   }
 
   async add(req: AddRequest): Promise<{ id: string }> {
+    if (req.paused) throw new Error('slskd does not support adding downloads paused');
     const parsed = req.url ? decodeSlskdUrl(req.url) : null;
     if (!parsed) throw new Error('Expected a Soulseek (slskd://) release link');
     const res = await send(this.#fetch, `${this.#base}/api/v0/transfers/downloads/${encodeURIComponent(parsed.username)}`, {
@@ -293,7 +404,8 @@ export class SlskdClient implements DownloadClient {
       body: JSON.stringify(parsed.files),
     });
     expectOk(res, 'slskd');
-    const key = parsed.files.length === 1 ? parsed.files[0]!.filename : dirName(parsed.files[0]!.filename) || parsed.files[0]!.filename;
+    const first = normPath(parsed.files[0]!.filename);
+    const key = parsed.files.length === 1 ? first : dirName(first) || first;
     return { id: `${parsed.username}::${key}` };
   }
 
@@ -304,25 +416,44 @@ export class SlskdClient implements DownloadClient {
       for (const dir of u.directories ?? []) {
         const files = dir.files ?? [];
         if (!files.length) continue;
-        const sizeBytes = files.reduce((s, f) => s + (f.size || 0), 0);
-        const downloadedBytes = files.reduce((s, f) => s + (f.bytesTransferred || 0), 0);
-        const states = files.map((f) => mapSlskdState(f.state));
-        const state: QueueState = states.every((x) => x === 'completed') ? 'completed'
-          : states.some((x) => x === 'failed') ? 'failed'
-          : states.some((x) => x === 'downloading') ? 'downloading'
-          : 'queued';
-        const key = files.length === 1 ? files[0]!.filename : dir.directory;
-        const name = files.length === 1 ? baseName(files[0]!.filename) : baseName(dir.directory);
-        items.push({
-          id: `${u.username}::${key}`,
-          name: name || key,
-          sizeBytes,
-          downloadedBytes,
-          progress: sizeBytes > 0 ? clamp01(downloadedBytes / sizeBytes) : state === 'completed' ? 1 : 0,
-          state,
-          savePath: dir.directory,
-          errorMessage: files.find((f) => f.exception)?.exception ?? undefined,
-        });
+        const normDir = normPath(dir.directory);
+        if (files.length > 1 && normDir) {
+          const sizeBytes = files.reduce((s, f) => s + (f.size || 0), 0);
+          const downloadedBytes = files.reduce((s, f) => s + (f.bytesTransferred || 0), 0);
+          const states = files.map((f) => mapSlskdState(f.state));
+          const state: QueueState = states.every((x) => x === 'completed') ? 'completed'
+            : states.some((x) => x === 'failed') ? 'failed'
+            : states.some((x) => x === 'downloading') ? 'downloading'
+            : 'queued';
+          const name = baseName(normDir) || normDir;
+          items.push({
+            id: `${u.username}::${normDir}`,
+            name,
+            sizeBytes,
+            downloadedBytes,
+            progress: sizeBytes > 0 ? clamp01(downloadedBytes / sizeBytes) : state === 'completed' ? 1 : 0,
+            state,
+            savePath: dirName(normDir) || '.',
+            errorMessage: files.find((f) => f.exception)?.exception ?? undefined,
+          });
+        }
+        for (const f of files) {
+          const filePath = normPath(f.filename);
+          const fileDir = dirName(filePath) || normDir;
+          const sizeBytes = f.size || 0;
+          const downloadedBytes = f.bytesTransferred || 0;
+          const state = mapSlskdState(f.state);
+          items.push({
+            id: `${u.username}::${filePath}`,
+            name: baseName(filePath) || filePath,
+            sizeBytes,
+            downloadedBytes,
+            progress: sizeBytes > 0 ? clamp01(downloadedBytes / sizeBytes) : state === 'completed' ? 1 : 0,
+            state,
+            savePath: fileDir || '.',
+            errorMessage: f.exception ?? undefined,
+          });
+        }
       }
     }
     return items;
@@ -332,21 +463,28 @@ export class SlskdClient implements DownloadClient {
     const sep = id.indexOf('::');
     if (sep < 0) return;
     const username = id.slice(0, sep);
-    const target = id.slice(sep + 2);
-    const user = await slskdJson<RawTransferUser>(
+    const target = normPath(id.slice(sep + 2));
+    const lookupRes = await send(
       this.#fetch,
       `${this.#base}/api/v0/transfers/downloads/${encodeURIComponent(username)}`,
       { headers: slskdHeaders(this.#apiKey) },
-    ).catch(() => null);
+    );
+    if (lookupRes.status === 404) return;
+    expectOk(lookupRes, 'slskd');
+    const lookupText = await lookupRes.text();
+    const user = (lookupText ? JSON.parse(lookupText) : null) as RawTransferUser | null;
     if (!user) return;
     for (const dir of user.directories ?? []) {
+      const normDir = normPath(dir.directory);
       for (const f of dir.files ?? []) {
-        if (f.id && (f.filename === target || dir.directory === target)) {
-          await send(
+        if (f.id && (normPath(f.filename) === target || normDir === target)) {
+          const delRes = await send(
             this.#fetch,
             `${this.#base}/api/v0/transfers/downloads/${encodeURIComponent(username)}/${encodeURIComponent(f.id)}?remove=true`,
             { method: 'DELETE', headers: slskdHeaders(this.#apiKey) },
-          ).catch(() => undefined);
+          );
+          if (delRes.status === 404) continue;
+          expectOk(delRes, 'slskd');
         }
       }
     }

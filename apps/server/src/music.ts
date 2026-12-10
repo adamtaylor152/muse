@@ -326,33 +326,94 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string)
   );
   if (!a) return 0;
   // MusicBrainz answers a merged MBID with the surviving one: re-point (or merge) and sync that artist instead.
-  const current = await mb.artist(a.mbid).catch(() => undefined);
+  const current = await mb.artist(a.mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] }).catch(() => undefined);
   if (current && current.mbid !== a.mbid) {
     const into = await followRedirect(db, 'artist', a.mbid, current.mbid);
     return into ? syncAlbums(db, mb, into) : 0;
   }
+  let artistTitle = a.title;
+  let artistGenres = a.genres;
+  if (current) {
+    artistTitle = current.name || a.title;
+    const genres = cleanGenres(current.genres);
+    if (genres.length) artistGenres = genres;
+    const links = extractMusicLinks(current.relations, 'artist', current.mbid);
+    const year = current.begin ? Number(current.begin.slice(0, 4)) || null : null;
+    await db.query(
+      `update work set title = $2, year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
+      [
+        artistId,
+        artistTitle,
+        year,
+        {
+          sortName: current.sortName,
+          disambiguation: current.disambiguation,
+          country: current.country,
+          area: current.area ?? null,
+          artistType: current.type,
+          begin: current.begin,
+          end: current.end,
+          ...(genres.length ? { genres } : {}),
+          ...(current.rating?.value != null ? { rating: Number((current.rating.value * 2).toFixed(1)) } : {}),
+          links,
+        },
+      ],
+    );
+  }
   const today = new Date().toISOString().slice(0, 10);
   const allGroups = await mb.releaseGroups(a.mbid, { types: ['album', 'ep'] });
   const studio = allGroups.filter((rg) => !rg.secondaryTypes.some((t) => ['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack'].includes(t)));
-  const latestDate = studio.map((rg) => rg.firstReleaseDate ?? '').filter(Boolean).sort().at(-1) ?? null;
+  const latestMbid = [...studio].sort((x, y) => {
+    const dx = x.firstReleaseDate ?? '';
+    const dy = y.firstReleaseDate ?? '';
+    if (dx !== dy) {
+      if (!dx) return 1;
+      if (!dy) return -1;
+      return dy > dx ? 1 : -1;
+    }
+    const yx = x.firstReleaseDate ? Number(x.firstReleaseDate.slice(0, 4)) || null : null;
+    const yy = y.firstReleaseDate ? Number(y.firstReleaseDate.slice(0, 4)) || null : null;
+    if (yx !== yy) {
+      if (yx === null) return 1;
+      if (yy === null) return -1;
+      return yy - yx;
+    }
+    const tx = x.title.toLowerCase();
+    const ty = y.title.toLowerCase();
+    if (tx !== ty) return tx < ty ? -1 : 1;
+    const mx = x.mbid.toLowerCase();
+    const my = y.mbid.toLowerCase();
+    return mx < my ? -1 : mx > my ? 1 : 0;
+  })[0]?.mbid ?? null;
+  const haveFiles = a.monitor === 'missing' && studio.length
+    ? new Set((await db.query<{ mbid: string }>(
+        `select lower(e.value) as mbid
+         from external_id e join work w on w.id = e.work_id
+         where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+           and lower(e.value) = any ($1::text[])
+           and exists (select 1 from file f where f.work_id = w.id)`,
+        [studio.map((rg) => rg.mbid.toLowerCase())],
+      )).rows.map((r) => r.mbid))
+    : null;
   let n = 0;
   const seen = new Set<string>(allGroups.map((rg) => rg.mbid));
   for (const rg of studio) {
     const year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
     const monitored = a.monitor === 'none' ? false
       : a.monitor === 'future' ? !rg.firstReleaseDate || rg.firstReleaseDate > today
-      : a.monitor === 'latest' ? Boolean(latestDate && rg.firstReleaseDate === latestDate)
+      : a.monitor === 'latest' ? rg.mbid === latestMbid
+      : a.monitor === 'missing' ? !haveFiles?.has(rg.mbid.toLowerCase())
       : true;
     const { id, created } = await upsertWork(db, { kind: 'album', title: rg.title, year, aliases: [{ provider: 'musicbrainz', namespace: 'release_group', value: rg.mbid }], monitored });
     await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [
       id,
       {
         parentWorkId: artistId,
-        artistName: a.title,
+        artistName: artistTitle,
         poster_path: COVER(rg.mbid),
         releaseDate: rg.firstReleaseDate,
         primaryType: rg.primaryType,
-        ...(a.genres?.length ? { genres: a.genres } : {}),
+        ...(artistGenres?.length ? { genres: artistGenres } : {}),
       },
     ]);
     if (created && monitored) await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
@@ -384,6 +445,30 @@ async function followRedirect(db: pg.Pool, namespace: string, from: string, to: 
 export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: string) {
   const { rows: [rg] } = await db.query<{ value: string }>(`select value from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current'`, [albumId]);
   if (!rg) return;
+  const rgInfo = await mb.releaseGroup(rg.value, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] }).catch(() => undefined);
+  if (rgInfo) {
+    const year = rgInfo.firstReleaseDate ? Number(rgInfo.firstReleaseDate.slice(0, 4)) || null : null;
+    const genres = cleanGenres(rgInfo.genres);
+    const links = extractMusicLinks(rgInfo.relations, 'release-group', rgInfo.mbid);
+    await db.query(
+      `update work set title = $2, year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
+      [
+        albumId,
+        rgInfo.title,
+        year,
+        {
+          ...(rgInfo.artistCredit ? { artistName: rgInfo.artistCredit } : {}),
+          poster_path: COVER(rgInfo.mbid),
+          ...(rgInfo.firstReleaseDate ? { releaseDate: rgInfo.firstReleaseDate } : {}),
+          ...(rgInfo.primaryType ? { primaryType: rgInfo.primaryType } : {}),
+          ...(rgInfo.secondaryTypes?.length ? { secondaryTypes: rgInfo.secondaryTypes } : {}),
+          ...(genres.length ? { genres } : {}),
+          ...(rgInfo.rating?.value != null ? { rating: Number((rgInfo.rating.value * 2).toFixed(1)) } : {}),
+          links,
+        },
+      ],
+    );
+  }
   const { rows: [{ pinned } = { pinned: null }] } = await db.query<{ pinned: string | null }>(`select metadata->'edition'->>'mbid' as pinned from work where id = $1 and (metadata->'edition'->>'pinned')::boolean`, [albumId]);
   const all = await mb.releases(rg.value);
   const editions = all.filter((e) => e.status === 'Official' || !e.status);
@@ -545,10 +630,10 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
               [mbids],
             ),
             db.query<{ rec_mbid: string; album_id: string; has_file: boolean }>(
-              `select lower(u.metadata->>'recordingMbid') as rec_mbid, u.work_id as album_id,
-                      exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as has_file
+              `select lower(u.metadata->>'recordingMbid') as rec_mbid, u.work_id as album_id, true as has_file
                from unit u join work w on w.id = u.work_id
-               where u.kind = 'track' and w.added_at is not null and w.status = 'active' and lower(u.metadata->>'recordingMbid') = any ($1)`,
+               where u.kind = 'track' and w.added_at is not null and w.status = 'active' and lower(u.metadata->>'recordingMbid') = any ($1)
+                 and exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids))`,
               [mbids],
             ),
           ])
@@ -713,7 +798,13 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
             ? await db.query(`update work set monitored = not exists (select 1 from file f where f.work_id = work.id) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
             : req.body.monitorAlbums === 'latest'
               ? await db.query(
-                  `with latest as (select id from work where kind = 'album' and metadata->>'parentWorkId' = $1 order by metadata->>'releaseDate' desc nulls last, year desc nulls last limit 1)
+                  `with latest as (
+                     select w.id from work w
+                     left join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+                     where w.kind = 'album' and w.metadata->>'parentWorkId' = $1
+                     order by w.metadata->>'releaseDate' desc nulls last, w.year desc nulls last, lower(w.title) collate "C" asc, lower(coalesce(e.value, w.id::text)) collate "C" asc
+                     limit 1
+                   )
                    update work set monitored = (id in (select id from latest)) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
               : await db.query(`update work set monitored = (metadata->>'releaseDate' is null or metadata->>'releaseDate' > $2) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id, today]);
       albumsUpdated = u.rowCount ?? 0;

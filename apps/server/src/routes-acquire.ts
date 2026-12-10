@@ -202,6 +202,12 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const unitIds = await unitsFor(req.params.id, season, episode !== undefined ? [episode] : undefined);
     const want = season === undefined ? undefined : { season, episodes: episode !== undefined ? [episode] : undefined, unitIds, label: '' };
     const text = req.query.q?.trim();
+    if (req.query.version) {
+      const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
+      if (wk && (wk.kind === 'album' || wk.kind === 'track' || wk.kind === 'artist')) {
+        throw Object.assign(new Error('Extra versions are not supported for music'), { statusCode: 400 });
+      }
+    }
     const { decisions } = await findReleases(db, req.params.id, want, f, req.query.version ?? null, 'interactive', text ? { text, anyTitle: true } : {});
     const body = decisions.map((d, i) => {
       const r = d.candidate.release;
@@ -256,6 +262,12 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
   /** Grabs a release. `season`/`episodes` say which episodes it covers when the name doesn't (or says it wrong). */
   app.post<{ Params: { id: string }; Body: { release: IndexerRelease; unitIds?: string[]; season?: number; episodes?: number[]; verdict?: string; version?: string | null } }>('/api/works/:id/grab', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.body.version) {
+      const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
+      if (wk && (wk.kind === 'album' || wk.kind === 'track' || wk.kind === 'artist')) {
+        return reply.code(400).send({ error: 'Extra versions are not supported for music' });
+      }
+    }
     const unitIds = req.body.season !== undefined ? await unitsFor(req.params.id, req.body.season, req.body.episodes) : req.body.unitIds ?? [];
     const id = await grab(db, req.params.id, unitIds, { release: req.body.release, verdict: req.body.verdict }, f, req.body.version ?? null);
     return id ? reply.code(201).send({ grabId: id }) : reply.code(409).send({ error: 'No download client for this kind of release. Add one in Settings.' });
@@ -275,7 +287,13 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.delete<{ Params: { id: string }; Querystring: { deleteData?: string; blocklist?: string } }>('/api/queue/:id', { schema: { params: uuidParam } }, async (req, reply) => {
     const { rows: [g] } = await db.query(`select g.client_item_id, g.work_id, g.release, c.id as cid, c.name, c.implementation, c.settings, c.enabled from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [req.params.id]);
     if (!g) return reply.code(404).send({ error: 'Not in the queue' });
-    if (g.cid) await clientFor({ id: g.cid, name: g.name, implementation: g.implementation, settings: g.settings, enabled: g.enabled }, f).remove(g.client_item_id, req.query.deleteData === 'true').catch(() => undefined);
+    if (g.cid && g.client_item_id) {
+      try {
+        await clientFor({ id: g.cid, name: g.name, implementation: g.implementation, settings: g.settings, enabled: g.enabled }, f).remove(g.client_item_id, req.query.deleteData === 'true');
+      } catch (err) {
+        return reply.code(502).send({ error: `Could not cancel download in ${g.name}: ${(err as Error).message}` });
+      }
+    }
     if (req.query.blocklist === 'true') await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Removed from the queue')`, [g.work_id, g.release.title, g.release.guid]);
     await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1`, [req.params.id]);
     return reply.code(204).send();
@@ -516,15 +534,16 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
      join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = e.value
      where w.added_at is not null and (s.payload->>'release_date')::date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
      union all
-     select w.id, w.id, 'album'::text, coalesce(w.metadata->>'artistName', 'Music'), w.title, w.metadata->>'artistName', (w.metadata->>'releaseDate')::date, '{}'::jsonb, w.monitored, null::text, mb.value,
+     select w.id, w.id, 'album'::text, coalesce(w.metadata->>'artistName', 'Music'), w.title, w.metadata->>'artistName',
+            case when coalesce(w.metadata->>'releaseDate', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (w.metadata->>'releaseDate')::date end,
+            '{}'::jsonb, w.monitored, null::text, mb.value,
             exists (select 1 from file where work_id = w.id),
             (select max(imported_at) from file where work_id = w.id), exists (select 1 from grab where work_id = w.id and status in ('grabbed', 'downloading', 'importing')),
             w.metadata->>'poster_path', null::text
      from work w
      left join external_id mb on mb.work_id = w.id and mb.provider = 'musicbrainz' and mb.namespace = 'release_group' and mb.status = 'current'
      where w.added_at is not null and w.status = 'active' and w.kind = 'album'
-       and coalesce(w.metadata->>'releaseDate', '') ~ '^\\d{4}-\\d{2}-\\d{2}$'
-       and (w.metadata->>'releaseDate')::date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
+       and (case when coalesce(w.metadata->>'releaseDate', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (w.metadata->>'releaseDate')::date end) between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
      order by "airDate"`,
     [from, to],
   )).rows;

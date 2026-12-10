@@ -92,9 +92,30 @@ export async function evaluateSmartCollection(
   if (r.lossless) {
     ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) in ('flac', 'flac-24bit', 'alac', 'wav') or lower(f.path) ~ '\\.(flac|alac|wav|aiff)$'))`);
   }
+  const ratingExpr = spec.mediaType === 'album'
+    ? `case when (w.metadata->>'rating') ~ '^[0-9]+(\\.[0-9]+)?$' then (w.metadata->>'rating')::double precision end`
+    : `(s.payload->>'vote_average')::double precision`;
+
   if (r.audioFormat) {
-    const fp = p(r.audioFormat.toLowerCase());
-    ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) = ${fp} or lower(f.path) like '%.' || replace(${fp}, '-24bit', '')))`);
+    const fmt = r.audioFormat.toLowerCase();
+    if (fmt === 'flac-24bit') {
+      ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (
+        lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) = 'flac-24bit'
+        or (
+          lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) <> 'flac'
+          and lower(f.path) like '%.flac'
+          and (
+            coalesce((f.facts->'mediaInfo'->>'audioBitDepth')::int, (f.facts->>'bitDepth')::int, 0) >= 24
+            or lower(coalesce(f.release_title, f.path)) ~ '(24[- ]?bit|24/(44|48|88|96|176|192))'
+          )
+        )
+      ))`);
+    } else if (fmt === 'flac') {
+      ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) in ('flac', 'flac-24bit') or lower(f.path) like '%.flac'))`);
+    } else {
+      const fp = p(fmt);
+      ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) = ${fp} or lower(f.path) like '%.' || ${fp}))`);
+    }
   }
   if (r.hdr) {
     if (r.hdr.toLowerCase() === 'any') {
@@ -104,7 +125,7 @@ export async function evaluateSmartCollection(
     }
   }
   if (typeof r.minRating === 'number' && r.minRating > 0) {
-    ruleConds.push(`coalesce((s.payload->>'vote_average')::double precision, 0) >= ${p(r.minRating)}`);
+    ruleConds.push(`coalesce(${ratingExpr}, 0) >= ${p(r.minRating)}`);
   }
   if (typeof r.yearMin === 'number') ruleConds.push(`w.year >= ${p(r.yearMin)}`);
   if (typeof r.yearMax === 'number') ruleConds.push(`w.year <= ${p(r.yearMax)}`);
@@ -125,7 +146,7 @@ export async function evaluateSmartCollection(
   }
 
   const order =
-    spec.sortBy === 'rating' ? `coalesce((s.payload->>'vote_average')::double precision, 0) desc, w.title asc`
+    spec.sortBy === 'rating' ? `coalesce(${ratingExpr}, 0) desc, w.title asc`
       : spec.sortBy === 'year' ? `w.year desc nulls last, w.title asc`
         : spec.sortBy === 'title' ? `w.title asc`
           : `w.added_at desc`;
@@ -135,7 +156,7 @@ export async function evaluateSmartCollection(
     `select w.id, w.title, w.year, w.kind,
        e.value as "tmdbId",
        coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as "posterPath",
-       (s.payload->>'vote_average')::double precision as rating,
+       ${ratingExpr} as rating,
        (select f.facts->>'resolution' from file f where f.work_id = w.id order by f.size desc limit 1) as resolution,
        coalesce((select array(select jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb))) from file f where f.work_id = w.id order by f.size desc limit 1), '{}') as hdr
      from work w
@@ -188,6 +209,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
 
   let synced = 0;
   let removed = 0;
+  const errors: string[] = [];
 
   for (const col of cols) {
     const active = col.enabled && col.syncServers && isInSeason(col.seasonStart, col.seasonEnd, now);
@@ -203,10 +225,11 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
     const nextSaved: Record<string, Record<string, string>> = { ...saved };
     const mediaType = col.mediaType === 'series' ? 'show' : col.mediaType === 'album' ? 'album' : 'movie';
     const sectionType = mediaType === 'album' ? 'artist' : mediaType;
+    let colFailed = false;
 
     for (const row of servers) {
+      const srvMap: Record<string, string> = { ...(saved[row.id] ?? {}) };
       try {
-        const srvMap: Record<string, string> = { ...(saved[row.id] ?? {}) };
         const { rows: mediaRows } = workIds.length
           ? await db.query<{ key: string; section_key: string; type: 'movie' | 'show' | 'album' }>(
             `select key, section_key, type from media_item where server_id = $1 and work_id = any ($2::uuid[]) and type = $3`,
@@ -270,7 +293,9 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
             }
             const existing = colKey ? await plex.collectionItems(colKey).catch(() => null) : null;
             if (!colKey || existing === null) {
-              if (mediaType === 'album') continue; // Plex collection API takes movie/show section types
+              if (mediaType === 'album') {
+                throw new Error('Creating new album collections on Plex is not supported (create the collection in Plex first or sync to Jellyfin/Emby)');
+              }
               colKey = await plex.createCollection({ machineId, sectionKey: section.key, type: mediaType, title: col.name, keys: wantKeys });
               srvMap[section.key] = colKey;
               if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});
@@ -290,15 +315,19 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
         });
         nextSaved[row.id] = srvMap;
       } catch (err) {
-        await logActivity(db, { kind: 'smart-collection-sync', message: `Couldn’t sync collection “${col.name}” on ${row.name}: ${(err as Error).message.slice(0, 120)}` });
+        colFailed = true;
+        nextSaved[row.id] = srvMap;
+        const msg = `Couldn’t sync collection “${col.name}” on ${row.name}: ${(err as Error).message.slice(0, 160)}`;
+        errors.push(msg);
+        await logActivity(db, { kind: 'smart-collection-sync', message: msg });
       }
     }
 
     await setSetting(db, `smart_collection.keys:${col.id}`, nextSaved);
-    await db.query(`update smart_collection set last_synced_at = now() where id = $1`, [col.id]);
+    if (!colFailed) await db.query(`update smart_collection set last_synced_at = now() where id = $1`, [col.id]);
   }
 
-  return { collections: cols.length, synced, removed };
+  return { collections: cols.length, synced, removed, ...(errors.length ? { errors } : {}) };
 }
 
 const rulesSchema = {

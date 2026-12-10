@@ -441,7 +441,7 @@ export class MusicBrainz {
   /** Every release group credited to the artist, following browse pages. types e.g. ['album', 'ep']. */
   async releaseGroups(artistMbid: string, opts: { types?: string[]; maxPages?: number } = {}): Promise<MbAlbum[]> {
     const out: MbAlbum[] = [];
-    const maxPages = opts.maxPages ?? 10;
+    const maxPages = opts.maxPages ?? Infinity;
     for (let offset = 0, page = 0; page < maxPages; page++) {
       const params: Record<string, string> = { artist: artistMbid, limit: String(PAGE), offset: String(offset) };
       if (opts.types?.length) params.type = opts.types.join('|');
@@ -461,7 +461,7 @@ export class MusicBrainz {
   /** Every edition of an album, with media and track lists. */
   async releases(releaseGroupMbid: string, opts: { maxPages?: number } = {}): Promise<MbEdition[]> {
     const out: MbEdition[] = [];
-    const maxPages = opts.maxPages ?? 4;
+    const maxPages = opts.maxPages ?? Infinity;
     for (let offset = 0, page = 0; page < maxPages; page++) {
       const params = { 'release-group': releaseGroupMbid, inc: 'recordings+media', limit: String(RELEASE_PAGE), offset: String(offset) };
       const res = await this.#get<{ releases: RawRelease[]; 'release-count': number }>('/release', params);
@@ -497,27 +497,39 @@ export class MusicBrainz {
     const entityType = c['entity-type'] ?? 'release_group';
     const items: MbSeriesItem[] = [];
     if (entityType === 'artist') {
-      const res = await this.#get<{ artists?: RawArtist[] }>('/artist', { collection: mbid, limit: '100' });
-      (res.artists ?? []).forEach((a, i) => {
-        const mapped = toArtist(a);
-        items.push({ position: i + 1, kind: 'artist', mbid: mapped.mbid, title: mapped.name, country: mapped.country, disambiguation: mapped.disambiguation });
-      });
+      for (let offset = 0; ; ) {
+        const res = await this.#get<{ artists?: RawArtist[]; 'artist-count'?: number }>('/artist', { collection: mbid, limit: String(PAGE), offset: String(offset) });
+        const page = res.artists ?? [];
+        for (const a of page) {
+          const mapped = toArtist(a);
+          items.push({ position: items.length + 1, kind: 'artist', mbid: mapped.mbid, title: mapped.name, country: mapped.country, disambiguation: mapped.disambiguation });
+        }
+        offset += page.length;
+        const total = res['artist-count'];
+        if (!page.length || (typeof total === 'number' ? offset >= total : page.length < PAGE)) break;
+      }
     } else {
-      const res = await this.#get<{ 'release-groups'?: RawReleaseGroup[] }>('/release-group', { collection: mbid, limit: '100' });
-      (res['release-groups'] ?? []).forEach((rg, i) => {
-        const mapped = toAlbum(rg);
-        items.push({
-          position: i + 1,
-          kind: 'album',
-          mbid: mapped.mbid,
-          title: mapped.title,
-          artistCredit: mapped.artistCredit,
-          artistMbid: mapped.artistMbid ?? null,
-          firstReleaseDate: mapped.firstReleaseDate,
-          primaryType: mapped.primaryType,
-          disambiguation: mapped.disambiguation,
-        });
-      });
+      for (let offset = 0; ; ) {
+        const res = await this.#get<{ 'release-groups'?: RawReleaseGroup[]; 'release-group-count'?: number }>('/release-group', { collection: mbid, limit: String(PAGE), offset: String(offset) });
+        const page = res['release-groups'] ?? [];
+        for (const rg of page) {
+          const mapped = toAlbum(rg);
+          items.push({
+            position: items.length + 1,
+            kind: 'album',
+            mbid: mapped.mbid,
+            title: mapped.title,
+            artistCredit: mapped.artistCredit,
+            artistMbid: mapped.artistMbid ?? null,
+            firstReleaseDate: mapped.firstReleaseDate,
+            primaryType: mapped.primaryType,
+            disambiguation: mapped.disambiguation,
+          });
+        }
+        offset += page.length;
+        const total = res['release-group-count'];
+        if (!page.length || (typeof total === 'number' ? offset >= total : page.length < PAGE)) break;
+      }
     }
     return { mbid: c.id, name: c.name, owner: c.editor ?? null, entityType, items };
   }

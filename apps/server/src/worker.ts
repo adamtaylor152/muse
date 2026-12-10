@@ -128,7 +128,10 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
     'sync-lists': async () => { await syncLists(lists); await syncMusicLists(db, musicF, agg); },
     'trakt-history': async () => sendAllTraktHistory(db, t),
-    'listenbrainz-scrobble': async () => { await syncListenBrainzScrobbles(db, musicF); },
+    'listenbrainz-scrobble': async () => {
+      const res = await syncListenBrainzScrobbles(db, musicF);
+      if (res.errors > 0) throw new Error(`ListenBrainz scrobble failed for ${res.errors} ${res.errors === 1 ? 'account' : 'accounts'}`);
+    },
     'music-radar': async () => { await checkMusicRadar(db, musicF); },
     'sync-list': async ({ id }) => { await syncSubscription(lists, String(id)); },
     'sync-music-list': async ({ id }) => { await syncMusicSubscription(db, musicF, String(id), agg); },

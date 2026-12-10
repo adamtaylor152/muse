@@ -44,9 +44,16 @@ export async function toggleMusicPreview(opts: { key: string; title: string; art
     if (audioEl && !previewState.loading) {
       if (audioEl.paused) {
         const seq = previewSeq;
-        await audioEl.play().catch(() => undefined);
-        if (seq === previewSeq && previewState?.key === opts.key && !audioEl.paused) {
-          setPreview({ ...previewState, playing: true });
+        try {
+          await audioEl.play();
+          if (seq === previewSeq && previewState?.key === opts.key && !audioEl.paused) {
+            setPreview({ ...previewState, playing: true });
+          }
+        } catch {
+          if (seq === previewSeq && previewState?.key === opts.key) {
+            setPreview({ ...previewState, playing: false });
+            toast(`Couldn’t resume preview for “${opts.title}”.`);
+          }
         }
       } else {
         audioEl.pause();
@@ -85,7 +92,10 @@ export async function toggleMusicPreview(opts: { key: string; title: string; art
     }
     audioEl.src = res.previewUrl;
     await audioEl.play();
-    if (seq !== previewSeq) return;
+    if (seq !== previewSeq) {
+      if (audioEl.getAttribute('src') === res.previewUrl) audioEl.pause();
+      return;
+    }
     setPreview({ key: opts.key, title: opts.title, artist: opts.artist, coverUrl: opts.coverUrl, url: res.previewUrl, loading: false, playing: true, progress: 0 });
   } catch {
     if (seq !== previewSeq) return;
@@ -251,7 +261,7 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
     ...(albumTitle ? { album: albumTitle } : {}),
     ...(lengthMs ? { duration: String(Math.round(lengthMs / 1000)) } : {}),
   }).toString();
-  const { data: lyrics } = useApi<LyricsRes>(open ? `/music/lyrics?${qs}` : null);
+  const { data: lyrics, error: lyricsError, reload: reloadLyrics } = useApi<LyricsRes>(open ? `/music/lyrics?${qs}` : null);
   useEffect(() => { setOpen(false); }, [artistName, title]);
 
   const text = syncedView && lyrics?.syncedLyrics ? lyrics.syncedLyrics : (lyrics?.plainLyrics ?? lyrics?.syncedLyrics ?? null);
@@ -278,6 +288,11 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
           </div>
           {!open ? (
             <p className="muted" style={{ margin: 0, fontSize: 13 }}>Fetch synced or plain-text lyrics from LRCLIB (keyless).</p>
+          ) : lyricsError ? (
+            <div className="toolbar" style={{ justifyContent: 'space-between', gap: '0.75rem' }}>
+              <p className="s-problem" style={{ margin: 0 }}>{lyricsError}</p>
+              <button type="button" className="pill pill-glass pill-sm" onClick={reloadLyrics}>Retry</button>
+            </div>
           ) : !lyrics ? (
             <p className="muted" style={{ margin: 0 }}>Searching LRCLIB…</p>
           ) : lyrics.instrumental ? (
@@ -330,14 +345,19 @@ export function PlaylistImportPanel() {
   const [addingAll, setAddingAll] = useState(false);
   const [res, setRes] = useState<{ title: string | null; totalParsed: number; processed: number; matchedCount: number; items: ImportHit[] }>();
   const [addedMbids, setAddedMbids] = useState<Set<string>>(new Set());
+  const [requestedMbids, setRequestedMbids] = useState<Set<string>>(new Set());
 
   const runImport = async () => {
     const val = input.trim();
     if (!val) return;
+    const isUrl = /^https?:\/\//i.test(val) && !val.includes('\n');
+    if (isUrl && !admin) {
+      toast('Only admins can import playlists by URL. Paste M3U text or “Artist - Song” lines instead.');
+      return;
+    }
     setBusy(true);
     setRes(undefined);
     try {
-      const isUrl = /^https?:\/\//i.test(val) && !val.includes('\n');
       const data = await api<NonNullable<typeof res>>('/music/playlists/import', { json: isUrl ? { url: val } : { text: val } });
       setRes(data);
     } catch (e) {
@@ -347,31 +367,45 @@ export function PlaylistImportPanel() {
     }
   };
 
-  const addOne = async (m: NonNullable<ImportHit['match']>) => {
+  const addOne = async (m: NonNullable<ImportHit['match']>): Promise<boolean> => {
     try {
       if (admin) {
         await api('/music/tracks', {
           json: { mbid: m.mbid, title: m.title, artistName: m.artistName, artistMbid: m.artistMbid, albumTitle: m.albumTitle, albumMbid: m.albumMbid, year: m.year, lengthMs: m.lengthMs },
         });
+        setAddedMbids((s) => new Set(s).add(m.mbid));
       } else {
-        await api('/requests/music', { json: { type: 'track', mbid: m.mbid, title: m.title, artistName: m.artistName ?? undefined, albumTitle: m.albumTitle ?? undefined, albumMbid: m.albumMbid ?? undefined, year: m.year ?? null } });
+        const r = await api<{ status?: string }>('/requests/music', { json: { type: 'track', mbid: m.mbid, title: m.title, artistName: m.artistName ?? undefined, albumTitle: m.albumTitle ?? undefined, albumMbid: m.albumMbid ?? undefined, year: m.year ?? null } });
+        if (r?.status === 'approved') {
+          setAddedMbids((s) => new Set(s).add(m.mbid));
+        } else {
+          setRequestedMbids((s) => new Set(s).add(m.mbid));
+        }
       }
-      setAddedMbids((s) => new Set(s).add(m.mbid));
       void reloadLibrary();
-    } catch (e) { toast((e as Error).message); }
+      return true;
+    } catch (e) {
+      toast((e as Error).message);
+      return false;
+    }
   };
 
   const addAll = async () => {
-    const todo = (res?.items ?? []).map((i) => i.match).filter((m): m is NonNullable<ImportHit['match']> => Boolean(m && !m.inLibrary && !addedMbids.has(m.mbid)));
+    const todo = (res?.items ?? []).map((i) => i.match).filter((m): m is NonNullable<ImportHit['match']> => Boolean(m && !m.inLibrary && !addedMbids.has(m.mbid) && !requestedMbids.has(m.mbid)));
     if (!todo.length) return;
     setAddingAll(true);
     let ok = 0;
     for (const m of todo) {
-      await addOne(m);
-      ok++;
+      if (await addOne(m)) ok++;
     }
     setAddingAll(false);
-    toast(`${admin ? 'Added' : 'Requested'} ${ok} ${ok === 1 ? 'song' : 'songs'} from playlist.`);
+    if (ok > 0) {
+      toast(
+        ok === todo.length
+          ? `${admin ? 'Added' : 'Requested'} ${ok} ${ok === 1 ? 'song' : 'songs'} from playlist.`
+          : `${admin ? 'Added' : 'Requested'} ${ok} of ${todo.length} songs from playlist.`,
+      );
+    }
   };
 
   if (!open) {
@@ -379,7 +413,11 @@ export function PlaylistImportPanel() {
       <div className="panel" style={{ padding: '0.85rem 1.1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
         <div>
           <strong>Import a playlist</strong>
-          <p className="muted" style={{ margin: '0.15rem 0 0', fontSize: 13 }}>Paste M3U text, “Artist - Song” lines, or a public Spotify / Apple Music playlist link to match &amp; add individual songs.</p>
+          <p className="muted" style={{ margin: '0.15rem 0 0', fontSize: 13 }}>
+            {admin
+              ? 'Paste M3U text, “Artist - Song” lines, or a public Spotify / Apple Music playlist link to match & add individual songs.'
+              : 'Paste M3U text or “Artist - Song” lines to match & request individual songs.'}
+          </p>
         </div>
         <button className="pill pill-glass" onClick={() => setOpen(true)}><Icon.plus /> Import playlist</button>
       </div>
@@ -394,8 +432,10 @@ export function PlaylistImportPanel() {
       </div>
       <textarea
         rows={4}
-        aria-label="Playlist tracks or URL"
-        placeholder={'Paste a public playlist URL, M3U text, or one song per line:\nRadiohead - Weird Fishes/Arpeggi\nDaft Punk - Instant Crush\nKhruangbin - White Gloves'}
+        aria-label={admin ? 'Playlist tracks or URL' : 'Playlist tracks'}
+        placeholder={admin
+          ? 'Paste a public playlist URL, M3U text, or one song per line:\nRadiohead - Weird Fishes/Arpeggi\nDaft Punk - Instant Crush\nKhruangbin - White Gloves'
+          : 'Paste M3U text or one song per line:\nRadiohead - Weird Fishes/Arpeggi\nDaft Punk - Instant Crush\nKhruangbin - White Gloves'}
         value={input}
         onChange={(e) => setInput(e.target.value)}
       />
@@ -431,10 +471,14 @@ export function PlaylistImportPanel() {
               {it.match && (
                 <div className="row-actions">
                   <PreviewButton trackKey={`imp-${it.match.mbid}`} title={it.match.title} artist={it.match.artistName ?? ''} coverUrl={it.match.coverUrl} />
-                  {it.match.inLibrary || addedMbids.has(it.match.mbid) ? (
+                  {it.match.inLibrary ? (
                     <span className="s-available" style={{ fontSize: 13 }}>In library</span>
+                  ) : addedMbids.has(it.match.mbid) ? (
+                    <span className="s-available" style={{ fontSize: 13 }}>Added</span>
+                  ) : requestedMbids.has(it.match.mbid) ? (
+                    <span className="s-pending" style={{ fontSize: 13 }}>Requested</span>
                   ) : (
-                    <button className="pill pill-glass pill-sm" onClick={() => void addOne(it.match!)}>+ Add song</button>
+                    <button className="pill pill-glass pill-sm" onClick={() => void addOne(it.match!)}>{admin ? '+ Add song' : '+ Ask for song'}</button>
                   )}
                 </div>
               )}
@@ -459,9 +503,17 @@ type MusicHealthData = {
 export function MusicHealthTab() {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const { data, reload } = useApi<MusicHealthData>('/music/health', ['activity']);
+  const { data, error, reload } = useApi<MusicHealthData>('/music/health', ['activity']);
   const [busy, setBusy] = useState<string>();
 
+  if (error) {
+    return (
+      <div className="empty-card">
+        <p className="s-problem">{error}</p>
+        <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+      </div>
+    );
+  }
   if (!data) return <p className="empty">Auditing your music library…</p>;
   const totalIssues = data.incompleteAlbums.length + data.lossyAlbums.length + data.missingCover.length + data.unmatchedAudio.length + data.foldableSingles.length;
 
@@ -544,8 +596,8 @@ export function MusicHealthTab() {
                   <small className="muted">{a.artistName} · {a.format.toUpperCase()} · {bytes(a.size)}</small>
                 </div>
                 {admin && (
-                  <button className="pill pill-glass pill-sm" onClick={async () => { await api(`/works/${a.id}/search`, { method: 'POST' }); toast(`Searching for lossless upgrade of ${a.title}.`); }}>
-                    Search FLAC
+                  <button className="pill pill-glass pill-sm" onClick={async () => { try { await api(`/works/${a.id}/search`, { method: 'POST' }); toast(`Searching for an upgrade for ${a.title}…`); } catch (e) { toast((e as Error).message); } }}>
+                    Search upgrade
                   </button>
                 )}
               </li>
@@ -584,7 +636,7 @@ export function MusicHealthTab() {
         <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <h3 style={{ margin: 0 }}>Unmatched audio files ({data.unmatchedAudio.length})</h3>
-            {!data.acoustIdReady && <small className="muted">Set ACOUSTID_API_KEY in .env to enable audio fingerprinting.</small>}
+            {!data.acoustIdReady && <small className="muted">Set ACOUSTID_KEY in .env to enable audio fingerprinting.</small>}
           </div>
           <ul className="rows">
             {data.unmatchedAudio.map((a) => (
@@ -643,7 +695,15 @@ type MusicStatsData = {
 };
 
 export function MusicStatsSection({ days = 365 }: { days?: number }) {
-  const { data } = useApi<MusicStatsData>(`/stats/music?days=${days}`);
+  const { data, error, reload } = useApi<MusicStatsData>(`/stats/music?days=${days}`);
+  if (error) {
+    return (
+      <div className="empty-card">
+        <p className="s-problem">{error}</p>
+        <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+      </div>
+    );
+  }
   if (!data) return <p className="empty">Loading music stats…</p>;
 
   return (

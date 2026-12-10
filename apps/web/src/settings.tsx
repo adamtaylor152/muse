@@ -233,8 +233,8 @@ export function Panel({ title, lede, actions, badge, id, children }: { title: st
 }
 
 export function KindTag({ kind }: { kind: string }) {
-  const cls = kind === 'movie' ? 'kind-movie' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'kind-series' : kind === 'music' ? 'kind-music' : '';
-  const label = kind === 'movie' ? 'Movies' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'TV' : kind === 'music' ? 'Music' : kind;
+  const cls = kind === 'movie' ? 'kind-movie' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'kind-series' : kind === 'music' || kind === 'artist' || kind === 'album' || kind === 'track' ? 'kind-music' : '';
+  const label = kind === 'movie' ? 'Movies' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'TV' : kind === 'artist' ? 'Artist' : kind === 'album' ? 'Album' : kind === 'track' ? 'Song' : kind === 'music' ? 'Music' : kind;
   return <span className={`kind-tag ${cls}`}>{label}</span>;
 }
 
@@ -502,14 +502,14 @@ function Servers() {
               </div>
               <div className="row-actions">
                 <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
-                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>
+                {s.kind !== 'subsonic' && <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>}
                 {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
                 <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
                 <button className="pill pill-glass pill-danger" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
               </div>
               {open?.id === s.id && (
                 <div className="row-detail">
-                  {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
+                  {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' && s.kind !== 'subsonic' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
                 </div>
               )}
             </li>
@@ -669,7 +669,12 @@ function ServerHealth({ id }: { id: string }) {
   );
 }
 
-type Unmatched = { key: string; type: 'movie' | 'show'; title: string; year: number | null; file: string | null; match: string };
+type Unmatched = { key: string; type: string; title: string; year: number | null; parentTitle?: string | null; file: string | null; match: string };
+type PickKind = 'movie' | 'series' | 'artist' | 'album';
+const pickKindFor = (type: string): PickKind | null =>
+  type === 'movie' ? 'movie' : type === 'show' ? 'series' : type === 'artist' ? 'artist' : type === 'album' ? 'album' : null;
+const unmatchedLabel = (type: string) =>
+  type === 'movie' ? 'Movie' : type === 'show' ? 'Show' : type === 'artist' ? 'Artist' : type === 'album' ? 'Album' : type;
 /** Titles on the server MUSE couldn't match by ID: pick the library title by hand, or ignore them. */
 function ServerUnmatched({ id }: { id: string }) {
   const [ignored, setIgnored] = useState(false);
@@ -688,41 +693,45 @@ function ServerUnmatched({ id }: { id: string }) {
         <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>
       ) : data && (
         <ul className="rows">
-          {data.map((u) => (
-            <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
-              <div className="row-main">
-                <span className="row-title">
-                  <KindTag kind={u.type} />
-                  {u.title}{u.year ? ` (${u.year})` : ''}
-                </span>
-                <small className="muted row-sub">{u.type === 'movie' ? 'Movie' : 'Show'}{u.file ? `, ${u.file}` : ''}</small>
-              </div>
-              <div className="row-actions">
-                {ignored
-                  ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
-                  : <>
-                      <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>
-                      <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
-                    </>}
-              </div>
-              {picking === u.key && <div className="row-detail"><PickTitle kind={u.type === 'movie' ? 'movie' : 'series'} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
-            </li>
-          ))}
+          {data.map((u) => {
+            const pickKind = pickKindFor(u.type);
+            return (
+              <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
+                <div className="row-main">
+                  <span className="row-title">
+                    <KindTag kind={u.type} />
+                    {u.title}{u.year ? ` (${u.year})` : ''}
+                  </span>
+                  <small className="muted row-sub">{[unmatchedLabel(u.type), u.parentTitle, u.file].filter(Boolean).join(', ')}</small>
+                </div>
+                <div className="row-actions">
+                  {ignored
+                    ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
+                    : <>
+                        {pickKind && <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>}
+                        <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
+                      </>}
+                </div>
+                {picking === u.key && pickKind && <div className="row-detail"><PickTitle kind={pickKind} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
   );
 }
 
-function PickTitle({ kind, initial, onPick }: { kind: 'movie' | 'series'; initial: string; onPick: (workId: string) => void }) {
+function PickTitle({ kind, initial, onPick }: { kind: PickKind; initial: string; onPick: (workId: string) => void }) {
   const [q, setQ] = useState(initial);
-  const { data } = useApi<{ id: string; kind: string; title: string; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
+  const { data } = useApi<{ id: string; kind: string; title: string; artistName?: string | null; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
   const hits = data?.filter((h) => h.kind === kind) ?? [];
+  const noun = kind === 'movie' ? 'movie' : kind === 'series' ? 'show' : kind;
   return (
     <div className="settings-stack">
       <label className="stacked-field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
-      {data && hits.length === 0 && <p className="muted">No {kind === 'movie' ? 'movie' : 'show'} in the library by that name. Add it first, then match.</p>}
-      {hits.length > 0 && <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass pill-sm" onClick={() => onPick(h.id)}>{h.title}{h.year ? ` (${h.year})` : ''}</button>)}</div>}
+      {data && hits.length === 0 && <p className="muted">No {noun} in the library by that name. Add it first, then match.</p>}
+      {hits.length > 0 && <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass pill-sm" onClick={() => onPick(h.id)}>{h.title}{h.artistName ? ` · ${h.artistName}` : ''}{h.year ? ` (${h.year})` : ''}</button>)}</div>}
     </div>
   );
 }
@@ -870,7 +879,7 @@ function Indexers() {
         reload={reload}
         options={options}
         emptyText="No indexers configured yet. Import them in one step from Prowlarr or add a Torznab / Newznab indexer by hand."
-        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`}
+        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : r.implementation === 'slskd' ? 'Soulseek' : 'Torrent'}, ${new URL(r.settings.url).host}`}
       />
       {mode === 'prowlarr' && (
         <div className="settings-subcard">
@@ -2290,17 +2299,51 @@ function TraktConnect() {
   );
 }
 
+type MusicPostProcessConfig = { writeTags: boolean; fetchCoverArt: boolean; fetchLyrics: boolean };
+const POST_PROCESS_KEYS: (keyof MusicPostProcessConfig)[] = ['writeTags', 'fetchCoverArt', 'fetchLyrics'];
+
 function MusicPostProcessPanel() {
-  const { data, setData } = useApi<{ writeTags: boolean; fetchCoverArt: boolean; fetchLyrics: boolean }>('/settings/music-postprocess');
+  const { data, setData } = useApi<MusicPostProcessConfig>('/settings/music-postprocess');
+  const fieldSeq = useRef<Record<keyof MusicPostProcessConfig, number>>({ writeTags: 0, fetchCoverArt: 0, fetchLyrics: 0 });
+  const pending = useRef<Record<keyof MusicPostProcessConfig, number>>({ writeTags: 0, fetchCoverArt: 0, fetchLyrics: 0 });
+  const confirmed = useRef<MusicPostProcessConfig | undefined>(undefined);
+  if (data && !confirmed.current) confirmed.current = data;
   if (!data) return null;
-  const save = async (patch: Partial<typeof data>) => {
-    const next = { ...data, ...patch };
-    setData(next);
+  const save = async (patch: Partial<MusicPostProcessConfig>) => {
+    const keys = Object.keys(patch) as (keyof MusicPostProcessConfig)[];
+    const seqs = {} as Partial<Record<keyof MusicPostProcessConfig, number>>;
+    const prev: Partial<MusicPostProcessConfig> = {};
+    for (const k of keys) {
+      fieldSeq.current[k] += 1;
+      pending.current[k] += 1;
+      seqs[k] = fieldSeq.current[k];
+      prev[k] = data[k];
+    }
+    setData((cur) => (cur ? { ...cur, ...patch } : cur));
     try {
-      await api('/settings/music-postprocess', { method: 'PUT', json: patch });
+      const saved = await api<MusicPostProcessConfig>('/settings/music-postprocess', { method: 'PUT', json: patch });
+      for (const k of keys) pending.current[k] = Math.max(0, pending.current[k] - 1);
+      const reconciled: Partial<MusicPostProcessConfig> = {};
+      for (const k of POST_PROCESS_KEYS) {
+        if (pending.current[k] === 0 && typeof saved?.[k] === 'boolean') reconciled[k] = saved[k];
+      }
+      if (Object.keys(reconciled).length) {
+        confirmed.current = { ...(confirmed.current ?? saved), ...reconciled };
+        setData((cur) => (cur ? { ...cur, ...reconciled } : cur));
+      }
       toast('Saved music import settings.');
     } catch (e) {
-      setData(data);
+      for (const k of keys) pending.current[k] = Math.max(0, pending.current[k] - 1);
+      const rollback: Partial<MusicPostProcessConfig> = {};
+      for (const k of keys) {
+        if (seqs[k] === fieldSeq.current[k]) {
+          const fallback = confirmed.current?.[k] ?? prev[k];
+          if (typeof fallback === 'boolean') rollback[k] = fallback;
+        }
+      }
+      if (Object.keys(rollback).length) {
+        setData((cur) => (cur ? { ...cur, ...rollback } : cur));
+      }
       toast((e as Error).message);
     }
   };
@@ -2355,7 +2398,15 @@ function ListenBrainzConnect() {
     setScrobbleBusy(true);
     try {
       const r = await api<{ scrobbled: number; errors: number }>('/me/listenbrainz/scrobble', { method: 'POST' });
-      toast(r.scrobbled ? `Scrobbled ${r.scrobbled} track ${r.scrobbled === 1 ? 'play' : 'plays'} to ListenBrainz.` : 'All track plays are already synced to ListenBrainz.');
+      toast(
+        r.scrobbled && r.errors
+          ? `Scrobbled ${r.scrobbled} track ${r.scrobbled === 1 ? 'play' : 'plays'} to ListenBrainz (${r.errors} ${r.errors === 1 ? 'batch' : 'batches'} failed).`
+          : r.errors
+            ? `Couldn’t scrobble track plays to ListenBrainz (${r.errors} ${r.errors === 1 ? 'error' : 'errors'}).`
+            : r.scrobbled
+              ? `Scrobbled ${r.scrobbled} track ${r.scrobbled === 1 ? 'play' : 'plays'} to ListenBrainz.`
+              : 'All track plays are already synced to ListenBrainz.',
+      );
     } catch (err) { toast((err as Error).message); } finally { setScrobbleBusy(false); }
   };
   return (
@@ -2394,7 +2445,7 @@ function ListenBrainzConnect() {
         </div>
       ) : (
         <form onSubmit={(e) => void connect(e)} className="settings-stack">
-          <p className="muted">Enter your ListenBrainz username to pull Weekly Exploration, Weekly Jams, and your playlists into Music &amp; Lists. Add your user token to also scrobble track plays.</p>
+          <p className="muted">Enter your ListenBrainz username to pull Weekly Exploration, Weekly Jams, and your playlists into Music &amp; Lists. You can also save your user token now, then turn on the scrobbling switch after connecting to scrobble track plays.</p>
           <div className="inline-form">
             <input aria-label="ListenBrainz username" placeholder="ListenBrainz username" value={username} onChange={(e) => setUsername(e.target.value)} />
             <input aria-label="User token (optional)" type="password" placeholder="User token (optional, for scrobbling)" value={token} onChange={(e) => setToken(e.target.value)} />
@@ -2410,15 +2461,19 @@ function ListenBrainzConnect() {
 function ListSettings() {
   const me = useMe();
   const admin = !me || me.roles.includes('admin');
-  const { data: subs, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
-  const { data: musicSubs, reload: reloadMusicSubs } = useApi<{ id: string; listId: string; title: string; mode: 'shelf' | 'watchlist' | 'add'; syncedAt: string | null; result: Record<string, number | string> | null }[]>(me ? '/music/lists/subscriptions' : null);
-  const { data: excluded, reload: reloadEx } = useApi<{ type: 'movie' | 'tv'; tmdbId: number; title: string; reason: string | null; createdAt: string }[]>('/lists/exclusions');
-  const { data: musicExcluded, reload: reloadMusicEx } = useApi<{ kind: 'artist' | 'album'; mbid: string; title: string; artistName: string | null; reason: string | null; createdAt: string }[]>('/music/lists/exclusions');
+  const { data: subs, error: subsError, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
+  const { data: musicSubs, error: musicSubsError, reload: reloadMusicSubs } = useApi<{ id: string; listId: string; title: string; mode: 'shelf' | 'watchlist' | 'add'; syncedAt: string | null; result: Record<string, number | string> | null }[]>(me ? '/music/lists/subscriptions' : null);
+  const { data: excluded, error: excludedError, reload: reloadEx } = useApi<{ type: 'movie' | 'tv'; tmdbId: number; title: string; reason: string | null; createdAt: string }[]>('/lists/exclusions');
+  const { data: musicExcluded, error: musicExcludedError, reload: reloadMusicEx } = useApi<{ kind: 'artist' | 'album'; mbid: string; title: string; artistName: string | null; reason: string | null; createdAt: string }[]>('/music/lists/exclusions');
   const run = (fn: () => Promise<unknown>, then: () => void) => fn().then(then, (e: Error) => toast(e.message));
   const result = (r: Subscription['result']) => !r ? 'Not checked yet' : r.error ? `Couldn’t check: ${r.error}`
     : (['added', 'requested', 'watchlisted', 'refused', 'left'] as const).filter((k) => Number(r[k])).map((k) => `${r[k]} ${{ added: 'added', requested: 'asked for', watchlisted: 'saved', refused: 'not allowed', left: 'left the list' }[k]}`).join(', ') || 'Nothing new';
   const totalSubs = (subs?.length ?? 0) + (musicSubs?.length ?? 0);
   const totalExcluded = (excluded?.length ?? 0) + (musicExcluded?.length ?? 0);
+  const subsPending = (subs === undefined && !subsError) || (musicSubs === undefined && !musicSubsError);
+  const bothSubsReady = subs !== undefined && !subsError && musicSubs !== undefined && !musicSubsError;
+  const excludedPending = (excluded === undefined && !excludedError) || (musicExcluded === undefined && !musicExcludedError);
+  const bothExcludedReady = excluded !== undefined && !excludedError && musicExcluded !== undefined && !musicExcludedError;
   return (
     <>
       <Panel
@@ -2427,80 +2482,113 @@ function ListSettings() {
         actions={<a className="pill pill-glass" href="#/lists">Browse lists</a>}
       >
         {!me ? <div className="settings-empty"><p>Create an account to subscribe to lists.</p></div>
-          : !subs ? <p className="muted">Loading…</p>
-          : totalSubs === 0 ? <div className="settings-empty"><p>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</p></div>
+          : bothSubsReady && totalSubs === 0 ? <div className="settings-empty"><p>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</p></div>
           : (
-            <ul className="rows">
-              {subs.map((s) => (
-                <li key={s.id} className="row">
-                  <div className="row-main">
-                    <span className="row-title">
-                      <a href={`#/lists/${s.listId}`}>{s.title}</a>
-                      <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
-                    </span>
-                    <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
-                  </div>
-                  <div className="row-actions">
-                    {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
-                    <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
-                  </div>
-                </li>
-              ))}
-              {(musicSubs ?? []).map((s) => (
-                <li key={s.id} className="row">
-                  <div className="row-main">
-                    <span className="row-title">
-                      <KindTag kind="music" />
-                      <a href={`#/lists/music/${s.listId}`}>{s.title}</a>
-                      <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
-                    </span>
-                    <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
-                  </div>
-                  <div className="row-actions">
-                    {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reloadMusicSubs)}>Check now</button>}
-                    <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reloadMusicSubs)}>Unsubscribe</button>
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <div className="settings-stack">
+              {subsError && (
+                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                  <p className="s-problem" style={{ margin: 0 }}>Couldn’t load movie and TV subscriptions: {subsError}</p>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+                </div>
+              )}
+              {musicSubsError && (
+                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                  <p className="s-problem" style={{ margin: 0 }}>Couldn’t load music subscriptions: {musicSubsError}</p>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={reloadMusicSubs}>Retry</button>
+                </div>
+              )}
+              {totalSubs > 0 && (
+                <ul className="rows">
+                  {(subs ?? []).map((s) => (
+                    <li key={s.id} className="row">
+                      <div className="row-main">
+                        <span className="row-title">
+                          <a href={`#/lists/${s.listId}`}>{s.title}</a>
+                          <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
+                        </span>
+                        <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
+                      </div>
+                      <div className="row-actions">
+                        {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
+                        <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
+                      </div>
+                    </li>
+                  ))}
+                  {(musicSubs ?? []).map((s) => (
+                    <li key={s.id} className="row">
+                      <div className="row-main">
+                        <span className="row-title">
+                          <KindTag kind="music" />
+                          <a href={`#/lists/music/${s.listId}`}>{s.title}</a>
+                          <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
+                        </span>
+                        <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
+                      </div>
+                      <div className="row-actions">
+                        {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reloadMusicSubs)}>Check now</button>}
+                        <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reloadMusicSubs)}>Unsubscribe</button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {subsPending && <p className="muted">Loading…</p>}
+            </div>
           )}
       </Panel>
       <Panel title="Excluded titles" lede="Titles removed from the library after a list added them. No list adds them again.">
-        {!excluded ? <p className="muted">Loading…</p> : totalExcluded === 0 ? <div className="settings-empty"><p>Nothing excluded.</p></div> : (
-          <ul className="rows">
-            {excluded.map((x) => (
-              <li key={`${x.type}-${x.tmdbId}`} className="row">
-                <div className="row-main">
-                  <span className="row-title">
-                    <KindTag kind={x.type} />
-                    {x.title}
-                  </span>
-                  <small className="muted">{x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small>
-                </div>
-                {admin && (
-                  <div className="row-actions">
-                    <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
-                  </div>
-                )}
-              </li>
-            ))}
-            {(musicExcluded ?? []).map((x) => (
-              <li key={`${x.kind}-${x.mbid}`} className="row">
-                <div className="row-main">
-                  <span className="row-title">
-                    <KindTag kind="music" />
-                    {x.title}{x.artistName ? ` · ${x.artistName}` : ''}
-                  </span>
-                  <small className="muted">{x.kind === 'artist' ? 'Artist' : 'Album'}{x.reason ? ` · ${x.reason}` : ''}</small>
-                </div>
-                {admin && (
-                  <div className="row-actions">
-                    <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/exclusions/${x.kind}/${x.mbid}`, { method: 'DELETE' }), reloadMusicEx)}>Allow again</button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
+        {bothExcludedReady && totalExcluded === 0 ? <div className="settings-empty"><p>Nothing excluded.</p></div> : (
+          <div className="settings-stack">
+            {excludedError && (
+              <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                <p className="s-problem" style={{ margin: 0 }}>Couldn’t load movie and TV exclusions: {excludedError}</p>
+                <button type="button" className="pill pill-glass pill-sm" onClick={reloadEx}>Retry</button>
+              </div>
+            )}
+            {musicExcludedError && (
+              <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                <p className="s-problem" style={{ margin: 0 }}>Couldn’t load music exclusions: {musicExcludedError}</p>
+                <button type="button" className="pill pill-glass pill-sm" onClick={reloadMusicEx}>Retry</button>
+              </div>
+            )}
+            {totalExcluded > 0 && (
+              <ul className="rows">
+                {(excluded ?? []).map((x) => (
+                  <li key={`${x.type}-${x.tmdbId}`} className="row">
+                    <div className="row-main">
+                      <span className="row-title">
+                        <KindTag kind={x.type} />
+                        {x.title}
+                      </span>
+                      <small className="muted">{x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small>
+                    </div>
+                    {admin && (
+                      <div className="row-actions">
+                        <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+                {(musicExcluded ?? []).map((x) => (
+                  <li key={`${x.kind}-${x.mbid}`} className="row">
+                    <div className="row-main">
+                      <span className="row-title">
+                        <KindTag kind="music" />
+                        {x.title}{x.artistName ? ` · ${x.artistName}` : ''}
+                      </span>
+                      <small className="muted">{x.kind === 'artist' ? 'Artist' : 'Album'}{x.reason ? ` · ${x.reason}` : ''}</small>
+                    </div>
+                    {admin && (
+                      <div className="row-actions">
+                        <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/exclusions/${x.kind}/${x.mbid}`, { method: 'DELETE' }), reloadMusicEx)}>Allow again</button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {excludedPending && <p className="muted">Loading…</p>}
+          </div>
         )}
       </Panel>
     </>

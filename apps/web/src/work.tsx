@@ -1,7 +1,7 @@
 // Library side of a title: monitoring, episodes, manual release search, files and renames. Plus artist pages.
 import { Icon, localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type React from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -1040,6 +1040,8 @@ export function AddArtist({ defaultKind = 'artist', onAdded }: { defaultKind?: '
     primaryType?: string | null; disambiguation: string; country?: string | null; coverUrl?: string | null; inLibrary: boolean;
   }[]>();
   const [busy, setBusy] = useState<string>();
+  const searchSeq = useRef(0);
+  const activeKind = useRef<'artist' | 'album' | 'track'>(defaultKind);
   const navigate = useNavigate();
   const fmtLen = (ms?: number | null) => {
     if (!ms || ms <= 0) return '';
@@ -1050,10 +1052,26 @@ export function AddArtist({ defaultKind = 'artist', onAdded }: { defaultKind?: '
     kind === 'artist' ? ({ to: '/music/artist/$mbid' as const, params: { mbid: h.mbid } })
       : kind === 'album' ? ({ to: '/music/album/$mbid' as const, params: { mbid: h.mbid } })
       : ({ to: '/music/song/$mbid' as const, params: { mbid: h.mbid } });
+  const selectKind = (next: 'artist' | 'album' | 'track') => {
+    searchSeq.current += 1;
+    activeKind.current = next;
+    setKind(next);
+    setHits(undefined);
+  };
   const find = async (nextKind = kind) => {
     if (!q.trim()) return;
+    const seq = ++searchSeq.current;
+    activeKind.current = nextKind;
     setHits(undefined);
-    setHits(await api(`/music/search?q=${encodeURIComponent(q)}&type=${nextKind}`).catch((e: Error) => { toast(e.message); return []; }) as typeof hits);
+    try {
+      const res = await api<NonNullable<typeof hits>>(`/music/search?q=${encodeURIComponent(q)}&type=${nextKind}`);
+      if (seq !== searchSeq.current || activeKind.current !== nextKind) return;
+      setHits(res);
+    } catch (e) {
+      if (seq !== searchSeq.current || activeKind.current !== nextKind) return;
+      toast((e as Error).message);
+      setHits([]);
+    }
   };
   const add = async (h: NonNullable<typeof hits>[number]) => {
     setBusy(h.mbid);
@@ -1117,9 +1135,9 @@ export function AddArtist({ defaultKind = 'artist', onAdded }: { defaultKind?: '
     <div className="add-artist">
       <div className="toolbar">
         <div className="chips" role="group" aria-label="Search music by">
-          <button type="button" aria-pressed={kind === 'track'} onClick={() => { setKind('track'); setHits(undefined); }}>Songs</button>
-          <button type="button" aria-pressed={kind === 'album'} onClick={() => { setKind('album'); setHits(undefined); }}>Albums</button>
-          <button type="button" aria-pressed={kind === 'artist'} onClick={() => { setKind('artist'); setHits(undefined); }}>Artists</button>
+          <button type="button" aria-pressed={kind === 'track'} onClick={() => selectKind('track')}>Songs</button>
+          <button type="button" aria-pressed={kind === 'album'} onClick={() => selectKind('album')}>Albums</button>
+          <button type="button" aria-pressed={kind === 'artist'} onClick={() => selectKind('artist')}>Artists</button>
         </div>
         <div className="inline-form grow">
           <input
@@ -1137,7 +1155,7 @@ export function AddArtist({ defaultKind = 'artist', onAdded }: { defaultKind?: '
           {hits.map((h) => (
             <li key={h.mbid} className="row">
               {h.coverUrl && (
-                <Link {...linkFor(h)}>
+                <Link {...linkFor(h)} aria-label={h.name}>
                   <img className="row-poster" src={img(h.coverUrl)} alt="" loading="lazy" style={{ width: 44, height: 44, objectFit: 'cover' }} />
                 </Link>
               )}

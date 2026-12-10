@@ -132,8 +132,11 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
       if (n === 0) return;
       return reply.code(401).send({ error: 'Sign in to continue' });
     }
-    if (req.method !== 'GET' && !req.user.roles.includes('admin') && !MEMBER_WRITES.some((p) => p.test(path))) {
-      return reply.code(403).send({ error: 'Only an admin can change this' });
+    if (req.method !== 'GET' && !req.user.roles.includes('admin')) {
+      const memberOk = MEMBER_WRITES.some((p) => p.test(path))
+        || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
+        || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'));
+      if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
   });
 }

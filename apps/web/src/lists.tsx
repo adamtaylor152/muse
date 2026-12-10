@@ -127,17 +127,21 @@ export function ListsPage() {
   useEffect(() => {
     setError(undefined);
     if (link || q.trim().length < 2) { setFound(undefined); setFoundMusic(undefined); return; }
+    let live = true;
     const t = setTimeout(() => {
       if (tab === 'music') {
-        void api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => setFoundMusic(r.lists), () => setFoundMusic([]));
+        void api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then(
+          (r) => { if (live) setFoundMusic(r.lists); },
+          () => { if (live) setFoundMusic([]); },
+        );
       } else {
         void Promise.all([
           api<{ lists: ListSummary[] }>(`/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.lists, () => [] as ListSummary[]),
           api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.lists, () => [] as MusicListSummary[]),
-        ]).then(([v, m]) => { setFound(v); setFoundMusic(m); });
+        ]).then(([v, m]) => { if (live) { setFound(v); setFoundMusic(m); } });
       }
     }, 350);
-    return () => clearTimeout(t);
+    return () => { live = false; clearTimeout(t); };
   }, [q, link, tab]);
   const open = async (e: FormEvent) => {
     e.preventDefault();

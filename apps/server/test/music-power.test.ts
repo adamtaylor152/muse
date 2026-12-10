@@ -11,7 +11,7 @@ import { MusicBrainz } from '@muse/metadata';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { migrate } from '../src/migrate.ts';
-import { parsePlaylistText, postProcessMusicImport } from '../src/music-power.ts';
+import { fetchPublicPlaylistLines, isPublicIp, parsePlaylistText, postProcessMusicImport, syncMusicListPlaylists } from '../src/music-power.ts';
 import { refreshPlays } from '../src/plays.ts';
 
 const url = process.env.DATABASE_URL;
@@ -131,7 +131,16 @@ const stubFetch = (async (input: string | URL | Request, init?: RequestInit) => 
         }],
       });
     }
-    if (u.pathname.startsWith('/api/v0/searches/')) return new Response('', { status: 204 });
+    if (u.pathname.startsWith('/api/v0/searches/')) {
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      return Response.json({
+        id: 's1', isComplete: true, state: 'Completed',
+        responses: [{
+          username: 'vinylpeer', fileCount: 1, hasFreeUploadSlot: true, queueLength: 0,
+          files: [{ filename: 'Music/Echo Bay/Neon Coast/01 Night Drive.flac', size: 35_000_000, bitDepth: 24 }],
+        }],
+      });
+    }
     if (u.pathname.startsWith('/api/v0/transfers/downloads') && init?.method === 'POST') return new Response('', { status: 201 });
     if (u.pathname === '/api/v0/transfers/downloads') {
       return Response.json([{
@@ -214,7 +223,7 @@ test('Soulseek (slskd) indexer & download client + Subsonic/Navidrome client + M
 
 test('music power suite: top songs, preview, lyrics, credits, radar, single->album fold, health, post-process, playlist import, scrobble & stats', { skip }, async () => {
   const app = buildApp({ db, fetch: stubFetch });
-  await db.query(`insert into app_user (username, password_hash, roles) values ('alex', $1, '{admin}')`, [await hashPassword('secret-pass')]);
+  await db.query(`insert into app_user (username, password_hash, plex_id, roles) values ('alex', $1, 'plex-alex', '{admin}')`, [await hashPassword('secret-pass')]);
   const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'alex', password: 'secret-pass' } });
   const cookie = String(login.headers['set-cookie']).split(';')[0]!;
   const get = (u: string) => app.inject({ url: u, headers: { cookie } });
@@ -225,9 +234,13 @@ test('music power suite: top songs, preview, lyrics, credits, radar, single->alb
   await mkdir(root, { recursive: true });
   await db.query(`insert into root_folder (path, kind) values ($1, 'music')`, [root]);
 
-  // 1. Add Navidrome/Subsonic media server
+  // 1. Add Navidrome/Subsonic media server + Plex media server for verified scrobbling
   const msRes = await post('/api/media-servers', { kind: 'subsonic', name: 'Navidrome', settings: { url: 'http://subsonic.local', username: 'u', password: 'p' } });
   assert.equal(msRes.statusCode, 201);
+  const subSrvId = msRes.json().id as string;
+  const { rows: [plexSrv] } = await db.query<{ id: string }>(
+    `insert into media_server (kind, name, settings) values ('plex', 'Plex', '{}') returning id`,
+  );
 
   // 2. Artist top tracks, Song credits, LRCLIB lyrics, & 30s audio preview
   const artistDetail = (await get(`/api/music/artist/${ARTIST}`)).json();
@@ -244,12 +257,12 @@ test('music power suite: top songs, preview, lyrics, credits, radar, single->alb
   const preview = (await get('/api/music/preview?artist=Echo%20Bay&title=Night%20Drive')).json();
   assert.match(preview.previewUrl, /itunes\.apple\.com/);
 
-  // 3. Add two standalone songs from Neon Coast, attach a file to one, then test Single → Album Folding
+  // 3. Add two standalone songs from Neon Coast, attach a file without track number to one, then test Single → Album Folding
   const s1 = (await post('/api/music/tracks', { mbid: REC_1 })).json().id as string;
   await post('/api/music/tracks', { mbid: REC_2 });
   const songDir = join(root, 'Echo Bay', 'Neon Coast');
   await mkdir(songDir, { recursive: true });
-  const songFile = join(songDir, '01 Night Drive.mp3');
+  const songFile = join(songDir, 'Night Drive.mp3');
   await writeFile(songFile, 'x'.repeat(2048));
   await db.query(`update work set path = $2 where id = $1`, [s1, songDir]);
   await db.query(`insert into file (work_id, path, size, release_title, facts) values ($1, $2, 2048, 'Echo Bay - Night Drive [MP3 320]', '{"audioFormat":"MP3"}')`, [s1, songFile]);
@@ -263,10 +276,17 @@ test('music power suite: top songs, preview, lyrics, credits, radar, single->alb
   assert.equal(healthBefore.lossyAlbums.length, 1);
   assert.equal(healthBefore.foldableSingles.length, 1);
 
-  // Complete the album & fold standalone songs onto it
+  // Complete the album & fold standalone songs onto it (maps unit by recording MBID even without track number in filename)
   const completed = (await post(`/api/music/albums/${RG_ALBUM}/complete`)).json();
   assert.equal(completed.foldedSongs, 2);
   assert.equal(completed.movedFiles, 1);
+  const { rows: [foldedFile] } = await db.query<{ unit_ids: string[] }>(`select unit_ids from file where path = $1`, [songFile]);
+  assert.equal(foldedFile?.unit_ids.length, 1);
+
+  // Atomic post-processing settings merge preserves sibling keys
+  assert.deepEqual((await put('/api/settings/music-postprocess', { writeTags: true })).json(), { writeTags: true, fetchCoverArt: true, fetchLyrics: true });
+  assert.deepEqual((await put('/api/settings/music-postprocess', { fetchLyrics: false })).json(), { writeTags: true, fetchCoverArt: true, fetchLyrics: false });
+  assert.deepEqual((await put('/api/settings/music-postprocess', { writeTags: false, fetchLyrics: true })).json(), { writeTags: false, fetchCoverArt: true, fetchLyrics: true });
 
   // 4. Post-processing writes cover.jpg and synced .lrc lyrics on import
   const pp = await postProcessMusicImport(db, completed.albumId, [songFile], stubFetch);
@@ -279,23 +299,55 @@ test('music power suite: top songs, preview, lyrics, credits, radar, single->alb
   const radar = (await get('/api/music/radar')).json();
   assert.ok(radar.releases.some((r: { mbid: string }) => r.mbid === RG_ALBUM));
 
-  // 6. Playlist Import (text) + Song-level subscription
+  // 6. Playlist Import (text) + Song-level subscription + Playlist Mirroring on migrated DB
   const imp = (await post('/api/music/playlists/import', { text: 'Echo Bay - Night Drive' })).json();
   assert.equal(imp.matchedCount, 1);
   assert.equal(imp.items[0].match.mbid, REC_1);
 
-  const sub = (await post('/api/music/lists/subscriptions', { listId: `lb-playlist-${PL_ID}`, mode: 'add', options: { addAsSongs: true } })).json();
+  // Seed Subsonic album + child song in media_item and verify playlist mirroring expands album to song IDs and reconciles empty lists
+  await db.query(
+    `insert into media_item (server_id, key, section_key, type, title, work_id, match)
+     values ($1, 'album:alb-1', 'all', 'album', 'Neon Coast', $2, 'matched')
+     on conflict (server_id, key) do update set work_id = excluded.work_id, match = 'matched'`,
+    [subSrvId, completed.albumId],
+  );
+  await db.query(
+    `insert into media_item (server_id, key, section_key, type, parent_key, title, work_id, unit_id, match)
+     values ($1, 'song-1', 'all', 'track', 'album:alb-1', 'Night Drive', $2, $3, 'matched')
+     on conflict (server_id, key) do update set work_id = excluded.work_id, unit_id = excluded.unit_id, match = 'matched'`,
+    [subSrvId, completed.albumId, foldedFile!.unit_ids[0]!],
+  );
+  const subPlaylistCalls: { endpoint: string; songIds: string[] }[] = [];
+  const subMirrorFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (u.hostname === 'subsonic.local') {
+      subPlaylistCalls.push({ endpoint: u.pathname, songIds: u.searchParams.getAll('songId') });
+    }
+    return stubFetch(input, init);
+  }) as unknown as typeof fetch;
+
+  const sub = (await post('/api/music/lists/subscriptions', { listId: `lb-playlist-${PL_ID}`, mode: 'add', options: { addAsSongs: true, syncPlaylist: true } })).json();
   const synced = (await post(`/api/music/lists/subscriptions/${sub.id}/sync`)).json();
   assert.equal(synced.added + synced.owned >= 1, true);
 
-  // 7. ListenBrainz Scrobbling + Music Stats
-  const { rows: [srv] } = await db.query<{ id: string }>(`select id from media_server limit 1`);
+  // Directly verify Subsonic mirroring expands album/artist/recording to song-1 (never album:alb-1) and deletes when empty
+  const mirrorRes = await syncMusicListPlaylists(db, { id: sub.id, title: 'Late Night Mix', options: { syncPlaylist: true } }, [{ kind: 'artist', mbid: ARTIST }], subMirrorFetch);
+  assert.deepEqual(mirrorRes.servers, ['Navidrome']);
+  assert.deepEqual(subPlaylistCalls.at(-1)?.songIds, ['song-1']);
+  const emptyMirrorRes = await syncMusicListPlaylists(db, { id: sub.id, title: 'Late Night Mix', options: { syncPlaylist: true } }, [], subMirrorFetch);
+  assert.deepEqual(emptyMirrorRes.servers, ['Navidrome']);
+  assert.ok(subPlaylistCalls.at(-1)?.endpoint.endsWith('/deletePlaylist.view'));
+
+  // 7. ListenBrainz Scrobbling (scoped strictly to verified media account ID) + Music Stats (viewer visibility & identity grouping)
   await db.query(
     `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, album_title, state, position_ms, duration_ms, at)
      values
-       ($1, 'sess-1', 'tr-1', 'alex', 'alex', 'track', 'Night Drive', 'Echo Bay', 'Neon Coast', 'playing', 0, 230000, now() - interval '1 hour'),
-       ($1, 'sess-1', 'tr-1', 'alex', 'alex', 'track', 'Night Drive', 'Echo Bay', 'Neon Coast', 'stopped', 230000, 230000, now() - interval '56 minutes')`,
-    [srv!.id],
+       ($1, 'sess-1', 'tr-1', 'plex-alex', 'alex', 'track', 'Night Drive', 'Echo Bay', 'Neon Coast', 'playing', 0, 230000, now() - interval '1 hour'),
+       ($1, 'sess-1', 'tr-1', 'plex-alex', 'alex', 'track', 'Night Drive', 'Echo Bay', 'Neon Coast', 'stopped', 230000, 230000, now() - interval '56 minutes'),
+       ($1, 'sess-spoof', 'tr-2', 'other-plex-id', 'alex', 'track', 'Spoofed Track', 'Other Artist', 'Other Album', 'playing', 0, 200000, now() - interval '50 minutes'),
+       ($1, 'sess-spoof', 'tr-2', 'other-plex-id', 'alex', 'track', 'Spoofed Track', 'Other Artist', 'Other Album', 'stopped', 200000, 200000, now() - interval '46 minutes'),
+       ($1, 'sess-noartist', 'tr-3', 'plex-alex', 'alex', 'track', 'Mystery', null, null, 'stopped', 180000, 180000, now() - interval '2 hours')`,
+    [plexSrv!.id],
   );
   await refreshPlays(db);
   assert.equal((await put('/api/me/listenbrainz', { username: 'alex', token: 'lb-secret-tok', scrobble: true })).statusCode, 200);
@@ -305,8 +357,18 @@ test('music power suite: top songs, preview, lyrics, credits, radar, single->alb
 
   const mstats = (await get('/api/stats/music?days=30')).json();
   assert.equal(mstats.topArtists[0].name, 'Echo Bay');
-  assert.equal(mstats.topTracks[0].title, 'Night Drive');
-  assert.equal(mstats.listening.plays, 1);
+  assert.equal(mstats.topTracks.some((t: { title: string; artist: string }) => t.title === 'Night Drive' && t.artist === 'Echo Bay'), true);
+  assert.equal(mstats.listening.plays >= 2, true);
+
+  // Non-admin user cannot see private listening history in /api/stats/music and cannot use URL playlist import
+  await db.query(`insert into app_user (username, password_hash, plex_id, roles, share_activity) values ('sam', $1, 'plex-sam', '{request}', false)`, [await hashPassword('secret-pass')]);
+  const samLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'sam', password: 'secret-pass' } });
+  const samCookie = String(samLogin.headers['set-cookie']).split(';')[0]!;
+  const samStats = (await app.inject({ url: '/api/stats/music?days=30', headers: { cookie: samCookie } })).json();
+  assert.equal(samStats.listening.plays, 0);
+  assert.equal(samStats.topTracks.length, 0);
+  const samUrlImport = await app.inject({ method: 'POST', url: '/api/music/playlists/import', headers: { cookie: samCookie }, payload: { url: 'https://example.com/list.m3u' } });
+  assert.equal(samUrlImport.statusCode, 403);
 });
 
 test('music aggregator routing, unimplemented fallback & series release_group parsing', async () => {
@@ -348,6 +410,7 @@ test('music aggregator routing, unimplemented fallback & series release_group pa
   await mf('https://api.listenbrainz.org/1/playlist/p1', { headers: { authorization: 'Token user-secret' } });
   await mf('https://api.listenbrainz.org/1/submit-listens', { method: 'POST', body: '{}' });
   assert.equal(directHits.length, 2);
+  assert.equal(aggHits.length, 1);
 
   // Unimplemented /v1/music/* route returns undefined from musicJson & falls back cleanly without breaking main aggregator
   const disc = await agg.musicJson('/v1/music/discover');
@@ -372,4 +435,62 @@ test('music aggregator routing, unimplemented fallback & series release_group pa
   assert.equal(s.items?.length, 1);
   assert.equal(s.items?.[0]?.title, 'OK Computer');
   assert.equal(s.items?.[0]?.position, 1);
+});
+
+test('public playlist URL fetch enforces public-only IPs, redirect re-validation, and streaming byte cap', async () => {
+  // IP classification
+  assert.equal(isPublicIp('93.184.216.34'), true);
+  assert.equal(isPublicIp('2606:2800:220:1:248:1893:25c8:1946'), true);
+  for (const bad of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1', '2001:db8::1']) {
+    assert.equal(isPublicIp(bad), false, `expected ${bad} to be rejected`);
+  }
+
+  // Reject private/local URLs and non-http schemes before fetching
+  let fetchCalled = 0;
+  const mockFetch = (async () => { fetchCalled++; return new Response('ok'); }) as unknown as typeof fetch;
+  await assert.rejects(() => fetchPublicPlaylistLines('http://127.0.0.1/list.m3u', { fetch: mockFetch }), /Private or local/);
+  await assert.rejects(() => fetchPublicPlaylistLines('http://localhost:8080/list.m3u', { fetch: mockFetch }), /Private or local/);
+  await assert.rejects(() => fetchPublicPlaylistLines('file:///etc/passwd', { fetch: mockFetch }), /Only http/);
+  await assert.rejects(
+    () => fetchPublicPlaylistLines('https://internal.example/list.m3u', { fetch: mockFetch, lookup: async () => [{ address: '10.1.2.3', family: 4 }] }),
+    /Private or local/,
+  );
+  assert.equal(fetchCalled, 0);
+
+  // Re-validate redirect target and reject redirect to loopback/private host
+  const redirectFetch = (async (input: string | URL | Request) => {
+    const u = String(input);
+    if (u === 'https://public.example/start') {
+      return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+    }
+    throw new Error('should not fetch private redirect target');
+  }) as unknown as typeof fetch;
+  await assert.rejects(
+    () => fetchPublicPlaylistLines('https://public.example/start', { fetch: redirectFetch, lookup: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    /Private or local/,
+  );
+
+  // Enforce streaming byte cap and cancel oversized stream
+  let cancelled = false;
+  const bigStreamFetch = (async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64).fill(65));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/plain' } });
+  }) as unknown as typeof fetch;
+  await assert.rejects(
+    () => fetchPublicPlaylistLines('https://public.example/huge.m3u', { fetch: bigStreamFetch, lookup: async () => [{ address: '93.184.216.34', family: 4 }], maxBytes: 100 }),
+    /too large/,
+  );
+  assert.equal(cancelled, true);
+
+  // Valid public M3U parses cleanly
+  const okFetch = (async () => new Response('#EXTM3U\n#EXTINF:230,Echo Bay - Night Drive\n', { status: 200, headers: { 'content-type': 'audio/mpegurl' } })) as unknown as typeof fetch;
+  const res = await fetchPublicPlaylistLines('https://public.example/mix.m3u', { fetch: okFetch, lookup: async () => [{ address: '93.184.216.34', family: 4 }] });
+  assert.deepEqual(res.tracks, [{ artist: 'Echo Bay', title: 'Night Drive' }]);
 });

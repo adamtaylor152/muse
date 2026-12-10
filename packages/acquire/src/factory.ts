@@ -22,12 +22,23 @@ export const downloadClientImplementations = Object.keys(CLIENTS);
 export const indexerImplementations = ['torznab', 'newznab', 'slskd'];
 
 export type AcquireConfig =
-  | { implementation: string; settings: ClientSettings }
-  | { implementation: string; settings: Omit<NewznabOptions, 'kind'> }
-  | { implementation: 'slskd'; settings: SlskdOptions };
+  | { implementation: 'slskd'; role: 'indexer'; settings: SlskdOptions }
+  | { implementation: 'slskd'; role?: 'client'; settings: ClientSettings }
+  | { implementation: string; role: 'indexer'; settings: Omit<NewznabOptions, 'kind'> | SlskdOptions }
+  | { implementation: string; role?: 'client'; settings: ClientSettings }
+  | { implementation: string; role?: undefined; settings: Omit<NewznabOptions, 'kind'> };
 
-/** Builds a download client or indexer from `{ implementation, settings }` (implementation is case-insensitive). */
+/**
+ * Builds a download client or indexer from `{ implementation, settings }` (implementation is case-insensitive).
+ * Because `slskd` acts as both a download client and an indexer, it defaults to `SlskdClient`; pass `role: 'indexer'`
+ * (or call `createIndexer`) to construct a `SlskdIndexer`.
+ */
+export function factory(config: { implementation: 'slskd'; role: 'indexer'; settings: SlskdOptions }): SlskdIndexer;
+export function factory(config: { implementation: 'slskd'; role?: 'client'; settings: ClientSettings }): SlskdClient;
+export function factory(config: AcquireConfig): DownloadClient | NewznabIndexer | SlskdIndexer;
 export function factory(config: AcquireConfig): DownloadClient | NewznabIndexer | SlskdIndexer {
+  if (config.role === 'indexer') return createIndexer(config.implementation, config.settings as Omit<NewznabOptions, 'kind'> | SlskdOptions);
+  if (config.role === 'client') return createDownloadClient(config.implementation, config.settings as ClientSettings);
   const impl = config.implementation.toLowerCase();
   if (impl === 'torznab' || impl === 'newznab') {
     const s = config.settings as Omit<NewznabOptions, 'kind'>;

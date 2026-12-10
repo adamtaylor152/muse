@@ -41,8 +41,10 @@ export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, ver
     `select w.kind,
             coalesce(
               (select config from quality_target where id = coalesce($2::uuid, w.target_id)),
-              case when w.kind in ('album', 'track') then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1) end,
-              (select config from quality_target where is_default)
+              case when w.kind in ('album', 'track')
+                then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1)
+                else (select config from quality_target where is_default)
+              end
             ) as config
      from work w where w.id = $1`,
     [workId, version],
@@ -52,7 +54,7 @@ export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, ver
 }
 
 export type WorkInfo = {
-  id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null; artist: string | null;
+  id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null; artist: string | null; album?: string | null;
   aliases: { provider: string; value: string }[]; runtime: number | null; original_language: string | null;
   /** Other names the title is released under (TMDB alternative and original titles). */
   alt_titles: string[];
@@ -66,7 +68,7 @@ export const ALT_TITLES_SQL = `array(select t->>'title' from jsonb_array_element
 
 export async function workInfo(db: pg.Pool, workId: string): Promise<WorkInfo | undefined> {
   const { rows: [w] } = await db.query<WorkInfo>(
-    `select w.id, w.kind, w.title, w.year, w.path, w.root_folder_id, w.metadata->>'artistName' as artist,
+    `select w.id, w.kind, w.title, w.year, w.path, w.root_folder_id, w.metadata->>'artistName' as artist, w.metadata->>'albumTitle' as album,
             coalesce((select json_agg(json_build_object('provider', provider, 'value', value)) from external_id where work_id = w.id and status = 'current'), '[]') as aliases,
             coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime, s.payload->>'original_language' as original_language,
             ${ALT_TITLES_SQL} as alt_titles,
@@ -180,10 +182,106 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
   return out;
 }
 
+const MUSIC_PAREN_DEC = /^\s*(?:\d{4}|@\S+|(?:\d+\s+tracks?.*)|(?:(?:web|cd|vinyl|lp|ep|single|album|flac|mp3|alac|aac|ogg|opus|wav|ape|dsd|dsf|lossless|hi-?res|remaster(?:ed)?|deluxe|explicit|clean|edition|version|bonus|24\s*-?\s*bit|16\s*-?\s*bit|320\s*k(?:bps)?|v0|v2|cbr|vbr|\d+(?:\.\d+)?\s*khz|\d{2}\s*[-/]\s*\d{2,3})[\s·,/+_-]*)+)\s*$/i;
+const MUSIC_FORMAT_TOKEN = /^(?:flac|mp3|alac|aac|ogg|opus|wav|ape|wv|dsd|dsf|m4a|web|web-?dl|web-?rip|cd|cd-?rip|cd-?flac|vinyl|lp|ep|single|lossless|hi-?res|cbr|vbr|v0|v2|320|320k|320kbps|256k|256kbps|192k|192kbps|16bit|24bit|16-?bit|24-?bit|24-?96|24-?48|24-?44|24-?192|44\.?1khz|48khz|96khz|192khz|khz|explicit|clean|remaster(?:ed)?|deluxe|(?:19|20)\d{2})$/i;
+const TRACK_NUM_PREFIX = /^(?:(?:\d{1,2}[-.]|[a-d])\s*)?\d{1,3}(?:\s*[-.)]\s*|\s+)/i;
+const TRACK_NUM_ONLY = /^(?:disc\s*\d+|cd\s*\d+|(?:[a-d]|\d{1,2}[-.])?\d{1,3})$/i;
+
+const isMusicFormatWord = (w: string) =>
+  MUSIC_FORMAT_TOKEN.test(w) || (/^[a-z0-9]+-[a-z0-9]+$/i.test(w) && MUSIC_FORMAT_TOKEN.test(w.split('-')[0]!));
+
+function stripMusicDecorations(raw: string): string {
+  let s = raw.replace(AUDIO, '').trim();
+  s = s.replace(/\[[^\]]*\]|\{[^}]*\}/g, ' ');
+  s = s.replace(/\(([^)]*)\)/g, (m, inner: string) => (MUSIC_PAREN_DEC.test(inner) ? ' ' : m));
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s.includes(' ') && s.includes('.')) {
+    s = s.replace(/-[a-z0-9]+$/i, '').replace(/\./g, ' ');
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function stripTrailingFormatTokens(s: string): string {
+  const words = s.split(/\s+/).filter(Boolean);
+  while (words.length > 1 && isMusicFormatWord(words.at(-1)!)) words.pop();
+  return words.join(' ').trim();
+}
+
+const stripTrackNumber = (s: string) => s.replace(TRACK_NUM_PREFIX, '').trim();
+
+/** Exact recording/album title comparison after stripping release decorations (never substring matching). */
+function matchesMusicRelease(raw: string, title: string, artist?: string | null, kind: 'album' | 'track' = 'track'): boolean {
+  const wantTitle = norm(title);
+  if (!wantTitle) return false;
+  const wantArtist = artist ? norm(artist) : '';
+  const cleaned = stripMusicDecorations(raw);
+  if (!cleaned) return false;
+
+  const parts = cleaned.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
+  while (parts.length > 1 && parts.at(-1)!.split(/\s+/).every(isMusicFormatWord)) parts.pop();
+
+  const matchesTitleText = (candidate: string) => {
+    if (norm(stripTrailingFormatTokens(candidate)) === wantTitle) return true;
+    if (kind === 'track' && norm(stripTrailingFormatTokens(stripTrackNumber(candidate))) === wantTitle) return true;
+    return false;
+  };
+
+  if (wantArtist) {
+    if (parts.length >= 2) {
+      const artistIdx = parts.findIndex((p) => norm(p) === wantArtist || norm(stripTrackNumber(p)) === wantArtist);
+      if (artistIdx >= 0) {
+        const rest = parts.filter((_, i) => i !== artistIdx);
+        if (matchesTitleText(rest.join(' - '))) return true;
+        if (kind === 'track' && rest.length >= 2 && matchesTitleText(rest.at(-1)!)) return true;
+        return false;
+      }
+    }
+    const whole = norm(stripTrailingFormatTokens(cleaned));
+    if (whole.startsWith(`${wantArtist} `)) {
+      const afterArtist = whole.slice(wantArtist.length).trim();
+      if (afterArtist === wantTitle) return true;
+      if (kind === 'track' && norm(stripTrackNumber(afterArtist)) === wantTitle) return true;
+    }
+    return false;
+  }
+
+  if (matchesTitleText(parts.join(' - '))) return true;
+  if (parts.length >= 2 && matchesTitleText(parts.at(-1)!)) return true;
+  return false;
+}
+
+/** Verifies whether an audio filename in a download belongs to a standalone track work. */
+function matchesTrackFile(filePath: string, w: Pick<WorkInfo, 'title' | 'artist' | 'album'>): boolean {
+  const stem = basename(filePath, extname(filePath));
+  if (matchesMusicRelease(stem, w.title, w.artist, 'track')) return true;
+  const wantTitle = norm(w.title);
+  if (!wantTitle) return false;
+  const cleaned = stripMusicDecorations(stem);
+  if (!cleaned) return false;
+  const parts = cleaned.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
+  while (parts.length > 1 && parts.at(-1)!.split(/\s+/).every(isMusicFormatWord)) parts.pop();
+  const isTitle = (s: string) =>
+    norm(stripTrailingFormatTokens(s)) === wantTitle
+    || norm(stripTrailingFormatTokens(stripTrackNumber(s))) === wantTitle;
+  if (isTitle(parts.join(' - '))) return true;
+  if (parts.length >= 2) {
+    const leading = parts.slice(0, -1);
+    const wantAlbum = w.album ? norm(w.album) : '';
+    const wantArtist = w.artist ? norm(w.artist) : '';
+    const leadingAllowed = leading.every((p) =>
+      TRACK_NUM_ONLY.test(p)
+      || (wantArtist && (norm(p) === wantArtist || norm(stripTrackNumber(p)) === wantArtist))
+      || (wantAlbum && (norm(p) === wantAlbum || norm(stripTrackNumber(p)) === wantAlbum)),
+    );
+    if (leadingAllowed && isTitle(parts.at(-1)!)) return true;
+  }
+  return false;
+}
+
 /** Only releases that are really this title (and this season/episode). */
 function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string): boolean {
-  // Music releases are "Artist - Album/Song (Year) [Format]": both names must appear.
-  if (isMusicKind(w.kind)) return norm(raw).includes(norm(w.title)) && (!w.artist || norm(raw).includes(norm(w.artist)));
+  // Music releases are "Artist - Album/Song (Year) [Format]": compare title after stripping release decorations.
+  if (isMusicKind(w.kind)) return matchesMusicRelease(raw, w.title, w.artist, w.kind as 'album' | 'track');
   if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
   if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
   if (want.season !== undefined) {
@@ -202,6 +300,9 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   opts: { raw?: IndexerRelease[]; text?: string; anyTitle?: boolean } = {}): Promise<{ work: WorkInfo; want: Want; decisions: Decision[]; target: QualityTarget }> {
   const w = await workInfo(db, workId);
   if (!w) throw Object.assign(new Error('Title not found'), { statusCode: 404 });
+  if (version && (isMusicKind(w.kind) || w.kind === 'artist')) {
+    throw Object.assign(new Error('Extra versions are not supported for music'), { statusCode: 400 });
+  }
   const ws = want ? [want] : await wants(db, w, version);
   const target = await targetFor(db, workId, version);
   const wnt = ws[0] ?? { unitIds: [], label: w.title };
@@ -473,6 +574,12 @@ export async function unitsFor(db: pg.Pool, workId: string, season?: number, epi
  * for every episode it holds, so the other episodes don't send the same release again.
  */
 export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { release: IndexerRelease; verdict?: string }, f?: Fetch, version: Version = null) {
+  if (version) {
+    const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [workId]);
+    if (wk && (isMusicKind(wk.kind) || wk.kind === 'artist')) {
+      throw Object.assign(new Error('Extra versions are not supported for music'), { statusCode: 400 });
+    }
+  }
   const p = parse(d.release.title);
   if (p.season !== undefined && (p.seasonPack || (p.episodes?.length ?? 0) > 1)) {
     unitIds = [...new Set([...unitIds, ...await unitsFor(db, workId, p.season, p.seasonPack ? undefined : p.episodes)])];
@@ -788,7 +895,13 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
   let folder = w.path;
   if (!folder && isMusicKind(w.kind)) {
     const { rows: [m] } = await db.query<{ id: string; path: string; artist: string | null; album: string | null }>(
-      `select r.id, r.path, (select metadata->>'artistName' from work where id = $1) as artist, (select metadata->>'albumTitle' from work where id = $1) as album from root_folder r where r.kind = 'music' order by created_at limit 1`, [w.id]);
+      `select r.id, r.path, (select metadata->>'artistName' from work where id = $1) as artist, (select metadata->>'albumTitle' from work where id = $1) as album
+       from root_folder r
+       where r.kind = 'music'
+       order by (r.id = $2::uuid) desc nulls last, r.created_at
+       limit 1`,
+      [w.id, w.root_folder_id],
+    );
     if (!m) return undefined;
     const artist = m.artist ?? 'Unknown artist';
     const audioFormat = facts.mediaInfo?.musicFormat ? label(facts.mediaInfo.musicFormat) : undefined;
@@ -800,7 +913,13 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
       name(naming.artistFolder ?? '{artist}', { artist, title: artist }),
       sub,
     );
-    await db.query(`update work set path = $2, root_folder_id = $3 where id = $1`, [w.id, folder, m.id]);
+    if (w.kind === 'album') {
+      await db.query(`update work set path = $2, root_folder_id = $3 where id = $1`, [w.id, folder, m.id]);
+    } else {
+      // Standalone tracks share their album/Singles folder with other tracks, so keep work.path null (unique work_path index).
+      await db.query(`update work set root_folder_id = $2 where id = $1 and root_folder_id is distinct from $2`, [w.id, m.id]);
+    }
+    w.root_folder_id = m.id;
   }
   if (!folder) {
     const kind = w.kind === 'movie' ? 'movie' : 'series';
@@ -831,28 +950,61 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
 
 async function place(from: string, to: string, hardlinkOnly: boolean, minFreeSpaceMb = 0, move = false) {
   await mkdir(dirname(to), { recursive: true });
-  if (move) {
-    if (await exists(to)) return;
-    // Same drive: an instant rename. Another drive: copy (space checked), then remove the original.
-    const moved = await rename(from, to).then(() => true, (err: NodeJS.ErrnoException) => { if (err.code !== 'EXDEV') throw err; return false; });
-    if (moved) return;
-    await place(from, to, false, minFreeSpaceMb);
-    await unlink(from);
-    return;
-  }
-  try {
-    await link(from, to);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EEXIST') return;
-    if (hardlinkOnly) throw new Error(`Couldn’t hardlink ${basename(from)} (${code}). Put downloads and the library on the same drive, or turn off hardlink-only mode.`);
-    // A hardlink takes no space; a copy does, so check the library drive first.
+  const src = await stat(from);
+  const dst = await stat(to).catch(() => undefined);
+  if (dst && src.ino !== 0 && dst.ino === src.ino && dst.dev === src.dev) return;
+
+  const tmp = join(dirname(to), `.${basename(to)}.muse-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const copyStaged = async () => {
     if (minFreeSpaceMb > 0) {
-      const [fs, size] = await Promise.all([statfs(dirname(to)), stat(from).then((s) => s.size)]);
-      const freeMb = (fs.bavail * fs.bsize - size) / 1e6;
+      const fs = await statfs(dirname(to));
+      const freeMb = (fs.bavail * fs.bsize - src.size) / 1e6;
       if (freeMb < minFreeSpaceMb) throw new Error(`Not enough space to copy ${basename(from)}: the library drive would have ${Math.max(0, Math.round(freeMb))} MB left, under your ${minFreeSpaceMb} MB minimum.`);
     }
-    await copyFile(from, to);
+    await copyFile(from, tmp);
+  };
+  const verifyStaged = async () => {
+    const staged = await stat(tmp);
+    if (!staged.isFile() || staged.size !== src.size) {
+      throw new Error(`Staged replacement for ${basename(to)} failed verification (expected ${src.size} bytes, got ${staged.size})`);
+    }
+  };
+
+  try {
+    if (move) {
+      let staged = false;
+      try {
+        await link(from, tmp);
+        staged = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (!dst && code !== 'EXDEV') {
+          const moved = await rename(from, to).then(() => true, (e: NodeJS.ErrnoException) => { if (e.code !== 'EXDEV') throw e; return false; });
+          if (moved) return;
+        }
+        await copyStaged();
+        staged = true;
+      }
+      if (staged) {
+        await verifyStaged();
+        await rename(tmp, to);
+        await unlink(from);
+      }
+      return;
+    }
+
+    try {
+      await link(from, tmp);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (hardlinkOnly) throw new Error(`Couldn’t hardlink ${basename(from)} (${code}). Put downloads and the library on the same drive, or turn off hardlink-only mode.`);
+      await copyStaged();
+    }
+    await verifyStaged();
+    await rename(tmp, to);
+  } catch (err) {
+    await unlink(tmp).catch(() => undefined);
+    throw err;
   }
 }
 
@@ -930,8 +1082,8 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
   const hardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
   const extras = sideFiles(media);
   const planned = await plannedPath(db, w, facts, extname(file));
-  // Rename off: same folder layout, original file name (albums and tracks are named by track).
-  const to = planned && !media.renameOnImport && !isMusicKind(w.kind) ? join(dirname(planned), basename(file)) : planned;
+  // Rename off: same folder layout, original file name.
+  const to = planned && !media.renameOnImport ? join(dirname(planned), basename(file)) : planned;
   if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
   const subs = extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : [];
   await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
@@ -967,6 +1119,28 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, `No ${kindWord} files in the download`]);
     await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: `No ${kindWord} files found in ${path}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
     return;
+  }
+  if (w.kind === 'track') {
+    const matched = files.filter((file) => matchesTrackFile(file, w));
+    if (matched.length !== 1) {
+      const reason = matched.length === 0
+        ? `Couldn’t verify which audio file in ${path} matches “${w.title}” (${files.length} audio ${files.length === 1 ? 'file' : 'files'} found). Choose the file to import manually.`
+        : `Multiple audio files in ${path} match “${w.title}” (${matched.map((f) => basename(f)).join(', ')}). Choose which file to import manually.`;
+      await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, reason]);
+      await raise(db, {
+        kind: 'import-ambiguous',
+        workId: w.id,
+        title: `Pick the file to import for ${w.title}`,
+        detail: reason,
+        actions: [
+          { label: 'Choose file manually', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(path)}&kind=music&autostart=1` } },
+          { label: 'Dismiss', action: 'dismiss' },
+        ],
+        dedupeKey: `import:${grabId}`,
+      });
+      return;
+    }
+    files.splice(0, files.length, matched[0]!);
   }
   const priorAlbumFiles = isMusicKind(w.kind)
     ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
@@ -1013,8 +1187,10 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       await enqueue(db, 'fetch-subtitles', { workId: w.id }, { dedupeKey: `fetch-subtitles:${w.id}`, priority: -3 });
     }
   }
-  // If a media server is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
-  const hasServer = (await db.query(`select 1 from media_server limit 1`)).rowCount! > 0;
+  // If a media server that confirms this kind of title is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
+  const confirmingKinds = w.kind === 'movie' || w.kind === 'series' ? ['plex', 'jellyfin', 'emby'] : [];
+  const hasServer = confirmingKinds.length > 0
+    && (await db.query(`select 1 from media_server where kind = any ($1::text[]) limit 1`, [confirmingKinds])).rowCount! > 0;
   if (hasServer) {
     await db.query(`update request set status = 'imported' where work_id = $1 and status = 'approved'`, [w.id]);
   } else {
@@ -1183,12 +1359,9 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
   );
 
   const parsedNorm = norm(parsed.title);
-  const rawNorm = norm(input.title);
   const candidates = works.filter((w) => {
     if (isMusicKind(w.kind)) {
-      const alb = norm(w.title);
-      const art = norm(w.artist ?? '');
-      return Boolean(alb && rawNorm.includes(alb) && (!art || rawNorm.includes(art)));
+      return matchesMusicRelease(input.title, w.title, w.artist, w.kind as 'album' | 'track');
     }
     return w.titles.some((t) => t && norm(t) === parsedNorm);
   });

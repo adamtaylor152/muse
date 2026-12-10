@@ -435,3 +435,64 @@ test('artwork, metadata curation, server health, bandwidth, and maintenance call
   assert.ok(calls.some((c) => c.method === 'PUT' && c.url.includes('/library/clean/bundles')));
   assert.ok(calls.some((c) => c.method === 'PUT' && c.url.includes('/library/optimize?async=1')));
 });
+
+test('replaceAudioPlaylist preserves existing entries until PUT succeeds, handles empty clear, and recreates on 404', async () => {
+  const ops: string[] = [];
+  let putFails = true;
+  let playlistGone = false;
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    ops.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/playlists' && method === 'POST') {
+      return Response.json({ MediaContainer: { Metadata: [{ ratingKey: 'pl-new' }] } });
+    }
+    if (playlistGone && u.pathname.startsWith('/playlists/pl-1')) {
+      return new Response('Not found', { status: 404 });
+    }
+    if (u.pathname === '/playlists/pl-1/items' && method === 'GET') {
+      return Response.json({ MediaContainer: { Metadata: [{ ratingKey: '10', playlistItemID: 1001 }, { ratingKey: '11', playlistItemID: 1002 }] } });
+    }
+    if (u.pathname === '/playlists/pl-1/items' && method === 'PUT') {
+      if (putFails) return new Response('Boom', { status: 500 });
+      return Response.json({ MediaContainer: { leafCountAdded: 2 } });
+    }
+    if (u.pathname.startsWith('/playlists/pl-1/items') && method === 'DELETE') {
+      return new Response('', { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch: fetchImpl });
+
+  // #102: Failed PUT must NOT delete existing items
+  await assert.rejects(() => s.replaceAudioPlaylist('pl-1', 'mid', ['20', '21'], { title: 'Mix' }), HttpError);
+  assert.ok(!ops.some((op) => op.startsWith('DELETE ')), 'existing playlist must stay untouched when PUT fails');
+
+  // #102: Successful PUT appends replacement tracks BEFORE deleting superseded playlistItemIDs
+  ops.length = 0;
+  putFails = false;
+  const kept = await s.replaceAudioPlaylist('pl-1', 'mid', ['20', '21'], { title: 'Mix' });
+  assert.equal(kept, 'pl-1');
+  assert.deepEqual(ops, [
+    'GET /playlists/pl-1/items',
+    'PUT /playlists/pl-1/items',
+    'DELETE /playlists/pl-1/items/1001',
+    'DELETE /playlists/pl-1/items/1002',
+  ]);
+
+  // #102: Empty keys list deliberately clears the playlist
+  ops.length = 0;
+  await s.replaceAudioPlaylist('pl-1', 'mid', []);
+  assert.deepEqual(ops, ['DELETE /playlists/pl-1/items']);
+
+  // #47: Deleted (404) playlist is recreated when title is provided and returns new ratingKey
+  ops.length = 0;
+  playlistGone = true;
+  const recreated = await s.replaceAudioPlaylist('pl-1', 'mid', ['20', '21'], { title: 'Mix' });
+  assert.equal(recreated, 'pl-new');
+  assert.ok(ops.includes('POST /playlists'));
+
+  // Without title, 404 propagates so callers without title still know it is missing
+  await assert.rejects(() => s.replaceAudioPlaylist('pl-1', 'mid', ['20']), (e: unknown) => e instanceof HttpError && e.status === 404);
+});
