@@ -17,7 +17,7 @@ import {
   matchVideoItem,
   parseNfoContent,
 } from './library-import.ts';
-import { mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
+import { mediaInfoPatch, mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 
 export type RootFolder = { id: string; path: string; kind: 'movie' | 'series' | 'music' };
@@ -214,7 +214,7 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
 
   const { rows: known } = await db.query<{ path: string; size: string; mtime: Date | null }>(`select path, size, mtime from file where work_id = $1`, [workId]);
   const byPath = new Map(known.map((k) => [k.path, k]));
-  const changed: { path: string; size: number; mtime: Date; facts: object }[] = [];
+  const changed: { path: string; size: number; mtime: Date; facts: object; probePatch: object | null }[] = [];
   for (const f of files) {
     const k = byPath.get(f.path);
     byPath.delete(f.path);
@@ -224,7 +224,7 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     }
     const baseFacts = fileFacts(f.path);
     const probed = await probeFile(f.path, probeRunner).catch(() => null);
-    changed.push({ ...f, facts: mergeMediaInfo(baseFacts, probed) });
+    changed.push({ ...f, facts: mergeMediaInfo(baseFacts, probed), probePatch: probed ? mediaInfoPatch(probed) : null });
   }
   if (changed.length) {
     // One statement per title folder, however many episodes it holds.
@@ -232,10 +232,19 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
       `insert into file (work_id, path, size, mtime, release_title, facts)
        select $1, p, s, m, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::timestamptz[], $5::text[], $6::text[]) as t(p, s, m, r, f)
        on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime,
-         -- Same size: the same file (touched, or never stamped). Keep the facts from its release name: a renamed file's name has fewer.
+         -- Same size: keep release-name provenance; fresh probe fields are merged right below.
          facts = case when file.size = excluded.size then file.facts else excluded.facts end`,
       [workId, changed.map((f) => f.path), changed.map((f) => f.size), changed.map((f) => f.mtime), changed.map((f) => basename(f.path)), changed.map((f) => JSON.stringify(f.facts))],
     );
+    const probedChanged = changed.filter((f) => f.probePatch !== null);
+    if (probedChanged.length) {
+      await db.query(
+        `update file f set facts = coalesce(f.facts, '{}'::jsonb) || t.pp::jsonb
+         from unnest($1::text[], $2::text[]) as t(p, pp)
+         where f.path = t.p`,
+        [probedChanged.map((f) => f.path), probedChanged.map((f) => JSON.stringify(f.probePatch))],
+      );
+    }
     result.added = changed.length;
   }
   if (byPath.size) {

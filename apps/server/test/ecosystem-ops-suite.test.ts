@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { DelugeClient, RTorrentClient } from '@muse/acquire';
 import { Tmdb } from '@muse/metadata';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import { stableArrId } from '../src/compat-arr.ts';
 import { clearLogs, compareSemver, recordLog, redactText } from '../src/diagnostics.ts';
 import { migrate } from '../src/migrate.ts';
 import { badgesForWork, buildOverlayFiltergraph, DEFAULT_OVERLAY_CONFIG } from '../src/overlays.ts';
@@ -12,11 +14,21 @@ const dbUrl = process.env.DATABASE_URL;
 async function freshPool() {
   const schema = `eco_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
   const admin = new pg.Client({ connectionString: dbUrl });
+  let created = false;
   await admin.connect();
-  await admin.query(`create schema ${schema}`);
-  await admin.query(`set search_path to ${schema}, public`);
-  await migrate(admin);
-  await admin.end();
+  try {
+    await admin.query(`create schema ${schema}`);
+    created = true;
+    await admin.query(`set search_path to ${schema}, public`);
+    await migrate(admin);
+  } catch (err) {
+    if (created) {
+      await admin.query(`drop schema if exists ${schema} cascade`).catch(() => undefined);
+    }
+    throw err;
+  } finally {
+    await admin.end().catch(() => undefined);
+  }
   const db = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema},public` });
   return {
     db,
@@ -24,8 +36,11 @@ async function freshPool() {
       await db.end();
       const c = new pg.Client({ connectionString: dbUrl });
       await c.connect();
-      await c.query(`drop schema if exists ${schema} cascade`);
-      await c.end();
+      try {
+        await c.query(`drop schema if exists ${schema} cascade`);
+      } finally {
+        await c.end().catch(() => undefined);
+      }
     },
   };
 }
@@ -60,6 +75,9 @@ function fakeTmdb() {
     }
     if (p.endsWith('/find/81189')) {
       return new Response(JSON.stringify({ tv_results: [{ id: 1396 }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p.endsWith('/find/999503')) {
+      return new Response(JSON.stringify({ status_message: 'Service unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
     }
     if (p.endsWith('/tv/1396')) {
       return new Response(JSON.stringify({
@@ -551,6 +569,437 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
     assert.equal(approvedRow!.status, 'approved');
     const { rows: [fcWork] } = await db.query<{ added_at: string | null }>(`select added_at from work where title = 'Fight Club'`);
     assert.ok(fcWork?.added_at, 'Fight Club was added to library automatically on reaching 2 votes');
+  } finally {
+    await app.close();
+    await cleanup();
+  }
+});
+
+test('Deluge and rTorrent populate seedingSeconds from client metadata', async () => {
+  const deluge = new DelugeClient({
+    url: 'http://deluge.test:8112',
+    password: 'pw',
+    fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+      const { method, id } = JSON.parse(String(init?.body ?? '{}'));
+      const ok = (result: unknown, headers: Record<string, string> = {}) =>
+        new Response(JSON.stringify({ id, result, error: null }), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
+      if (method === 'auth.login') return ok(true, { 'set-cookie': '_session_id=s1; Path=/json' });
+      if (method === 'web.connected') return ok(true);
+      if (method === 'web.update_ui') {
+        return ok({
+          torrents: {
+            abc123: { name: 'Seed.Movie', total_size: 1000, total_done: 1000, progress: 100, eta: 0, state: 'Seeding', ratio: 1.2, seeding_time: 7200 },
+          },
+        });
+      }
+      return ok(null);
+    }) as typeof fetch,
+  });
+  const dItems = await deluge.list();
+  assert.equal(dItems[0]?.seedingSeconds, 7200);
+
+  const finishedTs = Math.floor(Date.now() / 1000) - 3600;
+  const rtorrent = new RTorrentClient({
+    url: 'http://rt.test:8000',
+    fetch: (async () => {
+      const vals = ['EF56', 'Seed.Show', 1000, 1000, 0, 1, 1, 1, '/dl/tv', 'tv', 1500, '', 0, 0, finishedTs];
+      const rowXml = `<value><array><data>${vals.map((v) => (typeof v === 'number' ? `<value><i8>${v}</i8></value>` : `<value><string>${v}</string></value>`)).join('')}</data></array></value>`;
+      return new Response(`<methodResponse><params><param><value><array><data>${rowXml}</data></array></value></param></params></methodResponse>`, {
+        status: 200,
+        headers: { 'content-type': 'text/xml' },
+      });
+    }) as typeof fetch,
+  });
+  const rItems = await rtorrent.list();
+  assert.ok((rItems[0]?.seedingSeconds ?? 0) >= 3590 && (rItems[0]?.seedingSeconds ?? 0) <= 3610);
+});
+
+test('Batch C regressions: compat-arr validation/routing, overlays rank/fingerprint/restore, seeding renames/cross-seed, and request voting safety', { skip: !dbUrl && 'DATABASE_URL not set' }, async () => {
+  const { db, cleanup } = await freshPool();
+  const originalPosterBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const badgedPosterBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 7, 7, 7, 7]);
+  const plexUploads: Uint8Array[] = [];
+  const qb2Added: { url: string; savepath: string }[] = [];
+  const qbRemoved: string[] = [];
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('http://plex.test:32400')) {
+      if (url.includes('/library/metadata/202/posters') && init?.method === 'POST') {
+        const buf = init.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init.body).arrayBuffer());
+        plexUploads.push(buf);
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/thumb/1')) return new Response(originalPosterBytes, { status: 200 });
+      if (url.includes('/library/metadata/202')) {
+        return new Response(JSON.stringify({ MediaContainer: { Metadata: [{ ratingKey: '202', type: 'movie', title: 'The Matrix', thumb: '/library/metadata/202/thumb/1', Media: [] }] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ MediaContainer: {} }), { status: 200 });
+    }
+    if (url.startsWith('http://qbit1.test:8080')) {
+      if (url.includes('/auth/login')) return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=q1; Path=/' } });
+      if (url.includes('/torrents/info')) {
+        return new Response(JSON.stringify([
+          { hash: 'ren11111', name: 'Renamed.Tracker.Release', size: 5_000_000_000, completed: 5_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 2.2, seeding_time: 1200, save_path: '/dl/1', category: 'muse' },
+        ]), { status: 200 });
+      }
+      if (url.includes('/torrents/delete')) {
+        const body = new URLSearchParams(String(init?.body ?? ''));
+        qbRemoved.push(body.get('hashes') ?? '');
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/torrents/add')) return new Response('Ok.', { status: 200 });
+    }
+    if (url.startsWith('http://qbit2.test:8080')) {
+      if (url.includes('/auth/login')) return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=q2; Path=/' } });
+      if (url.includes('/torrents/info')) {
+        return new Response(JSON.stringify([
+          { hash: 'own22222', name: 'Owned.By.Client2', size: 8_000_000_000, completed: 8_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 0.2, seeding_time: 300, save_path: '/dl/client2', category: 'muse' },
+        ]), { status: 200 });
+      }
+      if (url.includes('/torrents/add')) {
+        const fd = init?.body as FormData;
+        qb2Added.push({ url: String(fd.get('urls') ?? ''), savepath: String(fd.get('savepath') ?? '') });
+        return new Response('Ok.', { status: 200 });
+      }
+    }
+    if (url.startsWith('http://deluge-nodur.test:8112')) {
+      const { method, id } = JSON.parse(String(init?.body ?? '{}'));
+      const ok = (result: unknown, headers: Record<string, string> = {}) =>
+        new Response(JSON.stringify({ id, result, error: null }), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
+      if (method === 'auth.login') return ok(true, { 'set-cookie': '_session_id=nd1; Path=/json' });
+      if (method === 'web.connected') return ok(true);
+      if (method === 'web.update_ui') {
+        return ok({ torrents: { nodur111: { name: 'NoDuration.Seed', total_size: 1000, total_done: 1000, progress: 100, eta: 0, state: 'Seeding', ratio: 0.1 } } });
+      }
+      return ok(null);
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const app = buildApp({ db, tmdb: fakeTmdb(), fetch: mockFetch, overlayRenderer: async () => badgedPosterBytes });
+  try {
+    const setupRes = await app.inject({ method: 'POST', url: '/api/auth/setup', payload: { username: 'admin', password: 'password123' } });
+    const adminCookie = setupRes.headers['set-cookie'] as string;
+    const adminApiKey = (await app.inject({ method: 'POST', url: '/api/me/api-key', headers: { cookie: adminCookie } })).json().apiKey as string;
+
+    const mkUser = async (username: string, roles: string[], extra: Record<string, unknown> = {}) => {
+      const r = await app.inject({ method: 'POST', url: '/api/users', headers: { cookie: adminCookie }, payload: { username, password: 'password123', roles, ...extra } });
+      assert.equal(r.statusCode, 201, r.body);
+      const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password: 'password123' } });
+      return { id: r.json().id as string, cookie: login.headers['set-cookie'] as string };
+    };
+    const alice = await mkUser('alice', ['request']);
+    const bob = await mkUser('bob', ['request']);
+    const kid = await mkUser('kid', ['request'], { ratingCap: 'PG' });
+
+    // --- compat-arr: qualityProfileId default reporting (52.26) & selection (52.5) ---
+    await db.query(
+      `insert into quality_target (name, is_default, config) values ('Balanced 1080p', true, '{}'::jsonb)`,
+    );
+    const profilesRes = await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/qualityprofile?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(profilesRes.statusCode, 200);
+    const profiles = profilesRes.json() as { id: number; museId: string; name: string }[];
+    assert.ok(profiles.length >= 1);
+    const defaultProfile = profiles[0]!;
+
+    const { rows: [altTarget] } = await db.query<{ id: string }>(
+      `insert into quality_target (name, is_default, config) values ('Ultra 4K', false, '{}'::jsonb) returning id`,
+    );
+    const altProfileId = stableArrId(altTarget!.id);
+
+    // Unknown qualityProfileId rejected before adding (52.5)
+    const badProfile = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/movie',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tmdbId: 550, qualityProfileId: 999999 },
+    });
+    assert.equal(badProfile.statusCode, 400);
+
+    // Selected qualityProfileId applied on add (52.5)
+    const addWithProfile = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/movie',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tmdbId: 550, qualityProfileId: altProfileId },
+    });
+    assert.equal(addWithProfile.statusCode, 201, addWithProfile.body);
+    assert.equal(addWithProfile.json().qualityProfileId, altProfileId);
+
+    // Movie with no explicit target_id reports effective default profile ID (52.26)
+    const addDefault = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/movie',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tmdbId: 603 },
+    });
+    assert.equal(addDefault.statusCode, 201);
+    assert.equal(addDefault.json().qualityProfileId, defaultProfile.id);
+    const matrixId = addDefault.json().museId as string;
+
+    // Calendar validation rejects arrays and malformed dates (52.20)
+    assert.equal((await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/calendar?start=2025-01-01&start=2025-01-02&apikey=${encodeURIComponent(adminApiKey)}` })).statusCode, 400);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/calendar?start=2025-02-30&apikey=${encodeURIComponent(adminApiKey)}` })).statusCode, 400);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/calendar?start=2025-01-01T00:00:00Z&end=2025-02-01&apikey=${encodeURIComponent(adminApiKey)}` })).statusCode, 200);
+
+    // Pagination rejects floats and non-integers (52.25)
+    assert.equal((await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/queue?pageSize=2.5&apikey=${encodeURIComponent(adminApiKey)}` })).statusCode, 400);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/wanted/missing?page=0&apikey=${encodeURIComponent(adminApiKey)}` })).statusCode, 400);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/queue?page=999999&pageSize=200&apikey=${encodeURIComponent(adminApiKey)}` })).statusCode, 400);
+
+    // Unsupported command rejected without queuing search-missing (52.22)
+    const unsupportedCmd = await app.inject({
+      method: 'POST',
+      url: '/api/compat/sonarr/api/v3/command',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { name: 'SeasonSearch' },
+    });
+    assert.equal(unsupportedCmd.statusCode, 400);
+
+    // RssSync enqueues with { manual: true } (52.23)
+    const rssCmd = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/command',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { name: 'RssSync' },
+    });
+    assert.equal(rssCmd.statusCode, 201);
+    const { rows: [rssJob] } = await db.query<{ payload: { manual?: boolean } }>(`select payload from job where dedupe_key = 'compat:rss-sync' limit 1`);
+    assert.equal(rssJob?.payload?.manual, true);
+
+    // Ambiguous colliding bridge ID rejected with 409 on MoviesSearch (52.21)
+    const idA = '00000000-0000-4000-8000-000000000394';
+    const idB = '00000000-0000-4000-8000-00000000226b';
+    assert.equal(stableArrId(idA), stableArrId(idB));
+    await db.query(`insert into work (id, kind, title, added_at, status) values ($1, 'movie', 'Collide A', now(), 'active'), ($2, 'movie', 'Collide B', now(), 'active')`, [idA, idB]);
+    const ambigCmd = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/command',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { name: 'MoviesSearch', movieIds: [stableArrId(idA)] },
+    });
+    assert.equal(ambigCmd.statusCode, 409);
+
+    // Orphaned episodes excluded from Sonarr /wanted/missing (52.24)
+    const addSeries = await app.inject({
+      method: 'POST',
+      url: '/api/compat/sonarr/api/v3/series',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tvdbId: 81189 },
+    });
+    assert.equal(addSeries.statusCode, 201);
+    const bbId = addSeries.json().museId as string;
+    await db.query(
+      `insert into unit (work_id, kind, title, status, monitored, air_date, numbering)
+       values
+         ($1, 'episode', 'Active Ep', 'active', true, '2020-01-01', '{"aired":{"season":1,"episode":1}}'::jsonb),
+         ($1, 'episode', 'Orphan Ep', 'orphaned', true, '2020-01-02', '{"aired":{"season":1,"episode":2}}'::jsonb)`,
+      [bbId],
+    );
+    const sonarrMissing = await app.inject({ method: 'GET', url: `/api/compat/sonarr/api/v3/wanted/missing?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(sonarrMissing.statusCode, 200);
+    assert.equal(sonarrMissing.json().totalRecords, 1);
+    assert.equal(sonarrMissing.json().records[0].title, 'Active Ep');
+
+    // TVDB lookup upstream 503 propagates as 502 (not 400) (52.27)
+    const tvdbErr = await app.inject({
+      method: 'POST',
+      url: '/api/compat/sonarr/api/v3/series',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tvdbId: 999503 },
+    });
+    assert.equal(tvdbErr.statusCode, 502);
+
+    // Malformed /release/push body (JSON null or missing required fields) rejected with 400 (52.28)
+    const nullPush = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/release/push',
+      headers: { 'x-api-key': adminApiKey, 'content-type': 'application/json' },
+      payload: 'null',
+    });
+    assert.equal(nullPush.statusCode, 400);
+
+    // /queue reports unknown sizeleft as null when no live snapshot exists (52.29)
+    await db.query(
+      `insert into grab (work_id, status, release) values ($1, 'downloading', '{"title":"Matrix.DL","protocol":"torrent","sizeBytes":1000000}'::jsonb)`,
+      [matrixId],
+    );
+    const qRes = await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/queue?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(qRes.statusCode, 200);
+    assert.equal(qRes.json().records[0].sizeleft, null);
+
+    // --- overlays: quality rank (52.37), appearance fingerprint (52.38), restore when final badge disappears (52.39) ---
+    await db.query(
+      `insert into file (work_id, path, size, facts)
+       values
+         ($1, '/media/movies/matrix-2160.mkv', 50000000000, '{"resolution":"2160p"}'::jsonb),
+         ($1, '/media/movies/matrix-720.mkv', 2000000000, '{"resolution":"720p"}'::jsonb)`,
+      [matrixId],
+    );
+    const { rows: [plexSrv] } = await db.query<{ id: string }>(
+      `insert into media_server (kind, name, settings) values ('plex', 'Plex2', '{"url":"http://plex.test:32400","token":"tok"}'::jsonb) returning id`,
+    );
+    await db.query(`insert into media_item (server_id, key, type, title, work_id, section_key) values ($1, '202', 'movie', 'The Matrix', $2, '1')`, [plexSrv!.id, matrixId]);
+
+    await app.inject({
+      method: 'PUT',
+      url: '/api/overlays/config',
+      headers: { cookie: adminCookie },
+      payload: { enabled: true, show4k: true, showHdr: false, showAtmos: false, showRating: false, showLeavingSoon: false, corner: 'top-left', style: 'pill' },
+    });
+    const prev = await app.inject({ method: 'GET', url: '/api/overlays/preview', headers: { cookie: adminCookie } });
+    const prevMatrix = prev.json().items.find((i: { workId: string }) => i.workId === matrixId);
+    assert.deepEqual(prevMatrix.badges.map((b: { label: string }) => b.label), ['4K'], '2160p wins over 720p (52.37)');
+
+    const ovApply1 = await app.inject({ method: 'POST', url: '/api/overlays/apply', headers: { cookie: adminCookie }, payload: { workIds: [matrixId] } });
+    assert.equal(ovApply1.json().applied, 1);
+    assert.equal(plexUploads.length, 1);
+
+    // Changing corner triggers re-apply (52.38)
+    await app.inject({ method: 'PUT', url: '/api/overlays/config', headers: { cookie: adminCookie }, payload: { corner: 'bottom-right' } });
+    const ovApply2 = await app.inject({ method: 'POST', url: '/api/overlays/apply', headers: { cookie: adminCookie }, payload: { workIds: [matrixId] } });
+    assert.equal(ovApply2.json().applied, 1, 'corner change invalidates overlay fingerprint');
+    assert.equal(plexUploads.length, 2);
+
+    // Turning off final badge restores original poster on next apply (52.39)
+    await app.inject({ method: 'PUT', url: '/api/overlays/config', headers: { cookie: adminCookie }, payload: { show4k: false } });
+    const ovApply3 = await app.inject({ method: 'POST', url: '/api/overlays/apply', headers: { cookie: adminCookie }, payload: { workIds: [matrixId] } });
+    assert.equal(ovApply3.json().restored, 1);
+    assert.equal(plexUploads.length, 3);
+    assert.deepEqual([...plexUploads[2]!], [...originalPosterBytes]);
+
+    // --- seeding: indexer rename resilience (52.40), unknown seedingSeconds error (52.41), cross-seed client & mapping (52.14) ---
+    const { rows: [qb1] } = await db.query<{ id: string }>(
+      `insert into download_client (name, implementation, settings, enabled, category, created_at)
+       values ('qBit1', 'qbittorrent', '{"url":"http://qbit1.test:8080","username":"a","password":"b"}'::jsonb, true, 'muse', now() - interval '2 minutes') returning id`,
+    );
+    const { rows: [qb2] } = await db.query<{ id: string }>(
+      `insert into download_client (name, implementation, settings, enabled, category, created_at)
+       values ('qBit2', 'qbittorrent', '{"url":"http://qbit2.test:8080","username":"a","password":"b"}'::jsonb, true, 'muse', now() - interval '1 minute') returning id`,
+    );
+    const { rows: [delNoDur] } = await db.query<{ id: string }>(
+      `insert into download_client (name, implementation, settings, enabled, category, created_at)
+       values ('DelugeNoDur', 'deluge', '{"url":"http://deluge-nodur.test:8112","password":"pw"}'::jsonb, true, 'muse', now()) returning id`,
+    );
+    const { rows: [ixRenamed] } = await db.query<{ id: string }>(
+      `insert into indexer (name, implementation, settings, options, enabled)
+       values ('TrackerRenamed', 'torznab', '{"url":"http://x","apiKey":"k"}'::jsonb, '{"seedRatioLimit":2.0}'::jsonb, true) returning id`,
+    );
+    const { rows: [ixTimeOnly] } = await db.query<{ id: string }>(
+      `insert into indexer (name, implementation, settings, options, enabled)
+       values ('TimeOnlyTracker', 'torznab', '{"url":"http://y","apiKey":"k"}'::jsonb, '{"seedRatioLimit":0,"seedTimeMinutes":60}'::jsonb, true) returning id`,
+    );
+    await db.query(
+      `insert into grab (work_id, client_id, client_item_id, status, release, grabbed_at)
+       values
+         ($1, $2, 'ren11111', 'imported', $5::jsonb, now() - interval '10 minutes'),
+         ($1, $3, 'own22222', 'imported', $6::jsonb, now()),
+         ($1, $4, 'nodur111', 'imported', $7::jsonb, now() - interval '5 minutes')`,
+      [
+        matrixId,
+        qb1!.id,
+        qb2!.id,
+        delNoDur!.id,
+        JSON.stringify({ guid: 'r1', title: 'Renamed.Tracker.Release', downloadUrl: 'http://a', protocol: 'torrent', categories: [2000], indexer: 'OldTrackerName', indexerId: ixRenamed!.id }),
+        JSON.stringify({ guid: 'r2', title: 'Owned.By.Client2', downloadUrl: 'http://b', protocol: 'torrent', categories: [2000], indexer: 'Other' }),
+        JSON.stringify({ guid: 'r3', title: 'NoDuration.Seed', downloadUrl: 'http://c', protocol: 'torrent', categories: [2000], indexer: 'TimeOnlyTracker', indexerId: ixTimeOnly!.id }),
+      ],
+    );
+
+    const enf = await app.inject({ method: 'POST', url: '/api/seeding/enforce', headers: { cookie: adminCookie } });
+    assert.equal(enf.statusCode, 200);
+    assert.ok(qbRemoved.includes('ren11111'), 'seed goal matched via indexerId after indexer rename (52.40)');
+    assert.ok(enf.json().errors.some((e: string) => e.includes('did not report seeding duration')), 'unknown seedingSeconds reported clearly instead of silent zero (52.41)');
+
+    // Cross-seed prefers client owning work's most recent grab (qBit2, not qBit1) (52.14)
+    const csClient2 = await app.inject({
+      method: 'POST',
+      url: '/api/seeding/cross-seed/add',
+      headers: { cookie: adminCookie },
+      payload: { workId: matrixId, downloadUrl: 'magnet:?xt=urn:btih:2222222222222222222222222222222222222222', title: 'Matrix CrossSeed' },
+    });
+    assert.equal(csClient2.statusCode, 201, csClient2.body);
+    assert.equal(csClient2.json().clientName, 'qBit2');
+    assert.equal(csClient2.json().savePath, '/dl/client2');
+    assert.equal(qb2Added[0]?.savepath, '/dl/client2');
+
+    // --- routes-people: music request visibility under cap (52.43), concurrent vote toggles (52.42), close-before-vote (52.48), autoApproveVotes=1 (52.45), TMDB-unavailable guard (52.46), mine/pagination (52.47) ---
+    await app.inject({ method: 'PUT', url: '/api/settings/requests', headers: { cookie: adminCookie }, payload: { autoApproveVotes: 0 } });
+    const kidMusic = await app.inject({
+      method: 'POST',
+      url: '/api/requests/music',
+      headers: { cookie: kid.cookie },
+      payload: { type: 'album', mbid: '11111111-1111-4111-8111-111111111111', title: 'Discovery', artistName: 'Daft Punk' },
+    });
+    assert.equal(kidMusic.statusCode, 201, kidMusic.body);
+    const kidMusicReqId = kidMusic.json().id as string;
+
+    const kidOwn = await app.inject({ method: 'GET', url: '/api/requests?mine=true', headers: { cookie: kid.cookie } });
+    assert.equal(kidOwn.statusCode, 200);
+    assert.equal(kidOwn.json().length, 1, 'kid sees own music request under PG cap (52.43)');
+    assert.equal(kidOwn.json()[0].id, kidMusicReqId);
+
+    // Kid can withdraw initial vote on own music request (52.43)
+    const kidWithdraw = await app.inject({ method: 'POST', url: `/api/requests/${kidMusicReqId}/vote`, headers: { cookie: kid.cookie } });
+    assert.equal(kidWithdraw.statusCode, 200, kidWithdraw.body);
+    assert.equal(kidWithdraw.json().voted, false);
+    assert.equal(kidWithdraw.json().voteCount, 0);
+
+    // Concurrent vote toggles by same user behave like two sequential toggles -> final state: 0 votes (52.42)
+    const [t1, t2] = await Promise.all([
+      app.inject({ method: 'POST', url: `/api/requests/${kidMusicReqId}/vote`, headers: { cookie: bob.cookie } }),
+      app.inject({ method: 'POST', url: `/api/requests/${kidMusicReqId}/vote`, headers: { cookie: bob.cookie } }),
+    ]);
+    assert.equal(t1.statusCode, 200);
+    assert.equal(t2.statusCode, 200);
+    assert.deepEqual([t1.json().voted, t2.json().voted].sort(), [false, true]);
+    const { rows: [voteAfter] } = await db.query<{ n: number }>(`select count(*)::int as n from request_vote where request_id = $1 and user_id = $2`, [kidMusicReqId, bob.id]);
+    assert.equal(voteAfter!.n, 0);
+
+    // Declined request rejects subsequent vote without writing vote (52.48)
+    const dec = await app.inject({ method: 'POST', url: `/api/requests/${kidMusicReqId}/decline`, headers: { cookie: adminCookie }, payload: {} });
+    assert.equal(dec.statusCode, 200);
+    const voteAfterDecline = await app.inject({ method: 'POST', url: `/api/requests/${kidMusicReqId}/vote`, headers: { cookie: alice.cookie } });
+    assert.equal(voteAfterDecline.statusCode, 409);
+
+    // autoApproveVotes = 1 evaluates immediately on requester's initial vote (52.45)
+    await app.inject({ method: 'PUT', url: '/api/settings/requests', headers: { cookie: adminCookie }, payload: { autoApproveVotes: 1 } });
+    const reqAuto1 = await app.inject({
+      method: 'POST',
+      url: '/api/requests',
+      headers: { cookie: alice.cookie },
+      payload: { type: 'movie', tmdbId: 550 },
+    });
+    assert.equal(reqAuto1.statusCode, 201, reqAuto1.body);
+    assert.equal(reqAuto1.json().status, 'approved');
+
+    // Pagination & mine=true work cleanly on GET /api/requests (52.47)
+    const mineAlice = await app.inject({ method: 'GET', url: '/api/requests?mine=true&limit=1&offset=0', headers: { cookie: alice.cookie } });
+    assert.equal(mineAlice.statusCode, 200);
+    assert.equal(mineAlice.json().length, 1);
+
+    // TMDB-unavailable app refuses approval & auto-approval, leaving request pending (52.46)
+    await app.inject({ method: 'PUT', url: '/api/settings/requests', headers: { cookie: adminCookie }, payload: { autoApproveVotes: 2 } });
+    const reqPending = await app.inject({
+      method: 'POST',
+      url: '/api/requests',
+      headers: { cookie: alice.cookie },
+      payload: { type: 'movie', tmdbId: 603 },
+    });
+    assert.equal(reqPending.statusCode, 201);
+    const pendingId = reqPending.json().id as string;
+
+    const appNoTmdb = buildApp({ db, fetch: mockFetch });
+    try {
+      const noTmdbVote = await appNoTmdb.inject({ method: 'POST', url: `/api/requests/${pendingId}/vote`, headers: { cookie: bob.cookie } });
+      assert.equal(noTmdbVote.statusCode, 503);
+      assert.equal(noTmdbVote.json().autoApproved, false);
+      const { rows: [stillPending] } = await db.query<{ status: string }>(`select status from request where id = $1`, [pendingId]);
+      assert.equal(stillPending!.status, 'pending');
+    } finally {
+      await appNoTmdb.close();
+    }
   } finally {
     await app.close();
     await cleanup();

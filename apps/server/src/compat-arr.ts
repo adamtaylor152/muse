@@ -5,7 +5,7 @@ import { statfs } from 'node:fs/promises';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { pushRelease, type PushReleaseInput } from './acquire.ts';
+import { pushRelease, queueSnapshot, type PushReleaseInput } from './acquire.ts';
 import { can } from './auth.ts';
 import { museVersion } from './diagnostics.ts';
 import { enqueue, logActivity } from './jobs.ts';
@@ -27,6 +27,58 @@ const tmdbImages = (posterPath?: string | null, backdropPath?: string | null) =>
   if (backdropPath) images.push({ coverType: 'fanart', remoteUrl: `https://image.tmdb.org/t/p/w1280${backdropPath}` });
   return images;
 };
+
+const MAX_COMPAT_OFFSET = 1_000_000;
+
+function parseCompatPagination(query: { page?: unknown; pageSize?: unknown }): { page: number; pageSize: number; offset: number } | { error: string } {
+  const parsePosInt = (raw: unknown, fallback: number, name: string): number | { error: string } => {
+    if (raw === undefined || raw === '') return fallback;
+    if (typeof raw !== 'string' && typeof raw !== 'number') return { error: `${name} must be a positive integer` };
+    const s = String(raw).trim();
+    if (!/^\d+$/.test(s)) return { error: `${name} must be a positive integer` };
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n < 1) return { error: `${name} must be a positive integer` };
+    return n;
+  };
+  const page = parsePosInt(query.page, 1, 'page');
+  if (typeof page !== 'number') return page;
+  const rawPageSize = parsePosInt(query.pageSize, 50, 'pageSize');
+  if (typeof rawPageSize !== 'number') return rawPageSize;
+  const pageSize = Math.min(200, rawPageSize);
+  const offset = (page - 1) * pageSize;
+  if (!Number.isSafeInteger(offset) || offset > MAX_COMPAT_OFFSET) {
+    return { error: 'Pagination offset exceeds maximum allowed range' };
+  }
+  return { page, pageSize, offset };
+}
+
+function parseCalendarBound(raw: unknown, fallbackDaysOffset: number): { value?: string; error?: string } {
+  if (raw === undefined || raw === '') {
+    return { value: new Date(Date.now() + fallbackDaysOffset * 86_400_000).toISOString().slice(0, 10) };
+  }
+  if (typeof raw !== 'string') {
+    return { error: 'Calendar date bound must be a single valid date or ISO-8601 timestamp' };
+  }
+  const trimmed = raw.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:([T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(trimmed);
+  if (!m) {
+    return { error: `Invalid calendar date bound: ${raw}` };
+  }
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+    return { error: `Invalid calendar date bound: ${raw}` };
+  }
+  if (m[4]) {
+    const h = Number(m[5]), mi = Number(m[6]), s = m[7] ? Number(m[7]) : 0;
+    if (h > 23 || mi > 59 || s > 59) return { error: `Invalid calendar date bound: ${raw}` };
+    const iso = m[9] ? trimmed.replace(' ', 'T') : `${trimmed.replace(' ', 'T')}Z`;
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return { error: `Invalid calendar date bound: ${raw}` };
+    return { value: parsed.toISOString().slice(0, 10) };
+  }
+  return { value: `${m[1]}-${m[2]}-${m[3]}` };
+}
 
 type CompatDeps = { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch };
 
@@ -127,9 +179,10 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
 
     app.get<{ Querystring: { page?: string; pageSize?: string } }>(`${prefix}/queue`, async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
-      const page = Math.max(1, Number(req.query.page ?? 1) || 1);
-      const pageSize = Math.max(1, Math.min(200, Number(req.query.pageSize ?? 50) || 50));
-      const offset = (page - 1) * pageSize;
+      const paging = parseCompatPagination(req.query);
+      if ('error' in paging) return reply.code(400).send({ error: paging.error });
+      const { page, pageSize, offset } = paging;
+      const live = new Map(queueSnapshot().map((q) => [q.grabId, q]));
       const { rows } = await db.query<{
         id: string; work_id: string; status: string; release: { title?: string; protocol?: string; sizeBytes?: number; indexer?: string };
         error: string | null; grabbed_at: string; work_title: string; client_name: string | null;
@@ -147,35 +200,50 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
         `select count(*)::int as n from grab g join work w on w.id = g.work_id where w.kind = $1 and g.status in ('grabbed', 'downloading', 'importing')`,
         [workKind],
       )).rows[0]?.n ?? 0;
-      const records = rows.map((r) => ({
-        id: stableArrId(r.id),
-        [isRadarr ? 'movieId' : 'seriesId']: stableArrId(r.work_id),
-        title: r.release?.title ?? r.work_title,
-        size: r.release?.sizeBytes ?? 0,
-        sizeleft: r.status === 'importing' ? 0 : Math.round((r.release?.sizeBytes ?? 0) * 0.5),
-        status: r.status === 'importing' ? 'completed' : 'downloading',
-        trackedDownloadStatus: r.error ? 'warning' : 'ok',
-        trackedDownloadState: r.status === 'importing' ? 'importPending' : 'downloading',
-        protocol: r.release?.protocol === 'usenet' ? 'usenet' : 'torrent',
-        downloadClient: r.client_name ?? 'Download client',
-        indexer: r.release?.indexer ?? '',
-        added: r.grabbed_at,
-        errorMessage: r.error ?? undefined,
-      }));
+      const records = rows.map((r) => {
+        const snap = live.get(r.id);
+        const totalSize = (snap?.sizeBytes && snap.sizeBytes > 0 ? snap.sizeBytes : undefined) ?? r.release?.sizeBytes ?? 0;
+        const sizeleft = r.status === 'importing'
+          ? 0
+          : snap
+            ? (snap.sizeBytes > 0 && Number.isFinite(snap.downloadedBytes)
+              ? Math.max(0, Math.round(snap.sizeBytes - snap.downloadedBytes))
+              : Math.max(0, Math.round(totalSize * (1 - snap.progress))))
+            : null;
+        return {
+          id: stableArrId(r.id),
+          [isRadarr ? 'movieId' : 'seriesId']: stableArrId(r.work_id),
+          title: r.release?.title ?? r.work_title,
+          size: totalSize,
+          sizeleft,
+          status: r.status === 'importing' ? 'completed' : (snap?.state === 'paused' ? 'paused' : 'downloading'),
+          trackedDownloadStatus: r.error ? 'warning' : 'ok',
+          trackedDownloadState: r.status === 'importing' ? 'importPending' : 'downloading',
+          protocol: r.release?.protocol === 'usenet' ? 'usenet' : 'torrent',
+          downloadClient: r.client_name ?? 'Download client',
+          indexer: r.release?.indexer ?? '',
+          added: r.grabbed_at,
+          errorMessage: r.error ?? undefined,
+        };
+      });
       return { page, pageSize, sortKey: 'timeleft', sortDirection: 'ascending', totalRecords, records };
     });
 
     app.get<{ Querystring: { start?: string; end?: string } }>(`${prefix}/calendar`, async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
-      const start = req.query.start?.slice(0, 10) || new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
-      const end = req.query.end?.slice(0, 10) || new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+      const startBound = parseCalendarBound(req.query.start, -7);
+      if (startBound.error) return reply.code(400).send({ error: startBound.error });
+      const endBound = parseCalendarBound(req.query.end, 30);
+      if (endBound.error) return reply.code(400).send({ error: endBound.error });
+      const start = startBound.value!;
+      const end = endBound.value!;
       if (isRadarr) {
         const { rows } = await db.query<{
           id: string; title: string; year: number | null; monitored: boolean; release_date: string | null;
           tmdb_id: string | null; overview: string | null; poster: string | null; has_file: boolean;
         }>(
           `select w.id, w.title, w.year, w.monitored,
-                  coalesce(w.release_date::text, s.payload->>'release_date') as release_date,
+                  s.payload->>'release_date' as release_date,
                   xt.value as tmdb_id,
                   s.payload->>'overview' as overview,
                   s.payload->>'poster_path' as poster,
@@ -184,7 +252,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
            left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
            left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
            where w.added_at is not null and w.kind = 'movie' and w.status = 'active'
-             and coalesce(w.release_date::text, s.payload->>'release_date') between $1 and $2
+             and nullif(s.payload->>'release_date', '') between $1 and $2
            order by release_date asc limit 200`,
           [start, end],
         );
@@ -237,9 +305,9 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
 
     app.get<{ Querystring: { page?: string; pageSize?: string } }>(`${prefix}/wanted/missing`, async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
-      const page = Math.max(1, Number(req.query.page ?? 1) || 1);
-      const pageSize = Math.max(1, Math.min(200, Number(req.query.pageSize ?? 50) || 50));
-      const offset = (page - 1) * pageSize;
+      const paging = parseCompatPagination(req.query);
+      if ('error' in paging) return reply.code(400).send({ error: paging.error });
+      const { page, pageSize, offset } = paging;
       if (isRadarr) {
         const { rows } = await db.query<{ id: string; title: string; year: number | null; monitored: boolean; tmdb_id: string | null }>(
           `select w.id, w.title, w.year, w.monitored, xt.value as tmdb_id
@@ -270,7 +338,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
                 u.air_date::text as air_date
          from unit u join work w on w.id = u.work_id
          where w.added_at is not null and w.kind = 'series' and w.status = 'active' and w.monitored
-           and u.kind = 'episode' and u.monitored and (u.air_date is null or u.air_date <= current_date)
+           and u.kind = 'episode' and u.status = 'active' and u.monitored and (u.air_date is null or u.air_date <= current_date)
            and not exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids))
          order by u.air_date desc nulls last limit $1 offset $2`,
         [pageSize, offset],
@@ -278,7 +346,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       const totalRecords = (await db.query<{ n: number }>(
         `select count(*)::int as n from unit u join work w on w.id = u.work_id
          where w.added_at is not null and w.kind = 'series' and w.status = 'active' and w.monitored
-           and u.kind = 'episode' and u.monitored and (u.air_date is null or u.air_date <= current_date)
+           and u.kind = 'episode' and u.status = 'active' and u.monitored and (u.air_date is null or u.air_date <= current_date)
            and not exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids))`,
       )).rows[0]?.n ?? 0;
       return {
@@ -298,12 +366,44 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     });
 
     /** autobrr native Sonarr/Radarr release push compatibility! */
-    app.post<{ Body: PushReleaseInput & { size?: number } }>(`${prefix}/release/push`, async (req, reply) => {
+    app.post<{ Body: PushReleaseInput & { size?: number } }>(`${prefix}/release/push`, {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['title', 'downloadUrl', 'protocol'],
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: 500 },
+            downloadUrl: { type: 'string', minLength: 1, maxLength: 2000 },
+            protocol: { enum: ['torrent', 'usenet'] },
+            indexer: { type: 'string', maxLength: 200 },
+            size: { type: 'number', minimum: 0 },
+            sizeBytes: { type: 'number', minimum: 0 },
+            seeders: { type: 'integer', minimum: 0 },
+            publishDate: { type: 'string', maxLength: 100 },
+            infoHash: { type: 'string', maxLength: 128 },
+            guid: { type: 'string', maxLength: 500 },
+            categories: { type: 'array', items: { type: 'integer' } },
+            flags: { type: 'array', items: { type: 'string' } },
+            dryRun: { type: 'boolean' },
+          },
+        },
+      },
+    }, async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
-      const body = req.body ?? ({} as PushReleaseInput & { size?: number });
+      const body = req.body;
       const normalized: PushReleaseInput = {
-        ...body,
+        title: body.title,
+        downloadUrl: body.downloadUrl,
+        protocol: body.protocol,
+        indexer: body.indexer,
         sizeBytes: body.sizeBytes ?? (typeof body.size === 'number' && Number.isFinite(body.size) ? body.size : undefined),
+        seeders: body.seeders,
+        publishDate: body.publishDate,
+        infoHash: body.infoHash,
+        guid: body.guid,
+        categories: body.categories,
+        flags: body.flags,
+        dryRun: body.dryRun,
       };
       const result = await pushRelease(db, normalized, f);
       const approved = result.decision === 'grabbed' || result.decision === 'would-grab' || result.decision === 'delayed';
@@ -312,7 +412,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
         approved,
         rejected: !approved,
         rejections: result.rejections.length ? result.rejections : (approved ? [] : [result.verdict || 'Rejected']),
-        title: body.title ?? '',
+        title: body.title,
         guid: body.guid ?? '',
       }]);
     });
@@ -335,24 +435,41 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       const cmd = req.body.name;
       const queued: string[] = [];
       if (/^rsssync$/i.test(cmd)) {
-        await enqueue(db, 'rss-sync', {}, { dedupeKey: 'compat:rss-sync', priority: 10 });
+        await enqueue(db, 'rss-sync', { manual: true }, { dedupeKey: 'compat:rss-sync', priority: 10 });
         queued.push('rss-sync');
       } else if (/^missing(movies|episode)search$/i.test(cmd)) {
         await enqueue(db, 'search-missing', { kind: workKind }, { dedupeKey: `compat:search-missing:${workKind}`, priority: 10 });
         queued.push(`search-missing:${workKind}`);
       } else if (/^(moviessearch|seriessearch|refreshmovie|refreshseries)$/i.test(cmd)) {
-        const wantedIds = new Set<number>([...(req.body.movieIds ?? []), ...(req.body.seriesId ? [req.body.seriesId] : [])]);
+        const wantedIds = new Set<number>([...(req.body.movieIds ?? []), ...(req.body.seriesId !== undefined ? [req.body.seriesId] : [])]);
         const { rows } = await db.query<{ id: string }>(`select id from work where added_at is not null and kind = $1 and status = 'active'`, [workKind]);
         const jobKind = /^refresh/i.test(cmd) ? 'refresh-metadata' : 'search-work';
-        for (const row of rows) {
-          if (wantedIds.size === 0 || wantedIds.has(stableArrId(row.id))) {
-            await enqueue(db, jobKind, { workId: row.id }, { dedupeKey: `${jobKind}:${row.id}`, priority: 10 });
-            queued.push(`${jobKind}:${row.id}`);
+        let targetIds: string[];
+        if (wantedIds.size === 0) {
+          targetIds = rows.map((r) => r.id);
+        } else {
+          const byArrId = new Map<number, string[]>();
+          for (const row of rows) {
+            const arrId = stableArrId(row.id);
+            const list = byArrId.get(arrId) ?? [];
+            list.push(row.id);
+            byArrId.set(arrId, list);
+          }
+          targetIds = [];
+          for (const wanted of wantedIds) {
+            const matches = byArrId.get(wanted) ?? [];
+            if (matches.length > 1) {
+              return reply.code(409).send({ error: `Ambiguous ${workKind} bridge ID ${wanted} matches multiple active titles` });
+            }
+            if (matches.length === 1) targetIds.push(matches[0]!);
           }
         }
+        for (const workId of targetIds) {
+          await enqueue(db, jobKind, { workId }, { dedupeKey: `${jobKind}:${workId}`, priority: 10 });
+          queued.push(`${jobKind}:${workId}`);
+        }
       } else {
-        await enqueue(db, 'search-missing', { kind: workKind }, { dedupeKey: `compat:search-missing:${workKind}` });
-        queued.push(`search-missing:${workKind}`);
+        return reply.code(400).send({ error: `Unsupported ${kind} command: ${cmd}` });
       }
       return reply.code(201).send({
         id: Math.floor(Date.now() / 1000) & 0x7fff_ffff,
@@ -365,49 +482,61 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     });
   }
 
-  async function resolveCompatRouting(kind: 'movie' | 'series', rootFolderPath?: string, qualityProfileId?: number): Promise<{ rootFolderId?: string; targetId?: string; error?: string }> {
+  async function resolveCompatRouting(kind: 'movie' | 'series', rootFolderPath?: string, qualityProfileId?: number): Promise<{ rootFolderId?: string; targetId?: string; error?: string; statusCode?: number }> {
     let rootFolderId: string | undefined;
     if (rootFolderPath !== undefined && rootFolderPath !== '') {
-      const { rows: [rf] } = await db.query<{ id: string }>(`select id from root_folder where path = $1 and kind = $2 limit 1`, [rootFolderPath, kind]);
-      if (!rf) return { error: `Unknown ${kind} rootFolderPath: ${rootFolderPath}` };
+      const { rows: [rf] } = await db.query<{ id: string }>(
+        `select id from root_folder where (path = $1 or rtrim(path, '/') = nullif(rtrim($1, '/'), '')) and kind = $2 limit 1`,
+        [rootFolderPath, kind],
+      );
+      if (!rf) return { error: `Unknown ${kind} rootFolderPath: ${rootFolderPath}`, statusCode: 400 };
       rootFolderId = rf.id;
     }
     let targetId: string | undefined;
     if (qualityProfileId !== undefined) {
       const { rows } = await db.query<{ id: string }>(`select id from quality_target`);
-      const hit = rows.find((r) => stableArrId(r.id) === qualityProfileId);
-      if (!hit) return { error: `Unknown qualityProfileId: ${qualityProfileId}` };
-      targetId = hit.id;
+      const hits = rows.filter((r) => stableArrId(r.id) === qualityProfileId);
+      if (!hits.length) return { error: `Unknown qualityProfileId: ${qualityProfileId}`, statusCode: 400 };
+      if (hits.length > 1) return { error: `Ambiguous qualityProfileId: ${qualityProfileId}`, statusCode: 409 };
+      targetId = hits[0]!.id;
     }
     return { rootFolderId, targetId };
   }
 
+  async function defaultQualityProfileId(): Promise<number> {
+    const { rows: [def] } = await db.query<{ id: string }>(`select id from quality_target where is_default order by name limit 1`);
+    return def ? stableArrId(def.id) : 1;
+  }
+
   // ---------- Radarr /movie ----------
   async function loadRadarrMovies(tmdbIdFilter?: number) {
-    const { rows } = await db.query<{
-      id: string; title: string; year: number | null; monitored: boolean; path: string | null; added_at: string;
-      target_id: string | null; root_path: string | null; tmdb_id: string | null; imdb_id: string | null;
-      overview: string | null; poster: string | null; backdrop: string | null;
-      file_count: number; size_on_disk: string;
-    }>(
-      `select w.id, w.title, w.year, w.monitored, w.path, w.added_at, w.target_id,
-              rf.path as root_path,
-              xt.value as tmdb_id, xi.value as imdb_id,
-              s.payload->>'overview' as overview,
-              s.payload->>'poster_path' as poster,
-              s.payload->>'backdrop_path' as backdrop,
-              (select count(*)::int from file f where f.work_id = w.id) as file_count,
-              coalesce((select sum(f.size)::text from file f where f.work_id = w.id), '0') as size_on_disk
-       from work w
-       left join root_folder rf on rf.id = w.root_folder_id
-       left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
-       left join external_id xi on xi.work_id = w.id and xi.provider = 'imdb' and xi.status = 'current'
-       left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
-       where w.added_at is not null and w.kind = 'movie' and w.status = 'active'
-         and ($1::text is null or xt.value = $1)
-       order by w.title asc`,
-      [tmdbIdFilter ? String(tmdbIdFilter) : null],
-    );
+    const [defaultProfileId, { rows }] = await Promise.all([
+      defaultQualityProfileId(),
+      db.query<{
+        id: string; title: string; year: number | null; monitored: boolean; path: string | null; added_at: string;
+        target_id: string | null; root_path: string | null; tmdb_id: string | null; imdb_id: string | null;
+        overview: string | null; poster: string | null; backdrop: string | null;
+        file_count: number; size_on_disk: string;
+      }>(
+        `select w.id, w.title, w.year, w.monitored, w.path, w.added_at, w.target_id,
+                rf.path as root_path,
+                xt.value as tmdb_id, xi.value as imdb_id,
+                s.payload->>'overview' as overview,
+                s.payload->>'poster_path' as poster,
+                s.payload->>'backdrop_path' as backdrop,
+                (select count(*)::int from file f where f.work_id = w.id) as file_count,
+                coalesce((select sum(f.size)::text from file f where f.work_id = w.id), '0') as size_on_disk
+         from work w
+         left join root_folder rf on rf.id = w.root_folder_id
+         left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
+         left join external_id xi on xi.work_id = w.id and xi.provider = 'imdb' and xi.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
+         where w.added_at is not null and w.kind = 'movie' and w.status = 'active'
+           and ($1::text is null or xt.value = $1)
+         order by w.title asc`,
+        [tmdbIdFilter ? String(tmdbIdFilter) : null],
+      ),
+    ]);
     return rows.map((r) => ({
       id: stableArrId(r.id),
       museId: r.id,
@@ -424,7 +553,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       monitored: r.monitored,
       tmdbId: r.tmdb_id ? Number(r.tmdb_id) : 0,
       imdbId: r.imdb_id ?? '',
-      qualityProfileId: r.target_id ? stableArrId(r.target_id) : 1,
+      qualityProfileId: r.target_id ? stableArrId(r.target_id) : defaultProfileId,
       added: r.added_at,
       images: tmdbImages(r.poster, r.backdrop),
     }));
@@ -457,20 +586,14 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       if (!requireAdmin(req, reply)) return;
       if (!tmdb) return reply.code(503).send({ error: 'TMDB key not configured' });
       const routing = await resolveCompatRouting('movie', req.body.rootFolderPath, req.body.qualityProfileId);
-      if (routing.error) return reply.code(400).send({ error: routing.error });
-      const added = await addToLibrary(db, tmdb, 'movie', req.body.tmdbId);
-      if (req.body.monitored === false) {
-        await db.query(`update work set monitored = false where id = $1`, [added.id]);
-      }
-      if (routing.rootFolderId) {
-        await db.query(`update work set root_folder_id = $2 where id = $1`, [added.id, routing.rootFolderId]);
-      }
-      if (routing.targetId) {
-        await db.query(`update work set target_id = $2 where id = $1`, [added.id, routing.targetId]);
-      }
-      if (req.body.addOptions?.searchForMovie) {
-        await enqueue(db, 'search-work', { workId: added.id }, { dedupeKey: `search-work:${added.id}`, priority: 10 });
-      }
+      if (routing.error) return reply.code(routing.statusCode ?? 400).send({ error: routing.error });
+      const monitored = req.body.monitored !== false;
+      const added = await addToLibrary(db, tmdb, 'movie', req.body.tmdbId, {
+        targetId: routing.targetId,
+        rootFolderId: routing.rootFolderId,
+        monitored,
+        search: Boolean(req.body.addOptions?.searchForMovie) && monitored,
+      } as Parameters<typeof addToLibrary>[4]);
       await logActivity(db, { kind: 'library', workId: added.id, message: `Added ${added.title} via Radarr v3 bridge` });
       const [movie] = await loadRadarrMovies(req.body.tmdbId);
       return reply.code(201).send(movie ?? { id: stableArrId(added.id), title: added.title, tmdbId: req.body.tmdbId });
@@ -479,34 +602,37 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
 
   // ---------- Sonarr /series ----------
   async function loadSonarrSeries(filter?: { tvdbId?: number; tmdbId?: number }) {
-    const { rows } = await db.query<{
-      id: string; title: string; year: number | null; monitored: boolean; path: string | null; added_at: string;
-      target_id: string | null; root_path: string | null; tmdb_id: string | null; tvdb_id: string | null; imdb_id: string | null;
-      overview: string | null; poster: string | null; backdrop: string | null;
-      season_count: number; total_eps: number; have_eps: number; size_on_disk: string;
-    }>(
-      `select w.id, w.title, w.year, w.monitored, w.path, w.added_at, w.target_id,
-              rf.path as root_path,
-              xt.value as tmdb_id, xv.value as tvdb_id, xi.value as imdb_id,
-              s.payload->>'overview' as overview,
-              s.payload->>'poster_path' as poster,
-              s.payload->>'backdrop_path' as backdrop,
-              (select count(distinct (u.numbering->'aired'->>'season'))::int from unit u where u.work_id = w.id and u.kind = 'episode' and coalesce((u.numbering->'aired'->>'season')::int, 0) > 0) as season_count,
-              (select count(*)::int from unit u where u.work_id = w.id and u.kind = 'episode') as total_eps,
-              (select count(*)::int from unit u where u.work_id = w.id and u.kind = 'episode' and exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids))) as have_eps,
-              coalesce((select sum(f.size)::text from file f where f.work_id = w.id), '0') as size_on_disk
-       from work w
-       left join root_folder rf on rf.id = w.root_folder_id
-       left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
-       left join external_id xv on xv.work_id = w.id and xv.provider = 'tvdb' and xv.status = 'current'
-       left join external_id xi on xi.work_id = w.id and xi.provider = 'imdb' and xi.status = 'current'
-       left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
-       where w.added_at is not null and w.kind = 'series' and w.status = 'active'
-         and ($1::text is null or xv.value = $1)
-         and ($2::text is null or xt.value = $2)
-       order by w.title asc`,
-      [filter?.tvdbId ? String(filter.tvdbId) : null, filter?.tmdbId ? String(filter.tmdbId) : null],
-    );
+    const [defaultProfileId, { rows }] = await Promise.all([
+      defaultQualityProfileId(),
+      db.query<{
+        id: string; title: string; year: number | null; monitored: boolean; path: string | null; added_at: string;
+        target_id: string | null; root_path: string | null; tmdb_id: string | null; tvdb_id: string | null; imdb_id: string | null;
+        overview: string | null; poster: string | null; backdrop: string | null;
+        season_count: number; total_eps: number; have_eps: number; size_on_disk: string;
+      }>(
+        `select w.id, w.title, w.year, w.monitored, w.path, w.added_at, w.target_id,
+                rf.path as root_path,
+                xt.value as tmdb_id, xv.value as tvdb_id, xi.value as imdb_id,
+                s.payload->>'overview' as overview,
+                s.payload->>'poster_path' as poster,
+                s.payload->>'backdrop_path' as backdrop,
+                (select count(distinct (u.numbering->'aired'->>'season'))::int from unit u where u.work_id = w.id and u.kind = 'episode' and coalesce((u.numbering->'aired'->>'season')::int, 0) > 0) as season_count,
+                (select count(*)::int from unit u where u.work_id = w.id and u.kind = 'episode') as total_eps,
+                (select count(*)::int from unit u where u.work_id = w.id and u.kind = 'episode' and exists (select 1 from file f where f.work_id = w.id and u.id = any (f.unit_ids))) as have_eps,
+                coalesce((select sum(f.size)::text from file f where f.work_id = w.id), '0') as size_on_disk
+         from work w
+         left join root_folder rf on rf.id = w.root_folder_id
+         left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
+         left join external_id xv on xv.work_id = w.id and xv.provider = 'tvdb' and xv.status = 'current'
+         left join external_id xi on xi.work_id = w.id and xi.provider = 'imdb' and xi.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
+         where w.added_at is not null and w.kind = 'series' and w.status = 'active'
+           and ($1::text is null or xv.value = $1)
+           and ($2::text is null or xt.value = $2)
+         order by w.title asc`,
+        [filter?.tvdbId ? String(filter.tvdbId) : null, filter?.tmdbId ? String(filter.tmdbId) : null],
+      ),
+    ]);
     return rows.map((r) => ({
       id: stableArrId(r.id),
       museId: r.id,
@@ -521,7 +647,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       tvdbId: r.tvdb_id ? Number(r.tvdb_id) : 0,
       tmdbId: r.tmdb_id ? Number(r.tmdb_id) : 0,
       imdbId: r.imdb_id ?? '',
-      qualityProfileId: r.target_id ? stableArrId(r.target_id) : 1,
+      qualityProfileId: r.target_id ? stableArrId(r.target_id) : defaultProfileId,
       added: r.added_at,
       images: tmdbImages(r.poster, r.backdrop),
       statistics: {
@@ -566,37 +692,21 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       if (!requireAdmin(req, reply)) return;
       if (!tmdb) return reply.code(503).send({ error: 'TMDB key not configured' });
       const routing = await resolveCompatRouting('series', req.body.rootFolderPath, req.body.qualityProfileId);
-      if (routing.error) return reply.code(400).send({ error: routing.error });
+      if (routing.error) return reply.code(routing.statusCode ?? 400).send({ error: routing.error });
       let resolvedTmdbId = req.body.tmdbId;
       if (!resolvedTmdbId && req.body.tvdbId) {
-        const found = await tmdb.get<{ tv_results?: { id: number }[] }>(`/find/${req.body.tvdbId}`, { external_source: 'tvdb_id' }).catch(() => null);
+        const found = await tmdb.get<{ tv_results?: { id: number }[] }>(`/find/${req.body.tvdbId}`, { external_source: 'tvdb_id' });
         resolvedTmdbId = found?.tv_results?.[0]?.id;
       }
       if (!resolvedTmdbId) return reply.code(400).send({ error: 'Provide tmdbId or a resolvable tvdbId' });
-      const added = await addToLibrary(db, tmdb, 'tv', resolvedTmdbId);
-      if (req.body.monitored === false) {
-        await db.query(`update work set monitored = false where id = $1`, [added.id]);
-      }
-      if (routing.rootFolderId) {
-        await db.query(`update work set root_folder_id = $2 where id = $1`, [added.id, routing.rootFolderId]);
-      }
-      if (routing.targetId) {
-        await db.query(`update work set target_id = $2 where id = $1`, [added.id, routing.targetId]);
-      }
-      if (req.body.addOptions?.searchForMissingEpisodes) {
-        const { rows: [epCount] } = await db.query<{ n: number }>(`select count(*)::int as n from unit where work_id = $1 and kind = 'episode'`, [added.id]);
-        if ((epCount?.n ?? 0) > 0) {
-          await enqueue(db, 'search-work', { workId: added.id }, { dedupeKey: `search-work:${added.id}`, priority: 10 });
-        } else {
-          // Run episode sync first and trigger search-work automatically once episode units exist.
-          await db.query(
-            `update job set payload = payload || '{"searchAfter": true}'::jsonb, priority = greatest(priority, 10)
-             where dedupe_key = $1 and status = 'queued'`,
-            [`sync-episodes:${added.id}`],
-          );
-          await enqueue(db, 'sync-episodes', { workId: added.id, searchAfter: true }, { dedupeKey: `sync-episodes:${added.id}`, priority: 10 });
-        }
-      }
+      const monitored = req.body.monitored !== false;
+      const added = await addToLibrary(db, tmdb, 'tv', resolvedTmdbId, {
+        targetId: routing.targetId,
+        rootFolderId: routing.rootFolderId,
+        monitored,
+        search: false,
+        searchAfterSync: Boolean(req.body.addOptions?.searchForMissingEpisodes) && monitored,
+      } as Parameters<typeof addToLibrary>[4]);
       await logActivity(db, { kind: 'library', workId: added.id, message: `Added ${added.title} via Sonarr v3 bridge` });
       const [series] = await loadSonarrSeries({ tmdbId: resolvedTmdbId });
       return reply.code(201).send(series ?? { id: stableArrId(added.id), title: added.title, tmdbId: resolvedTmdbId });

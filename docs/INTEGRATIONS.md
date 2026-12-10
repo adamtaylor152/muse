@@ -47,7 +47,7 @@ Calls are paced per host (`PROVIDER_RATES` in `packages/cache/src/index.ts`, req
 | ListenBrainz | Sitewide music charts, fresh releases, similar artists (Labs), personal playlists & Weekly Exploration/Jams | none (optional user token for private playlists) | 2/s | MetaBrainz open data. Public endpoints require no key; user lists use the user's ListenBrainz username. |
 | Wikipedia | Artist/album summaries and Wikimedia portraits (`upload.wikimedia.org`) | none | 5/s API, 10/s images | CC BY-SA 4.0: credit Wikipedia where shown. |
 | Cover Art Archive | Album art | none | 5/s | |
-| AcoustID | Match audio files by fingerprint | `ACOUSTID_KEY`, and `fpcalc` on PATH or at `FPCALC` | 3/s | Without both, music matches by track numbers only. |
+| AcoustID | Match audio files by fingerprint | `fpcalc` on PATH or at `FPCALC`, plus either the MUSE aggregator (`/v1/music/acoustid`, used by the manual `POST /api/music/health/fingerprint/:id` action without a key) or `ACOUSTID_KEY` | 3/s (direct) | Background scans fall back to track-number matching unless `ACOUSTID_KEY` and `fpcalc` are set; the manual album fingerprint action also works through the aggregator with `fpcalc` alone. |
 | anime-offline-database | Anime ID mapping | none | file | ODbL: attribute and share alike. |
 | OpenSubtitles | Clean SRT subtitle search, post-import auto-fetch, and scheduled 6-hour sync (`apps/server/src/subtitles.ts`) | `OPENSUBTITLES_API_KEY` or Settings → Metadata keys | on demand & 6h job | Clean-room REST v1 (`api.opensubtitles.com/api/v1`). Saves `<stem>.<lang>.srt` beside the video file and triggers a media server folder refresh. |
 | JustWatch (via TMDB) | Where to watch | none | | Credit "Streaming data from JustWatch". |

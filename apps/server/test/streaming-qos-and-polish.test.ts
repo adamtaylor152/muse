@@ -9,6 +9,7 @@ import { buildApp } from '../src/app.ts';
 import { removeServerStreamThrottle, syncServerStreamThrottle, syncStreamThrottle } from '../src/acquire.ts';
 import { syncMonitoredFranchises } from '../src/franchises.ts';
 import { setSetting } from '../src/jobs.ts';
+import { addToLibrary } from '../src/library.ts';
 import { skip, testDb } from './db.ts';
 
 async function withDb(name: string, fn: (db: pg.Pool) => Promise<void>) {
@@ -245,4 +246,72 @@ test('Automatic Franchise Sequel Sync (syncMonitoredFranchises)', { skip }, () =
     // Second run is idempotent (already in library)
     const res2 = await syncMonitoredFranchises(db, mockTmdb);
     assert.equal(res2.added, 0);
+  }));
+
+test('Batch B [42.2] & [42.7]: throttle all-client failure preserves limited state & retries; addToLibrary known path commits target/root/monitored/searchAfterSync atomically', { skip }, () =>
+  withDb('batch_b_qos_lib', async (db) => {
+    // [42.2] All-client failure keeps limited=false, sets desiredLimited=true + pendingClients, retries on next poll.
+    const { rows: [cli] } = await db.query<{ id: string }>(
+      `insert into download_client (name, implementation, settings, enabled) values ('QbitFail', 'qbittorrent', '{"url":"http://qbit.local"}'::jsonb, true) returning id`,
+    );
+    await setSetting(db, 'config.downloads', { throttleWhileStreaming: true, throttleRemoteOnly: false, throttleLimitKbps: 0 });
+    let fail = true;
+    let qbitAlt = 0;
+    const flakyFetch = (async (url: string | URL) => {
+      const s = String(url);
+      if (fail) throw new Error('ECONNREFUSED');
+      if (s.includes('/auth/login')) return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=1' } });
+      if (s.includes('transfer/speedLimitsMode')) return new Response(String(qbitAlt), { status: 200 });
+      if (s.includes('transfer/toggleSpeedLimitsMode')) { qbitAlt = qbitAlt ? 0 : 1; return new Response('Ok.', { status: 200 }); }
+      return new Response('Ok.', { status: 200 });
+    }) as typeof fetch;
+
+    const failedState = await syncStreamThrottle(db, [{ state: 'playing', local: false }], flakyFetch);
+    assert.equal(failedState?.limited, false, 'must not falsely report limited=true when all clients failed');
+    assert.equal(failedState?.desiredLimited, true);
+    assert.deepEqual(failedState?.pendingClients, [cli!.id]);
+    assert.equal(failedState?.clientsUpdated, 0);
+
+    // Client recovers -> next poll retries pending client toward desiredLimited=true.
+    fail = false;
+    const recoveredState = await syncStreamThrottle(db, [{ state: 'playing', local: false }], flakyFetch);
+    assert.equal(recoveredState?.limited, true);
+    assert.deepEqual(recoveredState?.pendingClients, []);
+    assert.equal(recoveredState?.clientsUpdated, 1);
+    assert.equal(qbitAlt, 1);
+
+    // [42.7] & Shared Contract: addToLibrary known path commits targetId, rootFolderId, monitored=false, and TV searchAfterSync.
+    const { rows: [qt] } = await db.query<{ id: string }>(
+      `insert into quality_target (name, config) values ('CustomTarget', '{"name":"CustomTarget","criteriaOrder":[]}'::jsonb) returning id`,
+    );
+    const { rows: [rf] } = await db.query<{ id: string }>(
+      `insert into root_folder (path, kind) values ('/tmp/tv-root-test', 'series') returning id`,
+    );
+    const { rows: [knownTv] } = await db.query<{ id: string }>(
+      `insert into work (kind, title, year, monitored, added_at) values ('series', 'Severance', 2022, true, null) returning id`,
+    );
+    await db.query(
+      `insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', 'tv', '95396', $1, 'current')`,
+      [knownTv!.id],
+    );
+
+    const dummyTmdb = {} as unknown as Tmdb;
+    const added = await addToLibrary(db, dummyTmdb, 'tv', 95396, {
+      targetId: qt!.id,
+      rootFolderId: rf!.id,
+      monitored: false,
+      searchAfterSync: true,
+    });
+    assert.equal(added.monitored, false);
+    assert.equal(added.targetId, qt!.id);
+    const { rows: jobs } = await db.query<{ kind: string; payload: { searchAfter?: boolean }; priority: number }>(
+      `select kind, payload, priority from job where payload->>'workId' = $1`,
+      [knownTv!.id],
+    );
+    const syncJob = jobs.find((j) => j.kind === 'sync-episodes');
+    const searchJob = jobs.find((j) => j.kind === 'search-work');
+    assert.ok(syncJob, 'sync-episodes enqueued on known TV path');
+    assert.equal(syncJob.payload.searchAfter, true);
+    assert.equal(syncJob.priority, 10);
+    assert.equal(searchJob, undefined, 'immediate search-work skipped when searchAfterSync=true');
   }));

@@ -48,9 +48,28 @@ const LANG_CODES: Record<string, string> = {
 };
 const normalizeLanguage = (l?: string) => (l ? (LANG_CODES[l.toLowerCase()] ?? l.toLowerCase()) : undefined);
 
-function factsOf(release: Release, title: string, ctx: Context): Facts {
+const MUSIC_FORMATS = new Set<string>([
+  'flac-24bit', 'flac', 'alac', 'wav',
+  'mp3-320', 'mp3-v0', 'mp3-256', 'mp3-v2', 'mp3-192', 'mp3-128', 'mp3',
+  'aac', 'opus', 'ogg',
+]);
+
+function expandProbedMusicFormat(format: string): string[] {
+  const f = format.toLowerCase();
+  if (f === 'flac-24bit') return ['flac-24bit', 'flac'];
+  if (f.startsWith('mp3-')) return [f, 'mp3'];
+  return [f];
+}
+
+function factsOf(release: Release, title: string, ctx: Context, probedMusicFormat?: string): Facts {
   const one = (v?: string) => (v ? [v] : []);
-  const audio = new Set<string>([...parseMusic(title).formats, ...release.audioCodecs]);
+  // When ffprobe supplies an authoritative music format, replace filename-parsed music claims rather than unioning them.
+  const audio = probedMusicFormat
+    ? new Set<string>([
+        ...expandProbedMusicFormat(probedMusicFormat),
+        ...release.audioCodecs.filter((c) => !MUSIC_FORMATS.has(c.toLowerCase())),
+      ])
+    : new Set<string>([...parseMusic(title).formats, ...release.audioCodecs]);
   if (release.atmos) audio.add('atmos');
 
   // Untagged (or multi/dual) releases are assumed to carry the original language.
@@ -128,9 +147,9 @@ const UNKNOWN_SIZE = -1e9;
 
 type Assessment = { rejections: string[]; matches: string[]; misses: string[]; sortKey: number[]; facts: Facts };
 
-function assess(c: Candidate, t: QualityTarget, ctx: Context): Assessment {
+function assess(c: Candidate, t: QualityTarget, ctx: Context, probedMusicFormat?: string): Assessment {
   const r = c.release;
-  const facts = factsOf(r, c.title, ctx);
+  const facts = factsOf(r, c.title, ctx, probedMusicFormat);
   const rejections: string[] = [];
   const misses: string[] = [];
   const found: Partial<Record<CriterionKey, string[]>> = {};
@@ -243,7 +262,7 @@ function compareKeys(a: number[], b: number[]): number {
 }
 
 function upgradeBlocker(current: CurrentFile, cand: Candidate, candKey: number[], t: QualityTarget, ctx: Context): string | undefined {
-  const cur = assess({ release: current.release, title: current.title, sizeBytes: current.sizeBytes }, t, ctx);
+  const cur = assess({ release: current.release, title: current.title, sizeBytes: current.sizeBytes }, t, ctx, current.musicFormat);
   const c = cand.release;
   const f = current.release;
   const sameQuality = c.resolution === f.resolution && c.source === f.source;
@@ -292,9 +311,10 @@ export function evaluate(candidate: Candidate, target: QualityTarget, ctx: Conte
   if (!usenet && minSeeders && candidate.seeders !== undefined && candidate.seeders < minSeeders) {
     a.rejections.push(`Too few seeders (${candidate.seeders}, minimum ${minSeeders})`);
   }
-  if (d && age !== undefined && age < d.minutes && (!d.protocol || d.protocol === candidate.protocol)
+  const delayAge = age ?? (candidate.protocol === 'soulseek' ? 0 : undefined);
+  if (d && delayAge !== undefined && delayAge < d.minutes && (!d.protocol || d.protocol === candidate.protocol)
     && !meetsUntil(a.facts, candidate.release.releaseGroup, target)) {
-    a.rejections.push(`Waiting up to ${formatMinutes(d.minutes)} for a better release (this one appeared ${formatMinutes(age)} ago)`);
+    a.rejections.push(`Waiting up to ${formatMinutes(d.minutes)} for a better release (this one appeared ${formatMinutes(delayAge)} ago)`);
   }
   return finish(a);
 }
@@ -307,7 +327,7 @@ export function upgradesWanted(current: CurrentFile, target: QualityTarget, ctx:
   const stop = target.upgrade?.stopAfterDays;
   if (stop === 0) return false;
   if (stop !== undefined && current.firstImportedDaysAgo !== undefined && current.firstImportedDaysAgo >= stop) return false;
-  return !meetsUntil(factsOf(current.release, current.title, ctx), current.release.releaseGroup, target);
+  return !meetsUntil(factsOf(current.release, current.title, ctx, current.musicFormat), current.release.releaseGroup, target);
 }
 
 /** Would `candidate` replace `current`? Ignores the delay; honours the upgrade policy. */
@@ -348,7 +368,7 @@ function untilText(u: UpgradeUntil): string {
 /** Plain-language answer to "what would replace this file?". */
 export function whatWouldBeatThis(current: CurrentFile, target: QualityTarget, ctx: Context = {}): string {
   const r = current.release;
-  const facts = factsOf(r, current.title, ctx);
+  const facts = factsOf(r, current.title, ctx, current.musicFormat);
   const until = target.upgrade?.until;
   const stop = target.upgrade?.stopAfterDays;
   if (meetsUntil(facts, r.releaseGroup, target)) {

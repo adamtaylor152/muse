@@ -18,6 +18,7 @@ export type MediaInfo = {
   bitrateKbps?: number;
   durationSec?: number;
   subtitleLanguages?: string[];
+  textSubtitleLanguages?: string[];
   embeddedSubCodecs?: string[];
   hasImageSubtitles?: boolean;
   hasTextSubtitles?: boolean;
@@ -152,6 +153,10 @@ function formatChannels(channels?: number, layout?: string): string | undefined 
 
 const IMAGE_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub', 'pgssub', 'vobsub']);
 const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'utf8']);
+const SDR_TRANSFERS = new Set([
+  'bt709', 'smpte170m', 'smpte240m', 'bt470m', 'bt470bg',
+  'gamma22', 'gamma28', 'iec61966-2-1', 'iec61966-2-4', 'bt1361e', 'bt2020-10', 'bt2020-12', 'linear',
+]);
 
 /** Converts raw ffprobe JSON into structured MediaInfo facts. */
 export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
@@ -165,13 +170,15 @@ export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
     info.resolution = resolutionFromDims(video.width, video.height);
     info.videoCodec = mapVideoCodec(video.codec_name);
 
+    const transfer = (video.color_transfer ?? '').toLowerCase();
     const hdr: Hdr[] = [];
     const sideTypes = (video.side_data_list ?? []).map((sd) => (sd.side_data_type ?? '').toLowerCase());
     if (sideTypes.some((t) => t.includes('dovi') || t.includes('dolby vision'))) hdr.push('dv');
     if (sideTypes.some((t) => t.includes('hdr10+') || t.includes('dynamic hdr plus'))) hdr.push('hdr10plus');
-    if (video.color_transfer === 'smpte2084' && !hdr.includes('hdr10plus')) hdr.push('hdr10');
-    if (video.color_transfer === 'arib-std-b67') hdr.push('hlg');
+    if (transfer === 'smpte2084' && !hdr.includes('hdr10plus')) hdr.push('hdr10');
+    if (transfer === 'arib-std-b67') hdr.push('hlg');
     if (hdr.length) info.hdr = [...new Set(hdr)];
+    else if (transfer && SDR_TRANSFERS.has(transfer)) info.hdr = [];
   }
 
   const audioStreams = streams.filter((s) => s.codec_type === 'audio');
@@ -204,6 +211,7 @@ export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
   const subStreams = streams.filter((s) => s.codec_type === 'subtitle');
   if (subStreams.length) {
     const langs = new Set<string>();
+    const textLangs = new Set<string>();
     const codecs = new Set<string>();
     let hasImage = false;
     let hasText = false;
@@ -214,10 +222,14 @@ export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
       if (c) {
         codecs.add(c);
         if (IMAGE_SUB_CODECS.has(c)) hasImage = true;
-        if (TEXT_SUB_CODECS.has(c)) hasText = true;
+        if (TEXT_SUB_CODECS.has(c)) {
+          hasText = true;
+          if (lang && lang !== 'und') textLangs.add(lang);
+        }
       }
     }
     if (langs.size) info.subtitleLanguages = [...langs];
+    if (textLangs.size) info.textSubtitleLanguages = [...textLangs];
     if (codecs.size) info.embeddedSubCodecs = [...codecs];
     if (hasImage) info.hasImageSubtitles = true;
     if (hasText) info.hasTextSubtitles = true;
@@ -238,18 +250,23 @@ export async function probeFile(filePath: string, runner: ProbeRunner = defaultR
   return parseFfprobeOutput(raw);
 }
 
+/** Returns only the probed media fields suitable for atomic JSONB merges (`facts || patch`). */
+export function mediaInfoPatch(info: MediaInfo): Partial<Release> & { mediaInfo: MediaInfo } {
+  return {
+    ...(info.resolution ? { resolution: info.resolution } : {}),
+    ...(info.videoCodec ? { videoCodec: info.videoCodec } : {}),
+    ...(info.hdr !== undefined ? { hdr: info.hdr } : {}),
+    ...(info.audioCodecs?.length ? { audioCodecs: info.audioCodecs } : {}),
+    ...(info.atmos ? { atmos: true } : {}),
+    mediaInfo: info,
+  };
+}
+
 /** Merges real ffprobe MediaInfo onto filename-parsed facts without losing release-name provenance (source, group, etc.). */
 export function mergeMediaInfo<T extends Partial<Release> & Record<string, unknown>>(facts: T, info: MediaInfo | null): T & Partial<Release> & { mediaInfo?: MediaInfo } {
   if (!info) return facts;
-  const hdr = info.hdr?.length ? info.hdr : facts.hdr;
-  const audioCodecs = info.audioCodecs?.length ? info.audioCodecs : facts.audioCodecs;
   return {
     ...facts,
-    ...(info.resolution ? { resolution: info.resolution } : {}),
-    ...(info.videoCodec ? { videoCodec: info.videoCodec } : {}),
-    ...(hdr ? { hdr } : {}),
-    ...(audioCodecs ? { audioCodecs } : {}),
-    ...(info.atmos ? { atmos: true } : {}),
-    mediaInfo: info,
+    ...mediaInfoPatch(info),
   };
 }

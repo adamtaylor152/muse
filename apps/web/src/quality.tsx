@@ -367,15 +367,18 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
                     delay: { minutes: c.delay!.minutes, ...(e.target.value ? { protocol: e.target.value as 'usenet' | 'torrent' } : {}) },
                   })}
                 >
-                  <option value="">Any protocol (Usenet &amp; Torrent)</option>
-                  <option value="torrent">Torrents only (grab Usenet immediately)</option>
-                  <option value="usenet">Usenet only (grab Torrents immediately)</option>
+                  <option value="">{isMusic ? 'Any protocol (Usenet, Torrent & Soulseek)' : 'Any protocol (Usenet & Torrent)'}</option>
+                  <option value="torrent">{isMusic ? 'Torrents only (grab Usenet & Soulseek immediately)' : 'Torrents only (grab Usenet immediately)'}</option>
+                  <option value="usenet">{isMusic ? 'Usenet only (grab Torrents & Soulseek immediately)' : 'Usenet only (grab Torrents immediately)'}</option>
                 </select>
               </label>
             ) : null}
           </div>
           {c.delay?.minutes ? (
-            <small className="muted block">Held releases appear in Downloads → Pending with a countdown and a Grab now button. Releases that already hit your upgrade goal skip the wait automatically.</small>
+            <small className="muted block">
+              Held releases appear in Downloads → Pending with a countdown and a Grab now button. Releases that already hit your upgrade goal skip the wait automatically.
+              {isMusic ? ' Soulseek releases have no publish timestamp, so under “Any protocol” the wait is measured from first-seen discovery time.' : ''}
+            </small>
           ) : null}
         </fieldset>
 

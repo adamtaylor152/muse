@@ -1,6 +1,6 @@
 // Requests from the household (approve / decline) and reported problems with files.
 import { Link } from '@tanstack/react-router';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ago, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
@@ -46,10 +46,12 @@ export function Requests() {
   const me = useMe();
   const manager = canDo(me, 'manage_requests');
   const [tab, setTab] = useState<'requests' | 'issues'>('requests');
-  const [filter, setFilter] = useState<'all' | 'pending'>('pending');
-  const { data, reload } = useApi<RequestRow[]>(`/requests${filter === 'pending' ? '?status=pending' : ''}`, ['activity']);
+  const [filter, setFilter] = useState<'all' | 'pending' | 'mine'>('pending');
+  const requestsPath = filter === 'pending' ? '/requests?status=pending' : filter === 'mine' ? '/requests?mine=true' : '/requests';
+  const { data, reload } = useApi<RequestRow[]>(requestsPath, ['activity']);
   const { data: quota, reload: reloadQuota } = useApi<QuotaRes>(me ? '/me/quota' : null, ['activity']);
-  const [votingId, setVotingId] = useState<string | null>(null);
+  const [votingIds, setVotingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const votingIdsRef = useRef<Set<string>>(new Set());
   const decide = async (r: RequestRow, action: 'approve' | 'decline') => {
     const note = action === 'decline' ? prompt(`Tell ${r.username ?? 'them'} why (optional)`) ?? undefined : undefined;
     try {
@@ -62,7 +64,9 @@ export function Requests() {
     }
   };
   const vote = async (r: RequestRow) => {
-    setVotingId(r.id);
+    if (votingIdsRef.current.has(r.id)) return;
+    votingIdsRef.current.add(r.id);
+    setVotingIds(new Set(votingIdsRef.current));
     try {
       const res = await api<{ voted: boolean; voteCount: number; autoApproved: boolean }>(`/requests/${r.id}/vote`, { method: 'POST' });
       if (res.autoApproved) {
@@ -70,11 +74,12 @@ export function Requests() {
       } else {
         toast(res.voted ? `Upvoted ${r.title} (${res.voteCount} ${res.voteCount === 1 ? 'vote' : 'votes'}).` : `Removed your vote on ${r.title}.`);
       }
-      reload();
+      await reload();
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setVotingId(null);
+      votingIdsRef.current.delete(r.id);
+      setVotingIds(new Set(votingIdsRef.current));
     }
   };
   const cancel = async (r: RequestRow) => {
@@ -123,12 +128,19 @@ export function Requests() {
           )}
           <div className="chips" role="group" aria-label="Show">
             <button aria-pressed={filter === 'pending'} onClick={() => setFilter('pending')}>Waiting</button>
+            {me && <button aria-pressed={filter === 'mine'} onClick={() => setFilter('mine')}>Mine</button>}
             <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All</button>
           </div>
           {!data ? <p className="empty">Loading…</p> : !data.length ? (
             <div className="empty-card">
               <LogoMark size={28} />
-              <p className="empty">{filter === 'pending' ? 'Nothing waiting for approval.' : 'No requests yet. Ask for a title from its page.'}</p>
+              <p className="empty">
+                {filter === 'pending'
+                  ? 'Nothing waiting for approval.'
+                  : filter === 'mine'
+                    ? 'You haven’t requested any titles yet. Ask for a title from its page.'
+                    : 'No requests yet. Ask for a title from its page.'}
+              </p>
             </div>
           ) : (
             <ul className="rows">
@@ -151,8 +163,14 @@ export function Requests() {
                       <button
                         type="button"
                         className={r.votedByMe ? 'pill pill-brand' : 'pill pill-glass'}
-                        disabled={votingId === r.id}
-                        title={r.voters?.length ? `Voters: ${r.voters.join(', ')}` : 'Upvote this request'}
+                        aria-pressed={Boolean(r.votedByMe)}
+                        aria-label={r.votedByMe
+                          ? `Remove your vote for ${r.title} (${r.voteCount ?? 0} ${(r.voteCount ?? 0) === 1 ? 'vote' : 'votes'})`
+                          : `Upvote ${r.title} (${r.voteCount ?? 0} ${(r.voteCount ?? 0) === 1 ? 'vote' : 'votes'})`}
+                        disabled={votingIds.has(r.id)}
+                        title={r.votedByMe
+                          ? `Remove your vote${r.voters?.length ? ` · Voters: ${r.voters.join(', ')}` : ''}`
+                          : r.voters?.length ? `Upvote this request · Voters: ${r.voters.join(', ')}` : 'Upvote this request'}
                         onClick={() => void vote(r)}
                       >
                         +1 ({r.voteCount ?? 0}{(r.autoApproveVotes ?? 0) > 0 ? `/${r.autoApproveVotes}` : ''})

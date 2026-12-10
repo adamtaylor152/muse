@@ -176,6 +176,15 @@ export type MusicRequestBody = {
   note?: string;
 };
 const out = (code: number, body: unknown) => ({ code, body });
+const isMusicKind = (kind: string) => kind === 'artist' || kind === 'album' || kind === 'track';
+
+type RequestSettings = { autoApproveVotes: number };
+async function getRequestSettings(db: pg.Pool): Promise<RequestSettings> {
+  return {
+    autoApproveVotes: 0,
+    ...((await getSetting<Partial<RequestSettings>>(db, 'requests.settings')) ?? {}),
+  };
+}
 
 function normalizeEpisodes(raw?: Record<string, number[]>): Record<string, number[]> {
   if (!raw) return {};
@@ -223,16 +232,37 @@ export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetc
   const seasons = body.seasons?.length
     ? [...new Set(body.seasons)]
     : Object.keys(episodes).map(Number).sort((a, b) => a - b);
+  const needsInitialVote = !auto && Boolean(u?.id);
   const { rows: [r] } = await db.query<{ id: string }>(
-    `insert into request (work_id, user_id, status, seasons, episodes, is_4k, note, decided_at) values ($1, $2, $3, $4, $5, $6, $7, case when $3 = 'approved' then now() end) returning id`,
-    [workId, u?.id ?? null, auto ? 'approved' : 'pending', seasons, JSON.stringify(episodes), Boolean(body.is4k), body.note ?? null],
+    `with ins as (
+       insert into request (work_id, user_id, status, seasons, episodes, is_4k, note, decided_at)
+       values ($1, $2, $3, $4, $5, $6, $7, case when $3 = 'approved' then now() end)
+       returning id
+     ),
+     vote as (
+       insert into request_vote (request_id, user_id)
+       select ins.id, $2 from ins
+       where $8::boolean and $2::uuid is not null
+       on conflict do nothing
+     )
+     select id from ins`,
+    [workId, u?.id ?? null, auto ? 'approved' : 'pending', seasons, JSON.stringify(episodes), Boolean(body.is4k), body.note ?? null, needsInitialVote],
   );
-  if (!auto && u?.id) {
-    await db.query(`insert into request_vote (request_id, user_id) values ($1, $2) on conflict do nothing`, [r!.id, u.id]);
+  const { autoApproveVotes } = needsInitialVote ? await getRequestSettings(db) : { autoApproveVotes: 0 };
+  const autoByVotes = needsInitialVote && autoApproveVotes > 0 && 1 >= autoApproveVotes;
+  let approved = auto;
+  if (auto) {
+    await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
+  } else if (autoByVotes) {
+    await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
+    const upd = await db.query(
+      `update request set status = 'approved', decided_at = now() where id = $1 and status = 'pending' returning id`,
+      [r!.id],
+    );
+    approved = Boolean(upd.rowCount);
   }
-  if (auto) await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
-  await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${auto ? ' (approved automatically)' : ''}` });
-  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+  await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${approved ? ' (approved automatically)' : ''}` });
+  await sendNotification(db, { type: approved ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
   void dispatchAutomationHooks(db, { event: 'request', workId, title: d.title ?? d.name ?? 'Untitled', message: `${u?.username ?? 'Someone'} requested ${d.title ?? d.name}` }, { fetch: f }).catch(() => undefined);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
@@ -336,15 +366,27 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   const baseAuto = !u || can(u, 'auto_approve');
   const auto = rule?.autoApprove !== null && rule?.autoApprove !== undefined ? (can(u, 'admin') || rule.autoApprove) : baseAuto;
 
+  const needsInitialVote = !auto && Boolean(u?.id);
   const { rows: [r] } = await db.query<{ id: string }>(
-    `insert into request (work_id, user_id, status, note, decided_at) values ($1, $2, $3, $4, case when $3 = 'approved' then now() end) returning id`,
-    [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.note ?? null],
+    `with ins as (
+       insert into request (work_id, user_id, status, note, decided_at)
+       values ($1, $2, $3, $4, case when $3 = 'approved' then now() end)
+       returning id
+     ),
+     vote as (
+       insert into request_vote (request_id, user_id)
+       select ins.id, $2 from ins
+       where $5::boolean and $2::uuid is not null
+       on conflict do nothing
+     )
+     select id from ins`,
+    [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.note ?? null, needsInitialVote],
   );
-  if (!auto && u?.id) {
-    await db.query(`insert into request_vote (request_id, user_id) values ($1, $2) on conflict do nothing`, [r!.id, u.id]);
-  }
+  const { autoApproveVotes } = needsInitialVote ? await getRequestSettings(db) : { autoApproveVotes: 0 };
+  const autoByVotes = needsInitialVote && autoApproveVotes > 0 && 1 >= autoApproveVotes;
+  let approved = auto;
   let finalWorkId = workId;
-  if (auto) {
+  if (auto || autoByVotes) {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const rootId = rule?.rootFolderId ?? root?.id ?? null;
     const approvedId = kind === 'artist'
@@ -352,14 +394,21 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
       : kind === 'track'
         ? await addTrack(db, mb, canonicalMbid, rootId, { title, artistName, albumTitle, albumMbid, year })
         : await addAlbum(db, mb, canonicalMbid, rootId);
-    if (approvedId !== workId) {
+    if (autoByVotes) {
+      const upd = await db.query(
+        `update request set status = 'approved', decided_at = now(), work_id = $2 where id = $1 and status = 'pending' returning id`,
+        [r!.id, approvedId],
+      );
+      approved = Boolean(upd.rowCount);
+      if (approvedId !== workId) finalWorkId = approvedId;
+    } else if (approvedId !== workId) {
       await db.query(`update request set work_id = $2 where id = $1`, [r!.id, approvedId]);
       finalWorkId = approvedId;
     }
     await applyRuleRouting(db, approvedId, rule);
   }
-  await logActivity(db, { kind: 'request', workId: finalWorkId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
-  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId: finalWorkId, userId: u?.id }, f);
+  await logActivity(db, { kind: 'request', workId: finalWorkId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${approved ? ' (approved automatically)' : ''}` });
+  await sendNotification(db, { type: approved ? 'request.approved' : 'request.created', workId: finalWorkId, userId: u?.id }, f);
   void dispatchAutomationHooks(db, { event: 'request', workId: finalWorkId, title: title || 'Untitled', message: `${u?.username ?? 'Someone'} requested ${title}${artistName ? ` by ${artistName}` : ''}` }, { fetch: f }).catch(() => undefined);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
@@ -382,11 +431,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     return { enabled: req.body.enabled };
   });
 
-  type RequestSettings = { autoApproveVotes: number };
-  const requestSettings = async (): Promise<RequestSettings> => ({
-    autoApproveVotes: 0,
-    ...((await getSetting<Partial<RequestSettings>>(db, 'requests.settings')) ?? {}),
-  });
+  const requestSettings = () => getRequestSettings(db);
 
   const requestLocks = new Map<string, Promise<unknown>>();
   function withRequestLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
@@ -399,76 +444,90 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     return next;
   }
 
-  async function decidePendingRequest(
+  type DecideResult = { ok: true } | { ok: false; code: number; error: string };
+
+  async function decidePendingRequestLocked(
     requestId: string,
     approve: boolean,
     decidedBy: string | null,
     note: string | null,
     activityMessage?: string,
-  ): Promise<boolean> {
-    return withRequestLock(requestId, async () => {
-      const { rows: [r] } = await db.query<{
-        work_id: string; user_id: string | null; seasons: number[]; episodes: Record<string, number[]>; is_4k: boolean;
-        kind: string; tmdb: string | null; mbid: string | null; title: string;
-        metadata: { artistName?: string; albumTitle?: string; albumMbid?: string } | null; year: number | null;
-        payload: { genres?: { name: string }[]; original_language?: string } | null;
-      }>(
-        `select r.work_id, r.user_id, r.seasons, r.episodes, r.is_4k, w.kind, w.title, w.year, w.metadata,
-           xt.value as tmdb, xm.value as mbid, s.payload
-         from request r join work w on w.id = r.work_id
-         left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
-         left join external_id xm on xm.work_id = w.id and xm.provider = 'musicbrainz' and xm.status = 'current'
-         left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
-         where r.id = $1 and r.status = 'pending'`,
-        [requestId],
-      );
-      if (!r) return false;
+  ): Promise<DecideResult> {
+    const { rows: [r] } = await db.query<{
+      work_id: string; user_id: string | null; seasons: number[]; episodes: Record<string, number[]>; is_4k: boolean;
+      kind: string; tmdb: string | null; mbid: string | null; title: string;
+      metadata: { artistName?: string; albumTitle?: string; albumMbid?: string } | null; year: number | null;
+      payload: { genres?: { name: string }[]; original_language?: string } | null;
+    }>(
+      `select r.work_id, r.user_id, r.seasons, r.episodes, r.is_4k, w.kind, w.title, w.year, w.metadata,
+         xt.value as tmdb, xm.value as mbid, s.payload
+       from request r join work w on w.id = r.work_id
+       left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
+       left join external_id xm on xm.work_id = w.id and xm.provider = 'musicbrainz' and xm.status = 'current'
+       left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
+       where r.id = $1 and r.status = 'pending'`,
+      [requestId],
+    );
+    if (!r) return { ok: false, code: 404, error: 'That request was already handled' };
 
-      // Run acquisition setup BEFORE committing status='approved' so transient upstream failures keep the request pending & recoverable.
-      let finalWorkId = r.work_id;
-      if (approve) {
-        if ((r.kind === 'artist' || r.kind === 'album' || r.kind === 'track') && r.mbid) {
-          const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
-          const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
-          const rootId = rule?.rootFolderId ?? root?.id ?? null;
-          const mb = musicBrainz(f);
-          const approvedId = r.kind === 'artist'
-            ? await addArtist(db, mb, r.mbid, 'all', rootId, f)
-            : r.kind === 'track'
-              ? await addTrack(db, mb, r.mbid, rootId, {
-                title: r.title,
-                artistName: r.metadata?.artistName ?? null,
-                albumTitle: r.metadata?.albumTitle ?? null,
-                albumMbid: r.metadata?.albumMbid ?? null,
-                year: r.year,
-              })
-              : await addAlbum(db, mb, r.mbid, rootId);
-          finalWorkId = approvedId;
-          await applyRuleRouting(db, approvedId, rule);
-        } else if (tmdb && r.tmdb) {
-          const mediaType = r.kind === 'movie' ? 'movie' : 'tv';
-          const rule = await matchRequestRule(db, {
-            mediaType,
-            is4k: r.is_4k,
-            genres: (r.payload?.genres ?? []).map((g) => g.name),
-            language: r.payload?.original_language ?? null,
-            userId: r.user_id,
-          });
-          await approveWork(db, tmdb, r.work_id, mediaType, Number(r.tmdb), r.seasons, r.episodes, rule);
-        }
+    // Verify provider prerequisites & run acquisition setup BEFORE committing status='approved'
+    // so missing config or transient upstream failures keep the request pending & recoverable.
+    let finalWorkId = r.work_id;
+    if (approve) {
+      if (isMusicKind(r.kind)) {
+        if (!r.mbid) return { ok: false, code: 400, error: 'Cannot approve music request without a MusicBrainz ID' };
+        const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
+        const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+        const rootId = rule?.rootFolderId ?? root?.id ?? null;
+        const mb = musicBrainz(f);
+        const approvedId = r.kind === 'artist'
+          ? await addArtist(db, mb, r.mbid, 'all', rootId, f)
+          : r.kind === 'track'
+            ? await addTrack(db, mb, r.mbid, rootId, {
+              title: r.title,
+              artistName: r.metadata?.artistName ?? null,
+              albumTitle: r.metadata?.albumTitle ?? null,
+              albumMbid: r.metadata?.albumMbid ?? null,
+              year: r.year,
+            })
+            : await addAlbum(db, mb, r.mbid, rootId);
+        finalWorkId = approvedId;
+        await applyRuleRouting(db, approvedId, rule);
+      } else {
+        if (!tmdb) return { ok: false, code: 503, error: 'TMDB key not configured: set TMDB_API_KEY before approving movie or TV requests' };
+        if (!r.tmdb) return { ok: false, code: 400, error: 'Cannot approve request without a TMDB ID' };
+        const mediaType = r.kind === 'movie' ? 'movie' : 'tv';
+        const rule = await matchRequestRule(db, {
+          mediaType,
+          is4k: r.is_4k,
+          genres: (r.payload?.genres ?? []).map((g) => g.name),
+          language: r.payload?.original_language ?? null,
+          userId: r.user_id,
+        });
+        await approveWork(db, tmdb, r.work_id, mediaType, Number(r.tmdb), r.seasons, r.episodes, rule);
       }
+    }
 
-      const updated = await db.query(
-        `update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note), work_id = $5
-         where id = $1 and status = 'pending' returning id`,
-        [requestId, approve ? 'approved' : 'declined', decidedBy, note, finalWorkId],
-      );
-      if (!updated.rowCount) return false;
+    const updated = await db.query(
+      `update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note), work_id = $5
+       where id = $1 and status = 'pending' returning id`,
+      [requestId, approve ? 'approved' : 'declined', decidedBy, note, finalWorkId],
+    );
+    if (!updated.rowCount) return { ok: false, code: 404, error: 'That request was already handled' };
 
-      await logActivity(db, { kind: 'request', workId: finalWorkId, message: activityMessage ?? `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
-      await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: finalWorkId, userId: r.user_id ?? undefined, message: note ?? undefined }, f);
-      return true;
-    });
+    await logActivity(db, { kind: 'request', workId: finalWorkId, message: activityMessage ?? `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
+    await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: finalWorkId, userId: r.user_id ?? undefined, message: note ?? undefined }, f);
+    return { ok: true };
+  }
+
+  function decidePendingRequest(
+    requestId: string,
+    approve: boolean,
+    decidedBy: string | null,
+    note: string | null,
+    activityMessage?: string,
+  ): Promise<DecideResult> {
+    return withRequestLock(requestId, () => decidePendingRequestLocked(requestId, approve, decidedBy, note, activityMessage));
   }
 
   app.get('/api/settings/requests', async (req, reply) => {
@@ -485,12 +544,28 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     return next;
   });
 
-  app.get<{ Querystring: { status?: string; mine?: string } }>('/api/requests', async (req) => {
+  app.get<{ Querystring: { status?: string; mine?: string; limit?: string; offset?: string } }>('/api/requests', async (req, reply) => {
     const isManager = can(req.user, 'manage_requests');
     const mineOnly = req.query.mine === 'true';
     const userId = req.user?.id ?? null;
     const cap = req.user?.ratingCap ?? null;
     const allowed = allowedRatings(cap);
+
+    let limit = 200;
+    if (req.query.limit !== undefined && req.query.limit !== '') {
+      const s = typeof req.query.limit === 'string' ? req.query.limit.trim() : '';
+      if (!/^\d+$/.test(s) || Number(s) < 1) return reply.code(400).send({ error: 'limit must be a positive integer' });
+      limit = Math.min(200, Number(s));
+    }
+    let offset = 0;
+    if (req.query.offset !== undefined && req.query.offset !== '') {
+      const s = typeof req.query.offset === 'string' ? req.query.offset.trim() : '';
+      if (!/^\d+$/.test(s) || Number(s) > 100_000) return reply.code(400).send({ error: 'offset must be a non-negative integer' });
+      offset = Number(s);
+    }
+
+    if (mineOnly && !userId) return [];
+
     const params: unknown[] = [req.query.status ?? null];
     const clauses: string[] = [`($1::text is null or r.status = $1)`];
     if (mineOnly && userId) {
@@ -502,12 +577,41 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     }
     if (allowed) {
       params.push(allowed);
-      clauses.push(`tmdb_certification(s.payload) = any ($${params.length}::text[])`);
+      clauses.push(`(w.kind in ('artist', 'album', 'track') or tmdb_certification(s.payload) = any ($${params.length}::text[]))`);
     }
-    const { rows } = await db.query(
-      `${REQ_SELECT} where ${clauses.join(' and ')} order by r.status = 'pending' desc, r.created_at desc limit 200`,
-      params,
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
+    const { rows: mainRows } = await db.query(
+      `${REQ_SELECT} where ${clauses.join(' and ')} order by r.status = 'pending' desc, r.created_at desc limit $${limitIdx} offset $${offsetIdx}`,
+      [...params, limit, offset],
     );
+
+    let rows = mainRows;
+    // Ensure a member's own request history (e.g. ready-to-watch items with play links) is never crowded out
+    // when the household pending queue hits the default 200-row limit on the All view.
+    if (!isManager && userId && !mineOnly && !req.query.status && req.query.limit === undefined && req.query.offset === undefined && mainRows.length >= limit) {
+      const ownParams: unknown[] = [userId];
+      const ownClauses: string[] = [`r.user_id = $1`];
+      if (allowed) {
+        ownParams.push(allowed);
+        ownClauses.push(`(w.kind in ('artist', 'album', 'track') or tmdb_certification(s.payload) = any ($${ownParams.length}::text[]))`);
+      }
+      const { rows: ownRows } = await db.query(
+        `${REQ_SELECT} where ${ownClauses.join(' and ')} order by r.status = 'pending' desc, r.created_at desc limit 200`,
+        ownParams,
+      );
+      const seen = new Set(mainRows.map((r) => r.id as string));
+      const extras = ownRows.filter((r) => !seen.has(r.id as string));
+      if (extras.length) {
+        rows = [...mainRows, ...extras].sort((a, b) => {
+          const ap = a.status === 'pending' ? 1 : 0;
+          const bp = b.status === 'pending' ? 1 : 0;
+          if (ap !== bp) return bp - ap;
+          return Date.parse(String(b.createdAt)) - Date.parse(String(a.createdAt));
+        });
+      }
+    }
+
     const reqIds = rows.map((r) => r.id as string);
     const votesByReq = new Map<string, { voters: string[]; votedByMe: boolean }>();
     if (reqIds.length) {
@@ -554,49 +658,88 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
 
   /** Household member: toggle a "+1" upvote on a pending request. Auto-approves once the vote threshold is reached. */
   app.post<{ Params: { id: string } }>('/api/requests/:id/vote', { schema: { params: uuidParam } }, async (req, reply) => {
-    if (!req.user) return reply.code(401).send({ error: 'Sign in to vote on requests' });
-    const { rows: [r] } = await db.query<{ id: string; status: string; title: string; cert: string | null }>(
-      `select r.id, r.status, w.title, tmdb_certification(s.payload) as cert
-       from request r join work w on w.id = r.work_id
-       left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
-       left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
-       where r.id = $1`,
-      [req.params.id],
-    );
-    if (!r) return reply.code(404).send({ error: 'Request not found' });
-    if (r.status !== 'pending') return reply.code(409).send({ error: 'That request is no longer pending' });
-    if (req.user.ratingCap && !withinCap(r.cert ?? undefined, req.user.ratingCap)) {
-      return reply.code(403).send({ error: `This title is outside your age rating limit (${req.user.ratingCap})` });
-    }
+    const user = req.user;
+    if (!user) return reply.code(401).send({ error: 'Sign in to vote on requests' });
 
-    const existing = await db.query(`select 1 from request_vote where request_id = $1 and user_id = $2`, [r.id, req.user.id]);
-    let voted: boolean;
-    if (existing.rowCount) {
-      await db.query(`delete from request_vote where request_id = $1 and user_id = $2`, [r.id, req.user.id]);
-      voted = false;
-    } else {
-      await db.query(`insert into request_vote (request_id, user_id) values ($1, $2) on conflict do nothing`, [r.id, req.user.id]);
-      voted = true;
-    }
+    const res = await withRequestLock(req.params.id, async () => {
+      const client = await db.connect();
+      let requestTitle = '';
+      let voted = false;
+      let voters: string[] = [];
+      let voteCount = 0;
+      try {
+        await client.query('begin');
+        const { rows: [r] } = await client.query<{ id: string; status: string; kind: string; title: string; cert: string | null }>(
+          `select r.id, r.status, w.kind, w.title, tmdb_certification(s.payload) as cert
+           from request r join work w on w.id = r.work_id
+           left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
+           left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
+           where r.id = $1
+           for update of r`,
+          [req.params.id],
+        );
+        if (!r) {
+          await client.query('rollback');
+          return { code: 404, body: { error: 'Request not found' } };
+        }
+        if (r.status !== 'pending') {
+          await client.query('rollback');
+          return { code: 409, body: { error: 'That request is no longer pending' } };
+        }
+        if (user.ratingCap && !isMusicKind(r.kind) && !withinCap(r.cert ?? undefined, user.ratingCap)) {
+          await client.query('rollback');
+          return { code: 403, body: { error: `This title is outside your age rating limit (${user.ratingCap})` } };
+        }
+        requestTitle = r.title;
 
-    const { rows: votes } = await db.query<{ username: string }>(
-      `select u.username from request_vote rv join app_user u on u.id = rv.user_id where rv.request_id = $1 order by rv.created_at asc`,
-      [r.id],
-    );
-    const voters = votes.map((v) => v.username);
-    const voteCount = voters.length;
-    const { autoApproveVotes } = await requestSettings();
-    let autoApproved = false;
-    if (voted && autoApproveVotes > 0 && voteCount >= autoApproveVotes) {
-      autoApproved = await decidePendingRequest(
-        r.id,
-        true,
-        null,
-        null,
-        `Auto-approved ${r.title} after reaching ${voteCount} household votes`,
-      );
-    }
-    return { voted, voteCount, voters, autoApproved, autoApproveVotes };
+        const existing = await client.query(`select 1 from request_vote where request_id = $1 and user_id = $2`, [r.id, user.id]);
+        if (existing.rowCount) {
+          await client.query(`delete from request_vote where request_id = $1 and user_id = $2`, [r.id, user.id]);
+          voted = false;
+        } else {
+          await client.query(`insert into request_vote (request_id, user_id) values ($1, $2)`, [r.id, user.id]);
+          voted = true;
+        }
+
+        const { rows: votes } = await client.query<{ username: string }>(
+          `select u.username from request_vote rv join app_user u on u.id = rv.user_id where rv.request_id = $1 order by rv.created_at asc`,
+          [r.id],
+        );
+        voters = votes.map((v) => v.username);
+        voteCount = voters.length;
+        await client.query('commit');
+      } catch (err) {
+        await client.query('rollback').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      const { autoApproveVotes } = await requestSettings();
+      let autoApproved = false;
+      if (voted && autoApproveVotes > 0 && voteCount >= autoApproveVotes) {
+        const decision = await decidePendingRequestLocked(
+          req.params.id,
+          true,
+          null,
+          null,
+          `Auto-approved ${requestTitle} after reaching ${voteCount} household votes`,
+        );
+        if (!decision.ok) {
+          if (decision.code !== 404) {
+            return {
+              code: decision.code,
+              body: { error: decision.error, voted, voteCount, voters, autoApproved: false, autoApproveVotes },
+            };
+          }
+        } else {
+          autoApproved = true;
+        }
+      }
+      return { code: 200, body: { voted, voteCount, voters, autoApproved, autoApproveVotes } };
+    });
+
+    return reply.code(res.code).send(res.body);
   });
 
   app.post<{ Body: RequestBody }>('/api/requests', {
@@ -647,8 +790,8 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, action: { enum: ['approve', 'decline'] } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'manage_requests')) return reply.code(403).send({ error: 'Only request managers can do this' });
-    const ok = await decidePendingRequest(req.params.id, req.params.action === 'approve', req.user?.id ?? null, req.body?.note ?? null);
-    if (!ok) return reply.code(404).send({ error: 'That request was already handled' });
+    const decision = await decidePendingRequest(req.params.id, req.params.action === 'approve', req.user?.id ?? null, req.body?.note ?? null);
+    if (!decision.ok) return reply.code(decision.code).send({ error: decision.error });
     return { ok: true };
   });
 

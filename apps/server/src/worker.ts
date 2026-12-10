@@ -1,7 +1,7 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, processPendingReleases, searchWork } from './acquire.ts';
+import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, processPendingReleases, searchWork } from './acquire.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
@@ -31,7 +31,7 @@ import { librarySnapshot } from './stats.ts';
 import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
 import { pruneLibraryImportSessions } from './library-import.ts';
-import { ffprobeAvailable, mergeMediaInfo, probeFile } from './mediainfo.ts';
+import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
 const root = async (db: pg.Pool, id: unknown) =>
@@ -78,11 +78,12 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       await pruneLibraryImportSessions(db);
     },
     // RSS: each new release on an indexer's feed is judged on its own against the title it names (any of its names).
-    'rss-sync': async () => {
-      // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed.
+    'rss-sync': async (payload) => {
+      // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed (manual runs bypass cooldown).
+      const manual = Boolean(payload?.manual);
       const { rssIntervalMinutes } = await getConfig(db, 'indexing');
       const last = (await getSetting<number>(db, 'rss.lastRun')) ?? 0;
-      if (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000) return;
+      if (!manual && (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000)) return;
       await setSetting(db, 'rss.lastRun', Date.now());
       const idx = await activeIndexers(db, 'rss');
       const { rows: works } = await db.query<{ id: string; kind: string; titles: string[]; artist: string | null }>(
@@ -93,12 +94,11 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       const norm = (t: string) => t.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
       // A title can belong to several works (remakes): each is asked, and the year decides.
       const byTitle = new Map<string, Set<string>>();
-      const albums: { id: string; artist: string; album: string }[] = [];
+      const albums: { id: string; kind: 'album' | 'track'; artist: string | null; title: string }[] = [];
       for (const w of works) {
         if (w.kind === 'album' || w.kind === 'track') {
-          const alb = norm(w.titles[0] ?? '');
-          const art = norm(w.artist ?? '');
-          if (alb) albums.push({ id: w.id, artist: art, album: alb });
+          const title = w.titles[0] ?? '';
+          if (title) albums.push({ id: w.id, kind: w.kind, artist: w.artist, title });
           continue;
         }
         for (const t of w.titles) if (t) byTitle.set(norm(t), (byTitle.get(norm(t)) ?? new Set()).add(w.id));
@@ -118,14 +118,14 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
           continue;
         }
         for (const r of releases) {
+          r.indexerId = row.id;
           let handled = false;
           for (const id of byTitle.get(norm(parse(r.title).title)) ?? []) {
             if (await considerRelease(db, id, r, f).catch(() => false)) { handled = true; break; }
           }
           if (!handled && albums.length) {
-            const rn = norm(r.title);
             for (const a of albums) {
-              if (rn.includes(a.album) && (!a.artist || rn.includes(a.artist))) {
+              if (matchesMusicRelease(r.title, a.title, a.artist, a.kind)) {
                 if (await considerRelease(db, a.id, r, f).catch(() => false)) break;
               }
             }
@@ -227,15 +227,17 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;
-      const { rows } = await db.query<{ id: string; path: string; facts: Record<string, unknown> }>(
-        `select id, path, facts from file where work_id = $1 order by path`,
+      const { rows } = await db.query<{ id: string; path: string }>(
+        `select id, path from file where work_id = $1 order by path`,
         [String(workId)],
       );
       for (const file of rows) {
         const info = await probeFile(file.path);
         if (!info) continue;
-        const merged = mergeMediaInfo(file.facts ?? {}, info);
-        await db.query(`update file set facts = $2 where id = $1`, [file.id, JSON.stringify(merged)]);
+        await db.query(
+          `update file set facts = coalesce(facts, '{}'::jsonb) || $2::jsonb where id = $1`,
+          [file.id, JSON.stringify(mediaInfoPatch(info))],
+        );
       }
     },
   };

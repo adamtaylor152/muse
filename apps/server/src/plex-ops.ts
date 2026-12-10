@@ -1,15 +1,27 @@
 // Media server operations: real stream inspection & SRT subtitles, artwork/metadata curation, and server health/bandwidth/maintenance (Plex, Jellyfin & Emby).
+import { cachedJson } from '@muse/cache';
 import { HttpError, type Fetch, type JellyfinServer, type PlexMediaInfo, type PlexType } from '@muse/mediaserver';
+import { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { logActivity } from './jobs.ts';
+import { getSetting, logActivity } from './jobs.ts';
+import type { MetadataKeys } from './routes-acquire.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { openSubtitlesKey, type SubtitleCandidate } from './subtitles.ts';
 
 export type { SubtitleCandidate };
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+
+const BANDWIDTH_WINDOW_SEC: Record<number, number> = {
+  1: 365 * 86_400,
+  2: 30 * 86_400,
+  3: 7 * 86_400,
+  4: 86_400,
+  5: 6 * 3_600,
+  6: 3_600,
+};
 
 export type MediaHealthWarning = {
   code: 'burn_in_subs' | 'missing_subtitles' | 'unavailable' | 'unanalyzed';
@@ -24,6 +36,16 @@ export function diagnoseMediaInfo(info: PlexMediaInfo): MediaHealthWarning[] {
     out.push({ code: 'unavailable', severity: 'bad', message: 'Plex reports this file is unavailable or missing on disk.' });
     return out;
   }
+  const missingParts = info.media.filter((p) => !p.accessible || !p.exists);
+  if (info.hasMissingParts || missingParts.length > 0) {
+    out.push({
+      code: 'unavailable',
+      severity: 'warn',
+      message: missingParts.length > 0
+        ? `Plex reports ${missingParts.length} of ${info.media.length} media parts are unavailable or missing on disk (another version remains playable).`
+        : 'Plex reports one or more media parts are unavailable or missing on disk.',
+    });
+  }
   if (!info.analyzed) {
     out.push({ code: 'unanalyzed', severity: 'warn', message: 'Plex hasn’t analyzed this file yet — run Analyze so codecs and markers are known.' });
     return out;
@@ -34,7 +56,7 @@ export function diagnoseMediaInfo(info: PlexMediaInfo): MediaHealthWarning[] {
     const audio = part.streams.filter((s) => s.streamType === 'audio');
     const hasCleanTextSub = subs.some((s) => !s.burnRisk && (!s.languageCode || /^(eng|en)$/i.test(s.languageCode)));
     const burnSubs = subs.filter((s) => s.burnRisk);
-    if (is4k && burnSubs.length > 0 && !hasCleanTextSub) {
+    if (is4k && burnSubs.length > 0 && !hasCleanTextSub && !out.some((w) => w.code === 'burn_in_subs')) {
       out.push({
         code: 'burn_in_subs',
         severity: 'warn',
@@ -43,7 +65,7 @@ export function diagnoseMediaInfo(info: PlexMediaInfo): MediaHealthWarning[] {
     }
     const nonEnglishAudio = audio.length > 0 && audio.every((a) => a.languageCode && !/^(eng|en|und)$/i.test(a.languageCode));
     const hasEnglishSub = subs.some((s) => /^(eng|en)$/i.test(s.languageCode ?? ''));
-    if (nonEnglishAudio && !hasEnglishSub) {
+    if (nonEnglishAudio && !hasEnglishSub && !out.some((w) => w.code === 'missing_subtitles')) {
       out.push({
         code: 'missing_subtitles',
         severity: 'warn',
@@ -70,7 +92,8 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // ---------- 2. Real Stream Inspector, Subtitles & Media Server Actions ----------
 
   /** Reads live analyzed stream tracks (HDR, audio, subtitles) and health diagnostics from Plex, Jellyfin, or Emby for a work. */
-  app.get<{ Params: { id: string } }>('/api/works/:id/media-info', { schema: { params: uuidParam } }, async (req) => {
+  app.get<{ Params: { id: string } }>('/api/works/:id/media-info', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect media server info' });
     const items = await mediaItemsForWork(db, req.params.id);
     const servers = [];
     for (const row of items) {
@@ -132,9 +155,10 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // ---------- 3. Artwork & Metadata Curation ----------
 
   /** Available posters & backdrops from TMDB + Plex, plus current Plex sort title / edition. */
-  app.get<{ Params: { id: string } }>('/api/works/:id/plex-artwork', { schema: { params: uuidParam } }, async (req) => {
-    const { rows: [src] } = await db.query<{ payload: Record<string, any> | null }>(
-      `select s.payload from work w
+  app.get<{ Params: { id: string } }>('/api/works/:id/plex-artwork', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view Plex artwork' });
+    const { rows: [src] } = await db.query<{ namespace: string | null; tmdbId: string | null; payload: Record<string, any> | null }>(
+      `select x.namespace, x.value as "tmdbId", s.payload from work w
        left join external_id x on x.work_id = w.id and x.provider = 'tmdb' and x.status = 'current'
        left join source_record s on s.provider = 'tmdb' and s.namespace = x.namespace and s.value = x.value
        where w.id = $1`,
@@ -156,8 +180,32 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     };
     addPoster(src?.payload?.poster_path);
     addArt(src?.payload?.backdrop_path);
-    for (const p of (src?.payload?.images?.posters ?? []) as { file_path?: string }[]) addPoster(p.file_path);
-    for (const b of (src?.payload?.images?.backdrops ?? []) as { file_path?: string }[]) addArt(b.file_path);
+    let imageLists: { posters?: { file_path?: string }[]; backdrops?: { file_path?: string }[] } | undefined = src?.payload?.images;
+    if (!imageLists?.posters?.length && !imageLists?.backdrops?.length && src?.tmdbId) {
+      const kind = src.namespace === 'series' || src.namespace === 'tv' ? 'tv' : 'movie';
+      const { rows: [cached] } = await db.query<{ body: Record<string, any> }>(
+        `select body from api_cache
+         where (key like $1 or key like $2 or key like $3)
+           and (body ? 'images' or body ? 'posters' or body ? 'backdrops')
+         order by fetched_at desc limit 1`,
+        [`title:/${kind}/${src.tmdbId}?%`, `tmdb:/${kind}/${src.tmdbId}?%`, `tmdb:/${kind}/${src.tmdbId}/images?%`],
+      );
+      if (cached?.body) {
+        imageLists = cached.body.images ?? cached.body;
+      } else {
+        const tmdbKey = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.tmdb || process.env.TMDB_API_KEY;
+        if (tmdbKey) {
+          imageLists = await cachedJson<{ posters?: { file_path?: string }[]; backdrops?: { file_path?: string }[] }>(
+            db,
+            `/${kind}/${src.tmdbId}/images`,
+            { include_image_language: 'en,null' },
+            () => new Tmdb({ apiKey: tmdbKey, fetch: fetchImpl }).get(`/${kind}/${src.tmdbId}/images`, { include_image_language: 'en,null' }),
+          ).catch(() => undefined);
+        }
+      }
+    }
+    for (const p of imageLists?.posters ?? []) addPoster(p.file_path);
+    for (const b of imageLists?.backdrops ?? []) addArt(b.file_path);
 
     const items = await mediaItemsForWork(db, req.params.id, ['plex']);
     const servers = [];
@@ -273,22 +321,24 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (row.kind !== 'plex') return reply.code(400).send({ error: 'Unsupported media server kind' });
 
     return withPlex(db, row, f, async (plex) => {
+      const bwSince = Math.floor(Date.now() / 1000) - 86_400;
       const [id, update, resources, bandwidth, sections] = await Promise.all([
         plex.identity(),
         plex.checkUpdate().catch(() => ({ updateAvailable: false })),
         plex.resources(6).catch(() => []),
-        plex.bandwidth(4).catch(() => []),
+        plex.bandwidth(4, { since: bwSince }).catch(() => []),
         plex.sections().catch(() => []),
       ]);
       const unavailable: { ratingKey: string; title: string; sectionKey: string; sectionTitle: string; file?: string }[] = [];
       for (const s of sections.filter((x) => x.type === 'movie' || x.type === 'show')) {
-        const missing = await plex.unavailableItems(s.key).catch(() => []);
+        const missing = await plex.unavailableItems(s.key, s.type).catch(() => []);
         for (const it of missing) {
           unavailable.push({ ratingKey: it.ratingKey, title: it.title, sectionKey: s.key, sectionTitle: s.title, file: it.files[0] });
         }
       }
-      const lanBytes = bandwidth.filter((b) => b.lan).reduce((n, b) => n + b.bytes, 0);
-      const wanBytes = bandwidth.filter((b) => !b.lan).reduce((n, b) => n + b.bytes, 0);
+      const recentBw = bandwidth.filter((b) => b.at >= bwSince);
+      const lanBytes = recentBw.filter((b) => b.lan).reduce((n, b) => n + b.bytes, 0);
+      const wanBytes = recentBw.filter((b) => !b.lan).reduce((n, b) => n + b.bytes, 0);
       const latestRes = resources.at(-1);
       return {
         serverId: row.id,
@@ -307,24 +357,36 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   /** Aggregated LAN vs WAN bandwidth buckets across connected Plex servers (for Stats). */
-  app.get<{ Querystring: { timespan?: number } }>('/api/stats/bandwidth', {
-    schema: { querystring: { type: 'object', additionalProperties: false, properties: { timespan: { type: 'integer', minimum: 1, maximum: 6 } } } },
+  app.get<{ Querystring: { timespan?: number; since?: number; windowSeconds?: number } }>('/api/stats/bandwidth', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          timespan: { type: 'integer', minimum: 1, maximum: 6 },
+          since: { type: 'integer', minimum: 0 },
+          windowSeconds: { type: 'integer', minimum: 60, maximum: 365 * 86_400 },
+        },
+      },
+    },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view server bandwidth' });
     const timespan = req.query.timespan ?? 4;
+    const since = req.query.since ?? (Math.floor(Date.now() / 1000) - (req.query.windowSeconds ?? BANDWIDTH_WINDOW_SEC[timespan] ?? 86_400));
     const { rows: servers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind = 'plex' order by name`);
     const byBucket = new Map<number, { at: number; lanBytes: number; wanBytes: number }>();
     let totalLan = 0, totalWan = 0;
     for (const row of servers) {
-      const samples = await withPlex(db, row, f, (p) => p.bandwidth(timespan)).catch(() => []);
+      const samples = await withPlex(db, row, f, (p) => p.bandwidth(timespan, { since })).catch(() => []);
       for (const s of samples) {
+        if (s.at < since) continue;
         const cur = byBucket.get(s.at) ?? { at: s.at, lanBytes: 0, wanBytes: 0 };
         if (s.lan) { cur.lanBytes += s.bytes; totalLan += s.bytes; } else { cur.wanBytes += s.bytes; totalWan += s.bytes; }
         byBucket.set(s.at, cur);
       }
     }
     const series = [...byBucket.values()].sort((a, b) => a.at - b.at);
-    return { timespan, totalLan, totalWan, series };
+    return { timespan, since, totalLan, totalWan, series };
   });
 
   /** Admin: run maintenance actions on Plex (Empty Trash, Clean Bundles, Optimize DB) or Jellyfin/Emby (Scan Library, Clean Cache, Run Task). */
