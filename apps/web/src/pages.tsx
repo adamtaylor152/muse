@@ -15,6 +15,7 @@ import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
 import { MusicHomeShelves } from './music.tsx';
 import { FranchisesView, SetupChecklist } from './franchises.tsx';
+import { ForYouShelf } from './power-intelligence-panels.tsx';
 import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Provider } from './title-facts.ts';
 
 
@@ -95,6 +96,7 @@ export function Home() {
             })}
           </Shelf>
         )}
+        <ForYouShelf />
         {downloading.length > 0 && (
           <Shelf title="Downloading" more={{ to: '/downloads', label: 'All downloads' }}>
             {downloading.map((q) => {

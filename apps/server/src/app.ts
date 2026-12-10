@@ -35,6 +35,11 @@ import { seedingRoutes } from './seeding.ts';
 import { optimizerRoutes, type OptimizerRunner } from './media-optimizer.ts';
 import { indexerHealthRoutes } from './indexer-health.ts';
 import { hookRoutes, type ScriptRunner } from './hooks.ts';
+import { qualityPackRoutes } from './quality-packs.ts';
+import { queueRescueRoutes } from './queue-rescue.ts';
+import { storageIntelRoutes } from './storage-intel.ts';
+import { xemRoutes } from './xem.ts';
+import { discoveryPersonalRoutes } from './discovery-personal.ts';
 import { recordLog } from './diagnostics.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
@@ -168,6 +173,11 @@ export function buildApp({
   optimizerRoutes(app, { db, fetch: fetchImpl, runner: optimizerRunner });
   indexerHealthRoutes(app, { db });
   hookRoutes(app, { db, fetch: fetchImpl, scriptRunner: hookScriptRunner });
+  qualityPackRoutes(app, { db, agg });
+  queueRescueRoutes(app, { db, fetch: fetchImpl });
+  storageIntelRoutes(app, { db, fetch: fetchImpl });
+  xemRoutes(app, { db, agg, fetch: fetchImpl });
+  discoveryPersonalRoutes(app, { db, tmdb });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 
