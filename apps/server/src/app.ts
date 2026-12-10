@@ -18,7 +18,7 @@ import { listsRoutes } from './lists.ts';
 import { trakt, traktRoutes } from './trakt.ts';
 import { plexSharingRoutes } from './plex-sharing.ts';
 import { plexOpsRoutes } from './plex-ops.ts';
-import { subtitleRoutes } from './subtitles.ts';
+import { subtitleRoutes, type SubtitleToolRunner } from './subtitles.ts';
 import { collectionRoutes } from './smart-collections.ts';
 import { watchedRoutes } from './watched.ts';
 import { ratingsRoutes } from './ratings.ts';
@@ -32,6 +32,9 @@ import { franchiseRoutes } from './franchises.ts';
 import { compatArrRoutes } from './compat-arr.ts';
 import { overlayRoutes, type OverlayRenderer } from './overlays.ts';
 import { seedingRoutes } from './seeding.ts';
+import { optimizerRoutes, type OptimizerRunner } from './media-optimizer.ts';
+import { indexerHealthRoutes } from './indexer-health.ts';
+import { hookRoutes, type ScriptRunner } from './hooks.ts';
 import { recordLog } from './diagnostics.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
@@ -46,7 +49,12 @@ pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v)));
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
-export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string; overlayRenderer?: OverlayRenderer }) {
+export function buildApp({
+  db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner,
+}: {
+  db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
+  overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner;
+}) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
@@ -143,7 +151,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t, capped: (rows, cap, kindOf, limit) => capped(rows, cap, kindOf, limit) });
   plexSharingRoutes(app, { db, fetch: fetchImpl });
   plexOpsRoutes(app, { db, fetch: fetchImpl });
-  subtitleRoutes(app, { db, fetch: fetchImpl });
+  subtitleRoutes(app, { db, fetch: fetchImpl, agg, runner: subtitleRunner });
   collectionRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
@@ -157,6 +165,9 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
   overlayRoutes(app, { db, fetch: fetchImpl, runner: overlayRenderer });
   seedingRoutes(app, { db, fetch: fetchImpl });
+  optimizerRoutes(app, { db, fetch: fetchImpl, runner: optimizerRunner });
+  indexerHealthRoutes(app, { db });
+  hookRoutes(app, { db, fetch: fetchImpl, scriptRunner: hookScriptRunner });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 

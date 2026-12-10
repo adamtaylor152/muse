@@ -195,7 +195,7 @@ const hasAuthHeader = (headers?: HeadersInit) => {
   return Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
 };
 
-/** Detects an unimplemented `/v1/music/*` route on an older aggregator (Fastify's 404 route message or 501) vs a real upstream 404. */
+/** Detects an unimplemented `/v1/music/*` or `/v1/subtitles/*` route on an older aggregator (Fastify's 404 route message or 501) vs a real upstream 404. */
 async function isRouteMissing(res: Response): Promise<boolean> {
   if (res.status === 501) return true;
   if (res.status !== 404) return false;
@@ -203,7 +203,7 @@ async function isRouteMissing(res: Response): Promise<boolean> {
   if (!ct.includes('application/json')) return false;
   try {
     const body = (await res.clone().json()) as { message?: string };
-    return typeof body?.message === 'string' && /^Route [A-Z]+:\/v1\/music\//.test(body.message);
+    return typeof body?.message === 'string' && /^Route [A-Z]+:\/v1\/(music|subtitles)\//.test(body.message);
   } catch {
     return false;
   }
@@ -338,6 +338,46 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res || !res.ok) return undefined;
       return (await res.json()) as { matches: Record<string, unknown>[] };
     },
+    /** Lists available subtitle providers from the aggregator; returns undefined if unavailable or not deployed yet. */
+    async subtitlesProviders(): Promise<{ providers: { name: string; configured: boolean; available: boolean; cooldownRemainingSec: number }[] } | undefined> {
+      const key = '/v1/subtitles/providers';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { providers: { name: string; configured: boolean; available: boolean; cooldownRemainingSec: number }[] };
+    },
+    /** Searches multi-provider subtitles through the aggregator's shared cache (zero local API key needed). */
+    async subtitlesSearch<T = { language: string; providersQueried: string[]; results: Record<string, unknown>[] }>(params: Record<string, string>): Promise<T | undefined> {
+      const key = '/v1/subtitles/search';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams(params).toString();
+      const res = await ask(`${root}${key}?${qs}`, undefined, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 12_000) });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
+    /** Downloads a subtitle candidate through the aggregator (cached once in Postgres for all installs). */
+    async subtitlesDownload(id: string, format: 'srt' | 'ass' | 'vtt' = 'srt'): Promise<{ id: string; provider: string; format: 'srt' | 'ass' | 'vtt'; content: string; cached?: boolean } | undefined> {
+      const key = '/v1/subtitles/download';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}`, { id, format }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000) });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { id: string; provider: string; format: 'srt' | 'ass' | 'vtt'; content: string; cached?: boolean };
+    },
     /** Reads protected operational telemetry from GET /v1/admin/stats using the operator's ADMIN_TOKEN. */
     async adminStats<T = Record<string, unknown>>(adminToken: string): Promise<T> {
       const res = await f(`${root}/v1/admin/stats`, { headers: { authorization: `Bearer ${adminToken}` }, signal: timeout() });
@@ -447,6 +487,10 @@ export const PROVIDER_RATES: Record<string, number> = {
   'api.tvmaze.com': 2,
   'query.wikidata.org': 1,
   'api.trakt.tv': 3,
+  'api.opensubtitles.com': 4,
+  'api.subdl.com': 4,
+  'www.podnapisi.net': 2,
+  'feed.animetosho.org': 2,
 };
 
 export { assembleTitle, normTitle, sameTitle, type ImdbTitle, type Match, type Resolve, type Sources } from './title.ts';

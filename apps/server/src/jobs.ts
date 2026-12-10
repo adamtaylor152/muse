@@ -96,6 +96,7 @@ export async function logActivity(db: Db, a: { kind: string; message: string; wo
 
 // ---------- Needs attention ----------
 export type AttentionAction = { label: string; action: string; payload?: Record<string, unknown> };
+export const healthHook: { onRaise?: (db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info' }) => void } = {};
 
 export async function raise(db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
   await db.query(
@@ -105,6 +106,7 @@ export async function raise(db: Db, a: { kind: string; title: string; detail?: s
   );
   publish('attention', { dedupeKey: a.dedupeKey });
   logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, a.detail ? `${a.title} — ${a.detail}` : a.title);
+  if (a.tone !== 'info') healthHook.onRaise?.(db, a);
 }
 
 export async function resolve(db: Db, dedupeKey: string) {

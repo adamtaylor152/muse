@@ -319,6 +319,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [bulkTarget, setBulkTarget] = useState('');
   const [bulkRoot, setBulkRoot] = useState('');
+  const [bulkMoveFiles, setBulkMoveFiles] = useState(false);
+  const [bulkPreset, setBulkPreset] = useState('');
   const [bulkCol, setBulkCol] = useState('');
   const [bulkTag, setBulkTag] = useState('');
   const [movieTab, setMovieTab] = useState<'all' | 'franchises'>('all');
@@ -328,12 +330,12 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const { data: smartCols } = useApi<{ id: string; name: string }[]>(selecting && admin ? '/smart-collections' : null);
   const pickView = (v: 'posters' | 'list') => { setView(v); localStorage.setItem('muse.view', v); };
   const togglePick = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
-  const runBulk = async (action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag', extra: Record<string, unknown> = {}) => {
+  const runBulk = async (action: 'monitor' | 'unmonitor' | 'monitor-preset' | 'set-target' | 'set-root' | 'rename' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag', extra: Record<string, unknown> = {}) => {
     if (!picked.size) return;
     setBulkBusy(true);
     try {
-      const r = await api<{ updated: number }>('/works/bulk', { json: { workIds: [...picked], action, ...extra } });
-      toast(`Updated ${r.updated} ${r.updated === 1 ? 'title' : 'titles'}.`);
+      const r = await api<{ updated: number; movedFiles?: number }>('/works/bulk', { json: { workIds: [...picked], action, ...extra } });
+      toast(`Updated ${r.updated} ${r.updated === 1 ? 'title' : 'titles'}${r.movedFiles ? ` (${r.movedFiles} files moved/renamed)` : ''}.`);
       setPicked(new Set());
       void reloadLibrary();
     } catch (e) {
@@ -455,7 +457,22 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('monitor')}>Monitor</button>
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('unmonitor')}>Unmonitor</button>
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('search')}>Search now</button>
+            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('rename')}>Rename files</button>
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('keep')}>Keep out of clean-up</button>
+            {type === 'tv' && (
+              <span className="inline-form" style={{ gap: '0.35rem' }}>
+                <select aria-label="Bulk monitoring preset" value={bulkPreset} onChange={(e) => setBulkPreset(e.target.value)}>
+                  <option value="">Monitor preset…</option>
+                  <option value="all">All episodes</option>
+                  <option value="future">Future episodes</option>
+                  <option value="missing">Missing episodes</option>
+                  <option value="first-season">First season</option>
+                  <option value="latest-season">Latest season</option>
+                  <option value="none">Unmonitor all</option>
+                </select>
+                {bulkPreset && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('monitor-preset', { preset: bulkPreset })}>Apply</button>}
+              </span>
+            )}
             {targets && targets.length > 0 && (
               <span className="inline-form" style={{ gap: '0.35rem' }}>
                 <select aria-label="Bulk quality target" value={bulkTarget} onChange={(e) => setBulkTarget(e.target.value)}>
@@ -471,7 +488,15 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
                   <option value="">Root folder…</option>
                   {roots.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
                 </select>
-                {bulkRoot && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-root', { rootFolderId: bulkRoot })}>Move</button>}
+                {bulkRoot && (
+                  <>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.78rem' }}>
+                      <input type="checkbox" checked={bulkMoveFiles} onChange={(e) => setBulkMoveFiles(e.target.checked)} />
+                      Move files
+                    </label>
+                    <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-root', { rootFolderId: bulkRoot, moveFiles: bulkMoveFiles })}>Move</button>
+                  </>
+                )}
               </span>
             )}
             {smartCols && smartCols.length > 0 && (

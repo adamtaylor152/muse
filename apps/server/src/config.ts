@@ -40,6 +40,8 @@ export const CONFIG = {
     throttleRemoteOnly: true,
     /** Download speed cap (KB/s) when throttled; 0 uses each client's built-in Alt-Speed (or 25% on SABnzbd). */
     throttleLimitKbps: 0,
+    /** Automatically unpack .zip / .rar / .7z scene archives during download import. */
+    autoUnpack: true,
   },
   indexing: {
     /** How often new releases are checked from indexer feeds (minutes); 0 turns RSS off. */
@@ -101,6 +103,14 @@ export const INDEXER_OPTIONS = {
   seedRatioLimit: 0,
   /** Remove completed torrent from client once seeding time reaches this many minutes (0 = keep seeding). */
   seedTimeMinutes: 0,
+  /** Hit-and-Run floor: never auto-remove or recycle a seeding torrent before upload ratio reaches this (0 = off). */
+  minSeedRatio: 0,
+  /** Hit-and-Run floor: never auto-remove or recycle a seeding torrent before seeding this many minutes (0 = off). */
+  minSeedTimeMinutes: 0,
+  /** Daily API search request budget for this indexer (0 = unlimited). */
+  dailyApiLimit: 0,
+  /** Daily grab limit for this indexer (0 = unlimited). */
+  dailyGrabLimit: 0,
 };
 /** Per-download-client options. Lower priority numbers are tried first among clients for the same protocol. */
 export const CLIENT_OPTIONS = { priority: 1, addPaused: false, removeCompleted: false };
@@ -118,6 +128,10 @@ export const optionsSchema = (table: 'indexer' | 'download_client') => ({
       downloadClientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] },
       seedRatioLimit: { type: 'number', minimum: 0, maximum: 1000 },
       seedTimeMinutes: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+      minSeedRatio: { type: 'number', minimum: 0, maximum: 1000 },
+      minSeedTimeMinutes: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+      dailyApiLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
+      dailyGrabLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
     }
     : { priority: { type: 'integer', minimum: 1, maximum: 50 }, addPaused: { type: 'boolean' }, removeCompleted: { type: 'boolean' } },
 });

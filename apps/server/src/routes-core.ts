@@ -1,12 +1,12 @@
-import { mkdir, readdir, rename, stat } from 'node:fs/promises';
-import { basename, dirname } from 'node:path';
-import { isAbsolute } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, link, lstat, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import { upgradesWanted, whatWouldBeatThis } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { targetFor } from './acquire.ts';
+import { applyLibraryRename, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
 import { can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
@@ -14,7 +14,7 @@ import { entryById, upsertWork } from './library.ts';
 import { ffprobeAvailable, mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
-import { mapFileUnits } from './scanner.ts';
+import { mapFileUnits, withScannerExclusion } from './scanner.ts';
 
 type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
 
@@ -254,16 +254,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     return reply.code(204).send();
   });
 
-  /** Admin: Sonarr-grade series monitoring strategies in one clean call ('all', 'future', 'missing', 'first-season', 'latest-season', 'none'). */
-  app.post<{ Params: { id: string }; Body: { preset: 'all' | 'future' | 'missing' | 'first-season' | 'latest-season' | 'none' } }>('/api/works/:id/monitor-preset', {
-    schema: {
-      params: uuidParam,
-      body: { type: 'object', required: ['preset'], additionalProperties: false, properties: { preset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] } } },
-    },
-  }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change series monitoring' });
-    const id = req.params.id;
-    const p = req.body.preset;
+  type MonitorPreset = 'all' | 'future' | 'missing' | 'first-season' | 'latest-season' | 'none';
+  const applyMonitorPreset = async (id: string, p: MonitorPreset): Promise<number> => {
     if (p === 'all') {
       await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int > 0) where work_id = $1 and kind in ('season', 'episode')`, [id]);
     } else if (p === 'none') {
@@ -280,9 +272,21 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       const targetSeason = sn?.s ?? 1;
       await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int = $2) where work_id = $1 and kind in ('season', 'episode')`, [id, targetSeason]);
     }
-    await db.query(`update work set monitored = $2, updated_at = now() where id = $1`, [id, p !== 'none']);
+    const r = await db.query(`update work set monitored = $2, updated_at = now() where id = $1`, [id, p !== 'none']);
+    return r.rowCount ?? 0;
+  };
+
+  /** Admin: Sonarr-grade series monitoring strategies in one clean call ('all', 'future', 'missing', 'first-season', 'latest-season', 'none'). */
+  app.post<{ Params: { id: string }; Body: { preset: MonitorPreset } }>('/api/works/:id/monitor-preset', {
+    schema: {
+      params: uuidParam,
+      body: { type: 'object', required: ['preset'], additionalProperties: false, properties: { preset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] } } },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change series monitoring' });
+    await applyMonitorPreset(req.params.id, req.body.preset);
     forgetWanted();
-    return { ok: true, preset: p };
+    return { ok: true, preset: req.body.preset };
   });
 
   app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
@@ -312,9 +316,11 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{
     Body: {
       workIds: string[];
-      action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag';
+      action: 'monitor' | 'unmonitor' | 'monitor-preset' | 'set-target' | 'set-root' | 'rename' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag';
       targetId?: string | null;
       rootFolderId?: string | null;
+      moveFiles?: boolean;
+      preset?: MonitorPreset;
       collectionId?: string;
       tag?: string;
     };
@@ -326,9 +332,11 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
         additionalProperties: false,
         properties: {
           workIds: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', format: 'uuid' } },
-          action: { enum: ['monitor', 'unmonitor', 'set-target', 'set-root', 'search', 'keep', 'add-collection', 'add-tag', 'remove-tag'] },
+          action: { enum: ['monitor', 'unmonitor', 'monitor-preset', 'set-target', 'set-root', 'rename', 'search', 'keep', 'add-collection', 'add-tag', 'remove-tag'] },
           targetId: { type: ['string', 'null'], format: 'uuid' },
           rootFolderId: { type: ['string', 'null'], format: 'uuid' },
+          moveFiles: { type: 'boolean' },
+          preset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] },
           collectionId: { type: 'string', format: 'uuid' },
           tag: { type: 'string', minLength: 1, maxLength: 40 },
         },
@@ -339,10 +347,14 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     const ids = [...new Set(req.body.workIds)];
     const { action } = req.body;
     let updated = 0;
+    let movedFiles = 0;
 
     if (action === 'monitor' || action === 'unmonitor') {
       const r = await db.query(`update work set monitored = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, action === 'monitor']);
       updated = r.rowCount ?? 0;
+    } else if (action === 'monitor-preset') {
+      if (!req.body.preset) return reply.code(400).send({ error: 'Pick a monitoring preset first' });
+      for (const id of ids) updated += await applyMonitorPreset(id, req.body.preset);
     } else if (action === 'set-target') {
       if (req.body.targetId) {
         const known = await db.query(`select 1 from quality_target where id = $1`, [req.body.targetId]);
@@ -351,12 +363,153 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       const r = await db.query(`update work set target_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.targetId ?? null]);
       updated = r.rowCount ?? 0;
     } else if (action === 'set-root') {
+      let destRootPath: string | null = null;
       if (req.body.rootFolderId) {
-        const known = await db.query(`select 1 from root_folder where id = $1`, [req.body.rootFolderId]);
-        if (!known.rowCount) return reply.code(400).send({ error: 'Unknown root folder' });
+        const { rows: [known] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [req.body.rootFolderId]);
+        if (!known) return reply.code(400).send({ error: 'Unknown root folder' });
+        destRootPath = resolvePath(known.path);
       }
-      const r = await db.query(`update work set root_folder_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.rootFolderId ?? null]);
-      updated = r.rowCount ?? 0;
+
+      if (req.body.moveFiles && destRootPath) {
+        const SUB_SIDECAR_RE = /\.(srt|ass|ssa|vtt|sub)$/i;
+        const { rows: works } = await db.query<{ id: string; title: string; year: number | null; path: string | null; old_root: string | null }>(
+          `select w.id, w.title, w.year, w.path, r.path as old_root
+           from work w left join root_folder r on r.id = w.root_folder_id
+           where w.id = any ($1::uuid[])`,
+          [ids],
+        );
+        const touchedDirs = new Set<string>();
+        const moveNoClobber = async (from: string, to: string) => {
+          await mkdir(dirname(to), { recursive: true });
+          try {
+            await link(from, to);
+            await unlink(from);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === 'EXDEV') {
+              await copyFile(from, to, fsConstants.COPYFILE_EXCL);
+              await unlink(from);
+            } else if (code === 'EEXIST') {
+              throw Object.assign(new Error(`Destination file already exists: ${to}`), { statusCode: 409 });
+            } else {
+              throw err;
+            }
+          }
+        };
+        const pathExistsOnDisk = async (p: string): Promise<boolean> => {
+          try {
+            await lstat(p);
+            return true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+            throw err;
+          }
+        };
+        for (const w of works) {
+          await withScannerExclusion(w.id, async () => {
+            const safeFolder = w.path
+              ? (w.old_root && resolvePath(w.path).startsWith(resolvePath(w.old_root) + sep)
+                ? relative(resolvePath(w.old_root), resolvePath(w.path))
+                : basename(w.path))
+              : `${w.title.replace(/[<>:"/\\|?*]+/g, '').trim() || w.id}${w.year ? ` (${w.year})` : ''}`;
+            const newWorkPath = join(destRootPath, safeFolder);
+            const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id]);
+
+            // Phase 1: pre-validate source stat errors and destination collisions (DB + disk) before moving anything.
+            type PlannedMove = { fileId: string; from: string; to: string; sidecars: { from: string; to: string }[] };
+            const planned: PlannedMove[] = [];
+            const plannedDests = new Set<string>();
+            for (const f of files) {
+              const absFrom = resolvePath(f.path);
+              let rel = basename(absFrom);
+              if (w.path && absFrom.startsWith(resolvePath(w.path) + sep)) rel = relative(resolvePath(w.path), absFrom);
+              const absTo = join(newWorkPath, rel);
+              if (absTo === absFrom) continue;
+
+              let srcStat;
+              try {
+                srcStat = await stat(absFrom);
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+                throw err;
+              }
+              if (!srcStat.isFile()) continue;
+
+              if (plannedDests.has(absTo)) {
+                throw Object.assign(new Error(`Destination path collision for ${basename(absTo)}`), { statusCode: 409 });
+              }
+              const { rows: dup } = await db.query(`select 1 from file where path = $1 and id <> $2`, [absTo, f.id]);
+              if (dup.length > 0 || (await pathExistsOnDisk(absTo))) {
+                throw Object.assign(new Error(`Destination file already exists: ${basename(absTo)}`), { statusCode: 409 });
+              }
+              plannedDests.add(absTo);
+
+              // Discover matching subtitle sidecars next to the video so they travel with it.
+              const sidecars: { from: string; to: string }[] = [];
+              const srcDir = dirname(absFrom);
+              const dstDir = dirname(absTo);
+              const stem = basename(absFrom, extname(absFrom));
+              const entries = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
+              for (const e of entries) {
+                if (!e.isFile() || !SUB_SIDECAR_RE.test(e.name) || !e.name.startsWith(`${stem}.`)) continue;
+                const sFrom = join(srcDir, e.name);
+                const sTo = join(dstDir, e.name);
+                if (sTo === sFrom) continue;
+                if (plannedDests.has(sTo) || (await pathExistsOnDisk(sTo))) {
+                  throw Object.assign(new Error(`Destination subtitle already exists: ${e.name}`), { statusCode: 409 });
+                }
+                plannedDests.add(sTo);
+                sidecars.push({ from: sFrom, to: sTo });
+              }
+              planned.push({ fileId: f.id, from: absFrom, to: absTo, sidecars });
+            }
+
+            // Phase 2: perform atomic no-clobber moves, then commit DB updates in a transaction; roll back files on error.
+            const movedPairs: { from: string; to: string }[] = [];
+            const client = await db.connect();
+            try {
+              for (const item of planned) {
+                await moveNoClobber(item.from, item.to);
+                movedPairs.push({ from: item.from, to: item.to });
+                for (const sc of item.sidecars) {
+                  await moveNoClobber(sc.from, sc.to);
+                  movedPairs.push(sc);
+                }
+              }
+              await client.query('begin');
+              for (const item of planned) {
+                await client.query(`update file set path = $2 where id = $1`, [item.fileId, item.to]);
+              }
+              await client.query(`update work set root_folder_id = $2, path = $3, updated_at = now() where id = $1`, [w.id, req.body.rootFolderId, newWorkPath]);
+              await client.query('commit');
+            } catch (err) {
+              await client.query('rollback').catch(() => undefined);
+              for (const pair of movedPairs.reverse()) {
+                await moveNoClobber(pair.to, pair.from).catch(() => undefined);
+              }
+              throw err;
+            } finally {
+              client.release();
+            }
+
+            for (const item of planned) {
+              touchedDirs.add(dirname(item.from));
+              touchedDirs.add(dirname(item.to));
+              movedFiles++;
+              if (w.old_root) await removeEmptyFolders(dirname(item.from), resolvePath(w.old_root)).catch(() => undefined);
+            }
+            updated++;
+          });
+        }
+        if (touchedDirs.size) await refreshHook.refresh?.(db, [...touchedDirs]).catch(() => undefined);
+      } else {
+        const r = await db.query(`update work set root_folder_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.rootFolderId ?? null]);
+        updated = r.rowCount ?? 0;
+      }
+    } else if (action === 'rename') {
+      const res = await applyLibraryRename(db, ids);
+      updated = res.works;
+      movedFiles = res.renamed;
     } else if (action === 'search') {
       const r = await db.query(
         `insert into job (kind, payload, run_after, dedupe_key, priority)
@@ -392,8 +545,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     }
 
     forgetWanted();
-    await logActivity(db, { kind: 'bulk-action', message: `Applied “${action}” to ${updated} ${updated === 1 ? 'title' : 'titles'}`, data: { action, count: updated } });
-    return { ok: true, action, updated };
+    await logActivity(db, { kind: 'bulk-action', message: `Applied “${action}” to ${updated} ${updated === 1 ? 'title' : 'titles'}${movedFiles ? ` (${movedFiles} files moved/renamed)` : ''}`, data: { action, count: updated, movedFiles } });
+    return { ok: true, action, updated, ...(movedFiles ? { movedFiles } : {}) };
   });
 
   // ---------- Library health: what MUSE can't fully account for ----------

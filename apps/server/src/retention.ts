@@ -178,6 +178,8 @@ export async function recycleWork(db: pg.Pool, workId: string): Promise<{ title?
   await db.query(`update work set added_at = null, monitored = false where id = $1`, [workId]);
   await db.query(`delete from retention_item where work_id = $1`, [workId]);
   if (dirs.size) await refreshHook.refresh?.(db, [...dirs]);
+  const { dispatchAutomationHooks } = await import('./hooks.ts');
+  void dispatchAutomationHooks(db, { event: 'delete', workId, title: w?.title, message: `Recycled ${w?.title ?? 'title'} (${rows.length} files)` }).catch(() => undefined);
   return { title: w?.title, files: rows.length };
 }
 
@@ -275,11 +277,14 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
     [excludedTags],
   );
 
-  const picks = retentionCandidates(
+  const rawPicks = retentionCandidates(
     rows.map((r) => ({ id: r.id, watchedAt: r.watched ? r.watched * 1000 : undefined, viewCount: r.views, addedAt: r.added.getTime() })),
     { keepDaysAfterWatched: cfg.keepDaysAfterWatched },
     nowMs,
   );
+  const { hitAndRunProtectedWorkIds } = await import('./seeding.ts');
+  const hnrBlocked = await hitAndRunProtectedWorkIds(db, rawPicks.map((p) => p.id), fetchImpl);
+  const picks = rawPicks.filter((p) => !hnrBlocked.has(p.id));
 
   const expiresAt = new Date(nowMs + cfg.graceDays * 86_400_000);
   for (const p of picks) {
@@ -291,14 +296,16 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
     );
   }
 
-  // Handle items whose grace period has elapsed (double-checking excluded tags).
-  const { rows: expired } = await db.query<{ work_id: string; title: string }>(
+  // Handle items whose grace period has elapsed (double-checking excluded tags and active Hit-and-Run protection).
+  const { rows: rawExpired } = await db.query<{ work_id: string; title: string }>(
     `select ri.work_id, w.title from retention_item ri join work w on w.id = ri.work_id
      where ri.status = 'queued' and ri.expires_at <= to_timestamp($1::double precision / 1000)
        and ($2::text[] = '{}' or not (w.tags && $2::text[]))
      order by ri.expires_at`,
     [nowMs, excludedTags],
   );
+  const expiredHnr = await hitAndRunProtectedWorkIds(db, rawExpired.map((e) => e.work_id), fetchImpl);
+  const expired = rawExpired.filter((e) => !expiredHnr.has(e.work_id));
 
   let recycled = 0;
   if (expired.length && cfg.autoRecycle) {
