@@ -65,11 +65,16 @@ export function Activity() {
 }
 
 // ---------- Needs attention ----------
-export type AttentionRow = { id: string; kind: string; tone: 'problem' | 'info'; title: string; detail: string | null; actions: { label: string; action: string }[]; workId: string | null };
+export type AttentionRow = { id: string; kind: string; tone: 'problem' | 'info'; title: string; detail: string | null; actions: { label: string; action: string; payload?: Record<string, unknown> }[]; workId: string | null };
 
 export function Attention() {
   const { data, reload } = useApi<AttentionRow[]>('/attention', ['attention']);
   const act = async (a: AttentionRow, i: number) => {
+    const action = a.actions[i];
+    if (action?.action === 'open' && typeof action.payload?.to === 'string') {
+      location.hash = `#${action.payload.to}`;
+      return;
+    }
     try {
       const r = await api<{ message: string }>(`/attention/${a.id}/actions/${i}`, { method: 'POST' });
       toast(r.message);

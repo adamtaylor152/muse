@@ -24,6 +24,7 @@ export type MatchCandidate = {
   year: number | null;
   posterPath?: string | null;
   overview?: string | null;
+  rating?: number | null;
   countries?: string[];
   disambiguation?: string | null;
   score: number;
@@ -508,6 +509,7 @@ export type TmdbSearchRow = {
   overview?: string;
   popularity?: number;
   vote_count?: number;
+  vote_average?: number;
   origin_country?: string[];
 };
 
@@ -611,6 +613,7 @@ function toTmdbCandidate(cand: TmdbSearchRow, kind: 'movie' | 'series', score: n
   const date = cand.release_date || cand.first_air_date || '';
   const title = cand.title ?? cand.name ?? 'Untitled';
   const originalTitle = cand.original_title ?? cand.original_name ?? null;
+  const rating = cand.vote_average && (cand.vote_count ?? 1) > 0 ? Math.round(cand.vote_average * 10) / 10 : null;
   return {
     provider: 'tmdb',
     id: String(cand.id),
@@ -619,6 +622,7 @@ function toTmdbCandidate(cand: TmdbSearchRow, kind: 'movie' | 'series', score: n
     year: /^\d{4}/.test(date) ? Number(date.slice(0, 4)) : null,
     posterPath: cand.poster_path ?? null,
     overview: cand.overview ? cand.overview.slice(0, 240) : null,
+    rating,
     countries: cand.origin_country ?? [],
     score,
     aliases: [{ provider: 'tmdb', namespace: ns, value: String(cand.id) }],
@@ -824,13 +828,13 @@ export async function matchVideoItem(
   const second = ranked[1];
   const margin = second ? top.score - second.score : 99;
   const topCand = toTmdbCandidate(top.row, item.kind, top.score);
-  const alternatives = ranked.slice(1, 5).filter((r) => r.score >= 35).map((r) => toTmdbCandidate(r.row, item.kind, r.score));
+  const alternatives = ranked.slice(1, 6).filter((r) => r.score >= 25).map((r) => toTmdbCandidate(r.row, item.kind, r.score));
 
   if (top.score < 48 || top.titleSim < 0.42) {
     return {
       confidence: 'unmatched',
       match: null,
-      alternatives: [topCand, ...alternatives].slice(0, 4),
+      alternatives: [topCand, ...alternatives].slice(0, 6),
       signals: top.signals,
       reason: `Closest result “${topCand.title}${topCand.year ? ` (${topCand.year})` : ''}” doesn’t match closely enough.`,
     };
