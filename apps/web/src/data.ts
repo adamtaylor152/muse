@@ -36,8 +36,59 @@ export const STATUS_LABEL: Record<Status, string> = {
 };
 
 const IMG = 'https://image.tmdb.org/t/p';
-/** Provider art, downloaded once by the MUSE server and served from its disk cache after that. */
+const CDN_IMAGE_HOSTS = new Set([
+  'image.tmdb.org',
+  'artworks.thetvdb.com',
+  'coverartarchive.org',
+  'upload.wikimedia.org',
+  'thumb.wikimedia.org',
+  'assets.fanart.tv',
+  's4.anilist.co',
+]);
+
+type ImageCdnConfig = { enabled: boolean; aggregatorUrl: string | null };
+let imageCdn: ImageCdnConfig = { enabled: false, aggregatorUrl: null };
+
+export function configureImageCdn(cfg?: ImageCdnConfig | null) {
+  imageCdn = cfg?.enabled && cfg.aggregatorUrl
+    ? { enabled: true, aggregatorUrl: cfg.aggregatorUrl.replace(/\/+$/, '') }
+    : { enabled: false, aggregatorUrl: null };
+}
+
+export const getImageCdn = (): ImageCdnConfig => imageCdn;
+
+function rewriteCdnWidth(url: string, width?: number): string {
+  if (!width || !Number.isFinite(width) || width <= 0) return url;
+  try {
+    const u = new URL(url);
+    if (u.hostname === 'image.tmdb.org' && /^\/t\/p\/(w\d+|original)\//.test(u.pathname)) {
+      const bucket = width <= 185 ? 'w185' : width <= 342 ? 'w342' : width <= 500 ? 'w500' : width <= 780 ? 'w780' : 'original';
+      u.pathname = u.pathname.replace(/^\/t\/p\/(w\d+|original)\//, `/t/p/${bucket}/`);
+      return u.href;
+    }
+    if (u.hostname === 'coverartarchive.org') {
+      const bucket = width <= 250 ? '250' : width <= 600 ? '500' : '1200';
+      u.pathname = u.pathname.replace(/-(250|500|1200)(\.jpg)?$/i, `-${bucket}$2`);
+      return u.href;
+    }
+  } catch { /* keep original */ }
+  return url;
+}
+
+function isDirectCdnEligible(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && CDN_IMAGE_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Provider art: served directly from the aggregator / R2 edge CDN when enabled, otherwise cached on the MUSE server disk. */
 export const img = (url: string, opts?: { w?: number; fallback?: string | null }) => {
+  if (imageCdn.enabled && imageCdn.aggregatorUrl && !opts?.fallback && isDirectCdnEligible(url)) {
+    return `${imageCdn.aggregatorUrl}/v1/img?u=${encodeURIComponent(rewriteCdnWidth(url, opts?.w))}`;
+  }
   const params = new URLSearchParams({ u: url });
   if (opts?.w) params.set('w', String(opts.w));
   if (opts?.fallback && opts.fallback !== url) params.set('fallback', opts.fallback);

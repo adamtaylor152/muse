@@ -1,15 +1,22 @@
 // Sign-in gate: first run creates the admin; afterwards local, Plex, Jellyfin or single sign-on.
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { api } from './api.ts';
+import { configureImageCdn } from './data.ts';
 import { Logo } from './logo.tsx';
 
 export type Me = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null };
-type Status = { setup: boolean; user: Me | null; methods: { local: boolean; plex: boolean; jellyfin: boolean; oidc: boolean } };
+type Status = {
+  setup: boolean;
+  user: Me | null;
+  methods: { local: boolean; plex: boolean; jellyfin: boolean; oidc: boolean };
+  imageCdn?: { enabled: boolean; aggregatorUrl: string | null };
+};
 
 let status: Status | undefined;
 const subs = new Set<() => void>();
 const refresh = async () => {
   status = await api<Status>('/auth/status').catch(() => ({ setup: false, user: null, methods: { local: true, plex: false, jellyfin: false, oidc: false }, offline: true }) as Status);
+  configureImageCdn(status.imageCdn);
   subs.forEach((s) => s());
 };
 const useStatus = () => useSyncExternalStore((l) => (subs.add(l), () => subs.delete(l)), () => status);
