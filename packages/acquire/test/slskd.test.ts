@@ -201,7 +201,7 @@ test('SlskdClient maps failed composite states as failed, keeps stable IDs, avoi
 
   assert.ok(item1, 'first single-file grab must still match after second file joins same directory');
   assert.equal(item1!.state, 'completed');
-  assert.equal(join(item1!.savePath!, item1!.name), 'Music/Echo Bay/Neon Coast/01 Night Drive.flac');
+  assert.equal(join(item1!.savePath!, item1!.name).replace(/\\/g, '/'), 'Music/Echo Bay/Neon Coast/01 Night Drive.flac');
 
   // #43: Completed, Errored must map to failed (not completed)
   assert.ok(item2, 'second single-file grab must match');
@@ -212,7 +212,7 @@ test('SlskdClient maps failed composite states as failed, keeps stable IDs, avoi
   assert.equal(itemAlbum!.state, 'failed');
   assert.equal(itemAlbum!.savePath, 'Music/Echo Bay');
   assert.equal(itemAlbum!.name, 'Neon Coast');
-  assert.equal(join(itemAlbum!.savePath!, itemAlbum!.name), 'Music/Echo Bay/Neon Coast');
+  assert.equal(join(itemAlbum!.savePath!, itemAlbum!.name).replace(/\\/g, '/'), 'Music/Echo Bay/Neon Coast');
 
   // #42: remove propagates HTTP 503 on DELETE and lookup, ignores 404
   deleteStatus = 503;

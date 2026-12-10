@@ -1,8 +1,10 @@
 // OS-standard data/config/cache/log directories and bundled resource locations for Muse 360 Desktop.
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const pathFor = (platform: NodeJS.Platform) => (platform === 'win32' ? win32 : posix);
 
 export type DesktopDirs = {
   configDir: string;
@@ -29,43 +31,44 @@ export function resolveDesktopDirs(
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
 ): DesktopDirs {
+  const p = pathFor(platform);
   const dataDir = env.MUSE_DATA_DIR
     ?? (platform === 'darwin'
-      ? join(home, 'Library', 'Application Support', 'Muse 360')
+      ? p.join(home, 'Library', 'Application Support', 'Muse 360')
       : platform === 'win32'
-        ? join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Muse360')
-        : join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'muse'));
+        ? p.join(env.LOCALAPPDATA || p.join(home, 'AppData', 'Local'), 'Muse360')
+        : p.join(env.XDG_DATA_HOME || p.join(home, '.local', 'share'), 'muse'));
 
   const configDir = env.MUSE_CONFIG_DIR
     ?? (env.MUSE_DATA_DIR
       ? env.MUSE_DATA_DIR
       : platform === 'darwin'
-        ? join(home, 'Library', 'Application Support', 'Muse 360')
+        ? p.join(home, 'Library', 'Application Support', 'Muse 360')
         : platform === 'win32'
-          ? join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Muse360')
-          : join(env.XDG_CONFIG_HOME || join(home, '.config'), 'muse'));
+          ? p.join(env.APPDATA || p.join(home, 'AppData', 'Roaming'), 'Muse360')
+          : p.join(env.XDG_CONFIG_HOME || p.join(home, '.config'), 'muse'));
 
   const cacheDir = env.MUSE_CACHE_DIR
     ?? (platform === 'darwin'
-      ? join(home, 'Library', 'Caches', 'Muse 360')
+      ? p.join(home, 'Library', 'Caches', 'Muse 360')
       : platform === 'win32'
-        ? join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Muse360', 'cache')
-        : join(env.XDG_CACHE_HOME || join(home, '.cache'), 'muse'));
+        ? p.join(env.LOCALAPPDATA || p.join(home, 'AppData', 'Local'), 'Muse360', 'cache')
+        : p.join(env.XDG_CACHE_HOME || p.join(home, '.cache'), 'muse'));
 
   const logDir = env.MUSE_LOG_DIR
     ?? (platform === 'darwin'
-      ? join(home, 'Library', 'Logs', 'Muse 360')
+      ? p.join(home, 'Library', 'Logs', 'Muse 360')
       : platform === 'win32'
-        ? join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Muse360', 'logs')
-        : join(env.XDG_STATE_HOME || join(home, '.local', 'state'), 'muse', 'logs'));
+        ? p.join(env.LOCALAPPDATA || p.join(home, 'AppData', 'Local'), 'Muse360', 'logs')
+        : p.join(env.XDG_STATE_HOME || p.join(home, '.local', 'state'), 'muse', 'logs'));
 
   return {
     configDir,
     dataDir,
     cacheDir,
     logDir,
-    pgDataDir: join(dataDir, 'pgdata'),
-    settingsFile: join(configDir, 'desktop.json'),
+    pgDataDir: p.join(dataDir, 'pgdata'),
+    settingsFile: p.join(configDir, 'desktop.json'),
   };
 }
 
@@ -80,23 +83,24 @@ export function resolveResources(opts: {
   env?: Record<string, string | undefined>;
 }): ResourcePaths {
   const platform = opts.platform ?? process.platform;
+  const p = pathFor(platform);
   const env = opts.env ?? process.env;
   const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const root = opts.packaged && opts.resourcesPath
     ? opts.resourcesPath
     : resolve(env.MUSE_DESKTOP_RESOURCES ?? join(desktopRoot, 'resources'));
 
-  const binDir = join(root, 'bin');
-  const pgDir = join(root, 'postgres');
-  const pgBinDir = join(pgDir, 'bin');
-  const serverDir = join(root, 'server');
-  const webDir = join(root, 'web');
+  const binDir = p.join(root, 'bin');
+  const pgDir = p.join(root, 'postgres');
+  const pgBinDir = p.join(pgDir, 'bin');
+  const serverDir = p.join(root, 'server');
+  const webDir = p.join(root, 'web');
 
   const nodeName = platform === 'win32' ? 'node.exe' : 'node';
-  const bundledNode = join(binDir, nodeName);
+  const bundledNode = p.join(binDir, nodeName);
   const nodeBin = env.MUSE_NODE_BIN || (existsSync(bundledNode) ? bundledNode : process.execPath);
 
-  const bundledEntry = join(serverDir, 'main.mjs');
+  const bundledEntry = p.join(serverDir, 'main.mjs');
   const devEntry = resolve(desktopRoot, '..', 'server', 'dist', 'main.mjs');
   const serverEntry = existsSync(bundledEntry) ? bundledEntry : devEntry;
 
@@ -107,7 +111,7 @@ export function resolveResources(opts: {
     pgBinDir,
     serverDir: existsSync(bundledEntry) ? serverDir : dirname(devEntry),
     serverEntry,
-    webDir: existsSync(join(webDir, 'index.html')) ? webDir : resolve(desktopRoot, '..', 'web', 'dist'),
+    webDir: existsSync(p.join(webDir, 'index.html')) ? webDir : resolve(desktopRoot, '..', 'web', 'dist'),
     nodeBin,
   };
 }

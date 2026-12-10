@@ -23,8 +23,8 @@ describe('desktop paths and settings', () => {
       'win32',
       'C:\\Users\\sam',
     );
-    assert.equal(win.configDir, join('C:\\Users\\sam\\AppData\\Roaming', 'Muse360'));
-    assert.equal(win.pgDataDir, join('C:\\Users\\sam\\AppData\\Local', 'Muse360', 'pgdata'));
+    assert.equal(win.configDir, 'C:\\Users\\sam\\AppData\\Roaming\\Muse360');
+    assert.equal(win.pgDataDir, 'C:\\Users\\sam\\AppData\\Local\\Muse360\\pgdata');
 
     const linux = resolveDesktopDirs({}, 'linux', '/home/sam');
     assert.equal(linux.configDir, '/home/sam/.config/muse');
