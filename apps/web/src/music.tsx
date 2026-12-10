@@ -1607,7 +1607,15 @@ type AlbumDetail = {
   tracks: AlbumTrack[];
   library: {
     workId: string; artistWorkId: string | null; status: Status; monitored: boolean; sizeOnDisk: number;
-    audioFormat: string | null; tracks: { have: number; total: number } | null; tags: string[];
+    audioFormat: string | null;
+    audioQuality?: {
+      tier: 'hires' | 'lossless' | 'high' | 'standard' | 'unknown';
+      label: string | null;
+      detail: string | null;
+      isLossless: boolean;
+      upgradeEligible: boolean;
+    } | null;
+    tracks: { have: number; total: number } | null; tags: string[];
     play: { server: string; kind: string; url: string }[];
   } | null;
   moreByArtist: MusicCardData[];
@@ -1656,6 +1664,25 @@ export function MusicAlbumPage() {
       await api(`/library/${lib.workId}`, { method: 'DELETE' });
       toast(`Removed ${data.title} from your library.`);
       void reloadLibrary();
+      reload();
+    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
+
+  const requestLosslessUpgrade = async () => {
+    if (!lib) return;
+    setBusy(true);
+    try {
+      const r = await api<{ mode: 'searching' | 'requested'; targetName?: string | null; alreadyRequested?: boolean }>(
+        `/music/albums/${lib.workId}/upgrade-lossless`,
+        { method: 'POST' },
+      );
+      toast(
+        r.mode === 'searching'
+          ? (r.targetName ? `Searching for a lossless copy using ${r.targetName}.` : `Searching for a lossless copy of ${data.title}.`)
+          : r.alreadyRequested
+            ? `A lossless upgrade for ${data.title} is already pending.`
+            : `Requested a lossless (FLAC) upgrade for ${data.title}.`,
+      );
       reload();
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
   };
@@ -1738,7 +1765,17 @@ export function MusicAlbumPage() {
       <div className="title-body">
         <div className="title-poster title-poster-square"><Art item={heroItem} kind="poster" /></div>
         <div className="title-info">
-          <Badge status={lib?.status ?? 'none'} resolution={lib?.audioFormat} />
+          <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <Badge status={lib?.status ?? 'none'} resolution={lib?.audioQuality?.label ? undefined : lib?.audioFormat} />
+            {lib?.audioQuality?.label && (
+              <span
+                className={`tag ${lib.audioQuality.tier === 'hires' ? 'tag-hires' : lib.audioQuality.tier === 'lossless' ? 'tag-lossless' : 'tag-res'}`}
+                title={lib.audioQuality.detail ?? undefined}
+              >
+                {lib.audioQuality.label}
+              </span>
+            )}
+          </div>
           <h1>{data.title}</h1>
           <p className="album-byline">
             by {data.artistMbid ? <Link to="/music/artist/$mbid" params={{ mbid: data.artistMbid }}>{data.artistName}</Link> : data.artistName}
@@ -1763,14 +1800,23 @@ export function MusicAlbumPage() {
                   <Icon.plus /> {busy ? 'Working…' : admin ? 'Add album' : canDo(me, 'auto_approve') ? 'Add album' : 'Ask for album'}
                 </button>
               )
-            ) : admin && (
+            ) : admin ? (
               <>
                 <button className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
+                {lib.audioQuality?.upgradeEligible && (
+                  <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void requestLosslessUpgrade()}>
+                    Upgrade to lossless
+                  </button>
+                )}
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions &amp; cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
-            )}
+            ) : lib.audioQuality?.upgradeEligible && canDo(me, 'request') ? (
+              <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void requestLosslessUpgrade()}>
+                Request lossless upgrade
+              </button>
+            ) : null}
             <MusicWantlistButton kind="album" mbid={data.mbid} title={data.title} artistName={data.artistName} year={data.year} coverUrl={data.coverUrl} />
           </div>
         </div>
@@ -1968,6 +2014,13 @@ type SongDetail = {
     monitored: boolean;
     sizeOnDisk: number;
     audioFormat: string | null;
+    audioQuality?: {
+      tier: 'hires' | 'lossless' | 'high' | 'standard' | 'unknown';
+      label: string | null;
+      detail: string | null;
+      isLossless: boolean;
+      upgradeEligible: boolean;
+    } | null;
     tags: string[];
     play: { server: string; kind: string; url: string }[];
   } | null;
@@ -2078,7 +2131,17 @@ export function MusicSongPage() {
       <div className="title-body">
         <div className="title-poster title-poster-square"><Art item={heroItem} kind="poster" /></div>
         <div className="title-info">
-          <Badge status={lib?.status ?? 'none'} resolution={lib?.audioFormat} />
+          <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <Badge status={lib?.status ?? 'none'} resolution={lib?.audioQuality?.label ? undefined : lib?.audioFormat} />
+            {lib?.audioQuality?.label && (
+              <span
+                className={`tag ${lib.audioQuality.tier === 'hires' ? 'tag-hires' : lib.audioQuality.tier === 'lossless' ? 'tag-lossless' : 'tag-res'}`}
+                title={lib.audioQuality.detail ?? undefined}
+              >
+                {lib.audioQuality.label}
+              </span>
+            )}
+          </div>
           <h1>{data.title}</h1>
           <p className="album-byline">
             by {data.artistMbid ? <Link to="/music/artist/$mbid" params={{ mbid: data.artistMbid }}>{data.artistName}</Link> : data.artistName}

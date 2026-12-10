@@ -144,6 +144,7 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
       const memberOk = MEMBER_WRITES.some((p) => p.test(path))
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
         || (/^\/api\/music\/playlists(\/|$)/.test(path) && path !== '/api/music/playlists/import')
+        || (req.method === 'POST' && /^\/api\/music\/albums\/[^/]+\/upgrade-lossless$/.test(path) && can(req.user, 'request'))
         || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'));
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
