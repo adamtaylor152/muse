@@ -768,7 +768,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       ratingVotes: artist.rating?.votesCount ?? 0,
       overview: wiki.summary ?? (localArtist?.metadata?.overview as string | undefined) ?? null,
       image,
-      backdrop: flagshipMbid ? COVER(flagshipMbid) : image,
+      backdrop: aggArtist?.backdrop ?? (flagshipMbid ? COVER(flagshipMbid) : image),
       links: extractMusicLinks(artist.relations, 'artist', artist.mbid),
       library: libEntry ? {
         workId: libEntry.id,
@@ -801,6 +801,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       primaryType?: string | null; secondaryTypes?: string[]; firstReleaseDate?: string | null;
       disambiguation?: string; genres?: string[]; rating?: number | null; ratingVotes?: number;
       overview?: string | null; coverUrl?: string | null; relations?: { type: string; url: string }[];
+      edition?: { mbid: string; title?: string; date?: string | null; country?: string | null; format?: string | null } | null;
       tracks?: { disc: number; number: string; position: number; title: string; lengthMs: number | null; recordingMbid: string | null }[];
       similar?: { mbid: string; title: string; coverUrl?: string | null }[];
     };
@@ -898,16 +899,28 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       if (ed?.mbid) edition = { mbid: ed.mbid, title: ed.title ?? rg.title, date: ed.date ?? null, country: ed.country ?? null, pinned: ed.pinned };
     }
 
-    if (!tracks.length && aggAlbum?.tracks?.length) {
-      tracks = aggAlbum.tracks.map((t) => ({
-        disc: t.disc,
-        track: t.position,
-        title: t.title,
-        lengthMs: t.lengthMs,
-        monitored: true,
-        hasFile: false,
-        recordingMbid: t.recordingMbid,
-      }));
+    const mapAggTracks = () => (aggAlbum?.tracks ?? []).map((t) => ({
+      disc: t.disc,
+      track: t.position,
+      title: t.title,
+      lengthMs: t.lengthMs,
+      monitored: true,
+      hasFile: false,
+      recordingMbid: t.recordingMbid,
+    }));
+
+    // Prefer aggregator preview tracks directly when the assembled response identifies their edition (or library edition is already known).
+    if (!tracks.length && aggAlbum?.tracks?.length && (edition || aggAlbum.edition?.mbid)) {
+      if (!edition && aggAlbum.edition?.mbid) {
+        edition = {
+          mbid: aggAlbum.edition.mbid,
+          title: aggAlbum.edition.title ?? rg.title,
+          date: aggAlbum.edition.date ?? null,
+          country: aggAlbum.edition.country ?? null,
+          format: aggAlbum.edition.format ?? null,
+        };
+      }
+      tracks = mapAggTracks();
     }
 
     if (!tracks.length) {
@@ -934,6 +947,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
             recordingMbid: t.recordingMbid,
           })),
         );
+      } else if (aggAlbum?.tracks?.length) {
+        tracks = mapAggTracks();
       }
     }
 
@@ -985,7 +1000,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       };
     });
 
-    const chosenCover = (localAlbum?.metadata?.poster_path as string | undefined) || COVER(rg.mbid);
+    const chosenCover = (localAlbum?.metadata?.poster_path as string | undefined) || aggAlbum?.coverUrl || COVER(rg.mbid);
     return {
       mbid: rg.mbid,
       title: rg.title,
@@ -1032,6 +1047,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       firstReleaseDate?: string | null; disambiguation?: string; coverUrl?: string | null;
       genres?: string[]; rating?: number | null; ratingVotes?: number;
       credits?: { role: string; artistMbid: string; artistName: string }[];
+      releases?: { mbid: string; title: string; date: string | null; status: string | null; releaseGroupMbid: string | null; primaryType: string | null; secondaryTypes: string[] }[];
       lyrics?: { synced: string | null; plain: string | null; instrumental: boolean } | null;
       previewUrl?: string | null;
     };
@@ -1046,6 +1062,17 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
 
     let rec;
     if (aggTrack?.mbid) {
+      let releases = aggTrack.releases ?? [];
+      if (!releases.length) {
+        const mbRec = await cachedJson(
+          db,
+          `/recording/${mbid}`,
+          {},
+          () => mb.recording(mbid, { inc: ['artist-credits', 'releases', 'release-groups', 'genres', 'tags', 'ratings', 'url-rels', 'artist-rels'] }),
+          'musicbrainz',
+        ).catch(() => null);
+        if (mbRec?.releases?.length) releases = mbRec.releases;
+      }
       rec = {
         mbid: aggTrack.mbid,
         title: aggTrack.title,
@@ -1057,8 +1084,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         genres: aggTrack.genres ?? [],
         rating: aggTrack.rating != null ? { value: aggTrack.rating / 2, votesCount: aggTrack.ratingVotes ?? 0 } : undefined,
         relations: [],
-        credits: (aggTrack.credits ?? []).map((c) => ({ role: c.role, name: c.artistName, mbid: c.artistMbid })),
-        releases: aggTrack.albumMbid ? [{ mbid: aggTrack.albumMbid, title: aggTrack.albumTitle ?? aggTrack.title, date: aggTrack.firstReleaseDate ?? null, status: 'Official', releaseGroupMbid: aggTrack.albumMbid, primaryType: 'Album', secondaryTypes: [] }] : [],
+        credits: (aggTrack.credits ?? []).map((c) => ({ role: c.role, artistName: c.artistName, artistMbid: c.artistMbid })),
+        releases,
       };
     } else {
       try {
@@ -1076,7 +1103,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     }
 
     const primary = pickPrimaryRelease(rec.releases);
-    const albumMbid = primary?.releaseGroupMbid ?? null;
+    const albumMbid = primary?.releaseGroupMbid ?? aggTrack?.albumMbid ?? null;
+    const primaryAlbumTitle = primary?.title ?? aggTrack?.albumTitle ?? null;
     const releaseDate = rec.firstReleaseDate ?? primary?.date ?? null;
 
     const [localTrack, albumTrackRow, artistRgs] = await Promise.all([
@@ -1144,7 +1172,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       title: rec.title,
       artistName: rec.artistCredit ?? (localTrack?.metadata?.artistName as string | undefined) ?? 'Unknown artist',
       artistMbid: rec.artistMbid ?? (localTrack?.metadata?.artistMbid as string | undefined) ?? null,
-      albumTitle: primary?.title ?? (localTrack?.metadata?.albumTitle as string | undefined) ?? albumTrackRow?.album_title ?? null,
+      albumTitle: primaryAlbumTitle ?? (localTrack?.metadata?.albumTitle as string | undefined) ?? albumTrackRow?.album_title ?? null,
       albumMbid: albumMbid ?? (localTrack?.metadata?.albumMbid as string | undefined) ?? null,
       year: releaseDate ? Number(releaseDate.slice(0, 4)) || null : null,
       releaseDate,

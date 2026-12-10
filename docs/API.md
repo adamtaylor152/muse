@@ -229,16 +229,24 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts, filtering NAS/OS system junk). |
-| GET | `/api/library-import/sessions` | Admin. List recent persisted scan sessions in Postgres so large reviews can be resumed across reloads. |
-| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo`, container/audio tags, TVDB fallback, MusicBrainz discography disambiguation, loose movies & grouped TV episodes, duplicate detection). Streams progress via SSE `library-import`. |
-| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|duplicates\|existing&q&offset&limit`: scan progress, counts, duplicate annotations, saved edits, and proposed matches with ranked alternatives. |
-| PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, selected?, perItem? }`: persist manual cover-art confirmations, selections, and per-title overrides on a session. |
+| GET | `/api/library-import/detect` | Admin. `?path`: inspect child folders of a parent mount (e.g. `/media`) and auto-detect Movies, TV shows, and Music library subfolders with item counts. |
+| GET | `/api/library-import/sessions` | Admin. List recent persisted scan sessions in Postgres so large reviews can be resumed across reloads (old sessions pruned automatically). |
+| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo`, connected Plex/Jellyfin/Emby match rescue, container/audio tags, `ffprobe` runtime tie-breaking, TVDB fallback, MusicBrainz discography disambiguation, flat `Artist - Album` music grouping & `Various Artists`/compilations, Blu-ray `BDMV`/DVD `VIDEO_TS` disc rips, loose movies & grouped TV episodes, episode-pattern analysis, wrong media-type hint, and duplicate detection). Streams progress via SSE `library-import`. |
+| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|duplicates\|existing&q&offset&limit`: server-side paginated scan items (with `selected`, `perItem`, `episodeAnalysis`, `discRip`, `isCompilation`, `flatAlbumDirs`), live `stats`, `confirmQueueIds`, and optional `kindHint`. |
+| GET | `/api/library-import/:id/inspect/:itemId` | Admin. On-demand file list, `ffprobe` MediaInfo, container/audio tags, and `.nfo` clues for a scanned item inside the confirmation popup. |
+| GET | `/api/library-import/:id/export` | Admin. `?format=csv\|json&filter&q`: download filtered scan items (matches, duplicates, unmatched reasons) as RFC-4180 CSV or JSON. |
+| PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, removeOverrides?, selected?, perItem?, bulkAction?: select-matched\|keep-best-duplicates\|deselect-all, replace? }`: persist delta edits or bulk selection actions on a session and return refreshed `{ stats, confirmQueueIds }`. |
 | DELETE | `/api/library-import/:id` | Admin. Cancel a running Library Import scan. |
 | GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. |
 | GET, DELETE | `/api/library-import/ignored` | Admin. List or remove (`?path`) persistently ignored folders skipped by Library Import and background scans. |
 | POST | `/api/library-import/ignore` | Admin. `{ path }`: permanently ignore a folder from Library Import and background root scans. |
-| POST | `/api/library-import/organize-preview` | Admin. `{ rootPath, kind, items }`: dry-run Naming Studio rename preview showing before/after paths and collision checks. |
-| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, async?, items }`: bulk-import confirmed titles (supporting TV monitoring presets, multi-version duplicates, loose-file or Naming Studio organization with undoable activity moves). |
+| GET, PUT | `/api/library-import/ignore-patterns` | Admin. List or replace (`{ patterns }`) custom glob ignore patterns (e.g. `*_sample.*`, `Trailers`, `Unsorted*`) skipped by Library Import and background root scans. |
+| POST | `/api/library-import/organize-preview` | Admin. `{ rootPath, kind, items, limit? }`: dry-run Naming Studio rename preview showing before/after paths and collision checks (keeps `BDMV`/`VIDEO_TS` disc rips intact). |
+| POST | `/api/library-import/:id/organize-preview` | Admin. `{ limit? }`: server-side Naming Studio rename preview built directly from the session's selected items. |
+| POST | `/api/library-import/:id/apply-session` | Admin. `{ addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, tags?, probeMediaInfo?, async? }`: server-side bulk import from a persisted session's selected items (supports 25k+ libraries, cross-drive `EXDEV`-safe moves, local extras preservation (`Featurettes`, `Trailers`, `Subs`, root artwork), empty-folder cleanup, bulk `tags`, anime/DVD episode `ordering`, and background `probe-work` MediaInfo jobs). |
+| GET | `/api/library-import/:id/enrichment` | Admin. Live background enrichment progress (`{ total, done, running, queued, failed, pct, breakdown: { metadata, episodes, probe } }`) for an imported session. |
+| GET | `/api/library-import/:id/unmapped` | Admin. Imported TV files still missing episode mappings (`unit_ids = '{}'`), grouped by show with candidate episodes for inline mapping via `PATCH /api/files/:id`. |
+| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, tags?, probeMediaInfo?, async?, items }`: bulk-import an explicit list of confirmed titles (same safety, extras preservation, tags, ordering, and MediaInfo probe options as `apply-session`). |
 
 ### Calendar
 | Method | Path | What it does |
@@ -250,8 +258,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Requests, issues, notifications (`routes-people.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, episodes?, is4k?, note? }` (`episodes` maps season numbers to episode arrays for single-episode TV requests). Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
+| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, episodes?, is4k?, note? }` (`episodes` maps season numbers to episode arrays for single-episode TV requests). Includes `voteCount`, `votedByMe`, `voters`, `autoApproveVotes`, and (`playUrl`, `playServer`, `playKind` when available). Non-managers see their own requests plus household pending requests within their rating cap. |
 | POST | `/api/requests/music` | Ask for a MusicBrainz artist or album: `{ type: artist \| album, mbid, title?, artistName?, year?, note? }`. |
+| POST | `/api/requests/:id/vote` | Signed-in household member. Toggle a "+1" upvote on a pending request; automatically approves and searches when `voteCount >= autoApproveVotes`. |
+| GET, PUT | `/api/settings/requests` | Admin. `{ autoApproveVotes }`: configure household upvote auto-approval threshold (`0` = off). |
+| GET | `/api/me/quota` | Signed-in user's remaining `movie` and `tv` request quotas plus household `autoApproveVotes`. |
 | POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). Applies matching request routing rules and single-episode / music monitoring on approval. |
 | DELETE | `/api/requests/:id` | Withdraw or remove a request. |
 | GET, POST, PUT, DELETE | `/api/request-rules`, `/api/request-rules/:id` | Admin (writes). Request override routing rules: match `mediaType`, `is4k`, `genres`, `languages`, `userIds` → assign `targetId`, `rootFolderId`, and/or `autoApprove`. |
@@ -363,11 +374,47 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | DELETE | `/api/system/recycle-bin` | Admin. `{ path? }`: permanently delete one recycled file, or empty all recycle bins when omitted. |
 | GET | `/api/system/onboarding` | Admin. Live first-run setup checklist (`dismissed`, `complete`, `doneCount`, `totalRequired`, `steps`). |
 | POST | `/api/system/onboarding/dismiss` | Admin. `{ dismissed }`: hide or re-show the first-run setup checklist on Home. |
+| GET | `/api/system/logs` | Admin. `?level&q&limit`: live in-memory log ring buffer (newest first, secrets automatically redacted). Live entries also stream over `/api/events` as `log` events. |
+| GET | `/api/system/diagnostics` | Admin. Download a strictly secret-free `muse-diagnostics.json` support bundle (version, runtime, tool status, applied migrations, counts, anonymized integration health, recent failed jobs, recent redacted logs). |
+| GET | `/api/system/update` | Admin. `?fresh=1`: check GitHub Releases for a newer Muse 360 version (cached 24h). |
 
 ### Movie franchises (`franchises.ts`)
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/franchises` | Groups library movies by TMDB collection/franchise with completion counts and missing sequels. |
 | POST | `/api/franchises/:collectionId/monitor` | Admin. `{ monitored, addMissing?, name?, targetId?, rootFolderId? }`: monitor a movie franchise and optionally add and search all missing sequels. |
+
+### Sonarr & Radarr v3 compatibility bridge (`compat-arr.ts`)
+Authenticates via `X-Api-Key` header or `?apikey=` query parameter (admin key). Enables nzb360, LunaSea, Ruddarr, Homepage/Homarr widgets, and autobrr native *arr actions.
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/system/status` | Radarr / Sonarr v3 system status handshake (`appName`, `version`, `instanceName: "Muse 360"`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/health` | Open Needs Attention items mapped to *arr health checks. |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/rootfolder` | Movie or TV root folders with stable integer IDs and `freeSpace`. |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/qualityprofile` | Quality targets mapped to *arr quality profiles. |
+| GET, POST | `/api/compat/radarr/api/v3/movie` | List library movies (`?tmdbId`) or add a movie (`{ tmdbId, monitored?, rootFolderPath?, addOptions? }`). |
+| GET, POST | `/api/compat/sonarr/api/v3/series` | List library shows (`?tvdbId&tmdbId`) or add a show (`{ tvdbId?, tmdbId?, monitored?, rootFolderPath?, addOptions? }`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/queue` | Paginated active download queue (`?page&pageSize`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/calendar` | Upcoming movies or episodes (`?start&end`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/wanted/missing` | Paginated monitored missing movies or aired episodes (`?page&pageSize`). |
+| POST | `/api/compat/{radarr\|sonarr}/api/v3/release/push` | Push a release directly from autobrr through Muse 360's Quality Target scorer. |
+| POST | `/api/compat/{radarr\|sonarr}/api/v3/command` | Queue `MoviesSearch`, `SeriesSearch`, `MissingMoviesSearch`, `MissingEpisodeSearch`, `RssSync`, `RefreshMovie`, or `RefreshSeries`. |
+
+### Visual poster overlays (`overlays.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/overlays/config` | Admin. Read or update overlay settings (`enabled`, `show4k`, `showHdr`, `showAtmos`, `showRating`, `showLeavingSoon`, `corner`, `style`, `autoSync`) plus `ffmpegAvailable` and `backedUpCount`. |
+| GET | `/api/overlays/preview` | Admin. Live badge preview for sample library titles. |
+| POST | `/api/overlays/apply` | Admin. `{ workIds? }`: back up original Plex posters and upload composited badge overlays via `ffmpeg`. |
+| POST | `/api/overlays/restore` | Admin. `{ workIds? }`: restore clean original posters back to Plex and clear backups. |
+
+### Seeding, ratio & cross-seed manager (`seeding.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/seeding/audit` | Admin. Audit all enabled torrent clients for orphaned torrents (not linked to any grab or library file) and unregistered/failing trackers with reclaimable byte totals. |
+| POST | `/api/seeding/enforce` | Admin. Remove completed/imported torrents that have reached their indexer's `seedRatioLimit` or `seedTimeMinutes` goal (preserving hardlinked library files). |
+| DELETE | `/api/seeding/torrents/:clientId/:hash` | Admin. `?deleteData=true\|false`: remove a specific torrent from a client. |
+| POST | `/api/seeding/cross-seed/search` | Admin. `{ workId }`: search other enabled Torznab indexers for exact/near file-size or release-name cross-seed matches. |
+| POST | `/api/seeding/cross-seed/add` | Admin. `{ downloadUrl, title, clientId?, savePath? }`: add a matching cross-seed torrent paused for data verification. |
 
 Everything outside `/api` serves the web app (`web.ts`).

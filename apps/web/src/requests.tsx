@@ -11,7 +11,14 @@ import { img, tmdbImg } from './data.ts';
 type RequestRow = {
   id: string; status: 'pending' | 'approved' | 'imported' | 'declined' | 'available'; seasons: number[]; episodes?: Record<string, number[]>; is4k: boolean; note: string | null;
   createdAt: string; workId: string; title: string; year: number | null; kind: string; posterPath: string | null; artistName?: string | null;
-  username: string | null; decidedBy: string | null; playUrl?: string; playServer?: string; playKind?: string;
+  userId?: string | null; username: string | null; decidedBy: string | null; playUrl?: string; playServer?: string; playKind?: string;
+  voteCount?: number; votedByMe?: boolean; voters?: string[]; autoApproveVotes?: number;
+};
+
+type QuotaRes = {
+  movie?: { left: number; limit: number; days: number };
+  tv?: { left: number; limit: number; days: number };
+  autoApproveVotes?: number;
 };
 
 function formatRequestScope(r: RequestRow): string | null {
@@ -41,18 +48,37 @@ export function Requests() {
   const [tab, setTab] = useState<'requests' | 'issues'>('requests');
   const [filter, setFilter] = useState<'all' | 'pending'>('pending');
   const { data, reload } = useApi<RequestRow[]>(`/requests${filter === 'pending' ? '?status=pending' : ''}`, ['activity']);
+  const { data: quota, reload: reloadQuota } = useApi<QuotaRes>(me ? '/me/quota' : null, ['activity']);
+  const [votingId, setVotingId] = useState<string | null>(null);
   const decide = async (r: RequestRow, action: 'approve' | 'decline') => {
     const note = action === 'decline' ? prompt(`Tell ${r.username ?? 'them'} why (optional)`) ?? undefined : undefined;
     try {
       await api(`/requests/${r.id}/${action}`, { json: { note } });
       toast(action === 'approve' ? `Approved ${r.title}. Muse 360 is searching for it.` : `Declined ${r.title}.`);
       reload();
+      reloadQuota();
     } catch (e) {
       toast((e as Error).message);
     }
   };
+  const vote = async (r: RequestRow) => {
+    setVotingId(r.id);
+    try {
+      const res = await api<{ voted: boolean; voteCount: number; autoApproved: boolean }>(`/requests/${r.id}/vote`, { method: 'POST' });
+      if (res.autoApproved) {
+        toast(`${r.title} reached ${res.voteCount} votes and was approved automatically!`);
+      } else {
+        toast(res.voted ? `Upvoted ${r.title} (${res.voteCount} ${res.voteCount === 1 ? 'vote' : 'votes'}).` : `Removed your vote on ${r.title}.`);
+      }
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setVotingId(null);
+    }
+  };
   const cancel = async (r: RequestRow) => {
-    try { await api(`/requests/${r.id}`, { method: 'DELETE' }); reload(); } catch (e) { toast((e as Error).message); }
+    try { await api(`/requests/${r.id}`, { method: 'DELETE' }); reload(); reloadQuota(); } catch (e) { toast((e as Error).message); }
   };
   return (
     <div className="page">
@@ -68,7 +94,33 @@ export function Requests() {
       </div>
       {tab === 'issues' ? <Issues /> : (
         <>
-          <p className="lede">{manager ? 'Titles your household asked for. Approving one adds it to the library and starts the search.' : 'Titles you asked for and where each one is up to.'}</p>
+          <p className="lede">{manager ? 'Titles your household asked for. Approving one adds it to the library and starts the search.' : 'Titles your household asked for. Click +1 on a pending request to upvote it instead of requesting a duplicate.'}</p>
+          {(quota?.movie || quota?.tv || (quota?.autoApproveVotes ?? 0) > 0) && (
+            <div className="quota-strip">
+              {quota?.movie && (
+                <div className="quota-pill">
+                  <strong>Movies quota</strong>
+                  <span className={quota.movie.left === 0 ? 's-problem' : 's-available'}>
+                    {quota.movie.left} of {quota.movie.limit} left ({quota.movie.days}d)
+                  </span>
+                </div>
+              )}
+              {quota?.tv && (
+                <div className="quota-pill">
+                  <strong>TV quota</strong>
+                  <span className={quota.tv.left === 0 ? 's-problem' : 's-available'}>
+                    {quota.tv.left} of {quota.tv.limit} left ({quota.tv.days}d)
+                  </span>
+                </div>
+              )}
+              {(quota?.autoApproveVotes ?? 0) > 0 && (
+                <div className="quota-pill">
+                  <strong>Household voting</strong>
+                  <span className="muted">Auto-approves at {quota!.autoApproveVotes} votes</span>
+                </div>
+              )}
+            </div>
+          )}
           <div className="chips" role="group" aria-label="Show">
             <button aria-pressed={filter === 'pending'} onClick={() => setFilter('pending')}>Waiting</button>
             <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All</button>
@@ -89,9 +141,23 @@ export function Requests() {
                       {[r.username && `Asked by ${r.username}`, ago(r.createdAt), formatRequestScope(r), r.is4k ? '4K' : null].filter(Boolean).join(', ')}
                     </small>
                     {r.note && <small className="muted">“{r.note}”</small>}
+                    {r.status === 'pending' && r.voters && r.voters.length > 0 && (
+                      <small className="muted">Upvoted by {r.voters.join(', ')}</small>
+                    )}
                     <small className={`s-${r.status === 'available' ? 'available' : r.status === 'declined' ? 'problem' : r.status === 'pending' ? 'pending' : 'wanted'}`}>{REQ_LABEL[r.status]}</small>
                   </div>
                   <div className="row-actions">
+                    {r.status === 'pending' && me && (
+                      <button
+                        type="button"
+                        className={r.votedByMe ? 'pill pill-brand' : 'pill pill-glass'}
+                        disabled={votingId === r.id}
+                        title={r.voters?.length ? `Voters: ${r.voters.join(', ')}` : 'Upvote this request'}
+                        onClick={() => void vote(r)}
+                      >
+                        +1 ({r.voteCount ?? 0}{(r.autoApproveVotes ?? 0) > 0 ? `/${r.autoApproveVotes}` : ''})
+                      </button>
+                    )}
                     {r.status === 'available' && r.playUrl && (
                       <a className="pill pill-brand" href={r.playUrl} target="_blank" rel="noreferrer">
                         Play on {r.playKind === 'plex' ? 'Plex' : r.playKind === 'jellyfin' ? 'Jellyfin' : r.playServer ?? 'media server'}
@@ -101,7 +167,7 @@ export function Requests() {
                       <button className="pill pill-white" onClick={() => decide(r, 'approve')}>Approve</button>
                       <button className="pill pill-glass" onClick={() => decide(r, 'decline')}>Decline</button>
                     </>}
-                    {!manager && r.status === 'pending' && <button className="pill pill-glass" onClick={() => cancel(r)}>Cancel request</button>}
+                    {!manager && r.status === 'pending' && Boolean(me?.id && r.userId === me.id) && <button className="pill pill-glass" onClick={() => cancel(r)}>Cancel request</button>}
                   </div>
                 </li>
               ))}

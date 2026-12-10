@@ -9,11 +9,23 @@ type IndexerHealth = { id: string; name: string; implementation: string; enabled
 type ClientHealth = { id: string; name: string; implementation: string; enabled: boolean; category: string | null };
 type TaskRow = { kind: string; label: string; description: string; interval: string; lastStatus: string | null; lastFinishedAt: string | null; lastError: string | null; queued: number; running: number };
 type SystemStatus = {
-  runtime: { nodeVersion: string; platform: string; uptimeSeconds: number; memoryRssBytes: number; ffprobeAvailable: boolean; workerEnabled: boolean; pendingReleases: number };
+  runtime: { museVersion?: string; nodeVersion: string; platform: string; uptimeSeconds: number; memoryRssBytes: number; ffprobeAvailable: boolean; workerEnabled: boolean; pendingReleases: number };
   disks: DiskRow[];
   indexers: IndexerHealth[];
   clients: ClientHealth[];
   tasks: TaskRow[];
+};
+
+type LogEntry = { id: number; at: string; level: 'info' | 'warn' | 'error'; source: string; message: string };
+type UpdateStatus = {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  releaseName: string | null;
+  publishedAt: string | null;
+  checkedAt: string;
+  error?: string;
 };
 
 type HardlinkCheck = {
@@ -42,11 +54,50 @@ export function SystemHealthPanel() {
   const { data: status, reload: reloadStatus } = useApi<SystemStatus>('/system/status', ['activity', 'queue']);
   const { data: hardlinks, reload: reloadHardlinks } = useApi<HardlinkReport>('/system/hardlinks');
   const { data: bin, reload: reloadBin } = useApi<RecycleBinData>('/system/recycle-bin', ['activity']);
+  const { data: updateInfo, reload: reloadUpdate } = useApi<UpdateStatus>('/system/update');
+  const [logLevel, setLogLevel] = useState<'all' | 'info' | 'warn' | 'error'>('all');
+  const [logQ, setLogQ] = useState('');
+  const logUrl = `/system/logs?limit=150${logLevel !== 'all' ? `&level=${logLevel}` : ''}${logQ.trim() ? `&q=${encodeURIComponent(logQ.trim())}` : ''}`;
+  const { data: logsRes, reload: reloadLogs } = useApi<{ entries: LogEntry[] }>(logUrl, ['log', 'activity']);
   const [runningTask, setRunningTask] = useState<string | null>(null);
   const [busyBin, setBusyBin] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [srcPath, setSrcPath] = useState('');
   const [dstPath, setDstPath] = useState('');
   const [customCheck, setCustomCheck] = useState<{ status: string; message: string } | null>(null);
+
+  const checkUpdatesNow = async () => {
+    setCheckingUpdate(true);
+    try {
+      const r = await api<UpdateStatus>('/system/update?fresh=1');
+      reloadUpdate();
+      toast(r.updateAvailable ? `Muse 360 v${r.latestVersion} is available.` : r.error ? `Update check: ${r.error}` : `You’re up to date (v${r.currentVersion}).`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const downloadDiagnostics = async () => {
+    setDownloadingDiag(true);
+    try {
+      const bundle = await api<Record<string, unknown>>('/system/diagnostics');
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `muse-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast('Downloaded redacted diagnostics bundle.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setDownloadingDiag(false);
+    }
+  };
 
   const runTask = async (t: TaskRow) => {
     setRunningTask(t.kind);
@@ -120,9 +171,25 @@ export function SystemHealthPanel() {
     <>
       <Panel
         title="Storage and system health"
-        lede="Live disk space for every library folder, runtime diagnostics, and indexer health in one place."
+        lede="Live disk space for every library folder, runtime diagnostics, release updates, and indexer health in one place."
+        badge={updateInfo?.updateAvailable ? (
+          <StatusPill tone="warn">v{updateInfo.latestVersion} available</StatusPill>
+        ) : status?.runtime.museVersion ? (
+          <StatusPill tone="ok">v{status.runtime.museVersion}</StatusPill>
+        ) : undefined}
         actions={
-          <button className="pill pill-glass" onClick={() => { reloadStatus(); reloadHardlinks(); reloadBin(); }}>Refresh</button>
+          <>
+            {updateInfo?.updateAvailable && updateInfo.releaseUrl && (
+              <a className="pill pill-brand" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">View v{updateInfo.latestVersion}</a>
+            )}
+            <button type="button" className="pill pill-glass" disabled={checkingUpdate} onClick={() => void checkUpdatesNow()}>
+              {checkingUpdate ? 'Checking…' : 'Check updates'}
+            </button>
+            <button type="button" className="pill pill-glass" disabled={downloadingDiag} onClick={() => void downloadDiagnostics()}>
+              {downloadingDiag ? 'Preparing…' : 'Download diagnostics'}
+            </button>
+            <button type="button" className="pill pill-glass" onClick={() => { reloadStatus(); reloadHardlinks(); reloadBin(); reloadLogs(); }}>Refresh</button>
+          </>
         }
       >
         {!status ? <p className="muted">Checking system…</p> : (
@@ -320,6 +387,46 @@ export function SystemHealthPanel() {
           </ul>
         )}
       </Panel>
+      <Panel
+        title="Live logs"
+        lede="Real-time server activity, warnings, and background job errors — tokens and API keys are automatically redacted."
+        actions={
+          <button type="button" className="pill pill-glass" onClick={reloadLogs}>Refresh</button>
+        }
+      >
+        <div className="settings-stack">
+          <div className="log-toolbar">
+            <div className="chips" role="group" aria-label="Log level">
+              {(['all', 'info', 'warn', 'error'] as const).map((lvl) => (
+                <button key={lvl} type="button" aria-pressed={logLevel === lvl} onClick={() => setLogLevel(lvl)}>
+                  {lvl === 'all' ? 'All' : lvl === 'warn' ? 'Warnings' : lvl === 'error' ? 'Errors' : 'Info'}
+                </button>
+              ))}
+            </div>
+            <input
+              type="search"
+              placeholder="Filter logs by source or message…"
+              aria-label="Filter logs"
+              value={logQ}
+              onChange={(e) => setLogQ(e.target.value)}
+            />
+          </div>
+          {!logsRes ? <p className="muted">Loading live logs…</p> : logsRes.entries.length === 0 ? (
+            <div className="settings-empty"><p>No log entries match this filter yet.</p></div>
+          ) : (
+            <div className="log-console" role="log" aria-live="polite">
+              {logsRes.entries.map((entry) => (
+                <div key={entry.id} className={`log-line log-${entry.level}`}>
+                  <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+                  <span className={`log-lvl log-lvl-${entry.level}`}>{entry.level.toUpperCase()}</span>
+                  <span className="log-src">{entry.source}</span>
+                  <span className="log-msg">{entry.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Panel>
 
       <AggregatorOpsPanel />
     </>
@@ -343,8 +450,19 @@ type AggStatsPayload = {
 };
 
 function AggregatorOpsPanel() {
-  const { data, reload } = useApi<AggStatsPayload>('/system/aggregator');
+  const { data, error, reload } = useApi<AggStatsPayload>('/system/aggregator');
   const [busy, setBusy] = useState<string>();
+  if (error) {
+    return (
+      <Panel
+        title="Cloud metadata cache"
+        lede="Live telemetry and manual refresh triggers for the shared MUSE aggregator API."
+        actions={<button type="button" className="pill pill-glass" onClick={reload}>Retry</button>}
+      >
+        <p className="s-problem">Couldn’t load aggregator stats: {error}</p>
+      </Panel>
+    );
+  }
   if (!data || !data.enabled || !data.configured || !data.stats) return null;
   const s = data.stats;
   const totalCacheRows = s.apiCache.reduce((n, r) => n + r.rows, 0);
