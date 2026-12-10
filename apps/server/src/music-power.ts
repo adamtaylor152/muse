@@ -10,7 +10,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { basename, dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { cachedJson } from '@muse/cache';
+import { cachedJson, type Aggregator } from '@muse/cache';
 import { LrcLib, type Fetch } from '@muse/metadata';
 import { JellyfinServer, PlexServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
@@ -1100,7 +1100,7 @@ export async function fetchPublicPlaylistLines(
 }
 
 // ---------- 7. Routes ----------
-export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { db: pg.Pool; fetch?: Fetch; agg?: Aggregator }) {
   const mb = musicBrainz(f);
 
   /** Release Radar: new and upcoming releases from artists in your library. */
@@ -1174,7 +1174,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
       missingCover: missingCoverRows,
       unmatchedAudio: unmatched,
       foldableSingles: foldable,
-      acoustIdReady: Boolean(envFingerprinter(f)),
+      acoustIdReady: Boolean(envFingerprinter(f, agg)),
     };
   });
 
@@ -1200,7 +1200,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can identify audio files' });
-    await mapMusicFiles(db, req.params.id, envFingerprinter(f));
+    await mapMusicFiles(db, req.params.id, envFingerprinter(f, agg));
     const { rows: [remaining] } = await db.query<{ n: number }>(`select count(*)::int as n from file where work_id = $1 and cardinality(unit_ids) = 0`, [req.params.id]);
     return { ok: true, unmatchedRemaining: remaining?.n ?? 0 };
   });
