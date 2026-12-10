@@ -251,6 +251,13 @@ function DuplicateCopies() {
 
 // ---------- Downloads ----------
 export type QueueRow = { id: string; workId: string; unitIds: string[]; title: string; release: string; status: string; error: string | null; verdict?: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
+type PendingReleaseRow = { id: string; workId: string; title: string; kind: string; year: number | null; wantLabel: string; releaseTitle: string; indexer: string | null; protocol: string | null; sizeBytes: number | null; verdict: string; reason: string; grabAfter: string; createdAt: string };
+
+const waitRemaining = (iso: string) => {
+  const mins = Math.ceil((new Date(iso).getTime() - Date.now()) / 60_000);
+  if (mins <= 0) return 'Grabbing shortly…';
+  return mins >= 60 ? `Grabs in ${Math.floor(mins / 60)}h ${mins % 60}m` : `Grabs in ${mins} min`;
+};
 
 export const queueLabel = (q: QueueRow) =>
   q.status === 'failed' ? `Failed: ${q.error ?? 'unknown error'}`
@@ -264,9 +271,26 @@ export const queueLabel = (q: QueueRow) =>
 export function Queue() {
   const admin = canDo(useMe(), 'admin');
   const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
+  const { data: pending, reload: reloadPending } = useApi<PendingReleaseRow[]>('/queue/pending', ['queue', 'activity']);
   const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
   const [clientFilter, setClientFilter] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const grabPending = async (p: PendingReleaseRow) => {
+    try {
+      await api(`/queue/pending/${p.id}/grab`, { method: 'POST' });
+      toast(`Grabbed ${p.releaseTitle} immediately.`);
+      reloadPending();
+      reload();
+    } catch (e) { toast((e as Error).message); }
+  };
+  const cancelPending = async (p: PendingReleaseRow) => {
+    try {
+      await api(`/queue/pending/${p.id}`, { method: 'DELETE' });
+      toast(`Cancelled pending hold for ${p.title}.`);
+      reloadPending();
+    } catch (e) { toast((e as Error).message); }
+  };
 
   const remove = async (q: QueueRow, blocklist: boolean) => {
     if (!confirm(`Remove ${q.release} from downloads?${blocklist ? ' Muse 360 won’t pick this release again and will look for another.' : ''}`)) return;
@@ -332,6 +356,33 @@ export function Queue() {
           </div>
         )}
       </div>
+      {(pending?.length ?? 0) > 0 && (
+        <section className="panel" aria-labelledby="pending-heading" style={{ marginBottom: '1rem' }}>
+          <div className="toolbar" style={{ marginBottom: '0.5rem' }}>
+            <div>
+              <h2 id="pending-heading" style={{ margin: 0 }}>Waiting for a better release ({pending!.length})</h2>
+              <small className="muted">Held by your Quality Target’s release delay. If a better release arrives first, Muse 360 swaps automatically.</small>
+            </div>
+          </div>
+          <ul className="rows">
+            {pending!.map((p) => (
+              <li key={p.id} className="row">
+                <div className="row-main">
+                  <Link to="/work/$id" params={{ id: p.workId }} className="row-title">{p.title}{p.year ? ` (${p.year})` : ''}</Link>
+                  <small className="muted row-sub">{p.releaseTitle}{p.indexer ? ` · ${p.indexer}` : ''}{p.sizeBytes ? ` · ${bytes(p.sizeBytes)}` : ''}</small>
+                  <small className="s-wanted">{waitRemaining(p.grabAfter)} — {p.reason}</small>
+                </div>
+                {admin && (
+                  <div className="row-actions">
+                    <button className="pill pill-white pill-sm" onClick={() => void grabPending(p)}>Grab now</button>
+                    <button className="pill pill-glass pill-sm" onClick={() => void cancelPending(p)}>Cancel</button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {rows.length > 0 && (
         <div className="toolbar" style={{ marginBottom: '0.85rem' }}>
           <div className="chips" role="group" aria-label="Filter downloads">

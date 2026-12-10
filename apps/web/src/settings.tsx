@@ -9,12 +9,13 @@ import { Face } from './history.tsx';
 import { OnboardingGuide } from './plex-panel.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
+import { SystemHealthPanel } from './system-panel.tsx';
 
 const GROUPS = [
   ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
   ['Downloads', [['indexers', 'Indexers'], ['clients', 'Download clients'], ['lists', 'Lists']]],
   ['People', [['people', 'People'], ['signin', 'Sign-in'], ['notifications', 'Notifications']]],
-  ['System', [['cleanup', 'Backup and clean-up'], ['keys', 'Metadata keys'], ['import', 'Move from another app']]],
+  ['System', [['health', 'Health and tasks'], ['cleanup', 'Backup and clean-up'], ['keys', 'Metadata keys'], ['import', 'Move from another app']]],
   ['You', [['account', 'Your account']]],
 ] as const;
 type SectionId = (typeof GROUPS)[number][1][number][0];
@@ -31,6 +32,7 @@ const SECTION_ICON: Record<SectionId, ReactNode> = {
   people: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
   signin: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
   notifications: <><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></>,
+  health: <><path d="M22 12h-4l-3 9L9 3l-3 9H2" /></>,
   cleanup: <><path d="M3 6h18M8 6V4h8v2" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></>,
   keys: <><circle cx="7.5" cy="15.5" r="4.5" /><path d="m11 12 9-9M16 7l3 3M19 4l2 2" /></>,
   import: <><path d="M4 12h12M12 8l4 4-4 4" /><path d="M20 5v14" /></>,
@@ -49,6 +51,7 @@ function NavIcon({ id }: { id: SectionId }) {
 const PANELS: Partial<Record<SectionId, string[]>> = {
   files: ['Naming', 'Automatic subtitles', 'Importing files'], indexers: ['Indexers', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
   people: ['People', 'Request routing rules'],
+  health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks'],
   cleanup: ['Clean-up', 'Backup'], lists: ['Your subscriptions', 'Excluded titles'],
 };
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -133,7 +136,7 @@ export function Settings() {
   };
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
       <div className="page-title-block">

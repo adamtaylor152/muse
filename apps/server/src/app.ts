@@ -23,6 +23,7 @@ import { watchedRoutes } from './watched.ts';
 import { ratingsRoutes } from './ratings.ts';
 import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
+import { systemRoutes } from './routes-system.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
@@ -134,6 +135,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });
+  systemRoutes(app, { db });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 

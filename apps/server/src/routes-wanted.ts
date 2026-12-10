@@ -2,8 +2,9 @@
 // folder names between MUSE and download clients, and importing files from any folder.
 import { access } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { parse } from '@muse/parser';
-import { preset, upgradesWanted, type QualityTarget } from '@muse/quality';
+import { label, parseMusic, preset, upgradesWanted, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { availableFrom, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
@@ -46,32 +47,57 @@ async function missing(db: pg.Pool): Promise<Base[]> {
             coalesce(eps.latest, (s.payload->>'release_date')::date, w.added_at::date)::text as latest
      from work w left join eps on eps.work_id = w.id ${TMDB_JOIN}
      where w.added_at is not null and w.monitored and w.status = 'active'
-       and ((w.kind = 'movie' and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))`,
+       and ((w.kind in ('movie', 'album') and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))`,
   );
   return rows;
 }
 
 async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
-  const { rows } = await db.query<{ workId: string; title: string; year: number | null; kind: string; lastSearchAt: string | null; release_title: string | null; facts: ReturnType<typeof parse>; size: string; imported_at: Date | null; labels: string[]; target: QualityTarget | null; original_language: string | null }>(
+  const { rows } = await db.query<{ workId: string; title: string; year: number | null; kind: string; lastSearchAt: string | null; path: string; release_title: string | null; facts: Partial<ReturnType<typeof parse>> & { mediaInfo?: { musicFormat?: string } }; size: string; imported_at: Date | null; labels: string[]; target: QualityTarget | null; original_language: string | null }>(
     `select w.id as "workId", w.title, w.year, w.kind, w.last_search_at as "lastSearchAt",
-            f.release_title, f.facts, f.size, f.imported_at, s.payload->>'original_language' as original_language,
+            f.path, f.release_title, f.facts, f.size, f.imported_at, s.payload->>'original_language' as original_language,
             array(select ${LABEL} from unit u where u.id = any (f.unit_ids) order by (u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int) as labels,
             (select config from quality_target where id = w.target_id) as target
      from file f join work w on w.id = f.work_id ${TMDB_JOIN}
-     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series') and ${MAIN_COPY}
-       and (w.kind = 'movie' or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
+     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album') and ${MAIN_COPY}
+       and (w.kind in ('movie', 'album') or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
      order by f.imported_at desc`,
   );
-  const fallback = (await db.query<{ config: QualityTarget }>(`select config from quality_target where is_default`)).rows[0]?.config ?? preset('balanced1080p');
+  const { rows: defaults } = await db.query<{ config: QualityTarget; is_default: boolean }>(`select config, is_default from quality_target order by is_default desc, created_at`);
+  const videoFallback = defaults.find((d) => d.is_default)?.config ?? preset('balanced1080p');
+  const musicFallback = defaults.find((d) => d.config.kind === 'music')?.config ?? preset('losslessMusic');
   const out = new Map<string, Base & { labels: string[] }>();
+  const seenAlbum = new Set<string>();
   for (const r of rows) {
-    const current = { release: r.facts, title: r.release_title ?? '', sizeBytes: Number(r.size), firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined };
-    if (!upgradesWanted(current, r.target ?? fallback, { originalLanguage: r.original_language ?? undefined })) continue;
+    if (r.kind === 'album') {
+      if (seenAlbum.has(r.workId)) continue;
+      seenAlbum.add(r.workId);
+    }
+    const rawTitle = r.release_title || basename(r.path);
+    const musicHint = r.facts?.mediaInfo?.musicFormat;
+    const title = musicHint && !rawTitle.toLowerCase().includes(musicHint.replace('-', ' ')) ? `${rawTitle} [${musicHint}]` : rawTitle;
+    const parsed = parse(title);
+    const facts = r.facts ?? {};
+    const current = {
+      release: {
+        ...parsed,
+        ...facts,
+        hdr: facts.hdr ?? parsed.hdr,
+        audioCodecs: facts.audioCodecs ?? parsed.audioCodecs,
+        languages: facts.languages ?? parsed.languages,
+      },
+      title,
+      sizeBytes: Number(r.size),
+      firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined,
+    };
+    const tgt = r.target ?? (r.kind === 'album' ? musicFallback : videoFallback);
+    if (!upgradesWanted(current, tgt, { originalLanguage: r.original_language ?? undefined })) continue;
     const row = out.get(r.workId) ?? { workId: r.workId, title: r.title, year: r.year, kind: r.kind, count: 0, labels: [], lastSearchAt: r.lastSearchAt, latest: r.imported_at?.toISOString() ?? null };
     row.count += Math.max(1, r.labels.length);
-    const q = qualityLabel(r.facts) || 'Unknown quality';
+    const mFmt = r.kind === 'album' ? (musicHint ?? parseMusic(title).formats[0]) : undefined;
+    const q = r.kind === 'album' ? (mFmt ? label(mFmt) : 'Unknown audio') : (qualityLabel(r.facts) || 'Unknown quality');
     const eps = r.labels.length > 2 ? `${r.labels[0]}–${r.labels.at(-1)}` : r.labels.join(', ');
-    if (row.labels.length < 6) row.labels.push(r.kind === 'movie' ? q : `${eps || 'Unmatched file'}: ${q}`);
+    if (row.labels.length < 6) row.labels.push(r.kind === 'series' ? `${eps || 'Unmatched file'}: ${q}` : q);
     out.set(r.workId, row);
   }
   return [...out.values()];
@@ -93,7 +119,7 @@ const listFor = (db: pg.Pool, tab: string) => {
 export const forgetWanted = () => lists.clear();
 
 const filtered = (rows: Base[], type?: string, q?: string) => rows.filter((r) =>
-  (!type || type === 'all' || (type === 'movie' ? r.kind === 'movie' : r.kind === 'series')) && (!q || r.title.toLowerCase().includes(q.toLowerCase())));
+  (!type || type === 'all' || (type === 'movie' ? r.kind === 'movie' : type === 'music' ? r.kind === 'album' : r.kind === 'series')) && (!q || r.title.toLowerCase().includes(q.toLowerCase())));
 
 /** When each movie can be searched for (null: now), by the release-date setting. */
 async function notOutUntil(db: pg.Pool, workIds: string[]) {
@@ -137,7 +163,7 @@ const BULK_SPACING_SECONDS = 5;
 type Bulk = { batch: string; total: number; startedAt: string; label: string };
 
 export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  const tabQuery = { type: 'object', properties: { tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv'] }, q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 } } } as const;
+  const tabQuery = { type: 'object', properties: { tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 } } } as const;
 
   app.get<{ Querystring: { tab?: string; type?: string; q?: string; limit?: number; offset?: number } }>('/api/wanted', { schema: { querystring: tabQuery } }, async (req) => {
     const tab = req.query.tab ?? 'missing';
@@ -151,8 +177,10 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view the library audit' });
     const [upgrades, uhdFiles, dupRows, unidRows, subPolicy, subKey] = await Promise.all([
       listFor(db, 'upgrades'),
-      db.query<{ fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: string }>(
-        `select f.id as "fileId", w.id as "workId", w.title, w.year, w.kind, f.path, f.size
+      db.query<{ fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: string; hasImageSubtitles: boolean | null; hasTextSubtitles: boolean | null }>(
+        `select f.id as "fileId", w.id as "workId", w.title, w.year, w.kind, f.path, f.size,
+                (f.facts->'mediaInfo'->>'hasImageSubtitles')::boolean as "hasImageSubtitles",
+                (f.facts->'mediaInfo'->>'hasTextSubtitles')::boolean as "hasTextSubtitles"
          from file f join work w on w.id = f.work_id
          where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
            and f.facts->>'resolution' = '2160p'
@@ -178,11 +206,12 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     ]);
 
     const primaryLang = subPolicy.languages[0] ?? 'en';
-    const missingSrt: { fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: number }[] = [];
+    const missingSrt: { fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: number; hasImageSubtitles?: boolean }[] = [];
     for (const f of uhdFiles.rows) {
+      if (f.hasTextSubtitles && !f.hasImageSubtitles) continue;
       const srtPath = subtitlePathFor(f.path, primaryLang);
       const hasSrt = await access(srtPath).then(() => true, () => false);
-      if (!hasSrt) missingSrt.push({ ...f, size: Number(f.size) });
+      if (!hasSrt) missingSrt.push({ fileId: f.fileId, workId: f.workId, title: f.title, year: f.year, kind: f.kind, path: f.path, size: Number(f.size), ...(f.hasImageSubtitles ? { hasImageSubtitles: true } : {}) });
     }
 
     const totalReclaimableBytes = dupRows.rows.reduce((n, r) => n + Number(r.reclaimableBytes || 0), 0);
@@ -217,7 +246,7 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   /** Search many titles: the ones picked, or every title on a Wanted tab (movies not out yet are left out). */
   app.post<{ Body: { workIds?: string[]; tab?: 'missing' | 'upgrades'; type?: string; q?: string } }>('/api/search/bulk', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { workIds: { type: 'array', maxItems: 100_000, items: { type: 'string', format: 'uuid' } }, tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv'] }, q: { type: 'string', maxLength: 200 } } } },
+    schema: { body: { type: 'object', additionalProperties: false, properties: { workIds: { type: 'array', maxItems: 100_000, items: { type: 'string', format: 'uuid' } }, tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 } } } },
   }, async (req, reply) => {
     let ids = req.body.workIds;
     if (!ids) {

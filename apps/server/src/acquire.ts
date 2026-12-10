@@ -6,6 +6,7 @@ import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidat
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve } from './jobs.ts';
+import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
 
@@ -34,11 +35,18 @@ export type Version = string | null;
 const sameVersion = (col: string, n: number) => `coalesce(${col}->>'version', '') = coalesce($${n}::text, '')`;
 
 export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, version: Version = null): Promise<QualityTarget> {
-  const { rows: [t] } = await db.query<{ config: QualityTarget }>(
-    `select coalesce((select config from quality_target where id = coalesce($2::uuid, w.target_id)), (select config from quality_target where is_default)) as config from work w where w.id = $1`,
+  const { rows: [t] } = await db.query<{ kind: string; config: QualityTarget | null }>(
+    `select w.kind,
+            coalesce(
+              (select config from quality_target where id = coalesce($2::uuid, w.target_id)),
+              case when w.kind = 'album' then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1) end,
+              (select config from quality_target where is_default)
+            ) as config
+     from work w where w.id = $1`,
     [workId, version],
   );
-  return t?.config ?? preset('balanced1080p');
+  if (t?.config) return t.config;
+  return t?.kind === 'album' ? preset('losslessMusic') : preset('balanced1080p');
 }
 
 export type WorkInfo = {
@@ -79,9 +87,15 @@ const sxe = (season: number, episode: number) => `S${String(season).padStart(2, 
  * needing every episode becomes one season-pack want; the rest are one want per episode (searchVersion batches them).
  */
 export async function wants(db: pg.Pool, w: WorkInfo, version: Version = null, target?: QualityTarget): Promise<Want[]> {
-  if (w.kind === 'album') return (await db.query(`select 1 from file where work_id = $1 limit 1`, [w.id])).rowCount ? [] : [{ unitIds: [], label: `${w.artist} – ${w.title}` }];
   target ??= await targetFor(db, w.id, version);
   const ctx = { originalLanguage: w.original_language ?? undefined };
+  if (w.kind === 'album') {
+    const cur = await currentFile(db, w.id, [], version);
+    const lbl = w.artist ? `${w.artist} – ${w.title}` : w.title;
+    if (!cur) return [{ unitIds: [], label: lbl }];
+    if (upgradesWanted(cur, target, ctx)) return [{ unitIds: [], label: lbl, upgrade: true }];
+    return [];
+  }
   if (w.kind === 'movie') {
     const cur = await currentFile(db, w.id, [], version);
     if (cur && !upgradesWanted(cur, target, ctx)) return [];
@@ -212,13 +226,30 @@ const candidateOf = (r: IndexerRelease): Candidate => ({
 });
 
 async function currentFile(db: pg.Pool, workId: string, unitIds: string[], version: Version = null) {
-  const { rows: [f] } = await db.query<{ release_title: string; facts: ReturnType<typeof parse>; size: string; first: Date }>(
+  const { rows: [f] } = await db.query<{ release_title: string | null; path: string; facts: Partial<ReturnType<typeof parse>> & { mediaInfo?: { musicFormat?: string } }; size: string; first: Date }>(
     // The upgrade window runs from the first file for these episodes (or the movie), not the series' oldest file.
-    `select release_title, facts, size, (select min(imported_at) from file where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first from file
+    `select release_title, path, facts, size, (select min(imported_at) from file where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first from file
      where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)} order by imported_at desc limit 1`,
     [workId, unitIds, version],
   );
-  return f ? { release: f.facts, title: f.release_title, sizeBytes: Number(f.size), firstImportedDaysAgo: (Date.now() - f.first.getTime()) / 86_400_000 } : undefined;
+  if (!f) return undefined;
+  const rawTitle = f.release_title || basename(f.path);
+  const musicHint = f.facts?.mediaInfo?.musicFormat;
+  const title = musicHint && !rawTitle.toLowerCase().includes(musicHint.replace('-', ' ')) ? `${rawTitle} [${musicHint}]` : rawTitle;
+  const parsed = parse(title);
+  const facts = f.facts ?? {};
+  return {
+    release: {
+      ...parsed,
+      ...facts,
+      hdr: facts.hdr ?? parsed.hdr,
+      audioCodecs: facts.audioCodecs ?? parsed.audioCodecs,
+      languages: facts.languages ?? parsed.languages,
+    },
+    title,
+    sizeBytes: Number(f.size),
+    firstImportedDaysAgo: (Date.now() - f.first.getTime()) / 86_400_000,
+  };
 }
 
 /** Install-wide settings the decision engine applies to every search. */
@@ -287,18 +318,102 @@ async function decideWant(db: pg.Pool, w: WorkInfo, want: Want, target: QualityT
     data: { considered: decisions.length, accepted: decisions.filter((d) => d.accepted).length, top: decisions.slice(0, 10).map((d) => ({ title: d.release.title, indexer: d.release.indexer, verdict: d.verdict, rejections: d.rejections, accepted: d.accepted })) },
   });
   if (!best) {
-    // The best release is only held back by the target's delay: look again when it's over.
-    if (waitingOnly(decisions[0]) && target.delay) await scheduleAfterDelay(db, workId, want, target, decisions[0]!.candidate.ageMinutes);
+    // The best release is only held back by the target's delay: record it in the pending queue and look again when it's over.
+    if (waitingOnly(decisions[0]) && target.delay) {
+      await scheduleAfterDelay(db, workId, want, target, decisions[0]!.candidate.ageMinutes, {
+        release: decisions[0]!.release,
+        verdict: decisions[0]!.verdict,
+        reason: decisions[0]!.rejections[0] ?? 'Waiting for a better release',
+        version,
+      });
+    }
     return decisions.length > 0;
   }
   await grab(db, workId, want.unitIds, best, f, version);
   return true;
 }
 
-async function scheduleAfterDelay(db: pg.Pool, workId: string, want: Want, target: QualityTarget, ageMinutes = 0) {
+async function scheduleAfterDelay(
+  db: pg.Pool,
+  workId: string,
+  want: Want,
+  target: QualityTarget,
+  ageMinutes = 0,
+  held?: { release: IndexerRelease; verdict: string; reason: string; version: Version },
+) {
   const waitMin = Math.max(1, Math.ceil(target.delay!.minutes - ageMinutes));
-  await enqueue(db, 'search-work', { workId }, { runAfter: new Date(Date.now() + waitMin * 60000), dedupeKey: `search-work:${workId}:delay` });
+  const grabAfter = new Date(Date.now() + waitMin * 60000);
+  if (held) {
+    const serialized = {
+      ...held.release,
+      publishedAt: held.release.publishedAt ? new Date(held.release.publishedAt).toISOString() : undefined,
+    };
+    const existing = await db.query<{ id: string }>(
+      `select id from pending_release where work_id = $1 and want_label = $2 and coalesce(version, '') = coalesce($3, '') and status = 'pending' limit 1`,
+      [workId, want.label, held.version],
+    );
+    if (existing.rows[0]) {
+      await db.query(
+        `update pending_release set release = $2, verdict = $3, reason = $4, grab_after = $5, unit_ids = $6, updated_at = now() where id = $1`,
+        [existing.rows[0].id, serialized, held.verdict, held.reason, grabAfter, want.unitIds],
+      );
+    } else {
+      await db.query(
+        `insert into pending_release (work_id, unit_ids, version, want_label, release, verdict, reason, grab_after)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [workId, want.unitIds, held.version, want.label, serialized, held.verdict, held.reason, grabAfter],
+      );
+    }
+    publish('queue', { pending: true });
+  }
+  await enqueue(db, 'search-work', { workId }, { runAfter: grabAfter, dedupeKey: `search-work:${workId}:delay` });
   await logActivity(db, { kind: 'delay', workId, message: `Waiting ${waitMin} min for a better release of ${want.label}` });
+}
+
+/** Grabs pending releases whose delay window has elapsed (if the work doesn't already have an active download). */
+export async function processPendingReleases(db: pg.Pool, f?: Fetch): Promise<{ grabbed: number; expired: number }> {
+  const { rows } = await db.query<{
+    id: string; work_id: string; unit_ids: string[]; version: string | null; release: IndexerRelease; verdict: string;
+  }>(
+    `select id, work_id, unit_ids, version, release, verdict from pending_release
+     where status = 'pending' and grab_after <= now() order by grab_after limit 25`,
+  );
+  let grabbed = 0, expired = 0;
+  for (const row of rows) {
+    if (await activeGrab(db, row.work_id, row.unit_ids, row.version)) {
+      await db.query(`update pending_release set status = 'expired', updated_at = now() where id = $1`, [row.id]);
+      expired++;
+      continue;
+    }
+    const grabId = await grab(db, row.work_id, row.unit_ids, { release: row.release, verdict: row.verdict }, f, row.version);
+    if (grabId) {
+      await db.query(`update pending_release set status = 'grabbed', updated_at = now() where id = $1`, [row.id]);
+      grabbed++;
+    }
+  }
+  if (grabbed || expired) publish('queue', { pending: true });
+  return { grabbed, expired };
+}
+
+/** Immediately bypasses a held release's delay and sends it to the download client. */
+export async function grabPendingNow(db: pg.Pool, pendingId: string, f?: Fetch): Promise<{ grabId?: string } | null> {
+  const { rows: [row] } = await db.query<{
+    id: string; work_id: string; unit_ids: string[]; version: string | null; release: IndexerRelease; verdict: string;
+  }>(`select id, work_id, unit_ids, version, release, verdict from pending_release where id = $1 and status = 'pending'`, [pendingId]);
+  if (!row) return null;
+  const grabId = await grab(db, row.work_id, row.unit_ids, { release: row.release, verdict: row.verdict }, f, row.version);
+  if (grabId) {
+    await db.query(`update pending_release set status = 'grabbed', updated_at = now() where id = $1`, [row.id]);
+    publish('queue', { pending: true });
+  }
+  return { grabId };
+}
+
+/** Cancels a held release in the pending delay queue. */
+export async function cancelPending(db: pg.Pool, pendingId: string): Promise<boolean> {
+  const r = await db.query(`update pending_release set status = 'cancelled', updated_at = now() where id = $1 and status = 'pending'`, [pendingId]);
+  if (r.rowCount) publish('queue', { pending: true });
+  return Boolean(r.rowCount);
 }
 
 /**
@@ -318,7 +433,12 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
     const ctx = { runtimeMinutes: w.runtime ? w.runtime * (want.unitIds.length || 1) : undefined, episodes: want.unitIds.length || 1, originalLanguage: w.original_language ?? undefined, current, ...(await engineOptions(db)) };
     const [d] = rank([candidateOf(r)], target, ctx);
     if (waitingOnly(d) && target.delay) {
-      await scheduleAfterDelay(db, workId, want, target, d!.candidate.ageMinutes);
+      await scheduleAfterDelay(db, workId, want, target, d!.candidate.ageMinutes, {
+        release: r,
+        verdict: d!.verdict,
+        reason: d!.rejections[0] ?? 'Waiting for a better release',
+        version,
+      });
       continue;
     }
     if (!d?.accepted) continue;
@@ -367,6 +487,11 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
   const { rows: [g] } = await db.query<{ id: string }>(
     `insert into grab (work_id, unit_ids, release, verdict, client_id, client_item_id) values ($1, $2, $3, $4, $5, $6) returning id`,
     [workId, unitIds, { ...d.release, publishedAt: d.release.publishedAt ? new Date(d.release.publishedAt).toISOString() : undefined, ...(version ? { version } : {}) }, d.verdict ?? null, row.id, id],
+  );
+  await db.query(
+    `update pending_release set status = 'expired', updated_at = now()
+     where work_id = $1 and status = 'pending' and coalesce(version, '') = coalesce($2, '') and ($3::uuid[] = '{}' or unit_ids && $3::uuid[])`,
+    [workId, version, unitIds],
   );
   await logActivity(db, { kind: 'grabbed', workId, message: `Sent ${d.release.title} to ${row.name}`, data: { grabId: g!.id, verdict: d.verdict, indexer: d.release.indexer } });
   await notifyHook.send?.(db, { type: 'grabbed', workId, quality: d.release.title });
@@ -675,10 +800,12 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
     await place(join(dirname(file), sub), to.replace(/\.[^.]+$/, '') + sub.slice(basename(file, extname(file)).length), hardlinkOnly, 0, mode === 'move').catch(() => undefined);
   }
   const s = await stat(to);
+  const probed = await probeFile(to).catch(() => null);
+  const enrichedFacts = mergeMediaInfo(facts, probed);
   const { rows: [nf] } = await db.query<{ id: string }>(
     `insert into file (work_id, path, size, mtime, release_title, facts) values ($1, $2, $3, $4, $5, $6)
      on conflict (path) do update set size = excluded.size, mtime = excluded.mtime, release_title = excluded.release_title, facts = excluded.facts returning id`,
-    [w.id, to, s.size, s.mtime, releaseTitle, facts],
+    [w.id, to, s.size, s.mtime, releaseTitle, enrichedFacts],
   );
   if (w.kind !== 'album') {
     await mapFileUnits(db, w.id);
@@ -701,6 +828,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: `No video files found in ${path}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
     return;
   }
+  const priorAlbumFiles = w.kind === 'album'
+    ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
+    : [];
   const releaseFacts = parse(g.release.title);
   const imported: string[] = [];
   for (const file of files) {
@@ -711,7 +841,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       imported.push(await importFile(db, w, file, g.release.title, facts));
     } catch (err) {
       if ((err as { code?: string }).code === 'no-root') {
-        await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
+        await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : w.kind === 'album' ? 'music' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : w.kind === 'album' ? 'music' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
         return;
       }
       await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, (err as Error).message]);
@@ -719,7 +849,18 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       return;
     }
   }
-  if (w.kind === 'album') await mapMusicFiles(db, w.id);
+  if (w.kind === 'album') {
+    // Recycle replaced lower-quality tracks when an album upgrade imports a new set of files.
+    const importedSet = new Set(imported);
+    const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
+    for (const old of priorAlbumFiles) {
+      if (importedSet.has(old.path)) continue;
+      const bin = await recycle(db, old.path, root?.path ?? null);
+      await db.query(`delete from file where id = $1`, [old.id]);
+      await logActivity(db, { kind: 'upgraded', workId: w.id, message: `Replaced ${basename(old.path)} with a better file`, undo: { action: 'restore-file', from: bin, to: old.path } });
+    }
+    await mapMusicFiles(db, w.id);
+  }
   await db.query(`update grab set status = 'imported', updated_at = now() where id = $1`, [grabId]);
   await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}`, data: { files: imported } });
   await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
