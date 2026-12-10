@@ -993,7 +993,7 @@ function IgnoreManagerCard({
 
 export function LibraryImportPage() {
   const initial = useMemo(() => readUrlParams(), []);
-  const { data: rootFolders } = useApi<RootFolder[]>('/root-folders');
+  const { data: rootFolders, reload: reloadRootFolders } = useApi<RootFolder[]>('/root-folders');
   const { data: targets } = useApi<Target[]>('/quality/targets');
   const { data: recentScans, reload: reloadRecent } = useApi<RecentSession[]>('/library-import/sessions');
   const { data: ignoredPaths, reload: reloadIgnored } = useApi<string[]>('/library-import/ignored');
@@ -1010,6 +1010,7 @@ export function LibraryImportPage() {
   const [showIgnored, setShowIgnored] = useState(false);
   const [startError, setStartError] = useState<string>();
   const [starting, setStarting] = useState(false);
+  const [addingRoot, setAddingRoot] = useState(false);
 
   // Active scan session + server-paginated slice
   const [summary, setSummary] = useState<SessionSummary>();
@@ -1153,6 +1154,27 @@ export function LibraryImportPage() {
       setDetecting(false);
     }
   }, [path]);
+
+  const addEmptyRootFolder = useCallback(async (targetPath: string, targetKind: ImportKind) => {
+    const cleanPath = targetPath.trim();
+    if (!cleanPath) return;
+    setAddingRoot(true);
+    setStartError(undefined);
+    try {
+      await api('/root-folders', { json: { path: cleanPath, kind: targetKind } });
+      localStorage.setItem('muse.libraryImportPath', cleanPath);
+      const label = KIND_META.find((k) => k.id === targetKind)?.label ?? targetKind;
+      toast(`Added ${cleanPath} as a ${label} library folder.`);
+      reloadRootFolders();
+      void reloadLibrary();
+    } catch (err) {
+      const msg = (err as Error).message;
+      setStartError(msg);
+      toast(msg);
+    } finally {
+      setAddingRoot(false);
+    }
+  }, [reloadRootFolders]);
 
   const startScan = useCallback(async (e?: FormEvent, overridePath?: string, overrideKind?: ImportKind) => {
     e?.preventDefault();
@@ -1537,9 +1559,20 @@ export function LibraryImportPage() {
                   </button>
                 </div>
               </label>
-              <button type="submit" className="pill pill-brand pill-lg" disabled={starting || !path.trim()}>
-                {starting ? 'Starting scan…' : 'Scan & match library'}
-              </button>
+              <div className="toolbar">
+                <button type="submit" className="pill pill-brand pill-lg" disabled={starting || addingRoot || !path.trim()}>
+                  {starting ? 'Starting scan…' : 'Scan & match library'}
+                </button>
+                <button
+                  type="button"
+                  className="pill pill-glass pill-lg"
+                  disabled={starting || addingRoot || !path.trim()}
+                  onClick={() => void addEmptyRootFolder(path, kind)}
+                  title="Register this folder as a library root right away, even if it has no media files yet"
+                >
+                  {addingRoot ? 'Adding folder…' : 'Add empty folder'}
+                </button>
+              </div>
             </form>
 
             {startError && <p className="form-error" role="alert">{startError}</p>}
@@ -1823,7 +1856,22 @@ export function LibraryImportPage() {
 
           {stats.total === 0 ? (
             <div className="empty-card">
-              <p className="empty">No {kindInfo.plural} were found in <code>{summary.path}</code>. Check that you selected the right media type and folder.</p>
+              <p className="empty">No {kindInfo.plural} were found in <code>{summary.path}</code>. Check that you selected the right media type and folder — or add it as an empty library folder to start fresh.</p>
+              <div className="toolbar">
+                {rootFolders?.some((r) => r.path === summary.path && r.kind === summary.kind) ? (
+                  <Link to={kindInfo.libraryTo} className="pill pill-brand">Open {kindInfo.label} library</Link>
+                ) : (
+                  <button
+                    type="button"
+                    className="pill pill-brand"
+                    disabled={addingRoot}
+                    onClick={() => void addEmptyRootFolder(summary.path, summary.kind)}
+                  >
+                    {addingRoot ? 'Adding folder…' : `Add empty ${kindInfo.label} folder`}
+                  </button>
+                )}
+                <a className="pill pill-glass" href="#/settings?s=folders">Manage folders in Settings</a>
+              </div>
             </div>
           ) : (
             <>

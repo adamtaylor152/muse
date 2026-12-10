@@ -1,6 +1,6 @@
 // Plex title inspector (real streams, SRT subtitles, artwork & metadata curation) + guided Direct Play onboarding.
-import { useState } from 'react';
-import { api, bytes, useApi } from './api.ts';
+import { useEffect, useRef, useState } from 'react';
+import { ApiError, api, bytes, useApi } from './api.ts';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 
@@ -25,15 +25,28 @@ type ArtworkRes = {
 };
 
 export function PlexWorkTab({ workId, files }: { workId: string; files: { id: string; path: string }[] }) {
-  const { data, reload } = useApi<{ servers: ServerMedia[]; subtitlesConfigured: boolean }>(`/works/${workId}/media-info`);
+  const { data, error, reload } = useApi<{ servers: ServerMedia[]; subtitlesConfigured: boolean }>(`/works/${workId}/media-info`);
   const { data: art, reload: reloadArt } = useApi<ArtworkRes>(`/works/${workId}/plex-artwork`);
   const [subTab, setSubTab] = useState<'streams' | 'art'>('streams');
   const [busy, setBusy] = useState<string>();
+  const [pendingSubs, setPendingSubs] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingSubsRef = useRef<Set<string>>(new Set());
   const [subLang, setSubLang] = useState('en');
+  const [targetFileId, setTargetFileId] = useState<string>(() => files[0]?.id ?? '');
   const [subs, setSubs] = useState<SubCandidate[]>();
   const [titleSort, setTitleSort] = useState<string>();
   const [editionTitle, setEditionTitle] = useState<string>();
 
+  const resolvedTargetFileId = files.some((f) => f.id === targetFileId) ? targetFileId : (files[0]?.id ?? '');
+
+  if (error && !data) {
+    return (
+      <div className="hub-empty">
+        <p className="s-problem">Couldn’t load live stream info from Plex: {error}</p>
+        <button type="button" className="pill pill-glass pill-sm" onClick={() => void reload()}>Retry</button>
+      </div>
+    );
+  }
   if (!data) return <p className="hub-empty muted">Reading live stream info from Plex…</p>;
   if (!data.servers.length) return <p className="hub-empty muted">This title isn’t matched on a Plex server yet. Sync Plex in Settings → Plex and Jellyfin.</p>;
 
@@ -71,24 +84,41 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
   const subKey = (c: SubCandidate) => c.id ?? String(c.fileId ?? c.release);
 
   const downloadSub = async (c: SubCandidate) => {
-    if (!files[0]) { toast('No local library file to save subtitles next to.'); return; }
-    setBusy(`sub-dl:${subKey(c)}`);
+    if (!resolvedTargetFileId) { toast('No local library file to save subtitles next to.'); return; }
+    const key = subKey(c);
+    if (pendingSubsRef.current.has(key)) return;
+    pendingSubsRef.current.add(key);
+    setPendingSubs(new Set(pendingSubsRef.current));
+
+    const send = (force: boolean) => api<{ path: string }>(`/works/${workId}/subtitles/download`, {
+      json: {
+        ...(c.id ? { candidateId: c.id } : {}),
+        ...(c.fileId ? { fileId: c.fileId } : {}),
+        ...(c.format ? { format: c.format } : {}),
+        targetFileId: resolvedTargetFileId,
+        language: c.language || 'en',
+        ...(force ? { force: true } : {}),
+      },
+    });
+
     try {
-      const r = await api<{ path: string }>(`/works/${workId}/subtitles/download`, {
-        json: {
-          ...(c.id ? { candidateId: c.id } : {}),
-          ...(c.fileId ? { fileId: c.fileId } : {}),
-          ...(c.format ? { format: c.format } : {}),
-          targetFileId: files[0].id,
-          language: c.language || subLang,
-        },
-      });
+      let r: { path: string };
+      try {
+        r = await send(false);
+      } catch (e) {
+        const msg = (e as Error).message;
+        const isConflict = (e instanceof ApiError && e.status === 409) || /already exists/i.test(msg);
+        if (!isConflict) throw e;
+        if (!window.confirm(`${msg}\n\nReplace the existing subtitle file?`)) return;
+        r = await send(true);
+      }
       toast(`Saved ${r.path.split('/').pop()} and queued Plex scan.`);
-      setSubs(undefined);
+      if (pendingSubsRef.current.size <= 1) setSubs(undefined);
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy(undefined);
+      pendingSubsRef.current.delete(key);
+      setPendingSubs(new Set(pendingSubsRef.current));
     }
   };
 
@@ -174,6 +204,16 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
           {files.length > 0 && (
             <div className="plex-sub-search">
               <div className="inline-form">
+                {files.length > 1 && (
+                  <label className="select-label">
+                    Target file
+                    <select value={resolvedTargetFileId} onChange={(e) => setTargetFileId(e.target.value)}>
+                      {files.map((f) => (
+                        <option key={f.id} value={f.id}>{f.path.split('/').pop()}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <label className="select-label">
                   SRT subtitle language
                   <select value={subLang} onChange={(e) => setSubLang(e.target.value)}>
@@ -193,6 +233,7 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
                 <ul className="rows">
                   {subs.map((c) => {
                     const key = subKey(c);
+                    const isSaving = pendingSubs.has(key);
                     return (
                       <li key={key} className="row">
                         <div className="row-main">
@@ -201,8 +242,8 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
                             {[c.provider, c.language.toUpperCase(), c.hearingImpaired && 'SDH', c.fromTrusted && 'Trusted', `${c.downloadCount.toLocaleString()} downloads`].filter(Boolean).join(' · ')}
                           </small>
                         </div>
-                        <button className="pill pill-white pill-sm" disabled={busy === `sub-dl:${key}`} onClick={() => void downloadSub(c)}>
-                          {busy === `sub-dl:${key}` ? 'Saving…' : `Save .${c.format ?? 'srt'}`}
+                        <button className="pill pill-white pill-sm" disabled={isSaving} onClick={() => void downloadSub(c)}>
+                          {isSaving ? 'Saving…' : `Save .${c.format ?? 'srt'}`}
                         </button>
                       </li>
                     );
@@ -320,20 +361,55 @@ const CLIENTS: { id: string; label: string; steps: string[] }[] = [
 export function OnboardingGuide({ open, serverName, onClose }: { open: boolean; serverName?: string | null; onClose: () => void }) {
   const [client, setClient] = useState(CLIENTS[0]!.id);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!open) {
+      if (el?.open) el.close();
+      return;
+    }
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (el && !el.open) {
+      el.showModal();
+    }
+    return () => {
+      if (el?.open) el.close();
+      prevFocusRef.current?.focus();
+    };
+  }, [open]);
+
   if (!open) return null;
   const active = CLIENTS.find((c) => c.id === client) ?? CLIENTS[0]!;
 
   const finish = async () => {
     setBusy(true);
+    setError(undefined);
     try {
       await api('/me/onboarding/complete', { method: 'POST' });
-    } catch { /* ignore */ }
-    setBusy(false);
-    onClose();
+      onClose();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <div className="onboard-backdrop" role="dialog" aria-modal="true" aria-labelledby="onboard-title">
+    <dialog
+      ref={dialogRef}
+      className="onboard-dialog"
+      aria-labelledby="onboard-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current && !busy) onClose();
+      }}
+    >
       <div className="onboard-card">
         <div className="onboard-head">
           <LogoMark size={30} />
@@ -344,24 +420,46 @@ export function OnboardingGuide({ open, serverName, onClose }: { open: boolean; 
         </div>
         <p className="muted">Plex defaults to 720p on new devices, which lowers video quality and makes the server work overtime. Set your player to Original once and everything plays crisply.</p>
         <div className="chips" role="tablist" aria-label="Your device">
-          {CLIENTS.map((c) => <button key={c.id} role="tab" aria-selected={client === c.id} aria-pressed={client === c.id} onClick={() => setClient(c.id)}>{c.label}</button>)}
+          {CLIENTS.map((c) => <button key={c.id} type="button" role="tab" aria-selected={client === c.id} aria-pressed={client === c.id} onClick={() => setClient(c.id)}>{c.label}</button>)}
         </div>
         <ol className="onboard-steps">
           {active.steps.map((s, i) => <li key={i}>{s}</li>)}
         </ol>
         <p className="muted">Need a movie or show that isn’t on Plex yet? Search for it here and click <strong>Request</strong> — you’ll get a <strong>Play on Plex</strong> link as soon as it’s ready.</p>
+        {error && <p className="form-error" role="alert">Couldn’t save onboarding status: {error}</p>}
         <div className="toolbar">
-          <button className="pill pill-brand" disabled={busy} onClick={() => void finish()}>{busy ? 'Saving…' : 'Got it, start watching'}</button>
-          <button className="pill pill-glass" onClick={onClose}>Remind me later</button>
+          <button type="button" className="pill pill-brand" disabled={busy} onClick={() => void finish()}>{busy ? 'Saving…' : error ? 'Retry' : 'Got it, start watching'}</button>
+          <button type="button" className="pill pill-glass" disabled={busy} onClick={onClose}>Remind me later</button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 
 export function AutoOnboarding() {
-  const { data } = useApi<{ needed: boolean; serverName: string | null }>('/me/onboarding');
+  const { data, error, reload } = useApi<{ needed: boolean; serverName: string | null }>('/me/onboarding');
   const [dismissed, setDismissed] = useState(false);
+  const retriesRef = useRef(0);
+
+  // Recover from a failed initial GET without requiring a full app reload: bounded backoff + retry on navigation/reconnect.
+  useEffect(() => {
+    if (data || dismissed || !error) return;
+    const retry = () => { void reload(); };
+    const delayMs = Math.min(30_000, 5_000 * Math.pow(2, retriesRef.current));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (retriesRef.current < 3) {
+      retriesRef.current += 1;
+      timer = setTimeout(retry, delayMs);
+    }
+    window.addEventListener('hashchange', retry);
+    window.addEventListener('online', retry);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('hashchange', retry);
+      window.removeEventListener('online', retry);
+    };
+  }, [data, error, dismissed, reload]);
+
   if (!data?.needed || dismissed) return null;
   return <OnboardingGuide open serverName={data.serverName} onClose={() => setDismissed(true)} />;
 }

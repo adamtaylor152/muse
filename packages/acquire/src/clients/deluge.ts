@@ -12,12 +12,13 @@ interface DeTorrent {
   save_path?: string;
   label?: string;
   ratio?: number;
+  seeding_time?: number;
   message?: string;
   num_seeds?: number;
   download_payload_rate?: number;
 }
 
-const FIELDS = ['name', 'total_size', 'total_done', 'progress', 'eta', 'state', 'save_path', 'label', 'ratio', 'message', 'num_seeds', 'download_payload_rate'];
+const FIELDS = ['name', 'total_size', 'total_done', 'progress', 'eta', 'state', 'save_path', 'label', 'ratio', 'seeding_time', 'message', 'num_seeds', 'download_payload_rate'];
 
 function state(t: DeTorrent): QueueState {
   switch (t.state) {
@@ -127,6 +128,7 @@ export class DelugeClient implements DownloadClient {
       if (t.save_path) item.savePath = t.save_path;
       if (t.label) item.category = t.label;
       if (t.ratio !== undefined && t.ratio >= 0) item.ratio = t.ratio;
+      if (t.seeding_time !== undefined && Number.isFinite(t.seeding_time) && t.seeding_time >= 0) item.seedingSeconds = t.seeding_time;
       if (t.state === 'Error' && t.message) item.errorMessage = t.message;
       return item;
     });

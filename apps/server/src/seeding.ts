@@ -1,5 +1,6 @@
 // Seeding, Ratio & Cross-Seed Manager (qbit_manage + cross-seed lite):
 // per-indexer seed ratio/time enforcement, orphaned & unregistered torrent detector, and one-click cross-seed search.
+import { access, link, mkdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { IndexerRelease, QueueItem } from '@muse/acquire';
 import type { FastifyInstance } from 'fastify';
@@ -16,7 +17,7 @@ const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim
 const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
 
 /** Inverse of mapPath: translates a local Muse path into the client's remote path when a mapping matches. */
-function remotePathFor(mappings: PathMapping[], clientId: string, local: string): string {
+function remotePathMatch(mappings: PathMapping[], clientId: string, local: string): { remote: string; matched: boolean } {
   const normLocal = trimSlash(local);
   const hit = mappings
     .filter((m) => !m.clientId || m.clientId === clientId)
@@ -25,10 +26,14 @@ function remotePathFor(mappings: PathMapping[], clientId: string, local: string)
       return normLocal === base || normLocal.startsWith(base + '/');
     })
     .sort((a, b) => b.local.length - a.local.length)[0];
-  if (!hit) return local;
+  if (!hit) return { remote: local, matched: false };
   const tail = local.slice(trimSlash(hit.local).length);
   const isWin = hit.remote.includes('\\');
-  return `${trimSlash(hit.remote)}${isWin ? tail.replace(/\//g, '\\') : tail}`;
+  return { remote: `${trimSlash(hit.remote)}${isWin ? tail.replace(/\//g, '\\') : tail}`, matched: true };
+}
+
+function remotePathFor(mappings: PathMapping[], clientId: string, local: string): string {
+  return remotePathMatch(mappings, clientId, local).remote;
 }
 
 /**
@@ -64,14 +69,41 @@ function indexerOpts(row: { options?: Record<string, unknown> }): IndexerOptions
   return { ...INDEXER_OPTIONS, ...(row.options ?? {}) };
 }
 
+type IndexerLookup = {
+  byId: Map<string, { name: string; opts: IndexerOptions }>;
+  byName: Map<string, IndexerOptions>;
+};
+
+function buildIndexerLookup(rows: { id: string; name: string; options: Record<string, unknown> }[]): IndexerLookup {
+  const byId = new Map<string, { name: string; opts: IndexerOptions }>();
+  const byName = new Map<string, IndexerOptions>();
+  for (const row of rows) {
+    const opts = indexerOpts(row);
+    byId.set(row.id, { name: row.name, opts });
+    byName.set(row.name, opts);
+  }
+  return { byId, byName };
+}
+
+function lookupIndexerOpts(
+  lookup: IndexerLookup,
+  release?: (Partial<IndexerRelease> & { indexerId?: string | null }) | null,
+): IndexerOptions {
+  const id = release?.indexerId;
+  if (id && lookup.byId.has(id)) return lookup.byId.get(id)!.opts;
+  const name = release?.indexer ?? '';
+  if (name && lookup.byName.has(name)) return lookup.byName.get(name)!;
+  return INDEXER_OPTIONS;
+}
+
 /** Returns the set of workIds that currently have an actively seeding torrent protected by Hit-and-Run rules. */
 export async function hitAndRunProtectedWorkIds(db: pg.Pool, workIds: string[], f?: typeof fetch): Promise<Set<string>> {
   const out = new Set<string>();
   if (!workIds.length) return out;
   const [clientsRes, indexersRes, grabsRes] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client`),
-    db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`),
-    db.query<{ work_id: string; client_id: string; client_item_id: string; release: IndexerRelease }>(
+    db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
+    db.query<{ work_id: string; client_id: string; client_item_id: string; release: IndexerRelease & { indexerId?: string } }>(
       `select work_id, client_id, client_item_id, release from grab
        where work_id = any ($1::uuid[]) and client_id is not null and client_item_id is not null and status in ('grabbed', 'downloading', 'importing', 'imported')`,
       [workIds],
@@ -79,9 +111,9 @@ export async function hitAndRunProtectedWorkIds(db: pg.Pool, workIds: string[], 
   ]);
   if (!grabsRes.rows.length) return out;
 
-  const byIndexer = new Map(indexersRes.rows.map((i) => [i.name, indexerOpts(i)]));
+  const lookup = buildIndexerLookup(indexersRes.rows);
   const relevantGrabs = grabsRes.rows.filter((g) => {
-    const o = byIndexer.get(g.release?.indexer ?? '') ?? INDEXER_OPTIONS;
+    const o = lookupIndexerOpts(lookup, g.release);
     return Number(o.minSeedRatio ?? 0) > 0 || Number(o.minSeedTimeMinutes ?? 0) > 0;
   });
   if (!relevantGrabs.length) return out;
@@ -111,8 +143,9 @@ export async function hitAndRunProtectedWorkIds(db: pg.Pool, workIds: string[], 
       const list = clientGrabs.get(item.id.toLowerCase());
       if (!list) continue;
       for (const g of list) {
-        const o = byIndexer.get(g.release?.indexer ?? '') ?? INDEXER_OPTIONS;
-        const hnr = evaluateHitAndRun(item.ratio, Math.floor((item.seedingSeconds ?? 0) / 60), o);
+        const o = lookupIndexerOpts(lookup, g.release);
+        const seedingMinutes = item.seedingSeconds !== undefined ? Math.floor(item.seedingSeconds / 60) : 0;
+        const hnr = evaluateHitAndRun(item.ratio, seedingMinutes, o);
         if (hnr.protected) out.add(g.work_id);
       }
     }
@@ -128,13 +161,13 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
   checked: number;
   removed: number;
   skipped: number;
-  removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number; reason: string }[];
+  removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number | null; reason: string }[];
   errors: string[];
 }> {
   const [clientsRes, indexersRes, grabsRes, filesRes, mappings] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled`),
-    db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`),
-    db.query<{ id: string; work_id: string; client_id: string; client_item_id: string; release: IndexerRelease }>(
+    db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
+    db.query<{ id: string; work_id: string; client_id: string; client_item_id: string; release: IndexerRelease & { indexerId?: string } }>(
       `select id, work_id, client_id, client_item_id, release from grab
        where status = 'imported' and client_id is not null and client_item_id is not null`,
     ),
@@ -149,7 +182,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
     list.push(file.path);
   }
 
-  const byIndexer = new Map(indexersRes.rows.map((i) => [i.name, indexerOpts(i)]));
+  const lookup = buildIndexerLookup(indexersRes.rows);
   const grabsByClient = new Map<string, Map<string, typeof grabsRes.rows[number]>>();
   for (const g of grabsRes.rows) {
     let m = grabsByClient.get(g.client_id);
@@ -158,7 +191,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
   }
 
   let checked = 0, removed = 0, skipped = 0;
-  const removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number; reason: string }[] = [];
+  const removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number | null; reason: string }[] = [];
   const errors: string[] = [];
 
   for (const row of clientsRes.rows) {
@@ -181,7 +214,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
       if (item.state !== 'seeding' && item.state !== 'completed' && item.state !== 'paused') continue;
       checked++;
 
-      const opts = byIndexer.get(grabRow.release?.indexer ?? '') ?? INDEXER_OPTIONS;
+      const opts = lookupIndexerOpts(lookup, grabRow.release);
       const ratioLimit = Number(opts.seedRatioLimit ?? 0);
       const timeLimitMin = Number(opts.seedTimeMinutes ?? 0);
       if (ratioLimit <= 0 && timeLimitMin <= 0) {
@@ -190,16 +223,19 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
       }
 
       const ratio = item.ratio ?? 0;
-      const seedingMinutes = Math.floor((item.seedingSeconds ?? 0) / 60);
-      const hnr = evaluateHitAndRun(ratio, seedingMinutes, opts);
+      const seedingMinutes = item.seedingSeconds !== undefined ? Math.floor(item.seedingSeconds / 60) : null;
+      const hnr = evaluateHitAndRun(ratio, seedingMinutes ?? 0, opts);
       if (hnr.protected) {
         skipped++;
         continue;
       }
       const metRatio = ratioLimit > 0 && ratio >= ratioLimit;
-      const metTime = timeLimitMin > 0 && seedingMinutes >= timeLimitMin;
+      const metTime = timeLimitMin > 0 && seedingMinutes !== null && seedingMinutes >= timeLimitMin;
 
       if (!metRatio && !metTime) {
+        if (timeLimitMin > 0 && seedingMinutes === null) {
+          errors.push(`${row.name}/${item.name}: seed time goal (${timeLimitMin}m) cannot be evaluated because ${row.implementation} did not report seeding duration`);
+        }
         skipped++;
         continue;
       }
@@ -235,7 +271,7 @@ export type AuditedTorrent = {
   sizeBytes: number;
   state: QueueItem['state'];
   ratio: number | null;
-  seedingMinutes: number;
+  seedingMinutes: number | null;
   category: string | null;
   savePath: string | null;
   workId: string | null;
@@ -252,23 +288,25 @@ export type AuditedTorrent = {
 export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
   const [clientsRes, indexersRes, grabsRes, filesRes] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by name`),
-    db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`),
-    db.query<{ client_id: string; client_item_id: string; work_id: string; work_title: string; indexer: string | null }>(
-      `select g.client_id, g.client_item_id, g.work_id, w.title as work_title, g.release->>'indexer' as indexer
+    db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
+    db.query<{ client_id: string; client_item_id: string; work_id: string; work_title: string; indexer: string | null; indexer_id: string | null }>(
+      `select g.client_id, g.client_item_id, g.work_id, w.title as work_title,
+              g.release->>'indexer' as indexer, g.release->>'indexerId' as indexer_id
        from grab g join work w on w.id = g.work_id where g.client_item_id is not null`,
     ),
     db.query<{ work_id: string; path: string; size: string; release_title: string | null }>(
       `select work_id, path, size::text, release_title from file`,
     ),
   ]);
-  const byIndexer = new Map(indexersRes.rows.map((i) => [i.name, indexerOpts(i)]));
+  const lookup = buildIndexerLookup(indexersRes.rows);
 
-  const grabMap = new Map<string, { workId: string; workTitle: string; indexer: string | null }>();
+  const grabMap = new Map<string, { workId: string; workTitle: string; indexer: string | null; indexerId: string | null }>();
   for (const g of grabsRes.rows) {
     grabMap.set(`${g.client_id}:${g.client_item_id.toLowerCase()}`, {
       workId: g.work_id,
       workTitle: g.work_title,
       indexer: g.indexer,
+      indexerId: g.indexer_id,
     });
   }
 
@@ -320,9 +358,10 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
         ? 'tracker-error'
         : (!matchesLibraryFile && !isActiveDownload ? 'orphaned' : null);
 
-      const seedingMinutes = Math.floor((item.seedingSeconds ?? 0) / 60);
-      const ixOpts = byIndexer.get(grabHit?.indexer ?? '') ?? INDEXER_OPTIONS;
-      const hnr = evaluateHitAndRun(item.ratio, seedingMinutes, ixOpts);
+      const seedingMinutes = item.seedingSeconds !== undefined ? Math.floor(item.seedingSeconds / 60) : null;
+      const ixOpts = lookupIndexerOpts(lookup, grabHit ? { indexerId: grabHit.indexerId, indexer: grabHit.indexer ?? undefined } : null);
+      const resolvedIndexerName = (grabHit?.indexerId && lookup.byId.get(grabHit.indexerId)?.name) ?? grabHit?.indexer ?? null;
+      const hnr = evaluateHitAndRun(item.ratio, seedingMinutes ?? 0, ixOpts);
 
       torrents.push({
         clientId: row.id,
@@ -337,7 +376,7 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
         savePath: item.savePath ?? null,
         workId: grabHit?.workId ?? null,
         workTitle: grabHit?.workTitle ?? null,
-        indexer: grabHit?.indexer ?? null,
+        indexer: resolvedIndexerName,
         hnrProtected: hnr.protected,
         hnrRemainingMinutes: hnr.remainingMinutes,
         hnrRemainingRatio: hnr.remainingRatio,
@@ -397,11 +436,12 @@ export async function findCrossSeeds(db: pg.Pool, workId: string, f?: typeof fet
   if (!file) throw Object.assign(new Error('This title has no library file to cross-seed'), { statusCode: 400 });
 
   const fileSize = Number(file.size);
-  const { rows: grabbed } = await db.query<{ indexer: string | null }>(
-    `select distinct release->>'indexer' as indexer from grab where work_id = $1`,
+  const { rows: grabbed } = await db.query<{ indexer: string | null; indexer_id: string | null }>(
+    `select distinct release->>'indexer' as indexer, release->>'indexerId' as indexer_id from grab where work_id = $1`,
     [workId],
   );
   const existingIndexers = new Set(grabbed.map((g) => g.indexer).filter(Boolean));
+  const existingIndexerIds = new Set(grabbed.map((g) => g.indexer_id).filter(Boolean));
 
   const indexers = (await activeIndexers(db, 'interactive')).filter((i) => i.implementation === 'torznab');
   const query = work.kind === 'movie'
@@ -415,7 +455,7 @@ export async function findCrossSeeds(db: pg.Pool, workId: string, f?: typeof fet
   let searchedIndexers = 0;
 
   for (const ix of indexers) {
-    if (existingIndexers.has(ix.name) && indexers.length > 1) continue;
+    if ((existingIndexerIds.has(ix.id) || existingIndexers.has(ix.name)) && indexers.length > 1) continue;
     const slot = await reserveIndexerSlot(db, ix.id, indexerOptions(ix), 'api');
     if (!slot.allowed) continue;
     searchedIndexers++;
@@ -516,7 +556,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return findCrossSeeds(db, req.body.workId, f);
   });
 
-  app.post<{ Body: { downloadUrl: string; title: string; workId?: string; clientId?: string; savePath?: string } }>('/api/seeding/cross-seed/add', {
+  app.post<{ Body: { downloadUrl: string; title: string; workId?: string; fileId?: string; clientId?: string; savePath?: string } }>('/api/seeding/cross-seed/add', {
     schema: {
       body: {
         type: 'object',
@@ -526,6 +566,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
           downloadUrl: { type: 'string', minLength: 1, maxLength: 2000 },
           title: { type: 'string', minLength: 1, maxLength: 500 },
           workId: { type: 'string', format: 'uuid' },
+          fileId: { type: 'string', format: 'uuid' },
           clientId: { type: 'string', format: 'uuid' },
           savePath: { type: 'string', maxLength: 1000 },
         },
@@ -539,32 +580,84 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         : `select id, name, implementation, settings, options, enabled, category from download_client where enabled order by created_at`,
       req.body.clientId ? [req.body.clientId] : [],
     );
-    const target = rows.find((r) => clientFor(r, f).protocol === 'torrent');
+    const torrentClients = rows.filter((r) => clientFor(r, f).protocol === 'torrent');
+    let preferredClientId: string | null = null;
+    if (!req.body.clientId && req.body.workId && torrentClients.length > 1) {
+      const { rows: [recentGrab] } = await db.query<{ client_id: string }>(
+        `select client_id from grab
+         where work_id = $1 and client_id is not null and status in ('grabbed', 'downloading', 'importing', 'imported')
+         order by grabbed_at desc limit 1`,
+        [req.body.workId],
+      );
+      preferredClientId = recentGrab?.client_id ?? null;
+    }
+    const target = (preferredClientId ? torrentClients.find((r) => r.id === preferredClientId) : undefined) ?? torrentClients[0];
     if (!target) return reply.code(400).send({ error: 'No enabled torrent download client configured' });
 
-    // Resolve client-visible data directory from existing grab or library file path so the client can verify existing bytes.
+    // Resolve client-visible data directory from existing grab, path mapping, or hardlink staging so the client can verify existing bytes.
     let resolvedSavePath = req.body.savePath?.trim() || undefined;
-    if (!resolvedSavePath && req.body.workId) {
+    let warning: string | undefined;
+    if (!resolvedSavePath && (req.body.workId || req.body.fileId)) {
       const client = clientFor(target, f);
-      const { rows: [origGrab] } = await db.query<{ client_item_id: string | null }>(
-        `select client_item_id from grab where work_id = $1 and client_id = $2 and client_item_id is not null order by grabbed_at desc limit 1`,
-        [req.body.workId, target.id],
-      );
-      if (origGrab?.client_item_id) {
-        const active = await client.list().catch(() => [] as QueueItem[]);
-        const hit = active.find((t) => t.id.toLowerCase() === origGrab.client_item_id!.toLowerCase());
-        if (hit?.savePath) resolvedSavePath = hit.savePath;
-      }
-      if (!resolvedSavePath) {
-        const { rows: [file] } = await db.query<{ path: string }>(
-          `select path from file where work_id = $1 order by size desc limit 1`,
-          [req.body.workId],
+      if (req.body.workId) {
+        const { rows: [origGrab] } = await db.query<{ client_item_id: string | null }>(
+          `select client_item_id from grab where work_id = $1 and client_id = $2 and client_item_id is not null order by grabbed_at desc limit 1`,
+          [req.body.workId, target.id],
         );
-        if (file?.path) {
-          const mappings = await pathMappings(db);
-          resolvedSavePath = remotePathFor(mappings, target.id, dirname(file.path));
+        if (origGrab?.client_item_id) {
+          const active = await client.list().catch(() => [] as QueueItem[]);
+          const hit = active.find((t) => t.id.toLowerCase() === origGrab.client_item_id!.toLowerCase());
+          if (hit?.savePath) resolvedSavePath = hit.savePath;
         }
       }
+      if (!resolvedSavePath) {
+        const { rows: [file] } = req.body.fileId
+          ? await db.query<{ id: string; work_id: string; path: string }>(`select id, work_id, path from file where id = $1 limit 1`, [req.body.fileId])
+          : await db.query<{ id: string; work_id: string; path: string }>(`select id, work_id, path from file where work_id = $1 order by size desc limit 1`, [req.body.workId]);
+        if (file?.path) {
+          const mappings = await pathMappings(db);
+          const clientMappings = mappings.filter((m) => !m.clientId || m.clientId === target.id);
+          const mapped = remotePathMatch(mappings, target.id, dirname(file.path));
+          if (mapped.matched) {
+            resolvedSavePath = mapped.remote;
+          } else if (clientMappings.length > 0) {
+            // Client uses explicit remote path mappings that do not cover the library directory.
+            // Try staging a hardlink inside a client-visible mapped directory so the client can hash-verify existing bytes.
+            let stagedRemote: string | undefined;
+            try {
+              await access(file.path);
+              for (const m of clientMappings) {
+                const stagingDir = join(trimSlash(m.local), '.muse-cross-seed', file.work_id);
+                const stagedFile = join(stagingDir, basename(file.path));
+                try {
+                  await mkdir(stagingDir, { recursive: true });
+                  await link(file.path, stagedFile).catch((err: NodeJS.ErrnoException) => {
+                    if (err.code !== 'EEXIST') throw err;
+                  });
+                  stagedRemote = remotePathFor(mappings, target.id, stagingDir);
+                  break;
+                } catch {
+                  // Cross-device link or unwritable root; try next mapping.
+                }
+              }
+            } catch {
+              // Source library file not reachable locally for hardlink staging.
+            }
+            if (stagedRemote) {
+              resolvedSavePath = stagedRemote;
+            } else {
+              return reply.code(400).send({
+                error: `Cannot map library file "${file.path}" to a path visible to ${target.name}. Add a path mapping for "${dirname(file.path)}", keep the original torrent active, or specify savePath explicitly.`,
+              });
+            }
+          } else {
+            resolvedSavePath = dirname(file.path);
+            warning = 'No active torrent or path mapping found; using the library directory directly. Confirm the download client can see this path before resuming.';
+          }
+        }
+      }
+    } else if (!resolvedSavePath) {
+      warning = 'No source title or savePath was provided; the client will use its default download directory.';
     }
 
     const res = await clientFor(target, f).add({
@@ -578,6 +671,14 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       workId: req.body.workId ?? null,
       message: `Added cross-seed “${req.body.title}” paused to ${target.name} for data verification`,
     });
-    return reply.code(201).send({ ok: true, id: res.id, clientName: target.name, savePath: resolvedSavePath ?? null, paused: true });
+    return reply.code(201).send({
+      ok: true,
+      id: res.id,
+      clientId: target.id,
+      clientName: target.name,
+      savePath: resolvedSavePath ?? null,
+      paused: true,
+      ...(warning ? { warning } : {}),
+    });
   });
 }

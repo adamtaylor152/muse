@@ -102,6 +102,10 @@ test('Track 1: MUSE client consumes assembled hero pages, artist-art, popular mu
       return okJson({ uptimeSec: 120, memoryMb: { rss: 80, heapUsed: 40 }, providers: {}, apiCache: [], artistArt: { wikimedia: 5 }, images: { files: 10, bytes: 1024 }, installs: { activeToday: 2, active7d: 5, flagged: 0, revoked: 0 }, jobs: {} });
     }
     if (u.pathname === '/v1/admin/refresh') {
+      assert.equal(init?.method, 'POST');
+      assert.equal((init?.headers as Record<string, string>)?.authorization, 'Bearer test-adm');
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { target?: string };
+      assert.equal(parsed.target, 'music');
       return okJson({ ok: true, target: 'music', results: { music: { lists: 8 } } });
     }
     return new Response('{}', { status: 200, headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' } });

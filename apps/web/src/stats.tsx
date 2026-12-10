@@ -73,7 +73,14 @@ function Tile({ label, value, unit, now, before, accent }: { label: string; valu
 }
 
 /** One series over time: an area with a crosshair and a readout. */
-function Trend({ points, format, label, color = C.blue }: { points: { x: string; y: number }[]; format: (v: number) => string; label: string; color?: string }) {
+function Trend({ points, format, label, color = C.blue, formatX, formatAxisX }: {
+  points: { x: string; y: number }[];
+  format: (v: number) => string;
+  label: string;
+  color?: string;
+  formatX?: (x: string) => string;
+  formatAxisX?: (x: string) => string;
+}) {
   const [hover, setHover] = useState<number>();
   const ref = useRef<SVGSVGElement>(null);
   const W = 800, H = 220, P = 8;
@@ -84,9 +91,11 @@ function Trend({ points, format, label, color = C.blue }: { points: { x: string;
   const id = `g${label.replace(/\W/g, '')}`;
   if (!points.length) return null;
   const h = hover !== undefined ? points[hover] : undefined;
+  const renderX = formatX ?? ((v: string) => dayLabel(v, { weekday: 'short', month: 'short', day: 'numeric' }));
+  const renderAxisX = formatAxisX ?? ((v: string) => dayLabel(v));
   return (
     <figure className="trend">
-      <div className="trend-readout" aria-live="polite">{h ? <><strong>{format(h.y)}</strong> <span className="muted">{dayLabel(h.x, { weekday: 'short', month: 'short', day: 'numeric' })}</span></> : <span className="muted">Max {format(max)}</span>}</div>
+      <div className="trend-readout" aria-live="polite">{h ? <><strong>{format(h.y)}</strong> <span className="muted">{renderX(h.x)}</span></> : <span className="muted">Max {format(max)}</span>}</div>
       <div className="trend-plot">
       <svg ref={ref} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label} preserveAspectRatio="none"
         onMouseMove={(e) => { const r = ref.current!.getBoundingClientRect(); setHover(Math.max(0, Math.min(points.length - 1, Math.round(((e.clientX - r.left) / r.width) * (points.length - 1))))); }}
@@ -99,7 +108,7 @@ function Trend({ points, format, label, color = C.blue }: { points: { x: string;
       </svg>
       {hover !== undefined && <span className="trend-dot" style={{ left: `${(x(hover) / W) * 100}%`, top: `${(y(points[hover]!.y) / H) * 100}%`, background: color }} />}
       </div>
-      <div className="trend-axis muted"><span>{dayLabel(points[0]!.x)}</span><span>{dayLabel(points.at(-1)!.x)}</span></div>
+      <div className="trend-axis muted"><span>{renderAxisX(points[0]!.x)}</span><span>{renderAxisX(points.at(-1)!.x)}</span></div>
     </figure>
   );
 }
@@ -435,23 +444,35 @@ function PlexBandwidthCard() {
   const { data } = useApi<{ totalLan: number; totalWan: number; series: { at: number; lanBytes: number; wanBytes: number }[] }>(
     admin ? `/stats/bandwidth?timespan=${spanKey}` : null,
   );
-  if (!admin || !data || (data.totalLan === 0 && data.totalWan === 0)) return null;
+  if (!admin || !data) return null;
   const total = data.totalLan + data.totalWan;
+  const hourly = spanKey === 4;
   return (
-    <Card title="Plex bandwidth (LAN vs WAN)" lede={`${bytes(total)} transferred`}>
+    <Card title="Plex bandwidth (LAN vs WAN)" lede={total > 0 ? `${bytes(total)} transferred` : 'No traffic recorded in this range'}>
       <div className="chips" role="group" aria-label="Bandwidth span">
         {([[4, '24 hours'], [3, '7 days'], [2, '30 days']] as const).map(([k, l]) => (
           <button key={k} aria-pressed={spanKey === k} onClick={() => setSpanKey(k)}>{l}</button>
         ))}
       </div>
-      <Split parts={[{ label: 'Local (LAN)', value: data.totalLan, color: C.aqua }, { label: 'Remote (WAN)', value: data.totalWan, color: C.blue }]} format={bytes} />
-      {data.series.length > 1 && (
-        <Trend
-          label="Plex bandwidth over time"
-          points={data.series.map((p) => ({ x: new Date(p.at * 1000).toISOString().slice(0, 10), y: p.lanBytes + p.wanBytes }))}
-          format={bytes}
-          color={C.blue}
-        />
+      {total === 0 ? (
+        <p className="muted">No Plex bandwidth recorded during the selected period. Try a wider range above.</p>
+      ) : (
+        <>
+          <Split parts={[{ label: 'Local (LAN)', value: data.totalLan, color: C.aqua }, { label: 'Remote (WAN)', value: data.totalWan, color: C.blue }]} format={bytes} />
+          {data.series.length > 1 && (
+            <Trend
+              label="Plex bandwidth over time"
+              points={data.series.map((p) => ({
+                x: hourly ? new Date(p.at * 1000).toISOString() : new Date(p.at * 1000).toISOString().slice(0, 10),
+                y: p.lanBytes + p.wanBytes,
+              }))}
+              format={bytes}
+              formatX={hourly ? (iso) => new Date(iso).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : undefined}
+              formatAxisX={hourly ? (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : undefined}
+              color={C.blue}
+            />
+          )}
+        </>
       )}
     </Card>
   );

@@ -2,12 +2,11 @@
 // folder names between MUSE and download clients, and importing files from any folder.
 import { access } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { basename } from 'node:path';
-import { parse } from '@muse/parser';
+import type { parse } from '@muse/parser';
 import { label, parseMusic, preset, upgradesWanted, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { availableFrom, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
+import { availableFrom, currentFileFromRow, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { proposeImports, type ImportItem } from './folder-import.ts';
@@ -74,28 +73,20 @@ async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
       if (seenAlbum.has(r.workId)) continue;
       seenAlbum.add(r.workId);
     }
-    const rawTitle = r.release_title || basename(r.path);
-    const musicHint = r.facts?.mediaInfo?.musicFormat;
-    const title = musicHint && !rawTitle.toLowerCase().includes(musicHint.replace('-', ' ')) ? `${rawTitle} [${musicHint}]` : rawTitle;
-    const parsed = parse(title);
-    const facts = r.facts ?? {};
-    const current = {
-      release: {
-        ...parsed,
-        ...facts,
-        hdr: facts.hdr ?? parsed.hdr,
-        audioCodecs: facts.audioCodecs ?? parsed.audioCodecs,
-        languages: facts.languages ?? parsed.languages,
-      },
-      title,
-      sizeBytes: Number(r.size),
-      firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined,
-    };
+    const current = currentFileFromRow({
+      path: r.path,
+      releaseTitle: r.release_title,
+      facts: r.facts,
+      size: r.size,
+      firstImportedAt: r.imported_at,
+      isMusic,
+    });
     const tgt = r.target ?? (isMusic ? musicFallback : videoFallback);
     if (!upgradesWanted(current, tgt, { originalLanguage: r.original_language ?? undefined })) continue;
     const row = out.get(r.workId) ?? { workId: r.workId, title: r.title, year: r.year, kind: r.kind, count: 0, labels: [], lastSearchAt: r.lastSearchAt, latest: r.imported_at?.toISOString() ?? null };
     row.count += Math.max(1, r.labels.length);
-    const mFmt = isMusic ? (musicHint ?? parseMusic(title).formats[0]) : undefined;
+    const musicHint = r.facts?.mediaInfo?.musicFormat;
+    const mFmt = isMusic ? (musicHint ?? parseMusic(current.title).formats[0]) : undefined;
     const q = isMusic ? (mFmt ? label(mFmt) : 'Unknown audio') : (qualityLabel(r.facts) || 'Unknown quality');
     const eps = r.labels.length > 2 ? `${r.labels[0]}–${r.labels.at(-1)}` : r.labels.join(', ');
     if (row.labels.length < 6) row.labels.push(r.kind === 'series' ? `${eps || 'Unmatched file'}: ${q}` : q);
@@ -158,6 +149,43 @@ async function enrich(db: pg.Pool, tab: string, page: Base[]): Promise<WantedRow
   return page.map(({ latest: _l, ...r }) => ({ ...r, labels: labels?.get(r.workId) ?? r.labels ?? [], posterPath: poster.get(r.workId) ?? null, notOutUntil: out.get(r.workId) ?? null, downloading: !downloading.has(r.workId) ? 0 : r.kind === 'series' && tab === 'missing' ? downloading.get(r.workId)! : 1 }));
 }
 
+const SUB_LANG_ALIASES: Record<string, string> = {
+  en: 'en', eng: 'en', english: 'en',
+  es: 'es', spa: 'es', spanish: 'es',
+  fr: 'fr', fre: 'fr', fra: 'fr', french: 'fr',
+  de: 'de', ger: 'de', deu: 'de', german: 'de',
+  it: 'it', ita: 'it', italian: 'it',
+  pt: 'pt', por: 'pt', portuguese: 'pt',
+  ja: 'ja', jpn: 'ja', japanese: 'ja',
+  ko: 'ko', kor: 'ko', korean: 'ko',
+  zh: 'zh', chi: 'zh', zho: 'zh', chinese: 'zh',
+  ru: 'ru', rus: 'ru', russian: 'ru',
+  nl: 'nl', dut: 'nl', nld: 'nl', dutch: 'nl',
+  pl: 'pl', pol: 'pl', polish: 'pl',
+  sv: 'sv', swe: 'sv', swedish: 'sv',
+  da: 'da', dan: 'da', danish: 'da',
+  no: 'no', nor: 'no', nob: 'no', nno: 'no', norwegian: 'no',
+  fi: 'fi', fin: 'fi', finnish: 'fi',
+  ar: 'ar', ara: 'ar', arabic: 'ar',
+  he: 'he', heb: 'he', hebrew: 'he',
+  hi: 'hi', hin: 'hi', hindi: 'hi',
+  tr: 'tr', tur: 'tr', turkish: 'tr',
+  cs: 'cs', cze: 'cs', ces: 'cs', czech: 'cs',
+  el: 'el', gre: 'el', ell: 'el', greek: 'el',
+  hu: 'hu', hun: 'hu', hungarian: 'hu',
+  ro: 'ro', rum: 'ro', ron: 'ro', romanian: 'ro',
+  uk: 'uk', ukr: 'uk', ukrainian: 'uk',
+  vi: 'vi', vie: 'vi', vietnamese: 'vi',
+  th: 'th', tha: 'th', thai: 'th',
+  id: 'id', ind: 'id', indonesian: 'id',
+};
+
+function normSubLang(code?: string | null): string {
+  if (!code) return '';
+  const cleaned = code.trim().toLowerCase().split(/[-_]/)[0] ?? '';
+  return SUB_LANG_ALIASES[cleaned] ?? cleaned;
+}
+
 /** Seconds between titles in a bulk search, so indexers see a trickle, not a flood. */
 const BULK_SPACING_SECONDS = 5;
 
@@ -178,10 +206,16 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view the library audit' });
     const [upgrades, uhdFiles, dupRows, unidRows, subPolicy, subKey] = await Promise.all([
       listFor(db, 'upgrades'),
-      db.query<{ fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: string; hasImageSubtitles: boolean | null; hasTextSubtitles: boolean | null }>(
+      db.query<{
+        fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: string;
+        hasImageSubtitles: boolean | null; hasTextSubtitles: boolean | null;
+        subtitleLanguages: string[] | null; textSubtitleLanguages: string[] | null;
+      }>(
         `select f.id as "fileId", w.id as "workId", w.title, w.year, w.kind, f.path, f.size,
                 (f.facts->'mediaInfo'->>'hasImageSubtitles')::boolean as "hasImageSubtitles",
-                (f.facts->'mediaInfo'->>'hasTextSubtitles')::boolean as "hasTextSubtitles"
+                (f.facts->'mediaInfo'->>'hasTextSubtitles')::boolean as "hasTextSubtitles",
+                f.facts->'mediaInfo'->'subtitleLanguages' as "subtitleLanguages",
+                f.facts->'mediaInfo'->'textSubtitleLanguages' as "textSubtitleLanguages"
          from file f join work w on w.id = f.work_id
          where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
            and f.facts->>'resolution' = '2160p'
@@ -207,9 +241,14 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     ]);
 
     const primaryLang = subPolicy.languages[0] ?? 'en';
+    const normPrimary = normSubLang(primaryLang);
     const missingSrt: { fileId: string; workId: string; title: string; year: number | null; kind: string; path: string; size: number; hasImageSubtitles?: boolean }[] = [];
     for (const f of uhdFiles.rows) {
-      if (f.hasTextSubtitles && !f.hasImageSubtitles) continue;
+      const embeddedLangs = (Array.isArray(f.textSubtitleLanguages) ? f.textSubtitleLanguages : Array.isArray(f.subtitleLanguages) ? f.subtitleLanguages : [])
+        .map(normSubLang)
+        .filter(Boolean);
+      const hasPrimaryTextSub = Boolean(f.hasTextSubtitles) && embeddedLangs.includes(normPrimary);
+      if (hasPrimaryTextSub && !f.hasImageSubtitles) continue;
       const srtPath = subtitlePathFor(f.path, primaryLang);
       const hasSrt = await access(srtPath).then(() => true, () => false);
       if (!hasSrt) missingSrt.push({ fileId: f.fileId, workId: f.workId, title: f.title, year: f.year, kind: f.kind, path: f.path, size: Number(f.size), ...(f.hasImageSubtitles ? { hasImageSubtitles: true } : {}) });
