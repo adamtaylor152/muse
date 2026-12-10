@@ -480,6 +480,11 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
           <div className="empty-card">
             <LogoMark size={30} />
             <p className="empty">{emptyText}</p>
+            {!filtered && canDo(me, 'admin') && (
+              <a className="pill pill-brand" href={`#/library-import?kind=${type === 'tv' ? 'series' : type}`}>
+                Import existing {type === 'movie' ? 'movies' : type === 'tv' ? 'TV shows' : 'music'} from disk
+              </a>
+            )}
           </div>
           {page && !filtered && type !== 'music' && canDo(me, 'admin') && <AddFromServers kinds={[type === 'movie' ? 'movie' : 'show']} />}
         </>
