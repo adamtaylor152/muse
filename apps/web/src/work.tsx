@@ -945,8 +945,11 @@ export function EditionPicker({ workId, onClose }: { workId: string; onClose: ()
   const chooseEdition = async (mbid: string | null, label: string, coverUrl?: string) => {
     setBusy(mbid ?? 'auto');
     try {
-      await api(`/music/albums/${workId}/edition`, { method: 'PUT', json: coverUrl ? { mbid, coverUrl } : { mbid } });
-      toast(mbid ? `Following the ${label} track list.` : 'Muse 360 will pick the edition again.');
+      const r = await api<{ writtenToDisk?: boolean } | undefined>(`/music/albums/${workId}/edition`, { method: 'PUT', json: coverUrl ? { mbid, coverUrl } : { mbid } });
+      const baseMsg = mbid ? `Following the ${label} track list.` : 'Muse 360 will pick the edition again.';
+      toast(coverUrl && r
+        ? `${baseMsg} ${r.writtenToDisk ? 'Updated cover.jpg on disk.' : 'Cover metadata updated, but cover.jpg on disk wasn’t written.'}`
+        : baseMsg);
       void reloadLibrary();
       onClose();
     } catch (e) {

@@ -6,7 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { entryById } from './library.ts';
-import { CAA_RELEASE_COVER, cleanGenres, COVER, extractMusicLinks, fetchWikiInfo, listenBrainz, musicBrainz, pickPrimaryRelease } from './music.ts';
+import { CAA_RELEASE_COVER, cleanGenres, COVER, extractMusicLinks, fetchWikiInfo, listenBrainz, musicBrainz, pickPrimaryRelease, streamableAudioSql } from './music.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 
 const MBID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
@@ -877,7 +877,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       const { rows } = await db.query<{ id: string; title: string | null; numbering: { disc?: number; track?: number }; monitored: boolean; lengthMs: number | null; recordingMbid: string | null; hasFile: boolean; fileId: string | null }>(
         `select u.id, u.title, u.numbering, u.monitored, (u.metadata->>'lengthMs')::int as "lengthMs", u.metadata->>'recordingMbid' as "recordingMbid",
                 exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile",
-                (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) order by f.size desc limit 1) as "fileId"
+                (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) and ${streamableAudioSql('f')} order by f.size desc limit 1) as "fileId"
          from unit u where u.work_id = $1 and u.kind = 'track'
          order by (u.numbering->>'disc')::int nulls first, coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) nulls first`,
         [localAlbum.id],
@@ -982,7 +982,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       ? new Map(
           (await db.query<{ mbid: string; id: string; monitored: boolean; has_file: boolean; file_id: string | null }>(
             `select lower(e.value) as mbid, w.id, w.monitored, exists (select 1 from file f where f.work_id = w.id) as has_file,
-                    (select f.id from file f where f.work_id = w.id order by f.size desc limit 1) as file_id
+                    (select f.id from file f where f.work_id = w.id and ${streamableAudioSql('f')} order by f.size desc limit 1) as file_id
              from external_id e join work w on w.id = e.work_id
              where e.provider = 'musicbrainz' and e.namespace = 'recording' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
             [recMbids],
@@ -1109,7 +1109,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
 
     const [localTrack, albumTrackRow, artistRgs] = await Promise.all([
       db.query<{ id: string; metadata: Record<string, unknown>; file_id: string | null }>(
-        `select w.id, w.metadata, (select f.id from file f where f.work_id = w.id order by f.size desc limit 1) as file_id
+        `select w.id, w.metadata, (select f.id from file f where f.work_id = w.id and ${streamableAudioSql('f')} order by f.size desc limit 1) as file_id
          from external_id e join work w on w.id = e.work_id
          where e.provider = 'musicbrainz' and e.namespace = 'recording' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
         [rec.mbid],
@@ -1117,10 +1117,10 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       db.query<{ album_id: string; album_title: string; has_file: boolean; file_id: string | null }>(
         `select u.work_id as album_id, w.title as album_title,
                 exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as has_file,
-                (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) order by f.size desc limit 1) as file_id
+                (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) and ${streamableAudioSql('f')} order by f.size desc limit 1) as file_id
          from unit u join work w on w.id = u.work_id
          where u.kind = 'track' and w.added_at is not null and w.status = 'active' and lower(u.metadata->>'recordingMbid') = lower($1)
-         order by has_file desc limit 1`,
+         order by has_file desc, file_id nulls last limit 1`,
         [rec.mbid],
       ).then((r) => r.rows[0] ?? null),
       rec.artistMbid
