@@ -20,8 +20,9 @@ import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, removeEmptyFold
 import { getConfig, type Config } from './config.ts';
 import { enqueue, getSetting, logActivity, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
 import { applyMonitorPreset, upsertWork, type Alias, type MonitorPreset } from './library.ts';
-import { ffprobeAvailable } from './mediainfo.ts';
+import { ffprobeAvailable, probeFile, type MediaInfo } from './mediainfo.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums } from './music.ts';
+import { fromServerPath, normalizeAliases, type FolderMapping } from './routes-mediaserver.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -68,8 +69,12 @@ export type DiscoveredItem = {
   isLooseFile: boolean;
   /** Set for full Blu-ray (BDMV) or DVD (VIDEO_TS) folder rips. */
   discRip?: 'bluray' | 'dvd' | null;
+  /** True for Various Artists / Compilations / Soundtracks music folders. */
+  isCompilation?: boolean;
   /** For loose TV show groups, every episode file belonging to this show. */
   loosePaths?: string[];
+  /** For flat `Artist - Album` music layouts grouped under one artist, every album folder path. */
+  flatAlbumDirs?: string[];
   primaryFile?: string | null;
   albumFolders?: string[];
   episodeAnalysis?: EpisodeAnalysis | null;
@@ -167,6 +172,7 @@ export type ApplyItemInput = {
   isLooseFile?: boolean;
   discRip?: 'bluray' | 'dvd' | null;
   loosePaths?: string[];
+  flatAlbumDirs?: string[];
   match: {
     provider: 'tmdb' | 'musicbrainz';
     id: string;
@@ -203,6 +209,11 @@ export const VIDEO_RE = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov|mpg|mpeg|flv|vo
 export const AUDIO_RE = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf|dff|aiff|wma)$/i;
 export const SAMPLE_RE = /(^|[ ._-])(sample|trailer|preview)([ ._-]|$)/i;
 const EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|subs?|subtitles?|sample|artwork|extrafanart|extrathumbs|certificate|audio_ts)$/i;
+const LOCAL_EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|bonus|subs?|subtitles?|artwork|extrafanart|extrathumbs)$/i;
+const ROOT_SIDECAR_RE = /^(poster|folder|cover|fanart|backdrop|banner|clearlogo|logo|disc|cdart|thumb|movie|tvshow)\.(jpg|jpeg|png|webp|nfo)$/i;
+const COMPILATION_DIR_RE = /^(?:various[\s._-]*artists?|va|compilations?|soundtracks?|ost|original[\s._-]*soundtracks?)$/i;
+const DISC_SUBDIR_RE = /^(?:cd|disc|disk)[\s._-]*\d+$/i;
+const VARIOUS_ARTISTS_MBID = '89ad4ac3-39f7-470e-963a-56509c546377';
 const SEASON_DIR_RE = /^(season[\s._-]*\d+|s\d{1,2}|specials?|ova|extras?)$/i;
 const EPISODE_FILE_RE = /(?<![a-z0-9])(s\d{1,2}[ ._-]?e\d{1,4}|\d{1,2}x\d{2,3})(?![a-z0-9])|\s-\s\d{1,4}(?:v\d)?(?=\s|$|\[|\()/i;
 const NFO_MAX_BYTES = 65_536;
@@ -237,6 +248,147 @@ export async function removeIgnoredPath(db: pg.Pool, rawPath: string): Promise<s
   const next = (await getIgnoredPaths(db)).filter((p) => p !== clean);
   await setSetting(db, IGNORED_SETTING, next);
   return next;
+}
+
+// ---------- Custom Glob Ignore Patterns ----------
+
+const IGNORE_PATTERNS_SETTING = 'libraryImport.ignorePatterns';
+
+export async function getIgnorePatterns(db: pg.Pool): Promise<string[]> {
+  const list = (await getSetting<string[]>(db, IGNORE_PATTERNS_SETTING)) ?? [];
+  return [...new Set(list.map((p) => p.trim()).filter(Boolean))].slice(0, 100);
+}
+
+export async function setIgnorePatterns(db: pg.Pool, patterns: string[]): Promise<string[]> {
+  const clean = [...new Set(patterns.map((p) => p.trim()).filter((p) => p.length > 0 && p.length <= 160))].slice(0, 100);
+  await setSetting(db, IGNORE_PATTERNS_SETTING, clean);
+  return clean;
+}
+
+/** Compiles simple user glob patterns (`*` and `?`) into safe case-insensitive matchers. */
+export function compileIgnorePatterns(patterns: string[]): RegExp[] {
+  return patterns
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const escaped = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+      return new RegExp(`^${escaped}$`, 'i');
+    });
+}
+
+export function matchesIgnorePattern(nameOrRelPath: string, compiled: RegExp[]): boolean {
+  if (!compiled.length) return false;
+  const base = basename(nameOrRelPath);
+  return compiled.some((re) => re.test(base) || re.test(nameOrRelPath));
+}
+
+// ---------- Plex / Jellyfin / Emby Match Rescue Index ----------
+
+export type MediaServerHint = {
+  serverName: string;
+  serverKind: 'plex' | 'jellyfin' | 'emby';
+  title: string;
+  year: number | null;
+  aliases: Alias[];
+};
+
+export type MediaServerIndex = {
+  byPath: Map<string, MediaServerHint>;
+  byBasename: Map<string, MediaServerHint | null>;
+};
+
+/**
+ * Builds a local-path -> verified provider ID lookup from connected Plex/Jellyfin/Emby servers (`media_item`)
+ * using each server's configured folder mappings (`fromServerPath`). Runs once per scan with zero extra API calls.
+ */
+export async function buildMediaServerIndex(db: pg.Pool, kind: ImportKind): Promise<MediaServerIndex> {
+  const byPath = new Map<string, MediaServerHint>();
+  const byBasename = new Map<string, MediaServerHint | null>();
+
+  const servers = (await db.query<{
+    id: string; kind: 'plex' | 'jellyfin' | 'emby'; name: string; settings: { folders?: FolderMapping[] };
+  }>(`select id, kind, name, settings from media_server`).catch(() => ({ rows: [] }))).rows;
+  if (!servers.length) return { byPath, byBasename };
+
+  const serverById = new Map(servers.map((s) => [s.id, s]));
+  const targetType = kind === 'movie' ? 'movie' : kind === 'series' ? 'show' : 'artist';
+
+  const { rows: parents } = await db.query<{
+    server_id: string; key: string; title: string; year: number | null;
+    guids: { provider: string; namespace: string; value: string }[] | null;
+    files: string[] | null;
+  }>(
+    `select server_id, key, title, year, guids, files from media_item where type = $1`,
+    [targetType],
+  ).catch(() => ({ rows: [] }));
+
+  const childPathsByParent = new Map<string, string[]>();
+  if (kind === 'series' || kind === 'music') {
+    const childType = kind === 'series' ? 'episode' : 'track';
+    const { rows: children } = await db.query<{ server_id: string; parent_key: string | null; files: string[] | null }>(
+      `select server_id, parent_key, files from media_item where type = $1 and parent_key is not null and array_length(files, 1) > 0`,
+      [childType],
+    ).catch(() => ({ rows: [] }));
+    for (const c of children) {
+      const k = `${c.server_id}:${c.parent_key}`;
+      const list = childPathsByParent.get(k) ?? [];
+      for (const f of c.files ?? []) if (list.length < 10) list.push(f);
+      childPathsByParent.set(k, list);
+    }
+  }
+
+  const recordBasename = (name: string, hint: MediaServerHint) => {
+    const k = name.toLowerCase();
+    if (!k || k === '.' || k === '/') return;
+    const prev = byBasename.get(k);
+    if (prev === undefined) byBasename.set(k, hint);
+    else if (prev && prev.aliases[0]?.value !== hint.aliases[0]?.value) byBasename.set(k, null); // ambiguous
+  };
+
+  for (const row of parents) {
+    const srv = serverById.get(row.server_id);
+    if (!srv) continue;
+    const aliases = normalizeAliases((row.guids ?? []) as Parameters<typeof normalizeAliases>[0]);
+    if (!aliases.length) continue;
+    const hint: MediaServerHint = {
+      serverName: srv.name,
+      serverKind: srv.kind,
+      title: row.title,
+      year: row.year,
+      aliases,
+    };
+    const maps = srv.settings?.folders ?? [];
+    const rawPaths = [...(row.files ?? []), ...(childPathsByParent.get(`${row.server_id}:${row.key}`) ?? [])];
+    for (const raw of rawPaths) {
+      const local = fromServerPath(raw, maps).replace(/\/+$/, '');
+      if (!local) continue;
+      byPath.set(local, hint);
+      const parentDir = dirname(local).replace(/\/+$/, '');
+      if (parentDir && parentDir !== '/') {
+        byPath.set(parentDir, hint);
+        if (kind === 'movie') recordBasename(basename(parentDir), hint);
+      }
+      if (kind === 'series' || kind === 'music') {
+        const grandDir = dirname(parentDir).replace(/\/+$/, '');
+        if (grandDir && grandDir !== '/' && (SEASON_DIR_RE.test(basename(parentDir)) || kind === 'music')) {
+          byPath.set(grandDir, hint);
+          recordBasename(basename(grandDir), hint);
+        } else if (parentDir && parentDir !== '/') {
+          recordBasename(basename(parentDir), hint);
+        }
+      }
+    }
+  }
+
+  return { byPath, byBasename };
+}
+
+export function lookupMediaServerHint(index: MediaServerIndex, item: Pick<DiscoveredItem, 'path' | 'name' | 'primaryFile'>): MediaServerHint | undefined {
+  const cleanPath = item.path.replace(/\/+$/, '');
+  const byExact = index.byPath.get(cleanPath) ?? (item.primaryFile ? index.byPath.get(item.primaryFile) : undefined);
+  if (byExact) return byExact;
+  const byBase = index.byBasename.get(item.name.toLowerCase());
+  return byBase ?? undefined;
 }
 
 // ---------- Media Container / Audio Tag Inspection (ffprobe fallback) ----------
@@ -902,14 +1054,15 @@ export type MatchVideoOptions = {
   tagRunner?: TagRunner;
   durationRunner?: DurationRunner;
   primaryFile?: string | null;
+  mediaServerHint?: MediaServerHint;
 };
 
 /**
  * Multi-stage matcher for one discovered movie/TV folder or loose file.
- * Stage 1: Deterministic IDs from folder name, filename, or .nfo.
+ * Stage 1: Deterministic IDs from folder name, filename, .nfo, or connected Plex/Jellyfin/Emby server.
  * Stage 2: Cascading TMDB queries + TMDB alternative_titles verification.
  * Stage 3: TVDB fallback (for anime romaji / international series when TVDB is configured).
- * Stage 4: Container metadata (ffprobe) rescue when filename/folder failed to identify.
+ * Stage 4: Container metadata (ffprobe) rescue & runtime tie-breaking for ambiguous movies.
  */
 export async function matchVideoItem(
   tmdb: Tmdb | undefined,
@@ -931,18 +1084,21 @@ export async function matchVideoItem(
   const cache = opts.cache ?? createMatchCache();
   const type = item.kind === 'movie' ? 'movie' : 'tv';
 
-  // Stage 1: Deterministic ID resolution (folder tag, filename tag, or .nfo).
-  if (item.embeddedAliases.length) {
-    const tmdbAlias = item.embeddedAliases.find((a) => a.provider === 'tmdb');
-    const imdbAlias = item.embeddedAliases.find((a) => a.provider === 'imdb');
-    const tvdbAlias = item.embeddedAliases.find((a) => a.provider === 'tvdb');
-    const srcLabel = _fromContainerRescue ? 'Container ID' : item.nfoSource ? 'NFO ID' : 'Embedded ID';
+  // Stage 1: Deterministic ID resolution (folder tag, filename tag, .nfo, or connected Plex/Jellyfin/Emby server).
+  const msHint = !item.embeddedAliases.length ? opts.mediaServerHint : undefined;
+  const stage1Aliases = item.embeddedAliases.length ? item.embeddedAliases : (msHint?.aliases ?? []);
+  if (stage1Aliases.length) {
+    const tmdbAlias = stage1Aliases.find((a) => a.provider === 'tmdb');
+    const imdbAlias = stage1Aliases.find((a) => a.provider === 'imdb');
+    const tvdbAlias = stage1Aliases.find((a) => a.provider === 'tvdb');
+    const msLabel = msHint ? `Matched via ${msHint.serverName || msHint.serverKind}` : '';
+    const srcLabel = msHint ? msLabel : _fromContainerRescue ? 'Container ID' : item.nfoSource ? 'NFO ID' : 'Embedded ID';
 
     if (tmdb && tmdbAlias) {
       const detail = await cachedTmdbDetail(tmdb, cache, type, tmdbAlias.value);
       if (detail) {
         const cand = toTmdbCandidate(detail, item.kind, 100);
-        cand.aliases = mergeAliases(cand.aliases, item.embeddedAliases);
+        cand.aliases = mergeAliases(cand.aliases, stage1Aliases);
         return { confidence: 'exact', match: cand, alternatives: [], signals: [srcLabel, `TMDB #${tmdbAlias.value}`], reason: '' };
       }
     }
@@ -955,7 +1111,7 @@ export async function matchVideoItem(
         const hit = (type === 'movie' ? found.movie_results : found.tv_results)[0];
         if (hit) {
           const cand = toTmdbCandidate(hit, item.kind, 99);
-          cand.aliases = mergeAliases(cand.aliases, item.embeddedAliases);
+          cand.aliases = mergeAliases(cand.aliases, stage1Aliases);
           return { confidence: 'exact', match: cand, alternatives: [], signals: [srcLabel, `${al.provider.toUpperCase()} ${al.value}`], reason: '' };
         }
       }
@@ -966,10 +1122,10 @@ export async function matchVideoItem(
       match: {
         provider: 'tmdb',
         id: tmdbAlias?.value ?? primary.value,
-        title: item.nfoTitle || item.parsedTitle,
-        year: item.parsedYear ?? item.nfoYear ?? null,
+        title: msHint?.title || item.nfoTitle || item.parsedTitle,
+        year: msHint?.year ?? item.parsedYear ?? item.nfoYear ?? null,
         score: 99,
-        aliases: item.embeddedAliases,
+        aliases: stage1Aliases,
       },
       alternatives: [],
       signals: [srcLabel, `${primary.provider.toUpperCase()} ${primary.value}`],
@@ -1194,32 +1350,58 @@ export async function matchVideoItem(
  * 3. MusicBrainz search + album-folder discography cross-checking when multiple artists share a name.
  */
 export async function matchMusicItem(
-  item: Pick<DiscoveredItem, 'parsedTitle' | 'embeddedAliases' | 'nfoSource' | 'nfoTitle' | 'primaryFile' | 'albumFolders'>,
-  opts: { fetch?: typeof fetch; tagRunner?: TagRunner } = {},
+  item: Pick<DiscoveredItem, 'parsedTitle' | 'embeddedAliases' | 'nfoSource' | 'nfoTitle' | 'primaryFile' | 'albumFolders' | 'isCompilation'>,
+  opts: { fetch?: typeof fetch; tagRunner?: TagRunner; mediaServerHint?: MediaServerHint } = {},
 ): Promise<MatchOutcome> {
   const mb = musicBrainz(opts.fetch);
 
+  // Compilations / Soundtracks / Various Artists folders map deterministically to the canonical Various Artists MBID.
+  if (item.isCompilation && !item.embeddedAliases.length) {
+    return {
+      confidence: 'exact',
+      match: {
+        provider: 'musicbrainz',
+        id: VARIOUS_ARTISTS_MBID,
+        title: 'Various Artists',
+        year: null,
+        disambiguation: 'Compilations & soundtracks',
+        score: 100,
+        aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: VARIOUS_ARTISTS_MBID }],
+      },
+      alternatives: [],
+      signals: ['Compilation / Soundtracks'],
+      reason: '',
+    };
+  }
+
   // Check audio file tags for deterministic MBID or cleaner album_artist tag.
   let audioTags: MediaTagInfo | null = null;
-  if (!item.embeddedAliases.length && item.primaryFile) {
+  if (!item.embeddedAliases.length && !opts.mediaServerHint?.aliases.length && item.primaryFile) {
     audioTags = await readMediaTags(item.primaryFile, 'music', opts.tagRunner);
   }
 
-  const allAliases = mergeAliases(item.embeddedAliases, audioTags?.aliases ?? []);
+  const allAliases = mergeAliases(
+    mergeAliases(item.embeddedAliases, opts.mediaServerHint?.aliases ?? []),
+    audioTags?.aliases ?? [],
+  );
   const mbAlias = allAliases.find((a) => a.provider === 'musicbrainz');
   if (mbAlias) {
     const artist = await mb.artist(mbAlias.value).catch(() => null);
     const cand: MatchCandidate = {
       provider: 'musicbrainz',
       id: artist?.mbid ?? mbAlias.value,
-      title: artist?.name ?? item.nfoTitle ?? audioTags?.albumArtist ?? item.parsedTitle,
+      title: artist?.name ?? opts.mediaServerHint?.title ?? item.nfoTitle ?? audioTags?.albumArtist ?? item.parsedTitle,
       year: artist?.begin ? Number(artist.begin.slice(0, 4)) || null : null,
       countries: artist?.country ? [artist.country] : [],
       disambiguation: artist?.disambiguation || null,
       score: 100,
       aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: artist?.mbid ?? mbAlias.value }],
     };
-    const sig = item.embeddedAliases.length ? (item.nfoSource ? 'NFO MBID' : 'Embedded MBID') : 'Audio tag MBID';
+    const sig = item.embeddedAliases.length
+      ? (item.nfoSource ? 'NFO MBID' : 'Embedded MBID')
+      : opts.mediaServerHint?.aliases.length
+        ? `Matched via ${opts.mediaServerHint.serverName || opts.mediaServerHint.serverKind}`
+        : 'Audio tag MBID';
     return { confidence: 'exact', match: cand, alternatives: [], signals: [sig], reason: '' };
   }
 
@@ -1586,15 +1768,22 @@ export async function discoverLibraryItems(
     throw Object.assign(new Error(`Muse 360 can’t see a folder at ${root}. Check the path and permissions.`), { statusCode: 400 });
   }
 
-  const [knownWorks, knownFiles, ignoredList] = await Promise.all([
+  const [knownWorks, knownFiles, ignoredList, ignorePatterns] = await Promise.all([
     db.query<{ id: string; title: string; path: string }>(`select id, title, path from work where path is not null and added_at is not null and status = 'active'`),
     db.query<{ path: string; work_id: string; title: string }>(`select f.path, f.work_id, w.title from file f join work w on w.id = f.work_id where w.added_at is not null and w.status = 'active'`),
     getIgnoredPaths(db),
+    getIgnorePatterns(db),
   ]);
   const workByPath = new Map(knownWorks.rows.map((w) => [w.path.replace(/\/+$/, ''), w]));
   const workByFile = new Map(knownFiles.rows.map((f) => [f.path, f]));
   const ignored = new Set(ignoredList);
-  const isIgnored = (p: string) => ignored.has(p.replace(/\/+$/, ''));
+  const compiledIgnore = compileIgnorePatterns(ignorePatterns);
+  const isIgnored = (p: string) => {
+    const clean = p.replace(/\/+$/, '');
+    if (ignored.has(clean)) return true;
+    const rel = relative(root, clean);
+    return matchesIgnorePattern(rel || basename(clean), compiledIgnore);
+  };
 
   const items: DiscoveredItem[] = [];
 
@@ -1872,17 +2061,62 @@ export async function discoverLibraryItems(
     const entries = (await readdir(dir, { withFileTypes: true }).catch(() => []))
       .filter((e) => e.isDirectory() && !isSystemJunkDir(e.name) && !EXTRA_DIR_RE.test(e.name))
       .sort((a, b) => a.name.localeCompare(b.name));
+
+    // Group flat "Artist - Album (Year)" folders under their artist so they aren't misidentified as separate artists.
+    const flatGroups = new Map<string, {
+      artistName: string;
+      dirs: string[];
+      albumNames: string[];
+      files: { path: string; size: number }[];
+      embeddedAliases: Alias[];
+      nfoSource: boolean;
+      nfoTitle: string | null;
+      existing?: { id: string; title: string };
+    }>();
+
     for (const e of entries) {
       const full = join(dir, e.name);
       if (isIgnored(full)) continue;
-      const allFiles = await collectMediaFiles(full, AUDIO_RE, 4);
+      const allFiles = (await collectMediaFiles(full, AUDIO_RE, 4)).filter((f) => !isIgnored(f.path));
       if (!allFiles.length) continue;
+
       const subdirs = (await readdir(full, { withFileTypes: true }).catch(() => []))
         .filter((d) => d.isDirectory() && !isSystemJunkDir(d.name))
         .map((d) => d.name);
+      const nonDiscSubdirs = subdirs.filter((s) => !DISC_SUBDIR_RE.test(s));
+      const isCompilation = COMPILATION_DIR_RE.test(e.name);
       const nfo = await readFolderNfo(full, 'music');
       const folderIds = extractEmbeddedIds(e.name, 'music');
       const embeddedAliases = mergeAliases(folderIds, nfo.aliases);
+
+      // Flat album layout: no non-disc album subfolders and folder name is "Artist - Album".
+      const flatMatch = !isCompilation && nonDiscSubdirs.length === 0 ? e.name.match(/^(.+?)\s+-\s+(.+)$/) : null;
+      if (flatMatch && flatMatch[1]!.trim().length >= 2 && flatMatch[2]!.trim().length >= 2) {
+        const artistMeta = extractFolderMeta(flatMatch[1]!.trim(), 'music');
+        const artistName = artistMeta.title || flatMatch[1]!.trim();
+        const albumName = flatMatch[2]!.trim();
+        const key = canonicalize(artistName) || artistName.toLowerCase();
+        const g = flatGroups.get(key) ?? {
+          artistName,
+          dirs: [],
+          albumNames: [],
+          files: [],
+          embeddedAliases: [],
+          nfoSource: false,
+          nfoTitle: null,
+          existing: workByPath.get(full),
+        };
+        g.dirs.push(full);
+        g.albumNames.push(albumName);
+        g.files.push(...allFiles);
+        g.embeddedAliases = mergeAliases(g.embeddedAliases, embeddedAliases);
+        if (nfo.aliases.length > 0 && !folderIds.length) g.nfoSource = true;
+        if (nfo.title && !g.nfoTitle) g.nfoTitle = nfo.title;
+        if (!g.existing) g.existing = workByPath.get(full);
+        flatGroups.set(key, g);
+        continue;
+      }
+
       const meta = extractFolderMeta(e.name, 'music');
       const existing = workByPath.get(full);
       items.push({
@@ -1892,6 +2126,7 @@ export async function discoverLibraryItems(
         name: e.name,
         kind: 'music',
         isLooseFile: false,
+        isCompilation,
         primaryFile: allFiles[0]!.path,
         albumFolders: subdirs,
         fileCount: allFiles.length,
@@ -1900,7 +2135,7 @@ export async function discoverLibraryItems(
         totalBytes: allFiles.reduce((s, f) => s + f.size, 0),
         quality: extname(allFiles[0]!.path).replace(/^\./, '').toUpperCase() || null,
         sampleFiles: subdirs.slice(0, 3),
-        parsedTitle: meta.title,
+        parsedTitle: isCompilation ? 'Various Artists' : meta.title,
         parsedYear: null,
         parsedCountry: null,
         altTitles: [],
@@ -1913,6 +2148,39 @@ export async function discoverLibraryItems(
         existingTitle: existing?.title ?? null,
       });
       onProgress?.(items.length, e.name);
+    }
+
+    for (const g of flatGroups.values()) {
+      const primaryDir = g.dirs[0]!;
+      items.push({
+        id: randomUUID(),
+        path: primaryDir,
+        relPath: g.dirs.length > 1 ? `${g.artistName} (${g.dirs.length} album folders)` : (relative(root, primaryDir) || basename(primaryDir)),
+        name: g.artistName,
+        kind: 'music',
+        isLooseFile: false,
+        flatAlbumDirs: g.dirs,
+        primaryFile: g.files[0]!.path,
+        albumFolders: g.albumNames,
+        fileCount: g.files.length,
+        seasonCount: 0,
+        albumCount: g.albumNames.length,
+        totalBytes: g.files.reduce((s, f) => s + f.size, 0),
+        quality: extname(g.files[0]!.path).replace(/^\./, '').toUpperCase() || null,
+        sampleFiles: g.albumNames.slice(0, 3),
+        parsedTitle: g.artistName,
+        parsedYear: null,
+        parsedCountry: null,
+        altTitles: [],
+        embeddedAliases: g.embeddedAliases,
+        nfoSource: g.nfoSource,
+        nfoTitle: g.nfoTitle,
+        nfoYear: null,
+        alreadyInLibrary: Boolean(g.existing),
+        existingWorkId: g.existing?.id ?? null,
+        existingTitle: g.existing?.title ?? null,
+      });
+      onProgress?.(items.length, g.artistName);
     }
   };
 
@@ -2342,6 +2610,7 @@ export async function selectedItemsFromSession(db: pg.Pool, id: string): Promise
       isLooseFile: it.isLooseFile,
       discRip: it.discRip ?? null,
       ...(it.loosePaths?.length ? { loosePaths: it.loosePaths } : {}),
+      ...(it.flatAlbumDirs?.length ? { flatAlbumDirs: it.flatAlbumDirs } : {}),
       ...(ov?.targetId !== undefined ? { targetId: ov.targetId } : {}),
       ...(ov?.monitored !== undefined ? { monitored: ov.monitored } : {}),
       ...(ov?.monitorPreset ? { monitorPreset: ov.monitorPreset } : {}),
@@ -2394,6 +2663,180 @@ export async function getEnrichmentStatus(db: pg.Pool, sessionId: string) {
   }
   const pct = total > 0 ? Math.round(((done + failed) / total) * 100) : 100;
   return { total, done, running, queued, failed, pct, breakdown };
+}
+
+/** Rich on-demand file & metadata inspector for the "Needs confirmation" cover-art popup. */
+export async function inspectScanItem(
+  db: pg.Pool,
+  sessionId: string,
+  itemId: string,
+  opts: { tagRunner?: TagRunner } = {},
+) {
+  const s = await getLibraryScan(db, sessionId);
+  const item = s?.items.find((it) => it && it.id === itemId);
+  if (!item) return undefined;
+
+  const files: { relPath: string; size: number }[] = [];
+  if (item.isLooseFile) {
+    const list = item.loosePaths?.length ? item.loosePaths : [item.path];
+    for (const p of list.slice(0, 40)) {
+      const st = await stat(p).catch(() => undefined);
+      if (st?.isFile()) files.push({ relPath: basename(p), size: st.size });
+    }
+  } else {
+    const dirs = item.flatAlbumDirs?.length ? item.flatAlbumDirs : [item.path];
+    const collectAll = async (cur: string, rootDir: string, depth: number) => {
+      if (depth > 3 || files.length >= 40) return;
+      const entries = (await readdir(cur, { withFileTypes: true }).catch(() => []))
+        .filter((e) => !isSystemJunkDir(e.name))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const e of entries) {
+        if (files.length >= 40) break;
+        const full = join(cur, e.name);
+        if (e.isDirectory()) await collectAll(full, rootDir, depth + 1);
+        else if (e.isFile()) {
+          const st = await stat(full).catch(() => undefined);
+          if (st) files.push({ relPath: relative(rootDir, full) || e.name, size: st.size });
+        }
+      }
+    };
+    for (const d of dirs) await collectAll(d, dirs.length > 1 ? dirname(d) : d, 0);
+  }
+
+  let mediaInfo: MediaInfo | null = null;
+  let containerTags: MediaTagInfo | null = null;
+  const primary = item.primaryFile ?? (item.isLooseFile ? item.path : undefined);
+  if (primary) {
+    mediaInfo = await probeFile(primary).catch(() => null);
+    containerTags = await readMediaTags(primary, item.kind, opts.tagRunner).catch(() => null);
+  }
+  const nfo = !item.isLooseFile ? await readFolderNfo(item.path, item.kind, primary ?? undefined) : { aliases: [] as Alias[] };
+
+  return {
+    id: item.id,
+    path: item.path,
+    name: item.name,
+    files,
+    mediaInfo,
+    containerTags,
+    nfo: {
+      title: nfo.title ?? item.nfoTitle ?? null,
+      year: nfo.year ?? item.nfoYear ?? null,
+      aliases: nfo.aliases,
+    },
+  };
+}
+
+/** Returns imported TV files that still have no mapped episode (`unit_ids = '{}'`), plus candidate episodes per show. */
+export async function getSessionUnmappedFiles(db: pg.Pool, sessionId: string) {
+  const s = await getLibraryScan(db, sessionId);
+  if (!s?.importResult?.workIds?.length || s.kind !== 'series') {
+    return { unmappedCount: 0, groups: [] as { workId: string; title: string; year: number | null; files: { id: string; path: string; name: string; size: number }[]; units: { id: string; season: number; episode: number; title: string }[] }[] };
+  }
+  const workIds = s.importResult.workIds;
+  const { rows: unmapped } = await db.query<{
+    id: string; work_id: string; path: string; size: string; work_title: string; work_year: number | null;
+  }>(
+    `select f.id, f.work_id, f.path, f.size, w.title as work_title, w.year as work_year
+     from file f join work w on w.id = f.work_id
+     where f.work_id = any ($1::uuid[]) and coalesce(array_length(f.unit_ids, 1), 0) = 0
+     order by w.title, f.path limit 200`,
+    [workIds],
+  );
+  if (!unmapped.length) return { unmappedCount: 0, groups: [] };
+
+  const affectedWorkIds = [...new Set(unmapped.map((r) => r.work_id))];
+  const { rows: unitRows } = await db.query<{
+    id: string; work_id: string; title: string; season: number | null; episode: number | null;
+  }>(
+    `select id, work_id, title,
+            coalesce((numbering->'aired'->>'season')::int, 0) as season,
+            coalesce((numbering->'aired'->>'episode')::int, 0) as episode
+     from unit
+     where work_id = any ($1::uuid[]) and kind = 'episode'
+     order by season, episode limit 4000`,
+    [affectedWorkIds],
+  );
+  const unitsByWork = new Map<string, { id: string; season: number; episode: number; title: string }[]>();
+  for (const u of unitRows) {
+    const list = unitsByWork.get(u.work_id) ?? [];
+    list.push({ id: u.id, season: u.season ?? 0, episode: u.episode ?? 0, title: u.title });
+    unitsByWork.set(u.work_id, list);
+  }
+
+  const groupMap = new Map<string, {
+    workId: string; title: string; year: number | null;
+    files: { id: string; path: string; name: string; size: number }[];
+    units: { id: string; season: number; episode: number; title: string }[];
+  }>();
+  for (const r of unmapped) {
+    const g = groupMap.get(r.work_id) ?? {
+      workId: r.work_id,
+      title: r.work_title,
+      year: r.work_year,
+      files: [],
+      units: unitsByWork.get(r.work_id) ?? [],
+    };
+    g.files.push({ id: r.id, path: r.path, name: basename(r.path), size: Number(r.size) });
+    groupMap.set(r.work_id, g);
+  }
+  return { unmappedCount: unmapped.length, groups: [...groupMap.values()] };
+}
+
+const csvCell = (v: unknown) => {
+  const s = v === null || v === undefined ? '' : String(v);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+/** Exports filtered session items as RFC-4180 CSV or JSON for offline audit / cleanup. */
+export async function exportSessionReport(
+  db: pg.Pool,
+  sessionId: string,
+  opts: { format: 'csv' | 'json'; filter?: 'all' | 'ready' | 'review' | 'unmatched' | 'duplicates' | 'existing'; q?: string },
+): Promise<{ contentType: string; filename: string; body: string } | undefined> {
+  const page = await getSessionPage(db, sessionId, { filter: opts.filter ?? 'all', q: opts.q, offset: 0, limit: 25000 });
+  if (!page) return undefined;
+  const rows = page.items.map((it) => ({
+    path: it.path,
+    relPath: it.relPath,
+    name: it.name,
+    kind: it.kind,
+    confidence: it.alreadyInLibrary ? 'in_library' : it.confidence,
+    selected: it.selected,
+    parsedTitle: it.parsedTitle,
+    parsedYear: it.parsedYear,
+    matchedProvider: it.match?.provider ?? '',
+    matchedId: it.match?.id ?? '',
+    matchedTitle: it.match?.title ?? '',
+    matchedYear: it.match?.year ?? '',
+    score: it.match?.score ?? '',
+    duplicate: Boolean(it.duplicateGroupKey || it.duplicateOfExistingWorkId),
+    recommendedBest: Boolean(it.recommendedBest),
+    files: it.fileCount,
+    bytes: it.totalBytes,
+    quality: it.quality ?? '',
+    signals: it.signals.join('; '),
+    reason: it.reason,
+  }));
+
+  const slug = `${page.kind}-${opts.filter ?? 'all'}-${sessionId.slice(0, 8)}`;
+  if (opts.format === 'json') {
+    return {
+      contentType: 'application/json; charset=utf-8',
+      filename: `muse-import-${slug}.json`,
+      body: JSON.stringify({ sessionId, path: page.path, kind: page.kind, exportedAt: new Date().toISOString(), stats: page.stats, items: rows }, null, 2),
+    };
+  }
+  const headers = ['path', 'relPath', 'name', 'kind', 'confidence', 'selected', 'parsedTitle', 'parsedYear', 'matchedProvider', 'matchedId', 'matchedTitle', 'matchedYear', 'score', 'duplicate', 'recommendedBest', 'files', 'bytes', 'quality', 'signals', 'reason'] as const;
+  const lines = [
+    headers.join(','),
+    ...rows.map((r) => headers.map((h) => csvCell(r[h])).join(',')),
+  ];
+  return {
+    contentType: 'text/csv; charset=utf-8',
+    filename: `muse-import-${slug}.csv`,
+    body: lines.join('\r\n') + '\r\n',
+  };
 }
 
 export async function cancelLibraryScan(db: pg.Pool, id: string): Promise<boolean> {
@@ -2473,6 +2916,7 @@ async function runScanSession(
     emit(true);
 
     const cache = createMatchCache();
+    const msIndex = await buildMediaServerIndex(db, session.kind);
     const concurrency = session.kind === 'music' ? 1 : 6;
     let nextIdx = 0;
 
@@ -2501,9 +2945,10 @@ async function runScanSession(
           };
           session.counts.alreadyInLibrary++;
         } else {
+          const mediaServerHint = lookupMediaServerHint(msIndex, item);
           outcome = session.kind === 'music'
-            ? await matchMusicItem(item, { fetch: opts.fetch, tagRunner: opts.tagRunner })
-            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, { cache, tvdb: opts.tvdb, tagRunner: opts.tagRunner, durationRunner: opts.durationRunner, primaryFile: item.primaryFile });
+            ? await matchMusicItem(item, { fetch: opts.fetch, tagRunner: opts.tagRunner, mediaServerHint })
+            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, { cache, tvdb: opts.tvdb, tagRunner: opts.tagRunner, durationRunner: opts.durationRunner, primaryFile: item.primaryFile, mediaServerHint });
           if (outcome.confidence === 'exact') session.counts.exact++;
           else if (outcome.confidence === 'high') session.counts.high++;
           else if (outcome.confidence === 'review') session.counts.review++;
@@ -2728,7 +3173,9 @@ export async function previewLibraryOrganize(
     if (it.duplicateMode === 'skip' || it.discRip) continue;
     const files = it.isLooseFile
       ? (it.loosePaths?.length ? it.loosePaths : [it.path])
-      : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
+      : it.flatAlbumDirs?.length
+        ? (await Promise.all(it.flatAlbumDirs.map((d) => collectMediaFiles(d, mediaRe, 3)))).flat().map((f) => f.path)
+        : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
 
     for (const f of files) {
       const target = await computeNamingTargetPath(rootPath, input.kind, it.match, f, naming, media.colonReplacement, media.multiEpisodeStyle);
@@ -2794,6 +3241,60 @@ async function moveFileWithSidecars(srcFile: string, dstFile: string, cleanupSto
     await removeEmptyFolders(srcDir, cleanupStopAt).catch(() => undefined);
   }
   return true;
+}
+
+/**
+ * Moves Plex/Jellyfin local extras folders (Featurettes, Trailers, Deleted Scenes, Subs, etc.)
+ * and root artwork/NFO files from `srcDir` into `dstDir` when Naming Studio relocates a title folder.
+ */
+async function moveLocalExtras(
+  srcDir: string,
+  dstDir: string,
+  cleanupStopAt: string,
+  undoMoves: { from: string; to: string }[],
+): Promise<number> {
+  if (srcDir === dstDir) return 0;
+  let movedExtras = 0;
+  const entries = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
+  const walkCopyDir = async (curSrc: string, curDst: string, depth: number) => {
+    if (depth > 3) return;
+    const kids = await readdir(curSrc, { withFileTypes: true }).catch(() => []);
+    for (const k of kids) {
+      if (isSystemJunkDir(k.name)) continue;
+      const from = join(curSrc, k.name);
+      const to = join(curDst, k.name);
+      if (k.isDirectory()) {
+        await walkCopyDir(from, to, depth + 1);
+      } else if (k.isFile()) {
+        if (await stat(to).catch(() => undefined)) continue;
+        await mkdir(dirname(to), { recursive: true });
+        await safeMoveFile(from, to).then(() => {
+          movedExtras++;
+          undoMoves.push({ from: to, to: from });
+        }).catch(() => undefined);
+      }
+    }
+    await removeEmptyFolders(curSrc, cleanupStopAt).catch(() => undefined);
+  };
+
+  for (const e of entries) {
+    if (isSystemJunkDir(e.name)) continue;
+    const from = join(srcDir, e.name);
+    const to = join(dstDir, e.name);
+    if (e.isDirectory() && LOCAL_EXTRA_DIR_RE.test(e.name)) {
+      await walkCopyDir(from, to, 0);
+    } else if (e.isFile() && ROOT_SIDECAR_RE.test(e.name)) {
+      if (!(await stat(to).catch(() => undefined))) {
+        await mkdir(dstDir, { recursive: true });
+        await safeMoveFile(from, to).then(() => {
+          movedExtras++;
+          undoMoves.push({ from: to, to: from });
+        }).catch(() => undefined);
+      }
+    }
+  }
+  await removeEmptyFolders(srcDir, cleanupStopAt).catch(() => undefined);
+  return movedExtras;
 }
 
 const normalizeImportTags = (lists: (string[] | undefined)[]): string[] =>
@@ -2866,20 +3367,29 @@ export async function applyLibraryImport(
 
       const rawFilePaths = it.isLooseFile
         ? (it.loosePaths?.length ? it.loosePaths : [it.path])
-        : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
+        : it.flatAlbumDirs?.length
+          ? (await Promise.all(it.flatAlbumDirs.map((d) => collectMediaFiles(d, mediaRe, 3)))).flat().map((f) => f.path)
+          : (await collectMediaFiles(it.path, mediaRe, input.kind === 'series' ? 4 : 3)).map((f) => f.path);
 
       if (input.organizeWithNaming && naming && media && !it.discRip) {
+        let movedAnyForItem = false;
+        let finalWorkDir = workPath;
         for (const src of rawFilePaths) {
           const target = await computeNamingTargetPath(rootPath, input.kind, it.match, src, naming, media.colonReplacement, media.multiEpisodeStyle);
           let finalPath = src;
           if (await moveFileWithSidecars(src, target.filePath, rootPath)) {
             finalPath = target.filePath;
             workPath = target.dir;
+            finalWorkDir = target.dir;
+            movedAnyForItem = true;
             moved++;
             undoMoves.push({ from: target.filePath, to: src });
           }
           const s = await stat(finalPath).catch(() => undefined);
           if (s?.isFile()) filesToRecord.push({ path: finalPath, size: s.size, mtime: s.mtime });
+        }
+        if (movedAnyForItem && !it.isLooseFile && !it.flatAlbumDirs?.length && finalWorkDir && it.path !== finalWorkDir) {
+          moved += await moveLocalExtras(it.path, finalWorkDir, rootPath, undoMoves);
         }
       } else if (it.isLooseFile) {
         for (const src of rawFilePaths) {
