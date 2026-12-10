@@ -2,33 +2,188 @@ import { execFile } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { AcoustId, MusicBrainz, type AcoustIdMatch, type Fetch } from '@muse/metadata';
+import { cachedJson } from '@muse/cache';
+import { AcoustId, ListenBrainz, MusicBrainz, type AcoustIdMatch, type Fetch, type MbRecordingRelease, type MbRelation } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { enqueue, logActivity } from './jobs.ts';
 import { upsertWork } from './library.ts';
 
-const COVER = (rg: string) => `https://coverartarchive.org/release-group/${rg}/front-500`;
+export const COVER = (rg: string) => `https://coverartarchive.org/release-group/${rg}/front-500`;
+export const CAA_RELEASE_COVER = (releaseMbid: string, caaId?: number | null) =>
+  caaId ? `https://coverartarchive.org/release/${releaseMbid}/${caaId}-500.jpg` : `https://coverartarchive.org/release/${releaseMbid}/front-500`;
 const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
 
-export const musicBrainz = (f?: Fetch) => new MusicBrainz({ userAgent: 'MUSE/0.1 ( https://github.com/muse-media )', fetch: f, minIntervalMs: f ? 0 : 1000 });
+const UA = 'MUSE/0.1 ( https://github.com/muse-media )';
+export const musicBrainz = (f?: Fetch) => new MusicBrainz({ userAgent: UA, fetch: f, minIntervalMs: f ? 0 : 1000 });
+export const listenBrainz = (f?: Fetch) => new ListenBrainz({ userAgent: UA, fetch: f });
 
-export type MonitorAlbums = 'all' | 'future' | 'none';
+const SPECIAL_GENRES: Record<string, string> = {
+  'r&b': 'R&B', edm: 'EDM', idm: 'IDM', ebm: 'EBM', dnb: 'DnB', 'k-pop': 'K-Pop', 'j-pop': 'J-Pop', 'j-rock': 'J-Rock',
+  'lo-fi': 'Lo-Fi', 'hi-nrg': 'Hi-NRG', 'uk garage': 'UK Garage', 'uk drill': 'UK Drill',
+};
+export function formatGenre(raw: string): string {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return '';
+  if (SPECIAL_GENRES[clean]) return SPECIAL_GENRES[clean]!;
+  return clean.replace(/(^|[\s-/&])([a-z])/g, (_, sep: string, ch: string) => sep + ch.toUpperCase());
+}
 
-/** Adds an artist from MusicBrainz with its studio albums and EPs as album works. */
-export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, monitor: MonitorAlbums = 'all', rootFolderId?: string | null) {
-  const artist = await mb.artist(mbid);
+export function cleanGenres(genres?: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const g of genres ?? []) {
+    const f = formatGenre(g);
+    if (!f || f.length > 40 || seen.has(f.toLowerCase())) continue;
+    seen.add(f.toLowerCase());
+    out.push(f);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+export function extractMusicLinks(relations: MbRelation[] | undefined, kind: 'artist' | 'release-group' | 'recording', mbid: string): { label: string; url: string }[] {
+  const out: { label: string; url: string }[] = [{ label: 'MusicBrainz', url: `https://musicbrainz.org/${kind}/${mbid}` }];
+  const seen = new Set<string>(['MusicBrainz']);
+  const add = (label: string, url: string) => {
+    if (seen.has(label) || !/^https?:\/\//i.test(url)) return;
+    seen.add(label);
+    out.push({ label, url });
+  };
+  for (const r of relations ?? []) {
+    const u = r.url;
+    if (r.type === 'official homepage') add('Official site', u);
+    else if (u.includes('en.wikipedia.org/wiki/')) add('Wikipedia', u);
+    else if (u.includes('bandcamp.com')) add('Bandcamp', u);
+    else if (u.includes('discogs.com')) add('Discogs', u);
+    else if (u.includes('open.spotify.com')) add('Spotify', u);
+    else if (u.includes('music.apple.com')) add('Apple Music', u);
+    else if (u.includes('allmusic.com')) add('AllMusic', u);
+    else if (u.includes('last.fm')) add('Last.fm', u);
+    else if (u.includes('soundcloud.com')) add('SoundCloud', u);
+  }
+  return out;
+}
+
+export type WikiInfo = { summary: string | null; image: string | null; url: string | null };
+
+/** Best-effort Wikipedia summary & portrait (CC BY-SA) from MusicBrainz URL relations, cached in api_cache. */
+export async function fetchWikiInfo(db: pg.Pool, relations: MbRelation[] | undefined, f?: Fetch): Promise<WikiInfo> {
+  if (!relations?.length) return { summary: null, image: null, url: null };
+  const fetcher = f ?? fetch;
+  const wikiRel = relations.find((r) => /https?:\/\/en\.wikipedia\.org\/wiki\/(.+)/i.test(r.url));
+  let pageTitle = wikiRel ? decodeURIComponent(wikiRel.url.replace(/^https?:\/\/en\.wikipedia\.org\/wiki\//i, '').split('#')[0]!) : null;
+  if (!pageTitle) {
+    const wdRel = relations.find((r) => /wikidata\.org\/wiki\/(Q\d+)/i.test(r.url));
+    const qid = wdRel ? /(Q\d+)/i.exec(wdRel.url)?.[1] : null;
+    if (qid) {
+      try {
+        const wd = await cachedJson<{ entities?: Record<string, { sitelinks?: { enwiki?: { title?: string } } }> }>(
+          db, `/wikidata/${qid}`, {}, async () => {
+            const res = await fetcher(`https://www.wikidata.org/wiki/Special:EntityData/${qid}.json`, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(4000) });
+            if (!res.ok) throw new Error(`Wikidata ${res.status}`);
+            return res.json() as Promise<{ entities?: Record<string, { sitelinks?: { enwiki?: { title?: string } } }> }>;
+          }, 'music',
+        );
+        pageTitle = wd.entities?.[qid]?.sitelinks?.enwiki?.title ?? null;
+      } catch { /* ignore */ }
+    }
+  }
+  if (!pageTitle) return { summary: null, image: null, url: null };
+  try {
+    const data = await cachedJson<{ extract?: string; thumbnail?: { source?: string }; content_urls?: { desktop?: { page?: string } } }>(
+      db, `/wiki/${pageTitle}`, {}, async () => {
+        const res = await fetcher(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle!)}`, {
+          headers: { 'user-agent': UA, accept: 'application/json' },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) throw new Error(`Wikipedia ${res.status}`);
+        return res.json() as Promise<{ extract?: string; thumbnail?: { source?: string }; content_urls?: { desktop?: { page?: string } } }>;
+      }, 'music',
+    );
+    const thumb = data.thumbnail?.source && data.thumbnail.source.startsWith('https://upload.wikimedia.org/') ? data.thumbnail.source : null;
+    return {
+      summary: data.extract?.trim() || null,
+      image: thumb,
+      url: data.content_urls?.desktop?.page ?? `https://en.wikipedia.org/wiki/${encodeURIComponent(pageTitle)}`,
+    };
+  } catch {
+    return { summary: null, image: null, url: null };
+  }
+}
+
+export type MonitorAlbums = 'all' | 'future' | 'latest' | 'missing' | 'none';
+
+/** Adds an artist from MusicBrainz with its studio albums and EPs as album works, plus bio, genres, and artwork. */
+export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, monitor: MonitorAlbums = 'all', rootFolderId?: string | null, f?: Fetch) {
+  const artist = await mb.artist(mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] });
   const { id: artistId } = await upsertWork(db, { kind: 'artist', title: artist.name, aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: artist.mbid }], rootFolderId: rootFolderId ?? null });
-  await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [artistId, { sortName: artist.sortName, disambiguation: artist.disambiguation, country: artist.country, monitorAlbums: monitor }]);
+  const genres = cleanGenres(artist.genres);
+  const links = extractMusicLinks(artist.relations, 'artist', artist.mbid);
+  const wiki = await fetchWikiInfo(db, artist.relations, f);
+  const year = artist.begin ? Number(artist.begin.slice(0, 4)) || null : null;
+  if (year) await db.query(`update work set year = coalesce(year, $2) where id = $1`, [artistId, year]);
+  await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [
+    artistId,
+    {
+      sortName: artist.sortName,
+      disambiguation: artist.disambiguation,
+      country: artist.country,
+      area: artist.area ?? null,
+      artistType: artist.type,
+      begin: artist.begin,
+      end: artist.end,
+      monitorAlbums: monitor,
+      ...(genres.length ? { genres } : {}),
+      ...(wiki.summary ? { overview: wiki.summary } : {}),
+      ...(wiki.image ? { poster_path: wiki.image } : {}),
+      ...(artist.rating?.value != null ? { rating: Number((artist.rating.value * 2).toFixed(1)) } : {}),
+      links,
+    },
+  ]);
   await syncAlbums(db, mb, artistId);
   await logActivity(db, { kind: 'added', workId: artistId, message: `Added ${artist.name} to the library` });
   return artistId;
 }
 
+/** Refreshes an existing library artist's MusicBrainz metadata, bio, genres, artwork, and discography. */
+export async function refreshArtist(db: pg.Pool, mb: MusicBrainz, artistId: string, f?: Fetch): Promise<number> {
+  const { rows: [a] } = await db.query<{ mbid: string }>(`select value as mbid from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = 'artist' and status = 'current'`, [artistId]);
+  if (!a) return 0;
+  const artist = await mb.artist(a.mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] });
+  const genres = cleanGenres(artist.genres);
+  const links = extractMusicLinks(artist.relations, 'artist', artist.mbid);
+  const wiki = await fetchWikiInfo(db, artist.relations, f);
+  const year = artist.begin ? Number(artist.begin.slice(0, 4)) || null : null;
+  await db.query(
+    `update work set title = $2, year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
+    [
+      artistId,
+      artist.name,
+      year,
+      {
+        sortName: artist.sortName,
+        disambiguation: artist.disambiguation,
+        country: artist.country,
+        area: artist.area ?? null,
+        artistType: artist.type,
+        begin: artist.begin,
+        end: artist.end,
+        ...(genres.length ? { genres } : {}),
+        ...(wiki.summary ? { overview: wiki.summary } : {}),
+        ...(wiki.image ? { poster_path: wiki.image } : {}),
+        ...(artist.rating?.value != null ? { rating: Number((artist.rating.value * 2).toFixed(1)) } : {}),
+        links,
+      },
+    ],
+  );
+  return syncAlbums(db, mb, artistId);
+}
+
 /** Adds a single album (release group) from MusicBrainz, monitors it, and queues its track list and download search. */
-export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootFolderId?: string | null) {
-  const rg = await mb.releaseGroup(mbid);
+export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootFolderId?: string | null, opts: { foldSingles?: boolean } = {}) {
+  const rg = await mb.releaseGroup(mbid, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] });
   let artistId: string | undefined;
   if (rg.artistMbid) {
     const { id } = await upsertWork(db, {
@@ -41,6 +196,8 @@ export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootF
     artistId = id;
   }
   const year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
+  const genres = cleanGenres(rg.genres);
+  const links = extractMusicLinks(rg.relations, 'release-group', rg.mbid);
   const { id } = await upsertWork(db, {
     kind: 'album',
     title: rg.title,
@@ -57,18 +214,115 @@ export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootF
       poster_path: COVER(rg.mbid),
       releaseDate: rg.firstReleaseDate,
       primaryType: rg.primaryType,
+      secondaryTypes: rg.secondaryTypes,
+      ...(genres.length ? { genres } : {}),
+      ...(rg.rating?.value != null ? { rating: Number((rg.rating.value * 2).toFixed(1)) } : {}),
+      links,
     },
   ]);
   await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
   await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
   await logActivity(db, { kind: 'added', workId: id, message: `Added ${rg.title}${rg.artistCredit ? ` by ${rg.artistCredit}` : ''} to the library` });
+  // If the user previously added individual songs from this album, fold their files into the full album cleanly.
+  if (opts.foldSingles !== false) {
+    const { foldStandaloneSongsIntoAlbum } = await import('./music-power.ts');
+    await foldStandaloneSongsIntoAlbum(db, id, rg.mbid).catch(() => undefined);
+  }
+  return id;
+}
+
+const SECONDARY_AVOID = new Set(['Compilation', 'Live', 'Remix', 'DJ-mix', 'Demo', 'Bootleg']);
+
+/** Picks the best studio album/single release for a recording so cover art and album metadata stay clean. */
+export function pickPrimaryRelease(releases?: MbRecordingRelease[], preferredRgMbid?: string | null): MbRecordingRelease | undefined {
+  if (!releases?.length) return undefined;
+  if (preferredRgMbid) {
+    const exact = releases.find((r) => r.releaseGroupMbid?.toLowerCase() === preferredRgMbid.toLowerCase());
+    if (exact) return exact;
+  }
+  const score = (r: MbRecordingRelease) => {
+    let s = 0;
+    if (r.status === 'Official' || !r.status) s += 40;
+    if (r.releaseGroupMbid) s += 20;
+    if (r.primaryType === 'Album') s += 30;
+    else if (r.primaryType === 'Single') s += 22;
+    else if (r.primaryType === 'EP') s += 18;
+    if (r.secondaryTypes.some((t) => SECONDARY_AVOID.has(t))) s -= 35;
+    return s;
+  };
+  return [...releases].sort((a, b) => score(b) - score(a) || (a.date ?? '9999').localeCompare(b.date ?? '9999'))[0];
+}
+
+export type AddTrackHint = {
+  title?: string;
+  artistName?: string | null;
+  artistMbid?: string | null;
+  albumTitle?: string | null;
+  albumMbid?: string | null;
+  year?: number | null;
+  lengthMs?: number | null;
+};
+
+/** Adds an individual song (MusicBrainz recording) as a standalone monitored track work and queues a download search. */
+export async function addTrack(db: pg.Pool, mb: MusicBrainz, mbid: string, rootFolderId?: string | null, hint: AddTrackHint = {}) {
+  const rec = await mb.recording(mbid, { inc: ['artist-credits', 'releases', 'release-groups', 'genres', 'tags', 'ratings', 'url-rels'] }).catch(() => undefined);
+  const title = rec?.title ?? hint.title?.trim();
+  if (!title) throw new Error('Song not found on MusicBrainz');
+  const primary = pickPrimaryRelease(rec?.releases, hint.albumMbid);
+  const artistName = rec?.artistCredit ?? hint.artistName ?? 'Unknown artist';
+  const artistMbid = rec?.artistMbid ?? hint.artistMbid ?? null;
+  const albumMbid = hint.albumMbid ?? primary?.releaseGroupMbid ?? null;
+  const albumTitle = hint.albumTitle ?? primary?.title ?? null;
+  const releaseDate = rec?.firstReleaseDate ?? primary?.date ?? null;
+  const year = hint.year ?? (releaseDate ? Number(releaseDate.slice(0, 4)) || null : null);
+  const lengthMs = rec?.lengthMs ?? hint.lengthMs ?? null;
+  const genres = cleanGenres(rec?.genres);
+  const links = extractMusicLinks(rec?.relations, 'recording', rec?.mbid ?? mbid);
+
+  // Link to an existing library artist if already present (without polluting the Artists library with unfollowed artists).
+  let parentWorkId: string | null = null;
+  if (artistMbid) {
+    const { rows: [a] } = await db.query<{ work_id: string }>(
+      `select e.work_id from external_id e join work w on w.id = e.work_id
+       where e.provider = 'musicbrainz' and e.namespace = 'artist' and lower(e.value) = lower($1) and w.status = 'active' limit 1`,
+      [artistMbid],
+    );
+    parentWorkId = a?.work_id ?? null;
+  }
+
+  const canonicalMbid = rec?.mbid ?? mbid;
+  const { id } = await upsertWork(db, {
+    kind: 'track',
+    title,
+    year,
+    aliases: [{ provider: 'musicbrainz', namespace: 'recording', value: canonicalMbid }],
+    rootFolderId: rootFolderId ?? null,
+    monitored: true,
+  });
+  await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [
+    id,
+    {
+      ...(parentWorkId ? { parentWorkId } : {}),
+      artistName,
+      ...(artistMbid ? { artistMbid } : {}),
+      ...(albumTitle ? { albumTitle } : {}),
+      ...(albumMbid ? { albumMbid, poster_path: COVER(albumMbid) } : {}),
+      ...(releaseDate ? { releaseDate } : {}),
+      ...(lengthMs ? { lengthMs } : {}),
+      ...(genres.length ? { genres } : {}),
+      ...(rec?.rating?.value != null ? { rating: Number((rec.rating.value * 2).toFixed(1)) } : {}),
+      links,
+    },
+  ]);
+  await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+  await logActivity(db, { kind: 'added', workId: id, message: `Added song ${title}${artistName ? ` by ${artistName}` : ''} to the library` });
   return id;
 }
 
 /** Creates or updates album works for an artist's discography (official albums and EPs; no live/compilation by default). */
 export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string): Promise<number> {
-  const { rows: [a] } = await db.query<{ title: string; mbid: string; monitor: MonitorAlbums | null }>(
-    `select w.title, e.value as mbid, w.metadata->>'monitorAlbums' as monitor from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' where w.id = $1`, [artistId],
+  const { rows: [a] } = await db.query<{ title: string; mbid: string; monitor: MonitorAlbums | null; genres: string[] }>(
+    `select w.title, e.value as mbid, w.metadata->>'monitorAlbums' as monitor, w.genres from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' where w.id = $1`, [artistId],
   );
   if (!a) return 0;
   // MusicBrainz answers a merged MBID with the surviving one: re-point (or merge) and sync that artist instead.
@@ -78,15 +332,29 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string)
     return into ? syncAlbums(db, mb, into) : 0;
   }
   const today = new Date().toISOString().slice(0, 10);
+  const allGroups = await mb.releaseGroups(a.mbid, { types: ['album', 'ep'] });
+  const studio = allGroups.filter((rg) => !rg.secondaryTypes.some((t) => ['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack'].includes(t)));
+  const latestDate = studio.map((rg) => rg.firstReleaseDate ?? '').filter(Boolean).sort().at(-1) ?? null;
   let n = 0;
-  const seen = new Set<string>();
-  for (const rg of await mb.releaseGroups(a.mbid, { types: ['album', 'ep'] })) {
-    seen.add(rg.mbid);
-    if (rg.secondaryTypes.some((t) => ['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack'].includes(t))) continue;
+  const seen = new Set<string>(allGroups.map((rg) => rg.mbid));
+  for (const rg of studio) {
     const year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
-    const monitored = a.monitor === 'none' ? false : a.monitor === 'future' ? !rg.firstReleaseDate || rg.firstReleaseDate > today : true;
+    const monitored = a.monitor === 'none' ? false
+      : a.monitor === 'future' ? !rg.firstReleaseDate || rg.firstReleaseDate > today
+      : a.monitor === 'latest' ? Boolean(latestDate && rg.firstReleaseDate === latestDate)
+      : true;
     const { id, created } = await upsertWork(db, { kind: 'album', title: rg.title, year, aliases: [{ provider: 'musicbrainz', namespace: 'release_group', value: rg.mbid }], monitored });
-    await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [id, { parentWorkId: artistId, artistName: a.title, poster_path: COVER(rg.mbid), releaseDate: rg.firstReleaseDate, primaryType: rg.primaryType }]);
+    await db.query(`update work set metadata = metadata || $2::jsonb where id = $1`, [
+      id,
+      {
+        parentWorkId: artistId,
+        artistName: a.title,
+        poster_path: COVER(rg.mbid),
+        releaseDate: rg.firstReleaseDate,
+        primaryType: rg.primaryType,
+        ...(a.genres?.length ? { genres: a.genres } : {}),
+      },
+    ]);
     if (created && monitored) await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
     n++;
   }
@@ -262,16 +530,64 @@ async function fingerprintFiles(db: pg.Pool, albumId: string, fingerprint: Finge
 
 export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   const mb = musicBrainz(f);
-  app.get<{ Querystring: { q: string; type?: 'artist' | 'album' } }>('/api/music/search', {
-    schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 1 }, type: { enum: ['artist', 'album'] } } } },
+  app.get<{ Querystring: { q: string; type?: 'artist' | 'album' | 'track' } }>('/api/music/search', {
+    schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 1 }, type: { enum: ['artist', 'album', 'track'] } } } },
   }, async (req) => {
+    if (req.query.type === 'track') {
+      const recs = await mb.searchRecordings(req.query.q, { limit: 15 });
+      const mbids = recs.map((r) => r.mbid.toLowerCase());
+      const [standalone, albumTracks] = mbids.length
+        ? await Promise.all([
+            db.query<{ value: string; id: string; has_file: boolean }>(
+              `select lower(e.value) as value, w.id, exists (select 1 from file f where f.work_id = w.id) as has_file
+               from external_id e join work w on w.id = e.work_id
+               where e.provider = 'musicbrainz' and e.namespace = 'recording' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1)`,
+              [mbids],
+            ),
+            db.query<{ rec_mbid: string; album_id: string; has_file: boolean }>(
+              `select lower(u.metadata->>'recordingMbid') as rec_mbid, u.work_id as album_id,
+                      exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as has_file
+               from unit u join work w on w.id = u.work_id
+               where u.kind = 'track' and w.added_at is not null and w.status = 'active' and lower(u.metadata->>'recordingMbid') = any ($1)`,
+              [mbids],
+            ),
+          ])
+        : [{ rows: [] }, { rows: [] }];
+      const standaloneMap = new Map(standalone.rows.map((r) => [r.value, r]));
+      const albumTrackMap = new Map(albumTracks.rows.map((r) => [r.rec_mbid, r]));
+      return recs.map((r) => {
+        const key = r.mbid.toLowerCase();
+        const rel = pickPrimaryRelease(r.releases);
+        const albumMbid = rel?.releaseGroupMbid ?? null;
+        const releaseDate = r.firstReleaseDate ?? rel?.date ?? null;
+        const own = standaloneMap.get(key);
+        const onAlbum = albumTrackMap.get(key);
+        const inLibrary = Boolean(own || onAlbum?.has_file);
+        return {
+          mbid: r.mbid,
+          name: r.title,
+          title: r.title,
+          artistName: r.artistCredit,
+          artistMbid: r.artistMbid ?? null,
+          albumTitle: rel?.title ?? null,
+          albumMbid,
+          year: releaseDate ? Number(releaseDate.slice(0, 4)) || null : null,
+          lengthMs: r.lengthMs,
+          disambiguation: r.disambiguation,
+          coverUrl: albumMbid ? COVER(albumMbid) : null,
+          inLibrary,
+          workId: own?.id ?? (onAlbum?.has_file ? onAlbum.album_id : null),
+          status: own?.has_file || onAlbum?.has_file ? 'available' : own ? 'wanted' : 'none',
+        };
+      });
+    }
     if (req.query.type === 'album') {
       const albums = await mb.searchReleaseGroups(req.query.q, { limit: 15 });
-      const owned = new Set((await db.query<{ value: string }>(
-        `select e.value from external_id e join work w on w.id = e.work_id
+      const owned = new Map((await db.query<{ value: string; id: string }>(
+        `select e.value, w.id from external_id e join work w on w.id = e.work_id
          where e.provider = 'musicbrainz' and e.namespace = 'release_group' and w.added_at is not null and e.value = any ($1)`,
         [albums.map((a) => a.mbid)],
-      )).rows.map((r) => r.value));
+      )).rows.map((r) => [r.value, r.id]));
       return albums.map((a) => ({
         mbid: a.mbid,
         name: a.title,
@@ -283,22 +599,26 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
         disambiguation: a.disambiguation,
         coverUrl: COVER(a.mbid),
         inLibrary: owned.has(a.mbid),
+        workId: owned.get(a.mbid) ?? null,
       }));
     }
     const artists = await mb.searchArtists(req.query.q, { limit: 10 });
-    const owned = new Set((await db.query<{ value: string }>(
-      `select e.value from external_id e join work w on w.id = e.work_id
+    const owned = new Map((await db.query<{ value: string; id: string }>(
+      `select e.value, w.id from external_id e join work w on w.id = e.work_id
        where e.provider = 'musicbrainz' and e.namespace = 'artist' and w.added_at is not null and e.value = any ($1)`,
       [artists.map((a) => a.mbid)],
-    )).rows.map((r) => r.value));
-    return artists.map((a) => ({ mbid: a.mbid, name: a.name, disambiguation: a.disambiguation, country: a.country, type: a.type, inLibrary: owned.has(a.mbid) }));
+    )).rows.map((r) => [r.value, r.id]));
+    return artists.map((a) => ({
+      mbid: a.mbid, name: a.name, disambiguation: a.disambiguation, country: a.country, type: a.type,
+      inLibrary: owned.has(a.mbid), workId: owned.get(a.mbid) ?? null,
+    }));
   });
 
   app.post<{ Body: { mbid: string; monitor?: MonitorAlbums } }>('/api/music/artists', {
-    schema: { body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' }, monitor: { enum: ['all', 'future', 'none'] } } } },
+    schema: { body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' }, monitor: { enum: ['all', 'future', 'latest', 'missing', 'none'] } } } },
   }, async (req, reply) => {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
-    const id = await addArtist(db, mb, req.body.mbid, req.body.monitor ?? 'all', root?.id);
+    const id = await addArtist(db, mb, req.body.mbid, req.body.monitor ?? 'all', root?.id, f);
     return reply.code(201).send({ id });
   });
 
@@ -307,6 +627,31 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   }, async (req, reply) => {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const id = await addAlbum(db, mb, req.body.mbid, root?.id);
+    return reply.code(201).send({ id });
+  });
+
+  app.post<{ Body: { mbid: string } & AddTrackHint }>('/api/music/tracks', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['mbid'],
+        additionalProperties: false,
+        properties: {
+          mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' },
+          title: { type: 'string', maxLength: 300 },
+          artistName: { type: ['string', 'null'], maxLength: 300 },
+          artistMbid: { type: ['string', 'null'], pattern: '^[0-9a-f-]{36}$' },
+          albumTitle: { type: ['string', 'null'], maxLength: 300 },
+          albumMbid: { type: ['string', 'null'], pattern: '^[0-9a-f-]{36}$' },
+          year: { type: ['integer', 'null'], minimum: 1800, maximum: 2100 },
+          lengthMs: { type: ['integer', 'null'], minimum: 0 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+    const { mbid, ...hint } = req.body;
+    const id = await addTrack(db, mb, mbid, root?.id, hint);
     return reply.code(201).send({ id });
   });
 
@@ -347,11 +692,11 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     return { artist, albums };
   });
 
-  /** Admin: change an artist's album monitoring strategy ('all', 'future', 'none') and optionally apply to existing albums. */
+  /** Admin: change an artist's album monitoring strategy and optionally apply to existing albums. */
   app.patch<{ Params: { id: string }; Body: { monitorAlbums: MonitorAlbums; applyToExisting?: boolean } }>('/api/music/artists/:id/monitor', {
     schema: {
       params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
-      body: { type: 'object', required: ['monitorAlbums'], additionalProperties: false, properties: { monitorAlbums: { enum: ['all', 'future', 'none'] }, applyToExisting: { type: 'boolean' } } },
+      body: { type: 'object', required: ['monitorAlbums'], additionalProperties: false, properties: { monitorAlbums: { enum: ['all', 'future', 'latest', 'missing', 'none'] }, applyToExisting: { type: 'boolean' } } },
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can update artist monitoring' });
@@ -364,10 +709,25 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
         ? await db.query(`update work set monitored = true where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
         : req.body.monitorAlbums === 'none'
           ? await db.query(`update work set monitored = false where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
-          : await db.query(`update work set monitored = (metadata->>'releaseDate' is null or metadata->>'releaseDate' > $2) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id, today]);
+          : req.body.monitorAlbums === 'missing'
+            ? await db.query(`update work set monitored = not exists (select 1 from file f where f.work_id = work.id) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
+            : req.body.monitorAlbums === 'latest'
+              ? await db.query(
+                  `with latest as (select id from work where kind = 'album' and metadata->>'parentWorkId' = $1 order by metadata->>'releaseDate' desc nulls last, year desc nulls last limit 1)
+                   update work set monitored = (id in (select id from latest)) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id])
+              : await db.query(`update work set monitored = (metadata->>'releaseDate' is null or metadata->>'releaseDate' > $2) where kind = 'album' and metadata->>'parentWorkId' = $1`, [req.params.id, today]);
       albumsUpdated = u.rowCount ?? 0;
     }
     return { ok: true, monitorAlbums: req.body.monitorAlbums, albumsUpdated };
+  });
+
+  /** Admin: refresh artist metadata (bio, genres, portrait) and discography from MusicBrainz. */
+  app.post<{ Params: { id: string } }>('/api/music/artists/:id/refresh', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh artists' });
+    const albums = await refreshArtist(db, mb, req.params.id, f);
+    return { ok: true, albums };
   });
 
   /** Admin: queue automatic release searches for every monitored album of an artist that is missing files. */

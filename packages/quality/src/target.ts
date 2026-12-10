@@ -67,7 +67,7 @@ export type Candidate = {
   title: string;
   sizeBytes?: number;
   indexer?: string;
-  protocol?: 'usenet' | 'torrent';
+  protocol?: 'usenet' | 'torrent' | 'soulseek';
   ageMinutes?: number;
   seeders?: number;
   flags?: IndexerFlag[];

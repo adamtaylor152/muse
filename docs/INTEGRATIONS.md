@@ -9,14 +9,18 @@ Clean room: every integration is written from public API docs and observed behav
 ## Metadata
 
 ### MUSE aggregator
-MUSE's shared cloud cache. Every install asks it before TMDB, TVDB, OMDb and the image hosts, so each title, score and picture is fetched from the provider once for everyone. With it, an install needs no TMDB key of its own. The aggregator and change-feed services live in a separate private repository; this is what MUSE needs to know as their client.
+MUSE's shared cloud cache. Every install asks it before TMDB, TVDB, OMDb, music providers (MusicBrainz, ListenBrainz, LRCLIB, Wikipedia/Wikidata, iTunes previews) and the image hosts, so each title, artist, album, chart, score and picture is fetched from the provider once for everyone. With it, an install needs no TMDB key of its own. The aggregator and change-feed services live in a separate private repository; this is what MUSE needs to know as their client.
 
 - Default `https://api.ajtaylor.net`. `MUSE_AGGREGATOR_URL=off` talks to the providers directly. `MUSE_AGGREGATOR_TOKEN` is a fixed token to send instead of registering.
 - **Install tokens.** On its first call each install does `POST /v1/register` and keeps the token it gets in the `aggregator.token` setting, then sends it as `Authorization: Bearer`. A refused token (401) is dropped and the install registers again. While it has none it asks anonymously.
 - **Limits.** Over a limit the answer is `429` with `Retry-After`, and MUSE goes to the provider itself for a minute. A revoked install gets `403` and MUSE stays off the aggregator for an hour.
 - **Popularity.** Title reads by registered installs are counted once per install per day, stored only as a hash keyed by the day. MUSE shows the result on Discover as "Popular on MUSE this week" (`/api/popular`).
 - Endpoints MUSE uses: `POST /v1/register`, `GET /v1/popular`, `GET /v1/lists`, `GET /v1/lists/search?q=`, `GET /v1/lists/resolve?url=`, `GET /v1/lists/:id` (sends an `ETag`), `GET /v1/trakt/client`, `POST /v1/trakt/device/code`, `POST /v1/trakt/device/token`, `POST /v1/trakt/token`, `POST /v1/trakt/revoke`, `GET /v1/tmdb/*`, `GET /v1/title/:kind/:id`, `GET /v1/img?u=`, plus the change feed under `/v1`.
-- Client: `aggregator()` in `packages/cache/src/index.ts`, 8 s timeout. When it's away, MUSE falls back to the provider.
+- **Music endpoints (`/v1/music/*`):**
+  - Assembled feeds (preferred when available): `GET /v1/music/discover`, `GET /v1/music/lists`, `GET /v1/music/lists/:id`.
+  - Cached public provider proxies (via `agg.musicFetch(direct)`): `GET /v1/music/mb/*` (MusicBrainz `/ws/2/*`), `GET /v1/music/lb/*` (public ListenBrainz `/1/*`), `GET /v1/music/lb-labs/*` (ListenBrainz Labs), `GET /v1/music/lrclib/*` (LRCLIB `/api/*`), `GET /v1/music/wiki/*` (Wikipedia REST `/api/rest_v1/*`), `GET /v1/music/wikidata/*` (Wikidata `EntityData/*`), `GET /v1/music/preview?...` (iTunes 30s preview search). Private/authenticated requests (such as ListenBrainz scrobble `POST` or requests carrying a user `Authorization` header) stay direct.
+  - Rollout-safe fallback: if `/v1/music/*` returns an unimplemented route 404 or 501, MUSE backs off for 5 minutes without tripping the main aggregator circuit breaker and falls back to paced direct provider requests (`PROVIDER_RATES`) + local Postgres `api_cache`.
+- Client: `aggregator()` in `packages/cache/src/index.ts`, 8 s timeout for JSON, 15 s timeout for `/v1/img` (image timeouts do not trip the main circuit breaker). When it's away, MUSE falls back to the paced provider.
 - **Lists** come only from the aggregator: its own charts and copies of public Trakt and TMDB lists. Without it, Home falls back to TMDB's trending and upcoming shelves and the Lists page is empty. Trakt is credited on the Credits page.
 - **Trakt for each person.** Sign-in is Trakt's device code flow, brokered by the aggregator, which holds MUSE's Trakt app (and its secret, if it has one; Trakt apps made since October 2026 have none). Tokens last 7 days. MUSE calls `api.trakt.tv` itself with the app's client ID (from `/v1/trakt/client`) and the user's token. Tokens are sealed in `identity` (provider `trakt`), refreshed through the aggregator when under an hour is left, and a refused refresh asks the user to connect again. The watchlist syncs both ways with each sync (Plex first, then Trakt); a title leaves MUSE when both Plex and Trakt have dropped it. Watch history goes to Trakt only for people who turn it on: the `trakt-history` job (every 15 minutes) posts finished plays to `/sync/history` in batches of 500 and remembers each one sent (`trakt_history_sent`). Client: `apps/server/src/trakt.ts`.
 - **List subscriptions** run as the `sync-lists` job every 3 hours (`apps/server/src/lists.ts`).
@@ -38,7 +42,9 @@ Calls are paced per host (`PROVIDER_RATES` in `packages/cache/src/index.ts`, req
 | OMDb | IMDb, Rotten Tomatoes and Metacritic scores | `OMDB_API_KEY` or settings | 2/s | |
 | TVmaze | Schedules | none | 2/s (~20 per 10 s) | CC BY-SA: credit TVmaze where shown. |
 | Wikidata | ID links between IMDb, TMDB, TVDB, MusicBrainz, AniDB | none | 1/s | CC0. Needs a descriptive User-Agent. |
-| MusicBrainz | Artists, albums, editions, tracks | none | 1/s, serialised | CC0. Needs a meaningful User-Agent. The feed uses a mirror. |
+| MusicBrainz | Artists, albums, editions, tracks, genres, ratings, series & collections | none | 1/s, serialised | CC0. Needs a meaningful User-Agent. The feed uses a mirror. |
+| ListenBrainz | Sitewide music charts, fresh releases, similar artists (Labs), personal playlists & Weekly Exploration/Jams | none (optional user token for private playlists) | 2/s | MetaBrainz open data. Public endpoints require no key; user lists use the user's ListenBrainz username. |
+| Wikipedia | Artist/album summaries and Wikimedia portraits (`upload.wikimedia.org`) | none | 5/s API, 10/s images | CC BY-SA 4.0: credit Wikipedia where shown. |
 | Cover Art Archive | Album art | none | 5/s | |
 | AcoustID | Match audio files by fingerprint | `ACOUSTID_KEY`, and `fpcalc` on PATH or at `FPCALC` | 3/s | Without both, music matches by track numbers only. |
 | anime-offline-database | Anime ID mapping | none | file | ODbL: attribute and share alike. |

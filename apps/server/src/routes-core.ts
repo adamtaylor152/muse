@@ -98,13 +98,14 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     const entry = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
     if (!entry) throw notFound('Title');
     const id = req.params.id;
-    const [files, units, activity, requests, issues, origLang] = await Promise.all([
+    const [files, units, activity, requests, issues, origLang, workMeta] = await Promise.all([
       db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
       db.query(
         `select u.id, u.parent_id as "parentId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
                 u.metadata->>'poster' as poster, u.metadata->>'still' as still, u.metadata->>'overview' as overview, (u.metadata->>'runtime')::int as runtime,
+                (u.metadata->>'lengthMs')::int as "lengthMs", u.metadata->>'recordingMbid' as "recordingMbid",
                 exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile"
-         from unit u where u.work_id = $1 order by (u.numbering->'aired'->>'season')::int nulls first, (u.numbering->'aired'->>'episode')::int nulls first`,
+         from unit u where u.work_id = $1 order by (u.numbering->'aired'->>'season')::int nulls first, (u.numbering->'aired'->>'episode')::int nulls first, (u.numbering->>'disc')::int nulls first, coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) nulls first`,
         [id],
       ),
       db.query(`select id, at, kind, message, data from activity where work_id = $1 order by at desc limit 50`, [id]),
@@ -116,15 +117,53 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
          where e.work_id = $1 and e.provider = 'tmdb' and e.status = 'current' limit 1`,
         [id],
       ),
+      db.query<{ metadata: Record<string, unknown>; genres: string[]; artistMbid: string | null }>(
+        `select w.metadata, w.genres,
+                (select e.value from external_id e where e.work_id::text = w.metadata->>'parentWorkId' and e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' limit 1) as "artistMbid"
+         from work w where w.id = $1`,
+        [id],
+      ),
     ]);
     const seasons = units.rows.filter((u) => u.kind === 'season').map((s) => ({
       ...s,
       number: s.numbering?.aired?.season,
       episodes: units.rows.filter((e) => e.parentId === s.id).map((e) => ({ ...e, number: e.numbering?.aired?.episode })),
     }));
+    const tracks = units.rows
+      .filter((u) => u.kind === 'track')
+      .map((t) => ({
+        id: t.id,
+        title: t.title,
+        disc: Number(t.numbering?.disc ?? 1),
+        track: Number(t.numbering?.track ?? 0),
+        lengthMs: t.lengthMs ?? null,
+        recordingMbid: t.recordingMbid ?? null,
+        monitored: t.monitored,
+        status: t.status,
+        hasFile: t.hasFile,
+      }))
+      .sort((a, b) => a.disc - b.disc || a.track - b.track);
+    const wm = workMeta.rows[0];
+    const music = entry.type === 'music' && wm ? {
+      mbid: entry.mbid,
+      artistMbid: entry.kind === 'artist' ? entry.mbid : (wm.artistMbid ?? (wm.metadata?.artistMbid as string | undefined) ?? null),
+      parentWorkId: entry.parentWorkId,
+      artistName: entry.artistName,
+      albumTitle: (wm.metadata?.albumTitle as string | undefined) ?? null,
+      albumMbid: (wm.metadata?.albumMbid as string | undefined) ?? null,
+      lengthMs: (wm.metadata?.lengthMs as number | undefined) ?? null,
+      genres: wm.genres ?? [],
+      edition: (wm.metadata?.edition as Record<string, unknown> | undefined) ?? null,
+      releaseDate: (wm.metadata?.releaseDate as string | undefined) ?? null,
+      primaryType: (wm.metadata?.primaryType as string | undefined) ?? null,
+      country: (wm.metadata?.country as string | undefined) ?? null,
+      begin: (wm.metadata?.begin as string | undefined) ?? null,
+      end: (wm.metadata?.end as string | undefined) ?? null,
+      links: (wm.metadata?.links as { label: string; url: string }[] | undefined) ?? [],
+    } : null;
     let upgradeStatus: { wanted: boolean; summary: string } | null = null;
     const mainFile = files.rows.find((f) => !f.facts?.version) ?? files.rows[0];
-    if (mainFile && (entry.kind === 'movie' || entry.kind === 'album')) {
+    if (mainFile && (entry.kind === 'movie' || entry.kind === 'album' || entry.kind === 'track')) {
       const target = await targetFor(db, id).catch(() => undefined);
       if (target) {
         const title = mainFile.releaseTitle ?? basename(mainFile.path);
@@ -147,7 +186,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
         upgradeStatus = { wanted, summary: whatWouldBeatThis(current, target, ctx) };
       }
     }
-    return { entry, files: files.rows, seasons, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
+    return { entry, files: files.rows, seasons, tracks, music, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
   });
 
   app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[]; tags?: string[] } }>('/api/works/:id', {
@@ -404,10 +443,33 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     return reply.code(204).send();
   });
 
-  /** Identify a title by hand with a TMDB ID (search results in the UI supply it). */
-  app.post<{ Params: { id: string }; Body: { type: 'movie' | 'tv'; tmdbId: number } }>('/api/works/:id/match', {
-    schema: { params: uuidParam, body: { type: 'object', required: ['type', 'tmdbId'], additionalProperties: false, properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer' } } } },
+  /** Identify a title by hand with a TMDB ID or MusicBrainz ID (search results in the UI supply it). */
+  app.post<{ Params: { id: string }; Body: { type: 'movie' | 'tv' | 'artist' | 'album'; tmdbId?: number; mbid?: string } }>('/api/works/:id/match', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['type'],
+        additionalProperties: false,
+        properties: {
+          type: { enum: ['movie', 'tv', 'artist', 'album'] },
+          tmdbId: { type: 'integer' },
+          mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' },
+        },
+      },
+    },
   }, async (req, reply) => {
+    if (req.body.type === 'artist' || req.body.type === 'album') {
+      if (!req.body.mbid) return reply.code(400).send({ error: 'Pick a MusicBrainz match first' });
+      const ns = req.body.type === 'artist' ? 'artist' : 'release_group';
+      const { rows: [owner] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'musicbrainz' and namespace = $1 and value = $2`, [ns, req.body.mbid]);
+      if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another item in your library already has that MusicBrainz match. Merge the two under Library health.' });
+      await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', $1, $2, $3) on conflict do nothing`, [ns, req.body.mbid, req.params.id]);
+      if (req.body.type === 'artist') await enqueue(db, 'sync-artists', {}, { dedupeKey: 'sync-artists' });
+      else await enqueue(db, 'sync-album-tracks', { workId: req.params.id }, { dedupeKey: `sync-album-tracks:${req.params.id}` });
+      return reply.code(202).send({ queued: true });
+    }
+    if (!req.body.tmdbId) return reply.code(400).send({ error: 'Pick a TMDB match first' });
     const { rows: [owner] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2`, [req.body.type, String(req.body.tmdbId)]);
     if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another title in your library already has that match. Merge the two under Library health.' });
     await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3) on conflict do nothing`, [req.body.type, String(req.body.tmdbId), req.params.id]);

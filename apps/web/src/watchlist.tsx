@@ -1,11 +1,12 @@
 // Your watchlist: one shared copy, so the button on a title, the Home shelf and the page agree.
 import { Link } from '@tanstack/react-router';
-import { useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { api, useApi } from './api.ts';
 import { useMe } from './auth.tsx';
 import { tmdbImg, type Item } from './data.ts';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { MusicCardTile, useMusicWatchlist } from './music.tsx';
 import { Icon, PosterCard, Shelf } from './ui.tsx';
 
 export type WatchItem = { type: 'movie' | 'tv'; tmdbId: number; title: string; year: number | null; addedAt: string; source: 'muse' | 'plex' | 'seerr'; onPlex: boolean; posterPath: string | null; backdropPath: string | null; overview: string | null };
@@ -67,13 +68,27 @@ export function WatchlistShelf() {
 
 export function WatchlistPage() {
   const list = useWatchlist();
+  const musicList = useMusicWatchlist();
+  const [tab, setTab] = useState<'all' | 'video' | 'music'>('all');
   const { data: sync } = useApi<{ plex: boolean; enabled: boolean }>('/me/watchlist');
   const trakt = useApi<{ connected: boolean }>(useMe() ? '/me/trakt' : null).data?.connected;
+  const videoCount = list?.length ?? 0;
+  const musicCount = musicList?.length ?? 0;
+  const showVideo = tab === 'all' || tab === 'video';
+  const showMusic = tab === 'all' || tab === 'music';
+  const empty = (tab === 'video' && videoCount === 0) || (tab === 'music' && musicCount === 0) || (tab === 'all' && videoCount === 0 && musicCount === 0);
   return (
     <div className="page">
-      <div className="page-title-block">
-        <span className="page-kicker">Library · Saved</span>
-        <h1 className="page-title">Watchlist</h1>
+      <div className="page-head">
+        <div className="page-title-block">
+          <span className="page-kicker">Library · Saved</span>
+          <h1 className="page-title">Watchlist</h1>
+        </div>
+        <div className="chips" role="tablist" aria-label="Saved media">
+          <button role="tab" aria-selected={tab === 'all'} aria-pressed={tab === 'all'} onClick={() => setTab('all')}>All ({videoCount + musicCount})</button>
+          <button role="tab" aria-selected={tab === 'video'} aria-pressed={tab === 'video'} onClick={() => setTab('video')}>Movies &amp; TV ({videoCount})</button>
+          <button role="tab" aria-selected={tab === 'music'} aria-pressed={tab === 'music'} onClick={() => setTab('music')}>Music ({musicCount})</button>
+        </div>
       </div>
       <p className="muted">
         {sync?.plex || trakt ? `Kept in step with your ${[sync?.plex && 'Plex', trakt && 'Trakt'].filter(Boolean).join(' and ')} watchlist. ` : ''}
@@ -81,13 +96,28 @@ export function WatchlistPage() {
           : <>To have what you add asked for, turn it on in <Link to="/settings">Settings</Link>.</>}
       </p>
       {!list ? <p className="empty">Loading…</p>
-        : list.length === 0 ? (
+        : empty ? (
           <div className="empty-card">
             <LogoMark size={28} />
-            <p className="empty">Nothing here yet. Open a film or show and choose Watchlist.</p>
+            <p className="empty">{tab === 'music' ? 'No saved music yet. Open an artist, album, or song and choose Save.' : 'Nothing here yet. Open a film, show, artist, album, or song and save it to your list.'}</p>
           </div>
         )
-        : <div className="grid">{list.map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>}
+        : (
+          <div style={{ display: 'grid', gap: '2rem' }}>
+            {showVideo && videoCount > 0 && (
+              <section aria-label="Movies and TV watchlist">
+                {tab === 'all' && musicCount > 0 && <h2 style={{ marginBottom: '0.75rem' }}>Movies &amp; TV</h2>}
+                <div className="grid">{list.map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>
+              </section>
+            )}
+            {showMusic && musicCount > 0 && (
+              <section aria-label="Saved music">
+                {tab === 'all' && videoCount > 0 && <h2 style={{ marginBottom: '0.75rem' }}>Saved music</h2>}
+                <div className="grid grid-square">{(musicList ?? []).map((m) => <MusicCardTile key={`${m.kind}-${m.mbid}`} item={m} />)}</div>
+              </section>
+            )}
+          </div>
+        )}
     </div>
   );
 }

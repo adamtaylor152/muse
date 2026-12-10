@@ -2,6 +2,7 @@
 import { useState, type FormEvent } from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { toast } from './library.ts';
+import { KindTag, Panel, StatusPill } from './settings.tsx';
 
 type DiskRow = { id: string; path: string; kind: string; works: number; exists: boolean; totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number; lowSpace: boolean };
 type IndexerHealth = { id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null; failing: boolean };
@@ -116,126 +117,150 @@ export function SystemHealthPanel() {
   };
 
   return (
-    <div className="stack">
-      <section className="panel" id="storage-and-system-health">
-        <div className="toolbar" style={{ marginBottom: '0.6rem' }}>
-          <div>
-            <h2>Storage and system health</h2>
-            <p className="muted">Live disk space for every library folder, runtime diagnostics, and indexer health in one place.</p>
-          </div>
-          <button className="pill pill-glass pill-sm" onClick={() => { reloadStatus(); reloadHardlinks(); reloadBin(); }}>Refresh</button>
-        </div>
-
+    <>
+      <Panel
+        title="Storage and system health"
+        lede="Live disk space for every library folder, runtime diagnostics, and indexer health in one place."
+        actions={
+          <button className="pill pill-glass" onClick={() => { reloadStatus(); reloadHardlinks(); reloadBin(); }}>Refresh</button>
+        }
+      >
         {!status ? <p className="muted">Checking system…</p> : (
           <>
-            <dl className="spec-strip" style={{ marginBottom: '1rem' }}>
-              <div><dt>Runtime</dt><dd>Node {status.runtime.nodeVersion} · {uptimeLabel(status.runtime.uptimeSeconds)}</dd></div>
-              <div><dt>Memory</dt><dd>{bytes(status.runtime.memoryRssBytes)}</dd></div>
-              <div>
+            <dl className="kpi-grid">
+              <div className="kpi-card">
+                <dt>Runtime</dt>
+                <dd>Node {status.runtime.nodeVersion} · {uptimeLabel(status.runtime.uptimeSeconds)}</dd>
+              </div>
+              <div className="kpi-card">
+                <dt>Memory</dt>
+                <dd>{bytes(status.runtime.memoryRssBytes)}</dd>
+              </div>
+              <div className="kpi-card">
                 <dt>MediaInfo (ffprobe)</dt>
                 <dd className={status.runtime.ffprobeAvailable ? 's-available' : 's-wanted'}>
-                  {status.runtime.ffprobeAvailable ? 'Active' : 'Not installed (filename fallback)'}
+                  {status.runtime.ffprobeAvailable ? 'Active' : 'Not installed'}
                 </dd>
               </div>
-              <div>
+              <div className="kpi-card">
                 <dt>Background worker</dt>
                 <dd className={status.runtime.workerEnabled ? 's-available' : 'muted'}>
                   {status.runtime.workerEnabled ? 'Running' : 'Off'}
                 </dd>
               </div>
-              <div>
+              <div className="kpi-card">
                 <dt>Indexers</dt>
                 <dd className={status.indexers.some((i) => i.failing) ? 's-problem' : 's-available'}>
-                  {status.indexers.filter((i) => i.enabled && !i.failing).length} healthy / {status.indexers.length} total
+                  {status.indexers.filter((i) => i.enabled && !i.failing).length} / {status.indexers.length} healthy
                 </dd>
               </div>
-              <div>
-                <dt>Clients</dt>
+              <div className="kpi-card">
+                <dt>Download clients</dt>
                 <dd>{status.clients.filter((c) => c.enabled).length} enabled</dd>
               </div>
             </dl>
 
             {status.disks.length === 0 ? (
-              <p className="muted">No root folders added yet. Add a Movies, TV, or Music folder under Settings → Folders.</p>
+              <div className="settings-empty">
+                <p>No root folders added yet. Add a Movies, TV, or Music folder under <a href="#/settings?s=folders" className="link-btn">Settings → Folders</a>.</p>
+              </div>
             ) : (
-              <ul className="rows">
-                {status.disks.map((d) => (
-                  <li key={d.id} className="row">
-                    <div className="row-main">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '0.75rem' }}>
-                        <span className="row-title"><code>{d.path}</code></span>
-                        <small className={d.lowSpace || !d.exists ? 's-problem' : 's-available'}>
-                          {!d.exists ? 'Folder unreachable' : `${bytes(d.freeBytes)} free of ${bytes(d.totalBytes)} (${d.usedPct}% used)`}
-                        </small>
+              <div className="panel-sub">
+                <h3 className="sub-label">Library storage</h3>
+                <ul className="rows">
+                  {status.disks.map((d) => (
+                    <li key={d.id} className="row">
+                      <div className="row-main">
+                        <div className="disk-head">
+                          <span className="row-title">
+                            <KindTag kind={d.kind} />
+                            <code>{d.path}</code>
+                          </span>
+                          <small className={d.lowSpace || !d.exists ? 's-problem' : 's-available'}>
+                            {!d.exists ? 'Folder unreachable' : `${bytes(d.freeBytes)} free of ${bytes(d.totalBytes)} (${d.usedPct}% used)`}
+                          </small>
+                        </div>
+                        <div className={d.lowSpace || !d.exists ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${d.path} disk usage`} aria-valuenow={d.usedPct} aria-valuemin={0} aria-valuemax={100}>
+                          <span style={{ width: `${d.usedPct}%` }} />
+                        </div>
+                        <small className="muted">{d.works.toLocaleString()} {d.works === 1 ? 'title' : 'titles'}</small>
                       </div>
-                      <div className={d.lowSpace || !d.exists ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${d.path} disk usage`} aria-valuenow={d.usedPct} aria-valuemin={0} aria-valuemax={100}>
-                        <span style={{ width: `${d.usedPct}%` }} />
-                      </div>
-                      <small className="muted">{d.kind === 'movie' ? 'Movies' : d.kind === 'series' ? 'TV shows' : 'Music'} · {d.works.toLocaleString()} {d.works === 1 ? 'title' : 'titles'}</small>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </>
         )}
-      </section>
+      </Panel>
 
-      <section className="panel" id="hardlink-and-atomic-move-check">
-        <h2>Hardlink and atomic-move check</h2>
-        <p className="muted">Hardlinks let Muse 360 import finished torrents instantly without duplicating disk space while you seed. Both folders must live on the same filesystem.</p>
+      <Panel
+        title="Hardlink and atomic-move check"
+        lede="Hardlinks let Muse 360 import finished torrents instantly without duplicating disk space while you seed. Both folders must live on the same filesystem."
+      >
         {!hardlinks ? <p className="muted">Inspecting filesystems…</p> : (
           <>
             {hardlinks.checks.length > 0 ? (
-              <ul className="rows" style={{ marginBottom: '0.85rem' }}>
+              <ul className="rows">
                 {hardlinks.checks.map((c) => (
                   <li key={`${c.mappingId}-${c.rootId}`} className="row">
                     <div className="row-main">
-                      <span className="row-title"><code>{c.localPath}</code> → <code>{c.rootPath}</code></span>
-                      <small className={c.status === 'hardlink-ready' ? 's-available' : c.status === 'copy-warning' ? 's-wanted' : 's-problem'}>
-                        {c.status === 'hardlink-ready' ? 'Instant hardlinks ready' : c.status === 'copy-warning' ? 'Cross-filesystem copy warning' : 'Folder unreachable'} — {c.message}
-                      </small>
+                      <span className="row-title">
+                        <code>{c.localPath}</code> <span className="muted">→</span> <code>{c.rootPath}</code>
+                        <StatusPill tone={c.status === 'hardlink-ready' ? 'ok' : c.status === 'copy-warning' ? 'warn' : 'bad'}>
+                          {c.status === 'hardlink-ready' ? 'Hardlink ready' : c.status === 'copy-warning' ? 'Copy warning' : 'Unreachable'}
+                        </StatusPill>
+                      </span>
+                      <small className="muted">{c.message}</small>
                     </div>
                   </li>
                 ))}
               </ul>
             ) : (
-              <p className="muted" style={{ marginBottom: '0.75rem' }}>
-                {hardlinks.allRootsSameFilesystem
-                  ? 'All configured library folders share one filesystem. Test your download folder below to verify hardlinks.'
-                  : 'Your library folders span multiple filesystems. Test any download path below to verify hardlinks.'}
-              </p>
+              <div className="settings-empty">
+                <p>
+                  {hardlinks.allRootsSameFilesystem
+                    ? 'All configured library folders share one filesystem. Test your download folder below to verify hardlinks.'
+                    : 'Your library folders span multiple filesystems. Test any download path below to verify hardlinks.'}
+                </p>
+              </div>
             )}
 
-            <form className="inline-form" onSubmit={(e) => void checkCustomPaths(e)}>
-              <label className="field grow">Download folder path<input placeholder="/data/downloads" value={srcPath} onChange={(e) => setSrcPath(e.target.value)} /></label>
-              <label className="field grow">Library root folder<input placeholder={hardlinks.roots[0]?.path ?? '/data/media/movies'} value={dstPath} onChange={(e) => setDstPath(e.target.value)} /></label>
-              <button type="submit" className="pill pill-glass">Test hardlink</button>
+            <form className="panel-sub" onSubmit={(e) => void checkCustomPaths(e)}>
+              <h3 className="sub-label">Test two paths</h3>
+              <div className="inline-form">
+                <label className="stacked-field grow">Download folder path
+                  <input className="input-mono" placeholder="/data/downloads" value={srcPath} onChange={(e) => setSrcPath(e.target.value)} />
+                </label>
+                <label className="stacked-field grow">Library root folder
+                  <input className="input-mono" placeholder={hardlinks.roots[0]?.path ?? '/data/media/movies'} value={dstPath} onChange={(e) => setDstPath(e.target.value)} />
+                </label>
+                <button type="submit" className="pill pill-white" disabled={!srcPath.trim() || !dstPath.trim()}>Test hardlink</button>
+              </div>
+              {customCheck && (
+                <div className={`callout${customCheck.status === 'hardlink-ready' ? ' callout-ok' : customCheck.status === 'copy-warning' ? ' callout-warn' : ' callout-bad'}`}>
+                  <span className={customCheck.status === 'hardlink-ready' ? 's-available' : customCheck.status === 'copy-warning' ? 's-wanted' : 's-problem'}>
+                    {customCheck.message}
+                  </span>
+                </div>
+              )}
             </form>
-            {customCheck && (
-              <p className={customCheck.status === 'hardlink-ready' ? 's-available' : customCheck.status === 'copy-warning' ? 's-wanted' : 's-problem'} style={{ marginTop: '0.5rem' }}>
-                {customCheck.message}
-              </p>
-            )}
           </>
         )}
-      </section>
+      </Panel>
 
-      <section className="panel" id="recycle-bin">
-        <div className="toolbar" style={{ marginBottom: '0.6rem' }}>
-          <div>
-            <h2>Recycle bin{bin ? ` (${bin.count})` : ''}</h2>
-            <p className="muted">
-              Replaced upgrades and removed copies are kept here safely{bin?.retentionDays ? ` for ${bin.retentionDays} days` : ' until you empty the bin'}.
-              {bin && bin.totalBytes > 0 ? ` Using ${bytes(bin.totalBytes)}.` : ''}
-            </p>
-          </div>
-          {bin && bin.count > 0 && (
-            <button className="pill pill-glass pill-sm" disabled={busyBin} onClick={() => void emptyAll()}>Empty bin ({bytes(bin.totalBytes)})</button>
-          )}
-        </div>
+      <Panel
+        title="Recycle bin"
+        lede={`Replaced upgrades and removed copies are kept here safely${bin?.retentionDays ? ` for ${bin.retentionDays} days` : ' until you empty the bin'}.${bin && bin.totalBytes > 0 ? ` Using ${bytes(bin.totalBytes)}.` : ''}`}
+        badge={bin ? <StatusPill tone={bin.count > 0 ? 'warn' : 'muted'}>{bin.count} {bin.count === 1 ? 'file' : 'files'}</StatusPill> : undefined}
+        actions={bin && bin.count > 0 ? (
+          <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void emptyAll()}>Empty bin ({bytes(bin.totalBytes)})</button>
+        ) : undefined}
+      >
         {!bin ? <p className="muted">Scanning recycle bin…</p> : bin.items.length === 0 ? (
-          <p className="muted">The recycle bin is empty.</p>
+          <div className="settings-empty">
+            <p>The recycle bin is empty.</p>
+          </div>
         ) : (
           <ul className="rows">
             {bin.items.slice(0, 50).map((item) => (
@@ -246,25 +271,32 @@ export function SystemHealthPanel() {
                 </div>
                 <div className="row-actions">
                   {item.originalPath && (
-                    <button className="pill pill-white pill-sm" disabled={busyBin} onClick={() => void restoreItem(item)}>Restore</button>
+                    <button className="pill pill-white" disabled={busyBin} onClick={() => void restoreItem(item)}>Restore</button>
                   )}
-                  <button className="pill pill-glass pill-sm" disabled={busyBin} onClick={() => void deleteItem(item)}>Delete</button>
+                  <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void deleteItem(item)}>Delete</button>
                 </div>
               </li>
             ))}
           </ul>
         )}
-      </section>
+      </Panel>
 
-      <section className="panel" id="background-tasks">
-        <h2>Background tasks</h2>
-        <p className="muted">Every scheduled maintenance, sync, and search job — with one-click manual triggers.</p>
+      <Panel
+        title="Background tasks"
+        lede="Every scheduled maintenance, sync, and search job — with one-click manual triggers."
+      >
         {!status ? <p className="muted">Loading tasks…</p> : (
           <ul className="rows">
             {status.tasks.map((t) => (
               <li key={t.kind} className="row">
                 <div className="row-main">
-                  <span className="row-title">{t.label} <small className="muted">· {t.interval}</small></span>
+                  <span className="row-title">
+                    {t.label}
+                    <StatusPill tone="muted">{t.interval}</StatusPill>
+                    {t.running > 0 ? <StatusPill tone="warn">Running</StatusPill>
+                      : t.queued > 0 ? <StatusPill tone="info">Queued</StatusPill>
+                      : t.lastError ? <StatusPill tone="bad">Failed</StatusPill> : null}
+                  </span>
                   <small className="muted row-sub">{t.description}</small>
                   <small className={t.lastError ? 's-problem' : t.running > 0 ? 's-wanted' : 'muted'}>
                     {t.running > 0 ? 'Running now…'
@@ -274,18 +306,20 @@ export function SystemHealthPanel() {
                       : 'Not run yet'}
                   </small>
                 </div>
-                <button
-                  className="pill pill-glass pill-sm"
-                  disabled={runningTask === t.kind || t.running > 0}
-                  onClick={() => void runTask(t)}
-                >
-                  {runningTask === t.kind || t.running > 0 ? 'Running…' : 'Run now'}
-                </button>
+                <div className="row-actions">
+                  <button
+                    className="pill pill-glass"
+                    disabled={runningTask === t.kind || t.running > 0}
+                    onClick={() => void runTask(t)}
+                  >
+                    {runningTask === t.kind || t.running > 0 ? 'Running…' : 'Run now'}
+                  </button>
+                </div>
               </li>
             ))}
           </ul>
         )}
-      </section>
-    </div>
+      </Panel>
+    </>
   );
 }

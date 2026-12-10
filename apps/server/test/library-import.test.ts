@@ -3,17 +3,27 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { Tmdb } from '@muse/metadata';
+import { Tmdb, Tvdb } from '@muse/metadata';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import {
+  addIgnoredPath,
+  annotateDuplicates,
   applyLibraryImport,
   canonicalize,
   discoverLibraryItems,
   extractEmbeddedIds,
   extractFolderMeta,
+  getIgnoredPaths,
+  getLibraryScan,
+  isSystemJunkDir,
+  listRecentLibraryScans,
+  matchMusicItem,
   matchVideoItem,
   parseNfoContent,
+  previewLibraryOrganize,
+  removeIgnoredPath,
+  saveSessionEdits,
   scoreTmdbCandidate,
   searchCandidates,
   titleSimilarity,
@@ -345,4 +355,227 @@ test('HTTP routes: browse, scan, poll session, search, and apply work end-to-end
   assert.equal(detail.items.length, 1);
   assert.equal(detail.items[0]!.confidence, 'exact');
   assert.equal(detail.items[0]!.match?.id, '2996', 'disambiguated The Office (UK) over US');
+});
+
+// ---------- Importer v2 unit & integration tests ----------
+
+test('isSystemJunkDir skips NAS and OS system folders while keeping real titles', () => {
+  for (const junk of ['@eaDir', '#recycle', '@Recycle', '$RECYCLE.BIN', 'System Volume Information', 'lost+found', '.Trash-1000', '.DS_Store', 'Plex Versions']) {
+    assert.equal(isSystemJunkDir(junk), true, `expected junk: ${junk}`);
+  }
+  for (const ok of ['Dune (2021)', 'The Expanse', 'A', '4K Movies']) {
+    assert.equal(isSystemJunkDir(ok), false, `expected valid: ${ok}`);
+  }
+});
+
+test('matchMusicItem uses embedded audio MBID tags and album-folder discography cross-checking', async () => {
+  // 1. Audio tag MBID resolves deterministically without ambiguous search.
+  const mbFetch: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname.endsWith('/artist/a74b1b7f-71a5-4011-9441-d0b5e4122711')) {
+      return Response.json({ id: 'a74b1b7f-71a5-4011-9441-d0b5e4122711', name: 'Radiohead', country: 'GB', 'life-span': { begin: '1985' } });
+    }
+    if (u.pathname.endsWith('/artist')) {
+      return Response.json({
+        artists: [
+          { id: 'uk-nirvana', name: 'Nirvana', country: 'GB', disambiguation: '1960s UK psychedelic band', score: 100 },
+          { id: 'us-nirvana', name: 'Nirvana', country: 'US', disambiguation: '90s Seattle grunge band', score: 100 },
+        ],
+      });
+    }
+    if (u.pathname.endsWith('/release-group')) {
+      const artist = u.searchParams.get('artist');
+      if (artist === 'us-nirvana') {
+        return Response.json({
+          'release-group-count': 2,
+          'release-groups': [
+            { id: 'rg-1', title: 'Nevermind', 'primary-type': 'Album', 'first-release-date': '1991-09-24' },
+            { id: 'rg-2', title: 'In Utero', 'primary-type': 'Album', 'first-release-date': '1993-09-21' },
+          ],
+        });
+      }
+      return Response.json({
+        'release-group-count': 1,
+        'release-groups': [{ id: 'rg-uk', title: 'The Story of Simon Simopath', 'primary-type': 'Album' }],
+      });
+    }
+    return Response.json({});
+  };
+
+  const tagged = await matchMusicItem(
+    { parsedTitle: 'RH_rips', embeddedAliases: [], nfoSource: false, primaryFile: '/music/RH_rips/01.flac', albumFolders: [] },
+    { fetch: mbFetch, tagRunner: async () => ({ musicbrainz_artistid: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' }) },
+  );
+  assert.equal(tagged.confidence, 'exact');
+  assert.equal(tagged.match?.title, 'Radiohead');
+  assert.ok(tagged.signals.includes('Audio tag MBID'));
+
+  // 2. Two artists named "Nirvana": discography cross-check against album folders picks US grunge Nirvana!
+  const nirvana = await matchMusicItem(
+    { parsedTitle: 'Nirvana', embeddedAliases: [], nfoSource: false, primaryFile: null, albumFolders: ['Nevermind (1991)', 'In Utero (1993)'] },
+    { fetch: mbFetch, tagRunner: async () => null },
+  );
+  assert.equal(nirvana.confidence, 'exact');
+  assert.equal(nirvana.match?.id, 'us-nirvana');
+  assert.ok(nirvana.signals.some((s) => s.includes('Album discography')));
+});
+
+test('matchVideoItem rescues unparseable files via container metadata tags and anime romaji via TVDB fallback', async () => {
+  const tmdb = new Tmdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.endsWith('/search/movie')) {
+        const q = (u.searchParams.get('query') ?? '').toLowerCase();
+        if (q === 'arrival') return Response.json({ results: [{ id: 329865, title: 'Arrival', release_date: '2016-11-10', vote_count: 17000, popularity: 60 }] });
+        return Response.json({ results: [] });
+      }
+      if (u.pathname.endsWith('/find/267440')) {
+        return Response.json({ movie_results: [], tv_results: [{ id: 1429, name: 'Attack on Titan', original_name: '進撃の巨人', first_air_date: '2013-04-07', vote_count: 6200, popularity: 95 }] });
+      }
+      return Response.json({ results: [] });
+    },
+  });
+
+  // 1. Container metadata rescue on MakeMKV-style filename "title_t00.mkv"
+  const rescued = await matchVideoItem(
+    tmdb,
+    { kind: 'movie', parsedTitle: 'title t00', parsedYear: null, parsedCountry: null, altTitles: [], embeddedAliases: [], nfoSource: false },
+    { primaryFile: '/movies/title_t00.mkv', tagRunner: async () => ({ title: 'Arrival', date: '2016-11-11' }) },
+  );
+  assert.equal(rescued.confidence, 'exact');
+  assert.equal(rescued.match?.id, '329865');
+  assert.ok(rescued.signals.includes('Container metadata'));
+
+  // 2. TVDB fallback for anime romaji "Shingeki no Kyojin"
+  const tvdb = new Tvdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.endsWith('/login')) return Response.json({ status: 'success', data: { token: 'tok' } });
+      if (u.pathname.endsWith('/search')) {
+        return Response.json({
+          status: 'success',
+          data: [{ tvdb_id: '267440', name: 'Attack on Titan', aliases: ['Shingeki no Kyojin'], year: '2013' }],
+        });
+      }
+      return Response.json({ status: 'success', data: [] });
+    },
+  });
+  const anime = await matchVideoItem(
+    tmdb,
+    { kind: 'series', parsedTitle: 'Shingeki no Kyojin', parsedYear: 2013, parsedCountry: null, altTitles: [], embeddedAliases: [], nfoSource: false },
+    { tvdb },
+  );
+  assert.equal(anime.confidence, 'exact');
+  assert.equal(anime.match?.id, '1429');
+  assert.ok(anime.signals.includes('TVDB fallback'));
+});
+
+test('v2 integration: loose TV grouping, NAS junk & ignored folders, duplicate versions, TV presets, persistent sessions & Naming Studio preview', { skip }, async () => {
+  const tvLoose = join(dir, 'tv-loose-v2');
+  await touch(join(tvLoose, '@eaDir', 'thumb.mkv'));
+  await touch(join(tvLoose, 'Home Videos', 'vacation.mkv'));
+  await touch(join(tvLoose, 'Severance.S01E01.1080p.WEB-DL.mkv'));
+  await touch(join(tvLoose, 'Severance.S01E02.1080p.WEB-DL.mkv'));
+
+  // Persistent ignore hides "Home Videos" from discovery
+  await addIgnoredPath(db, join(tvLoose, 'Home Videos'));
+  assert.ok((await getIgnoredPaths(db)).includes(join(tvLoose, 'Home Videos')));
+
+  const discoveredTv = await discoverLibraryItems(db, tvLoose, 'series');
+  assert.equal(discoveredTv.length, 1, 'NAS @eaDir and ignored Home Videos skipped; 2 loose episodes grouped into 1 show');
+  assert.equal(discoveredTv[0]!.isLooseFile, true);
+  assert.equal(discoveredTv[0]!.fileCount, 2);
+  assert.equal(discoveredTv[0]!.loosePaths?.length, 2);
+
+  await removeIgnoredPath(db, join(tvLoose, 'Home Videos'));
+  assert.equal((await getIgnoredPaths(db)).includes(join(tvLoose, 'Home Videos')), false);
+
+  // Duplicate detection + multi-version import + Naming Studio preview
+  const dupeDir = join(dir, 'movies-dupes-v2');
+  await touch(join(dupeDir, 'Dune (2021) [1080p]', 'Dune.2021.1080p.WEB-DL.mkv'), Buffer.alloc(2048));
+  await touch(join(dupeDir, 'Dune (2021) [4K]', 'Dune.2021.2160p.UHD.BluRay.REMUX.HDR.mkv'), Buffer.alloc(4096));
+  await touch(join(dupeDir, 'Dune (2021) [4K]', 'Dune.2021.2160p.UHD.BluRay.REMUX.HDR.en.srt'), '1\n00:00:01,000 --> 00:00:02,000\nHi');
+
+  const discoveredDupes = await discoverLibraryItems(db, dupeDir, 'movie');
+  const fakeMatched: import('../src/library-import.ts').ScanItem[] = discoveredDupes.map((d) => ({
+    ...d,
+    confidence: 'exact' as const,
+    match: { provider: 'tmdb' as const, id: '438631', title: 'Dune', year: 2021, score: 100, aliases: [{ provider: 'tmdb', namespace: 'movie', value: '438631' }] },
+    alternatives: [],
+    signals: ['Exact title'],
+    reason: '',
+  }));
+  const dupeCount = await annotateDuplicates(db, fakeMatched, 'movie');
+  assert.equal(dupeCount, 2);
+  const fourK = fakeMatched.find((x) => x.name.includes('4K'))!;
+  const ten80 = fakeMatched.find((x) => x.name.includes('1080p'))!;
+  assert.equal(fourK.recommendedBest, true, '4K REMUX copy ranked as recommended best');
+  assert.equal(ten80.recommendedBest, false);
+
+  // Dry-run Naming Studio organize preview
+  const preview = await previewLibraryOrganize(db, {
+    rootPath: dupeDir,
+    kind: 'movie',
+    items: [{ path: fourK.path, match: fourK.match! }],
+  });
+  assert.equal(preview.changedCount, 1);
+  assert.equal(preview.conflictCount, 0);
+  assert.match(preview.moves[0]!.to, /Dune \(2021\)/);
+
+  // Apply with Naming Studio organize + extra version + TV monitorPreset
+  const { rows: [qt4k] } = await db.query<{ id: string }>(`insert into quality_target (name, config) values ('4K Test', '{}') returning id`);
+  const { rows: [qt1080] } = await db.query<{ id: string }>(`insert into quality_target (name, config) values ('1080p Test', '{}') returning id`);
+
+  const appliedMovies = await applyLibraryImport(db, {
+    rootPath: dupeDir,
+    kind: 'movie',
+    organizeWithNaming: true,
+    targetId: qt4k!.id,
+    items: [
+      { path: fourK.path, match: fourK.match! },
+      { path: ten80.path, match: ten80.match!, duplicateMode: 'version', targetId: qt1080!.id },
+    ],
+  });
+  assert.equal(appliedMovies.files, 2);
+  assert.ok(appliedMovies.moved >= 1);
+
+  const { rows: [duneWork] } = await db.query<{ versions: string[] | null }>(`select metadata->'versions' as versions from work where title = 'Dune'`);
+  assert.ok(duneWork?.versions?.includes(qt1080!.id), 'second copy registered as extra version');
+
+  // Apply loose TV show with monitorPreset = 'future'
+  const appliedTv = await applyLibraryImport(db, {
+    rootPath: tvLoose,
+    kind: 'series',
+    organizeLooseFiles: true,
+    monitorPreset: 'future',
+    items: [{
+      path: discoveredTv[0]!.path,
+      isLooseFile: true,
+      loosePaths: discoveredTv[0]!.loosePaths,
+      match: { provider: 'tmdb', id: '95396', title: 'Severance', year: 2022 },
+    }],
+  });
+  assert.equal(appliedTv.files, 2);
+  assert.equal(appliedTv.moved, 2);
+  assert.ok((await stat(join(tvLoose, 'Severance (2022)', 'Season 01', 'Severance.S01E01.1080p.WEB-DL.mkv'))).isFile());
+  const { rows: [sev] } = await db.query<{ preset: string }>(`select metadata->>'importedMonitorPreset' as preset from work where title = 'Severance'`);
+  assert.equal(sev?.preset, 'future');
+
+  // Persistent sessions survive lookup & edit saves via Postgres
+  const app = buildApp({ db });
+  const scanRes = await app.inject({ method: 'POST', url: '/api/library-import/scan', payload: { path: tvLoose, kind: 'series' } });
+  const { id: sessId } = scanRes.json();
+  for (let i = 0; i < 40; i++) {
+    const r = await app.inject({ method: 'GET', url: `/api/library-import/${sessId}` });
+    if (r.json().phase === 'ready') break;
+    await new Promise((res) => setTimeout(res, 25));
+  }
+  const saved = await saveSessionEdits(db, sessId, { selected: { 'item-1': true }, overrides: {}, perItem: {} });
+  assert.equal(saved, true);
+  const recent = await listRecentLibraryScans(db);
+  assert.ok(recent.some((r) => r.id === sessId));
+  const fetched = await getLibraryScan(db, sessId);
+  assert.equal(fetched?.edits.selected['item-1'], true);
 });

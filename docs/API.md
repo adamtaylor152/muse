@@ -82,9 +82,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 |---|---|---|
 | GET | `/api/library` | Every library entry (movies, shows, artists, albums). For someone with a rating cap, this and the other library reads (`index`, `search`, `page` and its `total`, `/api/works/:id` (404), `/api/calendar`) leave out films and shows whose US rating isn't within it, unrated ones included; music always shows. |
 | GET | `/api/library/index` | Compact index of the whole library, for big libraries. |
-| POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles are in the library. |
+| POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles (`movie-<tmdbId>`, `tv-<tmdbId>`, `artist-<mbid>`, `album-<mbid>`, `track-<mbid>`, or work UUIDs) are in the library. |
 | GET | `/api/library/search` | `?q&limit`: search the library. |
-| GET | `/api/library/page` | One page of the library with filters and sorting: `type`, `q`, `status`, `decade`, `genre`, `monitored`, `sort`, `dir`, `offset`, `limit`. `status`: `available` (on disk), `wanted` (missing, downloading) or `skipped` (missing, not downloading); each entry carries the same `status`. Returns `{ total, items, decades, genres }`; genres come from TMDB, else from imported metadata, kept in the indexed `work.genres` column. |
+| GET | `/api/library/page` | One page of the library with filters and sorting: `type`, `kind` (`artist\|album\|track` for music), `q`, `status`, `decade`, `genre`, `tag`, `monitored`, `sort`, `dir`, `offset`, `limit`. `status`: `available` (on disk), `wanted` (missing, downloading) or `skipped` (missing, not downloading); each entry carries the same `status`. Returns `{ total, items, decades, genres, tags }`; genres come from TMDB, MusicBrainz, or imported metadata, kept in the indexed `work.genres` column. |
 | GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
 | GET | `/api/library/duplicates` | Cleanup: `{ groups, freeableBytes }`. Each group is one movie or episode (same version and edition) held more than once, in MUSE's files or in Plex/Jellyfin's (mapped back through folder mappings, only files MUSE can reach): `{ id, workId, title, year, label, keep, remove[] }`, each copy `{ path, size, quality, servers, inLibrary }`, removals with `why`. The title's Quality Target picks the kept copy; ties keep the one in the title's folder, then the larger. Files holding different episodes are never grouped. |
 | POST | `/api/library/duplicates/clean` | `{ paths? }` (admin): moves the extra copies (all, or just these paths; kept copies are never moved) to the recycle folder and rescans the media servers. Returns `{ removed, freedBytes }`. One undoable Activity entry (`cleanup`) per title. |
@@ -117,7 +117,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
 | POST | `/api/works/:id/probe` | Admin. Run `ffprobe` across all files for a work and persist real codec, HDR, audio, bitrate, and subtitle MediaInfo into `file.facts`. |
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
-| POST | `/api/works/:id/match` | `{ type, tmdbId }`: identify a title MUSE couldn't match. |
+| POST | `/api/works/:id/match` | `{ type, tmdbId }` (movie/tv) or `{ type, mbid }` (artist/album): identify a title MUSE couldn't match. |
 | PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
 | GET, POST | `/api/root-folders` | List; add `{ path, kind: movie/series/music }`. |
 | DELETE | `/api/root-folders/:id` | Remove a root folder. |
@@ -127,17 +127,51 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/attention` | Things needing attention. |
 | POST | `/api/attention/:id/actions/:index` | Run one of an item's suggested fixes. |
 
-### Music (`music.ts`)
+### Music (`music.ts`, `music-discover.ts`, `music-lists.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/music/search` | `?q&type=artist\|album`: find artists or albums (release groups, with Cover Art Archive URLs) on MusicBrainz. |
-| POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist and their albums. |
+| GET | `/api/music/search` | `?q&type=artist\|album`: find artists or albums (release groups, with Cover Art Archive URLs & library status) on MusicBrainz. |
+| GET | `/api/music/discover` | Trending albums & artists (ListenBrainz sitewide), fresh & upcoming releases, and browsable music genres, annotated with library status. |
+| GET | `/api/music/recommended` | Personalized music suggestions (`forYou`, `similarGroups`, `rediscover`, `topGenres`) from library genres, ratings, track plays, and ListenBrainz. |
+| GET | `/api/music/genre/:genre` | Top MusicBrainz artists & albums for a genre/tag, annotated with library status. |
+| GET | `/api/music/artist/:mbid` | Full discovery + library artist profile by MusicBrainz ID: Wikipedia bio & portrait, genres, rating, ListenBrainz top songs (`topTracks`), categorized discography (albums, EPs, singles, other), similar artists, and local library/play info. |
+| GET | `/api/music/album/:mbid` | Full discovery + library album profile by MusicBrainz ID: cover art, artist link, tracklist (from library or earliest official pressing, annotated with standalone song status), edition details, more by artist, similar artists, and local library/play info. |
+| GET | `/api/music/track/:mbid` | Rich individual song (MusicBrainz recording) profile: album cover art, artist & album links, duration, genres, rating, MusicBrainz production/writing credits, releases it appears on, more by artist, and local standalone or album-track library info. |
+| GET | `/api/music/lyrics` | `?artist&title&album?&duration?`: keyless synced LRC & plain-text lyrics via LRCLIB (cached). |
+| GET | `/api/music/preview` | `?artist?&title`: keyless 30-second audio preview URL (cached). |
+| GET | `/api/music/radar` | New Release Radar: recent and upcoming releases from artists followed in the library. |
+| GET | `/api/music/fold-suggestions` | Albums where standalone songs exist in the library that can be upgraded and folded into the full album. |
+| POST | `/api/music/albums/:mbid/complete` | Admin. Add the full album, sync tracks, and fold any standalone song files into it without duplicates. |
+| GET | `/api/music/health` | Music Health Audit: incomplete albums, lossy → FLAC upgrade candidates, albums missing local `cover.jpg`, unmatched audio files, and foldable singles. |
+| POST | `/api/music/health/fetch-covers` | Admin. Download `cover.jpg` from Cover Art Archive into album folders missing local cover art. |
+| POST | `/api/music/health/fingerprint/:id` | Admin. Run AcoustID fingerprinting & track mapping on an album's unmatched audio files. |
+| GET, PUT | `/api/settings/music-postprocess` | Admin. Configure automatic `cover.jpg`, synced `.lrc` lyrics, and `ffmpeg` MusicBrainz metadata tag writing on audio import. |
+| POST | `/api/music/playlists/import` | `{ text? \| url? }`: parse M3U, `"Artist - Song"` lines, or a public playlist URL and match individual songs against MusicBrainz. |
+| POST | `/api/me/listenbrainz/scrobble` | Submit finished Plexamp / Jellyfin track plays to the signed-in user's ListenBrainz account immediately. |
+| GET | `/api/stats/music` | `?days=365`: music library totals, lossless vs. lossy quality breakdown, top artists/albums/tracks, and largest unplayed albums. |
+| POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist (with genres, bio, portrait, links) and their studio albums/EPs. |
 | POST | `/api/music/albums` | `{ mbid }`: add and monitor a single album (release group) from MusicBrainz. |
-| GET | `/api/music/artists/:id` | An artist's albums. |
-| PATCH | `/api/music/artists/:id/monitor` | Admin. `{ monitorAlbums: all \| future \| none, applyToExisting? }`: change an artist's album monitoring strategy. |
+| POST | `/api/music/tracks` | `{ mbid, title?, artistName?, artistMbid?, albumTitle?, albumMbid?, year?, lengthMs? }`: add and monitor an individual song (MusicBrainz recording) as a standalone `track` work without adding its full album. |
+| GET | `/api/music/artists/:id` | An artist's library albums with track progress. |
+| PATCH | `/api/music/artists/:id/monitor` | Admin. `{ monitorAlbums: all \| future \| latest \| missing \| none, applyToExisting? }`: change an artist's album monitoring strategy. |
+| POST | `/api/music/artists/:id/refresh` | Admin. Refresh an artist's MusicBrainz metadata, bio, genres, portrait, and discography. |
 | POST | `/api/music/artists/:id/search-missing` | Admin. Queue searches for all monitored albums of an artist missing files. |
 | GET | `/api/music/albums/:id/editions` | An album's editions (releases). |
 | PUT | `/api/music/albums/:id/edition` | `{ mbid \| null }`: follow this edition's track list, or let MUSE choose. |
+| GET | `/api/music/lists` | Featured music charts (ListenBrainz weekly/monthly/all-time & fresh releases) and curated MusicBrainz Series. |
+| GET | `/api/music/lists/search` | `?q`: search built-in music charts and MusicBrainz Series. |
+| GET | `/api/music/lists/resolve` | `?url`: resolve a MusicBrainz Series/Collection or ListenBrainz Playlist link to a music list ID. |
+| GET | `/api/music/lists/:id` | Full music list with ranked artists/albums and library status. |
+| GET, POST | `/api/music/lists/subscriptions` | Signed-in user's music list subscriptions (`?items=1` includes preview items); POST `{ listId, mode: shelf\|watchlist\|add, options? }`. |
+| POST | `/api/music/lists/subscriptions/preview` | Dry-run preview of what subscribing to a music list would add/save. |
+| PATCH, DELETE | `/api/music/lists/subscriptions/:id` | Update or unsubscribe from a music list. |
+| POST | `/api/music/lists/subscriptions/:id/sync` | Sync a music list subscription immediately. |
+| GET | `/api/music/lists/exclusions` | Artists and albums excluded from music list re-adds. |
+| PUT, DELETE | `/api/music/lists/exclusions/:kind/:mbid` | Exclude a music artist/album, or (admin) allow it again. |
+| GET, PUT, DELETE | `/api/me/listenbrainz` | Connect (`{ username, token? }`), inspect, or disconnect the signed-in user's ListenBrainz account. |
+| GET | `/api/me/listenbrainz/lists` | Signed-in user's ListenBrainz Weekly Exploration, Weekly Jams, top charts, and playlists as subscribable music lists. |
+| GET | `/api/music/watchlist` | Signed-in user's saved music wantlist (artists, albums & songs) with library status. |
+| PUT, DELETE | `/api/music/watchlist/:kind/:mbid` | Save (`{ title, artistName?, year?, coverUrl? }`) or remove an artist, album, or song (`track`) on the user's music wantlist. |
 
 ### Searching and downloading (`routes-acquire.ts`, `routes-wanted.ts`)
 | Method | Path | What it does |
@@ -186,12 +220,17 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Library Import (from disk, `routes-library-import.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts) for picking an existing library folder. |
-| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo` files, nested grouping folders, loose files). Streams live progress via SSE event `library-import`. |
-| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|existing&q&offset&limit`: scan progress, match breakdown counts, and proposed matches with ranked alternatives. |
+| GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts, filtering NAS/OS system junk). |
+| GET | `/api/library-import/sessions` | Admin. List recent persisted scan sessions in Postgres so large reviews can be resumed across reloads. |
+| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo`, container/audio tags, TVDB fallback, MusicBrainz discography disambiguation, loose movies & grouped TV episodes, duplicate detection). Streams progress via SSE `library-import`. |
+| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|duplicates\|existing&q&offset&limit`: scan progress, counts, duplicate annotations, saved edits, and proposed matches with ranked alternatives. |
+| PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, selected?, perItem? }`: persist manual cover-art confirmations, selections, and per-title overrides on a session. |
 | DELETE | `/api/library-import/:id` | Admin. Cancel a running Library Import scan. |
 | GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. |
-| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, monitored?, targetId?, async?, items }`: bulk-import confirmed titles, index files, optionally organize loose movie files (with sidecars) into `Title (Year)/` folders, and queue metadata refreshes. |
+| GET, DELETE | `/api/library-import/ignored` | Admin. List or remove (`?path`) persistently ignored folders skipped by Library Import and background scans. |
+| POST | `/api/library-import/ignore` | Admin. `{ path }`: permanently ignore a folder from Library Import and background root scans. |
+| POST | `/api/library-import/organize-preview` | Admin. `{ rootPath, kind, items }`: dry-run Naming Studio rename preview showing before/after paths and collision checks. |
+| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, organizeWithNaming?, monitored?, monitorPreset?, targetId?, async?, items }`: bulk-import confirmed titles (supporting TV monitoring presets, multi-version duplicates, loose-file or Naming Studio organization with undoable activity moves). |
 
 ### Calendar
 | Method | Path | What it does |

@@ -5,6 +5,7 @@ import { ago, api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { canDo, useMe } from './auth.tsx';
 import { Face } from './history.tsx';
+import { MusicStatsSection } from './music-extras.tsx';
 
 type Totals = { plays: number; watchedMs: number; people: number; titles: number; movieMs: number; episodeMs: number; musicMs?: number; trackPlays?: number };
 type Face_ = { name: string; avatar: string | null };
@@ -233,6 +234,7 @@ export function StatsPage() {
   const [days, setDays] = useState<number>(30);
   const [who, setWho] = useState('');
   const [wrapped, setWrapped] = useState<'user' | 'household' | null>(null);
+  const [statsTab, setStatsTab] = useState<'overview' | 'music'>('overview');
   const { data: me } = useApi<{ account: string | null }>('/me/sharing');
   const path = useMemo(() => {
     const to = new Date();
@@ -249,7 +251,7 @@ export function StatsPage() {
         <div className="page-title-block">
           <span className="page-kicker">Analytics · Household</span>
           <h1 className="page-title">Stats</h1>
-          <p className="lede">What everyone’s watching, when, and what your library holds.</p>
+          <p className="lede">What everyone’s watching and listening to, and what your library holds.</p>
         </div>
         <div className="toolbar">
           {me?.account && <button className="pill pill-brand" onClick={() => setWrapped('user')}>Your {new Date().getFullYear()} Wrapped</button>}
@@ -257,14 +259,19 @@ export function StatsPage() {
         </div>
       </div>
       <div className="stats-filters">
+        <div className="chips" role="tablist" aria-label="Stats section">
+          <button role="tab" aria-selected={statsTab === 'overview'} aria-pressed={statsTab === 'overview'} onClick={() => setStatsTab('overview')}>Overview</button>
+          <button role="tab" aria-selected={statsTab === 'music'} aria-pressed={statsTab === 'music'} onClick={() => setStatsTab('music')}>Music</button>
+        </div>
         <div className="chips" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
-        {people.length > 1 && (
+        {statsTab === 'overview' && people.length > 1 && (
           <div className="chips" role="group" aria-label="Whose watching">
             <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
             {people.map((p) => <button key={p.account} aria-pressed={who === p.account} onClick={() => setWho(p.account)}>{p.name}</button>)}
           </div>
         )}
       </div>
+      {statsTab === 'music' ? <MusicStatsSection days={days} /> : <>
       {error && <p className="empty">{error}</p>}
       {!s ? !error && <div className="stats-grid" aria-busy="true">{[1, 2, 3, 4].map((i) => <div key={i} className="stat-card skeleton" />)}</div> : (
         <div className="stats-grid">
@@ -415,6 +422,7 @@ export function StatsPage() {
           )}
         </div>
       )}
+      </>}
       {wrapped && <WrappedDialog account={wrapped === 'user' ? me?.account ?? undefined : undefined} onClose={() => setWrapped(null)} />}
     </div>
   );

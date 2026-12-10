@@ -681,6 +681,34 @@ export class PlexServer {
     }
   }
 
+  /** Creates an audio playlist in Plex from rating keys (tracks or albums); returns its rating key. */
+  async createAudioPlaylist(o: { machineId: string; title: string; keys: string[] }): Promise<string> {
+    const body = await requestJson<{ MediaContainer?: { Metadata?: { ratingKey: string | number }[] } }>(
+      this.#fetch,
+      `${this.url}/playlists${query({ type: 'audio', title: o.title, smart: 0, uri: this.#uri(o.machineId, o.keys) })}`,
+      { method: 'POST', headers: this.#headers() },
+    );
+    const key = body?.MediaContainer?.Metadata?.[0]?.ratingKey;
+    if (key === undefined) throw new Error('Plex didn’t return a playlist ID');
+    return String(key);
+  }
+
+  /** Replaces items in an existing Plex audio playlist (clears then adds). */
+  async replaceAudioPlaylist(ratingKey: string, machineId: string, keys: string[]): Promise<void> {
+    await requestJson(this.#fetch, `${this.url}/playlists/${encodeURIComponent(ratingKey)}/items`, { method: 'DELETE', headers: this.#headers() });
+    if (keys.length) {
+      await requestJson(this.#fetch, `${this.url}/playlists/${encodeURIComponent(ratingKey)}/items${query({ uri: this.#uri(machineId, keys) })}`, { method: 'PUT', headers: this.#headers() });
+    }
+  }
+
+  async deletePlaylist(ratingKey: string): Promise<void> {
+    try {
+      await requestJson(this.#fetch, `${this.url}/playlists/${encodeURIComponent(ratingKey)}`, { method: 'DELETE', headers: this.#headers() });
+    } catch (e) {
+      if (!(e instanceof HttpError && e.status === 404)) throw e;
+    }
+  }
+
   /** Show a collection on the library's Recommended tab and on Home, for the owner and the people it's shared with. */
   async promoteCollection(sectionKey: string, ratingKey: string): Promise<void> {
     const base = `${this.url}/hubs/sections/${encodeURIComponent(sectionKey)}/manage`;

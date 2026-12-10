@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import {
-  checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer,
+  checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer, SubsonicServer,
   type Alias as MsAlias, type Fetch, type MediaServerEvent, type PlexItem,
 } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
@@ -16,7 +16,7 @@ import { pokeActivity } from './plays.ts';
 /** "MUSE sees /mnt/media/movies, the media server sees /data/movies." */
 export type FolderMapping = { from: string; to: string };
 export type ServerRow = {
-  id: string; kind: 'plex' | 'jellyfin' | 'emby'; name: string;
+  id: string; kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; name: string;
   settings: { url: string; token?: string; apiKey?: string; username?: string; password?: string; machineId?: string; connections?: string[]; folders?: FolderMapping[] };
 };
 
@@ -27,6 +27,7 @@ export const redact = (s: Record<string, unknown>) => Object.fromEntries(Object.
 export function connect(row: ServerRow, fetchImpl?: Fetch) {
   const s = row.settings;
   if (row.kind === 'plex') return new PlexServer({ url: s.url, token: s.token ?? '', product: 'MUSE', fetch: fetchImpl });
+  if (row.kind === 'subsonic') return new SubsonicServer({ url: s.url, username: s.username ?? '', password: s.password ?? '', fetch: fetchImpl });
   return new JellyfinServer({ url: s.url, flavor: row.kind, ...(s.apiKey ? { apiKey: s.apiKey } : { username: s.username ?? '', password: s.password ?? '' }), fetch: fetchImpl } as ConstructorParameters<typeof JellyfinServer>[0]);
 }
 
@@ -110,8 +111,8 @@ export async function matchTracks(db: pg.Pool, serverId: string, albumKey?: stri
   await db.query(
     `update media_item t set work_id = a.work_id,
        unit_id = (select u.id from unit u where u.work_id = a.work_id and u.kind = 'track'
-                  and ((u.numbering->'track'->>'number')::int = t.episode or lower(u.title) = lower(t.title))
-                  order by ((u.numbering->'track'->>'number')::int = t.episode) desc limit 1)
+                  and (coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) = t.episode or lower(u.title) = lower(t.title))
+                  order by (coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) = t.episode) desc limit 1)
      from media_item a
      where t.server_id = $1 and t.type = 'track' and a.server_id = t.server_id and a.key = t.parent_key and ($2::text is null or t.parent_key = $2)`,
     [serverId, albumKey ?? null],
@@ -209,6 +210,28 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
         }
         return got;
       })) items.push(it);
+    } else if (row.kind === 'subsonic') {
+      const sub = connect(row, opts.fetch) as SubsonicServer;
+      synced.push('all');
+      const songs = await sub.librarySongs(250);
+      const seenArtists = new Set<string>();
+      const seenAlbums = new Set<string>();
+      for (const s of songs) {
+        if (s.artistId && s.artist && !seenArtists.has(s.artistId)) {
+          seenArtists.add(s.artistId);
+          items.push({ key: `artist:${s.artistId}`, section: 'all', type: 'artist', title: s.artist, aliases: [], files: [], viewCount: 0 });
+        }
+        if (s.albumId && s.album && !seenAlbums.has(s.albumId)) {
+          seenAlbums.add(s.albumId);
+          items.push({ key: `album:${s.albumId}`, section: 'all', type: 'album', parentKey: s.artistId ? `artist:${s.artistId}` : undefined, parentTitle: s.artist, title: s.album, year: s.year, aliases: [], files: [], viewCount: 0 });
+        }
+        items.push({
+          key: s.id, section: 'all', type: 'track', parentKey: s.albumId ? `album:${s.albumId}` : undefined, parentTitle: s.artist,
+          title: s.title, year: s.year, season: s.discNumber ?? 1, episode: s.track, durationMs: s.duration ? s.duration * 1000 : undefined,
+          aliases: s.musicBrainzId ? [{ provider: 'musicbrainz', namespace: 'recording', value: s.musicBrainzId }] : [],
+          files: s.path ? [s.path] : [], viewCount: 0,
+        });
+      }
     } else {
       const jf = connect(row, opts.fetch) as JellyfinServer;
       synced.push('all');
@@ -318,6 +341,8 @@ export async function refreshMediaServers(db: pg.Pool, paths: string[], fetchImp
             actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-paths:${row.id}`,
           });
         }
+      } else if (row.kind === 'subsonic') {
+        await (connect(row, fetchImpl) as SubsonicServer).startScan();
       } else await (connect(row, fetchImpl) as JellyfinServer).refreshPaths(mapped);
     } catch (err) {
       await raise(db, { kind: 'media-server-down', title: `Couldn’t reach ${row.name}`, detail: (err as Error).message.replace(/X-Plex-Token=[^&\s]+/g, ''), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-down:${row.id}` });
@@ -389,6 +414,11 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
         if (!mid) continue; // server unreachable: no link rather than a broken one
         machineIds.set(r.id, mid);
         links.push({ server: r.name, kind: r.kind, url: `https://app.plex.tv/desktop/#!/server/${mid}/details?key=${encodeURIComponent(`/library/metadata/${r.key}`)}` });
+      } else if (r.kind === 'subsonic') {
+        const base = r.settings.url.replace(/\/+$/, '');
+        const cleanKey = r.key.replace(/^(artist|album):/, '');
+        const path = r.key.startsWith('artist:') ? `/app/#/artist/${cleanKey}/show` : r.key.startsWith('album:') ? `/app/#/album/${cleanKey}/show` : `/app/#/song`;
+        links.push({ server: r.name, kind: r.kind, url: `${base}${path}` });
       } else {
         const base = r.settings.url.replace(/\/+$/, '');
         links.push({ server: r.name, kind: r.kind, url: r.kind === 'emby' ? `${base}/web/index.html#!/item?id=${r.key}` : `${base}/web/#/details?id=${r.key}` });
@@ -404,8 +434,8 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
      from media_server m left join media_item i on i.server_id = m.id and i.match = 'unmatched' and i.type <> 'episode'
      group by m.id order by m.name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
 
-  app.post<{ Body: { kind: 'plex' | 'jellyfin' | 'emby'; name: string; settings: ServerRow['settings'] } }>('/api/media-servers', {
-    schema: { body: { type: 'object', required: ['kind', 'name', 'settings'], additionalProperties: false, properties: { kind: { enum: ['plex', 'jellyfin', 'emby'] }, name: { type: 'string', minLength: 1 }, settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' }, machineId: { type: 'string' } } } } } },
+  app.post<{ Body: { kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; name: string; settings: ServerRow['settings'] } }>('/api/media-servers', {
+    schema: { body: { type: 'object', required: ['kind', 'name', 'settings'], additionalProperties: false, properties: { kind: { enum: ['plex', 'jellyfin', 'emby', 'subsonic'] }, name: { type: 'string', minLength: 1 }, settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' }, machineId: { type: 'string' } } } } } },
   }, async (req, reply) => {
     const settings = { ...req.body.settings };
     if (req.body.kind === 'plex' && !settings.token) settings.token = await accountToken(db);
@@ -423,6 +453,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     const row = { id: '', kind: req.body.kind, name: req.body.name, settings };
     try {
       if (row.kind === 'plex') await (connect(row, fetchImpl) as PlexServer).identity();
+      else if (row.kind === 'subsonic') await (connect(row, fetchImpl) as SubsonicServer).ping();
       else await (connect(row, fetchImpl) as JellyfinServer).system();
     } catch (err) {
       return reply.code(400).send({ error: `Couldn’t connect to ${req.body.name}: ${(err as Error).message.replace(/X-Plex-Token=[^&\s]+/g, '').slice(0, 160)}` });
@@ -439,7 +470,9 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     const roots = (await db.query<{ path: string }>(`select path from root_folder order by path`)).rows.map((r) => r.path);
     const libraries = row.kind === 'plex'
       ? (await withPlex(db, row, fetchImpl, (p) => p.sections())).map((s) => ({ name: s.title, locations: s.locations }))
-      : (await (connect(row, fetchImpl) as JellyfinServer).libraries()).map((l) => ({ name: l.name, locations: l.locations }));
+      : row.kind === 'subsonic'
+        ? (await (connect(row, fetchImpl) as SubsonicServer).musicFolders()).map((f) => ({ name: f.name, locations: [] as string[] }))
+        : (await (connect(row, fetchImpl) as JellyfinServer).libraries()).map((l) => ({ name: l.name, locations: l.locations }));
     const locations = libraries.flatMap((l) => l.locations);
     const maps = row.settings.folders ?? [];
     return {

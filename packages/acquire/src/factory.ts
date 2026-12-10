@@ -5,6 +5,7 @@ import { RTorrentClient } from './clients/rtorrent.ts';
 import { SabnzbdClient } from './clients/sabnzbd.ts';
 import { TransmissionClient } from './clients/transmission.ts';
 import { NewznabIndexer, type NewznabOptions } from './indexers/newznab.ts';
+import { SlskdClient, SlskdIndexer, type SlskdOptions } from './slskd.ts';
 import type { ClientSettings, DownloadClient } from './types.ts';
 
 const CLIENTS: Record<string, new (s: ClientSettings) => DownloadClient> = {
@@ -14,17 +15,19 @@ const CLIENTS: Record<string, new (s: ClientSettings) => DownloadClient> = {
   rtorrent: RTorrentClient,
   sabnzbd: SabnzbdClient,
   nzbget: NzbgetClient,
+  slskd: SlskdClient,
 };
 
 export const downloadClientImplementations = Object.keys(CLIENTS);
-export const indexerImplementations = ['torznab', 'newznab'];
+export const indexerImplementations = ['torznab', 'newznab', 'slskd'];
 
 export type AcquireConfig =
   | { implementation: string; settings: ClientSettings }
-  | { implementation: string; settings: Omit<NewznabOptions, 'kind'> };
+  | { implementation: string; settings: Omit<NewznabOptions, 'kind'> }
+  | { implementation: 'slskd'; settings: SlskdOptions };
 
 /** Builds a download client or indexer from `{ implementation, settings }` (implementation is case-insensitive). */
-export function factory(config: AcquireConfig): DownloadClient | NewznabIndexer {
+export function factory(config: AcquireConfig): DownloadClient | NewznabIndexer | SlskdIndexer {
   const impl = config.implementation.toLowerCase();
   if (impl === 'torznab' || impl === 'newznab') {
     const s = config.settings as Omit<NewznabOptions, 'kind'>;
@@ -36,13 +39,17 @@ export function factory(config: AcquireConfig): DownloadClient | NewznabIndexer 
 }
 
 export function createDownloadClient(implementation: string, settings: ClientSettings): DownloadClient {
-  const out = factory({ implementation, settings });
-  if (out instanceof NewznabIndexer) throw new Error(`"${implementation}" is an indexer, not a download client`);
-  return out;
+  const impl = implementation.toLowerCase();
+  if (impl === 'torznab' || impl === 'newznab') throw new Error(`"${implementation}" is an indexer, not a download client`);
+  const Client = CLIENTS[impl];
+  if (!Client) throw new Error(`Unknown implementation "${implementation}"`);
+  return new Client(settings);
 }
 
-export function createIndexer(implementation: string, settings: Omit<NewznabOptions, 'kind'>): NewznabIndexer {
-  const out = factory({ implementation, settings });
-  if (!(out instanceof NewznabIndexer)) throw new Error(`"${implementation}" is a download client, not an indexer`);
-  return out;
+export function createIndexer(implementation: string, settings: Omit<NewznabOptions, 'kind'> | SlskdOptions): NewznabIndexer | SlskdIndexer {
+  const impl = implementation.toLowerCase();
+  if (impl === 'slskd') return new SlskdIndexer(settings as SlskdOptions);
+  if (impl === 'torznab' || impl === 'newznab') return new NewznabIndexer({ ...(settings as Omit<NewznabOptions, 'kind'>), kind: impl });
+  if (CLIENTS[impl]) throw new Error(`"${implementation}" is a download client, not an indexer`);
+  throw new Error(`Unknown implementation "${implementation}"`);
 }

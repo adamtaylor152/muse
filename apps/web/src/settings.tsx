@@ -50,16 +50,34 @@ function NavIcon({ id }: { id: SectionId }) {
 
 /** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
 const PANELS: Partial<Record<SectionId, string[]>> = {
-  files: ['Naming', 'Automatic subtitles', 'Importing files'], indexers: ['Indexers', 'Release push (autobrr & cross-seed)', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
-  people: ['People', 'Request routing rules'],
+  files: ['Naming', 'Automatic subtitles', 'Importing files'],
+  indexers: ['Indexers', 'Release push', 'Release searching'],
+  clients: ['Download clients', 'Folder names', 'Download handling'],
+  people: ['People', 'Invites', 'Request routing rules'],
+  notifications: ['Notifications', 'Automated stream policies'],
   health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks'],
-  cleanup: ['Clean-up', 'Backup'], lists: ['Your subscriptions', 'Excluded titles'],
+  cleanup: ['Clean-up & Leaving Soon', 'Backup'],
+  lists: ['Your subscriptions', 'Excluded titles'],
+  account: ['Your account', 'Connected services', 'Sign-in & security'],
 };
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
 /** Settings forms (a Form with no submit button) report here while they have unsaved changes; the page shows one bar for all of them. */
 type Saver = { save: () => Promise<string | undefined>; reset: () => void };
 const SaveContext = createContext<((id: string, s?: Saver) => void) | null>(null);
+
+export function useRegisterSave(dirty: boolean, save: () => Promise<string | undefined>, reset: () => void) {
+  const register = useContext(SaveContext);
+  const id = useId();
+  const latest = useRef({ save, reset });
+  latest.current = { save, reset };
+  useEffect(() => {
+    if (!register || !dirty) return;
+    register(id, { save: () => latest.current.save(), reset: () => latest.current.reset() });
+    return () => register(id);
+  }, [register, id, dirty]);
+  return Boolean(register);
+}
 
 /** Scrolls to a panel or a setting once it has loaded, and flashes it. */
 function reveal(selector: string) {
@@ -105,6 +123,7 @@ function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
 }
 
 export function Settings() {
+  const me = useMe();
   const fromHash = () => { const s = location.hash.split('?s=')[1] as SectionId; return s in SECTION_LABEL ? s : undefined; };
   // No section in the address: the first one on a wide screen, the list of sections on a phone.
   const [picked, setPicked] = useState<SectionId | undefined>(fromHash);
@@ -172,7 +191,7 @@ export function Settings() {
         </nav>
         <div className="settings-body">
           <button className="link-btn settings-back" onClick={() => go()}>‹ All settings</button>
-          {PANELS[section] && (
+          {PANELS[section] && (section !== 'account' || me) && (
             <div className="settings-jumps" role="group" aria-label="Jump to">
               {PANELS[section].map((p) => <button key={p} onClick={() => reveal(`#${slug(p)}`)}>{p}</button>)}
             </div>
@@ -180,7 +199,10 @@ export function Settings() {
           <SaveContext.Provider value={register}><Body /></SaveContext.Provider>
           {unsaved.length > 0 && (
             <div className="save-bar" role="region" aria-label="Unsaved changes">
-              <span className={saveError ? 'form-error' : undefined} role={saveError ? 'alert' : undefined}>{saveError ? `Couldn’t save: ${saveError}` : 'Unsaved changes'}</span>
+              <span className={saveError ? 'form-error' : undefined} role={saveError ? 'alert' : undefined}>
+                <i className={`save-dot${saveError ? ' is-error' : ''}`} aria-hidden="true" />
+                {saveError ? `Couldn’t save: ${saveError}` : 'Unsaved changes'}
+              </span>
               <button className="pill pill-glass" disabled={saving} onClick={() => { setSaveError(undefined); unsaved.forEach((s) => s.reset()); }}>Discard</button>
               <button className="pill pill-white" disabled={saving} onClick={saveAll}>{saving ? 'Saving…' : 'Save changes'}</button>
             </div>
@@ -192,20 +214,52 @@ export function Settings() {
 }
 
 // ---------- Small building blocks ----------
-export function Panel({ title, lede, children }: { title: string; lede?: string; children: ReactNode }) {
+export function Panel({ title, lede, actions, badge, id, children }: { title: string; lede?: string; actions?: ReactNode; badge?: ReactNode; id?: string; children: ReactNode }) {
   return (
-    <section className="panel" id={slug(title)}>
+    <section className="panel" id={id ?? slug(title)}>
       <div className="panel-head">
-        <h2>{title}</h2>
-        {lede && <p className="muted">{lede}</p>}
+        <div className="panel-head-main">
+          <div className="panel-head-title">
+            <h2>{title}</h2>
+            {badge}
+          </div>
+          {lede && <p className="muted">{lede}</p>}
+        </div>
+        {actions && <div className="panel-head-actions">{actions}</div>}
       </div>
       {children}
     </section>
   );
 }
 
+export function KindTag({ kind }: { kind: string }) {
+  const cls = kind === 'movie' ? 'kind-movie' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'kind-series' : kind === 'music' ? 'kind-music' : '';
+  const label = kind === 'movie' ? 'Movies' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'TV' : kind === 'music' ? 'Music' : kind;
+  return <span className={`kind-tag ${cls}`}>{label}</span>;
+}
+
+export function StatusPill({ tone = 'muted', children }: { tone?: 'ok' | 'warn' | 'bad' | 'info' | 'muted'; children: ReactNode }) {
+  return <span className={`status-pill${tone !== 'muted' ? ` status-${tone}` : ''}`}>{children}</span>;
+}
+
+export function CopyBox({ value, label }: { value: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard?.writeText(value);
+    setCopied(true);
+    toast(label ? `Copied ${label}.` : 'Copied.');
+    setTimeout(() => setCopied(false), 1600);
+  };
+  return (
+    <div className="copy-box">
+      <code title="Click Copy to copy">{value}</code>
+      <button type="button" className="pill pill-glass pill-sm" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+    </div>
+  );
+}
+
 /** `size` is a number of MB shown with an MB/GB picker. `zero` is what an empty number box means (0 is saved). `unit` follows the box. `example` shows what the value gives. */
-export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; example?: (value: string) => string };
+export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; group?: string; mono?: boolean; example?: (value: string) => string };
 
 function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange: (mb: string) => void }) {
   const [gb, setGb] = useState(() => Number(mb) >= 1024 && Number(mb) % 1024 === 0);
@@ -222,7 +276,7 @@ function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange
  * A form from a field list. Values are strings (checkbox: 'true'/''), shaped by onSubmit.
  * With `submit` it is an action with its own button. Without, it is a settings form: it saves from the page's "Unsaved changes" bar.
  */
-export function Form({ fields, submit, onSubmit, initial = {} }: { fields: Field[]; submit?: string; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string> }) {
+export function Form({ fields, submit, onCancel, onSubmit, initial = {} }: { fields: Field[]; submit?: string; onCancel?: () => void; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string> }) {
   const fill = () => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? (f.type === 'select' ? f.options![0]![0] : '')]));
   const [v, setV] = useState<Record<string, string>>(fill);
   const [saved, setSaved] = useState(v);
@@ -263,22 +317,43 @@ export function Form({ fields, submit, onSubmit, initial = {} }: { fields: Field
     return () => register(id);
   }, [register, id, dirty]);
   const set = (name: string, value: string) => setV((old) => ({ ...old, [name]: value }));
+  let lastGroup: string | undefined;
   return (
-    <form className="form" onSubmit={send}>
-      {fields.map((f) => (
-        <label key={f.name} data-setting={f.name} className={f.type === 'checkbox' ? 'field field-switch switch' : 'field'}>
-          <span className="field-label">{f.label}</span>
-          {f.type === 'checkbox' ? <input type="checkbox" checked={v[f.name] === 'true'} onChange={(e) => set(f.name, e.target.checked ? 'true' : '')} />
-            : f.type === 'select' ? <select value={v[f.name]} onChange={(e) => set(f.name, e.target.value)}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
-            : f.type === 'size' ? <SizeInput mb={v[f.name]!} zero={f.zero} onChange={(mb) => set(f.name, mb)} />
-            : f.unit ? <span className="with-unit"><input type={f.type ?? 'text'} min={f.type === 'number' ? 0 : undefined} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete="off" /><span>{f.unit}</span></span>
-            : <input type={f.type ?? 'text'} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />}
-          {(f.hint || f.example) && <small className="muted">{f.example && <code className="example">{f.example(v[f.name]!)}</code>}{f.hint}</small>}
-        </label>
-      ))}
+    <form className="form settings-form" onSubmit={send}>
+      {fields.map((f) => {
+        const showGroup = f.group && f.group !== lastGroup;
+        if (f.group) lastGroup = f.group;
+        return (
+          <FragmentGroup key={f.name} group={showGroup ? f.group : undefined}>
+            <label data-setting={f.name} className={f.type === 'checkbox' ? 'field field-switch switch' : 'field'}>
+              <span className="field-label">{f.label}</span>
+              {f.type === 'checkbox' ? <input type="checkbox" checked={v[f.name] === 'true'} onChange={(e) => set(f.name, e.target.checked ? 'true' : '')} />
+                : f.type === 'select' ? <select value={v[f.name]} onChange={(e) => set(f.name, e.target.value)}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+                : f.type === 'size' ? <SizeInput mb={v[f.name]!} zero={f.zero} onChange={(mb) => set(f.name, mb)} />
+                : f.unit ? <span className="with-unit"><input className={f.mono ? 'input-mono' : undefined} type={f.type ?? 'text'} min={f.type === 'number' ? 0 : undefined} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete="off" /><span>{f.unit}</span></span>
+                : <input className={f.mono ? 'input-mono' : undefined} type={f.type ?? 'text'} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />}
+              {(f.hint || f.example) && <small className="muted">{f.example && <code className="example">{f.example(v[f.name]!)}</code>}{f.hint}</small>}
+            </label>
+          </FragmentGroup>
+        );
+      })}
       {error && <p className="form-error" role="alert">{error}</p>}
-      {submit && <button className="pill pill-white" disabled={busy}>{busy ? 'Checking…' : submit}</button>}
+      {(submit || onCancel) && (
+        <div className="form-actions">
+          {submit && <button className="pill pill-white" disabled={busy}>{busy ? 'Checking…' : submit}</button>}
+          {onCancel && <button type="button" className="pill pill-glass" disabled={busy} onClick={onCancel}>Cancel</button>}
+        </div>
+      )}
     </form>
+  );
+}
+
+function FragmentGroup({ group, children }: { group?: string; children: ReactNode }) {
+  return (
+    <>
+      {group && <div className="field-group-label">{group}</div>}
+      {children}
+    </>
   );
 }
 
@@ -293,27 +368,54 @@ function Folders() {
   const { data, reload } = useApi<{ id: string; path: string; kind: string; works: number }[]>('/root-folders', ['activity']);
   const [adding, setAdding] = useState(false);
   return (
-    <Panel title="Library folders" lede="Where your movies, shows and music live. Muse 360 reads what’s there, watches for changes and never deletes your files.">
-      <ul className="rows">
-        {data?.map((r) => (
-          <li key={r.id} className="row">
-            <div className="row-main"><span className="row-title">{r.path}</span><small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small></div>
-            <div className="row-actions">
-              <a className="pill pill-glass" href={`#/library-import?path=${encodeURIComponent(r.path)}&kind=${r.kind}`}>Review &amp; import</a>
-              <button className="pill pill-glass" onClick={async () => { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }}>Scan now</button>
-              <button className="pill pill-glass" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
-            </div>
-          </li>
-        ))}
-        {data && !data.length && <li className="empty">No folders yet. Import an existing media library or add a folder to begin.</li>}
-      </ul>
-      {adding ? (
-        <Form submit="Add folder" fields={[{ name: 'path', label: 'Folder', placeholder: '/media/movies', required: true }, { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] }]}
-          onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); reload(); void reloadLibrary(); }} />
-      ) : (
-        <div className="toolbar">
+    <Panel
+      title="Library folders"
+      lede="Where your movies, shows and music live. Muse 360 reads what’s there, watches for changes and never deletes your files."
+      actions={
+        <>
           <a className="pill pill-brand" href="#/library-import">Import existing library</a>
-          <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a folder</button>
+          {!adding && <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a folder</button>}
+        </>
+      }
+    >
+      {data && data.length > 0 ? (
+        <ul className="rows">
+          {data.map((r) => (
+            <li key={r.id} className="row">
+              <div className="row-main">
+                <span className="row-title">
+                  <KindTag kind={r.kind} />
+                  <code>{r.path}</code>
+                </span>
+                <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small>
+              </div>
+              <div className="row-actions">
+                <a className="pill pill-glass" href={`#/library-import?path=${encodeURIComponent(r.path)}&kind=${r.kind}`}>Review &amp; import</a>
+                <button className="pill pill-glass" onClick={async () => { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }}>Scan now</button>
+                <button className="pill pill-glass pill-danger" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : data ? (
+        <div className="settings-empty">
+          <p>No folders yet. Import an existing media library or add a folder to begin.</p>
+        </div>
+      ) : null}
+      {adding && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Add a library folder</strong>
+          </div>
+          <Form
+            submit="Add folder"
+            onCancel={() => setAdding(false)}
+            fields={[
+              { name: 'path', label: 'Folder', placeholder: '/media/movies', required: true, mono: true },
+              { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] },
+            ]}
+            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); reload(); void reloadLibrary(); }}
+          />
         </div>
       )}
     </Panel>
@@ -349,6 +451,7 @@ function Servers() {
   const { data: hook } = useApi<{ path: string }>('/webhooks/url');
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
+  const [subsonic, setSubsonic] = useState(false);
   const [manual, setManual] = useState(false);
   const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' | 'health' }>();
   const toggle = (id: string, what: 'folders' | 'unmatched' | 'health') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
@@ -356,6 +459,8 @@ function Servers() {
     try {
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
       setPlex({ user: r.user!.username, servers: r.servers! });
+      setJelly(false);
+      setSubsonic(false);
     } catch (e) {
       toast((e as Error).message);
     }
@@ -371,58 +476,102 @@ function Servers() {
       toast((e as Error).message);
     }
   };
+  const srvLabel = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : k === 'subsonic' ? 'Navidrome' : 'Jellyfin');
   return (
-    <Panel title="Plex and Jellyfin" lede="Muse 360 tells your media server about new files, knows what’s been watched, and can add titles it finds there.">
-      <ul className="rows">
-        {data?.map((s) => (
-          <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
-            <div className="row-main"><span className="row-title">{s.name}</span><small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small></div>
-            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
-            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>
-            {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
-            <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
-            <button className="pill pill-glass" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
-            {open?.id === s.id && (
-              <div className="row-detail">
-                {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
+    <Panel
+      title="Plex, Jellyfin & Navidrome"
+      lede="Muse 360 tells your media server about new files, syncs playlists, knows what’s been watched or played, and can add titles it finds there."
+      actions={!plex && (
+        <>
+          <button className="pill pill-white" onClick={signInPlex}>Connect Plex</button>
+          <button className="pill pill-glass" onClick={() => { setJelly((j) => !j); setSubsonic(false); }}>Connect Jellyfin or Emby</button>
+          <button className="pill pill-glass" onClick={() => { setSubsonic((s) => !s); setJelly(false); }}>Connect Navidrome</button>
+        </>
+      )}
+    >
+      {data && data.length > 0 ? (
+        <ul className="rows">
+          {data.map((s) => (
+            <li key={s.id} className={`row${open?.id === s.id ? ' row-open' : ''}`}>
+              <div className="row-main">
+                <span className="row-title">
+                  {s.name}
+                  <StatusPill tone="info">{srvLabel(s.kind)}</StatusPill>
+                </span>
+                <small className="muted">{srvLabel(s.kind)}, {s.settings.url}</small>
               </div>
-            )}
-          </li>
-        ))}
-      </ul>
-      {data && data.length > 0 && <AddFromServers kinds={['movie', 'show']} />}
-      {plex ? (
-        <div className="choice">
-          <p>Signed in to Plex as {plex.user}. Pick a server. Muse 360 tries all its addresses and switches if one stops working.</p>
-          {plex.servers.map((s) => (
-            <button key={s.machineId} className="pill pill-glass" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
+              <div className="row-actions">
+                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
+                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>
+                {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
+                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
+                <button className="pill pill-glass pill-danger" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
+              </div>
+              {open?.id === s.id && (
+                <div className="row-detail">
+                  {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
+                </div>
+              )}
+            </li>
           ))}
-          {plex.servers.length === 0 && <p className="muted">No Plex servers on this account.</p>}
-          <button className="pill pill-glass" onClick={() => setManual(!manual)}>Enter an address instead</button>
+        </ul>
+      ) : data ? (
+        <div className="settings-empty">
+          <p>No media servers connected yet. Connect Plex, Jellyfin or Emby to sync watch history and trigger instant library scans.</p>
+        </div>
+      ) : null}
+      {data && data.length > 0 && <AddFromServers kinds={['movie', 'show']} />}
+      {plex && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Choose a Plex server ({plex.user})</strong>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => { setPlex(undefined); setManual(false); }}>Cancel</button>
+          </div>
+          <p className="muted">Pick a server below. Muse 360 tries all its addresses and switches automatically if one stops working.</p>
+          <div className="toolbar">
+            {plex.servers.map((s) => (
+              <button key={s.machineId} className="pill pill-white" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
+            ))}
+            {plex.servers.length === 0 && <p className="muted">No Plex servers on this account.</p>}
+            <button className="pill pill-glass" onClick={() => setManual(!manual)}>{manual ? 'Hide manual address' : 'Enter an address instead'}</button>
+          </div>
           {manual && (
-            <Form submit="Connect" fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'Muse 360 will only use this address.' }]}
+            <Form submit="Connect" onCancel={() => setManual(false)} fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'Muse 360 will only use this address.' }]}
               onSubmit={(v) => addPlex(v.name!, { url: v.url! })} />
           )}
         </div>
-      ) : (
-        <div className="toolbar">
-          <button className="pill pill-white" onClick={signInPlex}>Connect Plex</button>
-          <button className="pill pill-glass" onClick={() => setJelly(!jelly)}>Connect Jellyfin or Emby</button>
-        </div>
       )}
       {jelly && (
-        <Form submit="Connect" fields={[
-          { name: 'kind', label: 'Server', type: 'select', options: [['jellyfin', 'Jellyfin'], ['emby', 'Emby']] },
-          { name: 'name', label: 'Name', placeholder: 'Living room', required: true },
-          { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:8096', required: true },
-          { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Dashboard → API Keys in Jellyfin.' },
-        ]} onSubmit={async (v) => { await api('/media-servers', { json: { kind: v.kind, name: v.name, settings: { url: v.url, apiKey: v.apiKey } } }); setJelly(false); reload(); }} />
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Connect Jellyfin or Emby</strong>
+          </div>
+          <Form submit="Connect" onCancel={() => setJelly(false)} fields={[
+            { name: 'kind', label: 'Server', type: 'select', options: [['jellyfin', 'Jellyfin'], ['emby', 'Emby']] },
+            { name: 'name', label: 'Name', placeholder: 'Living room', required: true },
+            { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:8096', required: true },
+            { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Dashboard → API Keys in Jellyfin.' },
+          ]} onSubmit={async (v) => { await api('/media-servers', { json: { kind: v.kind, name: v.name, settings: { url: v.url, apiKey: v.apiKey } } }); setJelly(false); reload(); }} />
+        </div>
+      )}
+      {subsonic && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Connect Navidrome / OpenSubsonic</strong>
+          </div>
+          <Form submit="Connect" onCancel={() => setSubsonic(false)} fields={[
+            { name: 'name', label: 'Name', placeholder: 'Navidrome', required: true },
+            { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:4533', required: true },
+            { name: 'username', label: 'Username', required: true },
+            { name: 'password', label: 'Password', type: 'password', required: true },
+          ]} onSubmit={async (v) => { await api('/media-servers', { json: { kind: 'subsonic', name: v.name, settings: { url: v.url, username: v.username, password: v.password } } }); setSubsonic(false); reload(); }} />
+        </div>
       )}
       {hook && (
         <div className="callout">
-          <strong>Instant updates</strong>
+          <strong>Instant updates (webhook)</strong>
           <p className="muted">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so Muse 360 hears about plays straight away:</p>
-          <code className="copy" onClick={() => { void navigator.clipboard.writeText(absolute(hook.path)); toast('Copied.'); }}>{absolute(hook.path)}</code>
+          <CopyBox value={absolute(hook.path)} label="webhook URL" />
         </div>
       )}
     </Panel>
@@ -462,7 +611,7 @@ function ServerHealth({ id }: { id: string }) {
   const isPlex = (data.kind ?? 'plex') === 'plex';
   const srvName = data.kind === 'jellyfin' ? 'Jellyfin' : data.kind === 'emby' ? 'Emby' : 'Plex';
   return (
-    <div className="form">
+    <div className="settings-stack">
       <div className="health-metrics">
         <div>
           <small className="muted">{srvName} version</small>
@@ -490,20 +639,22 @@ function ServerHealth({ id }: { id: string }) {
         )}
       </div>
       {data.tasks && data.tasks.length > 0 && (
-        <div>
-          <small className="muted">Scheduled tasks</small>
+        <div className="settings-stack">
+          <h4 className="sub-label">Scheduled tasks</h4>
           <ul className="rows">
             {data.tasks.slice(0, 8).map((t) => (
               <li key={t.id} className="row">
                 <div className="row-main"><span className="row-title">{t.name}</span><small className="muted">{t.state}{t.lastStatus ? ` · Last: ${t.lastStatus}` : ''}</small></div>
-                <button className="pill pill-glass pill-sm" disabled={busy === t.id} onClick={() => void run('scan-library', t.id)}>{busy === t.id ? 'Starting…' : 'Run now'}</button>
+                <div className="row-actions">
+                  <button className="pill pill-glass pill-sm" disabled={busy === t.id} onClick={() => void run('scan-library', t.id)}>{busy === t.id ? 'Starting…' : 'Run now'}</button>
+                </div>
               </li>
             ))}
           </ul>
         </div>
       )}
       {data.unavailable.length > 0 && (
-        <div>
+        <div className="settings-stack">
           <p className="s-problem">{data.unavailable.length} unavailable {data.unavailable.length === 1 ? 'item' : 'items'} (missing files on disk):</p>
           <ul className="rows">
             {data.unavailable.slice(0, 10).map((u) => (
@@ -528,29 +679,37 @@ function ServerUnmatched({ id }: { id: string }) {
     try { await api(`/media-servers/${id}/items/${key}`, { json: body }); setPicking(undefined); reload(); } catch (e) { toast((e as Error).message); }
   };
   return (
-    <div className="form">
+    <div className="settings-stack">
       <div className="chips" role="group" aria-label="Show">
         <button type="button" aria-pressed={!ignored} onClick={() => setIgnored(false)}>Not matched</button>
         <button type="button" aria-pressed={ignored} onClick={() => setIgnored(true)}>Ignored</button>
       </div>
-      {data?.length === 0 && <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>}
-      <ul className="rows">
-        {data?.map((u) => (
-          <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
-            <div className="row-main">
-              <span className="row-title">{u.title}{u.year ? ` (${u.year})` : ''}</span>
-              <small className="muted row-sub">{u.type === 'movie' ? 'Movie' : 'Show'}{u.file ? `, ${u.file}` : ''}</small>
-            </div>
-            {ignored
-              ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
-              : <>
-                  <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>
-                  <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
-                </>}
-            {picking === u.key && <div className="row-detail"><PickTitle kind={u.type === 'movie' ? 'movie' : 'series'} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
-          </li>
-        ))}
-      </ul>
+      {data?.length === 0 ? (
+        <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>
+      ) : data && (
+        <ul className="rows">
+          {data.map((u) => (
+            <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
+              <div className="row-main">
+                <span className="row-title">
+                  <KindTag kind={u.type} />
+                  {u.title}{u.year ? ` (${u.year})` : ''}
+                </span>
+                <small className="muted row-sub">{u.type === 'movie' ? 'Movie' : 'Show'}{u.file ? `, ${u.file}` : ''}</small>
+              </div>
+              <div className="row-actions">
+                {ignored
+                  ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
+                  : <>
+                      <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>
+                      <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
+                    </>}
+              </div>
+              {picking === u.key && <div className="row-detail"><PickTitle kind={u.type === 'movie' ? 'movie' : 'series'} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -560,10 +719,10 @@ function PickTitle({ kind, initial, onPick }: { kind: 'movie' | 'series'; initia
   const { data } = useApi<{ id: string; kind: string; title: string; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
   const hits = data?.filter((h) => h.kind === kind) ?? [];
   return (
-    <div className="form">
-      <label className="field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
+    <div className="settings-stack">
+      <label className="stacked-field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
       {data && hits.length === 0 && <p className="muted">No {kind === 'movie' ? 'movie' : 'show'} in the library by that name. Add it first, then match.</p>}
-      <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass" onClick={() => onPick(h.id)}>{h.title}{h.year ? ` (${h.year})` : ''}</button>)}</div>
+      {hits.length > 0 && <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass pill-sm" onClick={() => onPick(h.id)}>{h.title}{h.year ? ` (${h.year})` : ''}</button>)}</div>}
     </div>
   );
 }
@@ -578,7 +737,7 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
   };
   const missing = data.roots.filter((r) => !r.covered);
   return (
-    <div className="form">
+    <div className="settings-stack">
       <p className="muted">When Muse 360 adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder. If the server sees your files at a different path (Docker, another machine), say where.</p>
       {data.libraries.length > 0 && <p className="muted">Library folders on the server: {data.libraries.map((l) => `${l.name} (${l.locations.join(', ')})`).join('; ')}</p>}
       {data.roots.length > 0 && (
@@ -586,28 +745,34 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
           {data.roots.map((r) => (
             <li key={r.path} className="row">
               <div className="row-main">
-                <span className="row-title">{r.path}</span>
+                <span className="row-title"><code>{r.path}</code></span>
                 <small className={r.covered ? 'muted' : 's-problem'}>{data.libraries.length === 0 ? `Scans are sent as ${r.seenAs}` : r.covered ? (r.seenAs === r.path ? 'The server sees it at the same path' : `The server sees it as ${r.seenAs}`) : `The server has no library folder for ${r.seenAs}`}</small>
               </div>
+              <StatusPill tone={r.covered ? 'ok' : 'bad'}>{r.covered ? 'Matched' : 'Unmapped'}</StatusPill>
             </li>
           ))}
         </ul>
       )}
       {data.suggestions.map((m) => (
-        <p key={m.from} className="callout">The server probably sees {m.from} as {m.to}. <button className="pill pill-white" onClick={() => save([...data.mappings, m])}>Use this</button></p>
+        <div key={m.from} className="callout">
+          <span>The server probably sees <code>{m.from}</code> as <code>{m.to}</code>.</span>
+          <div className="toolbar"><button className="pill pill-white pill-sm" onClick={() => save([...data.mappings, m])}>Use this mapping</button></div>
+        </div>
       ))}
       {data.mappings.length > 0 && (
         <ul className="rows">
           {data.mappings.map((m) => (
             <li key={m.from} className="row">
-              <div className="row-main"><span className="row-title">{m.from} → {m.to}</span></div>
-              <button className="pill pill-glass" onClick={() => save(data.mappings.filter((x) => x !== m))}>Remove</button>
+              <div className="row-main"><span className="row-title"><code>{m.from}</code> → <code>{m.to}</code></span></div>
+              <div className="row-actions">
+                <button className="pill pill-glass pill-danger" onClick={() => save(data.mappings.filter((x) => x !== m))}>Remove</button>
+              </div>
             </li>
           ))}
         </ul>
       )}
       {(missing.length > 0 || data.mappings.length > 0 || data.libraries.length === 0) && (
-        <Form submit="Add folder mapping" fields={[{ name: 'from', label: 'Folder in Muse 360', placeholder: missing[0]?.path ?? '/mnt/media/movies', required: true }, { name: 'to', label: 'Same folder on the server', placeholder: '/data/movies', required: true }]}
+        <Form submit="Add folder mapping" fields={[{ name: 'from', label: 'Folder in Muse 360', placeholder: missing[0]?.path ?? '/mnt/media/movies', required: true, mono: true }, { name: 'to', label: 'Same folder on the server', placeholder: '/data/movies', required: true, mono: true }]}
           onSubmit={(v) => save([...data.mappings.filter((x) => x.from !== v.from), { from: v.from!, to: v.to! }])} />
       )}
     </div>
@@ -623,7 +788,7 @@ const toForm = (fields: Field[], values: Record<string, unknown>) =>
 const fromForm = (fields: Field[], v: Record<string, string>) =>
   Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' || f.type === 'size' ? Number(v[f.name] || 0) : v[f.name] === '' && f.type === 'select' ? null : v[f.name] ?? '']));
 
-function IntegrationList({ base, rows, reload, label, options }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[] }) {
+function IntegrationList({ base, rows, reload, label, options, emptyText }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[]; emptyText?: string }) {
   const [editing, setEditing] = useState<string>();
   const test = async (r: Integration) => {
     const res = await api<{ ok: boolean; error?: string }>(`${base}/${r.id}/test`, { method: 'POST' });
@@ -634,30 +799,44 @@ function IntegrationList({ base, rows, reload, label, options }: { base: string;
     await api(`${base}/${r.id}`, { method: 'PATCH', json: { enabled: !r.enabled } }).catch((e: Error) => toast(e.message));
     reload();
   };
+  if (rows && !rows.length) {
+    return <div className="settings-empty"><p>{emptyText ?? 'None yet.'}</p></div>;
+  }
   return (
     <ul className="rows">
-      {rows?.map((r) => (
-        <li key={r.id} className={`row${editing === r.id ? ' row-open' : ''}`}>
-          <div className="row-main">
-            <span className="row-title">{r.name}{!r.enabled && <small className="muted"> (paused)</small>}</span>
-            <small className="muted">{label(r)}</small>
-            {r.disabledUntil && new Date(r.disabledUntil) > new Date() ? <small className="s-problem">Not responding, retrying {new Date(r.disabledUntil).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}{r.lastError ? `: ${r.lastError}` : ''}</small> : r.latencyMs ? <small className="s-available">Answering in {r.latencyMs} ms</small> : null}
-          </div>
-          <div className="row-actions">
-            {options && <button className="pill pill-glass" aria-expanded={editing === r.id} onClick={() => setEditing(editing === r.id ? undefined : r.id)}>Options</button>}
-            <button className="pill pill-glass" onClick={() => test(r)}>Test</button>
-            <button className="pill pill-glass" onClick={() => toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
-            <button className="pill pill-glass" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
-          </div>
-          {options && editing === r.id && (
-            <div className="row-detail">
-              <Form submit="Save options" fields={options} initial={toForm(options, r.options ?? {})}
-                onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(options, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+      {rows?.map((r) => {
+        const failing = Boolean(r.disabledUntil && new Date(r.disabledUntil) > new Date());
+        return (
+          <li key={r.id} className={`row${editing === r.id ? ' row-open' : ''}`}>
+            <div className="row-main">
+              <span className="row-title">
+                {r.name}
+                {!r.enabled ? <StatusPill tone="muted">Paused</StatusPill>
+                  : failing ? <StatusPill tone="bad">Failing</StatusPill>
+                  : r.latencyMs ? <StatusPill tone="ok">{r.latencyMs} ms</StatusPill> : null}
+              </span>
+              <small className="muted">{label(r)}</small>
+              {failing && (
+                <small className="s-problem">
+                  Not responding, retrying {new Date(r.disabledUntil!).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}{r.lastError ? `: ${r.lastError}` : ''}
+                </small>
+              )}
             </div>
-          )}
-        </li>
-      ))}
-      {rows && !rows.length && <li className="empty">None yet.</li>}
+            <div className="row-actions">
+              {options && <button className="pill pill-glass" aria-expanded={editing === r.id} onClick={() => setEditing(editing === r.id ? undefined : r.id)}>Options</button>}
+              <button className="pill pill-glass" onClick={() => test(r)}>Test</button>
+              <button className="pill pill-glass" onClick={() => toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
+              <button className="pill pill-glass pill-danger" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
+            </div>
+            {options && editing === r.id && (
+              <div className="row-detail">
+                <Form submit="Save options" onCancel={() => setEditing(undefined)} fields={options} initial={toForm(options, r.options ?? {})}
+                  onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(options, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+              </div>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -675,23 +854,45 @@ function Indexers() {
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
   return (
     <>
-    <Panel title="Indexers" lede="The sites Muse 360 searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically.">
-      <IntegrationList base="/indexers" rows={data} reload={reload} options={options} label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`} />
-      <div className="toolbar">
-        <button className="pill pill-white" onClick={() => setMode('prowlarr')}>Bring them in from Prowlarr</button>
-        <button className="pill pill-glass" onClick={() => setMode('manual')}>Add one by hand</button>
-      </div>
+    <Panel
+      title="Indexers"
+      lede="The sites Muse 360 searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically."
+      actions={
+        <>
+          <button className="pill pill-white" onClick={() => setMode(mode === 'prowlarr' ? undefined : 'prowlarr')}>Bring them in from Prowlarr</button>
+          <button className="pill pill-glass" onClick={() => setMode(mode === 'manual' ? undefined : 'manual')}>Add one by hand</button>
+        </>
+      }
+    >
+      <IntegrationList
+        base="/indexers"
+        rows={data}
+        reload={reload}
+        options={options}
+        emptyText="No indexers configured yet. Import them in one step from Prowlarr or add a Torznab / Newznab indexer by hand."
+        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`}
+      />
       {mode === 'prowlarr' && (
-        <Form submit="Bring in indexers" fields={[{ name: 'url', label: 'Prowlarr address', type: 'url', placeholder: 'http://192.168.1.10:9696', required: true }, { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Settings → General in Prowlarr.' }]}
-          onSubmit={async (v) => { const r = await api<{ added: number; total: number }>('/indexers/prowlarr', { json: v }); toast(`Added ${r.added} of ${r.total} indexers.`); setMode(undefined); reload(); }} />
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Import from Prowlarr</strong>
+          </div>
+          <Form submit="Bring in indexers" onCancel={() => setMode(undefined)} fields={[{ name: 'url', label: 'Prowlarr address', type: 'url', placeholder: 'http://192.168.1.10:9696', required: true }, { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Settings → General in Prowlarr.' }]}
+            onSubmit={async (v) => { const r = await api<{ added: number; total: number }>('/indexers/prowlarr', { json: v }); toast(`Added ${r.added} of ${r.total} indexers.`); setMode(undefined); reload(); }} />
+        </div>
       )}
       {mode === 'manual' && (
-        <Form submit="Test and add" fields={[
-          { name: 'implementation', label: 'Type', type: 'select', options: [['torznab', 'Torznab (torrents)'], ['newznab', 'Newznab (Usenet)']] },
-          { name: 'name', label: 'Name', required: true },
-          { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'https://indexer.example/api' },
-          { name: 'apiKey', label: 'API key', type: 'password' },
-        ]} onSubmit={async (v) => { await api('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } }); setMode(undefined); reload(); }} />
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Add indexer manually</strong>
+          </div>
+          <Form submit="Test and add" onCancel={() => setMode(undefined)} fields={[
+            { name: 'implementation', label: 'Type', type: 'select', options: [['torznab', 'Torznab (torrents)'], ['newznab', 'Newznab (Usenet)'], ['slskd', 'Soulseek (slskd — music)']] },
+            { name: 'name', label: 'Name', required: true },
+            { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'https://indexer.example/api' },
+            { name: 'apiKey', label: 'API key', type: 'password' },
+          ]} onSubmit={async (v) => { await api('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } }); setMode(undefined); reload(); }} />
+        </div>
       )}
     </Panel>
     <ReleasePushPanel />
@@ -708,7 +909,7 @@ const CLIENT_OPTION_FIELDS: Field[] = [
 
 const CLIENTS: [string, string, 'user' | 'key' | 'password'][] = [
   ['qbittorrent', 'qBittorrent', 'user'], ['transmission', 'Transmission', 'user'], ['deluge', 'Deluge', 'password'], ['rtorrent', 'rTorrent', 'user'],
-  ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'],
+  ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'], ['slskd', 'Soulseek (slskd)', 'key'],
 ];
 function Clients() {
   const { data, reload } = useApi<Integration[]>('/download-clients');
@@ -717,19 +918,34 @@ function Clients() {
   return (
     <>
     <Panel title="Download clients" lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client and imports them when they finish.">
-      <IntegrationList base="/download-clients" rows={data} reload={reload} options={CLIENT_OPTION_FIELDS} label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`} />
-      <div className="chips" role="group" aria-label="Add a download client">
-        {CLIENTS.map(([id, name]) => <button key={id} aria-pressed={impl === id} onClick={() => setImpl(impl === id ? undefined : id)}>{name}</button>)}
+      <IntegrationList
+        base="/download-clients"
+        rows={data}
+        reload={reload}
+        options={CLIENT_OPTION_FIELDS}
+        emptyText="No download clients connected yet. Pick a torrent or Usenet client below to add one."
+        label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`}
+      />
+      <div className="panel-sub">
+        <h3 className="sub-label">Add a download client</h3>
+        <div className="chips" role="group" aria-label="Add a download client">
+          {CLIENTS.map(([id, name]) => <button key={id} aria-pressed={impl === id} onClick={() => setImpl(impl === id ? undefined : id)}>{name}</button>)}
+        </div>
+        {impl && (
+          <div className="settings-subcard">
+            <div className="subcard-head">
+              <strong>Connect {CLIENTS.find((c) => c[0] === impl)![1]}</strong>
+            </div>
+            <Form key={impl} submit="Test and add" onCancel={() => setImpl(undefined)} initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }} fields={[
+              { name: 'name', label: 'Name', required: true },
+              { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'http://192.168.1.10:8080' },
+              ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
+              ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
+              { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps Muse 360’s downloads apart from everything else.' },
+            ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
+          </div>
+        )}
       </div>
-      {impl && (
-        <Form key={impl} submit="Test and add" initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }} fields={[
-          { name: 'name', label: 'Name', required: true },
-          { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'http://192.168.1.10:8080' },
-          ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
-          ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
-          { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps Muse 360’s downloads apart from everything else.' },
-        ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
-      )}
     </Panel>
     <PathMappings clients={data ?? []} />
     <ConfigPanel section="downloads" />
@@ -749,17 +965,27 @@ function PathMappings({ clients }: { clients: { id: string; name: string }[] }) 
         <ul className="rows">
           {data.map((m) => (
             <li key={m.id} className="row">
-              <div className="row-main"><span className="row-title">{name(m.clientId)}: <code>{m.remote}</code> is <code>{m.local}</code> for Muse 360</span></div>
-              <button className="pill pill-glass" onClick={async () => { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); }}>Remove</button>
+              <div className="row-main">
+                <span className="row-title">
+                  <StatusPill tone="muted">{name(m.clientId)}</StatusPill>
+                  <code>{m.remote}</code> <span className="muted">→</span> <code>{m.local}</code>
+                </span>
+              </div>
+              <div className="row-actions">
+                <button className="pill pill-glass pill-danger" onClick={async () => { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); }}>Remove</button>
+              </div>
             </li>
           ))}
         </ul>
       )}
-      <Form submit="Add" fields={[
-        { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
-        { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true },
-        { name: 'local', label: 'Muse 360 sees it as', placeholder: '/mnt/data/downloads', required: true },
-      ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); }} />
+      <div className={data.length > 0 ? 'panel-sub' : undefined}>
+        {data.length > 0 && <h3 className="sub-label">Add a mapping</h3>}
+        <Form submit="Add" fields={[
+          { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
+          { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true, mono: true },
+          { name: 'local', label: 'Muse 360 sees it as', placeholder: '/mnt/data/downloads', required: true, mono: true },
+        ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); }} />
+      </div>
     </Panel>
   );
 }
@@ -771,15 +997,15 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
     title: 'Importing files',
     lede: 'What Muse 360 does with a file once it’s downloaded.',
     fields: [
-      { name: 'renameOnImport', label: 'Rename files on import', type: 'checkbox', hint: 'Uses the naming format above. Off keeps the original name, still in the title’s folder.' },
+      { group: 'Renaming & formatting', name: 'renameOnImport', label: 'Rename files on import', type: 'checkbox', hint: 'Uses the naming format above. Off keeps the original name, still in the title’s folder.' },
       { name: 'colonReplacement', label: 'Colons in titles become', type: 'select', options: [['delete', 'Nothing (Mission Impossible)'], ['dash', 'A dash (Mission- Impossible)'], ['spaceDash', 'Space and dash (Mission - Impossible)'], ['smart', 'Smart: “ - ” between words, “-” in numbers like 12-30']] },
       { name: 'multiEpisodeStyle', label: 'Files with several episodes are named', type: 'select', options: [['prefixedRange', 'S01E01-E03'], ['range', 'S01E01-03'], ['repeat', 'S01E01E02E03'], ['duplicate', 'S01E01.S01E02.S01E03']] },
-      { name: 'importExtraFiles', label: 'Bring extra files along', type: 'checkbox', hint: 'Subtitles and the like.' },
-      { name: 'extraFileExtensions', label: 'Extra file types', placeholder: 'srt,ass,nfo', hint: 'Comma separated. Only files named like the video come along.' },
+      { group: 'Extra files & upgrades', name: 'importExtraFiles', label: 'Bring extra files along', type: 'checkbox', hint: 'Subtitles and the like.' },
+      { name: 'extraFileExtensions', label: 'Extra file types', placeholder: 'srt,ass,nfo', mono: true, hint: 'Comma separated. Only files named like the video come along.' },
       { name: 'propers', label: 'Propers and repacks', type: 'select', hint: 'Fixed re-releases of the same file.', options: [['preferAndUpgrade', 'Prefer them, and replace a file of the same quality'], ['doNotUpgrade', 'Prefer them, but don’t replace a file I have'], ['doNotPrefer', 'Treat them like any other release']] },
-      { name: 'minFreeSpaceMb', label: 'Free space to keep on the library drive', type: 'size', zero: 'No check', hint: 'Only checked when a file has to be copied; hardlinks take no space.' },
+      { group: 'Disk safety & recycle bin', name: 'minFreeSpaceMb', label: 'Free space to keep on the library drive', type: 'size', zero: 'No check', hint: 'Only checked when a file has to be copied; hardlinks take no space.' },
       { name: 'deleteEmptyFolders', label: 'Remove empty folders', type: 'checkbox', hint: 'Those left behind after a rename, upgrade or removal.' },
-      { name: 'recycleBinPath', label: 'Recycle bin folder', placeholder: 'A .recycle folder in each library folder', hint: 'Replaced and removed files go here, so you can undo.' },
+      { name: 'recycleBinPath', label: 'Recycle bin folder', placeholder: 'A .recycle folder in each library folder', mono: true, hint: 'Replaced and removed files go here, so you can undo.' },
       { name: 'recycleBinDays', label: 'Empty the recycle bin after', type: 'number', unit: 'days', zero: 'Never', hint: 'Leave empty to keep files until you empty it yourself.' },
     ],
   },
@@ -797,13 +1023,13 @@ const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: string;
     title: 'Release searching',
     lede: 'Limits that apply to every indexer.',
     fields: [
-      { name: 'rssIntervalMinutes', label: 'Check indexers for new releases every', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Searches still run when you add a title.' },
-      { name: 'minimumAgeMinutes', label: 'Usenet: wait until a post is this old', type: 'number', unit: 'minutes', zero: 'No wait', hint: 'Gives new posts time to reach every server.' },
-      { name: 'retentionDays', label: 'Usenet: your provider keeps posts for', type: 'number', unit: 'days', zero: 'No limit', hint: 'Older posts are skipped.' },
-      { name: 'maximumSizeMb', label: 'Skip releases larger than', type: 'size', zero: 'No limit' },
+      { group: 'Feeds & scheduling', name: 'rssIntervalMinutes', label: 'Check indexers for new releases every', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Searches still run when you add a title.' },
       { name: 'backgroundSearchesPerRun', label: 'Titles to search in the background every 6 hours', type: 'number', zero: 'Off', hint: 'Missing titles first, then upgrades, longest-unsearched first. Keep it low so indexers don’t limit you.' },
       { name: 'movieAvailability', label: 'Start looking for a movie once it’s', type: 'select', options: [['released', 'Out on disc or streaming'], ['inCinemas', 'In cinemas (expect camcorder copies at first)'], ['announced', 'Announced (searches before anything exists)']] },
       { name: 'availabilityDaysEarly', label: 'Start looking this early', type: 'number', unit: 'days before', zero: '0', hint: 'Good copies often appear a little before the official date.' },
+      { group: 'Usenet & size limits', name: 'minimumAgeMinutes', label: 'Usenet: wait until a post is this old', type: 'number', unit: 'minutes', zero: 'No wait', hint: 'Gives new posts time to reach every server.' },
+      { name: 'retentionDays', label: 'Usenet: your provider keeps posts for', type: 'number', unit: 'days', zero: 'No limit', hint: 'Older posts are skipped.' },
+      { name: 'maximumSizeMb', label: 'Skip releases larger than', type: 'size', zero: 'No limit' },
     ],
   },
 };
@@ -833,17 +1059,30 @@ function MetadataKeys() {
     reload();
   };
   const key = (set: boolean) => (set ? 'Yours is set (leave empty to keep it)' : undefined);
+  const hasAnyCustom = data.tmdb || data.tvdb || data.omdb || data.opensubtitles;
   return (
-    <Panel title="Metadata keys" lede="Muse 360 comes with its own TMDB and TheTVDB keys. To use yours instead (or enable SRT subtitle search), add them here.">
+    <Panel title="Metadata keys" lede="Muse 360 comes with its own TMDB and TheTVDB keys. Add your own below to override them or unlock OMDb scores and OpenSubtitles SRT search.">
+      <div className="keys-strip">
+        <div className="key-card"><span>TMDB</span><StatusPill tone={data.tmdb ? 'ok' : 'info'}>{data.tmdb ? 'Custom' : 'Built-in'}</StatusPill></div>
+        <div className="key-card"><span>TheTVDB</span><StatusPill tone={data.tvdb ? 'ok' : 'info'}>{data.tvdb ? 'Custom' : 'Built-in'}</StatusPill></div>
+        <div className="key-card"><span>OMDb</span><StatusPill tone={data.omdb ? 'ok' : 'muted'}>{data.omdb ? 'Active' : 'Optional'}</StatusPill></div>
+        <div className="key-card"><span>OpenSubtitles</span><StatusPill tone={data.opensubtitles ? 'ok' : 'muted'}>{data.opensubtitles ? 'Active' : 'Optional'}</StatusPill></div>
+      </div>
       <Form fields={[
         { name: 'tmdb', label: 'TMDB key', type: 'password', placeholder: key(data.tmdb), hint: 'themoviedb.org → Settings → API.' },
         { name: 'tvdb', label: 'TheTVDB key', type: 'password', placeholder: key(data.tvdb), hint: 'thetvdb.com → Dashboard → API keys.' },
         { name: 'omdb', label: 'OMDb key (optional)', type: 'password', placeholder: key(data.omdb), hint: 'Adds IMDb, Rotten Tomatoes and Metacritic scores to title pages. Free at omdbapi.com → API key.' },
-        { name: 'opensubtitles', label: 'OpenSubtitles key (optional)', type: 'password', placeholder: key(data.opensubtitles), hint: 'Enables searching and downloading clean SRT subtitles from each title’s Plex tab.' },
+        { name: 'opensubtitles', label: 'OpenSubtitles key (optional)', type: 'password', placeholder: key(data.opensubtitles), hint: 'Enables searching and downloading clean SRT subtitles automatically and from each title’s Plex tab.' },
       ]} onSubmit={async (v) => save(Object.fromEntries(Object.entries(v).filter(([, x]) => x)))} />
-      {(data.tmdb || data.tvdb) && <button className="link-btn" onClick={() => save({ tmdb: null, tvdb: null })}>Go back to Muse 360’s keys</button>}
-      {data.omdb && <button className="link-btn" onClick={() => save({ omdb: null })}>Remove the OMDb key</button>}
-      {data.opensubtitles && <button className="link-btn" onClick={() => save({ opensubtitles: null })}>Remove the OpenSubtitles key</button>}
+      {hasAnyCustom && (
+        <div className="panel-sub">
+          <div className="toolbar">
+            {(data.tmdb || data.tvdb) && <button className="pill pill-glass pill-sm" onClick={() => save({ tmdb: null, tvdb: null })}>Reset to Muse 360’s TMDB/TVDB keys</button>}
+            {data.omdb && <button className="pill pill-glass pill-sm pill-danger" onClick={() => save({ omdb: null })}>Remove OMDb key</button>}
+            {data.opensubtitles && <button className="pill pill-glass pill-sm pill-danger" onClick={() => save({ opensubtitles: null })}>Remove OpenSubtitles key</button>}
+          </div>
+        </div>
+      )}
     </Panel>
   );
 }
@@ -855,6 +1094,9 @@ const NAMING: Field[] = [
   { name: 'seriesFolder', label: 'Show folder' },
   { name: 'seasonFolder', label: 'Season folder' },
   { name: 'episodeFile', label: 'Episode file' },
+  { name: 'artistFolder', label: 'Artist folder' },
+  { name: 'albumFolder', label: 'Album folder' },
+  { name: 'trackFile', label: 'Track file' },
 ];
 function Files() {
   return (
@@ -862,6 +1104,7 @@ function Files() {
       <NamingStudio />
       <SubtitlesPanel />
       <ConfigPanel section="media" />
+      <MusicPostProcessPanel />
     </>
   );
 }
@@ -904,21 +1147,36 @@ function SubtitlesPanel() {
     }
   };
   return (
-    <Panel title="Automatic subtitles" lede="Fetch clean SRT sidecar subtitles via OpenSubtitles after imports and on a 6-hour schedule so Plex and Jellyfin direct play instead of burning in image subtitles.">
+    <Panel
+      title="Automatic subtitles"
+      lede="Fetch clean SRT sidecar subtitles via OpenSubtitles after imports and on a 6-hour schedule so Plex and Jellyfin direct play instead of burning in image subtitles."
+      badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.configured ? (data.enabled ? 'Active' : 'Off') : 'Key needed'}</StatusPill>}
+      actions={
+        <button type="button" className="pill pill-glass" disabled={syncing || !data.configured} onClick={() => void runNow()}>
+          {syncing ? 'Scanning library…' : 'Scan for missing subtitles now'}
+        </button>
+      }
+    >
       {!data.configured && (
-        <div className="callout">
+        <div className="callout callout-warn">
           <strong>OpenSubtitles key needed</strong>
-          <p className="muted">Add your OpenSubtitles API key in Settings → Metadata keys (or set <code>OPENSUBTITLES_API_KEY</code>) to enable automatic SRT downloads.</p>
+          <p className="muted">Add your OpenSubtitles API key in <a href="#/settings?s=keys" className="link-btn">Settings → Metadata keys</a> (or set <code>OPENSUBTITLES_API_KEY</code>) to enable automatic SRT downloads.</p>
         </div>
       )}
-      <div className="form">
-        <label className="switch">
+      <div className="settings-list">
+        <label className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Automatically fetch missing SRT subtitles</span>
+            <small className="muted">Runs right after each import and checks the library every 6 hours.</small>
+          </span>
           <input type="checkbox" checked={data.enabled} disabled={busy} onChange={(e) => void save({ enabled: e.target.checked })} />
-          <span>Automatically fetch missing SRT subtitles</span>
         </label>
-        <div>
-          <small className="muted">Preferred languages</small>
-          <div className="chips" role="group" aria-label="Preferred subtitle languages" style={{ marginTop: '0.35rem' }}>
+        <div className="setting-row setting-row-block">
+          <div className="setting-row-main">
+            <span className="setting-row-title">Preferred languages</span>
+            <small className="muted">Pick one or more languages to download as sidecar <code>.srt</code> files.</small>
+          </div>
+          <div className="chips" role="group" aria-label="Preferred subtitle languages">
             {SUB_LANGS.map(([code, label]) => (
               <button key={code} type="button" aria-pressed={data.languages.includes(code)} disabled={busy} onClick={() => toggleLang(code)}>
                 {label}
@@ -926,19 +1184,20 @@ function SubtitlesPanel() {
             ))}
           </div>
         </div>
-        <label className="switch">
+        <label className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Replace 4K PGS/ASS burn-in traps with clean SRT sidecars</span>
+            <small className="muted">Prevents image subtitles from forcing expensive 4K HDR video transcodes.</small>
+          </span>
           <input type="checkbox" checked={data.fix4kBurnIn} disabled={busy} onChange={(e) => void save({ fix4kBurnIn: e.target.checked })} />
-          <span>Replace 4K PGS/ASS burn-in traps with clean SRT sidecars</span>
         </label>
-        <label className="switch">
+        <label className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Prefer SDH (hearing impaired) subtitles</span>
+            <small className="muted">Include speaker labels and sound descriptions when available.</small>
+          </span>
           <input type="checkbox" checked={data.hearingImpaired} disabled={busy} onChange={(e) => void save({ hearingImpaired: e.target.checked })} />
-          <span>Prefer SDH (hearing impaired) subtitles</span>
         </label>
-        <div className="toolbar">
-          <button type="button" className="pill pill-glass" disabled={syncing || !data.configured} onClick={() => void runNow()}>
-            {syncing ? 'Scanning library…' : 'Scan for missing subtitles now'}
-          </button>
-        </div>
       </div>
     </Panel>
   );
@@ -965,7 +1224,7 @@ function searchIndex(): Found[] {
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr', 'Tautulli'),
-    ...extra('account', 'Password', 'API key', 'Trakt', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
+    ...extra('account', 'Password', 'API key', 'Trakt', 'ListenBrainz', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
   ];
 }
 
@@ -986,6 +1245,8 @@ const EVENT_LABEL: Record<string, string> = {
   'playback.started': 'Playback started', 'playback.transcode': 'Video transcoding alert', 'playback.concurrent': 'Too many concurrent streams', 'media.digest': 'Weekly “Recently added” digest',
 };
 
+const ESSENTIAL_EVENTS = ['imported', 'failed', 'request.created', 'request.available', 'health'];
+
 type PlaybackPolicyCfg = {
   concurrentLimit: number; enforceConcurrent: boolean; autoStopPausedMinutes: number; pausedMessage: string;
   guard4kTranscode: 'off' | 'alert' | 'grab1080p' | 'stop'; transcode4kMessage: string; exemptUserIds: string[]; dryRun: boolean;
@@ -1002,7 +1263,11 @@ function PlaybackPolicies() {
     reload();
   };
   return (
-    <Panel title="Automated stream policies" lede="Automatically handle long-paused streams, 4K transcodes, or concurrent stream limits on Plex. Leave Dry run on to preview actions in Activity before stopping streams.">
+    <Panel
+      title="Automated stream policies"
+      lede="Automatically handle long-paused streams, 4K transcodes, or concurrent stream limits on Plex. Leave Dry run on to preview actions in Activity before stopping streams."
+      badge={data.dryRun ? <StatusPill tone="warn">Dry run</StatusPill> : <StatusPill tone="ok">Enforcing</StatusPill>}
+    >
       <Form
         key={JSON.stringify(data)}
         submit="Save stream policies"
@@ -1016,10 +1281,11 @@ function PlaybackPolicies() {
           transcode4kMessage: data.transcode4kMessage,
         }}
         fields={[
-          { name: 'dryRun', label: 'Dry run (log & alert only — don’t actually stop streams)', type: 'checkbox' },
-          { name: 'autoStopPausedMinutes', label: 'Auto-stop streams paused longer than', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Frees up transcode slots and server RAM.' },
+          { group: 'Safety', name: 'dryRun', label: 'Dry run (log & alert only — don’t actually stop streams)', type: 'checkbox', hint: 'Recommended while tuning thresholds.' },
+          { group: 'Paused streams', name: 'autoStopPausedMinutes', label: 'Auto-stop streams paused longer than', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Frees up transcode slots and server RAM.' },
           { name: 'pausedMessage', label: 'Paused-stream message shown on Plex' },
           {
+            group: '4K transcode guard',
             name: 'guard4kTranscode',
             label: 'When a remote 4K video transcode starts',
             type: 'select',
@@ -1031,7 +1297,7 @@ function PlaybackPolicies() {
             ],
           },
           { name: 'transcode4kMessage', label: '4K transcode message shown on Plex' },
-          { name: 'concurrentLimit', label: 'Concurrent streams per person limit', type: 'number', unit: 'streams', zero: 'Off' },
+          { group: 'Concurrent streams', name: 'concurrentLimit', label: 'Concurrent streams per person limit', type: 'number', unit: 'streams', zero: 'Off' },
           { name: 'enforceConcurrent', label: 'Auto-stop streams over the concurrent limit', type: 'checkbox' },
         ]}
         onSubmit={async (v) => {
@@ -1052,8 +1318,11 @@ function PlaybackPolicies() {
         }}
       />
       {users && users.length > 0 && (
-        <div className="form">
-          <p className="muted">VIP / exempt from auto-stop:</p>
+        <div className="panel-sub">
+          <div className="setting-row-main">
+            <h3 className="sub-label">VIP / exempt from auto-stop</h3>
+            <small className="muted">Selected people are never automatically stopped by stream policies.</small>
+          </div>
           <div className="chips" role="group" aria-label="Exempt users">
             {users.map((u) => (
               <button key={u.id} type="button" aria-pressed={data.exemptUserIds.includes(u.id)} onClick={() => void toggleExempt(u.id)}>
@@ -1070,37 +1339,76 @@ function PlaybackPolicies() {
 function Notifications() {
   const { data, reload } = useApi<{ id: string; name: string; kind: string; eventTypes: string[] }[]>('/notifications');
   const [kind, setKind] = useState<string>();
-  const [events, setEvents] = useState<string[]>(['imported', 'failed', 'request.created', 'request.available', 'health']);
+  const [events, setEvents] = useState<string[]>(ESSENTIAL_EVENTS);
+  const allEventKeys = Object.keys(EVENT_LABEL);
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
   return (
     <>
     <Panel title="Notifications" lede="Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.">
-      {data && data.length > 0 && (
+      {data && data.length > 0 ? (
         <ul className="rows">
           {data.map((c) => (
             <li key={c.id} className="row">
-              <div className="row-main"><span className="row-title">{c.name}</span><small className="muted">{CHANNELS[c.kind]?.label ?? c.kind}: {c.eventTypes.map((e) => EVENT_LABEL[e] ?? e).join(', ')}</small></div>
-              <button className="pill pill-glass" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
+              <div className="row-main">
+                <span className="row-title">
+                  {c.name}
+                  <StatusPill tone="info">{CHANNELS[c.kind]?.label ?? c.kind}</StatusPill>
+                </span>
+                <small className="muted">{c.eventTypes.map((e) => EVENT_LABEL[e] ?? e).join(', ')}</small>
+              </div>
+              <div className="row-actions">
+                <button className="pill pill-glass pill-danger" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
+              </div>
             </li>
           ))}
         </ul>
-      )}
-      <BrowserPush onDone={reload} />
-      <div className="chips" role="group" aria-label="Add a channel">
-        {Object.entries(CHANNELS).map(([id, c]) => <button key={id} aria-pressed={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
+      ) : data ? (
+        <div className="settings-empty">
+          <p>No notification channels configured yet. Turn on browser push alerts or add Discord, ntfy, Telegram, Pushover, Email, Webhook, or Apprise below.</p>
+        </div>
+      ) : null}
+
+      <div className="settings-list">
+        <div className="setting-row">
+          <div className="setting-row-main">
+            <span className="setting-row-title">Browser notifications</span>
+            <small className="muted">Receive native desktop or mobile notifications on this device.</small>
+          </div>
+          <BrowserPush onDone={reload} />
+        </div>
       </div>
-      {kind && (
-        <>
-          <fieldset className="checks">
-            <legend>Send a message when</legend>
-            {Object.entries(EVENT_LABEL).map(([e, l]) => (
-              <label key={e} className="switch"><input type="checkbox" checked={events.includes(e)} onChange={(x) => setEvents(x.target.checked ? [...events, e] : events.filter((y) => y !== e))} /> <span>{l}</span></label>
-            ))}
-          </fieldset>
-          <Form key={kind} submit="Send test and save" initial={{ name: CHANNELS[kind]!.label }} fields={[{ name: 'name', label: 'Name', required: true }, ...CHANNELS[kind]!.fields]}
-            onSubmit={async ({ name, ...v }) => { await api('/notifications', { json: { name, config: toConfig(v), eventTypes: events } }); toast('Test sent and saved.'); setKind(undefined); reload(); }} />
-        </>
-      )}
+
+      <div className="panel-sub">
+        <h3 className="sub-label">Add a notification channel</h3>
+        <div className="chips" role="group" aria-label="Add a channel">
+          {Object.entries(CHANNELS).map(([id, c]) => <button key={id} aria-pressed={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
+        </div>
+        {kind && (
+          <div className="settings-subcard">
+            <div className="subcard-head">
+              <strong>Add {CHANNELS[kind]!.label}</strong>
+            </div>
+            <div className="settings-stack">
+              <div className="checks-head">
+                <span className="sub-label">Send a message when ({events.length} selected)</span>
+                <div className="checks-quick">
+                  <button type="button" onClick={() => setEvents(allEventKeys)}>All</button>
+                  <button type="button" onClick={() => setEvents(ESSENTIAL_EVENTS)}>Essential</button>
+                  <button type="button" onClick={() => setEvents([])}>None</button>
+                </div>
+              </div>
+              <fieldset className="checks-grid">
+                <legend className="sr-only">Send a message when</legend>
+                {Object.entries(EVENT_LABEL).map(([e, l]) => (
+                  <label key={e} className="switch small"><input type="checkbox" checked={events.includes(e)} onChange={(x) => setEvents(x.target.checked ? [...events, e] : events.filter((y) => y !== e))} /> <span>{l}</span></label>
+                ))}
+              </fieldset>
+            </div>
+            <Form key={kind} submit="Send test and save" onCancel={() => setKind(undefined)} initial={{ name: CHANNELS[kind]!.label }} fields={[{ name: 'name', label: 'Name', required: true }, ...CHANNELS[kind]!.fields]}
+              onSubmit={async ({ name, ...v }) => { await api('/notifications', { json: { name, config: toConfig(v), eventTypes: events } }); toast('Test sent and saved.'); setKind(undefined); reload(); }} />
+          </div>
+        )}
+      </div>
     </Panel>
     <PlaybackPolicies />
     </>
@@ -1111,7 +1419,7 @@ function Notifications() {
 export function BrowserPush({ onDone }: { onDone?: () => void }) {
   const supported = 'serviceWorker' in navigator && 'PushManager' in window;
   const [state, setState] = useState<'idle' | 'busy' | 'on'>('idle');
-  if (!supported) return <p className="muted">This browser can’t show notifications from Muse 360. On iPhone, add Muse 360 to your Home Screen first.</p>;
+  if (!supported) return <StatusPill tone="muted">Unavailable in this browser</StatusPill>;
   const turnOn = async () => {
     setState('busy');
     try {
@@ -1130,8 +1438,8 @@ export function BrowserPush({ onDone }: { onDone?: () => void }) {
       toast((e as Error).message);
     }
   };
-  return state === 'on' ? <p className="s-available">Notifications are on for this browser.</p>
-    : <button className="pill pill-glass" disabled={state === 'busy'} onClick={turnOn}>Turn on notifications in this browser</button>;
+  return state === 'on' ? <StatusPill tone="ok">Enabled on this browser</StatusPill>
+    : <button className="pill pill-glass pill-sm" disabled={state === 'busy'} onClick={turnOn}>{state === 'busy' ? 'Enabling…' : 'Turn on notifications in this browser'}</button>;
 }
 
 // ---------- People ----------
@@ -1180,23 +1488,39 @@ function People() {
   };
   return (
     <>
-    <Panel title="People" lede="Everyone who can use Muse 360. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them. Invite anyone else with a link.">
-      <div className="toolbar">
-        {accounts?.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
-        {accounts?.jellyfin && <button className="pill pill-glass" onClick={() => importFrom('/users/import-jellyfin', jfName)}>Add everyone from {jfName}</button>}
-        <button className="pill pill-glass" onClick={() => setAdding((a) => !a)}>Add a person</button>
-      </div>
+    <Panel
+      title="People"
+      lede="Everyone who can use Muse 360. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them."
+      actions={
+        <>
+          {accounts?.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
+          {accounts?.jellyfin && <button className="pill pill-glass" onClick={() => importFrom('/users/import-jellyfin', jfName)}>Add everyone from {jfName}</button>}
+          <button className="pill pill-white" onClick={() => setAdding((a) => !a)}>Add a person</button>
+        </>
+      }
+    >
       {adding && (
-        <Form submit="Add person" fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex, Jellyfin or Emby.' }]}
-          onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Add a person</strong>
+          </div>
+          <Form submit="Add person" onCancel={() => setAdding(false)} fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex, Jellyfin or Emby.' }]}
+            onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
+        </div>
       )}
-      <ul className="members">
-        {data?.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} open={open === u.id} toggle={() => setOpen(open === u.id ? undefined : u.id)} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={() => { reload(); reloadSharing(); }}
-          sharing={sharing?.available ? sharing : undefined} />)}
-      </ul>
-      <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
+      {data && data.length > 0 ? (
+        <ul className="members">
+          {data.map((u) => <Person key={u.id} u={u} you={u.id === me?.id} open={open === u.id} toggle={() => setOpen(open === u.id ? undefined : u.id)} people={data} accounts={accounts} jfName={jfName} patch={(b) => patch(u, b)} reload={() => { reload(); reloadSharing(); }}
+            sharing={sharing?.available ? sharing : undefined} />)}
+        </ul>
+      ) : data ? (
+        <div className="settings-empty">
+          <p>No user accounts yet. Add a person or import everyone from Plex or Jellyfin.</p>
+        </div>
+      ) : null}
       <PlexLifecycle onChange={() => { reload(); reloadSharing(); }} />
     </Panel>
+    <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
     <RequestRulesPanel people={data ?? []} />
     </>
   );
@@ -1212,7 +1536,7 @@ type RequestRuleRow = {
 function RequestRulesPanel({ people }: { people: UserRow[] }) {
   const { data: rules, reload } = useApi<RequestRuleRow[]>('/request-rules');
   const { data: targets } = useApi<{ id: string; name: string }[]>('/quality/targets');
-  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>('/roots');
+  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>('/root-folders');
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState('');
   const [mediaType, setMediaType] = useState<string>('');
@@ -1273,15 +1597,24 @@ function RequestRulesPanel({ people }: { people: UserRow[] }) {
   };
 
   return (
-    <Panel title="Request routing rules" lede="Automatically route incoming requests to a Quality Target, root folder, or approval mode based on media type, genre, language, or 4K flag.">
-      <div className="toolbar">
-        <button type="button" className="pill pill-glass" onClick={() => setAdding((a) => !a)}>{adding ? 'Cancel' : 'Add a routing rule'}</button>
-      </div>
+    <Panel
+      title="Request routing rules"
+      lede="Automatically route incoming requests to a Quality Target, root folder, or approval mode based on media type, genre, language, or 4K flag."
+      actions={
+        !adding && <button type="button" className="pill pill-glass" onClick={() => setAdding(true)}>Add a routing rule</button>
+      }
+    >
       {adding && (
-        <div className="form" style={{ marginBottom: '1rem' }}>
-          <label>Rule name<input aria-label="Rule name" placeholder="e.g. Anime → 1080p Anime folder" value={name} onChange={(e) => setName(e.target.value)} /></label>
-          <div className="member-fields">
-            <label className="select-label">Media type
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>New routing rule</strong>
+          </div>
+          <label className="stacked-field">
+            Rule name
+            <input aria-label="Rule name" placeholder="e.g. Anime → 1080p Anime folder" value={name} onChange={(e) => setName(e.target.value)} />
+          </label>
+          <div className="field-grid">
+            <label className="stacked-field">Media type
               <select value={mediaType} onChange={(e) => setMediaType(e.target.value)}>
                 <option value="">Any media type</option>
                 <option value="movie">Movies</option>
@@ -1289,28 +1622,32 @@ function RequestRulesPanel({ people }: { people: UserRow[] }) {
                 <option value="music">Music</option>
               </select>
             </label>
-            <label className="select-label">Resolution flag
+            <label className="stacked-field">Resolution flag
               <select value={is4k} onChange={(e) => setIs4k(e.target.value)}>
                 <option value="">Any</option>
                 <option value="true">4K requests only</option>
                 <option value="false">Standard (non-4K) only</option>
               </select>
             </label>
-            <label>Genres (comma separated)<input placeholder="Animation, Documentary" value={genres} onChange={(e) => setGenres(e.target.value)} /></label>
-            <label>Original languages (ISO code)<input placeholder="ja, ko" value={languages} onChange={(e) => setLanguages(e.target.value)} /></label>
-            <label className="select-label">Quality target
+            <label className="stacked-field">Genres (comma separated)
+              <input placeholder="Animation, Documentary" value={genres} onChange={(e) => setGenres(e.target.value)} />
+            </label>
+            <label className="stacked-field">Original languages (ISO code)
+              <input placeholder="ja, ko" value={languages} onChange={(e) => setLanguages(e.target.value)} />
+            </label>
+            <label className="stacked-field">Quality target
               <select value={targetId} onChange={(e) => setTargetId(e.target.value)}>
                 <option value="">Default quality target</option>
                 {targets?.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
             </label>
-            <label className="select-label">Root folder
+            <label className="stacked-field">Root folder
               <select value={rootFolderId} onChange={(e) => setRootFolderId(e.target.value)}>
                 <option value="">Default root folder</option>
                 {roots?.map((r) => <option key={r.id} value={r.id}>{r.path} ({r.kind})</option>)}
               </select>
             </label>
-            <label className="select-label">Approval override
+            <label className="stacked-field">Approval override
               <select value={autoApprove} onChange={(e) => setAutoApprove(e.target.value)}>
                 <option value="">Use person’s role</option>
                 <option value="true">Auto-approve</option>
@@ -1318,8 +1655,9 @@ function RequestRulesPanel({ people }: { people: UserRow[] }) {
               </select>
             </label>
           </div>
-          <div className="toolbar">
+          <div className="form-actions">
             <button type="button" className="pill pill-white" disabled={busy || !name.trim()} onClick={() => void create()}>{busy ? 'Saving…' : 'Save rule'}</button>
+            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => setAdding(false)}>Cancel</button>
           </div>
         </div>
       )}
@@ -1328,18 +1666,23 @@ function RequestRulesPanel({ people }: { people: UserRow[] }) {
           {rules.map((r) => (
             <li key={r.id} className="row">
               <div className="row-main">
-                <span className="row-title">{r.name}{!r.enabled && <small className="muted"> (paused)</small>}</span>
+                <span className="row-title">
+                  {r.name}
+                  {!r.enabled && <StatusPill tone="muted">Paused</StatusPill>}
+                </span>
                 <small className="muted">{summary(r)}</small>
               </div>
               <div className="row-actions">
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => del(`/request-rules/${r.id}`, r.name, reload)}>Remove</button>
+                <button type="button" className="pill pill-glass" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
+                <button type="button" className="pill pill-glass pill-danger" onClick={() => del(`/request-rules/${r.id}`, r.name, reload)}>Remove</button>
               </div>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="muted">No routing rules yet. All approved requests use your default quality target and root folder.</p>
+        <div className="settings-empty">
+          <p>No routing rules yet. All approved requests use your default quality target and root folder.</p>
+        </div>
       )}
     </Panel>
   );
@@ -1378,7 +1721,7 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
       <button className="member-toggle" aria-expanded={open} onClick={toggle}>
         <Face name={u.username} avatar={u.avatar} size={40} />
         <span className="member-head">
-          <span className="row-title">{u.username}{you && <small className="muted"> (you)</small>}</span>
+          <span className="row-title">{u.username}{you && <StatusPill tone="info">You</StatusPill>}</span>
           <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
         </span>
         <small className="muted member-role">{u.roles.includes('admin') ? 'Full control' : u.roles.length ? ROLES.filter(([r]) => u.roles.includes(r)).map(([, l]) => l).join(', ') : 'Can only browse'}</small>
@@ -1454,7 +1797,7 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
         </div>
       </section>
 
-      {!you && <section className="member-section"><div className="toolbar"><button className="pill pill-glass" onClick={remove}>Remove {u.username}</button></div></section>}
+      {!you && <section className="member-section"><div className="toolbar"><button className="pill pill-glass pill-danger" onClick={remove}>Remove {u.username}</button></div></section>}
       </>}
     </li>
   );
@@ -1467,44 +1810,66 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
   const [making, setMaking] = useState(false);
   const open = data?.filter((i) => !i.usedAt && new Date(i.expiresAt) > new Date()) ?? [];
   return (
-    <>
-      <h3>Invites</h3>
-      {open.length > 0 && (
+    <Panel
+      title="Invites"
+      lede="Send one-time invite links to friends or family — optionally pre-sharing Plex libraries and setting a guest trial expiration."
+      actions={
+        !making && <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>
+      }
+    >
+      {link && (
+        <div className="callout callout-ok">
+          <strong>Invite link ready</strong>
+          <p className="muted">Send this link to the person you’re inviting. It works once and is shown only now.</p>
+          <CopyBox value={link} label="invite link" />
+        </div>
+      )}
+      {making && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Create an invite</strong>
+          </div>
+          <Form submit="Make invite link" onCancel={() => setMaking(false)} fields={[
+            { name: 'note', label: 'Who it’s for', placeholder: 'Mum' },
+            { name: 'email', label: 'Email', hint: sharing ? 'Optional, unless you share Plex libraries below: Plex sends its invite there.' : 'Optional. Saved on their account.' },
+            { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] },
+            { name: 'accessDays', label: 'Plex access expires after (optional guest trial)', type: 'number', unit: 'days', zero: 'Never', hint: 'Automatically unshares Plex when the trial ends.' },
+            { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
+            ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { group: `Share libraries on ${sharing.server}`, hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? []),
+          ]}
+            onSubmit={async (v) => {
+              const send = v.send === 'true';
+              const plexLibraries = Object.keys(v).filter((k) => k.startsWith('plex:') && v[k] === 'true').map((k) => k.slice(5));
+              const accessDays = Number(v.accessDays) || 0;
+              const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(accessDays > 0 ? { accessDays } : {}), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
+              if (plexLibraries.length) onDone();
+              if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
+              else toast(`Invite emailed to ${v.email}.`);
+              setMaking(false);
+              reload();
+            }} />
+        </div>
+      )}
+      {open.length > 0 ? (
         <ul className="rows">
           {open.map((i) => (
             <li key={i.id} className="row">
               <div className="row-main">
                 <span className="row-title">{i.note || i.email || 'Invite link'}</span>
-                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(', ')}</small>
+                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(' · ')}</small>
               </div>
-              <button className="pill pill-glass" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel</button>
+              <div className="row-actions">
+                <button className="pill pill-glass pill-danger" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel</button>
+              </div>
             </li>
           ))}
         </ul>
-      )}
-      {link && <p className="callout">Send this link to the person you’re inviting. It works once and is shown only now. <code className="copy" onClick={() => { void navigator.clipboard?.writeText(link); toast('Copied.'); }}>{link}</code></p>}
-      {making ? (
-        <Form submit="Make invite link" fields={[
-          { name: 'note', label: 'Who it’s for', placeholder: 'Mum' },
-          { name: 'email', label: 'Email', hint: sharing ? 'Optional, unless you share Plex libraries below: Plex sends its invite there.' : 'Optional. Saved on their account.' },
-          { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] },
-          { name: 'accessDays', label: 'Plex access expires after (optional guest trial)', type: 'number', unit: 'days', zero: 'Never', hint: 'Automatically unshares Plex when the trial ends.' },
-          { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
-          ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? []),
-        ]}
-          onSubmit={async (v) => {
-            const send = v.send === 'true';
-            const plexLibraries = Object.keys(v).filter((k) => k.startsWith('plex:') && v[k] === 'true').map((k) => k.slice(5));
-            const accessDays = Number(v.accessDays) || 0;
-            const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(accessDays > 0 ? { accessDays } : {}), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
-            if (plexLibraries.length) onDone();
-            if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
-            else toast(`Invite emailed to ${v.email}.`);
-            setMaking(false);
-            reload();
-          }} />
-      ) : <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>}
-    </>
+      ) : !making && !link ? (
+        <div className="settings-empty">
+          <p>No active invite links right now.</p>
+        </div>
+      ) : null}
+    </Panel>
   );
 }
 
@@ -1540,10 +1905,10 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
     }
   };
   return (
-    <div className="form">
+    <>
       {data.expiring.length > 0 && (
-        <>
-          <h3>Expiring Plex shares</h3>
+        <div className="panel-sub">
+          <h3 className="sub-label">Expiring Plex shares</h3>
           <ul className="rows">
             {data.expiring.map((e) => (
               <li key={e.userId} className="row">
@@ -1553,17 +1918,17 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
                   <small className="muted">Expires {new Date(e.expiresAt).toLocaleDateString()}{e.note ? ` · ${e.note}` : ''}</small>
                 </div>
                 <div className="row-actions">
-                  <button className="pill pill-glass pill-sm" onClick={() => void extend(e.userId, e.expiresAt)}>+30 days</button>
-                  <button className="pill pill-glass pill-sm" onClick={() => void clearExpiry(e.userId)}>Make permanent</button>
+                  <button className="pill pill-glass" onClick={() => void extend(e.userId, e.expiresAt)}>+30 days</button>
+                  <button className="pill pill-glass" onClick={() => void clearExpiry(e.userId)}>Make permanent</button>
                 </div>
               </li>
             ))}
           </ul>
-        </>
+        </div>
       )}
       {data.inactive.length > 0 && (
-        <>
-          <h3>Inactive Plex users ({data.inactiveDays}+ days)</h3>
+        <div className="panel-sub">
+          <h3 className="sub-label">Inactive Plex users ({data.inactiveDays}+ days)</h3>
           <ul className="rows">
             {data.inactive.map((u) => (
               <li key={u.userId} className="row">
@@ -1572,13 +1937,15 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
                   <span className="row-title">{u.username}</span>
                   <small className="muted">{u.lastWatchedAt ? `Last watched ${new Date(u.lastWatchedAt).toLocaleDateString()}` : 'Never watched on Plex'}</small>
                 </div>
-                <button className="pill pill-glass pill-sm" onClick={() => void unshare(u.userId, u.username)}>Unshare on Plex</button>
+                <div className="row-actions">
+                  <button className="pill pill-glass pill-danger" onClick={() => void unshare(u.userId, u.username)}>Unshare on Plex</button>
+                </div>
               </li>
             ))}
           </ul>
-        </>
+        </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -1587,10 +1954,14 @@ function SignInSettings() {
   const { data, reload } = useApi<{ publicUrl: string; oidc: { issuer: string; clientId: string; clientSecret?: { set: boolean }; buttonLabel?: string; autoCreate?: boolean } | null }>('/settings/auth');
   if (!data) return null;
   return (
-    <Panel title="Sign-in" lede="Local accounts and Plex always work. Add single sign-on (Authentik, Authelia, Keycloak, Google…) with OpenID Connect.">
+    <Panel
+      title="Sign-in"
+      lede="Local accounts and Plex always work. Add single sign-on (Authentik, Authelia, Keycloak, Google…) with OpenID Connect."
+      badge={data.oidc?.issuer ? <StatusPill tone="ok">SSO enabled</StatusPill> : <StatusPill tone="muted">Local &amp; Plex</StatusPill>}
+    >
       <Form initial={{ publicUrl: data.publicUrl, issuer: data.oidc?.issuer ?? '', clientId: data.oidc?.clientId ?? '', autoCreate: data.oidc?.autoCreate ? 'true' : '' }} fields={[
-        { name: 'publicUrl', label: 'Muse 360’s address', type: 'url', placeholder: 'https://muse.example.com', hint: 'Used for sign-in redirects and links in notifications.' },
-        { name: 'issuer', label: 'OpenID issuer', type: 'url', placeholder: 'https://auth.example.com/application/o/muse/' },
+        { group: 'Site address', name: 'publicUrl', label: 'Muse 360’s address', type: 'url', placeholder: 'https://muse.example.com', hint: 'Used for sign-in redirects and links in notifications.' },
+        { group: 'OpenID Connect (SSO)', name: 'issuer', label: 'OpenID issuer', type: 'url', placeholder: 'https://auth.example.com/application/o/muse/' },
         { name: 'clientId', label: 'Client ID' },
         { name: 'clientSecret', label: 'Client secret', type: 'password', placeholder: data.oidc?.clientSecret?.set ? 'Saved (leave empty to keep)' : '' },
         { name: 'autoCreate', label: 'Create an account the first time someone signs in', type: 'checkbox' },
@@ -1599,7 +1970,12 @@ function SignInSettings() {
         toast('Saved.');
         reload();
       }} />
-      {data.publicUrl && <p className="muted">Redirect URL for your identity provider: <code>{data.publicUrl}/api/auth/oidc/callback</code></p>}
+      {data.publicUrl && (
+        <div className="callout">
+          <strong>Redirect URL for your identity provider</strong>
+          <CopyBox value={`${data.publicUrl.replace(/\/+$/, '')}/api/auth/oidc/callback`} label="redirect URL" />
+        </div>
+      )}
     </Panel>
   );
 }
@@ -1641,7 +2017,19 @@ function Cleanup() {
 
   return (
     <>
-      <Panel title="Clean-up & Leaving Soon" lede="Queue watched titles into a Plex Collection for a grace period before recycling. Watching a title or clicking Keep rescues it automatically.">
+      <Panel
+        title="Clean-up & Leaving Soon"
+        lede="Queue watched titles into a Plex Collection for a grace period before recycling. Watching a title or clicking Keep rescues it automatically."
+        badge={c.keepDaysAfterWatched > 0 ? <StatusPill tone="ok">Active</StatusPill> : <StatusPill tone="muted">Off</StatusPill>}
+        actions={
+          <button className="pill pill-brand" disabled={syncing} onClick={() => void syncNow()}>{syncing ? 'Syncing…' : `Sync “${c.collectionName}” on Plex now`}</button>
+        }
+      >
+        {reclaimBytes > 0 && (
+          <div className="retention-banner">
+            <span><strong>{queued.length} {queued.length === 1 ? 'title' : 'titles'}</strong> queued in <strong>{c.collectionName}</strong> — <strong>{bytes(reclaimBytes)}</strong> ready to reclaim.</span>
+          </div>
+        )}
         <Form
           key={JSON.stringify(c)}
           submit="Save clean-up rules"
@@ -1654,9 +2042,9 @@ function Cleanup() {
             autoRecycle: c.autoRecycle ? 'true' : '',
           }}
           fields={[
-            { name: 'keepDaysAfterWatched', label: 'Queue for removal once everyone has watched, after', type: 'number', unit: 'days', zero: 'Off', hint: 'Leave empty to turn clean-up off. Requested titles are kept until the requester watches them.' },
+            { group: 'Schedule & grace period', name: 'keepDaysAfterWatched', label: 'Queue for removal once everyone has watched, after', type: 'number', unit: 'days', zero: 'Off', hint: 'Leave empty to turn clean-up off. Requested titles are kept until the requester watches them.' },
             { name: 'graceDays', label: 'Grace period in Plex Collection', type: 'number', unit: 'days', zero: 'Skip', hint: 'Titles sit in the Plex collection this long before being recycled (0 skips the collection).' },
-            { name: 'collectionName', label: 'Plex collection name', placeholder: 'Leaving Soon' },
+            { group: 'Plex collection & behavior', name: 'collectionName', label: 'Plex collection name', placeholder: 'Leaving Soon' },
             { name: 'pinToHome', label: 'Pin collection to Plex Home for everyone', type: 'checkbox' },
             { name: 'rescueOnPlay', label: 'Rescue automatically when someone watches it', type: 'checkbox' },
             { name: 'autoRecycle', label: 'Automatically move to .recycle when the grace period ends', type: 'checkbox' },
@@ -1677,17 +2065,9 @@ function Cleanup() {
             reload();
           }}
         />
-        <div className="toolbar">
-          <button className="pill pill-brand" disabled={syncing} onClick={() => void syncNow()}>{syncing ? 'Syncing…' : `Sync “${c.collectionName}” on Plex now`}</button>
-        </div>
-        {reclaimBytes > 0 && (
-          <div className="retention-banner">
-            <span><strong>{queued.length} {queued.length === 1 ? 'title' : 'titles'}</strong> queued in <strong>{c.collectionName}</strong> — <strong>{bytes(reclaimBytes)}</strong> ready to reclaim.</span>
-          </div>
-        )}
         {queued.length > 0 && (
-          <div>
-            <h3>Currently in {c.collectionName}</h3>
+          <div className="panel-sub">
+            <h3 className="sub-label">Currently in {c.collectionName} ({queued.length})</h3>
             <ul className="rows">
               {queued.map((it) => (
                 <li key={it.workId} className="row">
@@ -1699,7 +2079,7 @@ function Cleanup() {
                   </div>
                   <div className="row-actions">
                     <button className="pill pill-white" onClick={() => void act(`/retention/${it.workId}/keep`, `Kept ${it.title} out of ${c.collectionName}.`)}>Keep</button>
-                    <button className="pill pill-glass" onClick={() => confirm(`Move ${it.title} to the recycle folder now?`) && void act(`/retention/${it.workId}/recycle`, `Moved ${it.title} to .recycle.`)}>Recycle now</button>
+                    <button className="pill pill-glass pill-danger" onClick={() => confirm(`Move ${it.title} to the recycle folder now?`) && void act(`/retention/${it.workId}/recycle`, `Moved ${it.title} to .recycle.`)}>Recycle now</button>
                   </div>
                 </li>
               ))}
@@ -1707,8 +2087,8 @@ function Cleanup() {
           </div>
         )}
         {kept.length > 0 && (
-          <div>
-            <h3>Kept out of clean-up</h3>
+          <div className="panel-sub">
+            <h3 className="sub-label">Kept out of clean-up ({kept.length})</h3>
             <ul className="rows">
               {kept.map((it) => (
                 <li key={it.workId} className="row">
@@ -1716,7 +2096,9 @@ function Cleanup() {
                     <Link to="/work/$id" params={{ id: it.workId }} className="row-title">{it.title}{it.year ? ` (${it.year})` : ''}</Link>
                     <small className="muted">{bytes(it.bytes)} · Protected from {c.collectionName}</small>
                   </div>
-                  <button className="pill pill-glass" onClick={() => void act(`/retention/${it.workId}/unkeep`, `${it.title} can enter clean-up again.`)}>Allow clean-up</button>
+                  <div className="row-actions">
+                    <button className="pill pill-glass" onClick={() => void act(`/retention/${it.workId}/unkeep`, `${it.title} can enter clean-up again.`)}>Allow clean-up</button>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -1748,16 +2130,21 @@ function Backup() {
   };
   if (!data) return null;
   return (
-    <Panel title="Backup" lede="Everything Muse 360 knows (library, history, settings and people) in one file. Your media files aren’t included.">
-      <div className="toolbar">
-        <a className="pill pill-glass" href="api/backup" download>Download backup</a>
-        <label className="pill pill-glass file-pick">
-          {busy ? 'Restoring…' : 'Restore from a file'}
-          <input type="file" accept=".dump" disabled={busy} onChange={(e) => e.target.files?.[0] && restore(e.target.files[0])} />
-        </label>
-      </div>
+    <Panel
+      title="Backup"
+      lede="Everything Muse 360 knows (library, history, settings and people) in one file. Your media files aren’t included."
+      actions={
+        <>
+          <a className="pill pill-white" href="api/backup" download>Download backup</a>
+          <label className="pill pill-glass file-pick">
+            {busy ? 'Restoring…' : 'Restore from a file'}
+            <input type="file" accept=".dump" disabled={busy} onChange={(e) => e.target.files?.[0] && restore(e.target.files[0])} />
+          </label>
+        </>
+      }
+    >
       <Form initial={{ dir: data.dir, keep: String(data.keep) }} fields={[
-        { name: 'dir', label: 'Back up every day to this folder', placeholder: '/backups/muse', hint: 'Leave empty to turn daily backups off.' },
+        { group: 'Scheduled daily backups', name: 'dir', label: 'Back up every day to this folder', placeholder: '/backups/muse', mono: true, hint: 'Leave empty to turn daily backups off.' },
         { name: 'keep', label: 'Keep the newest', type: 'number', unit: 'backups' },
       ]} onSubmit={async (v) => { await api('/settings/backup', { method: 'PUT', json: { dir: v.dir, keep: Number(v.keep) || 7 } }); toast('Saved.'); reload(); }} />
     </Panel>
@@ -1773,10 +2160,13 @@ function WatchlistSync() {
     await api('/me/watchlist', { method: 'PUT', json: { enabled } }).catch((e: Error) => { toast(e.message); setData(data); });
   };
   return (
-    <div className="setting-line">
-      <label className="switch"><input type="checkbox" checked={data.enabled} disabled={!data.available} onChange={(e) => toggle(e.target.checked)} /> <span>Ask for what I add to my watchlist</span></label>
-      <small className="muted">Each title is asked for once, with your usual approval and limits.{data.plex ? ' Your watchlist is kept in step with your Plex watchlist, both ways.' : ' Sign in with Plex once to keep it in step with your Plex watchlist.'}</small>
-    </div>
+    <label className="setting-row is-switch switch">
+      <span className="setting-row-main">
+        <span className="setting-row-title">Ask for what I add to my watchlist</span>
+        <small className="muted">Each title is asked for once, with your usual approval and limits.{data.plex ? ' Your watchlist is kept in step with your Plex watchlist, both ways.' : ' Sign in with Plex once to keep it in step with your Plex watchlist.'}</small>
+      </span>
+      <input type="checkbox" checked={data.enabled} disabled={!data.available} onChange={(e) => toggle(e.target.checked)} />
+    </label>
   );
 }
 type HomeProfile = { id: string; name: string; thumb: string | null; pin: boolean; managed: boolean; ratingCap: string | null; current: boolean };
@@ -1800,28 +2190,32 @@ function HomeProfiles() {
     }
   };
   return (
-    <div className="setting-line home-switch">
-      <span>Plex Home profiles</span>
+    <div className="panel-sub">
+      <div className="setting-row-main">
+        <h3 className="sub-label">Plex Home profiles</h3>
+        <small className="muted">Switch this browser to someone else in your Plex Home: their watchlist, history and Continue watching, with the limits set for them on Plex.</small>
+      </div>
       <div className="home-profiles" role="group" aria-label="Plex Home profiles">
         {data.map((p) => (
           <button key={p.id} type="button" className="home-profile" aria-pressed={p.current} disabled={p.current || busy}
             onClick={() => (p.pin ? (setAsking(p), setPin('')) : void go(p))}>
-            <Face name={p.name} avatar={p.thumb} size={48} />
+            <Face name={p.name} avatar={p.thumb} size={44} />
             <span>{p.name}</span>
             {p.ratingCap && <small className="muted">Up to {p.ratingCap}</small>}
           </button>
         ))}
       </div>
       {asking && (
-        <form className="toolbar" onSubmit={(e) => { e.preventDefault(); void go(asking, pin); }}>
-          <label className="field">{asking.name}’s PIN
-            <input type="password" inputMode="numeric" pattern="\d{4}" maxLength={4} autoComplete="off" autoFocus required value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} />
-          </label>
-          <button className="pill pill-white" disabled={busy || pin.length !== 4}>Switch</button>
-          <button type="button" className="pill pill-glass" onClick={() => setAsking(undefined)}>Cancel</button>
+        <form className="settings-subcard" onSubmit={(e) => { e.preventDefault(); void go(asking, pin); }}>
+          <div className="inline-form">
+            <label className="stacked-field grow">{asking.name}’s 4-digit PIN
+              <input type="password" inputMode="numeric" pattern="\d{4}" maxLength={4} autoComplete="off" autoFocus required value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} />
+            </label>
+            <button className="pill pill-white" disabled={busy || pin.length !== 4}>Switch</button>
+            <button type="button" className="pill pill-glass" onClick={() => setAsking(undefined)}>Cancel</button>
+          </div>
         </form>
       )}
-      <small className="muted">Switch this browser to someone else in your Plex Home: their watchlist, history and Continue watching, with the limits set for them on Plex.</small>
     </div>
   );
 }
@@ -1844,31 +2238,163 @@ function TraktConnect() {
     .then((r) => { setAsking(false); setData({ ...data, history: r.history }); if (r.history) toast(past ? 'Sending everything you’ve watched to Trakt' : 'What you watch from now on goes to Trakt'); }, (e: Error) => toast(e.message));
   const start = () => api<{ userCode: string; verificationUrl: string; interval: number }>('/me/trakt/device', { method: 'POST' }).then(setCode, (e: Error) => toast(e.message));
   return (
-    <div className="form">
-      <h3>Trakt</h3>
+    <div className="settings-subcard">
+      <div className="subcard-head">
+        <span className="row-title">
+          <strong>Trakt</strong>
+          {data.connected && !data.expired ? <StatusPill tone="ok">Connected as {data.username}</StatusPill>
+            : data.expired ? <StatusPill tone="warn">Expired</StatusPill>
+            : <StatusPill tone="muted">Not connected</StatusPill>}
+        </span>
+        {data.connected && !data.expired ? (
+          <button className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button>
+        ) : !code && (
+          <button className="pill pill-white pill-sm" onClick={() => void start()}>Connect Trakt</button>
+        )}
+      </div>
       {data.connected && !data.expired ? (
         <>
-          <p className="muted">Connected as {data.username}. Your Trakt lists and recommendations show under Lists and on Home, and your watchlist is kept in step with Trakt, both ways.</p>
-          <div className="setting-line">
-            <label className="switch"><input type="checkbox" checked={data.history || asking} onChange={(e) => e.target.checked ? setAsking(true) : void setHistory(false)} /> <span>Send what I watch to Trakt</span></label>
-            <small className="muted">Films and episodes you finish on Plex or Jellyfin are added to your Trakt history, each once.</small>
-            {asking && !data.history && (
-              <div className="toolbar">
-                <button className="pill pill-white" onClick={() => void setHistory(true, false)}>From now on</button>
-                <button className="pill pill-glass" onClick={() => void setHistory(true, true)}>Everything I’ve watched too</button>
-                <button className="pill pill-glass" onClick={() => setAsking(false)}>Cancel</button>
-              </div>
-            )}
+          <p className="muted">Your Trakt lists and recommendations show under Lists and on Home, and your watchlist is kept in step with Trakt, both ways.</p>
+          <div className="settings-list">
+            <label className="setting-row is-switch switch">
+              <span className="setting-row-main">
+                <span className="setting-row-title">Send what I watch to Trakt</span>
+                <small className="muted">Films and episodes you finish on Plex or Jellyfin are added to your Trakt history, each once.</small>
+              </span>
+              <input type="checkbox" checked={data.history || asking} onChange={(e) => e.target.checked ? setAsking(true) : void setHistory(false)} />
+            </label>
           </div>
-          <div className="toolbar"><button className="pill pill-glass" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button></div>
+          {asking && !data.history && (
+            <div className="toolbar">
+              <button className="pill pill-white pill-sm" onClick={() => void setHistory(true, false)}>From now on</button>
+              <button className="pill pill-glass pill-sm" onClick={() => void setHistory(true, true)}>Everything I’ve watched too</button>
+              <button className="pill pill-glass pill-sm" onClick={() => setAsking(false)}>Cancel</button>
+            </div>
+          )}
         </>
       ) : code ? (
-        <p className="callout">Go to <a href={code.verificationUrl} target="_blank" rel="noreferrer">{code.verificationUrl.replace(/^https?:\/\//, '')}</a> and enter <code className="copy">{code.userCode}</code>. This page notices when you’re done.</p>
+        <div className="callout">
+          <p>Go to <a href={code.verificationUrl} target="_blank" rel="noreferrer" className="link-btn">{code.verificationUrl.replace(/^https?:\/\//, '')}</a> and enter this code. This page notices when you’re done.</p>
+          <CopyBox value={code.userCode} label="Trakt code" />
+        </div>
       ) : (
-        <>
-          <p className="muted">{data.expired ? 'Trakt signed you out: connect again to keep your lists and watchlist in step.' : 'Connect Trakt to browse and subscribe to your own lists, see what Trakt recommends, and keep your watchlist in step.'}</p>
-          <div className="toolbar"><button className="pill pill-glass" onClick={() => void start()}>Connect Trakt</button></div>
-        </>
+        <p className="muted">{data.expired ? 'Trakt signed you out: connect again to keep your lists and watchlist in step.' : 'Connect Trakt to browse and subscribe to your own lists, see what Trakt recommends, and keep your watchlist in step.'}</p>
+      )}
+    </div>
+  );
+}
+
+function MusicPostProcessPanel() {
+  const { data, setData } = useApi<{ writeTags: boolean; fetchCoverArt: boolean; fetchLyrics: boolean }>('/settings/music-postprocess');
+  if (!data) return null;
+  const save = async (patch: Partial<typeof data>) => {
+    const next = { ...data, ...patch };
+    setData(next);
+    try {
+      await api('/settings/music-postprocess', { method: 'PUT', json: patch });
+      toast('Saved music import settings.');
+    } catch (e) {
+      setData(data);
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <Panel title="Music import post-processing" lede="Automatically enrich newly imported albums and individual songs with artwork, synced lyrics, and clean MusicBrainz metadata tags.">
+      <div className="settings-stack">
+        <label className="switch">
+          <input type="checkbox" checked={data.fetchCoverArt} onChange={(e) => void save({ fetchCoverArt: e.target.checked })} />
+          <span>Save <code>cover.jpg</code> from Cover Art Archive into the album folder</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={data.fetchLyrics} onChange={(e) => void save({ fetchLyrics: e.target.checked })} />
+          <span>Download synced <code>.lrc</code> lyrics alongside imported tracks (LRCLIB, keyless)</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={data.writeTags} onChange={(e) => void save({ writeTags: e.target.checked })} />
+          <span>Write canonical MusicBrainz metadata tags on import (requires <code>ffmpeg</code>)</span>
+        </label>
+      </div>
+    </Panel>
+  );
+}
+
+function ListenBrainzConnect() {
+  const { data, reload } = useApi<{ connected: boolean; username: string | null; hasToken: boolean; scrobble?: boolean }>('/me/listenbrainz');
+  const [username, setUsername] = useState('');
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [scrobbleBusy, setScrobbleBusy] = useState(false);
+  if (!data) return null;
+  const connect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!username.trim()) return;
+    setBusy(true);
+    try {
+      await api('/me/listenbrainz', { method: 'PUT', json: { username: username.trim(), token: token.trim() || null } });
+      toast(`Connected ListenBrainz as ${username.trim()}.`);
+      setUsername('');
+      setToken('');
+      reload();
+    } catch (err) { toast((err as Error).message); } finally { setBusy(false); }
+  };
+  const toggleScrobble = async (on: boolean) => {
+    try {
+      await api('/me/listenbrainz', { method: 'PUT', json: { scrobble: on, ...(token.trim() ? { token: token.trim() } : {}) } });
+      setToken('');
+      toast(on ? 'ListenBrainz scrobbling enabled.' : 'ListenBrainz scrobbling paused.');
+      reload();
+    } catch (err) { toast((err as Error).message); }
+  };
+  const syncScrobbles = async () => {
+    setScrobbleBusy(true);
+    try {
+      const r = await api<{ scrobbled: number; errors: number }>('/me/listenbrainz/scrobble', { method: 'POST' });
+      toast(r.scrobbled ? `Scrobbled ${r.scrobbled} track ${r.scrobbled === 1 ? 'play' : 'plays'} to ListenBrainz.` : 'All track plays are already synced to ListenBrainz.');
+    } catch (err) { toast((err as Error).message); } finally { setScrobbleBusy(false); }
+  };
+  return (
+    <div className="settings-subcard">
+      <div className="subcard-head">
+        <span className="row-title">
+          <strong>ListenBrainz</strong>
+          {data.connected ? <StatusPill tone="ok">Connected as {data.username}</StatusPill> : <StatusPill tone="muted">Not connected</StatusPill>}
+        </span>
+        {data.connected && (
+          <button className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/listenbrainz', { method: 'DELETE' }).then(() => { toast('Disconnected ListenBrainz.'); reload(); }, (e: Error) => toast(e.message))}>Disconnect ListenBrainz</button>
+        )}
+      </div>
+      {data.connected ? (
+        <div className="settings-stack">
+          <p className="muted">Your ListenBrainz Weekly Exploration, Weekly Jams, playlists and top charts appear under Music and Lists.</p>
+          {!data.hasToken && (
+            <div className="inline-form">
+              <input aria-label="ListenBrainz user token" type="password" placeholder="Paste ListenBrainz user token to enable scrobbling" value={token} onChange={(e) => setToken(e.target.value)} />
+              <button className="pill pill-glass pill-sm" disabled={!token.trim()} onClick={() => void toggleScrobble(true)}>Save token &amp; enable scrobbling</button>
+            </div>
+          )}
+          {data.hasToken && (
+            <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <label className="switch">
+                <input type="checkbox" checked={Boolean(data.scrobble)} onChange={(e) => void toggleScrobble(e.target.checked)} />
+                <span>Scrobble finished Plexamp &amp; Jellyfin track plays to ListenBrainz</span>
+              </label>
+              {data.scrobble && (
+                <button className="pill pill-glass pill-sm" disabled={scrobbleBusy} onClick={() => void syncScrobbles()}>
+                  {scrobbleBusy ? 'Scrobbling…' : 'Sync plays now'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <form onSubmit={(e) => void connect(e)} className="settings-stack">
+          <p className="muted">Enter your ListenBrainz username to pull Weekly Exploration, Weekly Jams, and your playlists into Music &amp; Lists. Add your user token to also scrobble track plays.</p>
+          <div className="inline-form">
+            <input aria-label="ListenBrainz username" placeholder="ListenBrainz username" value={username} onChange={(e) => setUsername(e.target.value)} />
+            <input aria-label="User token (optional)" type="password" placeholder="User token (optional, for scrobbling)" value={token} onChange={(e) => setToken(e.target.value)} />
+            <button className="pill pill-white" disabled={busy || !username.trim()}>{busy ? 'Checking…' : 'Connect'}</button>
+          </div>
+        </form>
       )}
     </div>
   );
@@ -1879,24 +2405,54 @@ function ListSettings() {
   const me = useMe();
   const admin = !me || me.roles.includes('admin');
   const { data: subs, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
+  const { data: musicSubs, reload: reloadMusicSubs } = useApi<{ id: string; listId: string; title: string; mode: 'shelf' | 'watchlist' | 'add'; syncedAt: string | null; result: Record<string, number | string> | null }[]>(me ? '/music/lists/subscriptions' : null);
   const { data: excluded, reload: reloadEx } = useApi<{ type: 'movie' | 'tv'; tmdbId: number; title: string; reason: string | null; createdAt: string }[]>('/lists/exclusions');
+  const { data: musicExcluded, reload: reloadMusicEx } = useApi<{ kind: 'artist' | 'album'; mbid: string; title: string; artistName: string | null; reason: string | null; createdAt: string }[]>('/music/lists/exclusions');
   const run = (fn: () => Promise<unknown>, then: () => void) => fn().then(then, (e: Error) => toast(e.message));
   const result = (r: Subscription['result']) => !r ? 'Not checked yet' : r.error ? `Couldn’t check: ${r.error}`
-    : (['added', 'requested', 'watchlisted', 'refused', 'left'] as const).filter((k) => Number(r[k])).map((k) => `${r[k]} ${{ added: 'added', requested: 'asked for', watchlisted: 'put on watchlist', refused: 'not allowed', left: 'left the list' }[k]}`).join(', ') || 'Nothing new';
+    : (['added', 'requested', 'watchlisted', 'refused', 'left'] as const).filter((k) => Number(r[k])).map((k) => `${r[k]} ${{ added: 'added', requested: 'asked for', watchlisted: 'saved', refused: 'not allowed', left: 'left the list' }[k]}`).join(', ') || 'Nothing new';
+  const totalSubs = (subs?.length ?? 0) + (musicSubs?.length ?? 0);
+  const totalExcluded = (excluded?.length ?? 0) + (musicExcluded?.length ?? 0);
   return (
     <>
-      <Panel title="Your subscriptions" lede="Lists you follow. Muse 360 checks each one every few hours. Subscribe from a list’s page.">
-        {!me ? <p className="empty">Create an account to subscribe to lists.</p>
-          : !subs ? <p className="empty">Loading…</p>
-          : !subs.length ? <p className="empty">No subscriptions yet. Open a list under <a href="#/lists">Lists</a> and choose Subscribe.</p>
+      <Panel
+        title="Your subscriptions"
+        lede="Movie, TV and music lists you follow. Muse 360 checks each one every few hours. Subscribe from any list’s page."
+        actions={<a className="pill pill-glass" href="#/lists">Browse lists</a>}
+      >
+        {!me ? <div className="settings-empty"><p>Create an account to subscribe to lists.</p></div>
+          : !subs ? <p className="muted">Loading…</p>
+          : totalSubs === 0 ? <div className="settings-empty"><p>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</p></div>
           : (
             <ul className="rows">
               {subs.map((s) => (
                 <li key={s.id} className="row">
-                  <div><a href={`#/lists/${s.listId}`}>{s.title}</a><small className="muted"> {MODES[s.mode]}{s.syncedAt ? ` · last checked ${new Date(s.syncedAt).toLocaleString()}: ${result(s.result)}` : ''}</small></div>
-                  <div className="toolbar">
+                  <div className="row-main">
+                    <span className="row-title">
+                      <a href={`#/lists/${s.listId}`}>{s.title}</a>
+                      <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
+                    </span>
+                    <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
+                  </div>
+                  <div className="row-actions">
                     {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
-                    <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
+                    <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
+                  </div>
+                </li>
+              ))}
+              {(musicSubs ?? []).map((s) => (
+                <li key={s.id} className="row">
+                  <div className="row-main">
+                    <span className="row-title">
+                      <KindTag kind="music" />
+                      <a href={`#/lists/music/${s.listId}`}>{s.title}</a>
+                      <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
+                    </span>
+                    <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
+                  </div>
+                  <div className="row-actions">
+                    {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reloadMusicSubs)}>Check now</button>}
+                    <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reloadMusicSubs)}>Unsubscribe</button>
                   </div>
                 </li>
               ))}
@@ -1904,12 +2460,38 @@ function ListSettings() {
           )}
       </Panel>
       <Panel title="Excluded titles" lede="Titles removed from the library after a list added them. No list adds them again.">
-        {!excluded ? <p className="empty">Loading…</p> : !excluded.length ? <p className="empty">Nothing excluded.</p> : (
+        {!excluded ? <p className="muted">Loading…</p> : totalExcluded === 0 ? <div className="settings-empty"><p>Nothing excluded.</p></div> : (
           <ul className="rows">
             {excluded.map((x) => (
               <li key={`${x.type}-${x.tmdbId}`} className="row">
-                <div>{x.title}<small className="muted"> {x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small></div>
-                {admin && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>}
+                <div className="row-main">
+                  <span className="row-title">
+                    <KindTag kind={x.type} />
+                    {x.title}
+                  </span>
+                  <small className="muted">{x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small>
+                </div>
+                {admin && (
+                  <div className="row-actions">
+                    <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
+                  </div>
+                )}
+              </li>
+            ))}
+            {(musicExcluded ?? []).map((x) => (
+              <li key={`${x.kind}-${x.mbid}`} className="row">
+                <div className="row-main">
+                  <span className="row-title">
+                    <KindTag kind="music" />
+                    {x.title}{x.artistName ? ` · ${x.artistName}` : ''}
+                  </span>
+                  <small className="muted">{x.kind === 'artist' ? 'Artist' : 'Album'}{x.reason ? ` · ${x.reason}` : ''}</small>
+                </div>
+                {admin && (
+                  <div className="row-actions">
+                    <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/exclusions/${x.kind}/${x.mbid}`, { method: 'DELETE' }), reloadMusicEx)}>Allow again</button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -1926,18 +2508,33 @@ function Logins() {
   if (!data) return null;
   const run = (fn: () => Promise<unknown>) => fn().then(() => { reload(); announce('plex-link'); }, (e: Error) => toast(e.message));
   return (
-    <div className="form">
-      <h3>Sign-in</h3>
-      <p className="muted">{data.plex ? 'Your Plex account is linked: you can sign in with Plex.' : 'Link your Plex account to sign in with Plex and sync your watchlist.'}</p>
-      <div className="toolbar">
-        {data.plex
-          ? <button className="pill pill-glass" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
-          : <button className="pill pill-glass" onClick={() => run(async () => toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`)).username}.`))}>Link Plex account</button>}
-        {!pw && <button className="pill pill-glass" onClick={() => setPw(true)}>{data.password ? 'Change password' : 'Set a password'}</button>}
+    <div className="settings-stack">
+      <div className="settings-list">
+        <div className="setting-row">
+          <div className="setting-row-main">
+            <span className="setting-row-title">Plex account</span>
+            <small className="muted">{data.plex ? 'Linked — you can sign in with Plex and sync your watchlist.' : 'Link your Plex account to sign in with Plex and sync your watchlist.'}</small>
+          </div>
+          {data.plex
+            ? <button className="pill pill-glass pill-sm pill-danger" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
+            : <button className="pill pill-white pill-sm" onClick={() => run(async () => toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`)).username}.`))}>Link Plex account</button>}
+        </div>
+        <div className="setting-row">
+          <div className="setting-row-main">
+            <span className="setting-row-title">Local password</span>
+            <small className="muted">{data.password ? 'A password is set on your account.' : 'No local password set yet.'}</small>
+          </div>
+          {!pw && <button className="pill pill-glass pill-sm" onClick={() => setPw(true)}>{data.password ? 'Change password' : 'Set a password'}</button>}
+        </div>
       </div>
       {pw && (
-        <Form submit="Save password" fields={[...(data.password ? [{ name: 'current', label: 'Current password', type: 'password' as const, required: true }] : []), { name: 'password', label: 'New password', type: 'password', required: true, hint: 'At least 8 characters.' }]}
-          onSubmit={async (v) => { await api('/me/password', { json: clean(v) }); toast('Password saved.'); setPw(false); reload(); }} />
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>{data.password ? 'Change password' : 'Set a password'}</strong>
+          </div>
+          <Form submit="Save password" onCancel={() => setPw(false)} fields={[...(data.password ? [{ name: 'current', label: 'Current password', type: 'password' as const, required: true }] : []), { name: 'password', label: 'New password', type: 'password', required: true, hint: 'At least 8 characters.' }]}
+            onSubmit={async (v) => { await api('/me/password', { json: clean(v) }); toast('Password saved.'); setPw(false); reload(); }} />
+        </div>
       )}
     </div>
   );
@@ -1947,7 +2544,15 @@ function Sharing() {
   const { data, setData } = useApi<{ share: boolean; plex: boolean }>('/me/sharing', ['plex-link']);
   if (!data?.plex) return null;
   const set = (share: boolean) => api('/me/sharing', { method: 'PUT', json: { share } }).then(() => setData({ ...data, share }), (e: Error) => toast(e.message));
-  return <label className="switch"><input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} /> <span>Let other people here see what I watch (admins always can)</span></label>;
+  return (
+    <label className="setting-row is-switch switch">
+      <span className="setting-row-main">
+        <span className="setting-row-title">Let other people here see what I watch</span>
+        <small className="muted">Admins can always see server watch activity.</small>
+      </span>
+      <input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} />
+    </label>
+  );
 }
 
 /** Ratings made on Plex come into MUSE only when you ask: tools like Kometa fill Plex's rating with scores in bulk. */
@@ -1956,9 +2561,12 @@ function PlexRatingsIn() {
   if (!data?.plex) return null;
   const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ ...data, in: on }), (e: Error) => toast(e.message));
   return (
-    <label className="switch">
+    <label className="setting-row is-switch switch">
+      <span className="setting-row-main">
+        <span className="setting-row-title">Bring my ratings from Plex into Muse 360</span>
+        <small className="muted">Leave off if a tool like Kometa sets ratings on your Plex; ratings you make in Muse 360 go to Plex either way.</small>
+      </span>
       <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
-      <span>Bring my ratings from Plex into Muse 360 <small className="muted">(leave off if a tool like Kometa sets ratings on your Plex; ratings you make in Muse 360 go to Plex either way)</small></span>
     </label>
   );
 }
@@ -1974,25 +2582,73 @@ function Account() {
     document.documentElement.dataset.palette = on ? 'cvd' : '';
   };
   return (
-    <Panel title="Your account" lede={me ? `Signed in as ${me.username}.` : 'No accounts yet: Muse 360 is open to anyone on your network until you create one.'}>
-      <BrowserPush />
-      <label className="switch"><input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} /> <span>Colour-blind friendly colours on this device</span></label>
-      {me && <WatchlistSync />}
-      {me && <TraktConnect />}
-      {me && <Logins />}
-      {me && <HomeProfiles />}
-      {me && <Sharing />}
-      {me && <PlexRatingsIn />}
-      {me && (
-        <div className="toolbar">
-          <button className="pill pill-glass" onClick={() => setGuide(true)}>Direct Play setup guide</button>
-          <button className="pill pill-glass" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
-          <button className="pill pill-glass" onClick={() => void signOut()}>Sign out</button>
+    <>
+      <Panel
+        title="Your account"
+        lede={me ? 'Personal preferences, display accessibility, and Plex Home profile switching.' : 'No accounts yet: Muse 360 is open to anyone on your network until you create one.'}
+        actions={me && <button className="pill pill-glass pill-danger" onClick={() => void signOut()}>Sign out</button>}
+      >
+        {me && (
+          <div className="account-banner">
+            <Face name={me.username} avatar={me.avatar} size={48} />
+            <div className="account-banner-info">
+              <strong>{me.username}</strong>
+              <small className="muted">{[me.email, me.roles.includes('admin') ? 'Administrator' : 'Member'].filter(Boolean).join(' · ')}</small>
+            </div>
+            <button className="pill pill-glass pill-sm" onClick={() => setGuide(true)}>Direct Play setup guide</button>
+          </div>
+        )}
+        <div className="settings-list">
+          <div className="setting-row">
+            <div className="setting-row-main">
+              <span className="setting-row-title">Browser notifications</span>
+              <small className="muted">Show alerts for requests and finished downloads on this device.</small>
+            </div>
+            <BrowserPush />
+          </div>
+          <label className="setting-row is-switch switch">
+            <span className="setting-row-main">
+              <span className="setting-row-title">Colour-blind friendly colours on this device</span>
+              <small className="muted">Uses an Okabe-Ito status palette designed to stay distinct with red-green colour vision deficiency.</small>
+            </span>
+            <input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} />
+          </label>
+          {me && <WatchlistSync />}
+          {me && <Sharing />}
+          {me && <PlexRatingsIn />}
         </div>
+        {me && <HomeProfiles />}
+        <OnboardingGuide open={guide} onClose={() => setGuide(false)} />
+      </Panel>
+
+      {me && (
+        <Panel title="Connected services" lede="Sync watchlists, scrobble history, and pull personalized lists from Trakt and ListenBrainz.">
+          <TraktConnect />
+          <ListenBrainzConnect />
+        </Panel>
       )}
-      <OnboardingGuide open={guide} onClose={() => setGuide(false)} />
-      {key && <p className="callout">Your new API key (shown once, send it as the X-Api-Key header): <code className="copy">{key}</code></p>}
-      {me && <p className="muted">Building something on Muse 360? The <a href="api/openapi.json" target="_blank" rel="noreferrer">API reference</a> (OpenAPI) lists every endpoint.</p>}
-    </Panel>
+
+      {me && (
+        <Panel title="Sign-in & security" lede="Manage how you sign in, generate an API key for automation tools, or explore the OpenAPI reference.">
+          <Logins />
+          <div className="panel-sub">
+            <div className="setting-row">
+              <div className="setting-row-main">
+                <span className="setting-row-title">Personal API key</span>
+                <small className="muted">Authenticate scripts, autobrr, or cross-seed using the <code>X-Api-Key</code> header.</small>
+              </div>
+              <button className="pill pill-glass pill-sm" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
+            </div>
+            {key && (
+              <div className="callout callout-ok">
+                <strong>New API key (shown once)</strong>
+                <CopyBox value={key} label="API key" />
+              </div>
+            )}
+            <p className="muted">Building something on Muse 360? The <a href="api/openapi.json" target="_blank" rel="noreferrer" className="link-btn">API reference</a> (OpenAPI) lists every endpoint.</p>
+          </div>
+        </Panel>
+      )}
+    </>
   );
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AcoustId, detectMbRedirect, HttpError, MusicBrainz, type Fetch } from '../src/index.ts';
+import { AcoustId, detectMbRedirect, HttpError, ListenBrainz, MusicBrainz, type Fetch } from '../src/index.ts';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -218,4 +218,100 @@ test('AcoustID error status throws without leaking the client key', async () => 
     assert.doesNotMatch(err.message, /secret-key/);
     return true;
   });
+});
+
+test('MusicBrainz parses genres, ratings, relations, tag searches, series, and collections', async () => {
+  const s = stub((url) => {
+    if (url.pathname === `/ws/2/artist/${RADIOHEAD}`) {
+      return json({
+        id: RADIOHEAD,
+        name: 'Radiohead',
+        area: { name: 'Oxfordshire' },
+        genres: [{ name: 'alternative rock', count: 12 }, { name: 'art rock', count: 9 }],
+        rating: { value: 4.6, 'votes-count': 310 },
+        relations: [{ type: 'official homepage', url: { resource: 'https://radiohead.com' } }],
+      });
+    }
+    if (url.pathname === '/ws/2/series/s1') {
+      return json({
+        id: 's1',
+        name: 'Essential Albums',
+        type: 'Release group',
+        relations: [
+          { type: 'part of', 'ordering-key': 2, 'release-group': { id: 'rg2', title: 'Kid A', 'primary-type': 'Album', 'first-release-date': '2000-10-02' } },
+          { type: 'part of', 'ordering-key': 1, 'release-group': { id: 'rg1', title: 'OK Computer', 'primary-type': 'Album', 'first-release-date': '1997-05-21' } },
+        ],
+      });
+    }
+    if (url.pathname === '/ws/2/collection/c1') return json({ id: 'c1', name: 'My Vinyl', 'entity-type': 'release_group', editor: 'alex' });
+    if (url.pathname === '/ws/2/release-group' && url.searchParams.get('collection') === 'c1') {
+      return json({ 'release-groups': [{ id: 'rg1', title: 'OK Computer', 'primary-type': 'Album' }] });
+    }
+    if (url.pathname === '/ws/2/release-group') {
+      return json({ 'release-groups': [{ id: 'rg1', title: 'Loveless', 'primary-type': 'Album' }] });
+    }
+    return json({}, 404);
+  });
+  const mb = new MusicBrainz({ userAgent: UA, fetch: s.fetch, minIntervalMs: 0 });
+  const a = await mb.artist(RADIOHEAD, { inc: ['genres', 'ratings', 'url-rels'] });
+  assert.deepEqual(a.genres, ['alternative rock', 'art rock']);
+  assert.equal(a.area, 'Oxfordshire');
+  assert.deepEqual(a.rating, { value: 4.6, votesCount: 310 });
+  assert.deepEqual(a.relations, [{ type: 'official homepage', url: 'https://radiohead.com' }]);
+
+  const series = await mb.series('s1');
+  assert.deepEqual(series.items?.map((i) => i.title), ['OK Computer', 'Kid A'], 'series ordered by ordering-key');
+
+  const col = await mb.collection('c1');
+  assert.equal(col.owner, 'alex');
+  assert.equal(col.items[0]?.title, 'OK Computer');
+
+  const tagged = await mb.searchAlbumsByTag('shoegaze');
+  assert.equal(tagged[0]?.title, 'Loveless');
+});
+
+test('ListenBrainz client reads sitewide charts, fresh releases, similar artists, and playlists', async () => {
+  const dummyRg = '88888888-8888-4888-8888-888888888888';
+  const simArtist = '99999999-9999-4999-8999-999999999999';
+  const s = stub((url) => {
+    if (url.pathname.endsWith('/stats/sitewide/release-groups')) {
+      return json({ payload: { release_groups: [{ release_group_mbid: 'rg-1', release_group_name: 'In Rainbows', artist_name: 'Radiohead', artist_mbids: [RADIOHEAD], listen_count: 5000, caa_id: 123, caa_release_mbid: 'rel-1' }] } });
+    }
+    if (url.pathname.endsWith('/stats/sitewide/artists')) {
+      return json({ payload: { artists: [{ artist_mbid: RADIOHEAD, artist_name: 'Radiohead', listen_count: 9000 }] } });
+    }
+    if (url.pathname.endsWith('/explore/fresh-releases/')) {
+      return json({ payload: { releases: [{ release_group_mbid: 'rg-new', release_name: 'New Wave', artist_credit_name: 'Neon Band', artist_mbids: ['a-new'], release_date: '2026-12-15', release_group_primary_type: 'Album' }] } });
+    }
+    if (url.pathname === '/similar-artists/json') {
+      return json([{ artist_mbid: simArtist, name: 'Portishead', score: 92 }, { artist_mbid: RADIOHEAD, name: 'Radiohead', score: 100 }]);
+    }
+    if (url.pathname.endsWith('/playlist/pl-1')) {
+      return json({
+        playlist: {
+          identifier: 'https://listenbrainz.org/playlist/11111111-2222-3333-4444-555555555555',
+          title: 'Weekly Exploration',
+          annotation: '<p>Fresh tracks</p>',
+          creator: 'listenbrainz',
+          track: [{
+            title: 'Track One',
+            creator: 'Portishead',
+            album: 'Dummy',
+            identifier: ['https://musicbrainz.org/recording/rec-1'],
+            extension: { 'https://musicbrainz.org/doc/jspf#track': { additional_metadata: { release_group_mbid: dummyRg, artists: [{ artist_mbid: simArtist, artist_credit_name: 'Portishead' }] } } },
+          }],
+        },
+      });
+    }
+    return json({}, 404);
+  });
+  const lb = new ListenBrainz({ fetch: s.fetch });
+  assert.equal((await lb.sitewideReleaseGroups('week', 10))[0]?.title, 'In Rainbows');
+  assert.equal((await lb.sitewideArtists('week', 10))[0]?.name, 'Radiohead');
+  assert.equal((await lb.freshReleases())[0]?.releaseGroupMbid, 'rg-new');
+  const sims = await lb.similarArtists(RADIOHEAD);
+  assert.deepEqual(sims.map((x) => x.name), ['Portishead'], 'excludes seed artist itself');
+  const pl = await lb.playlist('pl-1');
+  assert.equal(pl.description, 'Fresh tracks');
+  assert.equal(pl.tracks[0]?.releaseGroupMbid, dummyRg);
 });

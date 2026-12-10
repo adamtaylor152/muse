@@ -13,6 +13,7 @@ import { Watchers } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
+import { MusicHomeShelves } from './music.tsx';
 import { FranchisesView, SetupChecklist } from './franchises.tsx';
 import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Provider } from './title-facts.ts';
 
@@ -60,6 +61,7 @@ export function Home() {
   const { data: recent } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
   const { data: movieGenres } = useApi<LibPage>('/library/page?type=movie&limit=1');
   const { data: tvGenres } = useApi<LibPage>('/library/page?type=tv&limit=1');
+  const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&limit=1');
   const lists = useFeaturedLists();
   useEffect(() => { if (recent) remember(recent); }, [recent]);
   if (!c) return <div className="hero hero-loading" aria-busy="true" />;
@@ -105,13 +107,14 @@ export function Home() {
         <WatchlistShelf />
         {me && <RecommendedShelf />}
         <SubscriptionShelves skip={ON_HOME} />
+        <MusicHomeShelves />
         <TraktShelves />
         {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
           : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {c.popular.length > 0 && <Shelf title="Popular on Muse 360 this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         {list('muse-top-movie') && <ListShelf list={list('muse-top-movie')!} />}
-        <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} />
+        <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />
         {list('muse-coming-movie') ? <ListShelf list={list('muse-coming-movie')!} title="Coming soon" />
           : <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
         <ListCardsShelf title="Lists to explore" lists={(lists ?? []).filter((l) => !ON_HOME.includes(l.id))} />
@@ -149,13 +152,13 @@ function RecommendedShelf() {
   );
 }
 
-/** The genres in the library, each opening its tab already filtered. Movies and TV apart: TMDB names them differently. */
-function GenreChips({ movie, tv }: { movie: string[]; tv: string[] }) {
-  if (!movie.length && !tv.length) return null;
+/** The genres in the library, each opening its tab already filtered. Movies, TV and music apart. */
+function GenreChips({ movie, tv, music }: { movie: string[]; tv: string[]; music: string[] }) {
+  if (!movie.length && !tv.length && !music.length) return null;
   const row = (label: string, path: string, genres: string[]) => genres.length > 0 && (
     <div className="genre-row">
       <span className="muted">{label}</span>
-      <div className="chips">{genres.map((g) => <a key={g} href={`#${path}?genre=${encodeURIComponent(g)}`}>{g}</a>)}</div>
+      <div className="chips">{genres.map((g) => <a key={g} href={`#${path}${path.includes('?') ? '&' : '?'}genre=${encodeURIComponent(g)}`}>{g}</a>)}</div>
     </div>
   );
   return (
@@ -163,6 +166,7 @@ function GenreChips({ movie, tv }: { movie: string[]; tv: string[] }) {
       <div className="shelf-head"><h2>Browse by genre</h2></div>
       {row('Movies', '/movies', movie)}
       {row('TV', '/tv', tv)}
+      {row('Music', '/music?tab=artists', music)}
     </section>
   );
 }
