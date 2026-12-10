@@ -454,23 +454,24 @@ export function buildApp({
     return (await agg.musicBatch(valid).catch(() => undefined)) ?? { requested: valid.length, items: {} };
   });
 
-  // Admin: cloud metadata cache (aggregator) operational telemetry & on-demand refresh.
+  // Admin: cloud metadata cache (aggregator) operational telemetry, live upstream quotas & on-demand refresh.
   const aggAdminToken = async () => process.env.MUSE_AGGREGATOR_ADMIN_TOKEN || (await getSetting<string>(db, 'aggregator.adminToken')) || undefined;
   app.get('/api/system/aggregator', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view aggregator stats' });
     if (!agg) return { enabled: false, configured: false };
-    const tok = await aggAdminToken();
-    if (!tok) return { enabled: true, configured: false };
+    const [tok, quotas] = await Promise.all([aggAdminToken(), agg.quotas().catch(() => undefined)]);
+    if (!tok) return { enabled: true, configured: false, ...(quotas ? { quotas } : {}) };
     try {
       const stats = await agg.adminStats(tok);
-      return { enabled: true, configured: true, stats };
+      return { enabled: true, configured: true, ...(quotas ? { quotas } : {}), stats };
     } catch (err) {
+      if (quotas) return { enabled: true, configured: false, quotas, statsError: (err as Error).message };
       return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
     }
   });
 
-  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' } }>('/api/system/aggregator/refresh', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb'] } } } },
+  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' } }>('/api/system/aggregator/refresh', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb', 'packs', 'hygiene', 'r2'] } } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh the aggregator' });
     if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
