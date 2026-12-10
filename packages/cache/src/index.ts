@@ -54,7 +54,7 @@ export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, s
 }
 
 /** Only the art hosts MUSE links to; anything else would turn the endpoint into an open proxy. */
-const IMAGE_HOSTS = new Set(['image.tmdb.org', 'artworks.thetvdb.com', 'coverartarchive.org', 'upload.wikimedia.org', 'plex.tv']); // plex.tv: people's avatars
+const IMAGE_HOSTS = new Set(['image.tmdb.org', 'artworks.thetvdb.com', 'coverartarchive.org', 'upload.wikimedia.org', 'thumb.wikimedia.org', 'plex.tv']); // plex.tv: people's avatars
 export const imageDir = () => join(process.env.MUSE_CACHE_DIR ?? join(homedir(), '.cache', 'muse'), 'images');
 
 const sniff = (b: Buffer) =>
@@ -308,6 +308,7 @@ export const PROVIDER_RATES: Record<string, number> = {
   'labs.api.listenbrainz.org': 2,
   'en.wikipedia.org': 5,
   'upload.wikimedia.org': 10,
+  'thumb.wikimedia.org': 10,
   'www.wikidata.org': 1,
   'lrclib.net': 5,
   'itunes.apple.com': 4,
