@@ -74,9 +74,41 @@ let previewState: PlayerState | null = null;
 let audioEl: HTMLAudioElement | null = null;
 let previewSeq = 0;
 let scrobbledSeq = -1;
+let lastPresenceAt = 0;
+let lastPresenceSig = '';
 let mediaSessionBound = false;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
+
+function reportListeningPresence(state: PlayerState | null, force = false) {
+  if (typeof window === 'undefined') return;
+  if (!state) {
+    if (!lastPresenceSig) return;
+    lastPresenceSig = '';
+    lastPresenceAt = 0;
+    void api('/music/listening', { json: { active: false } }).catch(() => undefined);
+    return;
+  }
+  if (state.loading || state.error) return;
+  const sig = `${state.key}|${state.playing ? 1 : 0}`;
+  const now = Date.now();
+  if (!force && sig === lastPresenceSig && now - lastPresenceAt < 25_000) return;
+  lastPresenceSig = sig;
+  lastPresenceAt = now;
+  void api('/music/listening', {
+    json: {
+      active: true,
+      title: state.title,
+      artistName: state.artist,
+      albumTitle: state.album ?? null,
+      coverUrl: state.coverUrl ?? null,
+      fileId: state.fileId ?? null,
+      progressSec: Math.round(state.currentTimeSec),
+      durationSec: state.durationSec > 0 ? Math.round(state.durationSec) : null,
+      isPlaying: state.playing,
+    },
+  }).catch(() => undefined);
+}
 
 function syncMediaSession(state: PlayerState | null) {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -148,6 +180,7 @@ function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) 
 const setPreview = (next: PlayerState | null) => {
   previewState = next;
   syncMediaSession(next);
+  reportListeningPresence(next);
   emitPreview();
 };
 
@@ -603,6 +636,35 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
 
 function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; currentIndex: number }) {
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
+  const [savingPl, setSavingPl] = useState(false);
+  const saveQueueAsPlaylist = async () => {
+    if (!queue.length) return;
+    const title = window.prompt('Save queue as playlist:', `${queue[0]?.artist ?? 'Muse'} Queue`);
+    if (!title?.trim()) return;
+    setSavingPl(true);
+    try {
+      await api('/music/playlists', {
+        json: {
+          title: title.trim(),
+          collaborative: true,
+          isShared: true,
+          tracks: queue.map((t) => ({
+            fileId: t.fileId ?? null,
+            title: t.title,
+            artistName: t.artist,
+            albumTitle: t.album ?? null,
+            coverUrl: t.coverUrl ?? null,
+            durationMs: t.durationMs ?? null,
+          })),
+        },
+      });
+      toast(`Saved ${queue.length} tracks as “${title.trim()}”.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSavingPl(false);
+    }
+  };
   return (
     <div className="lyrics-drawer queue-drawer" role="region" aria-label="Play queue">
       <div className="lyrics-drawer-head">
@@ -611,6 +673,11 @@ function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; cu
           <small className="muted"> · {queue.length} {queue.length === 1 ? 'track' : 'tracks'}</small>
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
+          {queue.length > 0 && (
+            <button type="button" className="link-btn" disabled={savingPl} onClick={() => void saveQueueAsPlaylist()}>
+              {savingPl ? 'Saving…' : 'Save as playlist'}
+            </button>
+          )}
           {upNextCount > 0 && (
             <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
           )}
