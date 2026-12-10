@@ -15,6 +15,7 @@ export const publish = (type: string, data: unknown) => events.emit('event', { t
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
   'refresh-metadata': -10, 'sync-episodes': -10, 'sync-album-tracks': -10, 'identify-artist': -10,
+  'probe-work': -15,
 };
 
 export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {
