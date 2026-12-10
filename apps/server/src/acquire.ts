@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { createDownloadClient, createIndexer, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
+import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
@@ -13,6 +14,7 @@ import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
 import { unpackDownloadArchives } from './unpack.ts';
+import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
 
 type Fetch = typeof fetch;
 export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
@@ -147,17 +149,75 @@ export function availableFrom(r: ReleaseInfo | null, mode: Config['indexing']['m
   return new Date(at - daysEarly * DAY);
 }
 
+/** Optional aggregator street-date lookup used to enrich movie availability when local TMDB payload lacks digital/Blu-ray dates. */
+export const releaseDatesHook: { lookup?: (tmdbId: number) => Promise<MovieReleaseDates | undefined> } = {};
+
+/** Merges normalized aggregator street dates (premiere/theatrical/digital/physical/TV) into a TMDB ReleaseInfo payload. */
+export function mergeReleaseDates(
+  r: ReleaseInfo | null,
+  agg?: Pick<MovieReleaseDates, 'premiere' | 'theatrical' | 'digital' | 'physical' | 'tv'> | null,
+): ReleaseInfo | null {
+  if (!agg) return r;
+  const injected: { type: number; release_date: string }[] = [];
+  if (agg.premiere) injected.push({ type: 1, release_date: agg.premiere });
+  if (agg.theatrical) injected.push({ type: 3, release_date: agg.theatrical });
+  if (agg.digital) injected.push({ type: 4, release_date: agg.digital });
+  if (agg.physical) injected.push({ type: 5, release_date: agg.physical });
+  if (agg.tv) injected.push({ type: 6, release_date: agg.tv });
+  if (!injected.length) return r;
+  const existing = r?.release_dates?.results ?? [];
+  return {
+    ...(r ?? {}),
+    release_dates: { results: [...existing, { release_dates: injected }] },
+  };
+}
+
 async function movieAvailable(db: pg.Pool, w: WorkInfo) {
   if (w.kind !== 'movie' || !w.release) return true; // no TMDB record: nothing to go on, so search
   const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
-  const at = availableFrom(w.release, movieAvailability, availabilityDaysEarly);
+  let release: ReleaseInfo | null = w.release;
+  const existingDates = (release.release_dates?.results ?? []).flatMap((c) => c.release_dates);
+  const hasHomeDate = existingDates.some((d) => d.type === 4 || d.type === 5 || d.type === 6);
+  if (!hasHomeDate && movieAvailability === 'released' && releaseDatesHook.lookup) {
+    const tmdbId = Number(w.aliases.find((a) => a.provider === 'tmdb')?.value);
+    if (Number.isInteger(tmdbId) && tmdbId > 0) {
+      const aggDates = await cachedJson(
+        db,
+        `/releases/dates/${tmdbId}`,
+        { region: 'US' },
+        async () => (await releaseDatesHook.lookup?.(tmdbId)) ?? null,
+        'releases',
+      ).catch(() => null);
+      release = mergeReleaseDates(release, aggDates);
+    }
+  }
+  const at = availableFrom(release, movieAvailability, availabilityDaysEarly);
   return Boolean(at && at.getTime() <= Date.now());
 }
 
 // ---------- Search ----------
-async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: SearchMode, f?: Fetch, text?: string): Promise<IndexerRelease[]> {
+async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: SearchMode, f?: Fetch, text?: string, sceneRules: SceneMappingRule[] = []): Promise<IndexerRelease[]> {
   const rows = await activeIndexers(db, mode);
   const alias = (p: string) => w.aliases.find((a) => a.provider === p)?.value;
+  // Translate canonical TV season/episode into scene search coordinates when XEM/manual mappings exist.
+  let querySeason = want.season;
+  let queryEpisode = want.episodes?.[0];
+  if (w.kind === 'series' && sceneRules.length && want.season !== undefined) {
+    if (want.episodes?.length === 1) {
+      const mapped = canonicalToScene(sceneRules, want.season, want.episodes[0]!);
+      if (mapped) {
+        querySeason = mapped.sceneSeason;
+        queryEpisode = mapped.sceneEpisode;
+      } else {
+        querySeason = undefined;
+        queryEpisode = undefined;
+      }
+    } else {
+      // Season or multi-episode wants on mapped series may span multiple scene seasons; search by title/ID and filter via matches().
+      querySeason = undefined;
+      queryEpisode = undefined;
+    }
+  }
   const out: IndexerRelease[] = [];
   await Promise.all(rows.map(async (row) => {
     const budget = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
@@ -172,7 +232,7 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
         ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined }
         : w.kind === 'movie'
         ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined }
-        : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, imdbId: alias('imdb'), season: want.season, episode: want.episodes?.[0] };
+        : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode };
       const found = await idx.search(q);
       for (const r of found) r.indexerId = row.id;
       out.push(...found);
@@ -290,13 +350,44 @@ function matchesTrackFile(filePath: string, w: Pick<WorkInfo, 'title' | 'artist'
   return false;
 }
 
-/** Only releases that are really this title (and this season/episode). */
-function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string): boolean {
+/** Only releases that are really this title (and this season/episode, translating XEM scene numbering when configured). */
+function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string, sceneRules: SceneMappingRule[] = []): boolean {
   // Music releases are "Artist - Album/Song (Year) [Format]": compare title after stripping release decorations.
   if (isMusicKind(w.kind)) return matchesMusicRelease(raw, w.title, w.artist, w.kind as 'album' | 'track');
   if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
   if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
   if (want.season !== undefined) {
+    // Translate scene season/episode or absolute numbers to canonical numbering when XEM/manual mappings exist.
+    // Once a rule translates an episode, never fall back to raw numbers if the translated pair disagrees with the want.
+    if (sceneRules.length) {
+      if (rel.season !== undefined && rel.episodes?.length) {
+        let anyTranslated = false;
+        const pairs = rel.episodes.map((ep) => {
+          const m = sceneToCanonical(sceneRules, { season: rel.season, episode: ep });
+          if (m) { anyTranslated = true; return { season: m.season, episode: m.episode }; }
+          return { season: rel.season!, episode: ep };
+        });
+        if (anyTranslated) {
+          if (want.episodes) {
+            return want.episodes.every((e) => pairs.some((p) => p.season === want.season && p.episode === e));
+          }
+          // Season-pack want requires full season coverage, never a single translated episode.
+          const inSeason = new Set(pairs.filter((p) => p.season === want.season).map((p) => p.episode));
+          return rel.seasonPack ? inSeason.size > 0 : (want.unitIds.length > 0 && inSeason.size >= want.unitIds.length);
+        }
+      } else if (rel.absoluteEpisodes?.length) {
+        const mapped = rel.absoluteEpisodes
+          .map((a) => sceneToCanonical(sceneRules, { absolute: a }))
+          .filter((x): x is NonNullable<typeof x> => Boolean(x));
+        if (mapped.length > 0) {
+          if (want.episodes) {
+            return want.episodes.every((e) => mapped.some((m) => m.season === want.season && m.episode === e));
+          }
+          const inSeason = new Set(mapped.filter((m) => m.season === want.season).map((m) => m.episode));
+          return want.unitIds.length > 0 && inSeason.size >= want.unitIds.length;
+        }
+      }
+    }
     const seasons = rel.seasons ?? (rel.season !== undefined ? [rel.season] : []);
     if (!seasons.includes(want.season)) return false;
     if (want.episodes) return rel.seasonPack || want.episodes.every((e) => rel.episodes?.includes(e));
@@ -318,7 +409,8 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   const ws = want ? [want] : await wants(db, w, version);
   const target = await targetFor(db, workId, version);
   const wnt = ws[0] ?? { unitIds: [], label: w.title };
-  const raw = opts.raw ?? await searchIndexers(db, w, wnt, mode, f, opts.text);
+  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, workId).catch(() => []) : [];
+  const raw = opts.raw ?? await searchIndexers(db, w, wnt, mode, f, opts.text, sceneRules);
   const needsSoulseekAge = Boolean(target.delay && (!target.delay.protocol || target.delay.protocol === 'soulseek'));
   const firstSeen = needsSoulseekAge ? await persistedFirstSeen(db, raw) : undefined;
   const blocked = new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [workId])).rows.map((r) => r.title));
@@ -330,7 +422,7 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
     seen.add(key);
     const release = parse(r.title);
     // A search in your own words shows everything it finds; you pick which episodes a release covers.
-    if (!opts.anyTitle && !matches(w, wnt, release, r.title)) continue;
+    if (!opts.anyTitle && !matches(w, wnt, release, r.title, sceneRules)) continue;
     const seenAt = firstSeen?.get(firstSeenKey(r));
     const effectiveRelease = seenAt && !r.publishedAt ? { ...r, publishedAt: seenAt } : r;
     candidates.push({ ...candidateOf(effectiveRelease, seenAt), r: effectiveRelease });
@@ -470,8 +562,9 @@ async function searchVersion(db: pg.Pool, w: WorkInfo, version: Version, f?: Fet
   const singles = [...Map.groupBy(list.filter((x) => x.episodes?.length === 1), (x) => x.season!)].filter(([, eps]) => eps.length >= 3);
   const batched = new Set(singles.flatMap(([, eps]) => eps));
   const fallback: Want[] = [];
+  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
   for (const [season, eps] of singles) {
-    const raw = await searchIndexers(db, w, { season, unitIds: [], label: `Season ${season}` }, 'automatic', f);
+    const raw = await searchIndexers(db, w, { season, unitIds: [], label: `Season ${season}` }, 'automatic', f, undefined, sceneRules);
     for (const want of eps) if (!(await decideWant(db, w, want, target, version, f, raw))) fallback.push(want);
   }
   // ponytail: the fallback takes the first episodes each run; the rest get theirs on later runs once those are found.
@@ -749,9 +842,10 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
   if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [workId, r.title])).rowCount) return false;
   const parsed = parse(r.title);
   const opts = await engineOptions(db);
+  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, workId).catch(() => []) : [];
   for (const version of isMusicKind(w.kind) ? [null] : [null, ...await versionsOf(db, workId)]) {
     const target = await targetFor(db, workId, version);
-    const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, r.title));
+    const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, r.title, sceneRules));
     if (!want || await activeGrab(db, workId, want.unitIds, version)) continue;
     const needsSoulseekAge = Boolean(target.delay && (!target.delay.protocol || target.delay.protocol === 'soulseek'));
     const seenAt = needsSoulseekAge ? (await persistedFirstSeen(db, [r])).get(firstSeenKey(r)) : undefined;
@@ -806,8 +900,24 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     }
   }
   const p = parse(d.release.title);
+  const sceneRules = await getSceneMappings(db, workId).catch(() => []);
   if (p.season !== undefined && (p.seasonPack || (p.episodes?.length ?? 0) > 1)) {
-    unitIds = [...new Set([...unitIds, ...await unitsFor(db, workId, p.season, p.seasonPack ? undefined : p.episodes)])];
+    if (sceneRules.length && !p.seasonPack && p.episodes?.length) {
+      const bySeason = new Map<number, number[]>();
+      for (const ep of p.episodes) {
+        const m = sceneToCanonical(sceneRules, { season: p.season, episode: ep });
+        const s = m ? m.season : p.season;
+        const e = m ? m.episode : ep;
+        const list = bySeason.get(s) ?? [];
+        list.push(e);
+        bySeason.set(s, list);
+      }
+      const extra: string[] = [];
+      for (const [s, eps] of bySeason) extra.push(...(await unitsFor(db, workId, s, eps)));
+      unitIds = [...new Set([...unitIds, ...extra])];
+    } else if (!sceneRules.length) {
+      unitIds = [...new Set([...unitIds, ...await unitsFor(db, workId, p.season, p.seasonPack ? undefined : p.episodes)])];
+    }
   }
   const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by created_at`);
   // The indexer's chosen client if it has one (matched by stable indexerId first, then name), else best priority for this protocol.
@@ -1371,11 +1481,29 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
   return to;
 }
 
+/** Shared finalizer: advances approved requests for a newly imported work (holding for media server confirmation if connected). */
+export async function finalizeImportedWorkRequests(db: pg.Pool, w: Pick<WorkInfo, 'id' | 'kind'>, releaseFacts: ReturnType<typeof parse>) {
+  const confirmingKinds = w.kind === 'movie' || w.kind === 'series' ? ['plex', 'jellyfin', 'emby'] : [];
+  const hasServer = confirmingKinds.length > 0
+    && (await db.query(`select 1 from media_server where kind = any ($1::text[]) limit 1`, [confirmingKinds])).rowCount! > 0;
+  if (hasServer) {
+    await db.query(`update request set status = 'imported' where work_id = $1 and status = 'approved'`, [w.id]);
+  } else {
+    const { rows: reqs } = await db.query<{ user_id: string | null }>(
+      `update request set status = 'available' where work_id = $1 and status = 'approved' returning user_id`,
+      [w.id],
+    );
+    for (const r of reqs) await notifyHook.send?.(db, { type: 'request.available', workId: w.id, userId: r.user_id ?? undefined, quality: qualityLabel(releaseFacts) });
+  }
+}
+
 /** Imports a finished download: hardlinks (or copies) into the library under the naming format, records facts from the release name, replaces worse files. */
 export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path) {
-  const { rows: [g] } = await db.query<{ work_id: string; release: IndexerRelease & { version?: string }; unit_ids: string[]; client_id: string | null; client: string | null }>(
-    `select g.work_id, g.release, g.unit_ids, g.client_id, c.name as client from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [grabId]);
-  if (!g) return;
+  const { rows: [g] } = await db.query<{ work_id: string; status: string; release: IndexerRelease & { version?: string }; unit_ids: string[]; client_id: string | null; client: string | null }>(
+    `select g.work_id, g.status, g.release, g.unit_ids, g.client_id, c.name as client from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [grabId]);
+  if (!g || g.status === 'imported') return;
+  const claimed = await db.query(`update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported'`, [grabId]);
+  if (!claimed.rowCount) return;
   const w = await workInfo(db, g.work_id);
   if (!w || !path) return;
   if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
@@ -1510,18 +1638,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     }
   }
   // If a media server that confirms this kind of title is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
-  const confirmingKinds = w.kind === 'movie' || w.kind === 'series' ? ['plex', 'jellyfin', 'emby'] : [];
-  const hasServer = confirmingKinds.length > 0
-    && (await db.query(`select 1 from media_server where kind = any ($1::text[]) limit 1`, [confirmingKinds])).rowCount! > 0;
-  if (hasServer) {
-    await db.query(`update request set status = 'imported' where work_id = $1 and status = 'approved'`, [w.id]);
-  } else {
-    const { rows: reqs } = await db.query<{ user_id: string | null }>(
-      `update request set status = 'available' where work_id = $1 and status = 'approved' returning user_id`,
-      [w.id],
-    );
-    for (const r of reqs) await notifyHook.send?.(db, { type: 'request.available', workId: w.id, userId: r.user_id ?? undefined, quality: qualityLabel(releaseFacts) });
-  }
+  await finalizeImportedWorkRequests(db, w, releaseFacts);
   } finally {
     await unpacked?.cleanup();
   }

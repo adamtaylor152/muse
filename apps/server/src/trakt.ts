@@ -1,5 +1,7 @@
-// Trakt for each person: signing in (Trakt's device code, through the MUSE aggregator, which holds our Trakt app), their
-// own lists, watchlist and recommendations read straight from Trakt with their token, and their watchlist kept in step.
+// Trakt for each person: signing in (OAuth 2.0 + PKCE via the MUSE aggregator's callback relay, with device-code
+// fallback for older aggregators), their own lists, watchlist and recommendations read straight from Trakt with their
+// token, and their watchlist kept in step.
+import { createHash, randomBytes } from 'node:crypto';
 import type { Aggregator } from '@muse/cache';
 import { cachedJson } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
@@ -10,15 +12,25 @@ import { seal, unseal } from './secrets.ts';
 
 type Fetch = typeof fetch;
 const API = 'https://api.trakt.tv';
+const AUTH = 'https://auth.trakt.tv';
 /** Trakt turns away Node's default User-Agent (`node`) with a 403, so every call names itself. */
 const UA = 'MUSE/1.0 (+https://github.com/adamtaylor152/muse)';
-type Tokens = { access_token: string; refresh_token: string; expires_in: number; created_at: number };
+type Tokens = { access_token: string; refresh_token: string; expires_in: number; created_at?: number };
+type ClientInfo = { clientId: string; redirectUri?: string; pkce?: boolean };
+type PkcePending = { state: string; verifier: string; redirectUri: string; until: number };
+type DevicePending = { code: string; until: number };
 type Ids = { trakt: number; slug: string; tmdb?: number | null };
 type Entry = { type?: string; movie?: { title: string; year?: number; ids: Ids }; show?: { title: string; year?: number; ids: Ids } };
 type TraktList = { name: string; description?: string | null; item_count: number; privacy?: string; ids: Ids; user?: { username: string; ids?: { slug: string } } };
 /** A title on a list, in the shape the aggregator's lists use (what a poster card needs). */
 export type ListTitle = { media_type: 'movie' | 'tv'; id: number; rank: number } & Record<string, unknown>;
 export type Kind = 'movie' | 'tv';
+export type TraktAuthStart =
+  | { mode: 'pkce'; authUrl: string; expiresIn: number; interval: number }
+  | { mode: 'device'; userCode: string; verificationUrl: string; expiresIn: number; interval: number };
+
+const pkceVerifier = () => randomBytes(32).toString('base64url');
+const pkceChallenge = (verifier: string) => createHash('sha256').update(verifier).digest('base64url');
 
 export class TraktError extends Error {
   readonly statusCode: number;
@@ -29,15 +41,35 @@ export class TraktError extends Error {
 }
 
 export function trakt(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch) {
-  let clientId: Promise<string> | undefined;
-  const client = () => {
+  let cachedInfo: { value: ClientInfo; at: number } | undefined;
+  let infoInflight: Promise<ClientInfo> | undefined;
+  const clientInfo = async (): Promise<ClientInfo> => {
     if (!agg) throw new TraktError('Trakt sign-in goes through the MUSE aggregator, and this install doesn’t use it', 503);
-    clientId ??= agg.json<{ clientId: string }>('/v1/trakt/client').then((r) => r.clientId, (e) => { clientId = undefined; throw new TraktError('Trakt isn’t available right now', (e as { statusCode?: number }).statusCode === 404 ? 503 : 502); });
-    return clientId;
+    if (cachedInfo && Date.now() - cachedInfo.at < 600_000) return cachedInfo.value;
+    if (!infoInflight) {
+      infoInflight = agg.json<ClientInfo>('/v1/trakt/client').then(
+        (r) => {
+          cachedInfo = { value: r, at: Date.now() };
+          return r;
+        },
+        (e) => {
+          if (cachedInfo) return cachedInfo.value;
+          throw new TraktError('Trakt isn’t available right now', (e as { statusCode?: number }).statusCode === 404 ? 503 : 502);
+        },
+      ).finally(() => { infoInflight = undefined; });
+    }
+    return infoInflight;
+  };
+  const client = () => clientInfo().then((c) => c.clientId);
+  const pkceRedirect = (info: ClientInfo): string | undefined => {
+    if (info.redirectUri) return info.redirectUri;
+    if (info.pkce && agg?.url) return `${agg.url}/trakt/callback`;
+    return undefined;
   };
 
   const save = async (userId: string, t: Tokens, account?: { slug: string; username: string }) => {
-    const expires = new Date((t.created_at + t.expires_in) * 1000);
+    const createdAt = typeof t.created_at === 'number' ? t.created_at : Math.floor(Date.now() / 1000);
+    const expires = new Date((createdAt + t.expires_in) * 1000);
     if (account) {
       await db.query(
         `insert into identity (user_id, provider, external_id, username, token, refresh_token, expires_at, checked_at) values ($1, 'trakt', $2, $3, $4, $5, $6, now())
@@ -50,6 +82,24 @@ export function trakt(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch
     }
   };
 
+  const markExpired = async (userId: string) => {
+    // The refresh token is no good any more: they need to sign in again. Their lists and watchlist stay.
+    await db.query(`update identity set token = null, refresh_token = null where user_id = $1 and provider = 'trakt'`, [userId]);
+    const { rows: [u] } = await db.query<{ username: string }>(`select username from app_user where id = $1`, [userId]);
+    await raise(db, { kind: 'trakt', title: `${u?.username ?? 'Someone'}’s Trakt sign-in has run out`, detail: 'Connect Trakt again in Settings → Your account.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt:${userId}` });
+  };
+
+  const completeConnect = async (userId: string, t: Tokens): Promise<{ state: string; username?: string }> => {
+    const res = await f(`${API}/users/settings`, {
+      headers: { 'user-agent': UA, 'trakt-api-version': '2', 'trakt-api-key': await client(), authorization: `Bearer ${t.access_token}` },
+    });
+    if (!res.ok) throw new TraktError(`Trakt answered ${res.status}`, 502);
+    const settings = (await res.json()) as { user: { username: string; ids: { slug: string } } };
+    await save(userId, t, { slug: settings.user.ids.slug, username: settings.user.username });
+    await resolve(db, `trakt:${userId}`);
+    return { state: 'connected', username: settings.user.username };
+  };
+
   // One refresh at a time per person: Trakt hands out a new refresh token each time, so two at once would lose one.
   const refreshing = new Map<string, Promise<string | undefined>>();
   const refresh = (userId: string) => {
@@ -58,12 +108,36 @@ export function trakt(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch
       p = (async () => {
         const row = (await db.query<{ refresh_token: string | null }>(`select refresh_token from identity where user_id = $1 and provider = 'trakt'`, [userId])).rows[0];
         if (!row?.refresh_token) return undefined;
+        const info = await clientInfo();
+        const redirectUri = pkceRedirect(info);
+        if (redirectUri) {
+          // PKCE app (no client_secret): refresh directly with Trakt so user tokens never touch the aggregator.
+          const res = await f(`${AUTH}/oauth/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'user-agent': UA },
+            body: JSON.stringify({
+              refresh_token: unseal(row.refresh_token),
+              client_id: info.clientId,
+              redirect_uri: redirectUri,
+              grant_type: 'refresh_token',
+            }),
+          });
+          if (res.status === 400 || res.status === 401) {
+            await markExpired(userId);
+            return undefined;
+          }
+          if (!res.ok) throw new TraktError(`Trakt token refresh answered ${res.status}`, 502);
+          const tokens = (await res.json()) as Tokens;
+          if (!tokens.access_token || !tokens.refresh_token) {
+            await markExpired(userId);
+            return undefined;
+          }
+          await save(userId, tokens);
+          return tokens.access_token;
+        }
         const r = await agg!.json<Tokens & { state: string }>('/v1/trakt/token', { refresh_token: unseal(row.refresh_token) });
         if (r.state !== 'ok') {
-          // The refresh token is no good any more: they need to sign in again. Their lists and watchlist stay.
-          await db.query(`update identity set token = null, refresh_token = null where user_id = $1 and provider = 'trakt'`, [userId]);
-          const { rows: [u] } = await db.query<{ username: string }>(`select username from app_user where id = $1`, [userId]);
-          await raise(db, { kind: 'trakt', title: `${u?.username ?? 'Someone'}’s Trakt sign-in has run out`, detail: 'Connect Trakt again in Settings → Your account.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt:${userId}` });
+          await markExpired(userId);
           return undefined;
         }
         await save(userId, r);
@@ -100,33 +174,127 @@ export function trakt(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch
     return (res.status === 204 ? undefined : await res.json()) as T;
   }
 
+  const clearPending = (userId: string) =>
+    db.query(`delete from setting where key in ($1, $2)`, [`trakt.pkce:${userId}`, `trakt.device:${userId}`]);
+
+  /** Starts a legacy device-code sign-in; kept as a fallback when the aggregator has not rolled out PKCE yet. */
+  async function startDevice(userId: string): Promise<Extract<TraktAuthStart, { mode: 'device' }>> {
+    await clientInfo();
+    const r = await agg!.json<{ device_code: string; user_code: string; verification_url: string; expires_in: number; interval: number }>('/v1/trakt/device/code', {});
+    await db.query(`delete from setting where key = $1`, [`trakt.pkce:${userId}`]);
+    await setSetting(db, `trakt.device:${userId}`, { code: seal(r.device_code), until: Date.now() + r.expires_in * 1000 } satisfies DevicePending);
+    return { mode: 'device', userCode: r.user_code, verificationUrl: r.verification_url, expiresIn: r.expires_in, interval: r.interval };
+  }
+
+  /**
+   * Starts OAuth 2.0 + PKCE sign-in using the aggregator's callback relay (`redirectUri`, e.g.
+   * `https://api.ajtaylor.net/trakt/callback`). The PKCE `code_verifier` stays sealed in this MUSE install; the
+   * aggregator only relays the one-time authorization `code` by `state`. Falls back to device code if the aggregator
+   * does not expose PKCE yet.
+   */
+  async function startAuth(userId: string): Promise<TraktAuthStart> {
+    const info = await clientInfo();
+    const defaultRedirect = pkceRedirect(info);
+    if (!defaultRedirect) return startDevice(userId);
+    let relay: { state: string; redirectUri?: string; expiresIn?: number; interval?: number };
+    try {
+      relay = await agg!.json<{ state: string; redirectUri?: string; expiresIn?: number; interval?: number }>('/v1/trakt/pkce/start', {});
+    } catch (e) {
+      if ((e as { statusCode?: number }).statusCode === 404) return startDevice(userId);
+      throw e;
+    }
+    const redirectUri = relay.redirectUri || defaultRedirect;
+    const expiresIn = relay.expiresIn ?? 600;
+    const interval = relay.interval ?? 2;
+    const verifier = pkceVerifier();
+    const qs = new URLSearchParams({
+      response_type: 'code',
+      client_id: info.clientId,
+      redirect_uri: redirectUri,
+      state: relay.state,
+      code_challenge: pkceChallenge(verifier),
+      code_challenge_method: 'S256',
+    });
+    await db.query(`delete from setting where key = $1`, [`trakt.device:${userId}`]);
+    await setSetting(db, `trakt.pkce:${userId}`, { state: relay.state, verifier: seal(verifier), redirectUri, until: Date.now() + expiresIn * 1000 } satisfies PkcePending);
+    return { mode: 'pkce', authUrl: `${AUTH}/oauth/authorize?${qs}`, expiresIn, interval };
+  }
+
+  // One poll at a time per user so concurrent tab-focus + interval ticks don't race on a one-time PKCE code.
+  const polling = new Map<string, Promise<{ state: string; username?: string }>>();
+  function poll(userId: string): Promise<{ state: string; username?: string }> {
+    let p = polling.get(userId);
+    if (!p) {
+      p = (async () => {
+        const pkce = await getSetting<PkcePending>(db, `trakt.pkce:${userId}`);
+        if (pkce) {
+          if (Date.now() > pkce.until) {
+            await db.query(`delete from setting where key = $1`, [`trakt.pkce:${userId}`]);
+            return { state: 'expired' };
+          }
+          const r = await agg!.json<{ state: string; code?: string }>('/v1/trakt/pkce/poll', { state: pkce.state });
+          if (r.state === 'pending' || r.state === 'slow_down') return { state: r.state };
+          await db.query(`delete from setting where key = $1`, [`trakt.pkce:${userId}`]);
+          if (r.state !== 'ok' || !r.code) return { state: r.state === 'ok' ? 'failed' : r.state };
+          const info = await clientInfo();
+          const res = await f(`${AUTH}/oauth/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'user-agent': UA },
+            body: JSON.stringify({
+              code: r.code,
+              client_id: info.clientId,
+              redirect_uri: pkce.redirectUri,
+              code_verifier: unseal(pkce.verifier),
+              grant_type: 'authorization_code',
+            }),
+          });
+          if (!res.ok) return { state: 'failed' };
+          const tokens = (await res.json()) as Tokens;
+          if (!tokens.access_token || !tokens.refresh_token) return { state: 'failed' };
+          return completeConnect(userId, tokens);
+        }
+        const d = await getSetting<DevicePending>(db, `trakt.device:${userId}`);
+        if (!d || Date.now() > d.until) {
+          if (d) await db.query(`delete from setting where key = $1`, [`trakt.device:${userId}`]);
+          return { state: 'expired' };
+        }
+        const r = await agg!.json<Tokens & { state: string }>('/v1/trakt/device/token', { code: unseal(d.code) });
+        if (r.state === 'pending' || r.state === 'slow_down') return { state: r.state };
+        await db.query(`delete from setting where key = $1`, [`trakt.device:${userId}`]);
+        if (r.state !== 'ok') return { state: r.state };
+        return completeConnect(userId, r);
+      })().finally(() => polling.delete(userId));
+      polling.set(userId, p);
+    }
+    return p;
+  }
+
   return {
     available: async () => Boolean(agg) && (await client().then(() => true, () => false)),
     token,
     call,
-    /** Starts a device sign-in; the code to show is kept for this person until they enter it or it runs out. */
-    async start(userId: string) {
-      await client();
-      const r = await agg!.json<{ device_code: string; user_code: string; verification_url: string; expires_in: number; interval: number }>('/v1/trakt/device/code', {});
-      await setSetting(db, `trakt.device:${userId}`, { code: seal(r.device_code), until: Date.now() + r.expires_in * 1000 });
-      return { userCode: r.user_code, verificationUrl: r.verification_url, expiresIn: r.expires_in, interval: r.interval };
-    },
-    /** Whether they've entered the code; once they have, they're connected. */
-    async poll(userId: string): Promise<{ state: string; username?: string }> {
-      const d = await getSetting<{ code: string; until: number }>(db, `trakt.device:${userId}`);
-      if (!d || Date.now() > d.until) return { state: 'expired' };
-      const r = await agg!.json<Tokens & { state: string }>('/v1/trakt/device/token', { code: unseal(d.code) });
-      if (r.state !== 'ok') return { state: r.state };
-      await db.query(`delete from setting where key = $1`, [`trakt.device:${userId}`]);
-      const settings = await (await f(`${API}/users/settings`, { headers: { 'user-agent': UA, 'trakt-api-version': '2', 'trakt-api-key': await client(), authorization: `Bearer ${r.access_token}` } })).json() as { user: { username: string; ids: { slug: string } } };
-      await save(userId, r, { slug: settings.user.ids.slug, username: settings.user.username });
-      await resolve(db, `trakt:${userId}`);
-      return { state: 'connected', username: settings.user.username };
-    },
+    startAuth,
+    startDevice,
+    /** Alias for `startDevice` kept for callers expecting the legacy device-code method. */
+    start: startDevice,
+    poll,
+    cancel: clearPending,
     /** Signs out of Trakt: the token is revoked there and forgotten here. */
     async disconnect(userId: string) {
       const t = await token(userId).catch(() => undefined);
-      if (t && agg) await agg.json('/v1/trakt/revoke', { token: t }).catch(() => undefined);
+      if (t) {
+        const info = await clientInfo().catch(() => undefined);
+        if (info && pkceRedirect(info)) {
+          await f(`${AUTH}/oauth/revoke`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'user-agent': UA },
+            body: JSON.stringify({ token: t, client_id: info.clientId }),
+          }).catch(() => undefined);
+        } else if (agg) {
+          await agg.json('/v1/trakt/revoke', { token: t }).catch(() => undefined);
+        }
+      }
+      await clearPending(userId);
       await db.query(`delete from identity where user_id = $1 and provider = 'trakt'`, [userId]);
       await db.query(`update watchlist_item set on_trakt = false where user_id = $1`, [userId]);
     },
@@ -374,9 +542,24 @@ export function traktRoutes(app: FastifyInstance, { db, t }: { db: pg.Pool; t: T
     if (row.history_from) await enqueue(db, 'trakt-history', {}, { dedupeKey: 'trakt-history' });
     return { history: Boolean(row.history_from) };
   });
+  app.post('/api/me/trakt/auth', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    return t.startAuth(req.user.id).catch((e) => failed(reply, e));
+  });
+  app.post('/api/me/trakt/auth/poll', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const r = await t.poll(req.user.id).catch((e) => failed(reply, e));
+    if ((r as { state?: string })?.state === 'connected') await syncTraktWatchlist(db, t, req.user.id).catch(() => undefined);
+    return r;
+  });
+  app.delete('/api/me/trakt/auth', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    await t.cancel(req.user.id);
+    return reply.code(204).send();
+  });
   app.post('/api/me/trakt/device', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    return t.start(req.user.id).catch((e) => failed(reply, e));
+    return t.startDevice(req.user.id).catch((e) => failed(reply, e));
   });
   app.post('/api/me/trakt/device/poll', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });

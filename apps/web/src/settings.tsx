@@ -12,6 +12,16 @@ import { MODES, type Subscription } from './lists.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
 import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, IndexerHealthPanel, MediaOptimizerPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
+import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
+
+function QualitySection() {
+  return (
+    <>
+      <QualityTargets />
+      <QualityPacksAndDebuggerPanel />
+    </>
+  );
+}
 
 const GROUPS = [
   ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
@@ -58,7 +68,8 @@ const PANELS: Partial<Record<SectionId, string[]>> = {
   people: ['People', 'Invites', 'Request routing rules', 'Household request voting'],
   notifications: ['Notifications', 'Automated stream policies'],
   health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks', 'Live logs'],
-  cleanup: ['Clean-up & Leaving Soon', 'Backup'],
+  cleanup: ['Storage intelligence & disk runway', 'Clean-up & Leaving Soon', 'Backup'],
+  quality: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger'],
   lists: ['Your subscriptions', 'Excluded titles'],
   account: ['Your account', 'Connected services', 'Sign-in & security'],
 };
@@ -158,7 +169,7 @@ export function Settings() {
   };
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualityTargets, files: Files, notifications: Notifications, people: People, signin: SignInSettings, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
       <div className="page-title-block">
@@ -2164,6 +2175,7 @@ function Cleanup() {
           </div>
         )}
       </Panel>
+      <StorageIntelPanel />
       <Backup />
     </>
   );
@@ -2278,24 +2290,87 @@ function HomeProfiles() {
     </div>
   );
 }
-/** Trakt for this person: sign in with a code on trakt.tv (through MUSE's aggregator, which holds the Trakt app). */
+type TraktAuthPending =
+  | { mode: 'pkce'; authUrl: string; interval: number }
+  | { mode: 'device'; userCode: string; verificationUrl: string; interval: number };
+
+/** Trakt for this person: OAuth 2.0 + PKCE sign-in via the aggregator callback relay (with device-code fallback). */
 function TraktConnect() {
   const { data, reload, setData } = useApi<{ available: boolean; connected: boolean; username: string | null; expired: boolean; history: boolean }>('/me/trakt');
   const [asking, setAsking] = useState(false);
-  const [code, setCode] = useState<{ userCode: string; verificationUrl: string; interval: number }>();
+  const [starting, setStarting] = useState(false);
+  const [pending, setPending] = useState<TraktAuthPending>();
+  const popupRef = useRef<Window | null>(null);
+  const closePopup = useCallback(() => {
+    try { popupRef.current?.close(); } catch { /* cross-origin or already closed */ }
+    popupRef.current = null;
+  }, []);
   useEffect(() => {
-    if (!code) return;
-    const t = setInterval(() => void api<{ state: string; username?: string }>('/me/trakt/device/poll', { method: 'POST' }).then((r) => {
-      if (r.state === 'pending' || r.state === 'slow_down') return;
-      setCode(undefined);
-      if (r.state === 'connected') { toast(`Trakt connected as ${r.username}`); reload(); } else toast(r.state === 'denied' ? 'Trakt sign-in was turned down' : 'The Trakt code ran out: try again');
-    }, (e: Error) => { setCode(undefined); toast(e.message); }), Math.max(code.interval, 5) * 1000);
-    return () => clearInterval(t);
-  }, [code, reload]);
+    if (!pending) return;
+    let active = true;
+    let inFlight = false;
+    const poll = () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      void api<{ state: string; username?: string }>('/me/trakt/auth/poll', { method: 'POST' }).then((r) => {
+        if (!active) return;
+        if (r.state === 'pending' || r.state === 'slow_down') return;
+        closePopup();
+        setPending(undefined);
+        if (r.state === 'connected') {
+          toast(`Trakt connected as ${r.username}`);
+          reload();
+        } else if (r.state === 'denied') {
+          toast('Trakt sign-in was turned down');
+        } else if (r.state === 'expired') {
+          toast('Trakt sign-in expired: try again');
+        } else {
+          toast('Trakt sign-in failed: try again');
+        }
+      }, (e: Error) => {
+        if (!active) return;
+        closePopup();
+        setPending(undefined);
+        toast(e.message);
+      }).finally(() => { inFlight = false; });
+    };
+    const ms = Math.max(pending.interval, pending.mode === 'pkce' ? 2 : 5) * 1000;
+    const t = setInterval(poll, ms);
+    const onFocus = () => { if (pending.mode === 'pkce') poll(); };
+    const onVis = () => { if (pending.mode === 'pkce' && document.visibilityState === 'visible') poll(); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      active = false;
+      clearInterval(t);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [pending, reload, closePopup]);
+  useEffect(() => () => closePopup(), [closePopup]);
   if (!data?.available) return null;
   const setHistory = (enabled: boolean, past = false) => api<{ history: boolean }>('/me/trakt/history', { method: 'PUT', json: { enabled, past } })
     .then((r) => { setAsking(false); setData({ ...data, history: r.history }); if (r.history) toast(past ? 'Sending everything you’ve watched to Trakt' : 'What you watch from now on goes to Trakt'); }, (e: Error) => toast(e.message));
-  const start = () => api<{ userCode: string; verificationUrl: string; interval: number }>('/me/trakt/device', { method: 'POST' }).then(setCode, (e: Error) => toast(e.message));
+  const start = async () => {
+    if (starting) return;
+    setStarting(true);
+    try {
+      const r = await api<TraktAuthPending>('/me/trakt/auth', { method: 'POST' });
+      setPending(r);
+      if (r.mode === 'pkce') {
+        popupRef.current = window.open(r.authUrl, 'trakt', 'width=600,height=720');
+      }
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setStarting(false);
+    }
+  };
+  const cancel = () => {
+    closePopup();
+    setPending(undefined);
+    void api('/me/trakt/auth', { method: 'DELETE' }).catch(() => undefined);
+  };
   return (
     <div className="settings-subcard">
       <div className="subcard-head">
@@ -2307,8 +2382,8 @@ function TraktConnect() {
         </span>
         {data.connected && !data.expired ? (
           <button className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button>
-        ) : !code && (
-          <button className="pill pill-white pill-sm" onClick={() => void start()}>Connect Trakt</button>
+        ) : !pending && (
+          <button className="pill pill-white pill-sm" disabled={starting} onClick={() => void start()}>{starting ? 'Starting…' : 'Connect Trakt'}</button>
         )}
       </div>
       {data.connected && !data.expired ? (
@@ -2331,10 +2406,21 @@ function TraktConnect() {
             </div>
           )}
         </>
-      ) : code ? (
+      ) : pending?.mode === 'pkce' ? (
         <div className="callout">
-          <p>Go to <a href={code.verificationUrl} target="_blank" rel="noreferrer" className="link-btn">{code.verificationUrl.replace(/^https?:\/\//, '')}</a> and enter this code. This page notices when you’re done.</p>
-          <CopyBox value={code.userCode} label="Trakt code" />
+          <p>Finish signing in on Trakt in the window that opened. This page connects automatically once you approve.</p>
+          <div className="toolbar">
+            <a href={pending.authUrl} target="_blank" rel="noreferrer" className="pill pill-white pill-sm">Open Trakt sign-in</a>
+            <button type="button" className="pill pill-glass pill-sm" onClick={cancel}>Cancel</button>
+          </div>
+        </div>
+      ) : pending?.mode === 'device' ? (
+        <div className="callout">
+          <p>Go to <a href={pending.verificationUrl} target="_blank" rel="noreferrer" className="link-btn">{pending.verificationUrl.replace(/^https?:\/\//, '')}</a> and enter this code. This page notices when you’re done.</p>
+          <CopyBox value={pending.userCode} label="Trakt code" />
+          <div className="toolbar">
+            <button type="button" className="pill pill-glass pill-sm" onClick={cancel}>Cancel</button>
+          </div>
         </div>
       ) : (
         <p className="muted">{data.expired ? 'Trakt signed you out: connect again to keep your lists and watchlist in step.' : 'Connect Trakt to browse and subscribe to your own lists, see what Trakt recommends, and keep your watchlist in step.'}</p>

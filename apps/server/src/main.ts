@@ -96,6 +96,7 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
   { kind: 'trakt-history', everyMs: HOUR / 4 },
   { kind: 'listenbrainz-scrobble', everyMs: HOUR / 4 },
   { kind: 'music-radar', everyMs: 24 * HOUR },
+  { kind: 'sync-smart-mixes', everyMs: HOUR },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },

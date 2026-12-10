@@ -12,6 +12,7 @@ import type { QueueRow } from './activity.tsx';
 import { Face, markWatched, useWorkPlays, Watchers, WatchHistory } from './history.tsx';
 import { PlexWorkTab } from './plex-panel.tsx';
 import { SubtitlesTab } from './subtitles-panel.tsx';
+import { SceneMappingsTab } from './power-intelligence-panels.tsx';
 
 type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
 /** One person's watching of one episode (GET /works/:id/episode-watchers). */
@@ -95,7 +96,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  const [hubTab, setHubTab] = useState<'file' | 'subtitles' | 'watch' | 'log' | 'plex'>();
+  const [hubTab, setHubTab] = useState<'file' | 'subtitles' | 'scene' | 'watch' | 'log' | 'plex'>();
   const [tagDraft, setTagDraft] = useState('');
   const [probing, setProbing] = useState(false);
   if (!data) return <>{between}</>;
@@ -378,6 +379,11 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     Subtitles
                   </button>
                 )}
+                {admin && e.kind === 'series' && (
+                  <button role="tab" aria-selected={activeTab === 'scene'} onClick={() => setHubTab('scene')}>
+                    Scene numbering
+                  </button>
+                )}
                 {admin && (
                   <button role="tab" aria-selected={activeTab === 'plex'} onClick={() => setHubTab('plex')}>
                     Plex
@@ -388,6 +394,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
 
             <div className="hub-card-body">
               {activeTab === 'subtitles' && admin && <SubtitlesTab key={workId} workId={workId} />}
+              {activeTab === 'scene' && admin && e.kind === 'series' && <SceneMappingsTab key={workId} workId={workId} />}
               {activeTab === 'plex' && admin && <PlexWorkTab key={workId} workId={workId} files={data.files} />}
               {activeTab === 'file' && !series && (
                 data.files.length > 0 ? (
