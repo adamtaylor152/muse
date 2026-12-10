@@ -16,7 +16,13 @@ type Unit = { id: string; title: string | null; airDate: string | null; monitore
 /** One person's watching of one episode (GET /works/:id/episode-watchers). */
 type EpisodeWatch = { unitId: string; account: string; userId: string | null; name: string; avatar: string | null; finished: boolean; lastAt: string };
 type Season = Unit & { episodes: Unit[] };
-type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string }; importedAt: string | null };
+type MediaInfoFacts = {
+  width?: number; height?: number; resolution?: string; videoCodec?: string; hdr?: string[];
+  audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; bitrateKbps?: number; durationSec?: number;
+  subtitleLanguages?: string[]; embeddedSubCodecs?: string[]; hasImageSubtitles?: boolean; hasTextSubtitles?: boolean;
+  audioBitDepth?: number; audioSampleRateKhz?: number; musicFormat?: string; probedAt?: string;
+};
+type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
 export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[]; upgradeStatus?: { wanted: boolean; summary: string } | null };
 type Target = { id: string; name: string; isDefault: boolean };
 
@@ -94,13 +100,24 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const downloading = new Map((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds.map((u) => [u, q] as const)));
   const fileOf = new Map(data.files.flatMap((f) => f.unitIds.map((u) => [u, f] as const)));
   const fileSpecs = (f: FileRow) => {
+    const mi = f.facts.mediaInfo;
     const quality = [f.facts.resolution && (RES_LABEL[f.facts.resolution] ?? f.facts.resolution), SOURCE_LABEL[f.facts.source ?? ''] ?? f.facts.source].filter(Boolean).join(' · ');
-    const video = [CODEC_LABEL[f.facts.videoCodec ?? ''], ...(f.facts.hdr ?? []).map((h) => HDR_LABEL[h] ?? h)].filter(Boolean).join(' · ');
-    const audio = [f.facts.audioCodecs?.[0] && (AUDIO_LABEL[f.facts.audioCodecs[0]] ?? f.facts.audioCodecs[0]), f.facts.audioChannels, f.facts.atmos && 'Atmos'].filter(Boolean).join(' ');
+    const video = [CODEC_LABEL[f.facts.videoCodec ?? ''], ...(f.facts.hdr ?? []).map((h) => HDR_LABEL[h] ?? h), mi?.bitrateKbps && (mi.bitrateKbps >= 1000 ? `${(mi.bitrateKbps / 1000).toFixed(1)} Mbps` : `${mi.bitrateKbps} kbps`)].filter(Boolean).join(' · ');
+    const audio = [
+      mi?.musicFormat ? mi.musicFormat.toUpperCase() : (f.facts.audioCodecs?.[0] && (AUDIO_LABEL[f.facts.audioCodecs[0]] ?? f.facts.audioCodecs[0])),
+      mi?.audioChannels ?? f.facts.audioChannels,
+      f.facts.atmos && 'Atmos',
+      mi?.audioBitDepth && `${mi.audioBitDepth}-bit`,
+      mi?.audioSampleRateKhz && `${mi.audioSampleRateKhz} kHz`,
+    ].filter(Boolean).join(' ');
+    const subs = mi?.subtitleLanguages?.length
+      ? `${mi.subtitleLanguages.slice(0, 4).map((l) => l.toUpperCase()).join(', ')}${mi.hasImageSubtitles ? ' (image subs)' : ''}`
+      : mi?.hasImageSubtitles ? 'Image subs (PGS/VobSub)' : '';
     return [
       quality && { label: 'Quality', value: quality, accent: Boolean(f.facts.resolution) },
       video && { label: 'Video', value: video, accent: false },
       audio && { label: 'Audio', value: audio, accent: false },
+      subs && { label: 'Subtitles', value: subs, accent: false },
       { label: 'Size', value: bytes(f.size), accent: false },
     ].filter(Boolean) as { label: string; value: string; accent: boolean }[];
   };
@@ -298,7 +315,29 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
               {activeTab === 'file' && !series && (
                 data.files.length > 0 ? (
                   <ul className="hub-files">
-                    {data.upgradeStatus && (
+                    {admin && (
+                      <li className="hub-file" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', padding: '0.5rem 0.75rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
+                        <span className={data.upgradeStatus ? (data.upgradeStatus.wanted ? 's-wanted' : 's-available') : 'muted'}>
+                          {data.upgradeStatus
+                            ? (data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`)
+                            : 'Inspect files on disk with ffprobe for exact codecs, HDR, bitrate, and embedded subtitles.'}
+                        </span>
+                        <button
+                          type="button"
+                          className="pill pill-glass pill-sm"
+                          onClick={async () => {
+                            try {
+                              const r = await api<{ total: number; probed: number }>(`/works/${workId}/probe`, { method: 'POST' });
+                              toast(`Inspected ${r.probed} of ${r.total} ${r.total === 1 ? 'file' : 'files'} with ffprobe.`);
+                              reload();
+                            } catch (err) { toast((err as Error).message); }
+                          }}
+                        >
+                          Inspect files
+                        </button>
+                      </li>
+                    )}
+                    {!admin && data.upgradeStatus && (
                       <li className="hub-file" style={{ padding: '0.6rem 0.85rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
                         <span className={data.upgradeStatus.wanted ? 's-wanted' : 's-available'}>
                           {data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`}

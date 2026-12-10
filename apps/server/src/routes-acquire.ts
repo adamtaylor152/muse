@@ -5,7 +5,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyRename, clientFor, DEFAULT_NAMING, findReleases, grab, indexerFor, localPath, notifyHook, queueSnapshot, renamePlan, type IntegrationRow, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, localPath, notifyHook, queueSnapshot, renamePlan, type IntegrationRow, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
@@ -335,6 +335,37 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can clear failed downloads' });
     const r = await db.query(`delete from grab where status = 'failed'`);
     return { cleared: r.rowCount ?? 0 };
+  });
+
+  // ---------- Pending releases (Smart Release Delay hold queue) ----------
+  app.get('/api/queue/pending', async () => {
+    const { rows } = await db.query<{
+      id: string; workId: string; title: string; kind: string; year: number | null; wantLabel: string;
+      releaseTitle: string; indexer: string | null; protocol: string | null; sizeBytes: number | null;
+      verdict: string; reason: string; grabAfter: string; createdAt: string;
+    }>(
+      `select p.id, p.work_id as "workId", w.title, w.kind, w.year, p.want_label as "wantLabel",
+              p.release->>'title' as "releaseTitle", p.release->>'indexer' as indexer,
+              p.release->>'protocol' as protocol, (p.release->>'sizeBytes')::float8 as "sizeBytes",
+              p.verdict, p.reason, p.grab_after as "grabAfter", p.created_at as "createdAt"
+       from pending_release p join work w on w.id = p.work_id
+       where p.status = 'pending' order by p.grab_after asc`,
+    );
+    return rows;
+  });
+
+  app.post<{ Params: { id: string } }>('/api/queue/pending/:id/grab', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can grab pending releases' });
+    const res = await grabPendingNow(db, req.params.id, f);
+    if (!res) return reply.code(404).send({ error: 'Pending release not found' });
+    if (!res.grabId) return reply.code(409).send({ error: 'No download client configured for this release protocol.' });
+    return reply.code(201).send({ grabId: res.grabId });
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/queue/pending/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can cancel pending releases' });
+    const ok = await cancelPending(db, req.params.id);
+    return ok ? reply.code(204).send() : reply.code(404).send({ error: 'Pending release not found' });
   });
 
   // ---------- Rename ----------

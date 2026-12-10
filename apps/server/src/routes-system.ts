@@ -1,0 +1,385 @@
+// Unified System Health, Task Runner, Disk Space, Hardlink Verifier, and Recycle Bin Browser.
+import { copyFile, mkdir, readdir, rename, rmdir, stat, statfs, unlink } from 'node:fs/promises';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { pathMappings, removeEmptyFolders } from './acquire.ts';
+import { can } from './auth.ts';
+import { getConfig } from './config.ts';
+import { enqueue, logActivity } from './jobs.ts';
+import { ffprobeAvailable } from './mediainfo.ts';
+
+export const SYSTEM_TASKS = [
+  { kind: 'rss-sync', label: 'RSS feed sync', description: 'Check enabled indexers for newly posted releases', interval: 'Every 15 min' },
+  { kind: 'check-queue', label: 'Download queue poll', description: 'Sync active downloads and import completed items', interval: 'Every 30 sec' },
+  { kind: 'check-pending', label: 'Pending delay releases', description: 'Grab held releases whose wait window has expired', interval: 'Every 1 min' },
+  { kind: 'search-missing', label: 'Missing & upgrades search', description: 'Search indexers for monitored movies, shows, and albums', interval: 'Every 6 hours' },
+  { kind: 'scan-all', label: 'Library folder scan', description: 'Scan all root folders for new, changed, or removed files', interval: 'Every 12 hours' },
+  { kind: 'media-sync', label: 'Media server sync', description: 'Sync library state and availability with Plex, Jellyfin, and Emby', interval: 'Every 6 hours' },
+  { kind: 'fetch-subtitles', label: 'Automatic subtitles', description: 'Download missing SRT subtitles via OpenSubtitles', interval: 'Every 6 hours' },
+  { kind: 'sync-smart-collections', label: 'Smart collections', description: 'Refresh rule-based & seasonal collections and home pins', interval: 'Every 6 hours' },
+  { kind: 'release-radar', label: 'Release radar', description: 'Check newly dropped digital & physical releases', interval: 'Daily' },
+  { kind: 'sync-watchlists', label: 'Watchlist sync', description: 'Sync user Plex and Trakt watchlists', interval: 'Every 30 min' },
+  { kind: 'sync-lists', label: 'Subscribed lists', description: 'Refresh Trakt, TMDB, and MUSE chart subscriptions', interval: 'Every 3 hours' },
+  { kind: 'sync-artists', label: 'Artist discographies', description: 'Check MusicBrainz for new albums from followed artists', interval: 'Daily' },
+  { kind: 'retention', label: 'Storage clean-up', description: 'Run configured retention & leaving-soon rules', interval: 'Daily' },
+  { kind: 'empty-recycle-bin', label: 'Empty expired recycle bin', description: 'Remove recycled files older than your retention window', interval: 'Daily' },
+  { kind: 'backup', label: 'Settings backup', description: 'Save a snapshot of your MUSE settings and rules', interval: 'Daily' },
+  { kind: 'prune-jobs', label: 'Job log clean-up', description: 'Prune completed background job logs older than 7 days', interval: 'Daily' },
+] as const;
+
+const ALLOWED_TASKS = new Set<string>(SYSTEM_TASKS.map((t) => t.kind));
+
+type BinSpec = { binDir: string; rootPath: string | null; rootId: string | null };
+
+async function recycleBins(db: pg.Pool): Promise<{ bins: BinSpec[]; retentionDays: number; customPath: string }> {
+  const media = await getConfig(db, 'media');
+  const { rows: roots } = await db.query<{ id: string; path: string }>(`select id, path from root_folder order by path`);
+  if (media.recycleBinPath) {
+    return {
+      bins: [{ binDir: resolve(media.recycleBinPath), rootPath: null, rootId: null }],
+      retentionDays: media.recycleBinDays,
+      customPath: media.recycleBinPath,
+    };
+  }
+  return {
+    bins: roots.map((r) => ({ binDir: resolve(join(r.path, '.recycle')), rootPath: resolve(r.path), rootId: r.id })),
+    retentionDays: media.recycleBinDays,
+    customPath: '',
+  };
+}
+
+function findContainingBin(targetPath: string, bins: BinSpec[]): { bin: BinSpec; resolved: string } | null {
+  const resolved = resolve(targetPath);
+  for (const bin of bins) {
+    if (resolved.startsWith(bin.binDir + sep)) return { bin, resolved };
+  }
+  return null;
+}
+
+type RecycledItem = {
+  path: string;
+  relativePath: string;
+  name: string;
+  originalPath: string | null;
+  size: number;
+  deletedAt: string;
+  binDir: string;
+  rootPath: string | null;
+};
+
+async function listRecycledItems(bins: BinSpec[]): Promise<RecycledItem[]> {
+  const items: RecycledItem[] = [];
+  const walk = async (dir: string, bin: BinSpec) => {
+    for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        await walk(full, bin);
+      } else if (e.isFile()) {
+        const s = await stat(full).catch(() => null);
+        if (!s) continue;
+        const rel = relative(bin.binDir, full);
+        items.push({
+          path: full,
+          relativePath: rel,
+          name: e.name,
+          originalPath: bin.rootPath ? join(bin.rootPath, rel) : null,
+          size: s.size,
+          deletedAt: s.mtime.toISOString(),
+          binDir: bin.binDir,
+          rootPath: bin.rootPath,
+        });
+      }
+    }
+  };
+  for (const bin of bins) await walk(bin.binDir, bin);
+  items.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+  return items;
+}
+
+export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
+    if (req.user && !can(req.user, 'admin')) {
+      reply.code(403).send({ error: 'Only admins can access system diagnostics' });
+      return false;
+    }
+    return true;
+  };
+
+  /** Admin: unified System Health, Disk Space, Indexer/Client Health, and Scheduled Tasks status. */
+  app.get('/api/system/status', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const [media, rootsRes, idxRes, cliRes, jobsRes, pendingRes, ffprobe] = await Promise.all([
+      getConfig(db, 'media'),
+      db.query<{ id: string; path: string; kind: string; works: number }>(
+        `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
+      ),
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null }>(
+        `select id, name, implementation, enabled, disabled_until as "disabledUntil" from indexer order by priority, name`,
+      ),
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean; category: string | null }>(
+        `select id, name, implementation, enabled, category from download_client order by name`,
+      ),
+      db.query<{ kind: string; status: string; finished_at: string | null; error: string | null; attempts: number; queued: number; running: number }>(
+        `with latest as (
+           select distinct on (kind) kind, status, finished_at, error, attempts
+           from job order by kind, coalesce(finished_at, created_at) desc
+         ),
+         counts as (
+           select kind,
+                  count(*) filter (where status = 'queued')::int as queued,
+                  count(*) filter (where status = 'running')::int as running
+           from job group by kind
+         )
+         select l.kind, l.status, l.finished_at, l.error, l.attempts,
+                coalesce(c.queued, 0) as queued, coalesce(c.running, 0) as running
+         from latest l left join counts c on c.kind = l.kind`,
+      ),
+      db.query<{ n: number }>(`select count(*)::int as n from pending_release where status = 'pending'`),
+      ffprobeAvailable(),
+    ]);
+
+    const disks = await Promise.all(rootsRes.rows.map(async (r) => {
+      try {
+        const fs = await statfs(r.path);
+        const totalBytes = Number(fs.blocks) * Number(fs.bsize);
+        const freeBytes = Number(fs.bavail) * Number(fs.bsize);
+        const usedBytes = Math.max(0, totalBytes - freeBytes);
+        const usedPct = totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0;
+        const freeMb = freeBytes / 1e6;
+        const lowSpace = (media.minFreeSpaceMb > 0 && freeMb < media.minFreeSpaceMb) || (totalBytes > 0 && freeBytes / totalBytes < 0.08);
+        return { ...r, exists: true, totalBytes, freeBytes, usedBytes, usedPct, lowSpace };
+      } catch {
+        return { ...r, exists: false, totalBytes: 0, freeBytes: 0, usedBytes: 0, usedPct: 0, lowSpace: true };
+      }
+    }));
+
+    const now = Date.now();
+    const indexers = idxRes.rows.map((i) => ({
+      ...i,
+      failing: Boolean(i.enabled && i.disabledUntil && Date.parse(i.disabledUntil) > now),
+    }));
+
+    const byKind = new Map(jobsRes.rows.map((j) => [j.kind, j]));
+    const tasks = SYSTEM_TASKS.map((t) => {
+      const j = byKind.get(t.kind);
+      return {
+        ...t,
+        lastStatus: j?.status ?? null,
+        lastFinishedAt: j?.finished_at ?? null,
+        lastError: j?.error ?? null,
+        queued: j?.queued ?? 0,
+        running: j?.running ?? 0,
+      };
+    });
+
+    return {
+      runtime: {
+        nodeVersion: process.version,
+        platform: process.platform,
+        uptimeSeconds: Math.round(process.uptime()),
+        memoryRssBytes: process.memoryUsage().rss,
+        ffprobeAvailable: ffprobe,
+        workerEnabled: process.env.MUSE_WORKER !== 'off',
+        pendingReleases: pendingRes.rows[0]?.n ?? 0,
+      },
+      disks,
+      indexers,
+      clients: cliRes.rows,
+      tasks,
+    };
+  });
+
+  /** Admin: manually trigger any scheduled background task right now. */
+  app.post<{ Params: { kind: string } }>('/api/system/tasks/:kind/run', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const { kind } = req.params;
+    if (!ALLOWED_TASKS.has(kind)) return reply.code(400).send({ error: `Unknown task: ${kind}` });
+    await enqueue(db, kind, {}, { dedupeKey: `manual:${kind}`, priority: 10 });
+    return reply.code(202).send({ queued: true, kind });
+  });
+
+  /** Admin: check whether download paths and library root folders share a filesystem for instant hardlinks & atomic moves. */
+  app.get('/api/system/hardlinks', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const [{ rows: roots }, mappings, { rows: clients }] = await Promise.all([
+      db.query<{ id: string; path: string; kind: string }>(`select id, path, kind from root_folder order by path`),
+      pathMappings(db),
+      db.query<{ id: string; name: string }>(`select id, name from download_client`),
+    ]);
+    const clientName = new Map(clients.map((c) => [c.id, c.name]));
+
+    const probeDev = async (p: string) => {
+      const s = await stat(p).catch(() => null);
+      return s ? { exists: true, dev: Number(s.dev) } : { exists: false, dev: null };
+    };
+
+    const rootInfos = await Promise.all(roots.map(async (r) => ({ ...r, ...(await probeDev(r.path)) })));
+    const mappingInfos = await Promise.all(mappings.map(async (m) => ({
+      ...m,
+      clientName: m.clientId ? (clientName.get(m.clientId) ?? 'Download client') : 'All clients',
+      ...(await probeDev(m.local)),
+    })));
+
+    const checks: {
+      mappingId: string; clientName: string; remotePath: string; localPath: string;
+      rootId: string; rootPath: string; rootKind: string;
+      sameFilesystem: boolean; status: 'hardlink-ready' | 'copy-warning' | 'missing-path'; message: string;
+    }[] = [];
+
+    for (const m of mappingInfos) {
+      for (const r of rootInfos) {
+        if (!m.exists || !r.exists) {
+          checks.push({
+            mappingId: m.id, clientName: m.clientName, remotePath: m.remote, localPath: m.local,
+            rootId: r.id, rootPath: r.path, rootKind: r.kind,
+            sameFilesystem: false, status: 'missing-path',
+            message: !m.exists ? `Download folder ${m.local} is not reachable.` : `Root folder ${r.path} is not reachable.`,
+          });
+        } else if (m.dev === r.dev) {
+          checks.push({
+            mappingId: m.id, clientName: m.clientName, remotePath: m.remote, localPath: m.local,
+            rootId: r.id, rootPath: r.path, rootKind: r.kind,
+            sameFilesystem: true, status: 'hardlink-ready',
+            message: 'Same filesystem — instant hardlinks and atomic moves will work without doubling disk space.',
+          });
+        } else {
+          checks.push({
+            mappingId: m.id, clientName: m.clientName, remotePath: m.remote, localPath: m.local,
+            rootId: r.id, rootPath: r.path, rootKind: r.kind,
+            sameFilesystem: false, status: 'copy-warning',
+            message: 'Different filesystems — imports will copy files and double disk usage while seeding. Mount one shared parent volume (e.g. /data) in Docker.',
+          });
+        }
+      }
+    }
+
+    const rootDevices = new Set(rootInfos.filter((r) => r.exists).map((r) => r.dev));
+    return {
+      roots: rootInfos,
+      mappings: mappingInfos,
+      checks,
+      allRootsSameFilesystem: rootDevices.size <= 1,
+    };
+  });
+
+  /** Admin: test any two local paths to check if hardlinks / atomic moves are possible between them. */
+  app.post<{ Body: { sourcePath: string; targetPath: string } }>('/api/system/hardlinks/check', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['sourcePath', 'targetPath'],
+        additionalProperties: false,
+        properties: {
+          sourcePath: { type: 'string', minLength: 1, maxLength: 1000 },
+          targetPath: { type: 'string', minLength: 1, maxLength: 1000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const [src, dst] = await Promise.all([stat(req.body.sourcePath).catch(() => null), stat(req.body.targetPath).catch(() => null)]);
+    if (!src) return { sameFilesystem: false, status: 'missing-path', message: `Can’t see ${req.body.sourcePath}` };
+    if (!dst) return { sameFilesystem: false, status: 'missing-path', message: `Can’t see ${req.body.targetPath}` };
+    const same = Number(src.dev) === Number(dst.dev);
+    return {
+      sameFilesystem: same,
+      status: same ? 'hardlink-ready' : 'copy-warning',
+      message: same
+        ? 'Same filesystem — instant hardlinks and atomic moves are supported.'
+        : 'Different filesystems — files will be copied instead of hardlinked.',
+    };
+  });
+
+  /** Admin: browse files in the recycle bin(s). */
+  app.get('/api/system/recycle-bin', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const { bins, retentionDays, customPath } = await recycleBins(db);
+    const items = await listRecycledItems(bins);
+    const totalBytes = items.reduce((n, i) => n + i.size, 0);
+    return { retentionDays, customPath, totalBytes, count: items.length, items };
+  });
+
+  /** Admin: restore a recycled file back to its original library path (or custom destination inside a root folder). */
+  app.post<{ Body: { path: string; destination?: string } }>('/api/system/recycle-bin/restore', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['path'],
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', minLength: 1, maxLength: 2000 },
+          destination: { type: 'string', minLength: 1, maxLength: 2000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const { bins } = await recycleBins(db);
+    const hit = findContainingBin(req.body.path, bins);
+    if (!hit) return reply.code(400).send({ error: 'File is not inside a configured recycle bin' });
+    const exists = await stat(hit.resolved).catch(() => null);
+    if (!exists?.isFile()) return reply.code(404).send({ error: 'Recycled file no longer exists' });
+
+    const rel = relative(hit.bin.binDir, hit.resolved);
+    const dest = req.body.destination ? resolve(req.body.destination) : hit.bin.rootPath ? join(hit.bin.rootPath, rel) : null;
+    if (!dest) return reply.code(400).send({ error: 'Set a destination folder when restoring from a custom recycle bin path' });
+
+    await mkdir(dirname(dest), { recursive: true });
+    try {
+      await rename(hit.resolved, dest);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+      await copyFile(hit.resolved, dest);
+      await unlink(hit.resolved);
+    }
+    await removeEmptyFolders(dirname(hit.resolved), hit.bin.binDir);
+
+    if (hit.bin.rootId && hit.bin.rootPath) {
+      const top = relative(hit.bin.rootPath, dest).split(sep)[0];
+      if (top && top !== '..') {
+        const dir = join(hit.bin.rootPath, top);
+        await enqueue(db, 'scan-folder', { rootId: hit.bin.rootId, dir }, { dedupeKey: `scan-folder:${dir}` });
+      }
+    }
+    await logActivity(db, { kind: 'restore', message: `Restored ${basename(dest)} from the recycle bin` });
+    return { restored: true, to: dest };
+  });
+
+  /** Admin: permanently delete one recycled file (when `path` is given) or empty the entire recycle bin. */
+  app.delete<{ Body?: { path?: string } }>('/api/system/recycle-bin', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: { path: { type: 'string', minLength: 1, maxLength: 2000 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const { bins } = await recycleBins(db);
+    const singlePath = req.body?.path;
+    if (singlePath) {
+      const hit = findContainingBin(singlePath, bins);
+      if (!hit) return reply.code(400).send({ error: 'File is not inside a configured recycle bin' });
+      const s = await stat(hit.resolved).catch(() => null);
+      if (!s?.isFile()) return reply.code(404).send({ error: 'Recycled file not found' });
+      await unlink(hit.resolved);
+      await removeEmptyFolders(dirname(hit.resolved), hit.bin.binDir);
+      return { removed: 1, freedBytes: s.size };
+    }
+    const items = await listRecycledItems(bins);
+    let removed = 0, freedBytes = 0;
+    for (const item of items) {
+      const ok = await unlink(item.path).then(() => true, () => false);
+      if (ok) {
+        removed++;
+        freedBytes += item.size;
+        await removeEmptyFolders(dirname(item.path), item.binDir);
+      }
+    }
+    for (const bin of bins) await rmdir(bin.binDir).catch(() => undefined);
+    if (removed) await logActivity(db, { kind: 'cleanup', message: `Emptied recycle bin (${removed} file${removed === 1 ? '' : 's'})` });
+    return { removed, freedBytes };
+  });
+}

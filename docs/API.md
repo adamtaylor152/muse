@@ -114,6 +114,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
 | POST | `/api/works/:id/monitor-preset` | Admin. `{ preset: all \| future \| missing \| first-season \| latest-season \| none }`: apply a Sonarr-style monitoring preset across a series' seasons and episodes. |
 | POST | `/api/works/:id/search` | Search indexers for this title now. |
+| POST | `/api/works/:id/probe` | Admin. Run `ffprobe` across all files for a work and persist real codec, HDR, audio, bitrate, and subtitle MediaInfo into `file.facts`. |
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
 | POST | `/api/works/:id/match` | `{ type, tmdbId }`: identify a title MUSE couldn't match. |
 | PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
@@ -161,8 +162,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/queue/:id/retry` | Admin. Blocklist a download's release, remove it from the queue, and immediately search for another release. |
 | POST | `/api/queue/retry-failed` | Admin. Blocklist all failed downloads and queue fresh searches for their works. |
 | DELETE | `/api/queue/failed` | Admin. Clear failed downloads from the queue without retrying. |
+| GET | `/api/queue/pending` | Releases currently held by a Quality Target's release delay ("waiting for a better release"). |
+| POST | `/api/queue/pending/:id/grab` | Admin. Bypass the release delay and grab a pending release immediately. |
+| DELETE | `/api/queue/pending/:id` | Admin. Cancel a pending delayed release. |
 | GET, POST | `/api/works/:id/rename` | Preview / apply renames to the naming format. |
-| GET | `/api/wanted` | `?tab=missing\|upgrades&type&q&limit&offset`. |
+| GET | `/api/wanted` | `?tab=missing\|upgrades&type=all\|movie\|tv\|music&q&limit&offset`. |
 | GET | `/api/audit` | Admin. Unified Quality & Media Audit (`belowTarget`, `missingSrt4k`, `duplicates`, `unidentified`, and `summary`). |
 | POST | `/api/search/missing` | Search for everything missing. |
 | GET, POST, DELETE | `/api/search/bulk` | Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
@@ -284,5 +288,16 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET, PUT | `/api/settings/backup` | `{ dir, keep }`. |
 | GET | `/api/backup` | Download a backup now. |
 | POST | `/api/backup/restore` | Restore from an uploaded backup. |
+
+### System health, tasks, hardlinks and recycle bin (`routes-system.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/system/status` | Admin. Unified system diagnostics: Node runtime, `ffprobe` availability, root folder disk usage (`statfs`), indexer/client health, and scheduled task statuses. |
+| POST | `/api/system/tasks/:kind/run` | Admin. Manually queue any scheduled background task immediately (`202`). |
+| GET | `/api/system/hardlinks` | Admin. Check filesystem device parity across download client path mappings and library root folders to verify instant hardlink & atomic-move readiness. |
+| POST | `/api/system/hardlinks/check` | Admin. `{ sourcePath, targetPath }`: test whether any two local folders live on the same filesystem. |
+| GET | `/api/system/recycle-bin` | Admin. List recycled files across configured recycle bin(s) with size, original path, and deletion timestamp. |
+| POST | `/api/system/recycle-bin/restore` | Admin. `{ path, destination? }`: restore a recycled file back to its original library path and trigger a folder scan. |
+| DELETE | `/api/system/recycle-bin` | Admin. `{ path? }`: permanently delete one recycled file, or empty all recycle bins when omitted. |
 
 Everything outside `/api` serves the web app (`web.ts`).

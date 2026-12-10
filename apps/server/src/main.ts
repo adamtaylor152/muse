@@ -65,6 +65,7 @@ const workerOn = process.env.MUSE_WORKER !== 'off';
 if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
+  { kind: 'check-pending', everyMs: 60_000 },
   { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching
   { kind: 'empty-recycle-bin', everyMs: 24 * HOUR },
   { kind: 'prune-jobs', everyMs: 24 * HOUR },

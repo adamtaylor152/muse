@@ -1,7 +1,7 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, searchWork } from './acquire.ts';
+import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, processPendingReleases, searchWork } from './acquire.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
@@ -54,11 +54,12 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         `select w.id from work w
          left join (${ALL_FILES}) fs on fs.work_id = w.id
          left join (${ALL_EPISODES}) ep on ep.work_id = w.id
-         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series') and w.status = 'active'
+         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album') and w.status = 'active'
          order by (coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0)), w.last_search_at nulls first, w.added_at desc
          limit $1`, [n]);
       for (const r of rows) await enqueue(db, 'search-work', { workId: r.id }, { dedupeKey: `search-work:${r.id}`, priority: -5 });
     },
+    'check-pending': async () => { await processPendingReleases(db, f); },
     'prune-jobs': async () => {
       await pruneJobs(db);
       await pruneApiCache(db);
@@ -71,20 +72,38 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       if (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000) return;
       await setSetting(db, 'rss.lastRun', Date.now());
       const idx = await activeIndexers(db, 'rss');
-      const { rows: works } = await db.query<{ id: string; titles: string[] }>(
-        `select w.id, array[w.title] || ${ALT_TITLES_SQL} as titles from work w
+      const { rows: works } = await db.query<{ id: string; kind: string; titles: string[]; artist: string | null }>(
+        `select w.id, w.kind, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
          left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
          left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series')`);
+         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album')`);
       const norm = (t: string) => t.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
       // A title can belong to several works (remakes): each is asked, and the year decides.
       const byTitle = new Map<string, Set<string>>();
-      for (const w of works) for (const t of w.titles) if (t) byTitle.set(norm(t), (byTitle.get(norm(t)) ?? new Set()).add(w.id));
+      const albums: { id: string; artist: string; album: string }[] = [];
+      for (const w of works) {
+        if (w.kind === 'album') {
+          const alb = norm(w.titles[0] ?? '');
+          const art = norm(w.artist ?? '');
+          if (alb) albums.push({ id: w.id, artist: art, album: alb });
+          continue;
+        }
+        for (const t of w.titles) if (t) byTitle.set(norm(t), (byTitle.get(norm(t)) ?? new Set()).add(w.id));
+      }
       for (const row of idx) {
         const releases = await indexerFor(row, f).rss({ limit: 100 }).catch(() => []);
         for (const r of releases) {
+          let handled = false;
           for (const id of byTitle.get(norm(parse(r.title).title)) ?? []) {
-            if (await considerRelease(db, id, r, f).catch(() => false)) break;
+            if (await considerRelease(db, id, r, f).catch(() => false)) { handled = true; break; }
+          }
+          if (!handled && albums.length) {
+            const rn = norm(r.title);
+            for (const a of albums) {
+              if (rn.includes(a.album) && (!a.artist || rn.includes(a.artist))) {
+                if (await considerRelease(db, a.id, r, f).catch(() => false)) break;
+              }
+            }
           }
         }
       }
