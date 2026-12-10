@@ -379,6 +379,8 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     return undefined;
   };
   return {
+    /** Base URL of the aggregator (no trailing slash). */
+    url: root,
     /** A GET, or with `body` a POST of it as JSON. Throws (with a statusCode) when the aggregator is away or answers an error. */
     async json<T>(path: string, body?: object): Promise<T> {
       const res = await ask(`${root}${path}`, body);
@@ -694,6 +696,7 @@ export const PROVIDER_RATES: Record<string, number> = {
   'api.tvmaze.com': 2,
   'query.wikidata.org': 1,
   'api.trakt.tv': 3,
+  'auth.trakt.tv': 3,
   'api.opensubtitles.com': 4,
   'api.subdl.com': 4,
   'www.podnapisi.net': 2,

@@ -107,8 +107,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/lists/exclusions` | Titles no list adds again: `{ type, tmdbId, title, reason, createdAt }`. A title lands here when it's removed from the library after a list added or asked for it. |
 | PUT, DELETE | `/api/lists/exclusions/:type/:tmdbId` | Exclude one (`{ title }`), or allow it again. Admin only. |
 | GET | `/api/me/trakt` | `{ available, connected, username, expired, history }`. `available` is false when the aggregator has no Trakt app. |
-| POST | `/api/me/trakt/device` | Starts Trakt sign-in: `{ userCode, verificationUrl, expiresIn, interval }`. The user enters the code at the URL. |
-| POST | `/api/me/trakt/device/poll` | `{ state }`: `pending`, `slow_down`, `connected` (with `username`; the watchlist is synced right away), `expired`, `denied` or `failed`. |
+| POST | `/api/me/trakt/auth` | Starts Trakt OAuth 2.0 + PKCE sign-in (`{ mode: 'pkce', authUrl, expiresIn, interval }`, redirecting back through the aggregator's `/trakt/callback` relay), falling back automatically to device code (`{ mode: 'device', userCode, verificationUrl, expiresIn, interval }`) on older aggregators. |
+| POST | `/api/me/trakt/auth/poll` | `{ state }`: `pending`, `slow_down`, `connected` (with `username`; exchanges the PKCE code directly with `auth.trakt.tv/oauth/token` and syncs the watchlist right away), `expired`, `denied` or `failed`. |
+| DELETE | `/api/me/trakt/auth` | Cancels an in-progress Trakt sign-in (`204`). |
+| POST | `/api/me/trakt/device` | Legacy device-code sign-in start: `{ mode: 'device', userCode, verificationUrl, expiresIn, interval }`. |
+| POST | `/api/me/trakt/device/poll` | Legacy poll alias for `/api/me/trakt/auth/poll`. |
 | PUT | `/api/me/trakt/history` | `{ enabled, past? }`: send the user's finished plays (Plex or Jellyfin, matched to a TMDB title) to their Trakt history, from now on, or with `past` everything already recorded too. Each play is sent once, every 15 minutes. 409 when Trakt isn't connected. Returns `{ history }`. |
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
