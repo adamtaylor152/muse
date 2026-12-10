@@ -1,0 +1,539 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Tmdb } from '@muse/metadata';
+import pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { clearLogs, compareSemver, recordLog, redactText } from '../src/diagnostics.ts';
+import { migrate } from '../src/migrate.ts';
+import { badgesForWork, buildOverlayFiltergraph, DEFAULT_OVERLAY_CONFIG } from '../src/overlays.ts';
+
+const dbUrl = process.env.DATABASE_URL;
+
+async function freshPool() {
+  const schema = `eco_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  const admin = new pg.Client({ connectionString: dbUrl });
+  await admin.connect();
+  await admin.query(`create schema ${schema}`);
+  await admin.query(`set search_path to ${schema}, public`);
+  await migrate(admin);
+  await admin.end();
+  const db = new pg.Pool({ connectionString: dbUrl, options: `-c search_path=${schema},public` });
+  return {
+    db,
+    cleanup: async () => {
+      await db.end();
+      const c = new pg.Client({ connectionString: dbUrl });
+      await c.connect();
+      await c.query(`drop schema if exists ${schema} cascade`);
+      await c.end();
+    },
+  };
+}
+
+function fakeTmdb() {
+  const f = (async (input: string | URL) => {
+    const u = new URL(String(input));
+    const p = u.pathname;
+    if (p.endsWith('/movie/550')) {
+      return new Response(JSON.stringify({
+        id: 550,
+        title: 'Fight Club',
+        release_date: '1999-10-15',
+        overview: 'An insomniac office worker.',
+        poster_path: '/fc.jpg',
+        vote_average: 8.4,
+        external_ids: { imdb_id: 'tt0137523' },
+        release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'R' }] }] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p.endsWith('/movie/603')) {
+      return new Response(JSON.stringify({
+        id: 603,
+        title: 'The Matrix',
+        release_date: '1999-03-31',
+        overview: 'A computer hacker learns.',
+        poster_path: '/matrix.jpg',
+        vote_average: 8.7,
+        external_ids: { imdb_id: 'tt0133093' },
+        release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'R' }] }] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p.endsWith('/find/81189')) {
+      return new Response(JSON.stringify({ tv_results: [{ id: 1396 }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p.endsWith('/tv/1396')) {
+      return new Response(JSON.stringify({
+        id: 1396,
+        name: 'Breaking Bad',
+        first_air_date: '2008-01-20',
+        overview: 'Chemistry teacher.',
+        poster_path: '/bb.jpg',
+        vote_average: 8.9,
+        seasons: [{ season_number: 1, episode_count: 1 }],
+        external_ids: { tvdb_id: 81189, imdb_id: 'tt0903747' },
+        content_ratings: { results: [{ iso_3166_1: 'US', rating: 'TV-MA' }] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (p.endsWith('/tv/1396/season/1')) {
+      return new Response(JSON.stringify({
+        season_number: 1,
+        episodes: [{ episode_number: 1, name: 'Pilot', air_date: '2008-01-20', runtime: 58 }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ status_message: 'Not found' }), { status: 404 });
+  }) as typeof fetch;
+  return new Tmdb({ apiKey: 'test-key', fetch: f });
+}
+
+test('pure helpers: overlay badge resolution, filtergraph, log redaction, and semver comparison', () => {
+  const badges = badgesForWork(
+    { resolution: '2160p', hdr: ['DV', 'HDR10'], atmos: true, voteAverage: 8.64, leavingSoon: true },
+    { ...DEFAULT_OVERLAY_CONFIG, enabled: true },
+  );
+  assert.deepEqual(badges.map((b) => b.label), ['4K', 'DV', 'ATMOS', '8.6', 'LEAVING SOON']);
+
+  const vf = buildOverlayFiltergraph(badges, { ...DEFAULT_OVERLAY_CONFIG, enabled: true, corner: 'top-right' });
+  assert.match(vf, /drawbox=x=iw-/);
+  assert.match(vf, /LEAVING SOON/);
+
+  const scrubbed = redactText('Failed https://alice:s3cr3t@qbit.local/api?apikey=deadbeef123 Authorization: Bearer abcdef123456789');
+  assert.ok(!scrubbed.includes('s3cr3t'));
+  assert.ok(!scrubbed.includes('deadbeef123'));
+  assert.ok(!scrubbed.includes('abcdef123456789'));
+
+  assert.ok(compareSemver('0.1.0', '0.2.0') > 0);
+  assert.ok(compareSemver('0.2.0', 'v0.2.0') === 0);
+  assert.ok(compareSemver('1.0.0', '0.9.9') < 0);
+});
+
+test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed, diagnostics/logs/updates, and request voting/quotas', { skip: !dbUrl && 'DATABASE_URL not set' }, async () => {
+  const { db, cleanup } = await freshPool();
+  clearLogs();
+
+  // Mock external HTTP calls: Plex, qBittorrent, Torznab cross-seed indexer, and GitHub releases.
+  const plexUploadedPosters: { ratingKey: string; body: Uint8Array }[] = [];
+  const qbRemoved: { hash: string; deleteFiles: string }[] = [];
+  const qbAdded: { url: string; paused: string }[] = [];
+  const originalPosterBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const badgedPosterBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7, 6]);
+  let githubCalls = 0;
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+    // GitHub releases API
+    if (url.includes('api.github.com/repos/adamtaylor152/muse/releases/latest')) {
+      githubCalls++;
+      return new Response(JSON.stringify({
+        tag_name: 'v9.9.9',
+        name: 'Muse 360 v9.9.9',
+        html_url: 'https://github.com/adamtaylor152/muse/releases/tag/v9.9.9',
+        published_at: '2026-12-09T00:00:00Z',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+
+    // Plex server
+    if (url.startsWith('http://plex.test:32400')) {
+      if (url.includes('/library/metadata/101/posters') && init?.method === 'POST') {
+        const buf = init.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init.body).arrayBuffer());
+        plexUploadedPosters.push({ ratingKey: '101', body: buf });
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/thumb/1')) {
+        return new Response(originalPosterBytes, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (url.includes('/library/metadata/101')) {
+        return new Response(JSON.stringify({
+          MediaContainer: {
+            Metadata: [{ ratingKey: '101', type: 'movie', title: 'The Matrix', thumb: '/library/metadata/101/thumb/1', Media: [] }],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ MediaContainer: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+
+    // qBittorrent mock
+    if (url.startsWith('http://qbit.test:8080')) {
+      if (url.includes('/auth/login')) {
+        return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=test-sid; Path=/' } });
+      }
+      if (url.includes('/app/version')) {
+        return new Response('v4.6.5', { status: 200 });
+      }
+      if (url.includes('/torrents/info')) {
+        return new Response(JSON.stringify([
+          { hash: 'aaaa1111', name: 'The.Matrix.1999.2160p.REMUX', size: 50_000_000_000, completed: 50_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 2.5, seeding_time: 1200, category: 'muse' },
+          { hash: 'bbbb2222', name: 'Still.Seeding.Movie.2024', size: 10_000_000_000, completed: 10_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 0.4, seeding_time: 600, category: 'muse' },
+          { hash: 'cccc3333', name: 'Orphaned.Random.Archive', size: 4_000_000_000, completed: 4_000_000_000, progress: 1, eta: 8640000, state: 'stalledUP', ratio: 0.1, seeding_time: 3600, category: 'other' },
+          { hash: 'dddd4444', name: 'Dead.Tracker.Release', size: 2_000_000_000, completed: 2_000_000_000, progress: 1, eta: 8640000, state: 'stalledUP', ratio: 0.0, seeding_time: 7200, category: 'muse' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/torrents/trackers')) {
+        if (url.includes('hash=dddd4444')) {
+          return new Response(JSON.stringify([{ url: 'https://tracker.private/announce', status: 4, msg: 'Unregistered torrent' }]), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify([{ url: 'https://tracker.private/announce', status: 2, msg: '' }]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/torrents/delete')) {
+        const body = new URLSearchParams(String(init?.body ?? ''));
+        qbRemoved.push({ hash: body.get('hashes') ?? '', deleteFiles: body.get('deleteFiles') ?? '' });
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/torrents/add')) {
+        const fd = init?.body as FormData;
+        qbAdded.push({ url: String(fd.get('urls') ?? ''), paused: String(fd.get('paused') ?? '') });
+        return new Response('Ok.', { status: 200 });
+      }
+    }
+
+    // Torznab cross-seed indexer mock
+    if (url.startsWith('http://tracker-b.test/api')) {
+      if (url.includes('t=caps')) {
+        return new Response(
+          `<caps><searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q,imdbid"/></searching><categories><category id="2000" name="Movies"/></categories></caps>`,
+          { status: 200, headers: { 'content-type': 'application/xml' } },
+        );
+      }
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?>
+         <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+           <channel>
+             <item>
+               <title>The.Matrix.1999.2160p.UHD.BluRay.REMUX.DV.Atmos-GROUP</title>
+               <guid>cs-exact-1</guid>
+               <enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" length="50000000000" type="application/x-bittorrent"/>
+               <torznab:attr name="size" value="50000000000"/>
+               <torznab:attr name="seeders" value="42"/>
+             </item>
+             <item>
+               <title>The.Matrix.1999.1080p.WEB-DL</title>
+               <guid>cs-wrong-size</guid>
+               <enclosure url="magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98" length="5000000000" type="application/x-bittorrent"/>
+               <torznab:attr name="size" value="5000000000"/>
+               <torznab:attr name="seeders" value="10"/>
+             </item>
+           </channel>
+         </rss>`,
+        { status: 200, headers: { 'content-type': 'application/xml' } },
+      );
+    }
+
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const app = buildApp({
+    db,
+    tmdb: fakeTmdb(),
+    fetch: mockFetch,
+    overlayRenderer: async () => badgedPosterBytes,
+  });
+
+  try {
+    // Setup admin + household members (alice with quota, bob, kid with PG cap)
+    const setupRes = await app.inject({ method: 'POST', url: '/api/auth/setup', payload: { username: 'admin', password: 'password123' } });
+    assert.equal(setupRes.statusCode, 201);
+    const adminCookie = setupRes.headers['set-cookie'] as string;
+
+    const apiKeyRes = await app.inject({ method: 'POST', url: '/api/me/api-key', headers: { cookie: adminCookie } });
+    const adminApiKey = apiKeyRes.json().apiKey as string;
+
+    const mkUser = async (username: string, roles: string[], extra: Record<string, unknown> = {}) => {
+      const r = await app.inject({
+        method: 'POST',
+        url: '/api/users',
+        headers: { cookie: adminCookie },
+        payload: { username, password: 'password123', roles, ...extra },
+      });
+      assert.equal(r.statusCode, 201, r.body);
+      const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password: 'password123' } });
+      assert.equal(login.statusCode, 200);
+      return { id: r.json().id as string, cookie: login.headers['set-cookie'] as string };
+    };
+
+    const alice = await mkUser('alice', ['request'], { quota: { movie: { limit: 2, days: 7 } } });
+    const bob = await mkUser('bob', ['request']);
+    const kid = await mkUser('kid', ['request'], { ratingCap: 'PG' });
+
+    // ---------- 1. Sonarr / Radarr v3 Compatibility Bridge ----------
+    assert.equal(
+      (await app.inject({ method: 'GET', url: '/api/compat/radarr/api/v3/system/status', headers: { cookie: alice.cookie } })).statusCode,
+      403,
+      'non-admin blocked from *arr compat API',
+    );
+
+    // ?apikey= query param authentication (nzb360 / LunaSea / Homepage style)
+    const radarrStatus = await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/system/status?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(radarrStatus.statusCode, 200);
+    assert.equal(radarrStatus.json().appName, 'Radarr');
+    assert.equal(radarrStatus.json().instanceName, 'Muse 360');
+
+    // Add movie via Radarr v3 bridge
+    const addMovie = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/movie',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tmdbId: 603, addOptions: { searchForMovie: true } },
+    });
+    assert.equal(addMovie.statusCode, 201, addMovie.body);
+    assert.equal(addMovie.json().title, 'The Matrix');
+    assert.equal(addMovie.json().tmdbId, 603);
+    const matrixWorkId = addMovie.json().museId as string;
+
+    // List movies via Radarr v3 bridge
+    const moviesList = await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/movie?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(moviesList.statusCode, 200);
+    assert.equal(moviesList.json().length, 1);
+
+    // Add series via Sonarr v3 bridge using tvdbId lookup
+    const addSeries = await app.inject({
+      method: 'POST',
+      url: '/api/compat/sonarr/api/v3/series',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tvdbId: 81189 },
+    });
+    assert.equal(addSeries.statusCode, 201, addSeries.body);
+    assert.equal(addSeries.json().title, 'Breaking Bad');
+
+    // Sonarr command + Radarr missing + health + queue + release/push
+    const cmdRes = await app.inject({
+      method: 'POST',
+      url: '/api/compat/sonarr/api/v3/command',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { name: 'RssSync' },
+    });
+    assert.equal(cmdRes.statusCode, 201);
+    assert.equal(cmdRes.json().status, 'queued');
+
+    const missingRes = await app.inject({ method: 'GET', url: `/api/compat/radarr/api/v3/wanted/missing?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(missingRes.statusCode, 200);
+    assert.equal(missingRes.json().totalRecords, 1);
+
+    const pushRes = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/release/push',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { title: 'Unknown.Movie.2099.1080p.WEB-DL', downloadUrl: 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111', protocol: 'torrent' },
+    });
+    assert.equal(pushRes.statusCode, 200);
+    assert.equal(pushRes.json().rejected, true);
+
+    // ---------- 2. Kometa-Grade Visual Poster Overlays ----------
+    // Attach a 4K DV Atmos file + Plex media_item + Leaving Soon queue row to The Matrix
+    await db.query(
+      `insert into file (work_id, path, size, release_title, facts)
+       values ($1, '/media/movies/The Matrix (1999)/The.Matrix.1999.2160p.mkv', 50000000000, 'The.Matrix.1999.2160p.UHD.BluRay.REMUX.DV.Atmos-GROUP', $2::jsonb)`,
+      [matrixWorkId, JSON.stringify({ resolution: '2160p', hdr: ['DV'], atmos: true })],
+    );
+    await db.query(
+      `insert into retention_item (work_id, status, expires_at, reason) values ($1, 'queued', now() + interval '7 days', 'Unwatched')`,
+      [matrixWorkId],
+    );
+    const { rows: [plexSrv] } = await db.query<{ id: string }>(
+      `insert into media_server (kind, name, settings) values ('plex', 'Test Plex', $1::jsonb) returning id`,
+      [JSON.stringify({ url: 'http://plex.test:32400', token: 'SUPER_SECRET_PLEX_TOKEN_999' })],
+    );
+    await db.query(
+      `insert into media_item (server_id, key, type, title, work_id, section_key) values ($1, '101', 'movie', 'The Matrix', $2, '1')`,
+      [plexSrv!.id, matrixWorkId],
+    );
+
+    const cfgPut = await app.inject({
+      method: 'PUT',
+      url: '/api/overlays/config',
+      headers: { cookie: adminCookie },
+      payload: { enabled: true, corner: 'top-right', style: 'pill' },
+    });
+    assert.equal(cfgPut.statusCode, 200);
+    assert.equal(cfgPut.json().config.corner, 'top-right');
+
+    const prevRes = await app.inject({ method: 'GET', url: '/api/overlays/preview', headers: { cookie: adminCookie } });
+    assert.equal(prevRes.statusCode, 200);
+    const matrixPrev = prevRes.json().items.find((i: { workId: string }) => i.workId === matrixWorkId);
+    assert.deepEqual(matrixPrev.badges.map((b: { label: string }) => b.label), ['4K', 'DV', 'ATMOS', '8.7', 'LEAVING SOON']);
+
+    const apply1 = await app.inject({ method: 'POST', url: '/api/overlays/apply', headers: { cookie: adminCookie }, payload: {} });
+    assert.equal(apply1.statusCode, 200, apply1.body);
+    assert.equal(apply1.json().applied, 1);
+    assert.equal(plexUploadedPosters.length, 1);
+    assert.deepEqual([...plexUploadedPosters[0]!.body], [...badgedPosterBytes]);
+
+    // Second apply is idempotent
+    const apply2 = await app.inject({ method: 'POST', url: '/api/overlays/apply', headers: { cookie: adminCookie }, payload: {} });
+    assert.equal(apply2.json().applied, 0);
+    assert.equal(apply2.json().skipped, 1);
+
+    // Restore uploads original bytes back and clears backup
+    const restoreRes = await app.inject({ method: 'POST', url: '/api/overlays/restore', headers: { cookie: adminCookie }, payload: {} });
+    assert.equal(restoreRes.statusCode, 200);
+    assert.equal(restoreRes.json().restored, 1);
+    assert.equal(plexUploadedPosters.length, 2);
+    assert.deepEqual([...plexUploadedPosters[1]!.body], [...originalPosterBytes]);
+
+    // ---------- 3. Seeding, Ratio & Cross-Seed Manager ----------
+    const { rows: [qbClient] } = await db.query<{ id: string }>(
+      `insert into download_client (name, implementation, settings, enabled, category)
+       values ('qBittorrent', 'qbittorrent', $1::jsonb, true, 'muse') returning id`,
+      [JSON.stringify({ url: 'http://qbit.test:8080', username: 'admin', password: 'SUPER_SECRET_QBIT_PASSWORD_777' })],
+    );
+    await db.query(
+      `insert into indexer (name, implementation, settings, options, enabled)
+       values
+         ('TrackerA', 'torznab', $1::jsonb, $2::jsonb, true),
+         ('TrackerB', 'torznab', $3::jsonb, $4::jsonb, true)`,
+      [
+        JSON.stringify({ url: 'http://tracker-a.test/api', apiKey: 'SUPER_SECRET_INDEXER_KEY_111' }),
+        JSON.stringify({ seedRatioLimit: 2.0, seedTimeMinutes: 1440 }),
+        JSON.stringify({ url: 'http://tracker-b.test/api', apiKey: 'SUPER_SECRET_INDEXER_KEY_222' }),
+        JSON.stringify({ enableInteractiveSearch: true }),
+      ],
+    );
+    // Insert two imported grabs: aaaa1111 (ratio 2.5 >= 2.0 -> remove!) and bbbb2222 (ratio 0.4 < 2.0 -> keep!)
+    await db.query(
+      `insert into grab (work_id, client_id, client_item_id, status, release)
+       values
+         ($1, $2, 'aaaa1111', 'imported', $3::jsonb),
+         ($1, $2, 'bbbb2222', 'imported', $4::jsonb)`,
+      [
+        matrixWorkId,
+        qbClient!.id,
+        JSON.stringify({ guid: 'g1', title: 'The.Matrix.1999.2160p.REMUX', downloadUrl: 'http://a', protocol: 'torrent', categories: [2000], indexer: 'TrackerA' }),
+        JSON.stringify({ guid: 'g2', title: 'Still.Seeding.Movie.2024', downloadUrl: 'http://b', protocol: 'torrent', categories: [2000], indexer: 'TrackerA' }),
+      ],
+    );
+
+    const auditRes = await app.inject({ method: 'GET', url: '/api/seeding/audit', headers: { cookie: adminCookie } });
+    assert.equal(auditRes.statusCode, 200, auditRes.body);
+    assert.equal(auditRes.json().summary.total, 4);
+    assert.equal(auditRes.json().summary.orphaned, 1);
+    assert.equal(auditRes.json().summary.trackerErrors, 1);
+    assert.equal(auditRes.json().summary.reclaimableBytes, 6_000_000_000);
+
+    const enforceRes = await app.inject({ method: 'POST', url: '/api/seeding/enforce', headers: { cookie: adminCookie } });
+    assert.equal(enforceRes.statusCode, 200);
+    assert.equal(enforceRes.json().checked, 2);
+    assert.equal(enforceRes.json().removed, 1);
+    assert.equal(enforceRes.json().skipped, 1);
+    assert.equal(qbRemoved.length, 1);
+    assert.equal(qbRemoved[0]!.hash, 'aaaa1111');
+    assert.equal(qbRemoved[0]!.deleteFiles, 'true');
+
+    // Manual torrent delete
+    const delTor = await app.inject({
+      method: 'DELETE',
+      url: `/api/seeding/torrents/${qbClient!.id}/cccc3333?deleteData=false`,
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(delTor.statusCode, 200);
+    assert.equal(qbRemoved.at(-1)!.hash, 'cccc3333');
+    assert.equal(qbRemoved.at(-1)!.deleteFiles, 'false');
+
+    // Cross-seed search matches exact 50GB torrent on TrackerB and ignores 5GB torrent
+    const csSearch = await app.inject({
+      method: 'POST',
+      url: '/api/seeding/cross-seed/search',
+      headers: { cookie: adminCookie },
+      payload: { workId: matrixWorkId },
+    });
+    assert.equal(csSearch.statusCode, 200, csSearch.body);
+    assert.equal(csSearch.json().matches.length, 1);
+    assert.equal(csSearch.json().matches[0].matchKind, 'exact-size');
+    assert.equal(csSearch.json().matches[0].release.indexer, 'TrackerB');
+
+    const csAdd = await app.inject({
+      method: 'POST',
+      url: '/api/seeding/cross-seed/add',
+      headers: { cookie: adminCookie },
+      payload: {
+        downloadUrl: csSearch.json().matches[0].release.downloadUrl,
+        title: csSearch.json().matches[0].release.title,
+      },
+    });
+    assert.equal(csAdd.statusCode, 201);
+    assert.equal(csAdd.json().paused, true);
+    assert.equal(qbAdded.length, 1);
+    assert.equal(qbAdded[0]!.paused, 'true');
+
+    // ---------- 4. Live Log Viewer, Redacted Support Diagnostics & Release Update Checker ----------
+    recordLog('warn', 'test-suite', 'Connection failed to https://admin:topsecret@host/api?apikey=MY_SECRET_KEY_888');
+    const logsRes = await app.inject({ method: 'GET', url: '/api/system/logs?level=warn&q=Connection', headers: { cookie: adminCookie } });
+    assert.equal(logsRes.statusCode, 200);
+    assert.equal(logsRes.json().entries.length, 1);
+    assert.ok(!logsRes.json().entries[0].message.includes('topsecret'));
+    assert.ok(!logsRes.json().entries[0].message.includes('MY_SECRET_KEY_888'));
+
+    const diagRes = await app.inject({ method: 'GET', url: '/api/system/diagnostics', headers: { cookie: adminCookie } });
+    assert.equal(diagRes.statusCode, 200);
+    assert.match(String(diagRes.headers['content-disposition']), /muse-diagnostics\.json/);
+    const diagRaw = diagRes.body;
+    assert.ok(!diagRaw.includes('SUPER_SECRET_PLEX_TOKEN_999'), 'Plex token stripped from diagnostics');
+    assert.ok(!diagRaw.includes('SUPER_SECRET_QBIT_PASSWORD_777'), 'qBit password stripped from diagnostics');
+    assert.ok(!diagRaw.includes('SUPER_SECRET_INDEXER_KEY_111'), 'indexer key stripped from diagnostics');
+    assert.ok(!diagRaw.includes('SUPER_SECRET_INDEXER_KEY_222'), 'indexer key 2 stripped from diagnostics');
+    assert.ok(diagRes.json().database.migrationsApplied >= 30);
+
+    const upd1 = await app.inject({ method: 'GET', url: '/api/system/update?fresh=1', headers: { cookie: adminCookie } });
+    assert.equal(upd1.statusCode, 200);
+    assert.equal(upd1.json().latestVersion, '9.9.9');
+    assert.equal(upd1.json().updateAvailable, true);
+    assert.equal(githubCalls, 1);
+    // Second call uses 24h cache
+    const upd2 = await app.inject({ method: 'GET', url: '/api/system/update', headers: { cookie: adminCookie } });
+    assert.equal(upd2.statusCode, 200);
+    assert.equal(githubCalls, 1);
+
+    // ---------- 5. Household Request Upvoting ("+1" Auto-Approve) & Quota Meter ----------
+    const setVotes = await app.inject({
+      method: 'PUT',
+      url: '/api/settings/requests',
+      headers: { cookie: adminCookie },
+      payload: { autoApproveVotes: 2 },
+    });
+    assert.equal(setVotes.statusCode, 200);
+    assert.equal(setVotes.json().autoApproveVotes, 2);
+
+    // Alice requests Fight Club (R) -> pending with 1 automatic vote from Alice
+    const reqCreate = await app.inject({
+      method: 'POST',
+      url: '/api/requests',
+      headers: { cookie: alice.cookie },
+      payload: { type: 'movie', tmdbId: 550 },
+    });
+    assert.equal(reqCreate.statusCode, 201, reqCreate.body);
+    const reqId = reqCreate.json().id as string;
+
+    // Alice's quota meter now shows 1 of 2 movies left + autoApproveVotes = 2
+    const quotaRes = await app.inject({ method: 'GET', url: '/api/me/quota', headers: { cookie: alice.cookie } });
+    assert.equal(quotaRes.statusCode, 200);
+    assert.equal(quotaRes.json().movie.left, 1);
+    assert.equal(quotaRes.json().movie.limit, 2);
+    assert.equal(quotaRes.json().autoApproveVotes, 2);
+
+    // Kid (PG cap) cannot see or upvote R-rated request
+    const kidReqs = await app.inject({ method: 'GET', url: '/api/requests?status=pending', headers: { cookie: kid.cookie } });
+    assert.equal(kidReqs.json().length, 0);
+    const kidVote = await app.inject({ method: 'POST', url: `/api/requests/${reqId}/vote`, headers: { cookie: kid.cookie } });
+    assert.equal(kidVote.statusCode, 403);
+
+    // Bob sees Alice's pending request with 1 vote, upvotes it -> hits 2 votes -> auto-approved!
+    const bobReqs = await app.inject({ method: 'GET', url: '/api/requests?status=pending', headers: { cookie: bob.cookie } });
+    assert.equal(bobReqs.statusCode, 200);
+    assert.equal(bobReqs.json().length, 1);
+    assert.equal(bobReqs.json()[0].voteCount, 1);
+    assert.equal(bobReqs.json()[0].votedByMe, false);
+
+    const bobVote = await app.inject({ method: 'POST', url: `/api/requests/${reqId}/vote`, headers: { cookie: bob.cookie } });
+    assert.equal(bobVote.statusCode, 200, bobVote.body);
+    assert.equal(bobVote.json().voted, true);
+    assert.equal(bobVote.json().voteCount, 2);
+    assert.equal(bobVote.json().autoApproved, true);
+
+    // Request is now approved and Fight Club is in the library!
+    const { rows: [approvedRow] } = await db.query<{ status: string }>(`select status from request where id = $1`, [reqId]);
+    assert.equal(approvedRow!.status, 'approved');
+    const { rows: [fcWork] } = await db.query<{ added_at: string | null }>(`select added_at from work where title = 'Fight Club'`);
+    assert.ok(fcWork?.added_at, 'Fight Club was added to library automatically on reaching 2 votes');
+  } finally {
+    await app.close();
+    await cleanup();
+  }
+});

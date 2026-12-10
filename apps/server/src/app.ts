@@ -26,6 +26,10 @@ import { musicRoutes } from './music.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
 import { franchiseRoutes } from './franchises.ts';
+import { compatArrRoutes } from './compat-arr.ts';
+import { overlayRoutes, type OverlayRenderer } from './overlays.ts';
+import { seedingRoutes } from './seeding.ts';
+import { recordLog } from './diagnostics.ts';
 import { enqueue } from './jobs.ts';
 import { aggregator, type Aggregator, assembleTitle, cachedImage, cachedJson, imageDir } from '@muse/cache';
 import { getSetting } from './jobs.ts';
@@ -39,7 +43,7 @@ pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v)));
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
-export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string }) {
+export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string; overlayRenderer?: OverlayRenderer }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
@@ -65,7 +69,10 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
       return reply.code(err.status === 404 ? 404 : 502).send({ error: err.status === 404 ? 'Not found on TMDB' : 'TMDB request failed' });
     }
     const status = (err as { statusCode?: number }).statusCode ?? 500;
-    if (status >= 500) app.log.error(err);
+    if (status >= 500) {
+      app.log.error(err);
+      recordLog('error', 'http', (err as Error).message || 'Internal server error');
+    }
     return reply.code(status).send({ error: status >= 500 ? 'Internal error' : (err as Error).message });
   });
 
@@ -138,8 +145,11 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: fetchImpl });
-  systemRoutes(app, { db });
+  systemRoutes(app, { db, fetch: fetchImpl });
   franchiseRoutes(app, { db, tmdb });
+  compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
+  overlayRoutes(app, { db, fetch: fetchImpl, runner: overlayRenderer });
+  seedingRoutes(app, { db, fetch: fetchImpl });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 

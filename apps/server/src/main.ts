@@ -81,6 +81,8 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
   { kind: 'fetch-subtitles', everyMs: 6 * HOUR },
   { kind: 'sync-smart-collections', everyMs: 6 * HOUR },
   { kind: 'sync-franchises', everyMs: 24 * HOUR },
+  { kind: 'sync-overlays', everyMs: 24 * HOUR },
+  { kind: 'enforce-seeding', everyMs: HOUR / 2 },
   { kind: 'release-radar', everyMs: 24 * HOUR },
   { kind: 'sync-watchlists', everyMs: HOUR / 2 },
   { kind: 'sync-plex-watched', everyMs: HOUR / 2 },

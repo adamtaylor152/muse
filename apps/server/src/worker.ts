@@ -15,6 +15,8 @@ import { enforceShareExpiries } from './plex-sharing.ts';
 import { fetchMissingSubtitles } from './subtitles.ts';
 import { syncSmartCollections } from './smart-collections.ts';
 import { syncMonitoredFranchises } from './franchises.ts';
+import { applyOverlays, getOverlayConfig } from './overlays.ts';
+import { enforceSeedingGoals } from './seeding.ts';
 import { checkReleaseRadar } from './routes-acquire.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
@@ -120,6 +122,11 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined }); },
     'sync-smart-collections': async () => { await syncSmartCollections(db, f); },
     'sync-franchises': async () => { await syncMonitoredFranchises(db, tmdb); },
+    'sync-overlays': async () => {
+      const cfg = await getOverlayConfig(db);
+      if (cfg.enabled && cfg.autoSync) await applyOverlays(db, { fetch: f });
+    },
+    'enforce-seeding': async () => { await enforceSeedingGoals(db, f); },
     'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),

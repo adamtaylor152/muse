@@ -13,7 +13,7 @@ export default defineConfig({
           groups: [
             { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)/ },
             { name: 'vendor-router', test: /node_modules[\\/]@tanstack/ },
-            { name: 'settings-bundle', test: /src[\\/](settings|system-panel|quality|naming-studio|import|plex-panel)\.tsx$/ },
+            { name: 'settings-bundle', test: /src[\\/](settings|system-panel|ecosystem-panels|quality|naming-studio|import|plex-panel)\.tsx$/ },
           ],
         },
       },

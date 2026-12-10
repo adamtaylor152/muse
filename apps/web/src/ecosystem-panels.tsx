@@ -1,0 +1,533 @@
+// Ecosystem & Operations UI panels:
+// 1. Sonarr / Radarr v3 Compatibility Bridge (nzb360, LunaSea, Ruddarr, Homepage, autobrr)
+// 2. Kometa-Grade Visual Poster Overlays (zero YAML, live preview, one-click backup & restore)
+// 3. Seeding, Ratio & Cross-Seed Manager (orphan/tracker-error audit, seed goal enforcement, cross-seed search)
+// 4. Household Request Voting Auto-Approve threshold
+import { useEffect, useState } from 'react';
+import { absolute, api, bytes, useApi } from './api.ts';
+import { tmdbImg } from './data.ts';
+import { toast } from './library.ts';
+import { Panel, StatusPill } from './settings.tsx';
+
+function CopyField({ label, value, hint }: { label: string; value: string; hint?: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    await navigator.clipboard.writeText(value).catch(() => undefined);
+    setCopied(true);
+    toast(`Copied ${label}.`);
+    setTimeout(() => setCopied(false), 1800);
+  };
+  return (
+    <div className="copy-field">
+      <div className="copy-field-main">
+        <span className="row-title">{label}</span>
+        {hint && <small className="muted">{hint}</small>}
+        <code className="copy-field-code">{value}</code>
+      </div>
+      <button type="button" className="pill pill-glass pill-sm" onClick={() => void copy()}>
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+    </div>
+  );
+}
+
+// ---------- 1. Sonarr / Radarr v3 Compatibility Bridge ----------
+
+export function ExternalAppsBridgePanel() {
+  const radarrUrl = absolute('/api/compat/radarr');
+  const sonarrUrl = absolute('/api/compat/sonarr');
+  return (
+    <Panel
+      title="External app bridge (*arr v3)"
+      lede="Connect nzb360, LunaSea, Ruddarr, Homepage, Homarr, and autobrr straight to Muse 360 using standard Radarr v3 and Sonarr v3 URLs."
+      badge={<StatusPill tone="ok">v3 Ready</StatusPill>}
+    >
+      <div className="settings-stack">
+        <CopyField
+          label="Radarr v3 base URL (Movies)"
+          value={radarrUrl}
+          hint="Supports /api/v3/movie, queue, calendar, wanted/missing, rootfolder, qualityprofile, command, and release/push."
+        />
+        <CopyField
+          label="Sonarr v3 base URL (TV Shows)"
+          value={sonarrUrl}
+          hint="Supports /api/v3/series, queue, calendar, wanted/missing, rootfolder, qualityprofile, command, and release/push."
+        />
+        <div className="callout">
+          <strong>Authentication</strong>
+          <p className="muted">
+            Paste your admin API key from <a href="#/settings?s=account" className="link-btn">Settings → Your account</a> as the Radarr or Sonarr API key.
+            Both the <code>X-Api-Key</code> header and <code>?apikey=</code> query parameter are supported.
+          </p>
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+// ---------- 2. Kometa-Grade Visual Poster Overlays ----------
+
+type OverlayCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+type OverlayStyle = 'pill' | 'ribbon';
+type OverlayConfig = {
+  enabled: boolean;
+  show4k: boolean;
+  showHdr: boolean;
+  showAtmos: boolean;
+  showRating: boolean;
+  showLeavingSoon: boolean;
+  corner: OverlayCorner;
+  style: OverlayStyle;
+  autoSync: boolean;
+};
+type OverlayBadge = { kind: '4k' | 'hdr' | 'atmos' | 'rating' | 'leaving'; label: string; bgHex: string; fgHex: string };
+type OverlayPreviewItem = {
+  workId: string;
+  title: string;
+  year: number | null;
+  kind: string;
+  posterPath: string | null;
+  onPlex: boolean;
+  appliedBadges: string[];
+  badges: OverlayBadge[];
+};
+
+const hexCss = (h: string) => `#${h.replace(/^0x/i, '')}`;
+
+export function PosterOverlaysPanel() {
+  const { data: cfgRes, error: cfgErr, reload: reloadCfg } = useApi<{ config: OverlayConfig; ffmpegAvailable: boolean; backedUpCount: number }>('/overlays/config');
+  const { data: previewRes, reload: reloadPreview } = useApi<{ config: OverlayConfig; items: OverlayPreviewItem[] }>('/overlays/preview');
+  const [draft, setDraft] = useState<OverlayConfig | null>(null);
+  const [busy, setBusy] = useState<'save' | 'apply' | 'restore' | null>(null);
+
+  useEffect(() => {
+    if (cfgRes?.config) setDraft(cfgRes.config);
+  }, [cfgRes?.config]);
+
+  const update = async (patch: Partial<OverlayConfig>) => {
+    if (!draft) return;
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    setBusy('save');
+    try {
+      await api('/overlays/config', { method: 'PUT', json: next });
+      reloadCfg();
+      reloadPreview();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const applyAll = async () => {
+    setBusy('apply');
+    try {
+      const r = await api<{ applied: number; skipped: number; failed: number; errors: string[] }>('/overlays/apply', { method: 'POST', json: {} });
+      if (r.failed > 0 && r.applied === 0) {
+        toast(r.errors[0] ?? `Failed to apply ${r.failed} overlays.`);
+      } else {
+        toast(`Applied overlays to ${r.applied} ${r.applied === 1 ? 'poster' : 'posters'} (${r.skipped} already up to date${r.failed ? `, ${r.failed} failed` : ''}).`);
+      }
+      reloadCfg();
+      reloadPreview();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const restoreAll = async () => {
+    if (!confirm('Restore all clean original posters back to Plex?')) return;
+    setBusy('restore');
+    try {
+      const r = await api<{ restored: number; failed: number }>('/overlays/restore', { method: 'POST', json: {} });
+      toast(`Restored ${r.restored} original ${r.restored === 1 ? 'poster' : 'posters'}.`);
+      reloadCfg();
+      reloadPreview();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Panel
+      title="Poster overlays"
+      lede="Add crisp 4K, Dolby Vision / HDR, Atmos, rating, and Leaving Soon badges to Plex posters with zero YAML. Every original poster is backed up automatically so you can restore anytime."
+      badge={cfgRes ? (
+        <StatusPill tone={cfgRes.ffmpegAvailable ? 'ok' : 'warn'}>
+          {cfgRes.ffmpegAvailable ? 'ffmpeg ready' : 'ffmpeg missing'}
+        </StatusPill>
+      ) : undefined}
+      actions={cfgRes && (
+        <>
+          <button type="button" className="pill pill-white" disabled={busy !== null || !cfgRes.ffmpegAvailable} onClick={() => void applyAll()}>
+            {busy === 'apply' ? 'Applying…' : 'Apply overlays to Plex'}
+          </button>
+          {cfgRes.backedUpCount > 0 && (
+            <button type="button" className="pill pill-glass" disabled={busy !== null} onClick={() => void restoreAll()}>
+              {busy === 'restore' ? 'Restoring…' : `Restore originals (${cfgRes.backedUpCount})`}
+            </button>
+          )}
+        </>
+      )}
+    >
+      {cfgErr ? <p className="s-problem">{cfgErr}</p> : !draft ? <p className="muted">Loading overlay settings…</p> : (
+        <div className="settings-stack">
+          <div className="overlay-toggles">
+            <label className="switch small"><input type="checkbox" checked={draft.enabled} onChange={(e) => void update({ enabled: e.target.checked })} /> <span>Enable poster overlays</span></label>
+            <label className="switch small"><input type="checkbox" checked={draft.autoSync} onChange={(e) => void update({ autoSync: e.target.checked })} /> <span>Auto-sync daily</span></label>
+            <label className="switch small"><input type="checkbox" checked={draft.show4k} onChange={(e) => void update({ show4k: e.target.checked })} /> <span>4K UHD badge</span></label>
+            <label className="switch small"><input type="checkbox" checked={draft.showHdr} onChange={(e) => void update({ showHdr: e.target.checked })} /> <span>Dolby Vision / HDR</span></label>
+            <label className="switch small"><input type="checkbox" checked={draft.showAtmos} onChange={(e) => void update({ showAtmos: e.target.checked })} /> <span>Dolby Atmos</span></label>
+            <label className="switch small"><input type="checkbox" checked={draft.showRating} onChange={(e) => void update({ showRating: e.target.checked })} /> <span>Rating score</span></label>
+            <label className="switch small"><input type="checkbox" checked={draft.showLeavingSoon} onChange={(e) => void update({ showLeavingSoon: e.target.checked })} /> <span>Leaving Soon ribbon</span></label>
+          </div>
+          <div className="member-fields">
+            <label className="select-label">
+              Badge corner
+              <select value={draft.corner} onChange={(e) => void update({ corner: e.target.value as OverlayCorner })}>
+                <option value="top-left">Top left</option>
+                <option value="top-right">Top right</option>
+                <option value="bottom-left">Bottom left</option>
+                <option value="bottom-right">Bottom right</option>
+              </select>
+            </label>
+            <label className="select-label">
+              Badge style
+              <select value={draft.style} onChange={(e) => void update({ style: e.target.value as OverlayStyle })}>
+                <option value="pill">Pill badges</option>
+                <option value="ribbon">Compact ribbons</option>
+              </select>
+            </label>
+          </div>
+
+          {previewRes && previewRes.items.length > 0 && (
+            <div className="panel-sub">
+              <h3 className="sub-label">Live preview (your library)</h3>
+              <div className="overlay-preview-grid">
+                {previewRes.items.map((item) => {
+                  const regular = item.badges.filter((b) => b.kind !== 'leaving');
+                  const leaving = item.badges.find((b) => b.kind === 'leaving');
+                  return (
+                    <div key={item.workId} className="overlay-card">
+                      <div className="overlay-poster">
+                        {item.posterPath
+                          ? <img src={tmdbImg('w342', item.posterPath)!} alt={item.title} loading="lazy" />
+                          : <div className="overlay-poster-empty">{item.title}</div>}
+                        {regular.length > 0 && (
+                          <div className={`overlay-badges overlay-${draft.corner} overlay-style-${draft.style}`}>
+                            {regular.map((b) => (
+                              <span key={b.kind} className="overlay-badge" style={{ background: hexCss(b.bgHex), color: hexCss(b.fgHex) }}>
+                                {b.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {leaving && (
+                          <div className={`overlay-leaving ${draft.corner.startsWith('bottom') ? 'overlay-leaving-top' : 'overlay-leaving-bottom'}`}>
+                            {leaving.label}
+                          </div>
+                        )}
+                      </div>
+                      <small className="overlay-title" title={item.title}>{item.title}</small>
+                      <small className="muted">
+                        {item.appliedBadges.length > 0 ? 'Applied on Plex' : item.onPlex ? 'Ready for Plex' : 'Not linked to Plex'}
+                      </small>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+// ---------- 3. Seeding, Ratio & Cross-Seed Manager ----------
+
+type AuditedTorrent = {
+  clientId: string;
+  clientName: string;
+  hash: string;
+  name: string;
+  sizeBytes: number;
+  state: string;
+  ratio: number | null;
+  seedingMinutes: number;
+  workId: string | null;
+  workTitle: string | null;
+  indexer: string | null;
+  issue: 'tracker-error' | 'orphaned' | null;
+  issueDetail: string | null;
+};
+
+type AuditRes = {
+  clients: { id: string; name: string; implementation: string; ok: boolean; error?: string }[];
+  torrents: AuditedTorrent[];
+  summary: { total: number; seeding: number; orphaned: number; trackerErrors: number; reclaimableBytes: number };
+};
+
+type CrossSeedRes = {
+  work: { id: string; title: string; year: number | null };
+  file: { path: string; sizeBytes: number; releaseTitle: string | null };
+  searchedIndexers: number;
+  matches: {
+    release: { guid: string; title: string; downloadUrl: string; indexer: string; sizeBytes?: number; seeders?: number };
+    matchKind: 'exact-size' | 'near-size' | 'release-name';
+    sizeDeltaBytes: number;
+    sizeDeltaPct: number;
+  }[];
+};
+
+const seedDuration = (mins: number) => (mins >= 1440 ? `${(mins / 1440).toFixed(1)}d` : mins >= 60 ? `${(mins / 60).toFixed(1)}h` : `${mins}m`);
+
+export function SeedingManagerPanel() {
+  const { data: audit, error: auditErr, reload } = useApi<AuditRes>('/seeding/audit');
+  const [filter, setFilter] = useState<'issues' | 'all'>('issues');
+  const [busy, setBusy] = useState(false);
+
+  // Cross-seed finder state
+  const [searchQ, setSearchQ] = useState('');
+  const { data: libHits } = useApi<{ id: string; title: string; year: number | null; kind: string }[]>(
+    searchQ.trim().length >= 2 ? `/library/search?q=${encodeURIComponent(searchQ.trim())}&limit=8` : null,
+  );
+  const [crossResult, setCrossResult] = useState<CrossSeedRes | null>(null);
+  const [crossBusy, setCrossBusy] = useState(false);
+
+  const enforce = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ checked: number; removed: number; skipped: number }>('/seeding/enforce', { method: 'POST' });
+      toast(`Checked ${r.checked} imported seeds — removed ${r.removed} that met your ratio/time goals.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeTorrent = async (t: AuditedTorrent, deleteData: boolean) => {
+    if (deleteData && !confirm(`Remove "${t.name}" AND delete its client data from ${t.clientName}?`)) return;
+    setBusy(true);
+    try {
+      await api(`/seeding/torrents/${t.clientId}/${encodeURIComponent(t.hash)}?deleteData=${deleteData}`, { method: 'DELETE' });
+      toast(`Removed ${t.name} from ${t.clientName}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runCrossSeed = async (workId: string) => {
+    setCrossBusy(true);
+    setCrossResult(null);
+    try {
+      const r = await api<CrossSeedRes>('/seeding/cross-seed/search', { method: 'POST', json: { workId } });
+      setCrossResult(r);
+      if (!r.matches.length) toast(`Searched ${r.searchedIndexers} torrent indexers — no size-matched cross-seeds found.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setCrossBusy(false);
+    }
+  };
+
+  const addCrossSeed = async (downloadUrl: string, title: string) => {
+    setCrossBusy(true);
+    try {
+      const r = await api<{ clientName: string }>('/seeding/cross-seed/add', { method: 'POST', json: { downloadUrl, title } });
+      toast(`Added "${title}" paused to ${r.clientName} for data verification.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setCrossBusy(false);
+    }
+  };
+
+  const shown = (audit?.torrents ?? []).filter((t) => filter === 'all' || t.issue !== null);
+
+  return (
+    <Panel
+      title="Seeding and cross-seed manager"
+      lede="Enforce per-indexer seed ratio and seed-time goals (set in Settings → Indexers → Options), spot orphaned or unregistered torrents, and cross-seed existing library files."
+      actions={
+        <>
+          <button type="button" className="pill pill-white" disabled={busy} onClick={() => void enforce()}>
+            {busy ? 'Working…' : 'Enforce seed goals now'}
+          </button>
+          <button type="button" className="pill pill-glass" disabled={busy} onClick={reload}>Audit torrents</button>
+        </>
+      }
+    >
+      {auditErr ? <p className="s-problem">{auditErr}</p> : !audit ? <p className="muted">Auditing torrent clients…</p> : (
+        <div className="settings-stack">
+          <dl className="kpi-grid">
+            <div className="kpi-card"><dt>Total torrents</dt><dd>{audit.summary.total}</dd></div>
+            <div className="kpi-card"><dt>Seeding</dt><dd>{audit.summary.seeding}</dd></div>
+            <div className="kpi-card"><dt>Orphaned</dt><dd className={audit.summary.orphaned > 0 ? 's-wanted' : 's-available'}>{audit.summary.orphaned}</dd></div>
+            <div className="kpi-card"><dt>Tracker errors</dt><dd className={audit.summary.trackerErrors > 0 ? 's-problem' : 's-available'}>{audit.summary.trackerErrors}</dd></div>
+            <div className="kpi-card"><dt>Reclaimable</dt><dd>{bytes(audit.summary.reclaimableBytes)}</dd></div>
+          </dl>
+
+          {audit.clients.some((c) => !c.ok) && (
+            <p className="s-problem">
+              Could not reach: {audit.clients.filter((c) => !c.ok).map((c) => `${c.name} (${c.error})`).join(', ')}
+            </p>
+          )}
+
+          <div className="chips" role="group" aria-label="Filter torrents">
+            <button type="button" aria-pressed={filter === 'issues'} onClick={() => setFilter('issues')}>
+              Issues ({audit.summary.orphaned + audit.summary.trackerErrors})
+            </button>
+            <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>
+              All torrents ({audit.summary.total})
+            </button>
+          </div>
+
+          {shown.length === 0 ? (
+            <div className="settings-empty">
+              <p>{filter === 'issues' ? 'No orphaned or unregistered torrents found.' : 'No active torrents across your connected torrent clients.'}</p>
+            </div>
+          ) : (
+            <ul className="rows">
+              {shown.slice(0, 50).map((t) => (
+                <li key={`${t.clientId}:${t.hash}`} className="row">
+                  <div className="row-main">
+                    <span className="row-title">
+                      {t.name}
+                      {t.issue === 'tracker-error' && <StatusPill tone="bad">Tracker error</StatusPill>}
+                      {t.issue === 'orphaned' && <StatusPill tone="warn">Orphaned</StatusPill>}
+                      {!t.issue && <StatusPill tone="ok">{t.state}</StatusPill>}
+                    </span>
+                    <small className="muted row-sub">
+                      {[t.clientName, bytes(t.sizeBytes), t.ratio !== null ? `Ratio ${t.ratio.toFixed(2)}` : null, t.seedingMinutes > 0 ? `Seeded ${seedDuration(t.seedingMinutes)}` : null, t.indexer].filter(Boolean).join(' · ')}
+                    </small>
+                    {t.issueDetail && <small className={t.issue === 'tracker-error' ? 's-problem' : 's-wanted'}>{t.issueDetail}</small>}
+                  </div>
+                  <div className="row-actions">
+                    <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void removeTorrent(t, false)}>Remove</button>
+                    <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy} onClick={() => void removeTorrent(t, true)}>Remove + data</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="panel-sub">
+            <h3 className="sub-label">Cross-seed matcher</h3>
+            <p className="muted">Pick a title already in your library to search your other Torznab indexers for matching file sizes and add them paused for verification.</p>
+            <input
+              type="search"
+              placeholder="Search your library for a title to cross-seed…"
+              aria-label="Search library for cross-seed"
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+            />
+            {libHits && libHits.length > 0 && (
+              <div className="toolbar">
+                {libHits.map((h) => (
+                  <button key={h.id} type="button" className="pill pill-glass pill-sm" disabled={crossBusy} onClick={() => void runCrossSeed(h.id)}>
+                    {h.title}{h.year ? ` (${h.year})` : ''}
+                  </button>
+                ))}
+              </div>
+            )}
+            {crossBusy && <p className="muted">Searching Torznab indexers for exact/near file-size matches…</p>}
+            {crossResult && (
+              <div className="settings-subcard">
+                <div className="subcard-head">
+                  <strong>{crossResult.work.title} — {bytes(crossResult.file.sizeBytes)}</strong>
+                  <small className="muted">{crossResult.matches.length} {crossResult.matches.length === 1 ? 'match' : 'matches'} across {crossResult.searchedIndexers} {crossResult.searchedIndexers === 1 ? 'indexer' : 'indexers'}</small>
+                </div>
+                {crossResult.matches.length === 0 ? (
+                  <p className="muted">No matching cross-seed releases found on other enabled torrent indexers.</p>
+                ) : (
+                  <ul className="rows">
+                    {crossResult.matches.map((m) => (
+                      <li key={`${m.release.indexer}:${m.release.guid}`} className="row">
+                        <div className="row-main">
+                          <span className="row-title">
+                            {m.release.title}
+                            <StatusPill tone={m.matchKind === 'exact-size' ? 'ok' : 'info'}>
+                              {m.matchKind === 'exact-size' ? 'Exact size' : m.matchKind === 'near-size' ? `±${m.sizeDeltaPct}%` : 'Exact release'}
+                            </StatusPill>
+                          </span>
+                          <small className="muted">
+                            {[m.release.indexer, m.release.sizeBytes ? bytes(m.release.sizeBytes) : null, m.release.seeders !== undefined ? `${m.release.seeders} seeders` : null].filter(Boolean).join(' · ')}
+                          </small>
+                        </div>
+                        <div className="row-actions">
+                          <button type="button" className="pill pill-white pill-sm" disabled={crossBusy} onClick={() => void addCrossSeed(m.release.downloadUrl, m.release.title)}>
+                            Add paused
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+// ---------- 4. Household Request Voting Settings ----------
+
+export function HouseholdVotingPanel() {
+  const { data, reload } = useApi<{ autoApproveVotes: number }>('/settings/requests');
+  const [votes, setVotes] = useState<string>('0');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (data) setVotes(String(data.autoApproveVotes ?? 0));
+  }, [data]);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const n = Math.max(0, Math.min(50, Math.floor(Number(votes) || 0)));
+      await api('/settings/requests', { method: 'PUT', json: { autoApproveVotes: n } });
+      toast(n > 0 ? `Pending requests will auto-approve once they reach ${n} household votes.` : 'Vote-based auto-approval turned off.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Panel
+      title="Household request voting"
+      lede="Let household members click +1 on pending requests instead of creating duplicates. Optionally auto-approve popular requests once enough people vote for them."
+    >
+      <div className="inline-form">
+        <label className="stacked-field" style={{ flex: 1 }}>
+          Auto-approve pending requests after this many votes (0 = off)
+          <input
+            type="number"
+            min={0}
+            max={50}
+            value={votes}
+            onChange={(e) => setVotes(e.target.value)}
+          />
+        </label>
+        <button type="button" className="pill pill-white" disabled={busy} onClick={() => void save()}>
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+      </div>
+    </Panel>
+  );
+}

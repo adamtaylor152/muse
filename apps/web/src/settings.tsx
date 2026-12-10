@@ -10,6 +10,7 @@ import { OnboardingGuide } from './plex-panel.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
+import { ExternalAppsBridgePanel, HouseholdVotingPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 
 const GROUPS = [
@@ -50,12 +51,13 @@ function NavIcon({ id }: { id: SectionId }) {
 
 /** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
 const PANELS: Partial<Record<SectionId, string[]>> = {
+  servers: ['Plex and Jellyfin', 'Poster overlays'],
   files: ['Naming', 'Automatic subtitles', 'Importing files'],
-  indexers: ['Indexers', 'Release push', 'Release searching'],
-  clients: ['Download clients', 'Folder names', 'Download handling'],
-  people: ['People', 'Invites', 'Request routing rules'],
+  indexers: ['Indexers', 'Release push', 'External app bridge (*arr v3)', 'Release searching'],
+  clients: ['Download clients', 'Seeding and cross-seed manager', 'Folder names', 'Download handling'],
+  people: ['People', 'Invites', 'Request routing rules', 'Household request voting'],
   notifications: ['Notifications', 'Automated stream policies'],
-  health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks'],
+  health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks', 'Live logs'],
   cleanup: ['Clean-up & Leaving Soon', 'Backup'],
   lists: ['Your subscriptions', 'Excluded titles'],
   account: ['Your account', 'Connected services', 'Sign-in & security'],
@@ -475,6 +477,7 @@ function Servers() {
     }
   };
   return (
+    <>
     <Panel
       title="Plex and Jellyfin"
       lede="Muse 360 tells your media server about new files, knows what’s been watched, and can add titles it finds there."
@@ -558,6 +561,8 @@ function Servers() {
         </div>
       )}
     </Panel>
+    <PosterOverlaysPanel />
+    </>
   );
 }
 
@@ -832,6 +837,8 @@ function Indexers() {
     { name: 'enableAutomaticSearch', label: 'Use it in automatic searches', type: 'checkbox' },
     { name: 'enableInteractiveSearch', label: 'Use it when you search by hand', type: 'checkbox' },
     { name: 'minimumSeeders', label: 'Minimum seeders', type: 'number', zero: 'Any', hint: 'Torrents with fewer are skipped.' },
+    { name: 'seedRatioLimit', label: 'Seed ratio goal', type: 'number', zero: 'Keep seeding', hint: 'Remove imported torrents from the client once upload ratio reaches this (e.g. 2).' },
+    { name: 'seedTimeMinutes', label: 'Seed time goal', type: 'number', unit: 'minutes', zero: 'Keep seeding', hint: 'Remove imported torrents once seeded this many minutes (e.g. 10080 for 7 days).' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
   ];
   const [mode, setMode] = useState<'prowlarr' | 'manual'>();
@@ -879,6 +886,7 @@ function Indexers() {
       )}
     </Panel>
     <ReleasePushPanel />
+    <ExternalAppsBridgePanel />
     <ConfigPanel section="indexing" />
     </>
   );
@@ -930,6 +938,7 @@ function Clients() {
         )}
       </div>
     </Panel>
+    <SeedingManagerPanel />
     <PathMappings clients={data ?? []} />
     <ConfigPanel section="downloads" />
     </>
@@ -1507,6 +1516,7 @@ function People() {
     </Panel>
     <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
     <RequestRulesPanel people={data ?? []} />
+    <HouseholdVotingPanel />
     </>
   );
 }

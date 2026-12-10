@@ -6,6 +6,7 @@ import type pg from 'pg';
 import { pathMappings, removeEmptyFolders } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
+import { buildRedactedDiagnostics, checkReleaseUpdate, getLogs, museVersion } from './diagnostics.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
 
@@ -13,9 +14,11 @@ export const SYSTEM_TASKS = [
   { kind: 'rss-sync', label: 'RSS feed sync', description: 'Check enabled indexers for newly posted releases', interval: 'Every 15 min' },
   { kind: 'check-queue', label: 'Download queue poll', description: 'Sync active downloads and import completed items', interval: 'Every 30 sec' },
   { kind: 'check-pending', label: 'Pending delay releases', description: 'Grab held releases whose wait window has expired', interval: 'Every 1 min' },
+  { kind: 'enforce-seeding', label: 'Seeding & ratio goals', description: 'Remove completed torrents that met their per-indexer seed ratio or time goal', interval: 'Every 30 min' },
   { kind: 'search-missing', label: 'Missing & upgrades search', description: 'Search indexers for monitored movies, shows, and albums', interval: 'Every 6 hours' },
   { kind: 'scan-all', label: 'Library folder scan', description: 'Scan all root folders for new, changed, or removed files', interval: 'Every 12 hours' },
   { kind: 'media-sync', label: 'Media server sync', description: 'Sync library state and availability with Plex, Jellyfin, and Emby', interval: 'Every 6 hours' },
+  { kind: 'sync-overlays', label: 'Poster overlays sync', description: 'Apply configured 4K, HDR, Atmos, rating, and Leaving Soon badges to Plex posters', interval: 'Daily' },
   { kind: 'fetch-subtitles', label: 'Automatic subtitles', description: 'Download missing SRT subtitles via OpenSubtitles', interval: 'Every 6 hours' },
   { kind: 'sync-smart-collections', label: 'Smart collections', description: 'Refresh rule-based & seasonal collections and home pins', interval: 'Every 6 hours' },
   { kind: 'sync-franchises', label: 'Movie franchises sync', description: 'Check monitored TMDB movie franchises for newly announced sequels', interval: 'Daily' },
@@ -98,7 +101,7 @@ async function listRecycledItems(bins: BinSpec[]): Promise<RecycledItem[]> {
   return items;
 }
 
-export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: typeof fetch }) {
   const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
     if (req.user && !can(req.user, 'admin')) {
       reply.code(403).send({ error: 'Only admins can access system diagnostics' });
@@ -176,6 +179,7 @@ export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
     return {
       runtime: {
+        museVersion: museVersion(),
         nodeVersion: process.version,
         platform: process.platform,
         uptimeSeconds: Math.round(process.uptime()),
@@ -423,5 +427,26 @@ export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (!requireAdmin(req, reply)) return;
     await setSetting(db, 'onboarding.dismissed', req.body.dismissed);
     return { ok: true, dismissed: req.body.dismissed };
+  });
+
+  /** Admin: live in-memory log tail (newest first), filterable by level and search text. */
+  app.get<{ Querystring: { level?: string; q?: string; limit?: string } }>('/api/system/logs', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const limit = req.query.limit ? Number(req.query.limit) : 200;
+    return { entries: getLogs({ level: req.query.level, q: req.query.q, limit: Number.isFinite(limit) ? limit : 200 }) };
+  });
+
+  /** Admin: one-click secret-free diagnostics JSON bundle for support/bug reports. */
+  app.get('/api/system/diagnostics', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const bundle = await buildRedactedDiagnostics(db);
+    reply.header('content-disposition', 'attachment; filename="muse-diagnostics.json"');
+    return bundle;
+  });
+
+  /** Admin: check GitHub releases for a newer Muse 360 version (cached 24h unless ?fresh=1). */
+  app.get<{ Querystring: { fresh?: string } }>('/api/system/update', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return checkReleaseUpdate(db, f ?? fetch, { fresh: req.query.fresh === '1' || req.query.fresh === 'true' });
   });
 }

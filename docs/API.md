@@ -220,8 +220,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Requests, issues, notifications (`routes-people.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, episodes?, is4k?, note? }` (`episodes` maps season numbers to episode arrays for single-episode TV requests). Available requests include `playUrl`, `playServer`, `playKind` when matched on a media server. Statuses: `pending`, `approved`, `imported` (waiting for media server scan), `available`, `declined`. |
+| GET, POST | `/api/requests` | `?status&mine`; ask for `{ type, tmdbId, seasons?, episodes?, is4k?, note? }` (`episodes` maps season numbers to episode arrays for single-episode TV requests). Includes `voteCount`, `votedByMe`, `voters`, `autoApproveVotes`, and (`playUrl`, `playServer`, `playKind` when available). Non-managers see their own requests plus household pending requests within their rating cap. |
 | POST | `/api/requests/music` | Ask for a MusicBrainz artist or album: `{ type: artist \| album, mbid, title?, artistName?, year?, note? }`. |
+| POST | `/api/requests/:id/vote` | Signed-in household member. Toggle a "+1" upvote on a pending request; automatically approves and searches when `voteCount >= autoApproveVotes`. |
+| GET, PUT | `/api/settings/requests` | Admin. `{ autoApproveVotes }`: configure household upvote auto-approval threshold (`0` = off). |
+| GET | `/api/me/quota` | Signed-in user's remaining `movie` and `tv` request quotas plus household `autoApproveVotes`. |
 | POST | `/api/requests/:id/approve`, `/decline` | `{ note? }` (admin). Applies matching request routing rules and single-episode / music monitoring on approval. |
 | DELETE | `/api/requests/:id` | Withdraw or remove a request. |
 | GET, POST, PUT, DELETE | `/api/request-rules`, `/api/request-rules/:id` | Admin (writes). Request override routing rules: match `mediaType`, `is4k`, `genres`, `languages`, `userIds` → assign `targetId`, `rootFolderId`, and/or `autoApprove`. |
@@ -333,11 +336,47 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | DELETE | `/api/system/recycle-bin` | Admin. `{ path? }`: permanently delete one recycled file, or empty all recycle bins when omitted. |
 | GET | `/api/system/onboarding` | Admin. Live first-run setup checklist (`dismissed`, `complete`, `doneCount`, `totalRequired`, `steps`). |
 | POST | `/api/system/onboarding/dismiss` | Admin. `{ dismissed }`: hide or re-show the first-run setup checklist on Home. |
+| GET | `/api/system/logs` | Admin. `?level&q&limit`: live in-memory log ring buffer (newest first, secrets automatically redacted). Live entries also stream over `/api/events` as `log` events. |
+| GET | `/api/system/diagnostics` | Admin. Download a strictly secret-free `muse-diagnostics.json` support bundle (version, runtime, tool status, applied migrations, counts, anonymized integration health, recent failed jobs, recent redacted logs). |
+| GET | `/api/system/update` | Admin. `?fresh=1`: check GitHub Releases for a newer Muse 360 version (cached 24h). |
 
 ### Movie franchises (`franchises.ts`)
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/franchises` | Groups library movies by TMDB collection/franchise with completion counts and missing sequels. |
 | POST | `/api/franchises/:collectionId/monitor` | Admin. `{ monitored, addMissing?, name?, targetId?, rootFolderId? }`: monitor a movie franchise and optionally add and search all missing sequels. |
+
+### Sonarr & Radarr v3 compatibility bridge (`compat-arr.ts`)
+Authenticates via `X-Api-Key` header or `?apikey=` query parameter (admin key). Enables nzb360, LunaSea, Ruddarr, Homepage/Homarr widgets, and autobrr native *arr actions.
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/system/status` | Radarr / Sonarr v3 system status handshake (`appName`, `version`, `instanceName: "Muse 360"`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/health` | Open Needs Attention items mapped to *arr health checks. |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/rootfolder` | Movie or TV root folders with stable integer IDs and `freeSpace`. |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/qualityprofile` | Quality targets mapped to *arr quality profiles. |
+| GET, POST | `/api/compat/radarr/api/v3/movie` | List library movies (`?tmdbId`) or add a movie (`{ tmdbId, monitored?, rootFolderPath?, addOptions? }`). |
+| GET, POST | `/api/compat/sonarr/api/v3/series` | List library shows (`?tvdbId&tmdbId`) or add a show (`{ tvdbId?, tmdbId?, monitored?, rootFolderPath?, addOptions? }`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/queue` | Paginated active download queue (`?page&pageSize`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/calendar` | Upcoming movies or episodes (`?start&end`). |
+| GET | `/api/compat/{radarr\|sonarr}/api/v3/wanted/missing` | Paginated monitored missing movies or aired episodes (`?page&pageSize`). |
+| POST | `/api/compat/{radarr\|sonarr}/api/v3/release/push` | Push a release directly from autobrr through Muse 360's Quality Target scorer. |
+| POST | `/api/compat/{radarr\|sonarr}/api/v3/command` | Queue `MoviesSearch`, `SeriesSearch`, `MissingMoviesSearch`, `MissingEpisodeSearch`, `RssSync`, `RefreshMovie`, or `RefreshSeries`. |
+
+### Visual poster overlays (`overlays.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/overlays/config` | Admin. Read or update overlay settings (`enabled`, `show4k`, `showHdr`, `showAtmos`, `showRating`, `showLeavingSoon`, `corner`, `style`, `autoSync`) plus `ffmpegAvailable` and `backedUpCount`. |
+| GET | `/api/overlays/preview` | Admin. Live badge preview for sample library titles. |
+| POST | `/api/overlays/apply` | Admin. `{ workIds? }`: back up original Plex posters and upload composited badge overlays via `ffmpeg`. |
+| POST | `/api/overlays/restore` | Admin. `{ workIds? }`: restore clean original posters back to Plex and clear backups. |
+
+### Seeding, ratio & cross-seed manager (`seeding.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/seeding/audit` | Admin. Audit all enabled torrent clients for orphaned torrents (not linked to any grab or library file) and unregistered/failing trackers with reclaimable byte totals. |
+| POST | `/api/seeding/enforce` | Admin. Remove completed/imported torrents that have reached their indexer's `seedRatioLimit` or `seedTimeMinutes` goal (preserving hardlinked library files). |
+| DELETE | `/api/seeding/torrents/:clientId/:hash` | Admin. `?deleteData=true\|false`: remove a specific torrent from a client. |
+| POST | `/api/seeding/cross-seed/search` | Admin. `{ workId }`: search other enabled Torznab indexers for exact/near file-size or release-name cross-seed matches. |
+| POST | `/api/seeding/cross-seed/add` | Admin. `{ downloadUrl, title, clientId?, savePath? }`: add a matching cross-seed torrent paused for data verification. |
 
 Everything outside `/api` serves the web app (`web.ts`).

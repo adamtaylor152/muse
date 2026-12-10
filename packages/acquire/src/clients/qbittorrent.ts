@@ -13,6 +13,7 @@ interface QbTorrent {
   save_path?: string;
   category?: string;
   ratio?: number;
+  seeding_time?: number;
   num_seeds?: number;
 }
 
@@ -106,9 +107,18 @@ export class QBittorrentClient implements DownloadClient {
       if (t.save_path) item.savePath = t.save_path;
       if (t.category) item.category = t.category;
       if (t.ratio !== undefined) item.ratio = t.ratio;
+      if (t.seeding_time !== undefined && t.seeding_time >= 0) item.seedingSeconds = t.seeding_time;
       if (item.state === 'failed') item.errorMessage = t.state === 'missingFiles' ? 'Files are missing' : 'qBittorrent reported an error';
       return item;
     });
+  }
+
+  async trackers(id: string): Promise<{ url: string; working: boolean; message?: string }[]> {
+    const rows = (await (await this.call(`torrents/trackers?${new URLSearchParams({ hash: id })}`)).json()) as { url: string; status: number; msg?: string }[];
+    // qBittorrent statuses: 0 = disabled (DHT/PeX/LSD), 1 = not contacted, 2 = working, 3 = updating, 4 = not working
+    return rows
+      .filter((r) => /^https?:|^udp:/i.test(r.url))
+      .map((r) => ({ url: r.url, working: r.status === 2 || r.status === 3 || r.status === 1, message: r.msg?.trim() || undefined }));
   }
 
   async remove(id: string, deleteData: boolean): Promise<void> {
