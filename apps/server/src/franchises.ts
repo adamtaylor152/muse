@@ -235,3 +235,43 @@ export function franchiseRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Poo
     return { ok: true, collectionId: colId, name, monitored: req.body.monitored, added };
   });
 }
+
+/** Daily background sync: checks every monitored TMDB movie franchise and adds/searches any missing sequels. */
+export async function syncMonitoredFranchises(db: pg.Pool, tmdb?: Tmdb): Promise<{ franchises: number; added: number }> {
+  if (!tmdb) return { franchises: 0, added: 0 };
+  const { rows: monitored } = await db.query<{ tmdb_collection_id: number; name: string; target_id: string | null; root_folder_id: string | null }>(
+    `select tmdb_collection_id, name, target_id, root_folder_id from movie_collection_monitor where monitored = true`,
+  );
+  if (!monitored.length) return { franchises: 0, added: 0 };
+  const existing = new Set(
+    (await db.query<{ value: string }>(
+      `select e.value from external_id e join work w on w.id = e.work_id
+       where e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current' and w.added_at is not null and w.status = 'active'`,
+    )).rows.map((r) => Number(r.value)),
+  );
+  let added = 0;
+  for (const mon of monitored) {
+    const remote = await fetchCollection(db, tmdb, mon.tmdb_collection_id);
+    if (!remote?.parts?.length) continue;
+    let addedHere = 0;
+    for (const part of remote.parts) {
+      if (existing.has(part.id)) continue;
+      const entry = await addToLibrary(db, tmdb, 'movie', part.id).catch(() => null);
+      if (!entry) continue;
+      existing.add(part.id);
+      if (mon.target_id || mon.root_folder_id) {
+        await db.query(
+          `update work set target_id = coalesce($2, target_id), root_folder_id = coalesce($3, root_folder_id) where id = $1`,
+          [entry.id, mon.target_id, mon.root_folder_id],
+        );
+      }
+      await enqueue(db, 'search-work', { workId: entry.id }, { dedupeKey: `search-work:${entry.id}` });
+      added++;
+      addedHere++;
+    }
+    if (addedHere) {
+      await logActivity(db, { kind: 'collection', message: `Franchise sync added ${addedHere} new movie${addedHere === 1 ? '' : 's'} from ${mon.name}` });
+    }
+  }
+  return { franchises: monitored.length, added };
+}

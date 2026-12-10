@@ -150,4 +150,9 @@ export class SabnzbdClient implements DownloadClient {
     if (out.nzo_ids?.includes(id)) return;
     await this.api({ mode: 'history', ...params });
   }
+
+  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
+    const value = limited ? (limitKbps > 0 ? `${limitKbps}K` : '25') : '100';
+    await this.api({ mode: 'config', name: 'speedlimit', value });
+  }
 }

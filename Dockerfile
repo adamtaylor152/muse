@@ -11,8 +11,8 @@ RUN CI=true pnpm install --frozen-lockfile \
  && rm -rf /root/.cache /root/.local/share/pnpm
 
 FROM node:24-alpine AS runtime
-# pg_dump/pg_restore matching Postgres 17 for backups; chromaprint (fpcalc) for music fingerprints; tzdata for TZ.
-RUN apk add --no-cache postgresql17-client chromaprint tzdata \
+# pg_dump/pg_restore matching Postgres 17 for backups; ffmpeg (ffprobe) for MediaInfo inspection; chromaprint (fpcalc) for music fingerprints; tzdata for TZ.
+RUN apk add --no-cache postgresql17-client ffmpeg chromaprint tzdata \
  && mkdir -p /config /cache \
  && chown -R node:node /config /cache
 WORKDIR /app

@@ -57,6 +57,8 @@ export interface DownloadClient {
   add(req: AddRequest): Promise<{ id: string }>;
   list(category?: string): Promise<QueueItem[]>;
   remove(id: string, deleteData: boolean): Promise<void>;
+  /** Engage or release bandwidth throttling (e.g. while media playback is active). */
+  setThrottle?(limited: boolean, limitKbps?: number): Promise<void>;
 }
 
 export interface ClientSettings {

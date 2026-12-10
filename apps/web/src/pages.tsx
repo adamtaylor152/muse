@@ -287,8 +287,12 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const admin = canDo(me, 'admin');
   const c = useCatalog();
   const lib = useLibrary();
-  const { genre } = useSearch({ strict: false }) as { genre?: unknown };
-  const [f, setF] = useState<Filters>(() => (genre ? { ...NO_FILTERS, genre: String(genre) } : NO_FILTERS));
+  const { genre, tag } = useSearch({ strict: false }) as { genre?: unknown; tag?: unknown };
+  const [f, setF] = useState<Filters>(() => ({
+    ...NO_FILTERS,
+    ...(genre ? { genre: String(genre) } : {}),
+    ...(tag ? { tag: String(tag) } : {}),
+  }));
   const { data: views, setData: setViews } = useApi<SavedView[]>('/me/views');
   const [view, setView] = useState<'posters' | 'list'>(() => (localStorage.getItem('muse.view') as 'list') ?? 'posters');
   const [selecting, setSelecting] = useState(false);

@@ -5,7 +5,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
@@ -366,6 +366,36 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can cancel pending releases' });
     const ok = await cancelPending(db, req.params.id);
     return ok ? reply.code(204).send() : reply.code(404).send({ error: 'Pending release not found' });
+  });
+
+  // ---------- Streaming-aware Download Throttle (QoS) ----------
+  app.get('/api/downloads/throttle', async () => {
+    const [cfg, state] = await Promise.all([
+      getConfig(db, 'downloads'),
+      getSetting<StreamThrottleState>(db, 'downloads.throttleState'),
+    ]);
+    return {
+      enabled: cfg.throttleWhileStreaming,
+      remoteOnly: cfg.throttleRemoteOnly,
+      limitKbps: cfg.throttleLimitKbps,
+      limited: Boolean(state?.limited),
+      activeStreams: state?.activeStreams ?? 0,
+      updatedAt: state?.updatedAt ?? null,
+    };
+  });
+
+  app.post<{ Body: { limited: boolean; limitKbps?: number } }>('/api/downloads/throttle', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['limited'],
+        additionalProperties: false,
+        properties: { limited: { type: 'boolean' }, limitKbps: { type: 'integer', minimum: 0, maximum: 10_000_000 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can throttle downloads' });
+    return applyDownloadThrottle(db, req.body.limited, { limitKbps: req.body.limitKbps, reason: 'manual override', fetch: f });
   });
 
   // ---------- Rename & Naming Format Studio 2.0 ----------
