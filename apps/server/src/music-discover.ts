@@ -7,6 +7,7 @@ import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { entryById } from './library.ts';
 import { CAA_RELEASE_COVER, cleanGenres, COVER, extractMusicLinks, fetchWikiInfo, listenBrainz, musicBrainz, pickPrimaryRelease, streamableAudioSql } from './music.ts';
+import { classifyAudioQuality, type AudioQualitySummary } from './music-power.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 
 const MBID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
@@ -1052,6 +1053,32 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       };
     });
 
+    let audioQuality: AudioQualitySummary | null = null;
+    if (libEntry) {
+      const { rows: [bestFile] } = await db.query<{
+        path: string;
+        musicFormat: string | null;
+        bitDepth: number | null;
+        sampleRateKhz: number | null;
+        bitrateKbps: number | null;
+      }>(
+        `select f.path,
+                nullif(f.facts->'mediaInfo'->>'musicFormat', '') as "musicFormat",
+                case when (f.facts->'mediaInfo'->>'audioBitDepth') ~ '^[0-9]+$' then (f.facts->'mediaInfo'->>'audioBitDepth')::int else null end as "bitDepth",
+                case when (f.facts->'mediaInfo'->>'audioSampleRateKhz') ~ '^[0-9]+(\\.[0-9]+)?$' then (f.facts->'mediaInfo'->>'audioSampleRateKhz')::float8 else null end as "sampleRateKhz",
+                case when (f.facts->'mediaInfo'->>'bitrateKbps') ~ '^[0-9]+$' then (f.facts->'mediaInfo'->>'bitrateKbps')::int else null end as "bitrateKbps"
+           from file f
+          where f.work_id = $1
+          order by
+            case when lower(f.path) ~ '\\.(flac|alac|wav|aiff|dsf|dff)$' then 0 else 1 end,
+            coalesce(case when (f.facts->'mediaInfo'->>'audioBitDepth') ~ '^[0-9]+$' then (f.facts->'mediaInfo'->>'audioBitDepth')::int else 0 end, 0) desc,
+            f.size desc
+          limit 1`,
+        [libEntry.id],
+      );
+      if (bestFile) audioQuality = classifyAudioQuality(bestFile);
+    }
+
     const chosenCover = (localAlbum?.metadata?.poster_path as string | undefined) || aggAlbum?.coverUrl || COVER(rg.mbid);
     return {
       mbid: rg.mbid,
@@ -1079,6 +1106,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         monitored: libEntry.monitored,
         sizeOnDisk: libEntry.sizeOnDisk,
         audioFormat: libEntry.audioFormat,
+        audioQuality,
         tracks: libEntry.tracks,
         tags: libEntry.tags,
         play,

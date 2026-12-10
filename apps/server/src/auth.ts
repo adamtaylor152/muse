@@ -139,7 +139,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -156,6 +156,8 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
     if (req.method !== 'GET' && !req.user.roles.includes('admin')) {
       const memberOk = MEMBER_WRITES.some((p) => p.test(path))
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
+        || (/^\/api\/music\/playlists(\/|$)/.test(path) && path !== '/api/music/playlists/import')
+        || (req.method === 'POST' && /^\/api\/music\/albums\/[^/]+\/upgrade-lossless$/.test(path) && can(req.user, 'request'))
         || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'));
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
@@ -197,7 +199,7 @@ export async function verifyIdToken(token: string, cfg: OidcConfig, d: Discovery
   return claims;
 }
 
-export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Pool; fetch?: Fetch }) {
+export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl }: { db: pg.Pool; fetch?: Fetch; aggregatorUrl?: string | null }) {
   const f = fx ?? fetch;
   authGuard(app, db);
 
@@ -205,7 +207,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     const n = await userCount(db);
     const oidc = await getSetting<OidcConfig>(db, 'oidc');
     const jellyfin = (await db.query(`select 1 from media_server where kind in ('jellyfin', 'emby') limit 1`)).rowCount;
-    return { setup: n === 0, user: req.user ?? null, methods: { local: true, plex: true, jellyfin: Boolean(jellyfin), oidc: Boolean(oidc?.issuer) } };
+    const savedDirect = await getSetting<boolean>(db, 'cache.directImages');
+    const directEnabled = Boolean(aggregatorUrl) && (savedDirect ?? (process.env.MUSE_DIRECT_IMAGES === '1'));
+    return {
+      setup: n === 0,
+      user: req.user ?? null,
+      methods: { local: true, plex: true, jellyfin: Boolean(jellyfin), oidc: Boolean(oidc?.issuer) },
+      imageCdn: { enabled: directEnabled, aggregatorUrl: directEnabled ? (aggregatorUrl ?? null) : null },
+    };
   });
 
   /** First run: the first account is the admin. */

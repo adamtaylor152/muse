@@ -35,6 +35,7 @@ export interface MailOptions {
   to: string[];
   subject: string;
   text: string;
+  html?: string;
   clientName?: string;
   rejectUnauthorized?: boolean;
   timeoutMs?: number;
@@ -110,17 +111,31 @@ function rfc5322Date(d: Date): string {
 
 export function buildMessage(o: MailOptions, eightBit: boolean): string {
   const domain = addr(o.from).split('@')[1] ?? 'muse.local';
-  const headers = [
+  const b64 = (s: string) => (Buffer.from(s, 'utf8').toString('base64').match(/.{1,76}/g) ?? []).join('\r\n');
+  const common = [
     `From: ${o.from}`,
     `To: ${o.to.join(', ')}`,
     `Subject: ${encodeWord(o.subject)}`,
     `Date: ${rfc5322Date(o.now?.() ?? new Date())}`,
     `Message-ID: <${randomBytes(12).toString('hex')}@${domain}>`,
     'MIME-Version: 1.0',
+  ];
+  if (o.html) {
+    const boundary = `muse_${randomBytes(10).toString('hex')}`;
+    const headers = [...common, `Content-Type: multipart/alternative; boundary="${boundary}"`];
+    const parts = [
+      `--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64(o.text)}`,
+      `--${boundary}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64(o.html)}`,
+      `--${boundary}--`,
+    ];
+    return `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}`;
+  }
+  const headers = [
+    ...common,
     'Content-Type: text/plain; charset=utf-8',
     `Content-Transfer-Encoding: ${eightBit ? '8bit' : 'base64'}`,
   ];
-  const body = eightBit ? o.text : (Buffer.from(o.text, 'utf8').toString('base64').match(/.{1,76}/g) ?? []).join('\r\n');
+  const body = eightBit ? o.text : b64(o.text);
   return `${headers.join('\r\n')}\r\n\r\n${body}`;
 }
 

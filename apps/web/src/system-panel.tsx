@@ -1,6 +1,7 @@
 // Unified System Health, Disk Space, Background Task Runner, Hardlink Verifier, and Recycle Bin Browser.
 import { useState, type FormEvent } from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
+import { configureImageCdn } from './data.ts';
 import { toast } from './library.ts';
 import { KindTag, Panel, StatusPill } from './settings.tsx';
 
@@ -591,6 +592,8 @@ type QuotaBucketRow = {
 type AggStatsPayload = {
   enabled: boolean;
   configured: boolean;
+  directImages?: boolean;
+  aggregatorUrl?: string | null;
   quotas?: { day: string; buckets: QuotaBucketRow[] };
   statsError?: string;
   stats?: {
@@ -645,6 +648,23 @@ function AggregatorOpsPanel() {
     try {
       await api('/system/aggregator/refresh', { json: { target } });
       toast(`Triggered ${target} refresh on the cloud metadata cache.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const toggleDirectImages = async (next: boolean) => {
+    setBusy('directImages');
+    try {
+      const res = await api<{ directImages: boolean; aggregatorUrl: string | null }>('/system/aggregator/settings', {
+        method: 'PUT',
+        json: { directImages: next },
+      });
+      configureImageCdn({ enabled: res.directImages, aggregatorUrl: res.aggregatorUrl });
+      toast(next ? 'Direct edge image delivery enabled.' : 'Switched back to local MUSE image proxy.');
       reload();
     } catch (e) {
       toast((e as Error).message);
@@ -711,6 +731,38 @@ function AggregatorOpsPanel() {
               <small>Errors (1h) · {s.errors.total} total</small>
             </div>
           )}
+        </div>
+      )}
+
+      {data.aggregatorUrl && (
+        <div className="panel-sub" style={{ marginBottom: '0.9rem' }}>
+          <ul className="rows">
+            <li className="row">
+              <div className="row-main">
+                <span className="row-title">
+                  Direct edge image delivery{' '}
+                  <StatusPill tone={data.directImages ? 'ok' : 'muted'}>
+                    {data.directImages ? 'Direct CDN' : 'Local proxy'}
+                  </StatusPill>
+                </span>
+                <small className="muted row-sub">
+                  Load posters, backdrops, and album covers straight from{' '}
+                  <code>{s?.r2?.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : data.aggregatorUrl.replace(/^https?:\/\//, '')}</code>{' '}
+                  instead of proxying image bytes through this MUSE server.
+                </small>
+              </div>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className={`pill ${data.directImages ? 'pill-white' : 'pill-glass'} pill-sm`}
+                  disabled={busy === 'directImages'}
+                  onClick={() => void toggleDirectImages(!data.directImages)}
+                >
+                  {busy === 'directImages' ? 'Saving…' : data.directImages ? 'Use local proxy' : 'Enable direct CDN'}
+                </button>
+              </div>
+            </li>
+          </ul>
         </div>
       )}
 
