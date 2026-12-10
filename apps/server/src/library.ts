@@ -597,7 +597,7 @@ async function computeAbsolute(db: pg.Pool, workId: string) {
 }
 
 /** TVDB's absolute and DVD orders, matched onto units by aired season/episode. */
-export async function syncTvdbOrderings(db: pg.Pool, tvdb: Tvdb, workId: string) {
+export async function syncTvdbOrderings(db: pg.Pool, tvdb: Pick<Tvdb, 'episodes'>, workId: string) {
   const { rows: [t] } = await db.query<{ value: string }>(`select value from external_id where work_id = $1 and provider = 'tvdb' and namespace = 'series' and status = 'current'`, [workId]);
   if (!t) return 0;
   const all = async (type: string) => {

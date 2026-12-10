@@ -9,7 +9,7 @@ import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
-import { authRoutes } from './auth.ts';
+import { authRoutes, can } from './auth.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
 import { allowedRatings, capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
@@ -151,7 +151,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   musicRoutes(app, { db, fetch: musicFetch });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });
   musicListRoutes(app, { db, fetch: musicFetch, agg });
-  musicPowerRoutes(app, { db, fetch: musicFetch });
+  musicPowerRoutes(app, { db, fetch: musicFetch, agg });
   systemRoutes(app, { db, fetch: fetchImpl });
   franchiseRoutes(app, { db, tmdb });
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
@@ -255,14 +255,77 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   });
 
 
+  // Anime ID crosswalk (AniDB ↔ TVDB ↔ TMDB ↔ MAL ↔ AniList ↔ Kitsu ↔ IMDb) from the shared aggregator.
+  app.get<{ Params: { provider: string; id: string } }>('/api/anime/map/:provider/:id', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: {
+          provider: { enum: ['anidb', 'tvdb', 'tmdb', 'mal', 'anilist', 'kitsu', 'imdb'] },
+          id: { type: 'string', pattern: '^(tt\\d+|\\d{1,10})$' },
+        },
+      },
+    },
+  }, async (req) => {
+    if (!agg) return { provider: req.params.provider, id: req.params.id, matches: [] };
+    const data = await agg.animeMap(req.params.provider, req.params.id).catch(() => undefined);
+    return { provider: req.params.provider, id: req.params.id, matches: data?.matches ?? [] };
+  });
+
+  // Admin: cloud metadata cache (aggregator) operational telemetry & on-demand refresh.
+  const aggAdminToken = async () => process.env.MUSE_AGGREGATOR_ADMIN_TOKEN || (await getSetting<string>(db, 'aggregator.adminToken')) || undefined;
+  app.get('/api/system/aggregator', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view aggregator stats' });
+    if (!agg) return { enabled: false, configured: false };
+    const tok = await aggAdminToken();
+    if (!tok) return { enabled: true, configured: false };
+    try {
+      const stats = await agg.adminStats(tok);
+      return { enabled: true, configured: true, stats };
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' } }>('/api/system/aggregator/refresh', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb'] } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh the aggregator' });
+    if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
+    const tok = await aggAdminToken();
+    if (!tok) return reply.code(400).send({ error: 'Set MUSE_AGGREGATOR_ADMIN_TOKEN to run aggregator admin actions' });
+    try {
+      return await agg.adminRefresh(tok, req.body?.target ?? 'all');
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
+    }
+  });
+
   // Posters, backdrops and photos: downloaded once (through the aggregator when there is one), then served from disk.
   const imageFetch = agg?.imageFetch ?? fetchImpl ?? fetch;
-  app.get<{ Querystring: { u: string } }>(
+  app.get<{ Querystring: { u: string; fallback?: string; w?: number } }>(
     '/api/img',
-    { schema: { querystring: { type: 'object', required: ['u'], properties: { u: { type: 'string', maxLength: 500 } } } } },
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          required: ['u'],
+          properties: {
+            u: { type: 'string', maxLength: 500 },
+            fallback: { type: 'string', maxLength: 500 },
+            w: { type: 'integer', minimum: 64, maximum: 1200 },
+          },
+        },
+      },
+    },
     async (req, reply) => {
       // Plex avatars come straight from plex.tv (the aggregator only fetches artwork).
-      const img = await cachedImage(images, req.query.u, req.query.u.startsWith('https://plex.tv/') ? fetchImpl ?? fetch : imageFetch);
+      const img = await cachedImage(
+        images,
+        req.query.u,
+        req.query.u.startsWith('https://plex.tv/') ? fetchImpl ?? fetch : imageFetch,
+        { fallbackUrl: req.query.fallback, width: req.query.w },
+      );
       if (img.status !== 200) return reply.code(img.status).header('cache-control', img.status === 404 ? 'public, max-age=86400' : 'no-store').send();
       return reply.type(img.type).header('cache-control', 'public, max-age=31536000, immutable').send(img.body);
     },

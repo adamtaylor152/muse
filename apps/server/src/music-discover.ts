@@ -193,6 +193,52 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
   const mb = musicBrainz(f);
   const lb = listenBrainz(f);
 
+  /** Batch-fills missing artist portraits from the aggregator's shared artist_art cache (one POST per shelf/page). */
+  async function fillArtistArt<T extends { kind: 'artist' | 'album' | 'track'; mbid: string; coverUrl?: string | null }>(cards: T[]): Promise<T[]> {
+    if (!agg) return cards;
+    const missing = [...new Set(cards.filter((c) => c.kind === 'artist' && !c.coverUrl && /^[0-9a-f-]{36}$/i.test(c.mbid)).map((c) => c.mbid.toLowerCase()))];
+    if (!missing.length) return cards;
+    const res = await agg.musicPost<{ art?: Record<string, string | null> }>('/v1/music/artist-art', { mbids: missing.slice(0, 50) }).catch(() => undefined);
+    if (!res?.art) return cards;
+    return cards.map((c) => {
+      if (c.kind !== 'artist' || c.coverUrl) return c;
+      const hit = res.art![c.mbid.toLowerCase()];
+      return hit ? { ...c, coverUrl: hit } : c;
+    });
+  }
+
+  /** Cross-install popular albums, artists, or tracks on Muse 360 this week (from the shared aggregator). */
+  app.get<{ Querystring: { kind?: 'album' | 'artist' | 'track'; days?: number; limit?: number } }>('/api/popular/music', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { enum: ['album', 'artist', 'track'] },
+          days: { type: 'integer', minimum: 1, maximum: 90 },
+          limit: { type: 'integer', minimum: 1, maximum: 50 },
+        },
+      },
+    },
+  }, async (req) => {
+    const kind = req.query.kind ?? 'album';
+    const days = req.query.days ?? 7;
+    const limit = req.query.limit ?? 20;
+    if (!agg) return { kind, days, items: [] as MusicCard[] };
+    type PopRow = { kind: 'album' | 'artist' | 'track'; mbid: string; installs: number; title?: string | null; artistName?: string | null; coverUrl?: string | null };
+    const data = await agg.json<{ items?: PopRow[] }>(`/v1/popular?kind=${kind}&days=${days}&limit=${limit}`).catch(() => ({ items: [] as PopRow[] }));
+    const raw = (data.items ?? []).filter((i) => i.mbid && i.title).map((i) => ({
+      kind: i.kind,
+      mbid: i.mbid,
+      title: i.title!,
+      artistName: i.artistName ?? null,
+      coverUrl: i.coverUrl ?? (i.kind === 'album' ? COVER(i.mbid) : null),
+      listenCount: i.installs,
+    }));
+    const annotated = await annotateMusicCards(db, raw);
+    return { kind, days, items: await fillArtistArt(annotated) };
+  });
+
   /** Music Discover hub: trending albums, trending artists, fresh/upcoming releases, and genres. */
   app.get('/api/music/discover', async () => {
     type AggDiscover = {
@@ -305,11 +351,12 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       }));
     }
 
-    const [trendingAlbums, trendingArtists, freshReleases] = await Promise.all([
+    const [trendingAlbums, trendingArtistsRaw, freshReleases] = await Promise.all([
       annotateMusicCards(db, albumCards),
       annotateMusicCards(db, artistCards),
       annotateMusicCards(db, freshList),
     ]);
+    const trendingArtists = await fillArtistArt(trendingArtistsRaw);
 
     const genres = [...new Set([...libGenres, ...POPULAR_MUSIC_GENRES])].slice(0, 20);
     return { trendingAlbums, trendingArtists, freshReleases, genres, libraryGenres: libGenres };
@@ -451,25 +498,41 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       status: 'available',
     }));
 
+    const allForYou = await fillArtistArt([...forYouMap.values()].slice(0, 20));
+    const enrichedGroups = await Promise.all(similarGroups.map(async (g) => ({ seed: g.seed, artists: await fillArtistArt(g.artists) })));
+
     return {
-      forYou: [...forYouMap.values()].slice(0, 20),
-      similarGroups,
+      forYou: allForYou,
+      similarGroups: enrichedGroups,
       rediscover,
       topGenres,
     };
   });
 
-  /** Browse top artists and albums for any music genre / tag via MusicBrainz. */
+  /** Browse popularity-ranked artists and albums for any music genre (prefers aggregator popularity-ranked chart). */
   app.get<{ Params: { genre: string } }>('/api/music/genre/:genre', {
     schema: { params: { type: 'object', properties: { genre: { type: 'string', minLength: 1, maxLength: 80 } } } },
   }, async (req) => {
     const genre = req.params.genre.trim();
     const key = genre.toLowerCase();
+    type AggGenre = {
+      genre: string;
+      artists?: { mbid: string; title: string; year?: number | null; coverUrl?: string | null }[];
+      albums?: { mbid: string; title: string; artistName?: string | null; artistMbid?: string | null; year?: number | null; primaryType?: string | null; coverUrl?: string | null; fallbackCoverUrl?: string | null }[];
+    };
+    const fromAgg = agg ? await agg.musicJson<AggGenre>(`/v1/music/genre/${encodeURIComponent(genre)}`).catch(() => undefined) : undefined;
+    if (fromAgg?.albums?.length || fromAgg?.artists?.length) {
+      const [artistsRaw, albums] = await Promise.all([
+        annotateMusicCards(db, (fromAgg.artists ?? []).map((a) => ({ kind: 'artist' as const, mbid: a.mbid, title: a.title, year: a.year ?? null, coverUrl: a.coverUrl ?? null }))),
+        annotateMusicCards(db, (fromAgg.albums ?? []).map((a) => ({ kind: 'album' as const, mbid: a.mbid, title: a.title, artistName: a.artistName ?? null, artistMbid: a.artistMbid ?? null, year: a.year ?? null, primaryType: a.primaryType ?? 'Album', coverUrl: a.coverUrl ?? COVER(a.mbid), fallbackCoverUrl: a.fallbackCoverUrl ?? null }))),
+      ]);
+      return { genre, artists: await fillArtistArt(artistsRaw), albums };
+    }
     const [rawArtists, rawAlbums] = await Promise.all([
       cachedJson(db, `/genre/artists/${key}`, {}, () => mb.searchArtistsByTag(genre, { limit: 18 }), 'musicbrainz').catch(() => [] as MbArtist[]),
       cachedJson(db, `/genre/albums/${key}`, {}, () => mb.searchAlbumsByTag(genre, { limit: 24 }), 'musicbrainz').catch(() => [] as MbAlbum[]),
     ]);
-    const [artists, albums] = await Promise.all([
+    const [artistsRaw, albums] = await Promise.all([
       annotateMusicCards(db, rawArtists.map((a) => ({
         kind: 'artist' as const,
         mbid: a.mbid,
@@ -488,33 +551,136 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         coverUrl: COVER(a.mbid),
       }))),
     ]);
-    return { genre, artists, albums };
+    return { genre, artists: await fillArtistArt(artistsRaw), albums };
   });
 
-  /** Full artist page by MusicBrainz ID — works for both unowned discovery artists and library artists. */
+  /** Browse popularity-ranked iconic studio albums by decade (1960s–2020s). */
+  app.get<{ Params: { decade: string } }>('/api/music/decades/:decade', {
+    schema: { params: { type: 'object', properties: { decade: { type: 'string', pattern: '^\\d{4}s?$' } } } },
+  }, async (req, reply) => {
+    const m = /^(\d{4})s?$/i.exec(req.params.decade);
+    const startYear = m ? Math.floor(Number(m[1]) / 10) * 10 : NaN;
+    if (!Number.isFinite(startYear) || startYear < 1950 || startYear > 2030) return reply.code(400).send({ error: 'Unsupported decade' });
+    const decade = `${startYear}s`;
+    type AggDecade = { decade: string; startYear: number; endYear: number; albums: { mbid: string; title: string; artistName?: string | null; artistMbid?: string | null; year?: number | null; primaryType?: string | null; coverUrl?: string | null; fallbackCoverUrl?: string | null }[] };
+    const fromAgg = agg ? await agg.musicJson<AggDecade>(`/v1/music/decades/${decade}`).catch(() => undefined) : undefined;
+    if (fromAgg?.albums?.length) {
+      const albums = await annotateMusicCards(db, fromAgg.albums.map((a) => ({
+        kind: 'album' as const,
+        mbid: a.mbid,
+        title: a.title,
+        artistName: a.artistName ?? null,
+        artistMbid: a.artistMbid ?? null,
+        year: a.year ?? null,
+        primaryType: a.primaryType ?? 'Album',
+        coverUrl: a.coverUrl ?? COVER(a.mbid),
+        fallbackCoverUrl: a.fallbackCoverUrl ?? null,
+      })));
+      return { decade, startYear, endYear: startYear + 9, albums };
+    }
+    return { decade, startYear, endYear: startYear + 9, albums: [] as MusicCard[] };
+  });
+
+  /** Full artist page by MusicBrainz ID — prefers 1-call assembled aggregator record, falls back to direct providers. */
   app.get<{ Params: { mbid: string } }>('/api/music/artist/:mbid', {
     schema: { params: { type: 'object', properties: { mbid: { type: 'string', pattern: MBID_RE } } } },
   }, async (req, reply) => {
     const mbid = req.params.mbid.toLowerCase();
-    let artist: MbArtist;
-    try {
-      artist = await cachedJson(db, `/artist/${mbid}`, {}, () => mb.artist(mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
-    } catch (err) {
-      if (isNotFound(err)) return reply.code(404).send({ error: 'Artist not found on MusicBrainz' });
-      throw err;
+    type AggArtist = {
+      mbid: string; name: string; sortName?: string; type?: string | null; country?: string | null; area?: string | null;
+      disambiguation?: string; begin?: string | null; end?: string | null; genres?: string[]; rating?: number | null;
+      ratingVotes?: number; overview?: string | null; image?: string | null; backdrop?: string | null;
+      relations?: { type: string; url: string }[];
+      releaseGroups?: { mbid: string; title: string; primaryType?: string | null; secondaryTypes?: string[]; firstReleaseDate?: string | null }[];
+      topTracks?: { mbid: string; title: string; artistName?: string | null; artistMbid?: string | null; albumTitle?: string | null; albumMbid?: string | null; lengthMs?: number | null; listenCount?: number; coverUrl?: string | null; fallbackCoverUrl?: string | null }[];
+      similar?: { mbid: string; title: string; coverUrl?: string | null }[];
+    };
+
+    let aggArtist: AggArtist | undefined;
+    if (agg) {
+      try {
+        aggArtist = await agg.musicJson<AggArtist>(`/v1/music/artist/${mbid}`);
+      } catch (err) {
+        if ((err as { statusCode?: number }).statusCode === 404) return reply.code(404).send({ error: 'Artist not found on MusicBrainz' });
+      }
     }
-    const [rgs, wiki, rawSimilar, topRgs, rawTopTracks, localArtist] = await Promise.all([
-      cachedJson(db, `/artist/${artist.mbid}/release-groups`, { maxPages: '4' }, () => mb.releaseGroups(artist.mbid, { maxPages: 4 }), 'musicbrainz').catch(() => [] as MbAlbum[]),
-      fetchWikiInfo(db, artist.relations, f),
-      cachedJson(db, `/similar/${artist.mbid}`, {}, () => lb.similarArtists(artist.mbid, 16), 'listenbrainz').catch(() => []),
-      cachedJson(db, `/artist/${artist.mbid}/top-rgs`, {}, () => lb.artistTopReleaseGroups(artist.mbid), 'listenbrainz').catch(() => []),
-      cachedJson(db, `/artist/${artist.mbid}/top-recordings`, {}, () => lb.artistTopRecordings(artist.mbid, 10), 'listenbrainz').catch(() => []),
-      db.query<{ id: string; metadata: Record<string, unknown> }>(
-        `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
-         where e.provider = 'musicbrainz' and e.namespace = 'artist' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
-        [artist.mbid],
-      ).then((r) => r.rows[0] ?? null),
-    ]);
+
+    let artist: MbArtist;
+    let rgs: MbAlbum[];
+    let wiki: { summary: string | null; image: string | null; url: string | null };
+    let rawSimilar: { artistMbid: string; name: string; coverUrl?: string | null }[];
+    let topRgs: { releaseGroupMbid: string }[];
+    let rawTopTracks: { recordingMbid: string; title: string; artistName?: string | null; releaseName?: string | null; releaseGroupMbid?: string | null; lengthMs?: number | null; listenCount?: number; caaReleaseMbid?: string | null; caaId?: number | null; coverUrl?: string | null; fallbackCoverUrl?: string | null }[];
+    let localArtist: { id: string; metadata: Record<string, unknown> } | null;
+
+    const findLocalArtist = (id: string) => db.query<{ id: string; metadata: Record<string, unknown> }>(
+      `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
+       where e.provider = 'musicbrainz' and e.namespace = 'artist' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
+      [id],
+    ).then((r) => r.rows[0] ?? null);
+
+    if (aggArtist?.mbid) {
+      artist = {
+        mbid: aggArtist.mbid,
+        name: aggArtist.name,
+        sortName: aggArtist.sortName ?? aggArtist.name,
+        type: aggArtist.type ?? null,
+        country: aggArtist.country ?? null,
+        area: aggArtist.area ?? null,
+        disambiguation: aggArtist.disambiguation ?? '',
+        begin: aggArtist.begin ?? null,
+        end: aggArtist.end ?? null,
+        genres: aggArtist.genres ?? [],
+        rating: aggArtist.rating != null ? { value: aggArtist.rating / 2, votesCount: aggArtist.ratingVotes ?? 0 } : undefined,
+        relations: aggArtist.relations ?? [],
+      };
+      rgs = (aggArtist.releaseGroups ?? []).map((g) => ({
+        mbid: g.mbid,
+        title: g.title,
+        primaryType: g.primaryType ?? null,
+        secondaryTypes: g.secondaryTypes ?? [],
+        firstReleaseDate: g.firstReleaseDate ?? null,
+        disambiguation: '',
+        artistCredit: aggArtist!.name,
+        artistMbid: aggArtist!.mbid,
+      }));
+      wiki = { summary: aggArtist.overview ?? null, image: aggArtist.image ?? null, url: null };
+      rawSimilar = (aggArtist.similar ?? []).map((s) => ({ artistMbid: s.mbid, name: s.title, coverUrl: s.coverUrl ?? null }));
+      topRgs = [];
+      rawTopTracks = (aggArtist.topTracks ?? []).map((t) => ({
+        recordingMbid: t.mbid,
+        title: t.title,
+        artistName: t.artistName ?? aggArtist!.name,
+        releaseName: t.albumTitle ?? null,
+        releaseGroupMbid: t.albumMbid ?? null,
+        lengthMs: t.lengthMs ?? null,
+        listenCount: t.listenCount,
+        coverUrl: t.coverUrl ?? null,
+        fallbackCoverUrl: t.fallbackCoverUrl ?? null,
+      }));
+      localArtist = await findLocalArtist(artist.mbid);
+    } else {
+      try {
+        artist = await cachedJson(db, `/artist/${mbid}`, {}, () => mb.artist(mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
+      } catch (err) {
+        if (isNotFound(err)) return reply.code(404).send({ error: 'Artist not found on MusicBrainz' });
+        throw err;
+      }
+      const [mbRgs, wikiInfo, lbSimilar, lbTopRgs, lbTopTracks, loc] = await Promise.all([
+        cachedJson(db, `/artist/${artist.mbid}/release-groups`, { maxPages: '4' }, () => mb.releaseGroups(artist.mbid, { maxPages: 4 }), 'musicbrainz').catch(() => [] as MbAlbum[]),
+        fetchWikiInfo(db, artist.relations, f),
+        cachedJson(db, `/similar/${artist.mbid}`, {}, () => lb.similarArtists(artist.mbid, 16), 'listenbrainz').catch(() => []),
+        cachedJson(db, `/artist/${artist.mbid}/top-rgs`, {}, () => lb.artistTopReleaseGroups(artist.mbid), 'listenbrainz').catch(() => []),
+        cachedJson(db, `/artist/${artist.mbid}/top-recordings`, {}, () => lb.artistTopRecordings(artist.mbid, 10), 'listenbrainz').catch(() => []),
+        findLocalArtist(artist.mbid),
+      ]);
+      rgs = mbRgs;
+      wiki = wikiInfo;
+      rawSimilar = lbSimilar;
+      topRgs = lbTopRgs;
+      rawTopTracks = lbTopTracks;
+      localArtist = loc;
+    }
 
     const libEntry = localArtist ? await entryById(db, localArtist.id) : null;
     const play = localArtist ? await playLinksForWork(db, localArtist.id) : [];
@@ -560,12 +726,12 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     const cats = categorizeDiscography(rgs);
     const flagshipMbid = topRgs[0]?.releaseGroupMbid ?? cats.albums[0]?.mbid ?? cats.eps[0]?.mbid ?? rgs[0]?.mbid ?? null;
     const image = wiki.image ?? (localArtist?.metadata?.poster_path as string | undefined) ?? (flagshipMbid ? COVER(flagshipMbid) : null);
-    const [similar, topTracks] = await Promise.all([
+    const [similarRaw, topTracks] = await Promise.all([
       annotateMusicCards(db, rawSimilar.map((s) => ({
         kind: 'artist' as const,
         mbid: s.artistMbid,
         title: s.name,
-        coverUrl: null as string | null,
+        coverUrl: s.coverUrl ?? null,
       }))),
       annotateMusicCards(db, rawTopTracks.map((t) => ({
         kind: 'track' as const,
@@ -577,13 +743,15 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         albumMbid: t.releaseGroupMbid ?? null,
         lengthMs: t.lengthMs ?? null,
         listenCount: t.listenCount,
-        coverUrl: t.caaReleaseMbid && t.caaId
+        coverUrl: t.coverUrl ?? (t.caaReleaseMbid && t.caaId
           ? CAA_RELEASE_COVER(t.caaReleaseMbid, t.caaId)
           : t.releaseGroupMbid
             ? COVER(t.releaseGroupMbid)
-            : null,
+            : null),
+        fallbackCoverUrl: t.fallbackCoverUrl ?? (t.releaseGroupMbid ? COVER(t.releaseGroupMbid) : null),
       }))),
     ]);
+    const similar = await fillArtistArt(similarRaw);
 
     return {
       mbid: artist.mbid,
@@ -600,7 +768,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       ratingVotes: artist.rating?.votesCount ?? 0,
       overview: wiki.summary ?? (localArtist?.metadata?.overview as string | undefined) ?? null,
       image,
-      backdrop: flagshipMbid ? COVER(flagshipMbid) : image,
+      backdrop: aggArtist?.backdrop ?? (flagshipMbid ? COVER(flagshipMbid) : image),
       links: extractMusicLinks(artist.relations, 'artist', artist.mbid),
       library: libEntry ? {
         workId: libEntry.id,
@@ -623,33 +791,80 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     };
   });
 
-  /** Full album (release group) page by MusicBrainz ID — works for both unowned and library albums. */
+  /** Full album (release group) page by MusicBrainz ID — prefers 1-call assembled aggregator record. */
   app.get<{ Params: { mbid: string } }>('/api/music/album/:mbid', {
     schema: { params: { type: 'object', properties: { mbid: { type: 'string', pattern: MBID_RE } } } },
   }, async (req, reply) => {
     const mbid = req.params.mbid.toLowerCase();
-    let rg: MbAlbum;
-    try {
-      rg = await cachedJson(db, `/release-group/${mbid}`, {}, () => mb.releaseGroup(mbid, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
-    } catch (err) {
-      if (isNotFound(err)) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
-      throw err;
+    type AggAlbum = {
+      mbid: string; title: string; artistName?: string | null; artistMbid?: string | null;
+      primaryType?: string | null; secondaryTypes?: string[]; firstReleaseDate?: string | null;
+      disambiguation?: string; genres?: string[]; rating?: number | null; ratingVotes?: number;
+      overview?: string | null; coverUrl?: string | null; relations?: { type: string; url: string }[];
+      edition?: { mbid: string; title?: string; date?: string | null; country?: string | null; format?: string | null } | null;
+      tracks?: { disc: number; number: string; position: number; title: string; lengthMs: number | null; recordingMbid: string | null }[];
+      similar?: { mbid: string; title: string; coverUrl?: string | null }[];
+    };
+    let aggAlbum: AggAlbum | undefined;
+    if (agg) {
+      try {
+        aggAlbum = await agg.musicJson<AggAlbum>(`/v1/music/album/${mbid}`);
+      } catch (err) {
+        if ((err as { statusCode?: number }).statusCode === 404) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+      }
     }
 
-    const [wiki, localAlbum, artistRgs, rawSimilar] = await Promise.all([
-      fetchWikiInfo(db, rg.relations, f),
-      db.query<{ id: string; metadata: Record<string, unknown> }>(
-        `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
-         where e.provider = 'musicbrainz' and e.namespace = 'release_group' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
-        [rg.mbid],
-      ).then((r) => r.rows[0] ?? null),
-      rg.artistMbid
-        ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
-        : Promise.resolve([] as MbAlbum[]),
-      rg.artistMbid
-        ? cachedJson(db, `/similar/${rg.artistMbid}`, {}, () => lb.similarArtists(rg.artistMbid!, 12), 'listenbrainz').catch(() => [])
-        : Promise.resolve([]),
-    ]);
+    let rg: MbAlbum;
+    let wiki: { summary: string | null; image: string | null; url: string | null };
+    let localAlbum: { id: string; metadata: Record<string, unknown> } | null;
+    let artistRgs: MbAlbum[];
+    let rawSimilar: { artistMbid: string; name: string; coverUrl?: string | null }[];
+    const findLocalAlbum = (id: string) => db.query<{ id: string; metadata: Record<string, unknown> }>(
+      `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
+       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
+      [id],
+    ).then((r) => r.rows[0] ?? null);
+
+    if (aggAlbum?.mbid) {
+      rg = {
+        mbid: aggAlbum.mbid,
+        title: aggAlbum.title,
+        artistCredit: aggAlbum.artistName ?? null,
+        artistMbid: aggAlbum.artistMbid ?? null,
+        primaryType: aggAlbum.primaryType ?? null,
+        secondaryTypes: aggAlbum.secondaryTypes ?? [],
+        firstReleaseDate: aggAlbum.firstReleaseDate ?? null,
+        disambiguation: aggAlbum.disambiguation ?? '',
+        genres: aggAlbum.genres ?? [],
+        rating: aggAlbum.rating != null ? { value: aggAlbum.rating / 2, votesCount: aggAlbum.ratingVotes ?? 0 } : undefined,
+        relations: aggAlbum.relations ?? [],
+      };
+      wiki = { summary: aggAlbum.overview ?? null, image: null, url: null };
+      rawSimilar = (aggAlbum.similar ?? []).map((s) => ({ artistMbid: s.mbid, name: s.title, coverUrl: s.coverUrl ?? null }));
+      [localAlbum, artistRgs] = await Promise.all([
+        findLocalAlbum(rg.mbid),
+        rg.artistMbid
+          ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
+          : Promise.resolve([] as MbAlbum[]),
+      ]);
+    } else {
+      try {
+        rg = await cachedJson(db, `/release-group/${mbid}`, {}, () => mb.releaseGroup(mbid, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
+      } catch (err) {
+        if (isNotFound(err)) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+        throw err;
+      }
+      [wiki, localAlbum, artistRgs, rawSimilar] = await Promise.all([
+        fetchWikiInfo(db, rg.relations, f),
+        findLocalAlbum(rg.mbid),
+        rg.artistMbid
+          ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
+          : Promise.resolve([] as MbAlbum[]),
+        rg.artistMbid
+          ? cachedJson(db, `/similar/${rg.artistMbid}`, {}, () => lb.similarArtists(rg.artistMbid!, 12), 'listenbrainz').catch(() => [])
+          : Promise.resolve([]),
+      ]);
+    }
 
     const libEntry = localAlbum ? await entryById(db, localAlbum.id) : null;
     const play = localAlbum ? await playLinksForWork(db, localAlbum.id) : [];
@@ -682,6 +897,30 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       if (ed?.mbid) edition = { mbid: ed.mbid, title: ed.title ?? rg.title, date: ed.date ?? null, country: ed.country ?? null, pinned: ed.pinned };
     }
 
+    const mapAggTracks = () => (aggAlbum?.tracks ?? []).map((t) => ({
+      disc: t.disc,
+      track: t.position,
+      title: t.title,
+      lengthMs: t.lengthMs,
+      monitored: true,
+      hasFile: false,
+      recordingMbid: t.recordingMbid,
+    }));
+
+    // Prefer aggregator preview tracks directly when the assembled response identifies their edition (or library edition is already known).
+    if (!tracks.length && aggAlbum?.tracks?.length && (edition || aggAlbum.edition?.mbid)) {
+      if (!edition && aggAlbum.edition?.mbid) {
+        edition = {
+          mbid: aggAlbum.edition.mbid,
+          title: aggAlbum.edition.title ?? rg.title,
+          date: aggAlbum.edition.date ?? null,
+          country: aggAlbum.edition.country ?? null,
+          format: aggAlbum.edition.format ?? null,
+        };
+      }
+      tracks = mapAggTracks();
+    }
+
     if (!tracks.length) {
       const releases = await cachedJson(db, `/release-group/${rg.mbid}/releases`, {}, () => mb.releases(rg.mbid, { maxPages: 1 }), 'musicbrainz').catch(() => []);
       const official = releases.filter((e) => e.status === 'Official' || !e.status);
@@ -706,6 +945,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
             recordingMbid: t.recordingMbid,
           })),
         );
+      } else if (aggAlbum?.tracks?.length) {
+        tracks = mapAggTracks();
       }
     }
 
@@ -713,7 +954,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       .filter((a) => a.mbid.toLowerCase() !== rg.mbid.toLowerCase() && !a.secondaryTypes.some((t) => SECONDARY_SKIP.has(t)))
       .sort((a, b) => (b.firstReleaseDate ?? '').localeCompare(a.firstReleaseDate ?? ''))
       .slice(0, 14);
-    const [moreByArtist, similarArtists] = await Promise.all([
+    const [moreByArtist, similarArtistsRaw] = await Promise.all([
       annotateMusicCards(db, otherRgs.map((a) => ({
         kind: 'album' as const,
         mbid: a.mbid,
@@ -728,9 +969,10 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         kind: 'artist' as const,
         mbid: s.artistMbid,
         title: s.name,
-        coverUrl: null as string | null,
+        coverUrl: s.coverUrl ?? null,
       }))),
     ]);
+    const similarArtists = await fillArtistArt(similarArtistsRaw);
 
     // Annotate each track with standalone single ownership if the user added that individual song.
     const recMbids = [...new Set(tracks.map((t) => t.recordingMbid?.toLowerCase()).filter((v): v is string => Boolean(v)))];
@@ -767,7 +1009,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       genres: cleanGenres(rg.genres),
       rating: rg.rating?.value != null ? Number((rg.rating.value * 2).toFixed(1)) : null,
       ratingVotes: rg.rating?.votesCount ?? 0,
-      coverUrl: COVER(rg.mbid),
+      coverUrl: aggAlbum?.coverUrl ?? COVER(rg.mbid),
       overview: wiki.summary,
       links: extractMusicLinks(rg.relations, 'release-group', rg.mbid),
       edition,
@@ -788,27 +1030,75 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     };
   });
 
-  /** Rich Song (MusicBrainz recording) detail page: primary album, releases, duration, library files, and more by artist. */
+  /** Rich Song (MusicBrainz recording) detail page: prefers 1-call assembled aggregator record. */
   app.get<{ Params: { mbid: string } }>('/api/music/track/:mbid', {
     schema: { params: { type: 'object', properties: { mbid: { type: 'string', pattern: MBID_RE } } } },
   }, async (req, reply) => {
     const mbid = req.params.mbid.toLowerCase();
+    type AggTrack = {
+      mbid: string; title: string; artistName?: string | null; artistMbid?: string | null;
+      albumTitle?: string | null; albumMbid?: string | null; lengthMs?: number | null;
+      firstReleaseDate?: string | null; disambiguation?: string; coverUrl?: string | null;
+      genres?: string[]; rating?: number | null; ratingVotes?: number;
+      credits?: { role: string; artistMbid: string; artistName: string }[];
+      releases?: { mbid: string; title: string; date: string | null; status: string | null; releaseGroupMbid: string | null; primaryType: string | null; secondaryTypes: string[] }[];
+      lyrics?: { synced: string | null; plain: string | null; instrumental: boolean } | null;
+      previewUrl?: string | null;
+    };
+    let aggTrack: AggTrack | undefined;
+    if (agg) {
+      try {
+        aggTrack = await agg.musicJson<AggTrack>(`/v1/music/track/${mbid}`);
+      } catch (err) {
+        if ((err as { statusCode?: number }).statusCode === 404) return reply.code(404).send({ error: 'Song not found on MusicBrainz' });
+      }
+    }
+
     let rec;
-    try {
-      rec = await cachedJson(
-        db,
-        `/recording/${mbid}`,
-        {},
-        () => mb.recording(mbid, { inc: ['artist-credits', 'releases', 'release-groups', 'genres', 'tags', 'ratings', 'url-rels', 'artist-rels'] }),
-        'musicbrainz',
-      );
-    } catch (err) {
-      if (isNotFound(err)) return reply.code(404).send({ error: 'Song not found on MusicBrainz' });
-      throw err;
+    if (aggTrack?.mbid) {
+      let releases = aggTrack.releases ?? [];
+      if (!releases.length) {
+        const mbRec = await cachedJson(
+          db,
+          `/recording/${mbid}`,
+          {},
+          () => mb.recording(mbid, { inc: ['artist-credits', 'releases', 'release-groups', 'genres', 'tags', 'ratings', 'url-rels', 'artist-rels'] }),
+          'musicbrainz',
+        ).catch(() => null);
+        if (mbRec?.releases?.length) releases = mbRec.releases;
+      }
+      rec = {
+        mbid: aggTrack.mbid,
+        title: aggTrack.title,
+        lengthMs: aggTrack.lengthMs ?? null,
+        artistCredit: aggTrack.artistName ?? null,
+        artistMbid: aggTrack.artistMbid ?? null,
+        disambiguation: aggTrack.disambiguation ?? '',
+        firstReleaseDate: aggTrack.firstReleaseDate ?? null,
+        genres: aggTrack.genres ?? [],
+        rating: aggTrack.rating != null ? { value: aggTrack.rating / 2, votesCount: aggTrack.ratingVotes ?? 0 } : undefined,
+        relations: [],
+        credits: (aggTrack.credits ?? []).map((c) => ({ role: c.role, artistName: c.artistName, artistMbid: c.artistMbid })),
+        releases,
+      };
+    } else {
+      try {
+        rec = await cachedJson(
+          db,
+          `/recording/${mbid}`,
+          {},
+          () => mb.recording(mbid, { inc: ['artist-credits', 'releases', 'release-groups', 'genres', 'tags', 'ratings', 'url-rels', 'artist-rels'] }),
+          'musicbrainz',
+        );
+      } catch (err) {
+        if (isNotFound(err)) return reply.code(404).send({ error: 'Song not found on MusicBrainz' });
+        throw err;
+      }
     }
 
     const primary = pickPrimaryRelease(rec.releases);
-    const albumMbid = primary?.releaseGroupMbid ?? null;
+    const albumMbid = primary?.releaseGroupMbid ?? aggTrack?.albumMbid ?? null;
+    const primaryAlbumTitle = primary?.title ?? aggTrack?.albumTitle ?? null;
     const releaseDate = rec.firstReleaseDate ?? primary?.date ?? null;
 
     const [localTrack, albumTrackRow, artistRgs] = await Promise.all([
@@ -873,7 +1163,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       title: rec.title,
       artistName: rec.artistCredit ?? (localTrack?.metadata?.artistName as string | undefined) ?? 'Unknown artist',
       artistMbid: rec.artistMbid ?? (localTrack?.metadata?.artistMbid as string | undefined) ?? null,
-      albumTitle: primary?.title ?? (localTrack?.metadata?.albumTitle as string | undefined) ?? albumTrackRow?.album_title ?? null,
+      albumTitle: primaryAlbumTitle ?? (localTrack?.metadata?.albumTitle as string | undefined) ?? albumTrackRow?.album_title ?? null,
       albumMbid: albumMbid ?? (localTrack?.metadata?.albumMbid as string | undefined) ?? null,
       year: releaseDate ? Number(releaseDate.slice(0, 4)) || null : null,
       releaseDate,

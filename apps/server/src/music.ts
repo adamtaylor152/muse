@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { cachedJson } from '@muse/cache';
+import { cachedJson, type Aggregator } from '@muse/cache';
 import { AcoustId, ListenBrainz, MusicBrainz, type AcoustIdMatch, type Fetch, type MbRecordingRelease, type MbRelation } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -499,14 +499,19 @@ export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: str
 /** Audio fingerprint lookup for one file: chromaprint's fpcalc, then AcoustID. */
 export type Fingerprinter = (path: string) => Promise<AcoustIdMatch[]>;
 
-/** Needs ACOUSTID_KEY and fpcalc (on PATH or at FPCALC). Without either, music matching uses track numbers only. */
-export function envFingerprinter(f?: Fetch): Fingerprinter | null {
+/** Needs fpcalc (on PATH or at FPCALC) plus either the MUSE aggregator or ACOUSTID_KEY. Without either, matching uses track numbers only. */
+export function envFingerprinter(f?: Fetch, agg?: Aggregator): Fingerprinter | null {
   const key = process.env.ACOUSTID_KEY;
-  if (!key) return null;
-  const acoustid = new AcoustId({ clientKey: key, fetch: f });
+  if (!key && !agg) return null;
+  const acoustid = key ? new AcoustId({ clientKey: key, fetch: f }) : null;
   return async (path) => {
     const { stdout } = await promisify(execFile)(process.env.FPCALC || 'fpcalc', ['-json', path], { timeout: 60_000 });
     const { fingerprint, duration } = JSON.parse(stdout) as { fingerprint: string; duration: number };
+    if (agg) {
+      const fromAgg = await agg.musicPost<{ matches?: AcoustIdMatch[] }>('/v1/music/acoustid', { fingerprint, duration }).catch(() => undefined);
+      if (Array.isArray(fromAgg?.matches)) return fromAgg.matches;
+    }
+    if (!acoustid) throw new Error('Audio fingerprint lookup unavailable (aggregator unreachable and ACOUSTID_KEY not set)');
     const wait = last + 350 - Date.now(); // ponytail: per-process throttle for AcoustID's 3 req/s limit
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     last = Date.now();
