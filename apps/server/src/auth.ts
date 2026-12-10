@@ -107,8 +107,16 @@ export const plexRatingCap = (p: Partial<PlexHomeUser>) => ({ little_kid: 'G', o
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
-  // Calendar apps can't send headers, so the read-only ICS feed also takes the key in the URL.
-  const apiKey = req.headers['x-api-key'] ?? (req.method === 'GET' && req.url.startsWith('/api/calendar.ics?') ? new URLSearchParams(req.url.split('?')[1]).get('key') ?? undefined : undefined);
+  // Calendar apps can't send headers (GET ?key=), and *arr compat clients (nzb360, LunaSea, Homepage) may send ?apikey=.
+  let apiKey: string | string[] | undefined = req.headers['x-api-key'];
+  if (!apiKey && req.url.includes('?')) {
+    const qs = new URLSearchParams(req.url.split('?')[1]);
+    if (req.method === 'GET' && req.url.startsWith('/api/calendar.ics?')) {
+      apiKey = qs.get('key') ?? undefined;
+    } else if (req.url.startsWith('/api/compat/')) {
+      apiKey = qs.get('apikey') ?? qs.get('apiKey') ?? undefined;
+    }
+  }
   if (typeof apiKey === 'string' && apiKey) return (await db.query<User>(`select ${USER_COLS} from app_user where api_key = $1`, [hashToken(apiKey)])).rows[0];
   const cookie = sessionCookie(req);
   if (!cookie) return undefined;
