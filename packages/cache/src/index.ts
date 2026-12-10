@@ -345,10 +345,11 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
   const ask = async (
     url: string,
     body?: object,
-    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
+    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; tripBreaker?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
   ): Promise<Response | undefined> => {
     askOpts.signal?.throwIfAborted();
-    if (Date.now() < downUntil) return undefined;
+    const tripBreaker = askOpts.tripBreaker !== false;
+    if (tripBreaker && Date.now() < downUntil) return undefined;
     try {
       const t = await currentToken();
       askOpts.signal?.throwIfAborted();
@@ -364,7 +365,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           return undefined;
         }
         if (res.status === 429 || res.status === 403) {
-          downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
+          if (tripBreaker) downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
           return undefined;
         }
         if (res.status < 500 || (askOpts.allow501 && res.status === 501)) return res;
@@ -374,10 +375,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       // A single slow image redirect timing out must not knock out the aggregator for all JSON/TMDB requests.
       if (askOpts.tripOnTimeout === false && (err as { name?: string })?.name === 'TimeoutError') return undefined;
     }
-    downUntil = Date.now() + 60_000;
+    if (tripBreaker) downUntil = Date.now() + 60_000;
     return undefined;
   };
   return {
+    /** Base URL of the aggregator (no trailing slash). */
+    url: root,
     /** A GET, or with `body` a POST of it as JSON. Throws (with a statusCode) when the aggregator is away or answers an error. */
     async json<T>(path: string, body?: object): Promise<T> {
       const res = await ask(`${root}${path}`, body);
@@ -596,6 +599,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as T;
     },
+    /** Reads public non-secret upstream quota telemetry from GET /v1/quotas without tripping the metadata breaker. */
+    async quotas<T = { day: string; buckets: Record<string, unknown>[] }>(): Promise<T | undefined> {
+      const res = await ask(`${root}/v1/quotas`, undefined, { allow501: true, tripBreaker: false });
+      if (!res || !res.ok) return undefined;
+      return (await res.json()) as T;
+    },
     /** Reads protected operational telemetry from GET /v1/admin/stats using the operator's ADMIN_TOKEN. */
     async adminStats<T = Record<string, unknown>>(adminToken: string): Promise<T> {
       const res = await f(`${root}/v1/admin/stats`, { headers: { authorization: `Bearer ${adminToken}` }, signal: timeout() });
@@ -603,7 +612,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       return (await res.json()) as T;
     },
     /** Triggers an on-demand aggregator refresh via POST /v1/admin/refresh using the operator's ADMIN_TOKEN. */
-    async adminRefresh<T = Record<string, unknown>>(adminToken: string, target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' = 'all'): Promise<T> {
+    async adminRefresh<T = Record<string, unknown>>(adminToken: string, target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' = 'all'): Promise<T> {
       const res = await f(`${root}/v1/admin/refresh`, {
         method: 'POST',
         headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
@@ -705,6 +714,7 @@ export const PROVIDER_RATES: Record<string, number> = {
   'api.tvmaze.com': 2,
   'query.wikidata.org': 1,
   'api.trakt.tv': 3,
+  'auth.trakt.tv': 3,
   'api.opensubtitles.com': 4,
   'api.subdl.com': 4,
   'www.podnapisi.net': 2,
