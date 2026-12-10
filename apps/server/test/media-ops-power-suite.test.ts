@@ -54,7 +54,7 @@ function makeZip(entries: { name: string; data: Buffer; corruptCrc?: boolean; sy
     cd.writeUInt32LE(comp.length, 20);
     cd.writeUInt32LE(e.data.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
-    if (e.symlink) cd.writeUInt32LE((0o120777 << 16) >>> 0, 38);
+    cd.writeUInt32LE(((e.symlink ? 0o120777 : 0o100644) << 16) >>> 0, 38);
     cd.writeUInt32LE(offset, 42);
     nameBuf.copy(cd, 46);
     cds.push(cd);
