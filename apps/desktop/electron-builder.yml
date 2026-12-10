@@ -1,5 +1,6 @@
 appId: tv.muse360.desktop
 productName: Muse 360
+executableName: muse-360
 copyright: Copyright © 2026 Muse 360
 directories:
   buildResources: build
@@ -45,14 +46,8 @@ mac:
   extendInfo:
     NSLocalNetworkUsageDescription: Muse 360 accesses your local network to connect with Plex, Jellyfin, Emby, download clients, and serve the Mobile PWA to devices on your Wi-Fi.
   target:
-    - target: dmg
-      arch:
-        - arm64
-        - x64
-    - target: zip
-      arch:
-        - arm64
-        - x64
+    - dmg
+    - zip
   artifactName: Muse360-${version}-mac-${arch}.${ext}
 
 afterSign: build/notarize.mjs
@@ -70,12 +65,8 @@ dmg:
 win:
   icon: build/icon.png
   target:
-    - target: nsis
-      arch:
-        - x64
-    - target: zip
-      arch:
-        - x64
+    - nsis
+    - zip
   artifactName: Muse360-${version}-win-${arch}.${ext}
   requestedExecutionLevel: asInvoker
 
@@ -99,16 +90,7 @@ linux:
       Comment: Movies, TV, and Music. One living-room home.
       StartupWMClass: muse-360
   target:
-    - target: AppImage
-      arch:
-        - x64
-        - arm64
-    - target: deb
-      arch:
-        - x64
-        - arm64
-    - target: rpm
-      arch:
-        - x64
-        - arm64
+    - AppImage
+    - deb
+    - rpm
   artifactName: Muse360-${version}-linux-${arch}.${ext}
