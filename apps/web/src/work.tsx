@@ -922,37 +922,96 @@ function RenamePreview({ workId, onClose }: { workId: string; onClose: () => voi
 }
 
 // ---------- Music ----------
-type Edition = { mbid: string; title: string; date: string | null; country: string | null; status: string | null; disambiguation: string; formats: string[]; tracks: number; current: boolean };
+type Edition = {
+  mbid: string;
+  title: string;
+  date: string | null;
+  country: string | null;
+  status: string | null;
+  disambiguation: string;
+  formats: string[];
+  tracks: number;
+  current: boolean;
+  coverUrl?: string;
+  fallbackCoverUrl?: string;
+  currentCover?: boolean;
+};
 
-/** Pick which pressing of an album MUSE follows: its track list decides what counts as complete. */
+/** Pick which pressing and/or Cover Art Archive sleeve an album uses: the edition controls its track list; the cover updates both MUSE and local cover.jpg. */
 export function EditionPicker({ workId, onClose }: { workId: string; onClose: () => void }) {
-  const { data } = useApi<Edition[]>(`/music/albums/${workId}/editions`);
-  const choose = async (mbid: string | null, label: string) => {
+  const { data, reload } = useApi<Edition[]>(`/music/albums/${workId}/editions`);
+  const [busy, setBusy] = useState<string>();
+
+  const chooseEdition = async (mbid: string | null, label: string, coverUrl?: string) => {
+    setBusy(mbid ?? 'auto');
     try {
-      await api(`/music/albums/${workId}/edition`, { method: 'PUT', json: { mbid } });
-      toast(mbid ? `Following the ${label} track list.` : 'Muse 360 will pick the edition again.');
+      const r = await api<{ writtenToDisk?: boolean } | undefined>(`/music/albums/${workId}/edition`, { method: 'PUT', json: coverUrl ? { mbid, coverUrl } : { mbid } });
+      const baseMsg = mbid ? `Following the ${label} track list.` : 'Muse 360 will pick the edition again.';
+      toast(coverUrl && r
+        ? `${baseMsg} ${r.writtenToDisk ? 'Updated cover.jpg on disk.' : 'Cover metadata updated, but cover.jpg on disk wasn’t written.'}`
+        : baseMsg);
+      void reloadLibrary();
       onClose();
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
     }
   };
+
+  const chooseCover = async (coverUrl: string | null, label: string) => {
+    setBusy(`cover:${coverUrl ?? 'reset'}`);
+    try {
+      const r = await api<{ writtenToDisk: boolean }>(`/music/albums/${workId}/cover`, { method: 'PUT', json: { coverUrl } });
+      toast(coverUrl
+        ? `Switched cover art to ${label}${r.writtenToDisk ? ' and updated cover.jpg' : ''}.`
+        : `Reset to default album cover${r.writtenToDisk ? ' and updated cover.jpg' : ''}.`);
+      void reloadLibrary();
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
   return (
-    <Modal title="Choose an edition" onClose={onClose}>
-      <p className="muted">The edition decides which tracks this album should have. Files you already have are matched to the new track list.</p>
+    <Modal title="Editions &amp; cover art" onClose={onClose}>
+      <p className="muted">Pick a MusicBrainz pressing to change the expected track list, or switch album cover art (which also refreshes local cover.jpg on disk).</p>
       {!data ? <p className="empty">Looking up editions on MusicBrainz…</p> : (
         <ul className="rows">
           {data.map((ed) => (
             <li key={ed.mbid} className="row">
+              {ed.coverUrl && (
+                <img
+                  className="edition-cover-thumb"
+                  src={img(ed.coverUrl, { w: 120, fallback: ed.fallbackCoverUrl })}
+                  alt=""
+                  loading="lazy"
+                />
+              )}
               <div className="row-main">
                 <span className="row-title">{ed.title}{ed.disambiguation ? ` (${ed.disambiguation})` : ''}</span>
                 <small className="muted">{[ed.date?.slice(0, 4), ed.country, ed.formats.join(' + '), `${ed.tracks} tracks`, ed.status && ed.status !== 'Official' ? ed.status : null].filter(Boolean).join(', ')}</small>
               </div>
-              {ed.current ? <span className="s-available">Following</span> : <button className="pill pill-glass" onClick={() => choose(ed.mbid, ed.title)}>Use this</button>}
+              <div className="row-actions">
+                {ed.coverUrl && (
+                  ed.currentCover
+                    ? <span className="tag tag-res">Cover</span>
+                    : <button className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void chooseCover(ed.coverUrl!, ed.title)}>Use cover</button>
+                )}
+                {ed.current
+                  ? <span className="s-available" style={{ fontSize: 13 }}>Following</span>
+                  : <button className="pill pill-white pill-sm" disabled={Boolean(busy)} onClick={() => void chooseEdition(ed.mbid, ed.title)}>Use edition</button>}
+              </div>
             </li>
           ))}
         </ul>
       )}
-      <button className="link-btn" onClick={() => choose(null, '')}>Let Muse 360 choose</button>
+      <div className="toolbar" style={{ marginTop: '0.75rem', justifyContent: 'space-between' }}>
+        <button className="link-btn" disabled={Boolean(busy)} onClick={() => void chooseEdition(null, '')}>Let Muse 360 choose edition</button>
+        <button className="link-btn" disabled={Boolean(busy)} onClick={() => void chooseCover(null, 'default')}>Reset to default cover</button>
+      </div>
     </Modal>
   );
 }

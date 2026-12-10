@@ -4,6 +4,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { createReadStream } from 'node:fs';
 import { access, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -17,7 +18,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { getSetting, logActivity, publish, setSetting } from './jobs.ts';
-import { addAlbum, CAA_RELEASE_COVER, COVER, envFingerprinter, listenBrainz, mapMusicFiles, musicBrainz, pickPrimaryRelease, syncAlbumTracks } from './music.ts';
+import { addAlbum, AUDIO_MIME, CAA_RELEASE_COVER, COVER, envFingerprinter, listenBrainz, mapMusicFiles, musicBrainz, pickPrimaryRelease, streamableAudioSql, syncAlbumTracks } from './music.ts';
 import { annotateMusicCards, type MusicCard } from './music-discover.ts';
 import { visibleTo } from './plays.ts';
 import { openFields } from './secrets.ts';
@@ -49,19 +50,41 @@ async function fileExists(p: string): Promise<boolean> {
   try { await access(p); return true; } catch { return false; }
 }
 
-/** Fetches cover.jpg from Cover Art Archive into a music folder if missing. Returns true if written. */
-export async function fetchCoverArtFile(folder: string, releaseGroupMbid: string, f: Fetch = fetch): Promise<boolean> {
-  if (!folder || !releaseGroupMbid) return false;
-  const dest = join(folder, 'cover.jpg');
-  if (await fileExists(dest)) return false;
+/** Downloads and validates a cover image (2xx, image content-type if provided, >= 512 bytes). */
+export async function downloadCoverImage(url: string, f: Fetch = fetch): Promise<Buffer | null> {
+  if (!url) return null;
   try {
-    const res = await f(COVER(releaseGroupMbid), { headers: { 'user-agent': UA }, redirect: 'follow', signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return false;
+    const res = await f(url, { headers: { 'user-agent': UA }, redirect: 'follow', signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return null;
+    const ct = res.headers.get('content-type')?.toLowerCase() ?? '';
+    if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) return null;
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 512) return false;
-    await writeFile(dest, buf);
+    return buf.length >= 512 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Fetches cover.jpg from Cover Art Archive into a music folder using an atomic write-and-rename. Pass `{ url, overwrite: true }` to replace an existing cover. */
+export async function fetchCoverArtFile(
+  folder: string,
+  releaseGroupMbid: string,
+  f: Fetch = fetch,
+  opts: { url?: string; overwrite?: boolean; bytes?: Buffer } = {},
+): Promise<boolean> {
+  const sourceUrl = opts.url || (releaseGroupMbid ? COVER(releaseGroupMbid) : '');
+  if (!folder || (!opts.bytes && !sourceUrl)) return false;
+  const dest = join(folder, 'cover.jpg');
+  if (!opts.overwrite && await fileExists(dest)) return false;
+  const tmp = join(folder, `.cover.${randomUUID()}.tmp`);
+  try {
+    const buf = opts.bytes ?? await downloadCoverImage(sourceUrl, f);
+    if (!buf || buf.length < 512) return false;
+    await writeFile(tmp, buf);
+    await rename(tmp, dest);
     return true;
   } catch {
+    await unlink(tmp).catch(() => undefined);
     return false;
   }
 }
@@ -1099,9 +1122,417 @@ export async function fetchPublicPlaylistLines(
   return { name, tracks: tracks.slice(0, 50) };
 }
 
-// ---------- 7. Routes ----------
+// ---------- 7. Smart Music Auto-Mixes & Full-Track Audio Streaming ----------
+export type SmartMixSlug = 'forgotten-favorites' | 'unplayed-albums' | 'new-arrivals' | 'lossless-showcase';
+
+export type SmartMixTrack = {
+  workId: string;
+  unitId: string | null;
+  fileId: string;
+  mbid: string | null;
+  albumMbid: string | null;
+  title: string;
+  artistName: string;
+  albumTitle: string | null;
+  coverUrl: string | null;
+  lengthMs: number | null;
+  audioFormat: string | null;
+};
+
+export type SmartMusicMix = {
+  slug: SmartMixSlug;
+  title: string;
+  description: string;
+  trackCount: number;
+  artwork: string[];
+  tracks: SmartMixTrack[];
+};
+
+const SMART_MIX_META: Record<SmartMixSlug, { title: string; description: string }> = {
+  'forgotten-favorites': {
+    title: 'Forgotten favorites',
+    description: 'Tracks you played heavily in the past that haven’t spun in the last 30 days.',
+  },
+  'unplayed-albums': {
+    title: 'Unplayed gems',
+    description: 'Music sitting on disk with no listens yet in your connected media-server play history.',
+  },
+  'new-arrivals': {
+    title: 'Freshly added',
+    description: 'A quick sampler of the newest albums and songs added to your library.',
+  },
+  'lossless-showcase': {
+    title: 'Lossless showcase',
+    description: 'Your highest-fidelity FLAC, ALAC, and WAV tracks ready for critical listening.',
+  },
+};
+
+const TRACK_PROJECTION = `
+  w.id as "workId",
+  u.id as "unitId",
+  f.id as "fileId",
+  coalesce(u.metadata->>'recordingMbid', te.value) as mbid,
+  case when w.kind = 'album' then ae.value else w.metadata->>'albumMbid' end as "albumMbid",
+  coalesce(u.title, case when w.kind = 'track' then w.title end, regexp_replace(regexp_replace(f.path, '^.*/', ''), '\\.[^.]+$', '')) as title,
+  coalesce(nullif(w.metadata->>'artistName', ''), 'Unknown artist') as "artistName",
+  case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end as "albumTitle",
+  coalesce(
+    nullif(w.metadata->>'poster_path', ''),
+    case
+      when w.kind = 'album' and ae.value is not null then 'https://coverartarchive.org/release-group/' || ae.value || '/front-500'
+      when nullif(w.metadata->>'albumMbid', '') is not null then 'https://coverartarchive.org/release-group/' || (w.metadata->>'albumMbid') || '/front-500'
+    end
+  ) as "coverUrl",
+  coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as "lengthMs",
+  coalesce(nullif(f.facts->'mediaInfo'->>'musicFormat', ''), substring(lower(f.path) from '\\.([a-z0-9]+)$')) as "audioFormat"
+`;
+
+const TRACK_FROM = `
+  from file f
+  join work w on w.id = f.work_id
+  left join unit u on u.id = f.unit_ids[1]
+  left join external_id ae on ae.work_id = w.id and w.kind = 'album' and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
+  left join external_id te on te.work_id = w.id and w.kind = 'track' and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+`;
+
+function toSmartMix(slug: SmartMixSlug, tracks: SmartMixTrack[]): SmartMusicMix {
+  const artwork: string[] = [];
+  const seen = new Set<string>();
+  for (const t of tracks) {
+    if (!t.coverUrl || seen.has(t.coverUrl)) continue;
+    seen.add(t.coverUrl);
+    artwork.push(t.coverUrl);
+    if (artwork.length >= 4) break;
+  }
+  return {
+    slug,
+    title: SMART_MIX_META[slug].title,
+    description: SMART_MIX_META[slug].description,
+    trackCount: tracks.length,
+    artwork,
+    tracks,
+  };
+}
+
+export async function buildSmartMusicMixes(db: pg.Pool, viewerId: string | null): Promise<SmartMusicMix[]> {
+  const cutoff = new Date(Date.now() - 30 * 86_400_000);
+  const streamable = streamableAudioSql('f');
+  const [forgotten, unplayed, arrivals, lossless] = await Promise.all([
+    db.query<SmartMixTrack>(
+      `with track_plays as (
+         select h.work_id, h.unit_id, count(*)::int as plays, max(h.started_at) as last_played
+         from play_history h
+         where h.media_type = 'track' and h.work_id is not null and ${visibleTo(1)}
+         group by h.work_id, h.unit_id
+         having max(h.started_at) < $2
+       ),
+       dedup as (
+         select distinct on (f.id) ${TRACK_PROJECTION}, tp.plays, tp.last_played
+         ${TRACK_FROM}
+         join track_plays tp on tp.work_id = w.id and (tp.unit_id is null or tp.unit_id = u.id)
+         where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+           and ${streamable}
+         order by f.id, tp.plays desc, tp.last_played asc
+       )
+       select "workId", "unitId", "fileId", mbid, "albumMbid", title, "artistName", "albumTitle", "coverUrl", "lengthMs", "audioFormat"
+       from dedup
+       order by plays desc, last_played asc
+       limit 25`,
+      [viewerId, cutoff],
+    ).then((r) => r.rows),
+    db.query<SmartMixTrack>(
+      `with ranked as (
+         select ${TRACK_PROJECTION}, w.added_at,
+                row_number() over (partition by w.id order by coalesce((u.numbering->>'disc')::int, 1), coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 999), f.id) as rn
+         ${TRACK_FROM}
+         where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+           and ${streamable}
+           and not exists (
+             select 1 from play_history h
+             where h.media_type = 'track' and ${visibleTo(1)}
+               and (
+                 (h.work_id is not null and h.work_id = w.id)
+                 or (
+                   h.work_id is null
+                   and w.kind = 'album'
+                   and lower(coalesce(nullif(trim(h.album_title), ''), '')) = lower(trim(w.title))
+                   and nullif(trim(w.metadata->>'artistName'), '') is not null
+                   and lower(coalesce(nullif(trim(h.show_title), ''), '')) = lower(trim(w.metadata->>'artistName'))
+                 )
+               )
+           )
+       )
+       select "workId", "unitId", "fileId", mbid, "albumMbid", title, "artistName", "albumTitle", "coverUrl", "lengthMs", "audioFormat"
+       from ranked where rn <= 3
+       order by added_at desc, rn asc
+       limit 25`,
+      [viewerId],
+    ).then((r) => r.rows),
+    db.query<SmartMixTrack>(
+      `with ranked as (
+         select ${TRACK_PROJECTION}, w.added_at,
+                row_number() over (partition by w.id order by coalesce((u.numbering->>'disc')::int, 1), coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 999), f.id) as rn
+         ${TRACK_FROM}
+         where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+           and ${streamable}
+       )
+       select "workId", "unitId", "fileId", mbid, "albumMbid", title, "artistName", "albumTitle", "coverUrl", "lengthMs", "audioFormat"
+       from ranked where rn <= 3
+       order by added_at desc, rn asc
+       limit 25`,
+    ).then((r) => r.rows),
+    db.query<SmartMixTrack>(
+      `with candidates as (
+         select ${TRACK_PROJECTION},
+                coalesce(
+                  case when (f.facts->'mediaInfo'->>'audioBitDepth') ~ '^\\d+$' then (f.facts->'mediaInfo'->>'audioBitDepth')::int end,
+                  case when (f.facts->>'bitDepth') ~ '^\\d+$' then (f.facts->>'bitDepth')::int end,
+                  16
+                ) as bit_depth,
+                f.size,
+                coalesce((u.numbering->>'disc')::int, 1) as disc_num,
+                coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 999) as track_num,
+                f.id as sort_file_id
+         ${TRACK_FROM}
+         where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+           and ${streamable}
+           and (lower(f.path) like '%.flac' or lower(f.path) like '%.alac' or lower(f.path) like '%.wav' or coalesce((f.facts->>'lossless')::boolean, false))
+       ),
+       ranked as (
+         select *,
+                row_number() over (partition by "workId" order by bit_depth desc, size desc, disc_num asc, track_num asc, sort_file_id asc) as rn
+         from candidates
+       )
+       select "workId", "unitId", "fileId", mbid, "albumMbid", title, "artistName", "albumTitle", "coverUrl", "lengthMs", "audioFormat"
+       from ranked where rn <= 3
+       order by bit_depth desc, size desc, disc_num asc, track_num asc, sort_file_id asc
+       limit 25`,
+    ).then((r) => r.rows),
+  ]);
+
+  return [
+    toSmartMix('forgotten-favorites', forgotten),
+    toSmartMix('unplayed-albums', unplayed),
+    toSmartMix('new-arrivals', arrivals),
+    toSmartMix('lossless-showcase', lossless),
+  ].filter((m) => m.trackCount > 0);
+}
+
+const smartMixSyncLocks = new Map<string, Promise<void>>();
+
+async function withSmartMixServerLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = smartMixSyncLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => { release = r; });
+  const tail = prev.then(() => next, () => next);
+  smartMixSyncLocks.set(lockKey, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (smartMixSyncLocks.get(lockKey) === tail) smartMixSyncLocks.delete(lockKey);
+  }
+}
+
+/** Pushes a Smart Music Mix as an audio playlist to all connected Plex / Jellyfin / Emby / Navidrome servers. */
+export async function syncSmartMusicMix(
+  db: pg.Pool,
+  slug: SmartMixSlug,
+  viewerId: string | null,
+  f?: Fetch,
+): Promise<{ slug: SmartMixSlug; title: string; trackCount: number; synced: number; servers: string[]; error?: string }> {
+  const mixes = await buildSmartMusicMixes(db, viewerId);
+  const mix = mixes.find((m) => m.slug === slug);
+  const title = `Muse Mix: ${SMART_MIX_META[slug].title}`;
+  if (!mix || !mix.tracks.length) {
+    return { slug, title, trackCount: 0, synced: 0, servers: [] };
+  }
+
+  const unitIds = [...new Set(mix.tracks.map((t) => t.unitId).filter((v): v is string => Boolean(v)))];
+  const standaloneWorkIds = [...new Set(mix.tracks.filter((t) => !t.unitId).map((t) => t.workId))];
+  const recordingMbids = [...new Set(mix.tracks.map((t) => t.mbid?.toLowerCase()).filter((v): v is string => Boolean(v)))];
+
+  const { rows: servers } = await db.query<{ id: string; kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; name: string; settings: Record<string, string> }>(
+    `select id, kind, name, settings from media_server`,
+  );
+  const syncedServers: string[] = [];
+  let lastError: string | undefined;
+
+  for (const srv of servers) {
+    const s = openFields(srv.settings) as Record<string, string>;
+    const subsonicGuard = srv.kind === 'subsonic' ? `and not (t.key like 'album:%' or t.key like 'artist:%')` : '';
+    const { rows: mi } = await db.query<{ key: string; unit_id: string | null; work_id: string | null; rec_mbid: string | null }>(
+      `select t.key, t.unit_id, t.work_id,
+              (
+                select lower(g->>'value')
+                from jsonb_array_elements(t.guids) g
+                where g->>'provider' = 'musicbrainz' and g->>'namespace' = 'recording'
+                  and lower(g->>'value') = any ($4::text[])
+                limit 1
+              ) as rec_mbid
+       from media_item t
+       where t.server_id = $1 and t.type = 'track'
+         ${subsonicGuard}
+         and (
+           (t.match = 'matched' and (t.unit_id = any ($2::uuid[]) or (t.unit_id is null and t.work_id = any ($3::uuid[]))))
+           or exists (
+             select 1 from jsonb_array_elements(t.guids) g
+             where g->>'provider' = 'musicbrainz' and g->>'namespace' = 'recording'
+               and lower(g->>'value') = any ($4::text[])
+           )
+         )`,
+      [srv.id, unitIds, standaloneWorkIds, recordingMbids],
+    );
+    const byUnit = new Map<string, string>();
+    const byWork = new Map<string, string>();
+    const byRec = new Map<string, string>();
+    for (const r of mi) {
+      if (r.unit_id && !byUnit.has(r.unit_id)) byUnit.set(r.unit_id, r.key);
+      if (!r.unit_id && r.work_id && !byWork.has(r.work_id)) byWork.set(r.work_id, r.key);
+      if (r.rec_mbid && !byRec.has(r.rec_mbid)) byRec.set(r.rec_mbid, r.key);
+    }
+    const keys: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const track of mix.tracks) {
+      const key = (track.unitId ? byUnit.get(track.unitId) : byWork.get(track.workId))
+        ?? (track.mbid ? byRec.get(track.mbid.toLowerCase()) : undefined);
+      if (key && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        keys.push(key);
+      }
+    }
+    if (!keys.length) continue;
+
+    const settingKey = `music.mix.playlist:${slug}:${srv.id}`;
+    await withSmartMixServerLock(settingKey, async () => {
+      const saved = await getSetting<{ playlistKey?: string }>(db, settingKey);
+      let playlistKey = saved?.playlistKey ?? '';
+      try {
+        if (srv.kind === 'plex' && s.url && s.token && s.machineId) {
+          const plex = new PlexServer({ url: s.url, token: s.token, fetch: f });
+          playlistKey = playlistKey
+            ? await plex.replaceAudioPlaylist(playlistKey, s.machineId, keys, { title })
+            : await plex.createAudioPlaylist({ machineId: s.machineId, title, keys });
+        } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && s.url && s.apiKey) {
+          const jf = new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: srv.kind, fetch: f });
+          const cleanupScope = `mix:${slug}`;
+          const oldKey = playlistKey;
+          const newKey = await jf.createAudioPlaylist(title, keys);
+          if (newKey) {
+            playlistKey = newKey;
+            await setSetting(db, settingKey, { playlistKey: newKey, title, updatedAt: new Date().toISOString() });
+            if (oldKey && oldKey !== newKey) {
+              try {
+                await jf.deletePlaylist(oldKey);
+              } catch {
+                await recordStalePlaylistCleanup(db, cleanupScope, srv.id, oldKey);
+              }
+            }
+            await flushStaleJellyfinPlaylists(db, cleanupScope, srv.id, jf, newKey);
+            syncedServers.push(srv.name);
+          }
+          return;
+        } else if (srv.kind === 'subsonic' && s.url && s.username && s.password) {
+          const subSrv = new SubsonicServer({ url: s.url, username: s.username, password: s.password, fetch: f });
+          playlistKey = await subSrv.savePlaylist({ playlistId: playlistKey || null, name: title, songIds: keys });
+        } else {
+          return;
+        }
+        if (playlistKey) {
+          await setSetting(db, settingKey, { playlistKey, title, updatedAt: new Date().toISOString() });
+          syncedServers.push(srv.name);
+        }
+      } catch (err) {
+        lastError = `${srv.name}: ${(err as Error).message}`;
+      }
+    });
+  }
+  return { slug, title, trackCount: mix.trackCount, synced: syncedServers.length, servers: syncedServers, ...(lastError ? { error: lastError } : {}) };
+}
+
+// ---------- 8. Routes ----------
 export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { db: pg.Pool; fetch?: Fetch; agg?: Aggregator }) {
   const mb = musicBrainz(f);
+
+  /** Full-track audio streaming for owned music files with HTTP Range (206 Partial Content) support. */
+  app.get<{ Params: { fileId: string } }>('/api/music/stream/:fileId', {
+    schema: { params: { type: 'object', properties: { fileId: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    const { rows: [row] } = await db.query<{ path: string }>(
+      `select f.path from file f join work w on w.id = f.work_id
+       where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+      [req.params.fileId],
+    );
+    if (!row) return reply.code(404).send({ error: 'Audio file not found' });
+    const mime = AUDIO_MIME[extname(row.path).toLowerCase()];
+    if (!mime) return reply.code(415).send({ error: 'Unsupported audio format' });
+
+    const st = await stat(row.path).catch(() => null);
+    if (!st || !st.isFile()) return reply.code(404).send({ error: 'Audio file missing on disk' });
+    const size = st.size;
+
+    reply.header('accept-ranges', 'bytes');
+    reply.header('cache-control', 'private, max-age=3600');
+    reply.header('content-type', mime);
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (!m || (!m[1] && !m[2])) {
+        reply.header('content-range', `bytes */${size}`);
+        return reply.code(416).send();
+      }
+      let start: number;
+      let end: number;
+      if (!m[1] && m[2]) {
+        const suffix = Number(m[2]);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          reply.header('content-range', `bytes */${size}`);
+          return reply.code(416).send();
+        }
+        start = Math.max(0, size - suffix);
+        end = size - 1;
+      } else {
+        start = Number(m[1]);
+        end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) {
+        reply.header('content-range', `bytes */${size}`);
+        return reply.code(416).send();
+      }
+      reply.code(206);
+      reply.header('content-range', `bytes ${start}-${end}/${size}`);
+      reply.header('content-length', String(end - start + 1));
+      return reply.send(createReadStream(row.path, { start, end }));
+    }
+
+    reply.header('content-length', String(size));
+    return reply.send(createReadStream(row.path));
+  });
+
+  /** Dynamic Smart Music Auto-Mixes generated from library files & listening history. */
+  app.get('/api/music/mixes', async (req) => {
+    const viewerId = req.user && !can(req.user, 'admin') ? req.user.id : null;
+    const [mixes, srvCount] = await Promise.all([
+      buildSmartMusicMixes(db, viewerId),
+      db.query<{ n: number }>(`select count(*)::int as n from media_server`).then((r) => r.rows[0]?.n ?? 0),
+    ]);
+    return { mixes, hasMediaServers: srvCount > 0 };
+  });
+
+  /** Admin: push a Smart Music Auto-Mix to all connected Plex / Jellyfin / Emby / Navidrome servers as a playlist. */
+  app.post<{ Params: { slug: SmartMixSlug } }>('/api/music/mixes/:slug/sync', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: { slug: { enum: ['forgotten-favorites', 'unplayed-albums', 'new-arrivals', 'lossless-showcase'] } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can sync mixes to media servers' });
+    return syncSmartMusicMix(db, req.params.slug, null, f);
+  });
 
   /** Release Radar: new and upcoming releases from artists in your library. */
   app.get('/api/music/radar', async () => musicReleaseRadar(db, f));
