@@ -24,24 +24,30 @@ type PreviewState = {
 
 let previewState: PreviewState | null = null;
 let audioEl: HTMLAudioElement | null = null;
+let previewSeq = 0;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
 const setPreview = (next: PreviewState | null) => { previewState = next; emitPreview(); };
 
 export function stopMusicPreview() {
+  previewSeq += 1;
+  setPreview(null);
   if (audioEl) {
     audioEl.pause();
-    audioEl.src = '';
+    audioEl.removeAttribute('src');
+    audioEl.load();
   }
-  setPreview(null);
 }
 
 export async function toggleMusicPreview(opts: { key: string; title: string; artist: string; coverUrl?: string | null }) {
   if (previewState?.key === opts.key) {
     if (audioEl && !previewState.loading) {
       if (audioEl.paused) {
+        const seq = previewSeq;
         await audioEl.play().catch(() => undefined);
-        setPreview({ ...previewState, playing: true });
+        if (seq === previewSeq && previewState?.key === opts.key && !audioEl.paused) {
+          setPreview({ ...previewState, playing: true });
+        }
       } else {
         audioEl.pause();
         setPreview({ ...previewState, playing: false });
@@ -49,10 +55,12 @@ export async function toggleMusicPreview(opts: { key: string; title: string; art
     }
     return;
   }
+  const seq = ++previewSeq;
   if (audioEl) audioEl.pause();
   setPreview({ key: opts.key, title: opts.title, artist: opts.artist, coverUrl: opts.coverUrl, loading: true, playing: false, progress: 0 });
   try {
     const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(opts.artist)}&title=${encodeURIComponent(opts.title)}`);
+    if (seq !== previewSeq) return;
     if (!res.previewUrl) {
       setPreview(null);
       toast(`No 30-second preview available for “${opts.title}”.`);
@@ -64,13 +72,23 @@ export async function toggleMusicPreview(opts: { key: string; title: string; art
         if (!previewState || !audioEl || !audioEl.duration) return;
         setPreview({ ...previewState, progress: Math.min(1, audioEl.currentTime / audioEl.duration) });
       });
-      audioEl.addEventListener('ended', () => setPreview(null));
-      audioEl.addEventListener('error', () => { setPreview(null); toast('Couldn’t play audio preview.'); });
+      audioEl.addEventListener('ended', () => {
+        if (!previewState) return;
+        setPreview(null);
+      });
+      audioEl.addEventListener('error', () => {
+        if (!previewState || !audioEl?.getAttribute('src')) return;
+        previewSeq += 1;
+        setPreview(null);
+        toast('Couldn’t play audio preview.');
+      });
     }
     audioEl.src = res.previewUrl;
     await audioEl.play();
+    if (seq !== previewSeq) return;
     setPreview({ key: opts.key, title: opts.title, artist: opts.artist, coverUrl: opts.coverUrl, url: res.previewUrl, loading: false, playing: true, progress: 0 });
   } catch {
+    if (seq !== previewSeq) return;
     setPreview(null);
     toast(`Couldn’t load preview for “${opts.title}”.`);
   }
