@@ -96,54 +96,68 @@ const isAllowedImageUrl = (raw: string): URL | null => {
 };
 
 /** The image at `url`, downloaded the first time and served from disk after. A missing image is remembered as an empty file (re-checked after 24h). */
-export function cachedImage(dir: string, url: string, fetchImpl: typeof fetch, opts?: CachedImageOpts): Promise<Image> {
+export async function cachedImage(dir: string, url: string, fetchImpl: typeof fetch, opts?: CachedImageOpts): Promise<Image> {
   const effectiveUrl = rewriteImageWidth(url, opts?.width);
   const u = isAllowedImageUrl(effectiveUrl);
-  if (!u) return Promise.resolve({ status: 400 });
-  const hash = createHash('sha256').update(u.href).digest('hex');
-  const file = join(dir, hash.slice(0, 2), hash);
+  if (!u) return { status: 400 };
+
+  const candidates: string[] = [u.href];
+  const caaSpecific = /^https:\/\/coverartarchive\.org\/release\/([0-9a-f-]+)\/\d+(?:-(250|500|1200))?\.jpg$/i.exec(u.href);
+  if (caaSpecific) {
+    const autoFb = `https://coverartarchive.org/release/${caaSpecific[1]}/front-${caaSpecific[2] ?? '500'}`;
+    if (!candidates.includes(autoFb)) candidates.push(autoFb);
+  }
+  if (opts?.fallbackUrl) {
+    const fb = isAllowedImageUrl(rewriteImageWidth(opts.fallbackUrl, opts.width));
+    if (fb && !candidates.includes(fb.href)) candidates.push(fb.href);
+  }
+
   const serve = (body: Buffer): Image => {
     const type = body.length ? sniff(body) : null;
     return type ? { status: 200, type, body } : { status: 404 };
   };
-  return once(file, async () => {
-    const hit = await readFile(file).catch(() => null);
-    if (hit) {
-      // Valid artwork is kept forever; a 0-byte 404 marker is re-checked after 24 hours so newly uploaded covers appear.
-      if (hit.length > 0) return serve(hit);
-      const st = await stat(file).catch(() => null);
-      if (st && Date.now() - st.mtimeMs < DAY) return serve(hit);
-    }
-    const tryFetch = async (href: string) => {
-      const res = await fetchImpl(href, { redirect: 'follow' }).catch(() => null);
-      if (!res) return { kind: 'err' as const };
-      if (res.status === 404) return { kind: 'miss' as const };
-      if (!res.ok) return { kind: 'err' as const };
-      const body = Buffer.from(await res.arrayBuffer());
-      return body.length && sniff(body) ? { kind: 'ok' as const, body } : { kind: 'err' as const };
-    };
 
-    let result = await tryFetch(u.href);
-    if (result.kind === 'miss') {
-      const fallbacks: string[] = [];
-      const caaSpecific = /^https:\/\/coverartarchive\.org\/release\/([0-9a-f-]+)\/\d+(?:-(250|500|1200))?\.jpg$/i.exec(u.href);
-      if (caaSpecific) fallbacks.push(`https://coverartarchive.org/release/${caaSpecific[1]}/front-${caaSpecific[2] ?? '500'}`);
-      if (opts?.fallbackUrl) {
-        const fb = isAllowedImageUrl(rewriteImageWidth(opts.fallbackUrl, opts.width));
-        if (fb && fb.href !== u.href && !fallbacks.includes(fb.href)) fallbacks.push(fb.href);
+  const fetchAndCacheOne = (href: string): Promise<Image> => {
+    const hash = createHash('sha256').update(href).digest('hex');
+    const file = join(dir, hash.slice(0, 2), hash);
+    return once(file, async () => {
+      const hit = await readFile(file).catch(() => null);
+      if (hit) {
+        // Valid artwork is kept forever; a 0-byte 404 marker is re-checked after 24 hours so newly uploaded covers appear.
+        if (hit.length > 0) return serve(hit);
+        const st = await stat(file).catch(() => null);
+        if (st && Date.now() - st.mtimeMs < DAY) return serve(hit);
       }
-      for (const fbUrl of fallbacks) {
-        const next = await tryFetch(fbUrl);
-        if (next.kind === 'ok') { result = next; break; }
+      let result: { kind: 'ok'; body: Buffer } | { kind: 'miss' } | { kind: 'err' };
+      try {
+        const res = await fetchImpl(href, { redirect: 'follow' });
+        if (res.status === 404) {
+          result = { kind: 'miss' };
+        } else if (!res.ok) {
+          result = { kind: 'err' };
+        } else {
+          const body = Buffer.from(await res.arrayBuffer());
+          result = body.length && sniff(body) ? { kind: 'ok', body } : { kind: 'err' };
+        }
+      } catch {
+        result = { kind: 'err' };
       }
-    }
-    if (result.kind === 'err') return { status: 502 } as const; // not remembered: may work next time
-    const body = result.kind === 'ok' ? result.body : Buffer.alloc(0);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(`${file}.part`, body);
-    await rename(`${file}.part`, file);
-    return serve(body);
-  });
+      if (result.kind === 'err') return { status: 502 } as const; // not remembered: may work next time
+      const body = result.kind === 'ok' ? result.body : Buffer.alloc(0);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(`${file}.part`, body);
+      await rename(`${file}.part`, file);
+      return serve(body);
+    });
+  };
+
+  let hadTransientError = false;
+  for (const candidate of candidates) {
+    const img = await fetchAndCacheOne(candidate);
+    if (img.status === 200) return img;
+    if (img.status !== 404) hadTransientError = true;
+  }
+  return hadTransientError ? { status: 502 } : { status: 404 };
 }
 
 export type Omdb = { Response?: string; imdbRating?: string; imdbVotes?: string; Metascore?: string; Ratings?: { Source: string; Value: string }[] };
@@ -208,7 +222,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
   const root = base.replace(/\/+$/, '');
   const store = opts.token ? undefined : opts.store;
   let downUntil = 0;
-  let musicUnsupportedUntil = 0;
+  // Scope missing-route cooldowns per endpoint family (e.g. /v1/music/artist-art vs /v1/music/acoustid).
+  const endpointUnsupportedUntil = new Map<string, number>();
+  const endpointKey = (path: string) => {
+    const clean = path.split('?')[0] ?? path;
+    const parts = clean.split('/').filter(Boolean);
+    return `/${parts.slice(0, 3).join('/')}`;
+  };
   let token: Promise<string | undefined> | undefined;
   let registerAfter = 0;
   /** This install's token: the fixed one, the kept one, or a new one (then kept). Undefined: ask anonymously. */
@@ -281,11 +301,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
      * falls back cleanly to `musicFetch` + local Postgres cache.
      */
     async musicJson<T>(path: string): Promise<T | undefined> {
-      if (Date.now() < musicUnsupportedUntil) return undefined;
+      const key = endpointKey(path);
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
       const res = await ask(`${root}${path}`, undefined, { allow501: true });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
-        musicUnsupportedUntil = Date.now() + 300_000;
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
         return undefined;
       }
       if (res.status === 404) throw Object.assign(new Error('Not found'), { statusCode: 404 });
@@ -294,11 +315,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     },
     /** Posts to a `/v1/music/*` aggregator endpoint (such as artist-art or acoustid); returns undefined if unavailable/unimplemented. */
     async musicPost<T>(path: string, body: object): Promise<T | undefined> {
-      if (Date.now() < musicUnsupportedUntil) return undefined;
+      const key = endpointKey(path);
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
       const res = await ask(`${root}${path}`, body, { allow501: true });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
-        musicUnsupportedUntil = Date.now() + 300_000;
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
         return undefined;
       }
       if (!res.ok) return undefined;
@@ -366,16 +388,19 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const method = (reqInit?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
       const headers = reqInit?.headers ?? (input instanceof Request ? input.headers : undefined);
       const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
-      if (method === 'GET' && !hasAuthHeader(headers) && Date.now() >= musicUnsupportedUntil) {
+      if (method === 'GET' && !hasAuthHeader(headers)) {
         const u = new URL(input instanceof Request ? input.url : String(input));
         const aggPath = musicAggregatorPath(u);
         if (aggPath) {
-          const res = await ask(`${root}${aggPath}`, undefined, { allow501: true, signal: signal ?? undefined });
-          if (res) {
-            if (await isRouteMissing(res)) {
-              musicUnsupportedUntil = Date.now() + 300_000;
-            } else if (res.ok || res.status === 404) {
-              return res;
+          const key = endpointKey(aggPath);
+          if (Date.now() >= (endpointUnsupportedUntil.get(key) ?? 0)) {
+            const res = await ask(`${root}${aggPath}`, undefined, { allow501: true, signal: signal ?? undefined });
+            if (res) {
+              if (await isRouteMissing(res)) {
+                endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+              } else if (res.ok || res.status === 404) {
+                return res;
+              }
             }
           }
         }

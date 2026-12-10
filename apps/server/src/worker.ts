@@ -200,7 +200,13 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       const tvdbClient: Pick<Tvdb, 'episodes'> | undefined = process.env.TVDB_API_KEY
         ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: f })
         : agg
-          ? { episodes: async (id, order = 'default', page = 0) => (await agg.tvdbEpisodes(id, order, page)) ?? { episodes: [], hasMore: false } }
+          ? {
+            episodes: async (id, order = 'default', page = 0) => {
+              const res = await agg.tvdbEpisodes(id, order, page);
+              if (!res) throw new Error(`TVDB episode ordering unavailable from aggregator (series ${id}, page ${page})`);
+              return res;
+            },
+          }
           : undefined;
       if (tvdbClient) await syncTvdbOrderings(db, tvdbClient, String(workId)).catch(() => 0);
       await mapFileUnits(db, String(workId));

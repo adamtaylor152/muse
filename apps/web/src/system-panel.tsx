@@ -450,8 +450,19 @@ type AggStatsPayload = {
 };
 
 function AggregatorOpsPanel() {
-  const { data, reload } = useApi<AggStatsPayload>('/system/aggregator');
+  const { data, error, reload } = useApi<AggStatsPayload>('/system/aggregator');
   const [busy, setBusy] = useState<string>();
+  if (error) {
+    return (
+      <Panel
+        title="Cloud metadata cache"
+        lede="Live telemetry and manual refresh triggers for the shared MUSE aggregator API."
+        actions={<button type="button" className="pill pill-glass" onClick={reload}>Retry</button>}
+      >
+        <p className="s-problem">Couldn’t load aggregator stats: {error}</p>
+      </Panel>
+    );
+  }
   if (!data || !data.enabled || !data.configured || !data.stats) return null;
   const s = data.stats;
   const totalCacheRows = s.apiCache.reduce((n, r) => n + r.rows, 0);
