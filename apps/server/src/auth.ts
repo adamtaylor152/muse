@@ -184,7 +184,7 @@ export async function verifyIdToken(token: string, cfg: OidcConfig, d: Discovery
   return claims;
 }
 
-export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Pool; fetch?: Fetch }) {
+export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl }: { db: pg.Pool; fetch?: Fetch; aggregatorUrl?: string | null }) {
   const f = fx ?? fetch;
   authGuard(app, db);
 
@@ -192,7 +192,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     const n = await userCount(db);
     const oidc = await getSetting<OidcConfig>(db, 'oidc');
     const jellyfin = (await db.query(`select 1 from media_server where kind in ('jellyfin', 'emby') limit 1`)).rowCount;
-    return { setup: n === 0, user: req.user ?? null, methods: { local: true, plex: true, jellyfin: Boolean(jellyfin), oidc: Boolean(oidc?.issuer) } };
+    const savedDirect = await getSetting<boolean>(db, 'cache.directImages');
+    const directEnabled = Boolean(aggregatorUrl) && (savedDirect ?? (process.env.MUSE_DIRECT_IMAGES === '1'));
+    return {
+      setup: n === 0,
+      user: req.user ?? null,
+      methods: { local: true, plex: true, jellyfin: Boolean(jellyfin), oidc: Boolean(oidc?.issuer) },
+      imageCdn: { enabled: directEnabled, aggregatorUrl: directEnabled ? (aggregatorUrl ?? null) : null },
+    };
   });
 
   /** First run: the first account is the admin. */

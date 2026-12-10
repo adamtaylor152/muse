@@ -52,14 +52,16 @@ import {
   aggregator,
   type Aggregator,
   type AggregatorArtwork,
+  aggregatorImageUrl,
   type AnimeRelations,
   assembleTitle,
   cachedImage,
   cachedJson,
   imageDir,
+  isAggregatorImageUrl,
   type MovieReleaseDates,
 } from '@muse/cache';
-import { getSetting } from './jobs.ts';
+import { getSetting, setSetting } from './jobs.ts';
 import { openFields } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
@@ -156,7 +158,7 @@ export function buildApp({
 
   const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
-  authRoutes(app, { db, fetch: fetchImpl });
+  authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
   coreRoutes(app, { db, tmdb });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
@@ -466,18 +468,38 @@ export function buildApp({
 
   // Admin: cloud metadata cache (aggregator) operational telemetry, live upstream quotas & on-demand refresh.
   const aggAdminToken = async () => process.env.MUSE_AGGREGATOR_ADMIN_TOKEN || (await getSetting<string>(db, 'aggregator.adminToken')) || undefined;
+  let directImagesMemo: { value: boolean; expiresAt: number } | null = null;
+  const directImagesEnabled = async (): Promise<boolean> => {
+    if (!agg) return false;
+    if (directImagesMemo && Date.now() < directImagesMemo.expiresAt) return directImagesMemo.value;
+    const saved = await getSetting<boolean>(db, 'cache.directImages');
+    const value = saved ?? (process.env.MUSE_DIRECT_IMAGES === '1');
+    directImagesMemo = { value, expiresAt: Date.now() + 15_000 };
+    return value;
+  };
   app.get('/api/system/aggregator', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view aggregator stats' });
-    if (!agg) return { enabled: false, configured: false };
-    const [tok, quotas] = await Promise.all([aggAdminToken(), agg.quotas().catch(() => undefined)]);
-    if (!tok) return { enabled: true, configured: false, ...(quotas ? { quotas } : {}) };
+    if (!agg) return { enabled: false, configured: false, directImages: false, aggregatorUrl: null };
+    const [tok, quotas, directImages] = await Promise.all([aggAdminToken(), agg.quotas().catch(() => undefined), directImagesEnabled()]);
+    const base = { enabled: true, directImages, aggregatorUrl: agg.url };
+    if (!tok) return { ...base, configured: false, ...(quotas ? { quotas } : {}) };
     try {
       const stats = await agg.adminStats(tok);
-      return { enabled: true, configured: true, ...(quotas ? { quotas } : {}), stats };
+      return { ...base, configured: true, ...(quotas ? { quotas } : {}), stats };
     } catch (err) {
-      if (quotas) return { enabled: true, configured: false, quotas, statsError: (err as Error).message };
+      if (quotas) return { ...base, configured: false, quotas, statsError: (err as Error).message };
       return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
     }
+  });
+
+  app.put<{ Body: { directImages: boolean } }>('/api/system/aggregator/settings', {
+    schema: { body: { type: 'object', required: ['directImages'], additionalProperties: false, properties: { directImages: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change cache delivery settings' });
+    if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
+    await setSetting(db, 'cache.directImages', req.body.directImages);
+    directImagesMemo = { value: req.body.directImages, expiresAt: Date.now() + 15_000 };
+    return { ok: true, directImages: req.body.directImages, aggregatorUrl: agg.url };
   });
 
   app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' } }>('/api/system/aggregator/refresh', {
@@ -494,9 +516,10 @@ export function buildApp({
     }
   });
 
-  // Posters, backdrops and photos: downloaded once (through the aggregator when there is one), then served from disk.
+  // Posters, backdrops and photos: downloaded once (through the aggregator when there is one), then served from disk —
+  // or redirected straight to the aggregator / R2 edge CDN when direct edge image delivery is enabled.
   const imageFetch = agg?.imageFetch ?? fetchImpl ?? fetch;
-  app.get<{ Querystring: { u: string; fallback?: string; w?: number } }>(
+  app.get<{ Querystring: { u: string; fallback?: string; w?: number; proxy?: '0' | '1' } }>(
     '/api/img',
     {
       schema: {
@@ -507,11 +530,19 @@ export function buildApp({
             u: { type: 'string', maxLength: 500 },
             fallback: { type: 'string', maxLength: 500 },
             w: { type: 'integer', minimum: 64, maximum: 1200 },
+            proxy: { enum: ['0', '1'] },
           },
         },
       },
     },
     async (req, reply) => {
+      if (agg && req.query.proxy !== '1' && !req.query.fallback && isAggregatorImageUrl(req.query.u) && await directImagesEnabled()) {
+        return reply
+          .code(302)
+          .header('location', aggregatorImageUrl(agg.url, req.query.u, req.query.w))
+          .header('cache-control', 'public, max-age=3600')
+          .send();
+      }
       // Plex avatars come straight from plex.tv (the aggregator only fetches artwork).
       const img = await cachedImage(
         images,
