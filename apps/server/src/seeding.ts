@@ -1,15 +1,59 @@
 // Seeding, Ratio & Cross-Seed Manager (qbit_manage + cross-seed lite):
 // per-indexer seed ratio/time enforcement, orphaned & unregistered torrent detector, and one-click cross-seed search.
-import { basename } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { IndexerRelease, QueueItem } from '@muse/acquire';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { activeIndexers, clientFor, indexerFor, type IntegrationRow } from './acquire.ts';
+import { activeIndexers, clientFor, indexerFor, mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
 import { can } from './auth.ts';
 import { INDEXER_OPTIONS, type IndexerOptions } from './config.ts';
 import { logActivity } from './jobs.ts';
 
 const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
+
+/** Inverse of mapPath: translates a local Muse path into the client's remote path when a mapping matches. */
+function remotePathFor(mappings: PathMapping[], clientId: string, local: string): string {
+  const normLocal = trimSlash(local);
+  const hit = mappings
+    .filter((m) => !m.clientId || m.clientId === clientId)
+    .filter((m) => {
+      const base = trimSlash(m.local);
+      return normLocal === base || normLocal.startsWith(base + '/');
+    })
+    .sort((a, b) => b.local.length - a.local.length)[0];
+  if (!hit) return local;
+  const tail = local.slice(trimSlash(hit.local).length);
+  const isWin = hit.remote.includes('\\');
+  return `${trimSlash(hit.remote)}${isWin ? tail.replace(/\//g, '\\') : tail}`;
+}
+
+/**
+ * Returns true ONLY when the torrent's download path is confirmed to be distinct from every library file path
+ * for this work (so removing client data cannot delete an in-place imported library file).
+ */
+function canSafelyDeleteTorrentData(
+  mappings: PathMapping[],
+  clientId: string,
+  item: QueueItem,
+  libraryFilePaths: string[],
+): boolean {
+  if (!item.savePath) return false;
+  const mappedRoot = resolve(mapPath(mappings, clientId, join(item.savePath, item.name)));
+  const mappedSaveDir = resolve(mapPath(mappings, clientId, item.savePath));
+  for (const libPath of libraryFilePaths) {
+    const resolvedLib = resolve(libPath);
+    if (
+      resolvedLib === mappedRoot
+      || resolvedLib.startsWith(mappedRoot + sep)
+      || mappedRoot.startsWith(resolvedLib + sep)
+      || resolve(dirname(resolvedLib)) === mappedSaveDir
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const UNREGISTERED_PATTERN = /unregistered|not found|not registered|deleted|dead torrent|invalid passkey|banned|truncated/i;
 
@@ -28,14 +72,23 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
   removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number; reason: string }[];
   errors: string[];
 }> {
-  const [clientsRes, indexersRes, grabsRes] = await Promise.all([
+  const [clientsRes, indexersRes, grabsRes, filesRes, mappings] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled`),
     db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`),
     db.query<{ id: string; work_id: string; client_id: string; client_item_id: string; release: IndexerRelease }>(
       `select id, work_id, client_id, client_item_id, release from grab
        where status = 'imported' and client_id is not null and client_item_id is not null`,
     ),
+    db.query<{ work_id: string; path: string }>(`select work_id, path from file`),
+    pathMappings(db),
   ]);
+
+  const filesByWork = new Map<string, string[]>();
+  for (const file of filesRes.rows) {
+    let list = filesByWork.get(file.work_id);
+    if (!list) { list = []; filesByWork.set(file.work_id, list); }
+    list.push(file.path);
+  }
 
   const byIndexer = new Map(indexersRes.rows.map((i) => [i.name, indexerOpts(i)]));
   const grabsByClient = new Map<string, Map<string, typeof grabsRes.rows[number]>>();
@@ -92,13 +145,14 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
         : `seeded ${seedingMinutes}m (goal ${timeLimitMin}m)`;
 
       try {
-        await client.remove(item.id, true);
+        const deleteData = canSafelyDeleteTorrentData(mappings, row.id, item, filesByWork.get(grabRow.work_id) ?? []);
+        await client.remove(item.id, deleteData);
         removed++;
         removedItems.push({ clientName: row.name, name: item.name, ratio: item.ratio ?? null, seedingMinutes, reason });
         await logActivity(db, {
           kind: 'seeding',
           workId: grabRow.work_id,
-          message: `Removed finished seed “${item.name}” from ${row.name} (${reason})`,
+          message: `Removed finished seed “${item.name}” from ${row.name} (${reason}${deleteData ? '' : ', kept data'})`,
         });
       } catch (err) {
         errors.push(`${row.name}/${item.name}: ${(err as Error).message}`);
@@ -373,7 +427,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return findCrossSeeds(db, req.body.workId, f);
   });
 
-  app.post<{ Body: { downloadUrl: string; title: string; clientId?: string; savePath?: string } }>('/api/seeding/cross-seed/add', {
+  app.post<{ Body: { downloadUrl: string; title: string; workId?: string; clientId?: string; savePath?: string } }>('/api/seeding/cross-seed/add', {
     schema: {
       body: {
         type: 'object',
@@ -382,6 +436,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         properties: {
           downloadUrl: { type: 'string', minLength: 1, maxLength: 2000 },
           title: { type: 'string', minLength: 1, maxLength: 500 },
+          workId: { type: 'string', format: 'uuid' },
           clientId: { type: 'string', format: 'uuid' },
           savePath: { type: 'string', maxLength: 1000 },
         },
@@ -397,13 +452,43 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     );
     const target = rows.find((r) => clientFor(r, f).protocol === 'torrent');
     if (!target) return reply.code(400).send({ error: 'No enabled torrent download client configured' });
+
+    // Resolve client-visible data directory from existing grab or library file path so the client can verify existing bytes.
+    let resolvedSavePath = req.body.savePath?.trim() || undefined;
+    if (!resolvedSavePath && req.body.workId) {
+      const client = clientFor(target, f);
+      const { rows: [origGrab] } = await db.query<{ client_item_id: string | null }>(
+        `select client_item_id from grab where work_id = $1 and client_id = $2 and client_item_id is not null order by grabbed_at desc limit 1`,
+        [req.body.workId, target.id],
+      );
+      if (origGrab?.client_item_id) {
+        const active = await client.list().catch(() => [] as QueueItem[]);
+        const hit = active.find((t) => t.id.toLowerCase() === origGrab.client_item_id!.toLowerCase());
+        if (hit?.savePath) resolvedSavePath = hit.savePath;
+      }
+      if (!resolvedSavePath) {
+        const { rows: [file] } = await db.query<{ path: string }>(
+          `select path from file where work_id = $1 order by size desc limit 1`,
+          [req.body.workId],
+        );
+        if (file?.path) {
+          const mappings = await pathMappings(db);
+          resolvedSavePath = remotePathFor(mappings, target.id, dirname(file.path));
+        }
+      }
+    }
+
     const res = await clientFor(target, f).add({
       url: req.body.downloadUrl,
       category: target.category ?? 'muse-cross-seed',
-      savePath: req.body.savePath,
+      savePath: resolvedSavePath,
       paused: true,
     });
-    await logActivity(db, { kind: 'seeding', message: `Added cross-seed “${req.body.title}” paused to ${target.name} for data verification` });
-    return reply.code(201).send({ ok: true, id: res.id, clientName: target.name, paused: true });
+    await logActivity(db, {
+      kind: 'seeding',
+      workId: req.body.workId ?? null,
+      message: `Added cross-seed “${req.body.title}” paused to ${target.name} for data verification`,
+    });
+    return reply.code(201).send({ ok: true, id: res.id, clientName: target.name, savePath: resolvedSavePath ?? null, paused: true });
   });
 }

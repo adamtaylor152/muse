@@ -94,7 +94,8 @@ test('pure helpers: overlay badge resolution, filtergraph, log redaction, and se
 
   const vf = buildOverlayFiltergraph(badges, { ...DEFAULT_OVERLAY_CONFIG, enabled: true, corner: 'top-right' });
   assert.match(vf, /drawbox=x=iw-/);
-  assert.match(vf, /LEAVING SOON/);
+  assert.match(vf, /drawtext=text='4K':x=w-/);
+  assert.match(vf, /drawtext=text='LEAVING SOON':x=\(w-text_w\)\/2/);
 
   const scrubbed = redactText('Failed https://alice:s3cr3t@qbit.local/api?apikey=deadbeef123 Authorization: Bearer abcdef123456789');
   assert.ok(!scrubbed.includes('s3cr3t'));
@@ -113,7 +114,7 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
   // Mock external HTTP calls: Plex, qBittorrent, Torznab cross-seed indexer, and GitHub releases.
   const plexUploadedPosters: { ratingKey: string; body: Uint8Array }[] = [];
   const qbRemoved: { hash: string; deleteFiles: string }[] = [];
-  const qbAdded: { url: string; paused: string }[] = [];
+  const qbAdded: { url: string; paused: string; savepath: string }[] = [];
   const originalPosterBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
   const badgedPosterBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7, 6]);
   let githubCalls = 0;
@@ -162,10 +163,10 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
       }
       if (url.includes('/torrents/info')) {
         return new Response(JSON.stringify([
-          { hash: 'aaaa1111', name: 'The.Matrix.1999.2160p.REMUX', size: 50_000_000_000, completed: 50_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 2.5, seeding_time: 1200, category: 'muse' },
-          { hash: 'bbbb2222', name: 'Still.Seeding.Movie.2024', size: 10_000_000_000, completed: 10_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 0.4, seeding_time: 600, category: 'muse' },
-          { hash: 'cccc3333', name: 'Orphaned.Random.Archive', size: 4_000_000_000, completed: 4_000_000_000, progress: 1, eta: 8640000, state: 'stalledUP', ratio: 0.1, seeding_time: 3600, category: 'other' },
-          { hash: 'dddd4444', name: 'Dead.Tracker.Release', size: 2_000_000_000, completed: 2_000_000_000, progress: 1, eta: 8640000, state: 'stalledUP', ratio: 0.0, seeding_time: 7200, category: 'muse' },
+          { hash: 'aaaa1111', name: 'The.Matrix.1999.2160p.REMUX', size: 50_000_000_000, completed: 50_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 2.5, seeding_time: 1200, save_path: '/downloads/complete', category: 'muse' },
+          { hash: 'bbbb2222', name: 'Still.Seeding.Movie.2024', size: 10_000_000_000, completed: 10_000_000_000, progress: 1, eta: 8640000, state: 'uploading', ratio: 0.4, seeding_time: 600, save_path: '/downloads/complete', category: 'muse' },
+          { hash: 'cccc3333', name: 'Orphaned.Random.Archive', size: 4_000_000_000, completed: 4_000_000_000, progress: 1, eta: 8640000, state: 'stalledUP', ratio: 0.1, seeding_time: 3600, save_path: '/downloads/other', category: 'other' },
+          { hash: 'dddd4444', name: 'Dead.Tracker.Release', size: 2_000_000_000, completed: 2_000_000_000, progress: 1, eta: 8640000, state: 'stalledUP', ratio: 0.0, seeding_time: 7200, save_path: '/downloads/complete', category: 'muse' },
         ]), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       if (url.includes('/torrents/trackers')) {
@@ -181,7 +182,7 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
       }
       if (url.includes('/torrents/add')) {
         const fd = init?.body as FormData;
-        qbAdded.push({ url: String(fd.get('urls') ?? ''), paused: String(fd.get('paused') ?? '') });
+        qbAdded.push({ url: String(fd.get('urls') ?? ''), paused: String(fd.get('paused') ?? ''), savepath: String(fd.get('savepath') ?? '') });
         return new Response('Ok.', { status: 200 });
       }
     }
@@ -308,14 +309,30 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
     assert.equal(missingRes.statusCode, 200);
     assert.equal(missingRes.json().totalRecords, 1);
 
+    // Sonarr rootfolder queries 'series' kind (not 'tv') and invalid rootFolderPath is rejected before adding
+    await db.query(`insert into root_folder (path, kind) values ('/media/tv', 'series')`);
+    const sonarrRoots = await app.inject({ method: 'GET', url: `/api/compat/sonarr/api/v3/rootfolder?apikey=${encodeURIComponent(adminApiKey)}` });
+    assert.equal(sonarrRoots.statusCode, 200);
+    assert.equal(sonarrRoots.json().length, 1);
+    assert.equal(sonarrRoots.json()[0].path, '/media/tv');
+
+    const badRoot = await app.inject({
+      method: 'POST',
+      url: '/api/compat/radarr/api/v3/movie',
+      headers: { 'x-api-key': adminApiKey },
+      payload: { tmdbId: 603, rootFolderPath: '/media/tv' },
+    });
+    assert.equal(badRoot.statusCode, 400);
+
     const pushRes = await app.inject({
       method: 'POST',
       url: '/api/compat/radarr/api/v3/release/push',
       headers: { 'x-api-key': adminApiKey },
-      payload: { title: 'Unknown.Movie.2099.1080p.WEB-DL', downloadUrl: 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111', protocol: 'torrent' },
+      payload: { title: 'Unknown.Movie.2099.1080p.WEB-DL', downloadUrl: 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111', protocol: 'torrent', size: 2_000_000_000 },
     });
     assert.equal(pushRes.statusCode, 200);
-    assert.equal(pushRes.json().rejected, true);
+    assert.ok(Array.isArray(pushRes.json()), 'native /release/push returns an array for autobrr');
+    assert.equal(pushRes.json()[0].rejected, true);
 
     // ---------- 2. Kometa-Grade Visual Poster Overlays ----------
     // Attach a 4K DV Atmos file + Plex media_item + Leaving Soon queue row to The Matrix
@@ -444,6 +461,7 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
       url: '/api/seeding/cross-seed/add',
       headers: { cookie: adminCookie },
       payload: {
+        workId: matrixWorkId,
         downloadUrl: csSearch.json().matches[0].release.downloadUrl,
         title: csSearch.json().matches[0].release.title,
       },
@@ -452,6 +470,7 @@ test('ecosystem & ops suite: compat *arr v3, poster overlays, seeding/cross-seed
     assert.equal(csAdd.json().paused, true);
     assert.equal(qbAdded.length, 1);
     assert.equal(qbAdded[0]!.paused, 'true');
+    assert.equal(qbAdded[0]!.savepath, '/downloads/complete');
 
     // ---------- 4. Live Log Viewer, Redacted Support Diagnostics & Release Update Checker ----------
     recordLog('warn', 'test-suite', 'Connection failed to https://admin:topsecret@host/api?apikey=MY_SECRET_KEY_888');

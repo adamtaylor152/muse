@@ -22,6 +22,8 @@ import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
 import { syncPlexWatched } from './watched.ts';
 import { syncLists, syncSubscription } from './lists.ts';
+import { syncMusicLists, syncMusicSubscription } from './music-lists.ts';
+import { checkMusicRadar, syncListenBrainzScrobbles } from './music-power.ts';
 import { sendAllTraktHistory, trakt as traktClient } from './trakt.ts';
 import type { Aggregator } from '@muse/cache';
 import { librarySnapshot } from './stats.ts';
@@ -38,6 +40,7 @@ const root = async (db: pg.Pool, id: unknown) =>
 export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fetch, agg?: Aggregator): Record<string, Handler> {
   const t = traktClient(db, agg, f);
   const lists = { db, tmdb, agg, fetch: f, t };
+  const musicF = agg ? agg.musicFetch(f ?? fetch) : f;
   return {
     'scan-root': async ({ rootId }) => {
       const r = await root(db, rootId);
@@ -52,16 +55,19 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
     // A few titles per run, so indexers aren't flooded: missing ones first, then upgrades, longest-unsearched first.
-    'search-missing': async () => {
+    'search-missing': async ({ kind }) => {
       const { backgroundSearchesPerRun: n } = await getConfig(db, 'indexing');
       if (!n) return;
+      const scopeKind = kind === 'movie' || kind === 'series' || kind === 'album' ? kind : null;
       const { rows } = await db.query<{ id: string }>(
         `select w.id from work w
          left join (${ALL_FILES}) fs on fs.work_id = w.id
          left join (${ALL_EPISODES}) ep on ep.work_id = w.id
-         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album') and w.status = 'active'
+         where w.added_at is not null and w.monitored
+           and (($2::text is null and w.kind in ('movie', 'series', 'album')) or w.kind = $2)
+           and w.status = 'active'
          order by (coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0)), w.last_search_at nulls first, w.added_at desc
-         limit $1`, [n]);
+         limit $1`, [n, scopeKind]);
       for (const r of rows) await enqueue(db, 'search-work', { workId: r.id }, { dedupeKey: `search-work:${r.id}`, priority: -5 });
     },
     'check-pending': async () => { await processPendingReleases(db, f); },
@@ -82,13 +88,13 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         `select w.id, w.kind, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
          left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
          left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album')`);
+         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album', 'track')`);
       const norm = (t: string) => t.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
       // A title can belong to several works (remakes): each is asked, and the year decides.
       const byTitle = new Map<string, Set<string>>();
       const albums: { id: string; artist: string; album: string }[] = [];
       for (const w of works) {
-        if (w.kind === 'album') {
+        if (w.kind === 'album' || w.kind === 'track') {
           const alb = norm(w.titles[0] ?? '');
           const art = norm(w.artist ?? '');
           if (alb) albums.push({ id: w.id, artist: art, album: alb });
@@ -126,16 +132,25 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       const cfg = await getOverlayConfig(db);
       if (cfg.enabled && cfg.autoSync) await applyOverlays(db, { fetch: f });
     },
-    'enforce-seeding': async () => { await enforceSeedingGoals(db, f); },
+    'enforce-seeding': async () => {
+      const res = await enforceSeedingGoals(db, f);
+      if (res.errors.length) throw new Error(`Seeding enforcement had ${res.errors.length} error(s): ${res.errors.join('; ')}`);
+    },
     'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
     // What people marked watched (or unwatched) on Plex.
     'sync-plex-watched': async () => syncPlexWatched(db, f),
     // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
-    'sync-lists': async () => syncLists(lists),
+    'sync-lists': async () => { await syncLists(lists); await syncMusicLists(db, musicF, agg); },
     'trakt-history': async () => sendAllTraktHistory(db, t),
+    'listenbrainz-scrobble': async () => {
+      const res = await syncListenBrainzScrobbles(db, musicF);
+      if (res.errors > 0) throw new Error(`ListenBrainz scrobble failed for ${res.errors} ${res.errors === 1 ? 'account' : 'accounts'}`);
+    },
+    'music-radar': async () => { await checkMusicRadar(db, musicF); },
     'sync-list': async ({ id }) => { await syncSubscription(lists, String(id)); },
+    'sync-music-list': async ({ id }) => { await syncMusicSubscription(db, musicF, String(id), agg); },
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),
     'import-download': async ({ grabId, path, remote }) => importDownload(db, String(grabId), path ? String(path) : null, remote ? String(remote) : null),
@@ -160,7 +175,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     // Artist folders found by the scanner: exact-name match on MusicBrainz, then the discography.
     'identify-artist': async ({ workId }) => {
-      const mb = musicBrainz(f);
+      const mb = musicBrainz(musicF);
       const { rows: [w] } = await db.query<{ title: string }>(`select title from work where id = $1 and kind = 'artist' and not exists (select 1 from external_id where work_id = $1 and provider = 'musicbrainz')`, [workId]);
       if (!w) return;
       const hit = (await mb.searchArtists(w.title, { limit: 5 })).find((a) => a.name.toLowerCase() === w.title.toLowerCase());
@@ -169,21 +184,22 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       await syncAlbums(db, mb, String(workId));
       await mapMusicFiles(db, String(workId));
     },
-    'sync-album-tracks': async ({ workId }) => syncAlbumTracks(db, musicBrainz(f), String(workId)),
+    'sync-album-tracks': async ({ workId }) => syncAlbumTracks(db, musicBrainz(musicF), String(workId)),
     'sync-artists': async () => {
-      const mb = musicBrainz(f);
+      const mb = musicBrainz(musicF);
       for (const r of (await db.query<{ id: string }>(`select id from work where kind = 'artist' and added_at is not null`)).rows) await syncAlbums(db, mb, r.id);
     },
     'feed-sync': async () => {
       if (process.env.FEED_URL) await feedSync(db, process.env.FEED_URL, f);
       else if (tmdb) await tmdbDirectChanges(db, tmdb);
     },
-    'sync-episodes': async ({ workId }) => {
+    'sync-episodes': async ({ workId, searchAfter }) => {
       if (!tmdb) return;
       await syncEpisodes(db, tmdb, String(workId));
       // TVDB's absolute and DVD orders when a key is set; failures leave the computed ones in place.
       if (process.env.TVDB_API_KEY) await syncTvdbOrderings(db, new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: f }), String(workId)).catch(() => 0);
       await mapFileUnits(db, String(workId));
+      if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;

@@ -341,11 +341,14 @@ export function SeedingManagerPanel() {
     }
   };
 
-  const addCrossSeed = async (downloadUrl: string, title: string) => {
+  const addCrossSeed = async (downloadUrl: string, title: string, workId?: string) => {
     setCrossBusy(true);
     try {
-      const r = await api<{ clientName: string }>('/seeding/cross-seed/add', { method: 'POST', json: { downloadUrl, title } });
-      toast(`Added "${title}" paused to ${r.clientName} for data verification.`);
+      const r = await api<{ clientName: string; savePath?: string | null }>('/seeding/cross-seed/add', {
+        method: 'POST',
+        json: { downloadUrl, title, ...(workId ? { workId } : {}) },
+      });
+      toast(`Added "${title}" paused to ${r.clientName}${r.savePath ? ` (${r.savePath})` : ''} for data verification.`);
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -466,7 +469,7 @@ export function SeedingManagerPanel() {
                           </small>
                         </div>
                         <div className="row-actions">
-                          <button type="button" className="pill pill-white pill-sm" disabled={crossBusy} onClick={() => void addCrossSeed(m.release.downloadUrl, m.release.title)}>
+                          <button type="button" className="pill pill-white pill-sm" disabled={crossBusy} onClick={() => void addCrossSeed(m.release.downloadUrl, m.release.title, crossResult.work.id)}>
                             Add paused
                           </button>
                         </div>

@@ -235,8 +235,8 @@ export function Panel({ title, lede, actions, badge, id, children }: { title: st
 }
 
 export function KindTag({ kind }: { kind: string }) {
-  const cls = kind === 'movie' ? 'kind-movie' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'kind-series' : kind === 'music' ? 'kind-music' : '';
-  const label = kind === 'movie' ? 'Movies' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'TV' : kind === 'music' ? 'Music' : kind;
+  const cls = kind === 'movie' ? 'kind-movie' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'kind-series' : kind === 'music' || kind === 'artist' || kind === 'album' || kind === 'track' ? 'kind-music' : '';
+  const label = kind === 'movie' ? 'Movies' : kind === 'series' || kind === 'tv' || kind === 'show' ? 'TV' : kind === 'artist' ? 'Artist' : kind === 'album' ? 'Album' : kind === 'track' ? 'Song' : kind === 'music' ? 'Music' : kind;
   return <span className={`kind-tag ${cls}`}>{label}</span>;
 }
 
@@ -453,6 +453,7 @@ function Servers() {
   const { data: hook } = useApi<{ path: string }>('/webhooks/url');
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
+  const [subsonic, setSubsonic] = useState(false);
   const [manual, setManual] = useState(false);
   const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' | 'health' }>();
   const toggle = (id: string, what: 'folders' | 'unmatched' | 'health') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
@@ -461,6 +462,7 @@ function Servers() {
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`);
       setPlex({ user: r.user!.username, servers: r.servers! });
       setJelly(false);
+      setSubsonic(false);
     } catch (e) {
       toast((e as Error).message);
     }
@@ -476,15 +478,17 @@ function Servers() {
       toast((e as Error).message);
     }
   };
+  const srvLabel = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : k === 'subsonic' ? 'Navidrome' : 'Jellyfin');
   return (
     <>
     <Panel
-      title="Plex and Jellyfin"
-      lede="Muse 360 tells your media server about new files, knows what’s been watched, and can add titles it finds there."
+      title="Plex, Jellyfin & Navidrome"
+      lede="Muse 360 tells your media server about new files, syncs playlists, knows what’s been watched or played, and can add titles it finds there."
       actions={!plex && (
         <>
           <button className="pill pill-white" onClick={signInPlex}>Connect Plex</button>
-          <button className="pill pill-glass" onClick={() => setJelly((j) => !j)}>Connect Jellyfin or Emby</button>
+          <button className="pill pill-glass" onClick={() => { setJelly((j) => !j); setSubsonic(false); }}>Connect Jellyfin or Emby</button>
+          <button className="pill pill-glass" onClick={() => { setSubsonic((s) => !s); setJelly(false); }}>Connect Navidrome</button>
         </>
       )}
     >
@@ -495,20 +499,20 @@ function Servers() {
               <div className="row-main">
                 <span className="row-title">
                   {s.name}
-                  <StatusPill tone="info">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}</StatusPill>
+                  <StatusPill tone="info">{srvLabel(s.kind)}</StatusPill>
                 </span>
-                <small className="muted">{s.kind === 'plex' ? 'Plex' : s.kind === 'emby' ? 'Emby' : 'Jellyfin'}, {s.settings.url}</small>
+                <small className="muted">{srvLabel(s.kind)}, {s.settings.url}</small>
               </div>
               <div className="row-actions">
                 <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
-                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>
+                {s.kind !== 'subsonic' && <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>}
                 {s.kind === 'plex' && <button className="pill pill-glass" onClick={async () => { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }}>Import history</button>}
                 <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
                 <button className="pill pill-glass pill-danger" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
               </div>
               {open?.id === s.id && (
                 <div className="row-detail">
-                  {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
+                  {open.what === 'folders' ? <ServerFolders id={s.id} kind={s.kind} /> : open.what === 'health' && s.kind !== 'subsonic' ? <ServerHealth id={s.id} /> : <ServerUnmatched id={s.id} />}
                 </div>
               )}
             </li>
@@ -551,6 +555,19 @@ function Servers() {
             { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:8096', required: true },
             { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Dashboard → API Keys in Jellyfin.' },
           ]} onSubmit={async (v) => { await api('/media-servers', { json: { kind: v.kind, name: v.name, settings: { url: v.url, apiKey: v.apiKey } } }); setJelly(false); reload(); }} />
+        </div>
+      )}
+      {subsonic && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Connect Navidrome / OpenSubsonic</strong>
+          </div>
+          <Form submit="Connect" onCancel={() => setSubsonic(false)} fields={[
+            { name: 'name', label: 'Name', placeholder: 'Navidrome', required: true },
+            { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:4533', required: true },
+            { name: 'username', label: 'Username', required: true },
+            { name: 'password', label: 'Password', type: 'password', required: true },
+          ]} onSubmit={async (v) => { await api('/media-servers', { json: { kind: 'subsonic', name: v.name, settings: { url: v.url, username: v.username, password: v.password } } }); setSubsonic(false); reload(); }} />
         </div>
       )}
       {hook && (
@@ -657,7 +674,12 @@ function ServerHealth({ id }: { id: string }) {
   );
 }
 
-type Unmatched = { key: string; type: 'movie' | 'show'; title: string; year: number | null; file: string | null; match: string };
+type Unmatched = { key: string; type: string; title: string; year: number | null; parentTitle?: string | null; file: string | null; match: string };
+type PickKind = 'movie' | 'series' | 'artist' | 'album';
+const pickKindFor = (type: string): PickKind | null =>
+  type === 'movie' ? 'movie' : type === 'show' ? 'series' : type === 'artist' ? 'artist' : type === 'album' ? 'album' : null;
+const unmatchedLabel = (type: string) =>
+  type === 'movie' ? 'Movie' : type === 'show' ? 'Show' : type === 'artist' ? 'Artist' : type === 'album' ? 'Album' : type;
 /** Titles on the server MUSE couldn't match by ID: pick the library title by hand, or ignore them. */
 function ServerUnmatched({ id }: { id: string }) {
   const [ignored, setIgnored] = useState(false);
@@ -676,41 +698,45 @@ function ServerUnmatched({ id }: { id: string }) {
         <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>
       ) : data && (
         <ul className="rows">
-          {data.map((u) => (
-            <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
-              <div className="row-main">
-                <span className="row-title">
-                  <KindTag kind={u.type} />
-                  {u.title}{u.year ? ` (${u.year})` : ''}
-                </span>
-                <small className="muted row-sub">{u.type === 'movie' ? 'Movie' : 'Show'}{u.file ? `, ${u.file}` : ''}</small>
-              </div>
-              <div className="row-actions">
-                {ignored
-                  ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
-                  : <>
-                      <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>
-                      <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
-                    </>}
-              </div>
-              {picking === u.key && <div className="row-detail"><PickTitle kind={u.type === 'movie' ? 'movie' : 'series'} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
-            </li>
-          ))}
+          {data.map((u) => {
+            const pickKind = pickKindFor(u.type);
+            return (
+              <li key={u.key} className={`row${picking === u.key ? ' row-open' : ''}`}>
+                <div className="row-main">
+                  <span className="row-title">
+                    <KindTag kind={u.type} />
+                    {u.title}{u.year ? ` (${u.year})` : ''}
+                  </span>
+                  <small className="muted row-sub">{[unmatchedLabel(u.type), u.parentTitle, u.file].filter(Boolean).join(', ')}</small>
+                </div>
+                <div className="row-actions">
+                  {ignored
+                    ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
+                    : <>
+                        {pickKind && <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>}
+                        <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
+                      </>}
+                </div>
+                {picking === u.key && pickKind && <div className="row-detail"><PickTitle kind={pickKind} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
   );
 }
 
-function PickTitle({ kind, initial, onPick }: { kind: 'movie' | 'series'; initial: string; onPick: (workId: string) => void }) {
+function PickTitle({ kind, initial, onPick }: { kind: PickKind; initial: string; onPick: (workId: string) => void }) {
   const [q, setQ] = useState(initial);
-  const { data } = useApi<{ id: string; kind: string; title: string; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
+  const { data } = useApi<{ id: string; kind: string; title: string; artistName?: string | null; year: number | null }[]>(q.trim() ? `/library/search?q=${encodeURIComponent(q.trim())}&limit=20` : null);
   const hits = data?.filter((h) => h.kind === kind) ?? [];
+  const noun = kind === 'movie' ? 'movie' : kind === 'series' ? 'show' : kind;
   return (
     <div className="settings-stack">
       <label className="stacked-field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
-      {data && hits.length === 0 && <p className="muted">No {kind === 'movie' ? 'movie' : 'show'} in the library by that name. Add it first, then match.</p>}
-      {hits.length > 0 && <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass pill-sm" onClick={() => onPick(h.id)}>{h.title}{h.year ? ` (${h.year})` : ''}</button>)}</div>}
+      {data && hits.length === 0 && <p className="muted">No {noun} in the library by that name. Add it first, then match.</p>}
+      {hits.length > 0 && <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass pill-sm" onClick={() => onPick(h.id)}>{h.title}{h.artistName ? ` · ${h.artistName}` : ''}{h.year ? ` (${h.year})` : ''}</button>)}</div>}
     </div>
   );
 }
@@ -860,7 +886,7 @@ function Indexers() {
         reload={reload}
         options={options}
         emptyText="No indexers configured yet. Import them in one step from Prowlarr or add a Torznab / Newznab indexer by hand."
-        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : 'Torrent'}, ${new URL(r.settings.url).host}`}
+        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : r.implementation === 'slskd' ? 'Soulseek' : 'Torrent'}, ${new URL(r.settings.url).host}`}
       />
       {mode === 'prowlarr' && (
         <div className="settings-subcard">
@@ -877,7 +903,7 @@ function Indexers() {
             <strong>Add indexer manually</strong>
           </div>
           <Form submit="Test and add" onCancel={() => setMode(undefined)} fields={[
-            { name: 'implementation', label: 'Type', type: 'select', options: [['torznab', 'Torznab (torrents)'], ['newznab', 'Newznab (Usenet)']] },
+            { name: 'implementation', label: 'Type', type: 'select', options: [['torznab', 'Torznab (torrents)'], ['newznab', 'Newznab (Usenet)'], ['slskd', 'Soulseek (slskd — music)']] },
             { name: 'name', label: 'Name', required: true },
             { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'https://indexer.example/api' },
             { name: 'apiKey', label: 'API key', type: 'password' },
@@ -900,7 +926,7 @@ const CLIENT_OPTION_FIELDS: Field[] = [
 
 const CLIENTS: [string, string, 'user' | 'key' | 'password'][] = [
   ['qbittorrent', 'qBittorrent', 'user'], ['transmission', 'Transmission', 'user'], ['deluge', 'Deluge', 'password'], ['rtorrent', 'rTorrent', 'user'],
-  ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'],
+  ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'], ['slskd', 'Soulseek (slskd)', 'key'],
 ];
 function Clients() {
   const { data, reload } = useApi<Integration[]>('/download-clients');
@@ -1099,6 +1125,7 @@ function Files() {
       <NamingStudio />
       <SubtitlesPanel />
       <ConfigPanel section="media" />
+      <MusicPostProcessPanel />
     </>
   );
 }
@@ -1218,7 +1245,7 @@ function searchIndex(): Found[] {
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr', 'Tautulli'),
-    ...extra('account', 'Password', 'API key', 'Trakt', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
+    ...extra('account', 'Password', 'API key', 'Trakt', 'ListenBrainz', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
   ];
 }
 
@@ -2282,65 +2309,296 @@ function TraktConnect() {
   );
 }
 
+type MusicPostProcessConfig = { writeTags: boolean; fetchCoverArt: boolean; fetchLyrics: boolean };
+const POST_PROCESS_KEYS: (keyof MusicPostProcessConfig)[] = ['writeTags', 'fetchCoverArt', 'fetchLyrics'];
+
+function MusicPostProcessPanel() {
+  const { data, setData } = useApi<MusicPostProcessConfig>('/settings/music-postprocess');
+  const fieldSeq = useRef<Record<keyof MusicPostProcessConfig, number>>({ writeTags: 0, fetchCoverArt: 0, fetchLyrics: 0 });
+  const pending = useRef<Record<keyof MusicPostProcessConfig, number>>({ writeTags: 0, fetchCoverArt: 0, fetchLyrics: 0 });
+  const confirmed = useRef<MusicPostProcessConfig | undefined>(undefined);
+  if (data && !confirmed.current) confirmed.current = data;
+  if (!data) return null;
+  const save = async (patch: Partial<MusicPostProcessConfig>) => {
+    const keys = Object.keys(patch) as (keyof MusicPostProcessConfig)[];
+    const seqs = {} as Partial<Record<keyof MusicPostProcessConfig, number>>;
+    const prev: Partial<MusicPostProcessConfig> = {};
+    for (const k of keys) {
+      fieldSeq.current[k] += 1;
+      pending.current[k] += 1;
+      seqs[k] = fieldSeq.current[k];
+      prev[k] = data[k];
+    }
+    setData((cur) => (cur ? { ...cur, ...patch } : cur));
+    try {
+      const saved = await api<MusicPostProcessConfig>('/settings/music-postprocess', { method: 'PUT', json: patch });
+      for (const k of keys) pending.current[k] = Math.max(0, pending.current[k] - 1);
+      const reconciled: Partial<MusicPostProcessConfig> = {};
+      for (const k of POST_PROCESS_KEYS) {
+        if (pending.current[k] === 0 && typeof saved?.[k] === 'boolean') reconciled[k] = saved[k];
+      }
+      if (Object.keys(reconciled).length) {
+        confirmed.current = { ...(confirmed.current ?? saved), ...reconciled };
+        setData((cur) => (cur ? { ...cur, ...reconciled } : cur));
+      }
+      toast('Saved music import settings.');
+    } catch (e) {
+      for (const k of keys) pending.current[k] = Math.max(0, pending.current[k] - 1);
+      const rollback: Partial<MusicPostProcessConfig> = {};
+      for (const k of keys) {
+        if (seqs[k] === fieldSeq.current[k]) {
+          const fallback = confirmed.current?.[k] ?? prev[k];
+          if (typeof fallback === 'boolean') rollback[k] = fallback;
+        }
+      }
+      if (Object.keys(rollback).length) {
+        setData((cur) => (cur ? { ...cur, ...rollback } : cur));
+      }
+      toast((e as Error).message);
+    }
+  };
+  return (
+    <Panel title="Music import post-processing" lede="Automatically enrich newly imported albums and individual songs with artwork, synced lyrics, and clean MusicBrainz metadata tags.">
+      <div className="settings-stack">
+        <label className="switch">
+          <input type="checkbox" checked={data.fetchCoverArt} onChange={(e) => void save({ fetchCoverArt: e.target.checked })} />
+          <span>Save <code>cover.jpg</code> from Cover Art Archive into the album folder</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={data.fetchLyrics} onChange={(e) => void save({ fetchLyrics: e.target.checked })} />
+          <span>Download synced <code>.lrc</code> lyrics alongside imported tracks (LRCLIB, keyless)</span>
+        </label>
+        <label className="switch">
+          <input type="checkbox" checked={data.writeTags} onChange={(e) => void save({ writeTags: e.target.checked })} />
+          <span>Write canonical MusicBrainz metadata tags on import (requires <code>ffmpeg</code>)</span>
+        </label>
+      </div>
+    </Panel>
+  );
+}
+
+function ListenBrainzConnect() {
+  const { data, reload } = useApi<{ connected: boolean; username: string | null; hasToken: boolean; scrobble?: boolean }>('/me/listenbrainz');
+  const [username, setUsername] = useState('');
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [scrobbleBusy, setScrobbleBusy] = useState(false);
+  if (!data) return null;
+  const connect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!username.trim()) return;
+    setBusy(true);
+    try {
+      await api('/me/listenbrainz', { method: 'PUT', json: { username: username.trim(), token: token.trim() || null } });
+      toast(`Connected ListenBrainz as ${username.trim()}.`);
+      setUsername('');
+      setToken('');
+      reload();
+    } catch (err) { toast((err as Error).message); } finally { setBusy(false); }
+  };
+  const toggleScrobble = async (on: boolean) => {
+    try {
+      await api('/me/listenbrainz', { method: 'PUT', json: { scrobble: on, ...(token.trim() ? { token: token.trim() } : {}) } });
+      setToken('');
+      toast(on ? 'ListenBrainz scrobbling enabled.' : 'ListenBrainz scrobbling paused.');
+      reload();
+    } catch (err) { toast((err as Error).message); }
+  };
+  const syncScrobbles = async () => {
+    setScrobbleBusy(true);
+    try {
+      const r = await api<{ scrobbled: number; errors: number }>('/me/listenbrainz/scrobble', { method: 'POST' });
+      toast(
+        r.scrobbled && r.errors
+          ? `Scrobbled ${r.scrobbled} track ${r.scrobbled === 1 ? 'play' : 'plays'} to ListenBrainz (${r.errors} ${r.errors === 1 ? 'batch' : 'batches'} failed).`
+          : r.errors
+            ? `Couldn’t scrobble track plays to ListenBrainz (${r.errors} ${r.errors === 1 ? 'error' : 'errors'}).`
+            : r.scrobbled
+              ? `Scrobbled ${r.scrobbled} track ${r.scrobbled === 1 ? 'play' : 'plays'} to ListenBrainz.`
+              : 'All track plays are already synced to ListenBrainz.',
+      );
+    } catch (err) { toast((err as Error).message); } finally { setScrobbleBusy(false); }
+  };
+  return (
+    <div className="settings-subcard">
+      <div className="subcard-head">
+        <span className="row-title">
+          <strong>ListenBrainz</strong>
+          {data.connected ? <StatusPill tone="ok">Connected as {data.username}</StatusPill> : <StatusPill tone="muted">Not connected</StatusPill>}
+        </span>
+        {data.connected && (
+          <button className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/listenbrainz', { method: 'DELETE' }).then(() => { toast('Disconnected ListenBrainz.'); reload(); }, (e: Error) => toast(e.message))}>Disconnect ListenBrainz</button>
+        )}
+      </div>
+      {data.connected ? (
+        <div className="settings-stack">
+          <p className="muted">Your ListenBrainz Weekly Exploration, Weekly Jams, playlists and top charts appear under Music and Lists.</p>
+          {!data.hasToken && (
+            <div className="inline-form">
+              <input aria-label="ListenBrainz user token" type="password" placeholder="Paste ListenBrainz user token to enable scrobbling" value={token} onChange={(e) => setToken(e.target.value)} />
+              <button className="pill pill-glass pill-sm" disabled={!token.trim()} onClick={() => void toggleScrobble(true)}>Save token &amp; enable scrobbling</button>
+            </div>
+          )}
+          {data.hasToken && (
+            <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <label className="switch">
+                <input type="checkbox" checked={Boolean(data.scrobble)} onChange={(e) => void toggleScrobble(e.target.checked)} />
+                <span>Scrobble finished Plexamp &amp; Jellyfin track plays to ListenBrainz</span>
+              </label>
+              {data.scrobble && (
+                <button className="pill pill-glass pill-sm" disabled={scrobbleBusy} onClick={() => void syncScrobbles()}>
+                  {scrobbleBusy ? 'Scrobbling…' : 'Sync plays now'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <form onSubmit={(e) => void connect(e)} className="settings-stack">
+          <p className="muted">Enter your ListenBrainz username to pull Weekly Exploration, Weekly Jams, and your playlists into Music &amp; Lists. You can also save your user token now, then turn on the scrobbling switch after connecting to scrobble track plays.</p>
+          <div className="inline-form">
+            <input aria-label="ListenBrainz username" placeholder="ListenBrainz username" value={username} onChange={(e) => setUsername(e.target.value)} />
+            <input aria-label="User token (optional)" type="password" placeholder="User token (optional, for scrobbling)" value={token} onChange={(e) => setToken(e.target.value)} />
+            <button className="pill pill-white" disabled={busy || !username.trim()}>{busy ? 'Checking…' : 'Connect'}</button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
 // ---------- Lists ----------
 function ListSettings() {
   const me = useMe();
   const admin = !me || me.roles.includes('admin');
-  const { data: subs, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
-  const { data: excluded, reload: reloadEx } = useApi<{ type: 'movie' | 'tv'; tmdbId: number; title: string; reason: string | null; createdAt: string }[]>('/lists/exclusions');
+  const { data: subs, error: subsError, reload } = useApi<Subscription[]>(me ? '/lists/subscriptions' : null);
+  const { data: musicSubs, error: musicSubsError, reload: reloadMusicSubs } = useApi<{ id: string; listId: string; title: string; mode: 'shelf' | 'watchlist' | 'add'; syncedAt: string | null; result: Record<string, number | string> | null }[]>(me ? '/music/lists/subscriptions' : null);
+  const { data: excluded, error: excludedError, reload: reloadEx } = useApi<{ type: 'movie' | 'tv'; tmdbId: number; title: string; reason: string | null; createdAt: string }[]>('/lists/exclusions');
+  const { data: musicExcluded, error: musicExcludedError, reload: reloadMusicEx } = useApi<{ kind: 'artist' | 'album'; mbid: string; title: string; artistName: string | null; reason: string | null; createdAt: string }[]>('/music/lists/exclusions');
   const run = (fn: () => Promise<unknown>, then: () => void) => fn().then(then, (e: Error) => toast(e.message));
   const result = (r: Subscription['result']) => !r ? 'Not checked yet' : r.error ? `Couldn’t check: ${r.error}`
     : (['added', 'requested', 'watchlisted', 'refused', 'left'] as const).filter((k) => Number(r[k])).map((k) => `${r[k]} ${{ added: 'added', requested: 'asked for', watchlisted: 'saved', refused: 'not allowed', left: 'left the list' }[k]}`).join(', ') || 'Nothing new';
+  const totalSubs = (subs?.length ?? 0) + (musicSubs?.length ?? 0);
+  const totalExcluded = (excluded?.length ?? 0) + (musicExcluded?.length ?? 0);
+  const subsPending = (subs === undefined && !subsError) || (musicSubs === undefined && !musicSubsError);
+  const bothSubsReady = subs !== undefined && !subsError && musicSubs !== undefined && !musicSubsError;
+  const excludedPending = (excluded === undefined && !excludedError) || (musicExcluded === undefined && !musicExcludedError);
+  const bothExcludedReady = excluded !== undefined && !excludedError && musicExcluded !== undefined && !musicExcludedError;
   return (
     <>
       <Panel
         title="Your subscriptions"
-        lede="Lists you follow. Muse 360 checks each one every few hours. Subscribe from any list’s page."
+        lede="Movie, TV and music lists you follow. Muse 360 checks each one every few hours. Subscribe from any list’s page."
         actions={<a className="pill pill-glass" href="#/lists">Browse lists</a>}
       >
         {!me ? <div className="settings-empty"><p>Create an account to subscribe to lists.</p></div>
-          : !subs ? <p className="muted">Loading…</p>
-          : subs.length === 0 ? <div className="settings-empty"><p>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</p></div>
+          : bothSubsReady && totalSubs === 0 ? <div className="settings-empty"><p>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</p></div>
           : (
-            <ul className="rows">
-              {subs.map((s) => (
-                <li key={s.id} className="row">
-                  <div className="row-main">
-                    <span className="row-title">
-                      <a href={`#/lists/${s.listId}`}>{s.title}</a>
-                      <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
-                    </span>
-                    <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
-                  </div>
-                  <div className="row-actions">
-                    {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
-                    <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <div className="settings-stack">
+              {subsError && (
+                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                  <p className="s-problem" style={{ margin: 0 }}>Couldn’t load movie and TV subscriptions: {subsError}</p>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+                </div>
+              )}
+              {musicSubsError && (
+                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                  <p className="s-problem" style={{ margin: 0 }}>Couldn’t load music subscriptions: {musicSubsError}</p>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={reloadMusicSubs}>Retry</button>
+                </div>
+              )}
+              {totalSubs > 0 && (
+                <ul className="rows">
+                  {(subs ?? []).map((s) => (
+                    <li key={s.id} className="row">
+                      <div className="row-main">
+                        <span className="row-title">
+                          <a href={`#/lists/${s.listId}`}>{s.title}</a>
+                          <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
+                        </span>
+                        <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
+                      </div>
+                      <div className="row-actions">
+                        {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
+                        <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
+                      </div>
+                    </li>
+                  ))}
+                  {(musicSubs ?? []).map((s) => (
+                    <li key={s.id} className="row">
+                      <div className="row-main">
+                        <span className="row-title">
+                          <KindTag kind="music" />
+                          <a href={`#/lists/music/${s.listId}`}>{s.title}</a>
+                          <StatusPill tone="info">{MODES[s.mode]}</StatusPill>
+                        </span>
+                        <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
+                      </div>
+                      <div className="row-actions">
+                        {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reloadMusicSubs)}>Check now</button>}
+                        <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reloadMusicSubs)}>Unsubscribe</button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {subsPending && <p className="muted">Loading…</p>}
+            </div>
           )}
       </Panel>
       <Panel title="Excluded titles" lede="Titles removed from the library after a list added them. No list adds them again.">
-        {!excluded ? <p className="muted">Loading…</p> : excluded.length === 0 ? <div className="settings-empty"><p>Nothing excluded.</p></div> : (
-          <ul className="rows">
-            {excluded.map((x) => (
-              <li key={`${x.type}-${x.tmdbId}`} className="row">
-                <div className="row-main">
-                  <span className="row-title">
-                    <KindTag kind={x.type} />
-                    {x.title}
-                  </span>
-                  <small className="muted">{x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small>
-                </div>
-                {admin && (
-                  <div className="row-actions">
-                    <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
+        {bothExcludedReady && totalExcluded === 0 ? <div className="settings-empty"><p>Nothing excluded.</p></div> : (
+          <div className="settings-stack">
+            {excludedError && (
+              <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                <p className="s-problem" style={{ margin: 0 }}>Couldn’t load movie and TV exclusions: {excludedError}</p>
+                <button type="button" className="pill pill-glass pill-sm" onClick={reloadEx}>Retry</button>
+              </div>
+            )}
+            {musicExcludedError && (
+              <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+                <p className="s-problem" style={{ margin: 0 }}>Couldn’t load music exclusions: {musicExcludedError}</p>
+                <button type="button" className="pill pill-glass pill-sm" onClick={reloadMusicEx}>Retry</button>
+              </div>
+            )}
+            {totalExcluded > 0 && (
+              <ul className="rows">
+                {(excluded ?? []).map((x) => (
+                  <li key={`${x.type}-${x.tmdbId}`} className="row">
+                    <div className="row-main">
+                      <span className="row-title">
+                        <KindTag kind={x.type} />
+                        {x.title}
+                      </span>
+                      <small className="muted">{x.type === 'tv' ? 'Show' : 'Film'}{x.reason ? ` · ${x.reason}` : ''}</small>
+                    </div>
+                    {admin && (
+                      <div className="row-actions">
+                        <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+                {(musicExcluded ?? []).map((x) => (
+                  <li key={`${x.kind}-${x.mbid}`} className="row">
+                    <div className="row-main">
+                      <span className="row-title">
+                        <KindTag kind="music" />
+                        {x.title}{x.artistName ? ` · ${x.artistName}` : ''}
+                      </span>
+                      <small className="muted">{x.kind === 'artist' ? 'Artist' : 'Album'}{x.reason ? ` · ${x.reason}` : ''}</small>
+                    </div>
+                    {admin && (
+                      <div className="row-actions">
+                        <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/exclusions/${x.kind}/${x.mbid}`, { method: 'DELETE' }), reloadMusicEx)}>Allow again</button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {excludedPending && <p className="muted">Loading…</p>}
+          </div>
         )}
       </Panel>
     </>
@@ -2468,8 +2726,9 @@ function Account() {
       </Panel>
 
       {me && (
-        <Panel title="Connected services" lede="Sync watchlists, scrobble watch history, and browse personalized lists from Trakt.">
+        <Panel title="Connected services" lede="Sync watchlists, scrobble history, and pull personalized lists from Trakt and ListenBrainz.">
           <TraktConnect />
+          <ListenBrainzConnect />
         </Panel>
       )}
 

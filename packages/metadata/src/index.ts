@@ -12,7 +12,29 @@ export {
   type MbMedium,
   type MbTrack,
   type MbRecording,
+  type MbRecordingRelease,
+  type MbCredit,
+  type MbRelation,
+  type MbTag,
+  type MbRating,
+  type MbSeries,
+  type MbSeriesItem,
 } from './musicbrainz.ts';
+export {
+  ListenBrainz,
+  type LbRange,
+  type LbReleaseGroupStat,
+  type LbArtistStat,
+  type LbFreshRelease,
+  type LbSimilarArtist,
+  type LbPlaylistSummary,
+  type LbPlaylistTrack,
+  type LbPlaylist,
+  type LbTopRecording,
+  type LbSubmitListen,
+} from './listenbrainz.ts';
+export { LrcLib, type LyricsResult } from './lrclib.ts';
+export { lookupTrackPreview, type TrackPreview } from './music-preview.ts';
 export { AcoustId, type AcoustIdMatch, type AcoustIdRecording } from './acoustid.ts';
 export { Wikidata, parseWikidataIds, wikidataIdsQuery, type WikidataIds, type WikidataLookup, type WikidataEntity } from './wikidata.ts';
 export {

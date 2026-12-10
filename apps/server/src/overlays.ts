@@ -113,21 +113,25 @@ export function buildOverlayFiltergraph(badges: OverlayBadge[], cfg: OverlayConf
 
   regular.forEach((b, idx) => {
     const w = Math.max(58, b.label.length * 14 + 24);
-    const xExpr = isRight ? `iw-${w}-${pad}` : `${pad}`;
+    // drawbox uses iw/ih; drawtext uses main_w/main_h (w/h).
+    const boxX = isRight ? `iw-${w}-${pad}` : `${pad}`;
+    const txtX = isRight ? `w-${w}-${pad}` : `${pad}`;
     const offset = pad + idx * (pillH + gap);
-    const yExpr = isBottom ? `ih-${offset + pillH}` : `${offset}`;
-    filters.push(`drawbox=x=${xExpr}:y=${yExpr}:w=${w}:h=${pillH}:color=${b.bgHex}@0.92:t=fill`);
+    const boxY = isBottom ? `ih-${offset + pillH}` : `${offset}`;
+    const txtY = isBottom ? `h-${offset + pillH}` : `${offset}`;
+    filters.push(`drawbox=x=${boxX}:y=${boxY}:w=${w}:h=${pillH}:color=${b.bgHex}@0.92:t=fill`);
     filters.push(
-      `drawtext=text='${escapeDrawtext(b.label)}':x=${xExpr}+(${w}-text_w)/2:y=${yExpr}+(${pillH}-text_h)/2:fontsize=18:fontcolor=${b.fgHex}`,
+      `drawtext=text='${escapeDrawtext(b.label)}':x=${txtX}+(${w}-text_w)/2:y=${txtY}+(${pillH}-text_h)/2:fontsize=18:fontcolor=${b.fgHex}`,
     );
   });
 
   if (leaving) {
     const barH = 42;
-    const yExpr = isBottom ? '0' : `ih-${barH}`;
-    filters.push(`drawbox=x=0:y=${yExpr}:w=iw:h=${barH}:color=${leaving.bgHex}@0.92:t=fill`);
+    const boxY = isBottom ? '0' : `ih-${barH}`;
+    const txtY = isBottom ? '0' : `h-${barH}`;
+    filters.push(`drawbox=x=0:y=${boxY}:w=iw:h=${barH}:color=${leaving.bgHex}@0.92:t=fill`);
     filters.push(
-      `drawtext=text='${escapeDrawtext(leaving.label)}':x=(iw-text_w)/2:y=${yExpr}+(${barH}-text_h)/2:fontsize=20:fontcolor=${leaving.fgHex}`,
+      `drawtext=text='${escapeDrawtext(leaving.label)}':x=(w-text_w)/2:y=${txtY}+(${barH}-text_h)/2:fontsize=20:fontcolor=${leaving.fgHex}`,
     );
   }
 
@@ -184,7 +188,20 @@ type CandidateRow = {
   appliedBadges: string[] | null;
 };
 
-async function queryOverlayCandidates(db: pg.Pool, opts: { workIds?: string[]; limit?: number; plexOnly?: boolean } = {}): Promise<CandidateRow[]> {
+const itemLocks = new Map<string, Promise<unknown>>();
+
+/** Serializes apply & restore operations for each (serverId, itemKey) so concurrent calls cannot drop a backup. */
+function withOverlayItemLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = itemLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const cleanup = next.finally(() => {
+    if (itemLocks.get(key) === cleanup) itemLocks.delete(key);
+  });
+  itemLocks.set(key, cleanup);
+  return next;
+}
+
+async function queryOverlayCandidates(db: pg.Pool, opts: { workIds?: string[]; limit?: number; offset?: number; plexOnly?: boolean } = {}): Promise<CandidateRow[]> {
   const { rows } = await db.query<CandidateRow>(
     `with file_facts as (
        select f.work_id,
@@ -228,9 +245,9 @@ async function queryOverlayCandidates(db: pg.Pool, opts: { workIds?: string[]; l
      where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
        and ($1::uuid[] is null or w.id = any ($1::uuid[]))
        and ($2::boolean = false or (m.id is not null and mi.key is not null))
-     order by (ff.resolution = '2160p') desc nulls last, w.added_at desc
-     limit $3`,
-    [opts.workIds?.length ? opts.workIds : null, Boolean(opts.plexOnly), opts.limit ?? 100],
+     order by (ff.resolution = '2160p') desc nulls last, w.added_at desc, w.id asc, m.id asc, mi.key asc
+     limit $3 offset $4`,
+    [opts.workIds?.length ? opts.workIds : null, Boolean(opts.plexOnly), opts.limit ?? 100, opts.offset ?? 0],
   );
   return rows;
 }
@@ -241,87 +258,105 @@ export async function applyOverlays(
   opts: { workIds?: string[]; fetch?: typeof fetch; runner?: OverlayRenderer } = {},
 ): Promise<{ applied: number; skipped: number; failed: number; errors: string[] }> {
   const cfg = await getOverlayConfig(db);
-  const candidates = await queryOverlayCandidates(db, { workIds: opts.workIds, limit: 250, plexOnly: true });
   let applied = 0, skipped = 0, failed = 0;
   const errors: string[] = [];
+  const pageSize = 250;
 
-  for (const row of candidates) {
-    if (!row.serverId || !row.itemKey || !row.serverSettings) continue;
-    const badges = badgesForWork({
-      resolution: row.resolution,
-      hdr: row.hdr ?? [],
-      atmos: row.atmos,
-      voteAverage: row.voteAverage,
-      leavingSoon: row.leavingSoon,
-    }, cfg);
-    const badgeLabels = badges.map((b) => b.label);
+  for (let offset = 0; ; offset += pageSize) {
+    const candidates = await queryOverlayCandidates(db, { workIds: opts.workIds, limit: pageSize, offset, plexOnly: true });
+    if (!candidates.length) break;
 
-    if (!badges.length) {
-      skipped++;
-      continue;
-    }
-    if (row.appliedBadges && row.appliedBadges.join('|') === badgeLabels.join('|')) {
-      skipped++;
-      continue;
-    }
+    for (const row of candidates) {
+      if (!row.serverId || !row.itemKey || !row.serverSettings) continue;
+      const badges = badgesForWork({
+        resolution: row.resolution,
+        hdr: row.hdr ?? [],
+        atmos: row.atmos,
+        voteAverage: row.voteAverage,
+        leavingSoon: row.leavingSoon,
+      }, cfg);
+      const badgeLabels = badges.map((b) => b.label);
 
-    const server: ServerRow = {
-      id: row.serverId,
-      kind: 'plex',
-      name: row.serverName ?? 'Plex',
-      settings: row.serverSettings as ServerRow['settings'],
-    };
-
-    try {
-      const { rows: [existing] } = await db.query<{ original_poster_b64: string | null; original_poster_url: string | null }>(
-        `select original_poster_b64, original_poster_url from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
-        [row.workId, row.serverId, row.itemKey],
-      );
-
-      let originalBytes: Uint8Array | null = existing?.original_poster_b64
-        ? new Uint8Array(Buffer.from(existing.original_poster_b64, 'base64'))
-        : null;
-      let originalUrl: string | null = existing?.original_poster_url ?? null;
-
-      if (!originalBytes) {
-        await withPlex(db, server, opts.fetch, async (p) => {
-          const info = await p.mediaInfo(row.itemKey!).catch(() => null);
-          if (info?.thumb) {
-            originalUrl = info.thumb;
-            const dl = await p.downloadThumb(info.thumb);
-            originalBytes = dl.bytes;
-          }
-        });
-      }
-
-      if (!originalBytes && row.posterPath) {
-        const tmdbUrl = `https://image.tmdb.org/t/p/w500${row.posterPath}`;
-        originalUrl = tmdbUrl;
-        const res = await (opts.fetch ?? fetch)(tmdbUrl);
-        if (res.ok) originalBytes = new Uint8Array(await res.arrayBuffer());
-      }
-
-      if (!originalBytes) {
+      if (!badges.length) {
         skipped++;
         continue;
       }
 
-      const rendered = await renderOverlayImage(originalBytes, badges, cfg, opts.runner);
+      const server: ServerRow = {
+        id: row.serverId,
+        kind: 'plex',
+        name: row.serverName ?? 'Plex',
+        settings: row.serverSettings as ServerRow['settings'],
+      };
 
-      await db.query(
-        `insert into poster_overlay_backup (work_id, server_id, item_key, original_poster_url, original_poster_b64, applied_badges, applied_at)
-         values ($1, $2, $3, $4, $5, $6, now())
-         on conflict (work_id, server_id, item_key)
-         do update set applied_badges = excluded.applied_badges, applied_at = now()`,
-        [row.workId, row.serverId, row.itemKey, originalUrl, Buffer.from(originalBytes).toString('base64'), badgeLabels],
-      );
+      const outcome = await withOverlayItemLock(`${row.serverId}:${row.itemKey}`, async (): Promise<'applied' | 'skipped' | string> => {
+        try {
+          const { rows: [existing] } = await db.query<{ original_poster_b64: string | null; original_poster_url: string | null; applied_badges: string[] }>(
+            `select original_poster_b64, original_poster_url, applied_badges from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
+            [row.workId, row.serverId, row.itemKey],
+          );
 
-      await withPlex(db, server, opts.fetch, (p) => p.uploadPoster(row.itemKey!, rendered, 'image/jpeg'));
-      applied++;
-    } catch (err) {
-      failed++;
-      errors.push(`${row.title}: ${(err as Error).message}`);
+          if (existing?.applied_badges?.length && existing.applied_badges.join('|') === badgeLabels.join('|')) {
+            return 'skipped';
+          }
+
+          let originalBytes: Uint8Array | null = existing?.original_poster_b64
+            ? new Uint8Array(Buffer.from(existing.original_poster_b64, 'base64'))
+            : null;
+          let originalUrl: string | null = existing?.original_poster_url ?? null;
+
+          if (!originalBytes) {
+            await withPlex(db, server, opts.fetch, async (p) => {
+              const info = await p.mediaInfo(row.itemKey!).catch(() => null);
+              if (info?.thumb) {
+                originalUrl = info.thumb;
+                const dl = await p.downloadThumb(info.thumb);
+                originalBytes = dl.bytes;
+              }
+            });
+          }
+
+          if (!originalBytes && row.posterPath) {
+            const tmdbUrl = `https://image.tmdb.org/t/p/w500${row.posterPath}`;
+            originalUrl = tmdbUrl;
+            const res = await (opts.fetch ?? fetch)(tmdbUrl);
+            if (res.ok) originalBytes = new Uint8Array(await res.arrayBuffer());
+          }
+
+          if (!originalBytes) return 'skipped';
+
+          const rendered = await renderOverlayImage(originalBytes, badges, cfg, opts.runner);
+
+          // Persist clean original backup first without overwriting prior applied_badges until upload succeeds.
+          await db.query(
+            `insert into poster_overlay_backup (work_id, server_id, item_key, original_poster_url, original_poster_b64, applied_badges, applied_at)
+             values ($1, $2, $3, $4, $5, '{}', now())
+             on conflict (work_id, server_id, item_key) do nothing`,
+            [row.workId, row.serverId, row.itemKey, originalUrl, Buffer.from(originalBytes).toString('base64')],
+          );
+
+          await withPlex(db, server, opts.fetch, (p) => p.uploadPoster(row.itemKey!, rendered, 'image/jpeg'));
+
+          await db.query(
+            `update poster_overlay_backup set applied_badges = $4, applied_at = now()
+             where work_id = $1 and server_id = $2 and item_key = $3`,
+            [row.workId, row.serverId, row.itemKey, badgeLabels],
+          );
+          return 'applied';
+        } catch (err) {
+          return `${row.title}: ${(err as Error).message}`;
+        }
+      });
+
+      if (outcome === 'applied') applied++;
+      else if (outcome === 'skipped') skipped++;
+      else {
+        failed++;
+        errors.push(outcome);
+      }
     }
+
+    if (candidates.length < pageSize) break;
   }
 
   if (applied > 0) {
@@ -337,10 +372,9 @@ export async function restoreOverlays(
 ): Promise<{ restored: number; failed: number; errors: string[] }> {
   const { rows } = await db.query<{
     work_id: string; server_id: string; item_key: string;
-    original_poster_url: string | null; original_poster_b64: string | null;
     title: string; server_name: string; server_settings: ServerRow['settings'];
   }>(
-    `select b.work_id, b.server_id, b.item_key, b.original_poster_url, b.original_poster_b64,
+    `select b.work_id, b.server_id, b.item_key,
             w.title, m.name as server_name, m.settings as server_settings
      from poster_overlay_backup b
      join work w on w.id = b.work_id
@@ -354,22 +388,33 @@ export async function restoreOverlays(
 
   for (const r of rows) {
     const server: ServerRow = { id: r.server_id, kind: 'plex', name: r.server_name, settings: r.server_settings };
-    try {
-      await withPlex(db, server, opts.fetch, async (p) => {
-        if (r.original_poster_b64) {
-          await p.uploadPoster(r.item_key, new Uint8Array(Buffer.from(r.original_poster_b64, 'base64')), 'image/jpeg');
-        } else if (r.original_poster_url && /^https?:\/\//i.test(r.original_poster_url)) {
-          await p.setPoster(r.item_key, r.original_poster_url);
-        }
-      });
-      await db.query(
-        `delete from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
-        [r.work_id, r.server_id, r.item_key],
-      );
-      restored++;
-    } catch (err) {
+    const outcome = await withOverlayItemLock(`${r.server_id}:${r.item_key}`, async (): Promise<'restored' | 'missing' | string> => {
+      try {
+        const { rows: [cur] } = await db.query<{ original_poster_url: string | null; original_poster_b64: string | null }>(
+          `select original_poster_url, original_poster_b64 from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
+          [r.work_id, r.server_id, r.item_key],
+        );
+        if (!cur) return 'missing';
+        await withPlex(db, server, opts.fetch, async (p) => {
+          if (cur.original_poster_b64) {
+            await p.uploadPoster(r.item_key, new Uint8Array(Buffer.from(cur.original_poster_b64, 'base64')), 'image/jpeg');
+          } else if (cur.original_poster_url && /^https?:\/\//i.test(cur.original_poster_url)) {
+            await p.setPoster(r.item_key, cur.original_poster_url);
+          }
+        });
+        await db.query(
+          `delete from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
+          [r.work_id, r.server_id, r.item_key],
+        );
+        return 'restored';
+      } catch (err) {
+        return `${r.title}: ${(err as Error).message}`;
+      }
+    });
+    if (outcome === 'restored') restored++;
+    else if (outcome !== 'missing') {
       failed++;
-      errors.push(`${r.title}: ${(err as Error).message}`);
+      errors.push(outcome);
     }
   }
 

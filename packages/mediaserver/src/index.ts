@@ -62,4 +62,12 @@ export {
   type JellyfinTask,
   type JellyfinHealth,
 } from './jellyfin.ts';
+export {
+  SubsonicServer,
+  type SubsonicOptions,
+  type SubsonicFolder,
+  type SubsonicSong,
+  type SubsonicPlaylist,
+  type SubsonicNowPlaying,
+} from './subsonic.ts';
 export { retentionCandidates, type RetentionItem, type RetentionRule, type RetentionCandidate } from './retention.ts';

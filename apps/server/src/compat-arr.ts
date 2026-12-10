@@ -43,7 +43,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     const prefix = `/api/compat/${kind}/api/v3`;
     const isRadarr = kind === 'radarr';
     const workKind = isRadarr ? 'movie' : 'series';
-    const rootKind = isRadarr ? 'movie' : 'tv';
+    const rootKind = workKind;
 
     app.get(`${prefix}/system/status`, async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
@@ -132,14 +132,14 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       const offset = (page - 1) * pageSize;
       const { rows } = await db.query<{
         id: string; work_id: string; status: string; release: { title?: string; protocol?: string; sizeBytes?: number; indexer?: string };
-        error: string | null; created_at: string; work_title: string; client_name: string | null;
+        error: string | null; grabbed_at: string; work_title: string; client_name: string | null;
       }>(
-        `select g.id, g.work_id, g.status, g.release, g.error, g.created_at, w.title as work_title, dc.name as client_name
+        `select g.id, g.work_id, g.status, g.release, g.error, g.grabbed_at, w.title as work_title, dc.name as client_name
          from grab g
          join work w on w.id = g.work_id
          left join download_client dc on dc.id = g.client_id
          where w.kind = $1 and g.status in ('grabbed', 'downloading', 'importing')
-         order by g.created_at desc
+         order by g.grabbed_at desc
          limit $2 offset $3`,
         [workKind, pageSize, offset],
       );
@@ -159,7 +159,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
         protocol: r.release?.protocol === 'usenet' ? 'usenet' : 'torrent',
         downloadClient: r.client_name ?? 'Download client',
         indexer: r.release?.indexer ?? '',
-        added: r.created_at,
+        added: r.grabbed_at,
         errorMessage: r.error ?? undefined,
       }));
       return { page, pageSize, sortKey: 'timeleft', sortDirection: 'ascending', totalRecords, records };
@@ -298,18 +298,23 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     });
 
     /** autobrr native Sonarr/Radarr release push compatibility! */
-    app.post<{ Body: PushReleaseInput }>(`${prefix}/release/push`, async (req, reply) => {
+    app.post<{ Body: PushReleaseInput & { size?: number } }>(`${prefix}/release/push`, async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
-      const result = await pushRelease(db, req.body, f);
+      const body = req.body ?? ({} as PushReleaseInput & { size?: number });
+      const normalized: PushReleaseInput = {
+        ...body,
+        sizeBytes: body.sizeBytes ?? (typeof body.size === 'number' && Number.isFinite(body.size) ? body.size : undefined),
+      };
+      const result = await pushRelease(db, normalized, f);
       const approved = result.decision === 'grabbed' || result.decision === 'would-grab' || result.decision === 'delayed';
-      return reply.code(200).send({
+      return reply.code(200).send([{
         ...result,
         approved,
         rejected: !approved,
         rejections: result.rejections.length ? result.rejections : (approved ? [] : [result.verdict || 'Rejected']),
-        title: req.body?.title ?? '',
-        guid: req.body?.guid ?? '',
-      });
+        title: body.title ?? '',
+        guid: body.guid ?? '',
+      }]);
     });
 
     /** Command triggers from mobile *arr clients (Search, RssSync, Refresh). */
@@ -333,8 +338,8 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
         await enqueue(db, 'rss-sync', {}, { dedupeKey: 'compat:rss-sync', priority: 10 });
         queued.push('rss-sync');
       } else if (/^missing(movies|episode)search$/i.test(cmd)) {
-        await enqueue(db, 'search-missing', {}, { dedupeKey: 'compat:search-missing', priority: 10 });
-        queued.push('search-missing');
+        await enqueue(db, 'search-missing', { kind: workKind }, { dedupeKey: `compat:search-missing:${workKind}`, priority: 10 });
+        queued.push(`search-missing:${workKind}`);
       } else if (/^(moviessearch|seriessearch|refreshmovie|refreshseries)$/i.test(cmd)) {
         const wantedIds = new Set<number>([...(req.body.movieIds ?? []), ...(req.body.seriesId ? [req.body.seriesId] : [])]);
         const { rows } = await db.query<{ id: string }>(`select id from work where added_at is not null and kind = $1 and status = 'active'`, [workKind]);
@@ -346,8 +351,8 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
           }
         }
       } else {
-        await enqueue(db, 'search-missing', {}, { dedupeKey: 'compat:search-missing' });
-        queued.push('search-missing');
+        await enqueue(db, 'search-missing', { kind: workKind }, { dedupeKey: `compat:search-missing:${workKind}` });
+        queued.push(`search-missing:${workKind}`);
       }
       return reply.code(201).send({
         id: Math.floor(Date.now() / 1000) & 0x7fff_ffff,
@@ -358,6 +363,23 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
         started: new Date().toISOString(),
       });
     });
+  }
+
+  async function resolveCompatRouting(kind: 'movie' | 'series', rootFolderPath?: string, qualityProfileId?: number): Promise<{ rootFolderId?: string; targetId?: string; error?: string }> {
+    let rootFolderId: string | undefined;
+    if (rootFolderPath !== undefined && rootFolderPath !== '') {
+      const { rows: [rf] } = await db.query<{ id: string }>(`select id from root_folder where path = $1 and kind = $2 limit 1`, [rootFolderPath, kind]);
+      if (!rf) return { error: `Unknown ${kind} rootFolderPath: ${rootFolderPath}` };
+      rootFolderId = rf.id;
+    }
+    let targetId: string | undefined;
+    if (qualityProfileId !== undefined) {
+      const { rows } = await db.query<{ id: string }>(`select id from quality_target`);
+      const hit = rows.find((r) => stableArrId(r.id) === qualityProfileId);
+      if (!hit) return { error: `Unknown qualityProfileId: ${qualityProfileId}` };
+      targetId = hit.id;
+    }
+    return { rootFolderId, targetId };
   }
 
   // ---------- Radarr /movie ----------
@@ -434,15 +456,17 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
       if (!tmdb) return reply.code(503).send({ error: 'TMDB key not configured' });
+      const routing = await resolveCompatRouting('movie', req.body.rootFolderPath, req.body.qualityProfileId);
+      if (routing.error) return reply.code(400).send({ error: routing.error });
       const added = await addToLibrary(db, tmdb, 'movie', req.body.tmdbId);
       if (req.body.monitored === false) {
         await db.query(`update work set monitored = false where id = $1`, [added.id]);
       }
-      if (req.body.rootFolderPath) {
-        await db.query(
-          `update work set root_folder_id = (select id from root_folder where path = $2 limit 1) where id = $1`,
-          [added.id, req.body.rootFolderPath],
-        );
+      if (routing.rootFolderId) {
+        await db.query(`update work set root_folder_id = $2 where id = $1`, [added.id, routing.rootFolderId]);
+      }
+      if (routing.targetId) {
+        await db.query(`update work set target_id = $2 where id = $1`, [added.id, routing.targetId]);
       }
       if (req.body.addOptions?.searchForMovie) {
         await enqueue(db, 'search-work', { workId: added.id }, { dedupeKey: `search-work:${added.id}`, priority: 10 });
@@ -521,7 +545,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     });
   });
 
-  app.post<{ Body: { tvdbId?: number; tmdbId?: number; monitored?: boolean; rootFolderPath?: string; addOptions?: { searchForMissingEpisodes?: boolean } } }>(
+  app.post<{ Body: { tvdbId?: number; tmdbId?: number; monitored?: boolean; rootFolderPath?: string; qualityProfileId?: number; addOptions?: { searchForMissingEpisodes?: boolean } } }>(
     '/api/compat/sonarr/api/v3/series',
     {
       schema: {
@@ -532,6 +556,7 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
             tmdbId: { type: 'integer', minimum: 1 },
             monitored: { type: 'boolean' },
             rootFolderPath: { type: 'string' },
+            qualityProfileId: { type: 'integer' },
             addOptions: { type: 'object', properties: { searchForMissingEpisodes: { type: 'boolean' } } },
           },
         },
@@ -540,6 +565,8 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
     async (req, reply) => {
       if (!requireAdmin(req, reply)) return;
       if (!tmdb) return reply.code(503).send({ error: 'TMDB key not configured' });
+      const routing = await resolveCompatRouting('series', req.body.rootFolderPath, req.body.qualityProfileId);
+      if (routing.error) return reply.code(400).send({ error: routing.error });
       let resolvedTmdbId = req.body.tmdbId;
       if (!resolvedTmdbId && req.body.tvdbId) {
         const found = await tmdb.get<{ tv_results?: { id: number }[] }>(`/find/${req.body.tvdbId}`, { external_source: 'tvdb_id' }).catch(() => null);
@@ -550,14 +577,25 @@ export function compatArrRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: Co
       if (req.body.monitored === false) {
         await db.query(`update work set monitored = false where id = $1`, [added.id]);
       }
-      if (req.body.rootFolderPath) {
-        await db.query(
-          `update work set root_folder_id = (select id from root_folder where path = $2 limit 1) where id = $1`,
-          [added.id, req.body.rootFolderPath],
-        );
+      if (routing.rootFolderId) {
+        await db.query(`update work set root_folder_id = $2 where id = $1`, [added.id, routing.rootFolderId]);
+      }
+      if (routing.targetId) {
+        await db.query(`update work set target_id = $2 where id = $1`, [added.id, routing.targetId]);
       }
       if (req.body.addOptions?.searchForMissingEpisodes) {
-        await enqueue(db, 'search-work', { workId: added.id }, { dedupeKey: `search-work:${added.id}`, priority: 10 });
+        const { rows: [epCount] } = await db.query<{ n: number }>(`select count(*)::int as n from unit where work_id = $1 and kind = 'episode'`, [added.id]);
+        if ((epCount?.n ?? 0) > 0) {
+          await enqueue(db, 'search-work', { workId: added.id }, { dedupeKey: `search-work:${added.id}`, priority: 10 });
+        } else {
+          // Run episode sync first and trigger search-work automatically once episode units exist.
+          await db.query(
+            `update job set payload = payload || '{"searchAfter": true}'::jsonb, priority = greatest(priority, 10)
+             where dedupe_key = $1 and status = 'queued'`,
+            [`sync-episodes:${added.id}`],
+          );
+          await enqueue(db, 'sync-episodes', { workId: added.id, searchAfter: true }, { dedupeKey: `sync-episodes:${added.id}`, priority: 10 });
+        }
       }
       await logActivity(db, { kind: 'library', workId: added.id, message: `Added ${added.title} via Sonarr v3 bridge` });
       const [series] = await loadSonarrSeries({ tmdbId: resolvedTmdbId });

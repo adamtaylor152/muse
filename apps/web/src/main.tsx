@@ -16,6 +16,7 @@ import { LibraryImportPage } from './library-import.tsx';
 import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
+import { MusicAlbumPage, MusicArtistPage, MusicHub, MusicListPage, MusicSongPage } from './music.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
 
@@ -29,7 +30,10 @@ const routeTree = root.addChildren([
   page('/', Home),
   page('/movies', () => <Library type="movie" />),
   page('/tv', () => <Library type="tv" />),
-  page('/music', () => <Library type="music" />),
+  page('/music', MusicHub),
+  page('/music/artist/$mbid', MusicArtistPage),
+  page('/music/album/$mbid', MusicAlbumPage),
+  page('/music/song/$mbid', MusicSongPage),
   page('/title/$id', Title),
   page('/person/$id', PersonPage),
   page('/work/$id', WorkPage),
@@ -37,6 +41,7 @@ const routeTree = root.addChildren([
   page('/requests', Requests),
   page('/watchlist', WatchlistPage),
   page('/lists', ListsPage),
+  page('/lists/music/$id', MusicListPage),
   page('/lists/$id', ListPage),
   page('/calendar', Calendar),
   page('/history', History),

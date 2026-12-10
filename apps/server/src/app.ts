@@ -23,6 +23,9 @@ import { collectionRoutes } from './smart-collections.ts';
 import { watchedRoutes } from './watched.ts';
 import { ratingsRoutes } from './ratings.ts';
 import { musicRoutes } from './music.ts';
+import { musicDiscoverRoutes } from './music-discover.ts';
+import { musicListRoutes } from './music-lists.ts';
+import { musicPowerRoutes } from './music-power.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
 import { franchiseRoutes } from './franchises.ts';
@@ -94,7 +97,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   }, async (req) => librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap)));
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
-      type: { enum: ['movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
+      type: { enum: ['movie', 'tv', 'music'] }, kind: { enum: ['artist', 'album', 'track'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
       decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, tag: { type: 'string', maxLength: 60 }, monitored: { type: 'boolean' },
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
@@ -144,7 +147,11 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   collectionRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
-  musicRoutes(app, { db, fetch: fetchImpl });
+  const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
+  musicRoutes(app, { db, fetch: musicFetch });
+  musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });
+  musicListRoutes(app, { db, fetch: musicFetch, agg });
+  musicPowerRoutes(app, { db, fetch: musicFetch });
   systemRoutes(app, { db, fetch: fetchImpl });
   franchiseRoutes(app, { db, tmdb });
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });

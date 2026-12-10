@@ -19,6 +19,7 @@ import { savePlexToken, setAccountToken } from '../../apps/server/src/identity.t
 import { refreshPlays } from '../../apps/server/src/plays.ts';
 import { librarySnapshot } from '../../apps/server/src/stats.ts';
 import { addToLibrary, saveTmdbRecord, type TmdbType } from '../../apps/server/src/library.ts';
+import { addArtist, COVER, musicBrainz, syncAlbumTracks } from '../../apps/server/src/music.ts';
 import { migrate } from '../../apps/server/src/migrate.ts';
 import { createRequest } from '../../apps/server/src/routes-people.ts';
 import { mapFileUnits } from '../../apps/server/src/scanner.ts';
@@ -72,7 +73,8 @@ c.release();
 rmSync(ROOT, { recursive: true, force: true });
 const MOVIES = join(ROOT, 'library/Movies');
 const TV = join(ROOT, 'library/TV');
-for (const d of [MOVIES, TV, join(ROOT, 'downloads'), join(ROOT, 'incoming')]) mkdirSync(d, { recursive: true });
+const MUSIC = join(ROOT, 'library/Music');
+for (const d of [MOVIES, TV, MUSIC, join(ROOT, 'downloads'), join(ROOT, 'incoming')]) mkdirSync(d, { recursive: true });
 
 /** An empty file that reports the size a real one would have (sparse: takes no disk space). */
 function fakeFile(path: string, bytes: number) {
@@ -101,7 +103,7 @@ for (const who of ['sam', 'jordan']) {
 }
 
 // ---------- Folders, indexers, download clients ----------
-await db.query(`insert into root_folder (path, kind) values ($1, 'movie'), ($2, 'series')`, [MOVIES, TV]);
+await db.query(`insert into root_folder (path, kind) values ($1, 'movie'), ($2, 'series'), ($3, 'music')`, [MOVIES, TV, MUSIC]);
 await db.query(
   `insert into indexer (name, implementation, settings, priority) values
      ('Usenet Central', 'newznab', $1, 10), ('Open Tracker', 'torznab', $2, 25)`,
@@ -473,12 +475,125 @@ await db.query(
 );
 await refreshPlays(db);
 
-// Sample Smart Collections (4K Dolby Vision & Seasonal Holiday Movies)
+// Sample Smart Collections (4K Dolby Vision, Seasonal Holiday Movies, and Lossless FLAC Music)
 await db.query(
   `insert into smart_collection (name, description, media_type, rules, season_start, season_end, pin_to_home, sort_by) values
      ('4K Dolby Vision', 'Reference 4K Dolby Vision movies in the library.', 'movie', '{"resolution":"2160p","hdr":"DV"}', null, null, true, 'added'),
-     ('Holiday Movies', 'Auto-pinned to Plex Home during the holiday season.', 'movie', '{"genres":["Family","Comedy"]}', '11-25', '01-05', true, 'rating')`,
+     ('Holiday Movies', 'Auto-pinned to Plex Home during the holiday season.', 'movie', '{"genres":["Family","Comedy"]}', '11-25', '01-05', true, 'rating'),
+     ('Lossless FLAC Albums', 'Every lossless studio album in the music library.', 'album', '{"lossless":true}', null, null, false, 'year')`,
 );
+
+// ---------- Music library, wantlist & subscribed chart ----------
+const { rows: [musicRoot] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' limit 1`);
+const mb = musicBrainz(paced);
+const MUSIC_ARTISTS: { mbid: string; name: string; days: number; flacAlbums: { title: string; bitDepth: number; sampleRate: number; mbPerTrack: number }[] }[] = [
+  {
+    mbid: 'a74b1b7f-71a5-4011-9441-d0b5e4122711', name: 'Radiohead', days: 45,
+    flacAlbums: [
+      { title: 'In Rainbows', bitDepth: 16, sampleRate: 44100, mbPerTrack: 34 },
+      { title: 'OK Computer', bitDepth: 24, sampleRate: 96000, mbPerTrack: 78 },
+    ],
+  },
+  {
+    mbid: '056e4f3e-d505-4dad-8ec1-d04f521cbb56', name: 'Daft Punk', days: 28,
+    flacAlbums: [
+      { title: 'Random Access Memories', bitDepth: 24, sampleRate: 88200, mbPerTrack: 86 },
+      { title: 'Discovery', bitDepth: 16, sampleRate: 44100, mbPerTrack: 36 },
+    ],
+  },
+  {
+    mbid: 'aebbb417-0d18-4fec-a2e2-ce9663d08d0f', name: 'Khruangbin', days: 12,
+    flacAlbums: [
+      { title: 'The Universe Smiles Upon You', bitDepth: 16, sampleRate: 44100, mbPerTrack: 30 },
+    ],
+  },
+];
+for (const a of MUSIC_ARTISTS) {
+  try {
+    const artistId = await addArtist(db, mb, a.mbid, 'all', musicRoot?.id ?? null, paced);
+    console.log(`Added artist ${a.name}`);
+    const artistFolder = join(MUSIC, a.name);
+    await db.query(`update work set added_at = $2, path = $3 where id = $1`, [artistId, ago(a.days), artistFolder]);
+    for (const spec of a.flacAlbums) {
+      const { rows: [album] } = await db.query<{ id: string; title: string; year: number | null }>(
+        `select id, title, year from work where kind = 'album' and metadata->>'parentWorkId' = $1 and lower(title) = lower($2) limit 1`,
+        [artistId, spec.title],
+      );
+      if (!album) continue;
+      await syncAlbumTracks(db, mb, album.id);
+      const { rows: tracks } = await db.query<{ id: string; title: string; disc: number; track: number }>(
+        `select id, title, coalesce((numbering->>'disc')::int, 1) as disc,
+           coalesce(case when jsonb_typeof(numbering->'track') = 'number' then (numbering->>'track')::int end, 1) as track
+         from unit where work_id = $1 and kind = 'track' order by disc, track`,
+        [album.id],
+      );
+      const albumFolder = join(artistFolder, `${album.title}${album.year ? ` (${album.year})` : ''}`);
+      await db.query(`update work set path = $2, added_at = $3 where id = $1`, [album.id, albumFolder, ago(a.days - 1)]);
+      for (const tr of tracks) {
+        const clean = tr.title.replace(/[:/\\?*"<>|]/g, '');
+        const fname = `${pad(tr.disc)}-${pad(tr.track)} ${clean}.flac`;
+        const p = join(albumFolder, fname);
+        const bytes = Math.round(spec.mbPerTrack * 1024 * 1024);
+        fakeFile(p, bytes);
+        await db.query(
+          `insert into file (work_id, path, size, unit_ids, release_title, facts, imported_at)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            album.id,
+            p,
+            bytes,
+            [tr.id],
+            `${a.name} - ${album.title} (${album.year ?? ''}) [FLAC ${spec.bitDepth}bit-${spec.sampleRate / 1000}kHz]`,
+            { format: 'FLAC', audioFormat: 'FLAC', bitDepth: spec.bitDepth, sampleRate: spec.sampleRate, lossless: true },
+            ago(a.days - 1),
+          ],
+        );
+      }
+      if (tracks.length) {
+        await db.query(`insert into activity (at, kind, work_id, message) values ($1, 'imported', $2, $3)`, [
+          ago(a.days - 1), album.id, `Imported ${tracks.length} FLAC tracks for ${album.title}`,
+        ]);
+      }
+    }
+  } catch (e) {
+    console.log(`Skipped music artist ${a.name}: ${(e as Error).message}`);
+  }
+}
+// Nudge one uncollected album into next week so Calendar → Music has an upcoming release to show (preview only).
+await db.query(
+  `update work set metadata = jsonb_set(metadata, '{releaseDate}', to_jsonb((current_date + 4)::text))
+   where id = (
+     select w.id from work w left join file f on f.work_id = w.id
+     where w.kind = 'album' and w.status = 'active' and w.monitored and f.id is null
+     order by w.year desc nulls last limit 1
+   )`,
+);
+// Keep startup snappy: don't flood MusicBrainz with track syncs for every back-catalog album immediately.
+await db.query(`delete from job where kind = 'sync-album-tracks'`);
+
+// Music Wantlist items for owner so Watchlist → Music has items right away.
+const { rows: [ownerRow] } = await db.query<{ id: string }>(`select id from app_user where username = $1`, [owner]);
+if (ownerRow) {
+  const WANT_MUSIC = [
+    ['album', 'f22d8d59-9a0b-4b88-b6a5-8e9c92a76f45', 'Migration', 'Bonobo', 2017, 2],
+    ['album', 'e85b8c7c-2f2f-3b31-a8d7-8b6e10b82d65', 'Music Has the Right to Children', 'Boards of Canada', 1998, 5],
+    ['artist', '69158f97-4c07-4c4e-baf8-4e4ab1ed666e', 'Boards of Canada', null, 1986, 6],
+  ] as const;
+  for (const [kind, mbid, title, artist, year, daysAgo] of WANT_MUSIC) {
+    await db.query(
+      `insert into music_watchlist_item (user_id, kind, mbid, title, artist_name, year, cover_url, source, added_at)
+       values ($1, $2, $3, $4, $5, $6, $7, 'muse', now() - $8 * interval '1 day') on conflict do nothing`,
+      [ownerRow.id, kind, mbid, title, artist, year, kind === 'album' ? COVER(mbid) : null, daysAgo],
+    );
+  }
+  // One subscribed Music Chart (Fresh & upcoming albums) so Music → Lists and Settings → Lists show an active subscription.
+  await db.query(
+    `insert into music_list_subscription (user_id, list_id, title, mode, options)
+     values ($1, 'music-fresh-releases', 'Fresh & upcoming albums', 'shelf', '{}')
+     on conflict do nothing`,
+    [ownerRow.id],
+  );
+}
 
 // A couple of files in a folder to try Import files on.
 fakeFile(join(ROOT, 'incoming/Past.Lives.2023.1080p.BluRay.x264.DTS-NORTHWIND/Past.Lives.2023.1080p.BluRay.x264.DTS-NORTHWIND.mkv'), 9 * GB);

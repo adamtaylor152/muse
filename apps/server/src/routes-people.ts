@@ -13,7 +13,7 @@ import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
 import { sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, syncEpisodes, upsertWork, type TmdbType } from './library.ts';
-import { addAlbum, addArtist, musicBrainz } from './music.ts';
+import { addAlbum, addArtist, addTrack, COVER, musicBrainz, pickPrimaryRelease } from './music.ts';
 import { getRetentionConfig, recycleWork, rescueFromRetention, runRetention, syncLeavingSoonCollections, type RetentionConfig } from './retention.ts';
 import { attentionActions } from './routes-core.ts';
 import { playUrlFor, redact } from './routes-mediaserver.ts';
@@ -164,7 +164,16 @@ const REQ_SELECT = `
   left join app_user u on u.id = r.user_id left join app_user d on d.id = r.decided_by`;
 
 export type RequestBody = { type: TmdbType; tmdbId: number; seasons?: number[]; episodes?: Record<string, number[]>; is4k?: boolean; note?: string };
-export type MusicRequestBody = { type: 'artist' | 'album'; mbid: string; title?: string; artistName?: string; year?: number | null; note?: string };
+export type MusicRequestBody = {
+  type: 'artist' | 'album' | 'track';
+  mbid: string;
+  title?: string;
+  artistName?: string;
+  albumTitle?: string;
+  albumMbid?: string;
+  year?: number | null;
+  note?: string;
+};
 const out = (code: number, body: unknown) => ({ code, body });
 
 function normalizeEpisodes(raw?: Record<string, number[]>): Record<string, number[]> {
@@ -265,24 +274,42 @@ async function approveWork(
     await enqueue(d, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
   } else if (type === 'tv' && seasons?.length) {
     await d.query(`update work set metadata = metadata || jsonb_build_object('importedMonitoring', $2::jsonb) where id = $1`, [workId, Object.fromEntries(seasons.map((s) => [s, true]))]);
+    await enqueue(d, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
+  } else {
+    await enqueue(d, 'search-work', { workId }, { dedupeKey: `search-work:${workId}` });
   }
 }
 
-/** First-class music requests (artists or individual albums via MusicBrainz). */
+/** First-class music requests (artists, individual albums, or single songs via MusicBrainz). */
 export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: User | undefined, body: MusicRequestBody): Promise<{ code: number; body: unknown }> {
   if (u && !can(u, 'request')) return out(403, { error: 'Your account can’t make requests' });
   const mb = musicBrainz(f);
   const kind = body.type;
-  const ns = kind === 'artist' ? 'artist' : 'release_group';
+  const ns = kind === 'artist' ? 'artist' : kind === 'track' ? 'recording' : 'release_group';
+  let canonicalMbid = body.mbid;
   let title = body.title?.trim();
   let artistName = body.artistName?.trim() || null;
+  let albumTitle = body.albumTitle?.trim() || null;
+  let albumMbid = body.albumMbid?.trim() || null;
   let year = body.year ?? null;
   if (!title) {
     if (kind === 'artist') {
       const a = await mb.artist(body.mbid);
+      canonicalMbid = a.mbid;
       title = a.name;
+    } else if (kind === 'track') {
+      const rec = await mb.recording(body.mbid, { inc: ['artist-credits', 'releases', 'release-groups'] });
+      const primary = pickPrimaryRelease(rec.releases, albumMbid);
+      canonicalMbid = rec.mbid;
+      title = rec.title;
+      artistName ??= rec.artistCredit;
+      albumTitle ??= primary?.title ?? null;
+      albumMbid ??= primary?.releaseGroupMbid ?? null;
+      const dt = rec.firstReleaseDate ?? primary?.date ?? null;
+      year ??= dt ? Number(dt.slice(0, 4)) || null : null;
     } else {
       const rg = await mb.releaseGroup(body.mbid);
+      canonicalMbid = rg.mbid;
       title = rg.title;
       artistName = rg.artistCredit;
       year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
@@ -292,13 +319,13 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
     kind,
     title: title || 'Untitled',
     year,
-    aliases: [{ provider: 'musicbrainz', namespace: ns, value: body.mbid }],
+    aliases: [{ provider: 'musicbrainz', namespace: ns, value: canonicalMbid }],
     inLibrary: false,
   });
-  const coverUrl = kind === 'album' ? `https://coverartarchive.org/release-group/${body.mbid}/front-500` : null;
+  const coverUrl = kind === 'album' ? COVER(canonicalMbid) : kind === 'track' && albumMbid ? COVER(albumMbid) : null;
   await db.query(
     `update work set metadata = metadata || $2::jsonb where id = $1`,
-    [workId, { ...(artistName ? { artistName } : {}), ...(coverUrl ? { poster_path: coverUrl } : {}) }],
+    [workId, { ...(artistName ? { artistName } : {}), ...(albumTitle ? { albumTitle } : {}), ...(albumMbid ? { albumMbid } : {}), ...(coverUrl ? { poster_path: coverUrl } : {}) }],
   );
   const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved')`, [workId]);
   if (dupe.rowCount) return out(409, { error: 'Someone already asked for this' });
@@ -314,14 +341,23 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   if (!auto && u?.id) {
     await db.query(`insert into request_vote (request_id, user_id) values ($1, $2) on conflict do nothing`, [r!.id, u.id]);
   }
+  let finalWorkId = workId;
   if (auto) {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const rootId = rule?.rootFolderId ?? root?.id ?? null;
-    const approvedId = kind === 'artist' ? await addArtist(db, mb, body.mbid, 'all', rootId) : await addAlbum(db, mb, body.mbid, rootId);
+    const approvedId = kind === 'artist'
+      ? await addArtist(db, mb, canonicalMbid, 'all', rootId, f)
+      : kind === 'track'
+        ? await addTrack(db, mb, canonicalMbid, rootId, { title, artistName, albumTitle, albumMbid, year })
+        : await addAlbum(db, mb, canonicalMbid, rootId);
+    if (approvedId !== workId) {
+      await db.query(`update request set work_id = $2 where id = $1`, [r!.id, approvedId]);
+      finalWorkId = approvedId;
+    }
     await applyRuleRouting(db, approvedId, rule);
   }
-  await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
-  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+  await logActivity(db, { kind: 'request', workId: finalWorkId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
+  await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId: finalWorkId, userId: u?.id }, f);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
@@ -349,6 +385,17 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     ...((await getSetting<Partial<RequestSettings>>(db, 'requests.settings')) ?? {}),
   });
 
+  const requestLocks = new Map<string, Promise<unknown>>();
+  function withRequestLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = requestLocks.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const cleanup = next.finally(() => {
+      if (requestLocks.get(id) === cleanup) requestLocks.delete(id);
+    });
+    requestLocks.set(id, cleanup);
+    return next;
+  }
+
   async function decidePendingRequest(
     requestId: string,
     approve: boolean,
@@ -356,47 +403,69 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     note: string | null,
     activityMessage?: string,
   ): Promise<boolean> {
-    const { rows: [r] } = await db.query<{
-      work_id: string; user_id: string | null; seasons: number[]; episodes: Record<string, number[]>; is_4k: boolean;
-      kind: string; tmdb: string | null; mbid: string | null; title: string; payload: { genres?: { name: string }[]; original_language?: string } | null;
-    }>(
-      `select r.work_id, r.user_id, r.seasons, r.episodes, r.is_4k, w.kind, w.title,
-         xt.value as tmdb, xm.value as mbid, s.payload
-       from request r join work w on w.id = r.work_id
-       left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
-       left join external_id xm on xm.work_id = w.id and xm.provider = 'musicbrainz' and xm.status = 'current'
-       left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
-       where r.id = $1 and r.status = 'pending'`,
-      [requestId],
-    );
-    if (!r) return false;
-    await db.query(
-      `update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note) where id = $1`,
-      [requestId, approve ? 'approved' : 'declined', decidedBy, note],
-    );
-    if (approve) {
-      if ((r.kind === 'artist' || r.kind === 'album') && r.mbid) {
-        const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
-        const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
-        const rootId = rule?.rootFolderId ?? root?.id ?? null;
-        const mb = musicBrainz(f);
-        const approvedId = r.kind === 'artist' ? await addArtist(db, mb, r.mbid, 'all', rootId) : await addAlbum(db, mb, r.mbid, rootId);
-        await applyRuleRouting(db, approvedId, rule);
-      } else if (tmdb && r.tmdb) {
-        const mediaType = r.kind === 'movie' ? 'movie' : 'tv';
-        const rule = await matchRequestRule(db, {
-          mediaType,
-          is4k: r.is_4k,
-          genres: (r.payload?.genres ?? []).map((g) => g.name),
-          language: r.payload?.original_language ?? null,
-          userId: r.user_id,
-        });
-        await approveWork(db, tmdb, r.work_id, mediaType, Number(r.tmdb), r.seasons, r.episodes, rule);
+    return withRequestLock(requestId, async () => {
+      const { rows: [r] } = await db.query<{
+        work_id: string; user_id: string | null; seasons: number[]; episodes: Record<string, number[]>; is_4k: boolean;
+        kind: string; tmdb: string | null; mbid: string | null; title: string;
+        metadata: { artistName?: string; albumTitle?: string; albumMbid?: string } | null; year: number | null;
+        payload: { genres?: { name: string }[]; original_language?: string } | null;
+      }>(
+        `select r.work_id, r.user_id, r.seasons, r.episodes, r.is_4k, w.kind, w.title, w.year, w.metadata,
+           xt.value as tmdb, xm.value as mbid, s.payload
+         from request r join work w on w.id = r.work_id
+         left join external_id xt on xt.work_id = w.id and xt.provider = 'tmdb' and xt.status = 'current'
+         left join external_id xm on xm.work_id = w.id and xm.provider = 'musicbrainz' and xm.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
+         where r.id = $1 and r.status = 'pending'`,
+        [requestId],
+      );
+      if (!r) return false;
+
+      // Run acquisition setup BEFORE committing status='approved' so transient upstream failures keep the request pending & recoverable.
+      let finalWorkId = r.work_id;
+      if (approve) {
+        if ((r.kind === 'artist' || r.kind === 'album' || r.kind === 'track') && r.mbid) {
+          const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
+          const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+          const rootId = rule?.rootFolderId ?? root?.id ?? null;
+          const mb = musicBrainz(f);
+          const approvedId = r.kind === 'artist'
+            ? await addArtist(db, mb, r.mbid, 'all', rootId, f)
+            : r.kind === 'track'
+              ? await addTrack(db, mb, r.mbid, rootId, {
+                title: r.title,
+                artistName: r.metadata?.artistName ?? null,
+                albumTitle: r.metadata?.albumTitle ?? null,
+                albumMbid: r.metadata?.albumMbid ?? null,
+                year: r.year,
+              })
+              : await addAlbum(db, mb, r.mbid, rootId);
+          finalWorkId = approvedId;
+          await applyRuleRouting(db, approvedId, rule);
+        } else if (tmdb && r.tmdb) {
+          const mediaType = r.kind === 'movie' ? 'movie' : 'tv';
+          const rule = await matchRequestRule(db, {
+            mediaType,
+            is4k: r.is_4k,
+            genres: (r.payload?.genres ?? []).map((g) => g.name),
+            language: r.payload?.original_language ?? null,
+            userId: r.user_id,
+          });
+          await approveWork(db, tmdb, r.work_id, mediaType, Number(r.tmdb), r.seasons, r.episodes, rule);
+        }
       }
-    }
-    await logActivity(db, { kind: 'request', workId: r.work_id, message: activityMessage ?? `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
-    await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: r.work_id, userId: r.user_id ?? undefined, message: note ?? undefined }, f);
-    return true;
+
+      const updated = await db.query(
+        `update request set status = $2, decided_by = $3, decided_at = now(), note = coalesce($4, note), work_id = $5
+         where id = $1 and status = 'pending' returning id`,
+        [requestId, approve ? 'approved' : 'declined', decidedBy, note, finalWorkId],
+      );
+      if (!updated.rowCount) return false;
+
+      await logActivity(db, { kind: 'request', workId: finalWorkId, message: activityMessage ?? `${approve ? 'Approved' : 'Declined'} the request for ${r.title}` });
+      await sendNotification(db, { type: approve ? 'request.approved' : 'request.declined', workId: finalWorkId, userId: r.user_id ?? undefined, message: note ?? undefined }, f);
+      return true;
+    });
   }
 
   app.get('/api/settings/requests', async (req, reply) => {
@@ -555,10 +624,12 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
         required: ['type', 'mbid'],
         additionalProperties: false,
         properties: {
-          type: { enum: ['artist', 'album'] },
+          type: { enum: ['artist', 'album', 'track'] },
           mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' },
           title: { type: 'string', maxLength: 300 },
           artistName: { type: 'string', maxLength: 300 },
+          albumTitle: { type: 'string', maxLength: 300 },
+          albumMbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' },
           year: { type: ['integer', 'null'] },
           note: { type: 'string', maxLength: 500 },
         },
