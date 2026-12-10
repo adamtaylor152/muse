@@ -142,6 +142,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/music/track/:mbid` | Rich individual song (MusicBrainz recording) profile: album cover art, artist & album links, duration, genres, rating, MusicBrainz production/writing credits, releases it appears on, more by artist, and local standalone or album-track library info. |
 | GET | `/api/music/lyrics` | `?artist&title&album?&duration?`: keyless synced LRC & plain-text lyrics via LRCLIB (cached). |
 | GET | `/api/music/preview` | `?artist?&title`: keyless 30-second audio preview URL (cached). |
+| GET | `/api/music/stream/:fileId` | Stream an owned music audio file directly with full HTTP `Range` (`206 Partial Content`) support for in-app playback. |
+| GET | `/api/music/mixes` | Dynamic Smart Music Auto-Mixes (`forgotten-favorites`, `unplayed-albums`, `new-arrivals`, `lossless-showcase`) built from owned files and listening history. |
+| POST | `/api/music/mixes/:slug/sync` | Admin. Sync a Smart Music Auto-Mix as a playable audio playlist on all connected Plex, Jellyfin, Emby, and Navidrome/Subsonic servers. |
 | GET | `/api/music/radar` | New Release Radar: recent and upcoming releases from artists followed in the library. |
 | GET | `/api/music/fold-suggestions` | Albums where standalone songs exist in the library that can be upgraded and folded into the full album. |
 | POST | `/api/music/albums/:mbid/complete` | Admin. Add the full album, sync tracks, and fold any standalone song files into it without duplicates. |
@@ -159,8 +162,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PATCH | `/api/music/artists/:id/monitor` | Admin. `{ monitorAlbums: all \| future \| latest \| missing \| none, applyToExisting? }`: change an artist's album monitoring strategy. |
 | POST | `/api/music/artists/:id/refresh` | Admin. Refresh an artist's MusicBrainz metadata, bio, genres, portrait, and discography. |
 | POST | `/api/music/artists/:id/search-missing` | Admin. Queue searches for all monitored albums of an artist missing files. |
-| GET | `/api/music/albums/:id/editions` | An album's editions (releases). |
-| PUT | `/api/music/albums/:id/edition` | `{ mbid \| null }`: follow this edition's track list, or let MUSE choose. |
+| GET | `/api/music/albums/:id/editions` | An album's editions (releases), including per-pressing Cover Art Archive URLs (`coverUrl`, `fallbackCoverUrl`, `currentCover`). |
+| PUT | `/api/music/albums/:id/edition` | `{ mbid \| null, coverUrl? }`: follow this edition's track list (optionally switching cover art), or let MUSE choose. |
+| PUT | `/api/music/albums/:id/cover` | Admin. `{ coverUrl \| null }`: switch an album's Cover Art Archive sleeve (or reset to default) and rewrite local `cover.jpg` on disk. |
 | GET | `/api/music/lists` | Featured music charts (ListenBrainz weekly/monthly/all-time & fresh releases) and curated MusicBrainz Series. |
 | GET | `/api/music/lists/search` | `?q`: search built-in music charts and MusicBrainz Series. |
 | GET | `/api/music/lists/resolve` | `?url`: resolve a MusicBrainz Series/Collection or ListenBrainz Playlist link to a music list ID. |

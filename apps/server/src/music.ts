@@ -450,6 +450,10 @@ export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: str
     const year = rgInfo.firstReleaseDate ? Number(rgInfo.firstReleaseDate.slice(0, 4)) || null : null;
     const genres = cleanGenres(rgInfo.genres);
     const links = extractMusicLinks(rgInfo.relations, 'release-group', rgInfo.mbid);
+    const { rows: [curMeta] } = await db.query<{ customCover: boolean }>(
+      `select coalesce((metadata->>'customCover')::boolean, false) as "customCover" from work where id = $1`,
+      [albumId],
+    );
     await db.query(
       `update work set title = $2, year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
       [
@@ -458,7 +462,7 @@ export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: str
         year,
         {
           ...(rgInfo.artistCredit ? { artistName: rgInfo.artistCredit } : {}),
-          poster_path: COVER(rgInfo.mbid),
+          ...(!curMeta?.customCover ? { poster_path: COVER(rgInfo.mbid) } : {}),
           ...(rgInfo.firstReleaseDate ? { releaseDate: rgInfo.firstReleaseDate } : {}),
           ...(rgInfo.primaryType ? { primaryType: rgInfo.primaryType } : {}),
           ...(rgInfo.secondaryTypes?.length ? { secondaryTypes: rgInfo.secondaryTypes } : {}),
@@ -745,27 +749,116 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     return reply.code(201).send({ id });
   });
 
-  /** Editions (pressings) of an album, to pick the one whose track list MUSE should follow. */
+  /** Editions (pressings) of an album, to pick the track list and/or Cover Art Archive sleeve MUSE should use. */
   app.get<{ Params: { id: string } }>('/api/music/albums/:id/editions', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req, reply) => {
-    const { rows: [a] } = await db.query<{ rg: string; current: string | null }>(
-      `select e.value as rg, w.metadata->'edition'->>'mbid' as current from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' where w.id = $1`, [req.params.id]);
+    const { rows: [a] } = await db.query<{ rg: string; current: string | null; currentCover: string | null }>(
+      `select e.value as rg, w.metadata->'edition'->>'mbid' as current, w.metadata->>'poster_path' as "currentCover"
+       from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+       where w.id = $1`, [req.params.id]);
     if (!a) return reply.code(404).send({ error: 'Album not found' });
-    return (await mb.releases(a.rg)).map((e) => ({
-      mbid: e.mbid, title: e.title, date: e.date, country: e.country, status: e.status, disambiguation: e.disambiguation,
-      formats: [...new Set(e.media.map((m) => m.format).filter(Boolean))], tracks: e.media.reduce((n, m) => n + m.tracks.length, 0), current: e.mbid === a.current,
-    })).sort((x, y) => (x.date ?? '9999').localeCompare(y.date ?? '9999'));
+    const fallbackCover = COVER(a.rg);
+    return (await mb.releases(a.rg)).map((e) => {
+      const coverUrl = CAA_RELEASE_COVER(e.mbid);
+      return {
+        mbid: e.mbid, title: e.title, date: e.date, country: e.country, status: e.status, disambiguation: e.disambiguation,
+        formats: [...new Set(e.media.map((m) => m.format).filter(Boolean))],
+        tracks: e.media.reduce((n, m) => n + m.tracks.length, 0),
+        current: e.mbid === a.current,
+        coverUrl,
+        fallbackCoverUrl: fallbackCover,
+        currentCover: a.currentCover === coverUrl,
+      };
+    }).sort((x, y) => (x.date ?? '9999').localeCompare(y.date ?? '9999'));
   });
 
-  app.put<{ Params: { id: string }; Body: { mbid: string | null } }>('/api/music/albums/:id/edition', {
-    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: ['string', 'null'], pattern: '^[0-9a-f-]{36}$' } } } },
+  const isAllowedCoverUrl = (u: string) => {
+    try {
+      const parsed = new URL(u);
+      return parsed.protocol === 'https:' && parsed.hostname === 'coverartarchive.org';
+    } catch {
+      return false;
+    }
+  };
+
+  app.put<{ Params: { id: string }; Body: { mbid: string | null; coverUrl?: string | null } }>('/api/music/albums/:id/edition', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        required: ['mbid'],
+        additionalProperties: false,
+        properties: {
+          mbid: { type: ['string', 'null'], pattern: '^[0-9a-f-]{36}$' },
+          coverUrl: { type: ['string', 'null'], maxLength: 500 },
+        },
+      },
+    },
   }, async (req, reply) => {
-    const r = await db.query(
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change album editions' });
+    if (req.body.coverUrl && !isAllowedCoverUrl(req.body.coverUrl)) {
+      return reply.code(400).send({ error: 'Cover art URL must be from coverartarchive.org' });
+    }
+    const { rows: [a] } = await db.query<{ rg: string | null; path: string | null }>(
+      `select e.value as rg, w.path from work w
+       left join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+       where w.id = $1 and w.kind = 'album'`,
+      [req.params.id],
+    );
+    if (!a) return reply.code(404).send({ error: 'Album not found' });
+    await db.query(
       `update work set metadata = metadata || jsonb_build_object('edition', coalesce(metadata->'edition', '{}') || jsonb_build_object('mbid', $2::text, 'pinned', $2::text is not null)) where id = $1 and kind = 'album'`,
       [req.params.id, req.body.mbid],
     );
-    if (!r.rowCount) return reply.code(404).send({ error: 'Album not found' });
+    if (req.body.coverUrl !== undefined) {
+      const nextCover = req.body.coverUrl ?? (a.rg ? COVER(a.rg) : null);
+      await db.query(
+        `update work set metadata = metadata || jsonb_build_object('poster_path', $2::text, 'customCover', $3::boolean), updated_at = now() where id = $1`,
+        [req.params.id, nextCover, Boolean(req.body.coverUrl)],
+      );
+      if (a.path && nextCover && a.rg) {
+        const { fetchCoverArtFile } = await import('./music-power.ts');
+        await fetchCoverArtFile(a.path, a.rg, f ?? fetch, { url: nextCover, overwrite: true }).catch(() => false);
+      }
+    }
     await syncAlbumTracks(db, mb, req.params.id);
     return reply.code(204).send();
+  });
+
+  /** Admin: switch an album's cover art to a specific pressing (or reset to the release-group default) and rewrite local cover.jpg. */
+  app.put<{ Params: { id: string }; Body: { coverUrl: string | null } }>('/api/music/albums/:id/cover', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        required: ['coverUrl'],
+        additionalProperties: false,
+        properties: { coverUrl: { type: ['string', 'null'], maxLength: 500 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change album cover art' });
+    if (req.body.coverUrl && !isAllowedCoverUrl(req.body.coverUrl)) {
+      return reply.code(400).send({ error: 'Cover art URL must be from coverartarchive.org' });
+    }
+    const { rows: [a] } = await db.query<{ rg: string; path: string | null }>(
+      `select e.value as rg, w.path from work w
+       join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+       where w.id = $1 and w.kind = 'album'`,
+      [req.params.id],
+    );
+    if (!a) return reply.code(404).send({ error: 'Album not found' });
+    const nextCover = req.body.coverUrl ?? COVER(a.rg);
+    const customCover = Boolean(req.body.coverUrl);
+    await db.query(
+      `update work set metadata = metadata || jsonb_build_object('poster_path', $2::text, 'customCover', $3::boolean), updated_at = now() where id = $1`,
+      [req.params.id, nextCover, customCover],
+    );
+    let writtenToDisk = false;
+    if (a.path) {
+      const { fetchCoverArtFile } = await import('./music-power.ts');
+      writtenToDisk = await fetchCoverArtFile(a.path, a.rg, f ?? fetch, { url: nextCover, overwrite: true }).catch(() => false);
+    }
+    return { coverUrl: nextCover, customCover, writtenToDisk };
   });
 
   /** Artist page: albums with have/total tracks. */

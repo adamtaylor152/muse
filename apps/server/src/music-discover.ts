@@ -869,13 +869,14 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     const play = localAlbum ? await playLinksForWork(db, localAlbum.id) : [];
 
     // Load tracks from DB if already synced in library; otherwise preview from MusicBrainz's earliest official pressing.
-    let tracks: { id?: string; mbid?: string; disc: number; track: number; title: string; lengthMs: number | null; monitored: boolean; hasFile: boolean; recordingMbid: string | null }[] = [];
+    let tracks: { id?: string; mbid?: string; disc: number; track: number; title: string; lengthMs: number | null; monitored: boolean; hasFile: boolean; fileId?: string | null; recordingMbid: string | null }[] = [];
     let edition: { mbid: string; title: string; date: string | null; country: string | null; format?: string | null; pinned?: boolean } | null = null;
 
     if (localAlbum) {
-      const { rows } = await db.query<{ id: string; title: string | null; numbering: { disc?: number; track?: number }; monitored: boolean; lengthMs: number | null; recordingMbid: string | null; hasFile: boolean }>(
+      const { rows } = await db.query<{ id: string; title: string | null; numbering: { disc?: number; track?: number }; monitored: boolean; lengthMs: number | null; recordingMbid: string | null; hasFile: boolean; fileId: string | null }>(
         `select u.id, u.title, u.numbering, u.monitored, (u.metadata->>'lengthMs')::int as "lengthMs", u.metadata->>'recordingMbid' as "recordingMbid",
-                exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile"
+                exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile",
+                (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) order by f.size desc limit 1) as "fileId"
          from unit u where u.work_id = $1 and u.kind = 'track'
          order by (u.numbering->>'disc')::int nulls first, coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) nulls first`,
         [localAlbum.id],
@@ -889,6 +890,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
           lengthMs: t.lengthMs ?? null,
           monitored: t.monitored,
           hasFile: t.hasFile,
+          fileId: t.fileId ?? null,
           recordingMbid: t.recordingMbid ?? null,
         }));
       }
@@ -963,24 +965,27 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     const recMbids = [...new Set(tracks.map((t) => t.recordingMbid?.toLowerCase()).filter((v): v is string => Boolean(v)))];
     const standaloneTracks = recMbids.length
       ? new Map(
-          (await db.query<{ mbid: string; id: string; monitored: boolean; has_file: boolean }>(
-            `select lower(e.value) as mbid, w.id, w.monitored, exists (select 1 from file f where f.work_id = w.id) as has_file
+          (await db.query<{ mbid: string; id: string; monitored: boolean; has_file: boolean; file_id: string | null }>(
+            `select lower(e.value) as mbid, w.id, w.monitored, exists (select 1 from file f where f.work_id = w.id) as has_file,
+                    (select f.id from file f where f.work_id = w.id order by f.size desc limit 1) as file_id
              from external_id e join work w on w.id = e.work_id
              where e.provider = 'musicbrainz' and e.namespace = 'recording' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
             [recMbids],
           )).rows.map((r) => [r.mbid, r]),
         )
-      : new Map<string, { mbid: string; id: string; monitored: boolean; has_file: boolean }>();
+      : new Map<string, { mbid: string; id: string; monitored: boolean; has_file: boolean; file_id: string | null }>();
     const enrichedTracks = tracks.map((t) => {
       const own = t.recordingMbid ? standaloneTracks.get(t.recordingMbid.toLowerCase()) : undefined;
       return {
         ...t,
         hasFile: t.hasFile || Boolean(own?.has_file),
+        fileId: t.fileId ?? own?.file_id ?? null,
         trackWorkId: own?.id ?? null,
         trackStatus: (t.hasFile || own?.has_file ? 'available' : own ? (own.monitored ? 'wanted' : 'skipped') : 'none') as 'none' | 'available' | 'wanted' | 'skipped',
       };
     });
 
+    const chosenCover = (localAlbum?.metadata?.poster_path as string | undefined) || COVER(rg.mbid);
     return {
       mbid: rg.mbid,
       title: rg.title,
@@ -994,7 +999,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       genres: cleanGenres(rg.genres),
       rating: rg.rating?.value != null ? Number((rg.rating.value * 2).toFixed(1)) : null,
       ratingVotes: rg.rating?.votesCount ?? 0,
-      coverUrl: COVER(rg.mbid),
+      coverUrl: chosenCover,
+      customCover: Boolean(localAlbum?.metadata?.customCover),
       overview: wiki.summary,
       links: extractMusicLinks(rg.relations, 'release-group', rg.mbid),
       edition,
@@ -1074,14 +1080,16 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     const releaseDate = rec.firstReleaseDate ?? primary?.date ?? null;
 
     const [localTrack, albumTrackRow, artistRgs] = await Promise.all([
-      db.query<{ id: string; metadata: Record<string, unknown> }>(
-        `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
+      db.query<{ id: string; metadata: Record<string, unknown>; file_id: string | null }>(
+        `select w.id, w.metadata, (select f.id from file f where f.work_id = w.id order by f.size desc limit 1) as file_id
+         from external_id e join work w on w.id = e.work_id
          where e.provider = 'musicbrainz' and e.namespace = 'recording' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
         [rec.mbid],
       ).then((r) => r.rows[0] ?? null),
-      db.query<{ album_id: string; album_title: string; has_file: boolean }>(
+      db.query<{ album_id: string; album_title: string; has_file: boolean; file_id: string | null }>(
         `select u.work_id as album_id, w.title as album_title,
-                exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as has_file
+                exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as has_file,
+                (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) order by f.size desc limit 1) as file_id
          from unit u join work w on w.id = u.work_id
          where u.kind = 'track' and w.added_at is not null and w.status = 'active' and lower(u.metadata->>'recordingMbid') = lower($1)
          order by has_file desc limit 1`,
@@ -1130,6 +1138,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         })),
     );
 
+    const streamFileId = localTrack?.file_id ?? albumTrackRow?.file_id ?? null;
     return {
       mbid: rec.mbid,
       title: rec.title,
@@ -1145,12 +1154,14 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       rating: rec.rating?.value != null ? Number((rec.rating.value * 2).toFixed(1)) : null,
       ratingVotes: rec.rating?.votesCount ?? 0,
       coverUrl: (albumMbid ? COVER(albumMbid) : null) ?? (localTrack?.metadata?.poster_path as string | undefined) ?? null,
+      streamFileId,
       links: extractMusicLinks(rec.relations, 'recording', rec.mbid),
       credits: rec.credits ?? [],
       appearsOn,
       library: libEntry ? {
         workId: libEntry.id,
         albumWorkId: albumTrackRow?.album_id ?? null,
+        fileId: streamFileId,
         status: albumTrackRow?.has_file ? ('available' as const) : libEntry.status,
         monitored: libEntry.monitored,
         sizeOnDisk: libEntry.sizeOnDisk,
@@ -1161,6 +1172,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         workId: null,
         albumWorkId: albumTrackRow.album_id,
         albumTitle: albumTrackRow.album_title,
+        fileId: streamFileId,
         status: 'available' as const,
         monitored: true,
         sizeOnDisk: 0,
