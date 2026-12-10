@@ -111,4 +111,12 @@ export class TransmissionClient implements DownloadClient {
   async remove(id: string, deleteData: boolean): Promise<void> {
     await this.rpc('torrent-remove', { ids: [id], 'delete-local-data': deleteData });
   }
+
+  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
+    if (limitKbps > 0) {
+      await this.rpc('session-set', { 'speed-limit-down': limitKbps, 'speed-limit-down-enabled': limited });
+    } else {
+      await this.rpc('session-set', { 'alt-speed-enabled': limited, 'speed-limit-down-enabled': false });
+    }
+  }
 }

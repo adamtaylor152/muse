@@ -14,6 +14,7 @@ import { importPlexHistory, refreshPlays, sendWeeklyDigest } from './plays.ts';
 import { enforceShareExpiries } from './plex-sharing.ts';
 import { fetchMissingSubtitles } from './subtitles.ts';
 import { syncSmartCollections } from './smart-collections.ts';
+import { syncMonitoredFranchises } from './franchises.ts';
 import { checkReleaseRadar } from './routes-acquire.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
@@ -115,6 +116,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'plex-share-expiry': async () => { await enforceShareExpiries(db, f); },
     'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined }); },
     'sync-smart-collections': async () => { await syncSmartCollections(db, f); },
+    'sync-franchises': async () => { await syncMonitoredFranchises(db, tmdb); },
     'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),

@@ -5,7 +5,7 @@ import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type IndexerFlag, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
-import { enqueue, getSetting, logActivity, publish, raise, resolve } from './jobs.ts';
+import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
@@ -1235,6 +1235,129 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
     }
   }
   return bestRejection ?? { matched: true, workId: candidates[0]!.id, workTitle: candidates[0]!.title, decision: 'ignored', verdict: 'Title is not currently looking for releases.', rejections: [] };
+}
+
+export type StreamThrottleState = {
+  limited: boolean;
+  activeStreams: number;
+  limitKbps: number;
+  mechanism: 'cap' | 'alt';
+  updatedAt: string;
+  clientsUpdated: number;
+  pendingClients: string[];
+};
+
+/** Per-server active sessions so multi-server setups never flap throttle state. */
+const sessionsByServer = new Map<string, { state?: string; local?: boolean }[]>();
+
+/** Applies or releases speed throttling across every enabled download client that supports it. */
+export async function applyDownloadThrottle(
+  db: pg.Pool,
+  limited: boolean,
+  opts: { limitKbps?: number; activeStreams?: number; reason?: string; fetch?: Fetch; onlyClients?: string[] } = {},
+): Promise<StreamThrottleState> {
+  const [cfg, prev] = await Promise.all([
+    getConfig(db, 'downloads'),
+    getSetting<StreamThrottleState>(db, 'downloads.throttleState'),
+  ]);
+  // When releasing, release using the exact mechanism & cap that was engaged (not whatever config happens to say now).
+  const targetKbps = limited
+    ? (opts.limitKbps ?? cfg.throttleLimitKbps)
+    : (prev?.mechanism === 'cap' ? Math.max(1, prev.limitKbps || 1) : 0);
+  const mechanism: 'cap' | 'alt' = targetKbps > 0 ? 'cap' : 'alt';
+  const storedLimitKbps = limited ? targetKbps : 0;
+
+  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by name`);
+  const targetIds = opts.onlyClients ? new Set(opts.onlyClients) : null;
+  let clientsUpdated = 0;
+  const pendingClients: string[] = [];
+  for (const row of rows) {
+    if (targetIds && !targetIds.has(row.id)) continue;
+    const cli = clientFor(row, opts.fetch);
+    if (!cli.setThrottle) continue;
+    try {
+      // If switching from an engaged cap to alt-speed (or vice versa) while staying limited, release the old mechanism first.
+      if (limited && prev?.limited && prev.mechanism && prev.mechanism !== mechanism) {
+        await cli.setThrottle(false, prev.mechanism === 'cap' ? Math.max(1, prev.limitKbps || 1) : 0);
+      }
+      await cli.setThrottle(limited, targetKbps);
+      clientsUpdated++;
+    } catch {
+      pendingClients.push(row.id);
+    }
+  }
+  const state: StreamThrottleState = {
+    limited,
+    activeStreams: opts.activeStreams ?? 0,
+    limitKbps: storedLimitKbps,
+    mechanism,
+    updatedAt: new Date().toISOString(),
+    clientsUpdated,
+    pendingClients,
+  };
+  await setSetting(db, 'downloads.throttleState', state);
+  publish('queue', { throttle: state });
+  if (clientsUpdated > 0) {
+    await logActivity(db, {
+      kind: 'throttle',
+      message: limited
+        ? `Slowed downloads${storedLimitKbps > 0 ? ` to ${storedLimitKbps} KB/s` : ' (alt-speed)'}${opts.reason ? ` — ${opts.reason}` : ''}`
+        : `Restored full download speed${opts.reason ? ` — ${opts.reason}` : ''}`,
+      data: state,
+    });
+  }
+  return state;
+}
+
+/**
+ * Streaming-aware QoS: engages download throttling while media playback is active and restores full speed
+ * once playback finishes. Reconciles cap changes while throttled and retries any failed clients on subsequent polls.
+ */
+export async function syncStreamThrottle(
+  db: pg.Pool,
+  sessions: { state?: string; local?: boolean }[],
+  f?: Fetch,
+): Promise<StreamThrottleState | null> {
+  const [cfg, prev] = await Promise.all([
+    getConfig(db, 'downloads'),
+    getSetting<StreamThrottleState>(db, 'downloads.throttleState'),
+  ]);
+  const matching = sessions.filter((s) => s.state !== 'paused' && (!cfg.throttleRemoteOnly || s.local === false));
+  const wantLimited = cfg.throttleWhileStreaming && matching.length > 0;
+  const stateChanged = Boolean(prev?.limited) !== wantLimited;
+  const capChanged = wantLimited && Boolean(prev?.limited) && (prev?.limitKbps ?? 0) !== cfg.throttleLimitKbps;
+  const hasPending = (prev?.pendingClients?.length ?? 0) > 0;
+  if (!stateChanged && !capChanged && !hasPending) return prev ?? null;
+
+  const reason = wantLimited
+    ? `${matching.length} active ${cfg.throttleRemoteOnly ? 'remote ' : ''}stream${matching.length === 1 ? '' : 's'}`
+    : 'no active streams';
+  return applyDownloadThrottle(db, wantLimited, {
+    limitKbps: cfg.throttleLimitKbps,
+    activeStreams: matching.length,
+    reason,
+    fetch: f,
+    ...(hasPending && !stateChanged && !capChanged ? { onlyClients: prev!.pendingClients } : {}),
+  });
+}
+
+/** Aggregates live sessions across all active media servers before computing global throttle state. */
+export async function syncServerStreamThrottle(
+  db: pg.Pool,
+  serverId: string,
+  sessions: { state?: string; local?: boolean }[],
+  f?: Fetch,
+): Promise<StreamThrottleState | null> {
+  sessionsByServer.set(serverId, sessions);
+  const all = [...sessionsByServer.values()].flat();
+  return syncStreamThrottle(db, all, f);
+}
+
+/** Removes a stopped/deleted media server from the session map and recomputes global throttle state immediately. */
+export async function removeServerStreamThrottle(db: pg.Pool, serverId: string, f?: Fetch): Promise<StreamThrottleState | null> {
+  sessionsByServer.delete(serverId);
+  const all = [...sessionsByServer.values()].flat();
+  return syncStreamThrottle(db, all, f);
 }
 
 export { evaluate };
