@@ -6,15 +6,21 @@ export type MediaType = 'movie' | 'tv' | 'music';
 export type Status = 'none' | 'available' | 'pending' | 'wanted' | 'skipped' | 'problem';
 
 export type Item = {
-  id: string; // "movie-550", "tv-1399", "music-1"
+  id: string; // "movie-550", "tv-1399", "artist-<mbid>", "album-<mbid>", "track-<mbid>"
   tmdbId?: number;
+  mbid?: string;
   workId?: string; // library work, when it is in the library
-  kind?: string; // artist | album for music
+  kind?: string; // artist | album | track for music
   type: MediaType;
   title: string;
+  artistName?: string;
+  albumTitle?: string;
+  albumMbid?: string;
+  lengthMs?: number;
   year?: number;
   overview: string;
   rating?: number;
+  audioFormat?: string;
   poster?: string; // full URL
   backdrop?: string; // full URL
   status: Status;

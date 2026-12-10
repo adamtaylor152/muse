@@ -125,6 +125,9 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
 
 export const detailLink = (item: Item) =>
   item.tmdbId && item.type !== 'music' ? { to: '/title/$id' as const, params: { id: item.id } }
+    : item.type === 'music' && item.mbid && item.kind === 'artist' ? { to: '/music/artist/$mbid' as const, params: { mbid: item.mbid } }
+    : item.type === 'music' && item.mbid && item.kind === 'album' ? { to: '/music/album/$mbid' as const, params: { mbid: item.mbid } }
+    : item.type === 'music' && item.mbid && item.kind === 'track' ? { to: '/music/song/$mbid' as const, params: { mbid: item.mbid } }
     : item.workId ? { to: '/work/$id' as const, params: { id: item.workId } }
     : { to: '/music' as const };
 

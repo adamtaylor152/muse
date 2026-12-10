@@ -118,7 +118,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -132,8 +132,11 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
       if (n === 0) return;
       return reply.code(401).send({ error: 'Sign in to continue' });
     }
-    if (req.method !== 'GET' && !req.user.roles.includes('admin') && !MEMBER_WRITES.some((p) => p.test(path))) {
-      return reply.code(403).send({ error: 'Only an admin can change this' });
+    if (req.method !== 'GET' && !req.user.roles.includes('admin')) {
+      const memberOk = MEMBER_WRITES.some((p) => p.test(path))
+        || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
+        || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'));
+      if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
   });
 }
