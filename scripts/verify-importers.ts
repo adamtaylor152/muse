@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,20 @@ import { fillMaskedSecrets, readLidarr, readRadarr, readSonarr, type ConfigRow, 
 const SECRET = 'muse-check-not-a-real-key';
 const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const uid = process.getuid?.() ?? 1000;
+const gid = process.getgid?.() ?? 1000;
+
+/** Removes a bind-mounted temp dir even if a container left root- or other-UID-owned files inside it. */
+const removeDir = async (dir: string) => {
+  try {
+    await rm(dir, { recursive: true, force: true });
+  } catch {
+    try {
+      docker('run', '--rm', '-v', `${dir}:/c`, 'alpine', 'sh', '-c', `rm -rf /c/* /c/.[!.]* /c/..?* && chown ${uid}:${gid} /c`);
+    } catch { /* best effort */ }
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+};
 
 type App = {
   name: 'sonarr' | 'radarr' | 'lidarr';
@@ -89,7 +103,8 @@ for (const app of apps.filter((a) => !only.length || only.includes(a.name))) {
   const config = await mkdtemp(join(tmpdir(), `muse-${app.name}-`));
   const container = `muse-verify-${app.name}`;
   try {
-    docker('run', '-d', '--rm', '--name', container, '--add-host=host.docker.internal:host-gateway', '-e', 'PUID=1000', '-e', 'PGID=1000', '-v', `${config}:/config`, '-p', `127.0.0.1::${app.port}`, `lscr.io/linuxserver/${app.name}:latest`);
+    await chmod(config, 0o755);
+    docker('run', '-d', '--rm', '--name', container, '--add-host=host.docker.internal:host-gateway', '-e', `PUID=${uid}`, '-e', `PGID=${gid}`, '-v', `${config}:/config`, '-p', `127.0.0.1::${app.port}`, `lscr.io/linuxserver/${app.name}:latest`);
     const url = `http://${docker('port', container, String(app.port)).split('\n')[0]}`;
     let apiKey = '';
     for (let i = 0; i < 120 && !apiKey; i++) {
@@ -97,7 +112,7 @@ for (const app of apps.filter((a) => !only.length || only.includes(a.name))) {
       apiKey = /<ApiKey>(\w+)<\/ApiKey>/.exec(await readFile(join(config, 'config.xml'), 'utf8').catch(() => ''))?.[1] ?? '';
       if (apiKey && !(await fetch(`${url}/api/${app.api}/system/status`, { headers: { 'X-Api-Key': apiKey } }).then((r) => r.ok, () => false))) apiKey = '';
     }
-    assert.ok(apiKey, `${app.name} did not start`);
+    assert.ok(apiKey, `${app.name} did not start: ${docker('logs', '--tail', '20', container)}`);
     const call: Call = async (method, path, body) => {
       const res = await fetch(`${url}/api/${app.api}/${path}`, { method, headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
       if (!res.ok) throw new Error(`${app.name} ${method} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`);
@@ -156,7 +171,7 @@ for (const app of apps.filter((a) => !only.length || only.includes(a.name))) {
     console.error(`FAIL ${app.name}: ${e instanceof Error ? e.message : e}`);
   } finally {
     try { docker('rm', '-f', container); } catch { /* already gone */ }
-    await rm(config, { recursive: true, force: true }).catch(() => docker('run', '--rm', '-v', `${config}:/c`, 'alpine', 'rm', '-rf', '/c'));
+    await removeDir(config);
   }
 }
 indexer.close();
@@ -172,7 +187,8 @@ for (const app of requestApps.filter((a) => !only.length || only.includes(a.name
   const config = await mkdtemp(join(tmpdir(), `muse-${app.name}-`));
   const container = `muse-verify-${app.name}`;
   try {
-    docker('run', '-d', '--name', container, '-v', `${config}:/app/config`, app.image);
+    await chmod(config, 0o755);
+    docker('run', '-d', '--name', container, '--user', `${uid}:${gid}`, '-v', `${config}:/app/config`, app.image);
     const file = join(config, 'db', 'db.sqlite3');
     let ready = false;
     for (let i = 0; i < 180 && !ready; i++) {
@@ -216,7 +232,7 @@ for (const app of requestApps.filter((a) => !only.length || only.includes(a.name
     console.error(`FAIL ${app.name}: ${e instanceof Error ? e.message : e}`);
   } finally {
     try { docker('rm', '-f', container); } catch { /* already gone */ }
-    await rm(config, { recursive: true, force: true }).catch(() => docker('run', '--rm', '-v', `${config}:/c`, 'alpine', 'rm', '-rf', '/c'));
+    await removeDir(config);
   }
 }
 if (failed) process.exit(1);
