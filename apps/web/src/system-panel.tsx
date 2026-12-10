@@ -320,6 +320,82 @@ export function SystemHealthPanel() {
           </ul>
         )}
       </Panel>
+
+      <AggregatorOpsPanel />
     </>
+  );
+}
+
+type AggStatsPayload = {
+  enabled: boolean;
+  configured: boolean;
+  stats?: {
+    uptimeSec: number;
+    memoryMb: { rss: number; heapUsed: number };
+    providers: Record<string, { fresh: number; stale: number; miss: number; hitRate: number }>;
+    apiCache: { provider: string; rows: number; bytes: number }[];
+    artistArt: Record<string, number>;
+    images: { files: number; bytes: number };
+    r2?: { enabled: boolean; bucket?: string; mirrored?: number; uploads?: number };
+    installs: { activeToday: number; active7d: number; flagged: number; revoked: number };
+    jobs: Record<string, { lastRunAt: string; error?: string }>;
+  };
+};
+
+function AggregatorOpsPanel() {
+  const { data, reload } = useApi<AggStatsPayload>('/system/aggregator');
+  const [busy, setBusy] = useState<string>();
+  if (!data || !data.enabled || !data.configured || !data.stats) return null;
+  const s = data.stats;
+  const totalCacheRows = s.apiCache.reduce((n, r) => n + r.rows, 0);
+  const totalCacheBytes = s.apiCache.reduce((n, r) => n + r.bytes, 0);
+  const portraits = (s.artistArt.wikimedia ?? 0) + (s.artistArt.caa ?? 0);
+
+  const trigger = async (target: 'all' | 'music' | 'lists' | 'anime') => {
+    setBusy(target);
+    try {
+      await api('/system/aggregator/refresh', { json: { target } });
+      toast(`Triggered ${target} refresh on the cloud metadata cache.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  return (
+    <Panel
+      title="Cloud metadata cache"
+      lede="Live telemetry and manual refresh triggers for the shared MUSE aggregator API."
+      badge={<StatusPill tone="ok">{s.installs.active7d} active installs (7d)</StatusPill>}
+      actions={(
+        <div className="toolbar">
+          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('music')}>{busy === 'music' ? 'Refreshing…' : 'Refresh music'}</button>
+          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('lists')}>{busy === 'lists' ? 'Refreshing…' : 'Refresh lists'}</button>
+          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('anime')}>{busy === 'anime' ? 'Refreshing…' : 'Refresh anime'}</button>
+        </div>
+      )}
+    >
+      <div className="stat-strip" style={{ marginBottom: '0.75rem' }}>
+        <div className="stat-tile"><strong>{totalCacheRows.toLocaleString()}</strong><small>Cached records ({bytes(totalCacheBytes)})</small></div>
+        <div className="stat-tile"><strong>{s.images.files.toLocaleString()}</strong><small>Cached images ({bytes(s.images.bytes)})</small></div>
+        <div className="stat-tile"><strong>{portraits.toLocaleString()}</strong><small>Artist portraits</small></div>
+        <div className="stat-tile"><strong>{s.r2?.enabled ? `${s.r2.mirrored ?? 0} on R2` : 'Local PVC'}</strong><small>Image edge tier</small></div>
+      </div>
+      {Object.keys(s.providers).length > 0 && (
+        <ul className="rows">
+          {Object.entries(s.providers).map(([p, v]) => (
+            <li key={p} className="row">
+              <div className="row-main">
+                <span className="row-title">{p}</span>
+                <small className="muted row-sub">{v.fresh} fresh · {v.stale} stale (SWR) · {v.miss} misses</small>
+              </div>
+              <div className="row-actions"><StatusPill tone={v.hitRate >= 0.7 ? 'ok' : 'muted'}>{Math.round(v.hitRate * 100)}% hit</StatusPill></div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
   );
 }

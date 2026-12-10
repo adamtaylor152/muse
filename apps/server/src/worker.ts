@@ -180,8 +180,13 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'sync-episodes': async ({ workId }) => {
       if (!tmdb) return;
       await syncEpisodes(db, tmdb, String(workId));
-      // TVDB's absolute and DVD orders when a key is set; failures leave the computed ones in place.
-      if (process.env.TVDB_API_KEY) await syncTvdbOrderings(db, new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: f }), String(workId)).catch(() => 0);
+      // TVDB's absolute and DVD orders via local key or zero-config through the aggregator; failures leave computed orders in place.
+      const tvdbClient: Pick<Tvdb, 'episodes'> | undefined = process.env.TVDB_API_KEY
+        ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: f })
+        : agg
+          ? { episodes: async (id, order = 'default', page = 0) => (await agg.tvdbEpisodes(id, order, page)) ?? { episodes: [], hasMore: false } }
+          : undefined;
+      if (tvdbClient) await syncTvdbOrderings(db, tvdbClient, String(workId)).catch(() => 0);
       await mapFileUnits(db, String(workId));
     },
   };

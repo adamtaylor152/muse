@@ -212,7 +212,14 @@ export function MusicCardTile({ item, sub }: { item: MusicCardData; sub?: string
     <Link to={to} params={{ mbid: item.mbid }} className="card poster-card square">
       <div className="card-frame">
         {activeUrl ? (
-          <img className="art" src={img(activeUrl)} alt="" loading="lazy" decoding="async" onError={() => setSrcIdx((n) => n + 1)} />
+          <img
+            className="art"
+            src={img(activeUrl, { w: 250, fallback: srcIdx === 0 ? rgFallback : undefined })}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onError={() => setSrcIdx((n) => n + 1)}
+          />
         ) : (
           <div className="art art-fallback art-poster" style={{ '--h': hue(item.title) } as CSSProperties} aria-hidden="true">
             <span>{item.title}</span>
@@ -249,7 +256,7 @@ export function MusicListCard({ list, featured = false }: { list: MusicListSumma
           </div>
         ) : (
           <>
-            {art.map((t) => <img key={t.mbid} className="art" src={img(t.coverUrl!)} alt="" loading="lazy" decoding="async" onError={() => onFail(t.mbid)} />)}
+            {art.map((t) => <img key={t.mbid} className="art" src={img(t.coverUrl!, { w: 250, fallback: t.fallbackCoverUrl ?? undefined })} alt="" loading="lazy" decoding="async" onError={() => onFail(t.mbid)} />)}
             {Array.from({ length: emptySlots }, (_, i) => <span key={i} className="list-mosaic-slot" aria-hidden="true" />)}
           </>
         )}
@@ -307,6 +314,7 @@ export function MusicHomeShelves() {
   const { data: lb } = useApi<{ connected: boolean }>(me ? '/me/listenbrainz' : null);
   const active = Boolean((musicLib?.total ?? 0) > 0 || lb?.connected);
   const { data: discover } = useApi<{ trendingAlbums: MusicCardData[] }>(active ? '/music/discover' : null);
+  const { data: popularMusic } = useApi<{ items: MusicCardData[] }>(active ? '/popular/music?kind=album&days=7&limit=16' : null);
   const { data: recs } = useApi<{ forYou: MusicCardData[] }>(active && me ? '/music/recommended' : null);
   return (
     <>
@@ -314,6 +322,11 @@ export function MusicHomeShelves() {
       {recs?.forYou && recs.forYou.length > 0 && (
         <Shelf title="Music picked for you" more={{ to: '/music', label: 'Music' }}>
           {recs.forYou.slice(0, 16).map((i) => <MusicCardTile key={`${i.kind}-${i.mbid}`} item={i} sub={i.reason} />)}
+        </Shelf>
+      )}
+      {popularMusic?.items && popularMusic.items.length > 0 && (
+        <Shelf title="Popular albums on Muse 360 this week" more={{ to: '/music', label: 'Music' }}>
+          {popularMusic.items.map((i) => <MusicCardTile key={i.mbid} item={i} />)}
         </Shelf>
       )}
       {discover?.trendingAlbums && discover.trendingAlbums.length > 0 && (
@@ -564,14 +577,19 @@ export function MusicHub() {
   );
 }
 
+const MUSIC_DECADES = ['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'] as const;
+
 function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { exploreGenre: string | null; onPickGenre: (g: string | null) => void; onJumpLibrary: (g: string) => void }) {
   const me = useMe();
+  const [exploreDecade, setExploreDecade] = useState<string | null>(null);
   const { data: discover } = useApi<{ trendingAlbums: MusicCardData[]; trendingArtists: MusicCardData[]; freshReleases: MusicCardData[]; genres: string[]; libraryGenres: string[] }>('/music/discover');
+  const { data: popularAlbums } = useApi<{ items: MusicCardData[] }>('/popular/music?kind=album&days=7&limit=16');
   const { data: recs } = useApi<{ forYou: MusicCardData[]; similarGroups: { seed: { mbid: string; name: string; workId: string | null }; artists: MusicCardData[] }[]; rediscover: MusicCardData[]; topGenres: string[] }>('/music/recommended', ['activity']);
   const { data: listsData } = useApi<{ lists: MusicListSummary[] }>('/music/lists');
   const { data: lbLists } = useApi<{ lists: MusicListSummary[] }>(me ? '/me/listenbrainz/lists' : null);
   const { data: recentAlbums } = useApi<LibPage>('/library/page?type=music&kind=album&limit=16', ['activity']);
   const [genreData, setGenreData] = useState<{ genre: string; artists: MusicCardData[]; albums: MusicCardData[] }>();
+  const [decadeData, setDecadeData] = useState<{ decade: string; albums: MusicCardData[] }>();
   useEffect(() => {
     setGenreData(undefined);
     if (!exploreGenre) return;
@@ -581,13 +599,29 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
       .then((d) => { if (live) setGenreData({ ...d, genre: requested }); }, () => undefined);
     return () => { live = false; };
   }, [exploreGenre]);
+  useEffect(() => {
+    setDecadeData(undefined);
+    if (!exploreDecade) return;
+    let live = true;
+    const requested = exploreDecade;
+    void api<{ decade: string; albums: MusicCardData[] }>(`/music/decades/${encodeURIComponent(requested)}`)
+      .then((d) => { if (live) setDecadeData({ ...d, decade: requested }); }, () => undefined);
+    return () => { live = false; };
+  }, [exploreDecade]);
   const activeGenreData = exploreGenre && genreData?.genre === exploreGenre ? genreData : undefined;
+  const activeDecadeData = exploreDecade && decadeData?.decade === exploreDecade ? decadeData : undefined;
 
   return (
     <div className="shelves music-shelves">
       <FoldSuggestionsBanner />
       <MusicRadarShelf />
       <MusicSubscriptionShelves />
+
+      {popularAlbums?.items && popularAlbums.items.length > 0 && (
+        <Shelf title="Popular on Muse 360 this week">
+          {popularAlbums.items.map((i) => <MusicCardTile key={i.mbid} item={i} />)}
+        </Shelf>
+      )}
 
       {recs?.forYou && recs.forYou.length > 0 && (
         <Shelf title="Picked for you">
@@ -682,6 +716,30 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
           )}
         </section>
       )}
+
+      <section className="shelf" aria-label="Browse music by decade">
+        <div className="shelf-head">
+          <h2>Browse by decade</h2>
+          {exploreDecade && <button className="link-btn" onClick={() => setExploreDecade(null)}>Close {exploreDecade}</button>}
+        </div>
+        <div className="chips" role="group" aria-label="Music decades">
+          {MUSIC_DECADES.map((d) => (
+            <button key={d} aria-pressed={exploreDecade === d} onClick={() => setExploreDecade(exploreDecade === d ? null : d)}>
+              {d}
+            </button>
+          ))}
+        </div>
+        {exploreDecade && (
+          <div className="panel music-genre-drawer" style={{ marginTop: '1rem' }}>
+            <h3 style={{ margin: '0 0 0.75rem' }}>Iconic albums of the {exploreDecade}</h3>
+            {!activeDecadeData ? <p className="muted">Loading {exploreDecade} albums…</p> : activeDecadeData.albums.length === 0 ? (
+              <p className="muted">No albums returned for the {exploreDecade} yet.</p>
+            ) : (
+              <div className="grid grid-square">{activeDecadeData.albums.slice(0, 12).map((a) => <MusicCardTile key={a.mbid} item={a} />)}</div>
+            )}
+          </div>
+        )}
+      </section>
 
       {discover?.trendingArtists && discover.trendingArtists.length > 0 && (
         <Shelf title="Trending artists this week" more={{ to: '/lists/music/music-trending-artists', label: 'See all' }}>
