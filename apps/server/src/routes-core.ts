@@ -2,8 +2,11 @@ import { mkdir, readdir, rename, stat } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import { isAbsolute } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
+import { parse } from '@muse/parser';
+import { upgradesWanted, whatWouldBeatThis } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { targetFor } from './acquire.ts';
 import { can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
@@ -94,8 +97,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     const entry = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
     if (!entry) throw notFound('Title');
     const id = req.params.id;
-    const [files, units, activity, requests, issues] = await Promise.all([
-      db.query(`select id, path, size::float8 as size, facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
+    const [files, units, activity, requests, issues, origLang] = await Promise.all([
+      db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
       db.query(
         `select u.id, u.parent_id as "parentId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
                 u.metadata->>'poster' as poster, u.metadata->>'still' as still, u.metadata->>'overview' as overview, (u.metadata->>'runtime')::int as runtime,
@@ -106,13 +109,44 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       db.query(`select id, at, kind, message, data from activity where work_id = $1 order by at desc limit 50`, [id]),
       db.query(`select r.id, r.status, r.seasons, r.is_4k as "is4k", r.created_at as "createdAt", u.username from request r left join app_user u on u.id = r.user_id where r.work_id = $1 order by r.created_at desc`, [id]),
       db.query(`select id, kind, message, status, created_at as "createdAt" from issue where work_id = $1 order by created_at desc`, [id]),
+      db.query<{ lang: string | null }>(
+        `select s.payload->>'original_language' as lang from external_id e
+         join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+         where e.work_id = $1 and e.provider = 'tmdb' and e.status = 'current' limit 1`,
+        [id],
+      ),
     ]);
     const seasons = units.rows.filter((u) => u.kind === 'season').map((s) => ({
       ...s,
       number: s.numbering?.aired?.season,
       episodes: units.rows.filter((e) => e.parentId === s.id).map((e) => ({ ...e, number: e.numbering?.aired?.episode })),
     }));
-    return { entry, files: files.rows, seasons, activity: activity.rows, requests: requests.rows, issues: issues.rows };
+    let upgradeStatus: { wanted: boolean; summary: string } | null = null;
+    const mainFile = files.rows.find((f) => !f.facts?.version) ?? files.rows[0];
+    if (mainFile && (entry.kind === 'movie' || entry.kind === 'album')) {
+      const target = await targetFor(db, id).catch(() => undefined);
+      if (target) {
+        const title = mainFile.releaseTitle ?? basename(mainFile.path);
+        const parsed = parse(title);
+        const facts = (mainFile.facts ?? {}) as Partial<ReturnType<typeof parse>>;
+        const current = {
+          release: {
+            ...parsed,
+            ...facts,
+            hdr: facts.hdr ?? parsed.hdr,
+            audioCodecs: facts.audioCodecs ?? parsed.audioCodecs,
+            languages: facts.languages ?? parsed.languages,
+          },
+          title,
+          sizeBytes: Number(mainFile.size) || undefined,
+          firstImportedDaysAgo: mainFile.importedAt ? (Date.now() - new Date(mainFile.importedAt).getTime()) / 86_400_000 : undefined,
+        };
+        const ctx = { originalLanguage: origLang.rows[0]?.lang ?? undefined };
+        const wanted = upgradesWanted(current, target, ctx);
+        upgradeStatus = { wanted, summary: whatWouldBeatThis(current, target, ctx) };
+      }
+    }
+    return { entry, files: files.rows, seasons, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
   });
 
   app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[] } }>('/api/works/:id', {
@@ -153,6 +187,37 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{ Params: { id: string } }>('/api/works/:id/monitor-future', { schema: { params: uuidParam } }, async (req, reply) => {
     await db.query(`update unit set monitored = (air_date is null or air_date > current_date) where work_id = $1 and kind = 'episode'`, [req.params.id]);
     return reply.code(204).send();
+  });
+
+  /** Admin: Sonarr-grade series monitoring strategies in one clean call ('all', 'future', 'missing', 'first-season', 'latest-season', 'none'). */
+  app.post<{ Params: { id: string }; Body: { preset: 'all' | 'future' | 'missing' | 'first-season' | 'latest-season' | 'none' } }>('/api/works/:id/monitor-preset', {
+    schema: {
+      params: uuidParam,
+      body: { type: 'object', required: ['preset'], additionalProperties: false, properties: { preset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] } } },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change series monitoring' });
+    const id = req.params.id;
+    const p = req.body.preset;
+    if (p === 'all') {
+      await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int > 0) where work_id = $1 and kind in ('season', 'episode')`, [id]);
+    } else if (p === 'none') {
+      await db.query(`update unit set monitored = false where work_id = $1 and kind in ('season', 'episode')`, [id]);
+    } else if (p === 'future') {
+      await db.query(`update unit set monitored = (air_date is null or air_date > current_date) where work_id = $1 and kind = 'episode'`, [id]);
+      await db.query(`update unit s set monitored = exists (select 1 from unit e where e.parent_id = s.id and e.monitored) where s.work_id = $1 and s.kind = 'season'`, [id]);
+    } else if (p === 'missing') {
+      await db.query(`update unit u set monitored = ((u.numbering->'aired'->>'season')::int > 0 and not exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids))) where u.work_id = $1 and u.kind = 'episode'`, [id]);
+      await db.query(`update unit s set monitored = exists (select 1 from unit e where e.parent_id = s.id and e.monitored) where s.work_id = $1 and s.kind = 'season'`, [id]);
+    } else if (p === 'first-season' || p === 'latest-season') {
+      const agg = p === 'first-season' ? 'min' : 'max';
+      const { rows: [sn] } = await db.query<{ s: number | null }>(`select ${agg}((numbering->'aired'->>'season')::int) as s from unit where work_id = $1 and kind = 'season' and (numbering->'aired'->>'season')::int > 0`, [id]);
+      const targetSeason = sn?.s ?? 1;
+      await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int = $2) where work_id = $1 and kind in ('season', 'episode')`, [id, targetSeason]);
+    }
+    await db.query(`update work set monitored = $2, updated_at = now() where id = $1`, [id, p !== 'none']);
+    forgetWanted();
+    return { ok: true, preset: p };
   });
 
   app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
