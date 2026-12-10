@@ -4,7 +4,7 @@ import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, img, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
 import { Face } from './history.tsx';
-import { entryToItem, remember, statusOf, useLibrary, useToasts, type Entry } from './library.ts';
+import { entryToItem, remember, statusOf, toast, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
 import { Art, detailLink, Icon } from './ui.tsx';
@@ -192,7 +192,12 @@ function Toaster() {
   );
 }
 
-/** Spotlight-style search: your library first, then TMDB results you can add. */
+type PaletteEntry =
+  | { kind: 'page'; id: string; label: string; sub: string; path: string; hash?: string }
+  | { kind: 'action'; id: string; label: string; sub: string; run: () => Promise<void> }
+  | { kind: 'tag'; id: string; label: string; sub: string; tag: string; to: '/movies' | '/tv' | '/music' };
+
+/** Command Palette (⌘K): jump to any screen or settings panel, filter by #tag, run admin tasks, or search library + TMDB. */
 function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const catalog = useCatalog();
@@ -203,6 +208,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [remote, setRemote] = useState<Item[]>([]);
   const [remoteMusic, setRemoteMusic] = useState<Item[]>([]);
   const [mine, setMine] = useState<Item[]>([]);
+  const [tags, setTags] = useState<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>([]);
   const [active, setActive] = useState(0);
 
   useEffect(() => {
@@ -215,13 +221,14 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       setMine([]);
       setActive(0);
       d.showModal();
+      void api<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>('/tags').then(setTags, () => setTags([]));
     } else if (!open && d.open) d.close();
   }, [open]);
 
   // Your library, searched by the server (it can hold 100k+ titles).
   useEffect(() => {
     const term = q.trim();
-    if (!term) return setMine([]);
+    if (!term || term.startsWith('#')) return setMine([]);
     let live = true;
     const t = setTimeout(() => {
       api<Entry[]>(`/library/search?q=${encodeURIComponent(term)}&limit=8`)
@@ -233,7 +240,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   useEffect(() => {
     const term = q.trim();
-    if (!catalog?.live || term.length < 2) return setRemote([]);
+    if (!catalog?.live || term.length < 2 || term.startsWith('#')) return setRemote([]);
     const t = setTimeout(() => {
       type R = { results: (Parameters<typeof fromTmdb>[0] & { media_type: string })[] };
       tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
@@ -279,30 +286,91 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   }, [q]);
 
   const needle = q.trim().toLowerCase();
+  const tagNeedle = needle.startsWith('#') ? needle.slice(1) : needle;
   const match = (i: Item) => i.title.toLowerCase().includes(needle);
   // Library matches (ranked by the server: exact, starts-with, contains), then matching catalog / TMDB / MusicBrainz titles.
-  const local = needle ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()].slice(0, 5) : [];
-  const discover = needle ? remote.filter((r) => !local.some((l) => l.id === r.id)).slice(0, 5) : [];
-  const discoverMusic = needle ? remoteMusic.filter((r) => !local.some((l) => l.id === r.id)).slice(0, 5) : [];
+  const local = needle && !needle.startsWith('#') ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()].slice(0, 5) : [];
+  const discover = needle && !needle.startsWith('#') ? remote.filter((r) => !local.some((l) => l.id === r.id)).slice(0, Math.max(3, 8 - local.length)) : [];
+  const discoverMusic = needle && !needle.startsWith('#') ? remoteMusic.filter((r) => !local.some((l) => l.id === r.id)).slice(0, 5) : [];
 
-  // Pages by name come first, so every screen is a few keys away.
-  const allPages = [...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }];
-  const pages = needle ? allPages.filter((p) => p.label.toLowerCase().includes(needle)).slice(0, 3) : [];
-  const quickPages = [
-    { path: '/movies', label: 'Movies' },
-    { path: '/tv', label: 'TV' },
-    { path: '/music', label: 'Music' },
-    { path: '/lists', label: 'Lists' },
-    { path: '/stats', label: 'Stats' },
-    { path: '/settings', label: 'Settings' },
+  const settingsDeepLinks: PaletteEntry[] = admin ? [
+    { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
+    { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=quality' },
+    { kind: 'page', id: 's-files', label: 'Naming studio & subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },
+    { kind: 'page', id: 's-indexers', label: 'Indexers & release push', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=indexers' },
+    { kind: 'page', id: 's-clients', label: 'Download clients & throttling', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=clients' },
+    { kind: 'page', id: 's-cleanup', label: 'Backup, retention & recycle bin', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=cleanup' },
+    { kind: 'page', id: 's-import', label: 'Move from Sonarr / Radarr / Lidarr / Seerr', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=import' },
+  ] : [];
+
+  const runTask = (kind: string, label: string) => async () => {
+    await api(`/system/tasks/${encodeURIComponent(kind)}/run`, { method: 'POST' });
+    toast(`Queued “${label}”.`);
+  };
+  const adminActions: PaletteEntry[] = admin ? [
+    { kind: 'action', id: 'act-rss', label: 'Sync RSS feeds now', sub: 'Run background task', run: runTask('rss-sync', 'RSS feed sync') },
+    { kind: 'action', id: 'act-scan', label: 'Scan all library folders', sub: 'Run background task', run: runTask('scan-all', 'Library folder scan') },
+    { kind: 'action', id: 'act-media', label: 'Sync Plex / Jellyfin / Emby', sub: 'Run background task', run: runTask('media-sync', 'Media server sync') },
+    { kind: 'action', id: 'act-subs', label: 'Fetch missing subtitles', sub: 'Run background task', run: runTask('fetch-subtitles', 'Automatic subtitles') },
+    { kind: 'action', id: 'act-franchises', label: 'Sync monitored movie franchises', sub: 'Run background task', run: runTask('sync-franchises', 'Movie franchises sync') },
+  ] : [];
+
+  const allPages: PaletteEntry[] = [
+    ...[...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }].map((p): PaletteEntry => ({
+      kind: 'page', id: `p-${p.path}`, label: p.label, sub: 'Page', path: p.path,
+    })),
+    ...settingsDeepLinks,
   ];
-  const rows: (Item | { path: string; label: string })[] = needle ? [...pages, ...local, ...discover, ...discoverMusic] : quickPages;
+  const matchedPages = needle ? allPages.filter((p) => `${p.label} ${p.sub}`.toLowerCase().includes(needle)).slice(0, 4) : [];
+  const matchedActions = needle ? adminActions.filter((a) => `${a.label} ${a.sub}`.toLowerCase().includes(needle)).slice(0, 3) : [];
+  const matchedTags: PaletteEntry[] = (needle.startsWith('#') || needle.length >= 2)
+    ? tags.filter((t) => !tagNeedle || t.tag.toLowerCase().includes(tagNeedle)).slice(0, 4).map((t) => {
+      const to = t.primaryType === 'tv' ? '/tv' : t.primaryType === 'music' ? '/music' : '/movies';
+      const area = t.primaryType === 'tv' ? 'TV' : t.primaryType === 'music' ? 'Music' : 'Movies';
+      return { kind: 'tag', id: `tag-${t.tag}`, label: `#${t.tag}`, sub: `Open ${area} · ${t.count} ${t.count === 1 ? 'title' : 'titles'}`, tag: t.tag, to };
+    })
+    : [];
 
+  const quickPages: PaletteEntry[] = [
+    { kind: 'page', id: 'q-movies', label: 'Movies & Franchises', sub: 'Page', path: '/movies' },
+    { kind: 'page', id: 'q-tv', label: 'TV', sub: 'Page', path: '/tv' },
+    { kind: 'page', id: 'q-music', label: 'Music', sub: 'Page', path: '/music' },
+    { kind: 'page', id: 'q-downloads', label: 'Downloads', sub: 'Page', path: '/downloads' },
+    ...(admin ? [
+      { kind: 'page', id: 'q-health', label: 'Health, disk space & tasks', sub: 'Settings', path: '/settings', hash: '#/settings?s=health' } as PaletteEntry,
+      adminActions[0]!,
+    ] : []),
+  ];
+
+  const rows: (Item | PaletteEntry)[] = needle
+    ? [...matchedPages, ...matchedActions, ...matchedTags, ...local, ...discover, ...discoverMusic]
+    : quickPages;
+
+  const isPalette = (r: Item | PaletteEntry): r is PaletteEntry => 'sub' in r;
   const go = (row: (typeof rows)[number] | undefined) => {
     if (!row) return;
     onClose();
-    void navigate('path' in row ? { to: row.path } : detailLink(row));
+    if (isPalette(row)) {
+      if (row.kind === 'action') {
+        void row.run().catch((e: Error) => toast(e.message));
+      } else if (row.kind === 'tag') {
+        void navigate({ to: row.to, search: { tag: row.tag } as never });
+      } else if (row.hash) {
+        location.hash = row.hash;
+      } else {
+        void navigate({ to: row.path });
+      }
+      return;
+    }
+    void navigate(detailLink(row));
   };
+
+  const renderPalette = (p: PaletteEntry, idx: number) => (
+    <li key={p.id} id={`hit-${idx}`} role="option" aria-selected={idx === active} onMouseEnter={() => setActive(idx)} onClick={() => go(p)}>
+      <span className="thumb page-hit" aria-hidden="true">{p.kind === 'tag' ? '#' : <Icon.right />}</span>
+      <span className="hit-text"><span>{p.label}</span><small>{p.sub}</small></span>
+    </li>
+  );
 
   const renderItem = (h: Item, idx: number) => (
     <li key={h.id} id={`hit-${idx}`} role="option" aria-selected={idx === active} onMouseEnter={() => setActive(idx)} onClick={() => go(h)}>
@@ -315,14 +383,20 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     </li>
   );
 
+  const actionOffset = matchedPages.length;
+  const tagOffset = actionOffset + matchedActions.length;
+  const localOffset = tagOffset + matchedTags.length;
+  const discoverOffset = localOffset + local.length;
+  const discoverMusicOffset = discoverOffset + discover.length;
+
   return (
-    <dialog ref={ref} className="spotlight" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()} aria-label="Search">
+    <dialog ref={ref} className="spotlight" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()} aria-label="Command palette">
       <div className="spotlight-field">
         <Icon.search />
         <input
           autoFocus
           value={q}
-          placeholder="Search movies, shows, music, or pages…"
+          placeholder="Search titles, #tags, settings, or actions…"
           aria-controls="spotlight-results"
           aria-activedescendant={rows[active] ? `hit-${active}` : undefined}
           onChange={(e) => { setQ(e.target.value); setActive(0); }}
@@ -337,36 +411,31 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       <ul id="spotlight-results" role="listbox">
         {!needle ? (
           <>
-            <li role="presentation" className="spotlight-group">Jump to</li>
-            {quickPages.map((p, i) => (
-              <li key={p.path} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(p)}>
-                <span className="thumb page-hit" aria-hidden="true"><Icon.right /></span>
-                <span className="hit-text"><span>{p.label}</span><small>Page</small></span>
-              </li>
-            ))}
+            <li role="presentation" className="spotlight-group">Quick jump &amp; actions</li>
+            {quickPages.map((p, i) => renderPalette(p, i))}
           </>
         ) : (
           <>
-            {pages.length > 0 && <li role="presentation" className="spotlight-group">Pages</li>}
-            {pages.map((h, i) => (
-              <li key={h.path} id={`hit-${i}`} role="option" aria-selected={i === active} onMouseEnter={() => setActive(i)} onClick={() => go(h)}>
-                <span className="thumb page-hit" aria-hidden="true"><Icon.right /></span>
-                <span className="hit-text"><span>{h.label}</span><small>Page</small></span>
-              </li>
-            ))}
+            {matchedPages.length > 0 && <li role="presentation" className="spotlight-group">Pages &amp; Settings</li>}
+            {matchedPages.map((p, i) => renderPalette(p, i))}
+            {matchedActions.length > 0 && <li role="presentation" className="spotlight-group">Quick actions</li>}
+            {matchedActions.map((a, i) => renderPalette(a, actionOffset + i))}
+            {matchedTags.length > 0 && <li role="presentation" className="spotlight-group">Tags</li>}
+            {matchedTags.map((t, i) => renderPalette(t, tagOffset + i))}
             {local.length > 0 && <li role="presentation" className="spotlight-group">In your library &amp; catalog</li>}
-            {local.map((h, i) => renderItem(h, pages.length + i))}
+            {local.map((h, i) => renderItem(h, localOffset + i))}
             {discover.length > 0 && <li role="presentation" className="spotlight-group">Discover on TMDB</li>}
-            {discover.map((h, i) => renderItem(h, pages.length + local.length + i))}
+            {discover.map((h, i) => renderItem(h, discoverOffset + i))}
             {discoverMusic.length > 0 && <li role="presentation" className="spotlight-group">Discover music</li>}
-            {discoverMusic.map((h, i) => renderItem(h, pages.length + local.length + discover.length + i))}
-            {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try the original title.</li>}
+            {discoverMusic.map((h, i) => renderItem(h, discoverMusicOffset + i))}
+            {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try a title, #tag, setting, or task name.</li>}
           </>
         )}
       </ul>
       <div className="spotlight-foot" aria-hidden="true">
         <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> Navigate</span>
-        <span><kbd className="kbd">↵</kbd> Open</span>
+        <span><kbd className="kbd">↵</kbd> Run / Open</span>
+        <span><kbd className="kbd">#</kbd> Filter tags</span>
         <span><kbd className="kbd">ESC</kbd> Close</span>
       </div>
     </dialog>

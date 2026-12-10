@@ -13,9 +13,11 @@ services:
       interval: 2s
       retries: 15
 
-  # The whole app on http://localhost:4000. Start it with: docker compose --profile app up -d --build
+  # The whole app on http://localhost:4000. Start it with: docker compose --profile app up -d
+  # Add --build to build from local source instead of pulling the published GHCR image.
   app:
     profiles: [app]
+    image: ghcr.io/adamtaylor152/muse:${MUSE_IMAGE_TAG:-latest}
     build: .
     depends_on: { db: { condition: service_healthy } }
     environment:

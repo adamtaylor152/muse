@@ -413,10 +413,22 @@ export async function saveTmdbRecord(db: Db, type: TmdbType, details: TmdbDetail
 }
 
 /** Adds a TMDB title to the library. Idempotent: an existing alias (current or redirected) resolves to the same work. */
-export async function addToLibrary(db: pg.Pool, tmdb: Tmdb, type: TmdbType, tmdbId: number): Promise<LibraryEntry> {
+export async function addToLibrary(
+  db: pg.Pool,
+  tmdb: Tmdb,
+  type: TmdbType,
+  tmdbId: number,
+  opts: { targetId?: string | null; rootFolderId?: string | null } = {},
+): Promise<LibraryEntry> {
   const known = await workForAlias(db, type, tmdbId);
   if (known) {
     await markAdded(db, known);
+    if (opts.targetId || opts.rootFolderId) {
+      await db.query(
+        `update work set target_id = coalesce($2, target_id), root_folder_id = coalesce($3, root_folder_id), updated_at = now() where id = $1`,
+        [known, opts.targetId ?? null, opts.rootFolderId ?? null],
+      );
+    }
     return (await entryById(db, known))!;
   }
 
@@ -426,15 +438,23 @@ export async function addToLibrary(db: pg.Pool, tmdb: Tmdb, type: TmdbType, tmdb
   let workId: string;
   try {
     await client.query('begin');
+    // Serialize concurrent additions of the same TMDB ID from alias lookup through commit so duplicates can't race.
+    const lockKey = `tmdb:${type}:${redirectedTo ?? tmdbId}`;
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [lockKey]);
     // TMDB merged this ID into one we may already hold; otherwise any cross-ID (IMDb, TVDB) may already be ours.
     workId = (await workForAliases(client, tmdbAliases(type, details))) ?? '';
     if (!workId) {
       const date = details.release_date || details.first_air_date;
       const ins = await client.query<{ id: string }>(
-        `insert into work (kind, title, year) values ($1, $2, $3) returning id`,
-        [KIND[type], details.title ?? details.name ?? 'Untitled', date ? Number(date.slice(0, 4)) : null],
+        `insert into work (kind, title, year, target_id, root_folder_id) values ($1, $2, $3, $4, $5) returning id`,
+        [KIND[type], details.title ?? details.name ?? 'Untitled', date ? Number(date.slice(0, 4)) : null, opts.targetId ?? null, opts.rootFolderId ?? null],
       );
       workId = ins.rows[0]!.id;
+    } else if (opts.targetId || opts.rootFolderId) {
+      await client.query(
+        `update work set target_id = coalesce($2, target_id), root_folder_id = coalesce($3, root_folder_id), updated_at = now() where id = $1`,
+        [workId, opts.targetId ?? null, opts.rootFolderId ?? null],
+      );
     }
     await attachAliases(client, workId, tmdbAliases(type, details));
     if (redirectedTo) await attachAliases(client, workId, [{ provider: 'tmdb', namespace: type, value: String(tmdbId), status: 'redirected', redirectTo: String(redirectedTo) }]);

@@ -2273,7 +2273,6 @@ span.row-poster { display: block; }
 .libimp-preview-panel { margin-bottom: 16px; }
 .libimp-preview-table { font-size: 13px; }
 .libimp-path-cell { font-size: 12px; word-break: break-all; }
-
 /* ---------- Music parity: hero, tracklist, discover & lists ---------- */
 .title-poster-square { aspect-ratio: 1; }
 .title-poster-square .art { aspect-ratio: 1; object-fit: cover; }
