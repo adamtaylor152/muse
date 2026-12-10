@@ -299,17 +299,23 @@ function Folders() {
           <li key={r.id} className="row">
             <div className="row-main"><span className="row-title">{r.path}</span><small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small></div>
             <div className="row-actions">
+              <a className="pill pill-glass" href={`#/library-import?path=${encodeURIComponent(r.path)}&kind=${r.kind}`}>Review &amp; import</a>
               <button className="pill pill-glass" onClick={async () => { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }}>Scan now</button>
               <button className="pill pill-glass" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
             </div>
           </li>
         ))}
-        {data && !data.length && <li className="empty">No folders yet. Add the folder that holds your movies to begin.</li>}
+        {data && !data.length && <li className="empty">No folders yet. Import an existing media library or add a folder to begin.</li>}
       </ul>
       {adding ? (
         <Form submit="Add folder" fields={[{ name: 'path', label: 'Folder', placeholder: '/media/movies', required: true }, { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] }]}
           onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); reload(); void reloadLibrary(); }} />
-      ) : <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a folder</button>}
+      ) : (
+        <div className="toolbar">
+          <a className="pill pill-brand" href="#/library-import">Import existing library</a>
+          <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a folder</button>
+        </div>
+      )}
     </Panel>
   );
 }

@@ -1,11 +1,17 @@
 import { watch, type FSWatcher } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
 import { upsertWork, type Alias } from './library.ts';
+import {
+  extractEmbeddedIds,
+  extractFolderMeta,
+  matchVideoItem,
+  parseNfoContent,
+} from './library-import.ts';
 import { mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 
@@ -27,34 +33,53 @@ async function walk(dir: string, out: string[] = []): Promise<string[]> {
 
 /** Aliases embedded in folder names, e.g. "Dune (2021) {tmdb-438631}" or "[imdbid-tt1160419]". */
 export function folderAliases(name: string, kind: RootFolder['kind']): Alias[] {
-  const ns = kind === 'movie' ? 'movie' : 'series';
-  const out: Alias[] = [];
-  const tmdb = name.match(/[{[]tmdb(?:id)?[-=](\d+)[}\]]/i);
-  const tvdb = name.match(/[{[]tvdb(?:id)?[-=](\d+)[}\]]/i);
-  const imdb = name.match(/[{[]imdb(?:id)?[-=](tt\d+)[}\]]/i);
-  if (tmdb) out.push({ provider: 'tmdb', namespace: kind === 'movie' ? 'movie' : 'tv', value: tmdb[1]! });
-  if (tvdb) out.push({ provider: 'tvdb', namespace: ns, value: tvdb[1]! });
-  if (imdb) out.push({ provider: 'imdb', namespace: ns, value: imdb[1]! });
-  return out;
+  return extractEmbeddedIds(name, kind);
 }
 
 const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
 
 /** Title and year from a folder like "The Expanse (2015)" or "Dune.2021.2160p...". */
 export function folderTitle(name: string): { title: string; year?: number } {
-  const clean = name.replace(/[{[][^}\]]*[}\]]/g, '').trim();
-  const m = clean.match(/^(.*?)[ ._]*\(?((?:19|20)\d{2})\)?$/);
-  if (m && m[1]) return { title: m[1].replace(/[._]/g, ' ').trim(), year: Number(m[2]) };
-  const p = parse(clean);
-  return { title: p.title || clean, year: p.year };
+  const meta = extractFolderMeta(name, 'movie');
+  return meta.year !== null ? { title: meta.title, year: meta.year } : { title: meta.title };
 }
 
-async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string): Promise<string | undefined> {
+async function readNfoAliases(dir: string, kind: RootFolder['kind']): Promise<{ aliases: Alias[]; title?: string; year?: number }> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const nfos = entries.filter((e) => e.isFile() && /\.nfo$/i.test(e.name)).map((e) => e.name);
+  for (const n of nfos.slice(0, 2)) {
+    const full = join(dir, n);
+    const s = await stat(full).catch(() => undefined);
+    if (!s || s.size > 65_536) continue;
+    const text = await readFile(full, 'utf8').catch(() => '');
+    const parsed = parseNfoContent(text, kind);
+    if (parsed.aliases.length || parsed.title) return parsed;
+  }
+  return { aliases: [] };
+}
+
+async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, sampleFile?: string): Promise<string | undefined> {
   const name = basename(dir);
   const kind = root.kind === 'movie' ? 'movie' : root.kind === 'series' ? 'series' : 'artist';
-  const aliases = root.kind === 'music' ? [] : folderAliases(name, root.kind);
-  const { title, year } = folderTitle(name);
-  if (aliases.length) return (await upsertWork(db, { kind, title, year, aliases, path: dir, rootFolderId: root.id })).id;
+  const nfo = await readNfoAliases(dir, root.kind);
+  const folderIds = folderAliases(name, root.kind);
+  const fileIds = sampleFile && root.kind !== 'music' ? extractEmbeddedIds(basename(sampleFile), root.kind) : [];
+  const aliases = [...folderIds, ...nfo.aliases, ...fileIds].filter((a, idx, arr) =>
+    arr.findIndex((b) => b.provider === a.provider && b.namespace === a.namespace && b.value === a.value) === idx,
+  );
+  const meta = extractFolderMeta(name, root.kind, sampleFile);
+  const title = meta.title;
+  const year = meta.year ?? nfo.year ?? undefined;
+
+  if (aliases.length) {
+    const work = await upsertWork(db, { kind, title, year, aliases, path: dir, rootFolderId: root.id });
+    if (root.kind === 'movie' || root.kind === 'series') {
+      await enqueue(db, 'refresh-metadata', { workId: work.id }, { dedupeKey: `refresh-metadata:${work.id}` });
+    } else if (root.kind === 'music') {
+      await enqueue(db, 'identify-artist', { workId: work.id }, { dedupeKey: `identify-artist:${work.id}` });
+    }
+    return work.id;
+  }
 
   // A work already in the library with the same title and year, not yet tied to a folder.
   const { rows } = await db.query<{ id: string; title: string; year: number | null }>(
@@ -75,24 +100,40 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
 
   if (tmdb) {
     const type = root.kind === 'movie' ? 'movie' : 'tv';
-    const params: Record<string, string> = { query: title };
-    if (year) params[type === 'movie' ? 'year' : 'first_air_date_year'] = String(year);
-    const res = await tmdb.get<{ results: { id: number; title?: string; name?: string; original_title?: string; original_name?: string; release_date?: string; first_air_date?: string }[] }>(`/search/${type}`, params);
-    // Only an exact title match is trusted; anything fuzzier goes to Needs attention for one-click confirmation.
-    const hit = res.results.find((r) => [r.title, r.name, r.original_title, r.original_name].some((t) => t && norm(t) === norm(title)));
-    if (hit) {
-      const date = hit.release_date || hit.first_air_date;
-      const work = await upsertWork(db, { kind, title: hit.title ?? hit.name ?? title, year: date ? Number(date.slice(0, 4)) : year, aliases: [{ provider: 'tmdb', namespace: type, value: String(hit.id) }], path: dir, rootFolderId: root.id });
+    const outcome = await matchVideoItem(tmdb, {
+      kind: root.kind,
+      parsedTitle: title,
+      parsedYear: meta.year,
+      parsedCountry: meta.country,
+      altTitles: meta.altTitles,
+      embeddedAliases: [],
+      nfoSource: false,
+      nfoTitle: nfo.title ?? null,
+      nfoYear: nfo.year ?? null,
+    });
+    if ((outcome.confidence === 'exact' || outcome.confidence === 'high') && outcome.match) {
+      const m = outcome.match;
+      const work = await upsertWork(db, {
+        kind,
+        title: m.title,
+        year: m.year ?? year,
+        aliases: m.aliases,
+        path: dir,
+        rootFolderId: root.id,
+      });
       await enqueue(db, 'refresh-metadata', { workId: work.id }, { dedupeKey: `refresh-metadata:${work.id}` });
       return work.id;
     }
-    const guess = res.results[0];
+    const guess = outcome.match ?? outcome.alternatives[0];
     await raise(db, {
       kind: 'unmatched-folder',
       title: `Couldn’t identify “${name}”`,
-      detail: guess ? `Closest match is ${guess.title ?? guess.name} (${(guess.release_date || guess.first_air_date || '').slice(0, 4) || 'no year'}).` : 'No TMDB match found. Rename the folder to “Title (Year)” or match it by hand.',
+      detail: guess
+        ? `Closest match is ${guess.title} (${guess.year || 'no year'}).${outcome.reason ? ` ${outcome.reason}` : ''}`
+        : 'No TMDB match found. Use Library import to match it by hand, or rename the folder to “Title (Year)”.',
       actions: [
-        ...(guess ? [{ label: `Use ${guess.title ?? guess.name}`, action: 'match-folder', payload: { dir, rootId: root.id, type, tmdbId: guess.id } }] : []),
+        ...(guess ? [{ label: `Use ${guess.title}`, action: 'match-folder', payload: { dir, rootId: root.id, type, tmdbId: Number(guess.id) } }] : []),
+        { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}&autostart=1` } },
         { label: 'Ignore', action: 'dismiss' },
       ],
       dedupeKey: `unmatched:${dir}`,
@@ -140,7 +181,10 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   }
 
   let workId = (await db.query<{ id: string }>(`select id from work where path = $1`, [dir])).rows[0]?.id;
-  if (!workId && files.length) workId = await identify(db, tmdb, root, dir);
+  if (!workId && files.length) {
+    const largest = [...files].sort((a, b) => b.size - a.size)[0]?.path;
+    workId = await identify(db, tmdb, root, dir, largest);
+  }
   if (!workId) return result;
   result.workId = workId;
   await resolve(db, `unmatched:${dir}`);
@@ -188,22 +232,49 @@ export function fileFacts(path: string) {
 
 const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length) && v !== false));
 
-/** Scans every title folder in a root folder (and loose movie files at its top level are reported, not moved). */
+/** Scans every title folder in a root folder (and flags loose movie files at its top level for Library import). */
 export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder) {
   const entries = await readdir(root.path, { withFileTypes: true });
   let added = 0, removed = 0, folders = 0;
+  const looseVideos: string[] = [];
   for (const e of entries) {
-    if (!e.isDirectory() || e.name.startsWith('.')) continue;
-    const r = await scanFolder(db, tmdb, root, join(root.path, e.name));
-    folders++;
-    added += r.added;
-    removed += r.removed;
+    if (e.name.startsWith('.')) continue;
+    if (e.isDirectory()) {
+      const r = await scanFolder(db, tmdb, root, join(root.path, e.name));
+      folders++;
+      added += r.added;
+      removed += r.removed;
+    } else if (e.isFile() && root.kind === 'movie' && VIDEO.test(e.name) && !SAMPLE.test(e.name)) {
+      looseVideos.push(join(root.path, e.name));
+    }
+  }
+  if (looseVideos.length) {
+    const known = new Set((await db.query<{ path: string }>(`select path from file where path = any ($1::text[])`, [looseVideos])).rows.map((r) => r.path));
+    const untracked = looseVideos.filter((p) => !known.has(p));
+    if (untracked.length) {
+      await raise(db, {
+        kind: 'loose-files',
+        tone: 'info',
+        title: `${untracked.length} loose movie file${untracked.length === 1 ? '' : 's'} in ${root.path}`,
+        detail: `Files sitting directly inside a movie root folder aren’t auto-created by background scans. Review and import them (optionally organizing them into folders) in Library import.`,
+        actions: [
+          { label: 'Open Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=movie&autostart=1` } },
+          { label: 'Dismiss', action: 'dismiss' },
+        ],
+        dedupeKey: `loose-files:${root.id}`,
+      });
+    } else {
+      await resolve(db, `loose-files:${root.id}`);
+    }
+  } else {
+    await resolve(db, `loose-files:${root.id}`);
   }
   // Folders that disappeared: forget their files (the work stays, now wanted again).
-  const gone = await db.query<{ id: string }>(`select id from work where root_folder_id = $1 and path is not null`, [root.id]);
+  const gone = await db.query<{ id: string; path: string }>(`select id, path from work where root_folder_id = $1 and path is not null`, [root.id]);
   for (const w of gone.rows) {
-    const { rows: [p] } = await db.query<{ path: string }>(`select path from work where id = $1`, [w.id]);
-    if (p && !(await stat(p.path).catch(() => undefined))) removed += (await db.query(`delete from file where work_id = $1`, [w.id])).rowCount ?? 0;
+    if (!(await stat(w.path).catch(() => undefined))) {
+      removed += (await db.query(`delete from file where work_id = $1`, [w.id])).rowCount ?? 0;
+    }
   }
   if (added || removed) await logActivity(db, { kind: 'scan', message: `Scanned ${root.path}: ${added} new or changed files, ${removed} gone`, data: { rootId: root.id, folders, added, removed } });
   return { folders, added, removed };
