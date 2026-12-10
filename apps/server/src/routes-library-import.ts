@@ -1,28 +1,34 @@
-// Admin routes for the from-scratch Library Import workspace (v2): server folder browser,
-// async discover+match scan sessions persisted in Postgres with live SSE progress, inline
-// TMDB/MusicBrainz search, ignored-folder management, Naming Studio organize preview, and bulk apply.
+// Admin routes for the from-scratch Library Import workspace (v3): server folder browser,
+// multi-folder auto-detect, async discover+match scan sessions persisted in Postgres with
+// server-side pagination, delta edit saves, inline TMDB/MusicBrainz search, ignored-folder
+// management, Naming Studio organize preview, server-side session apply, and live enrichment status.
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import type { MonitorPreset } from './library.ts';
 import {
   addIgnoredPath,
   applyLibraryImport,
   browseDirectories,
   cancelLibraryScan,
+  detectMediaSubfolders,
+  getEnrichmentStatus,
   getIgnoredPaths,
   getLibraryScan,
+  getSessionPage,
   listRecentLibraryScans,
   previewLibraryOrganize,
   removeIgnoredPath,
   saveSessionEdits,
   searchCandidates,
+  selectedItemsFromSession,
   sessionSummary,
   startLibraryScan,
   type ApplyItemInput,
   type ApplyLibraryInput,
   type ImportKind,
-  type SessionEdits,
+  type SessionEditDelta,
 } from './library-import.ts';
 
 function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
@@ -41,10 +47,13 @@ const ITEM_SCHEMA = {
     path: { type: 'string', minLength: 1 },
     isLooseFile: { type: 'boolean' },
     loosePaths: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 5000 },
+    discRip: { enum: ['bluray', 'dvd', null] },
     monitored: { type: 'boolean' },
     monitorPreset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] },
+    ordering: { enum: ['aired', 'dvd', 'absolute'] },
     targetId: { type: ['string', 'null'] },
     duplicateMode: { enum: ['replace', 'version', 'skip'] },
+    tags: { type: 'array', items: { type: 'string', maxLength: 60 }, maxItems: 20 },
     match: {
       type: 'object',
       required: ['provider', 'id', 'title'],
@@ -85,6 +94,25 @@ export function libraryImportRoutes(
     if (!requireAdmin(req, reply)) return;
     try {
       return await browseDirectories(db, req.query.path);
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 400).send({ error: (err as Error).message });
+    }
+  });
+
+  /** Auto-detects child Movies / TV / Music library folders inside a parent mount like /media or /data. */
+  app.get<{ Querystring: { path: string } }>('/api/library-import/detect', {
+    schema: {
+      querystring: {
+        type: 'object',
+        required: ['path'],
+        additionalProperties: false,
+        properties: { path: { type: 'string', minLength: 1, maxLength: 1000 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    try {
+      return { folders: await detectMediaSubfolders(req.query.path) };
     } catch (err) {
       return reply.code((err as { statusCode?: number }).statusCode ?? 400).send({ error: (err as Error).message });
     }
@@ -140,7 +168,7 @@ export function libraryImportRoutes(
     return { ignored: await removeIgnoredPath(db, req.query.path) };
   });
 
-  /** Dry-run Naming Studio rename preview before importing. */
+  /** Dry-run Naming Studio rename preview before importing (explicit item list). */
   app.post<{ Body: { rootPath: string; kind: ImportKind; items: ApplyItemInput[]; limit?: number } }>('/api/library-import/organize-preview', {
     schema: {
       body: {
@@ -158,6 +186,19 @@ export function libraryImportRoutes(
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     return previewLibraryOrganize(db, req.body);
+  });
+
+  /** Server-side Naming Studio rename preview built directly from a persisted session's selected items. */
+  app.post<{ Params: { id: string }; Body: { limit?: number } }>('/api/library-import/:id/organize-preview', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', additionalProperties: false, properties: { limit: { type: 'integer', minimum: 1, maximum: 2000 } } },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const built = await selectedItemsFromSession(db, req.params.id);
+    if (!built) return reply.code(404).send({ error: 'Scan session not found' });
+    return previewLibraryOrganize(db, { rootPath: built.session.path, kind: built.session.kind, items: built.items, limit: req.body?.limit });
   });
 
   /** Starts an asynchronous discover + multi-signal match scan of a media folder. Streams progress via SSE (`library-import`). */
@@ -183,8 +224,8 @@ export function libraryImportRoutes(
     }
   });
 
-  /** Persists manual confirmations, selections, and per-title overrides so reviews survive page reloads. */
-  app.patch<{ Params: { id: string }; Body: Partial<SessionEdits> }>('/api/library-import/:id/edits', {
+  /** Persists delta edits (confirmations, selections, per-title overrides, or bulk actions) and returns fresh session stats. */
+  app.patch<{ Params: { id: string }; Body: SessionEditDelta }>('/api/library-import/:id/edits', {
     schema: {
       params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
       body: {
@@ -192,18 +233,85 @@ export function libraryImportRoutes(
         additionalProperties: false,
         properties: {
           overrides: { type: 'object' },
+          removeOverrides: { type: 'array', items: { type: 'string' }, maxItems: 5000 },
           selected: { type: 'object' },
           perItem: { type: 'object' },
+          bulkAction: { enum: ['select-matched', 'keep-best-duplicates', 'deselect-all'] },
+          replace: { type: 'boolean' },
         },
       },
     },
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const ok = await saveSessionEdits(db, req.params.id, req.body);
-    return ok ? reply.code(204).send() : reply.code(404).send({ error: 'Scan session not found' });
+    if (!ok) return reply.code(404).send({ error: 'Scan session not found' });
+    const page = await getSessionPage(db, req.params.id, { offset: 0, limit: 1 });
+    return reply.code(200).send({ stats: page?.stats, confirmQueueIds: page?.confirmQueueIds ?? [] });
   });
 
-  /** Returns scan progress and paginated/filtered items for a Library Import session. */
+  /** Server-side bulk apply from a persisted session's selected items (handles 25,000+ libraries without sending huge arrays from the browser). */
+  app.post<{
+    Params: { id: string };
+    Body: {
+      addRootFolder?: boolean;
+      organizeLooseFiles?: boolean;
+      organizeWithNaming?: boolean;
+      monitored?: boolean;
+      monitorPreset?: MonitorPreset;
+      targetId?: string | null;
+      tags?: string[];
+      probeMediaInfo?: boolean;
+      async?: boolean;
+    };
+  }>('/api/library-import/:id/apply-session', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          addRootFolder: { type: 'boolean' },
+          organizeLooseFiles: { type: 'boolean' },
+          organizeWithNaming: { type: 'boolean' },
+          monitored: { type: 'boolean' },
+          monitorPreset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] },
+          targetId: { type: ['string', 'null'] },
+          tags: { type: 'array', items: { type: 'string', maxLength: 60 }, maxItems: 20 },
+          probeMediaInfo: { type: 'boolean' },
+          async: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const built = await selectedItemsFromSession(db, req.params.id);
+    if (!built) return reply.code(404).send({ error: 'Scan session not found' });
+    if (!built.items.length) return reply.code(400).send({ error: 'Select at least one matched title to import.' });
+    const { async: runAsync, ...opts } = req.body ?? {};
+    const payload: ApplyLibraryInput = {
+      sessionId: built.session.id,
+      rootPath: built.session.path,
+      kind: built.session.kind,
+      ...opts,
+      items: built.items,
+    };
+    if (runAsync) {
+      void applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: fetchImpl });
+      return reply.code(202).send({ started: true, sessionId: built.session.id, total: built.items.length });
+    }
+    const result = await applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: fetchImpl });
+    return reply.code(200).send(result);
+  });
+
+  /** Returns live background enrichment progress (metadata, episodes, MediaInfo probe) for an imported session. */
+  app.get<{ Params: { id: string } }>('/api/library-import/:id/enrichment', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return getEnrichmentStatus(db, req.params.id);
+  });
+
+  /** Returns scan progress, live stats, and server-side paginated/filtered items for a Library Import session. */
   app.get<{
     Params: { id: string };
     Querystring: { filter?: 'all' | 'ready' | 'review' | 'unmatched' | 'existing' | 'duplicates'; q?: string; offset?: number; limit?: number };
@@ -223,36 +331,9 @@ export function libraryImportRoutes(
     },
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    const session = await getLibraryScan(db, req.params.id);
-    if (!session) return reply.code(404).send({ error: 'That scan session has expired. Start a fresh scan.' });
-
-    const doneItems = session.items.filter(Boolean);
-    const filter = req.query.filter ?? 'all';
-    const needle = (req.query.q ?? '').trim().toLowerCase();
-    let list = doneItems.filter((it) => {
-      if (filter === 'ready') return !it.alreadyInLibrary && (it.confidence === 'exact' || it.confidence === 'high');
-      if (filter === 'review') return !it.alreadyInLibrary && it.confidence === 'review';
-      if (filter === 'unmatched') return !it.alreadyInLibrary && it.confidence === 'unmatched';
-      if (filter === 'existing') return it.alreadyInLibrary;
-      if (filter === 'duplicates') return Boolean(it.duplicateGroupKey || it.duplicateOfExistingWorkId);
-      return true;
-    });
-    if (needle) {
-      list = list.filter((it) =>
-        it.name.toLowerCase().includes(needle)
-        || it.relPath.toLowerCase().includes(needle)
-        || it.parsedTitle.toLowerCase().includes(needle)
-        || (it.match?.title.toLowerCase().includes(needle) ?? false),
-      );
-    }
-
-    const offset = req.query.offset ?? 0;
-    const limit = req.query.limit ?? 5000;
-    return {
-      ...sessionSummary(session),
-      filteredTotal: list.length,
-      items: list.slice(offset, offset + limit),
-    };
+    const page = await getSessionPage(db, req.params.id, req.query);
+    if (!page) return reply.code(404).send({ error: 'That scan session has expired. Start a fresh scan.' });
+    return page;
   });
 
   /** Cancels a running Library Import scan. */
@@ -280,6 +361,8 @@ export function libraryImportRoutes(
           monitored: { type: 'boolean' },
           monitorPreset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] },
           targetId: { type: ['string', 'null'] },
+          tags: { type: 'array', items: { type: 'string', maxLength: 60 }, maxItems: 20 },
+          probeMediaInfo: { type: 'boolean' },
           async: { type: 'boolean' },
           items: {
             type: 'array',
