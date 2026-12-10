@@ -6,7 +6,7 @@ import type pg from 'pg';
 import { pathMappings, removeEmptyFolders } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
-import { enqueue, logActivity } from './jobs.ts';
+import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
 
 export const SYSTEM_TASKS = [
@@ -381,5 +381,46 @@ export function systemRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     for (const bin of bins) await rmdir(bin.binDir).catch(() => undefined);
     if (removed) await logActivity(db, { kind: 'cleanup', message: `Emptied recycle bin (${removed} file${removed === 1 ? '' : 's'})` });
     return { removed, freedBytes };
+  });
+
+  /** Admin: live first-run setup checklist showing which core integrations are ready. */
+  app.get('/api/system/onboarding', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const [dismissed, counts] = await Promise.all([
+      getSetting<boolean>(db, 'onboarding.dismissed'),
+      db.query<{ folders: number; servers: number; indexers: number; clients: number; works: number }>(
+        `select
+           (select count(*)::int from root_folder) as folders,
+           (select count(*)::int from media_server) as servers,
+           (select count(*)::int from indexer where enabled) as indexers,
+           (select count(*)::int from download_client where enabled) as clients,
+           (select count(*)::int from work where added_at is not null and status = 'active') as works`,
+      ),
+    ]);
+    const c = counts.rows[0]!;
+    const steps = [
+      { id: 'folders', title: 'Add a library folder', detail: 'Point Muse 360 to your Movies, TV, or Music folders.', done: c.folders > 0, to: '/settings?s=folders', optional: false },
+      { id: 'server', title: 'Connect Plex, Jellyfin, or Emby', detail: 'Sync watch history, live streams, and instant library scans.', done: c.servers > 0, to: '/settings?s=servers', optional: false },
+      { id: 'indexer', title: 'Add an indexer or Prowlarr', detail: 'Connect Torznab/Newznab indexers or import all of Prowlarr in one click.', done: c.indexers > 0, to: '/settings?s=indexers', optional: false },
+      { id: 'client', title: 'Connect a download client', detail: 'Hook up qBittorrent, SABnzbd, NZBGet, Transmission, Deluge, or rTorrent.', done: c.clients > 0, to: '/settings?s=clients', optional: false },
+      { id: 'import', title: 'Move from Sonarr, Radarr, Lidarr, or Seerr', detail: 'Import existing libraries, quality profiles, requests, and Tautulli history.', done: c.works > 0, to: '/settings?s=import', optional: true },
+    ];
+    const required = steps.filter((s) => !s.optional);
+    const doneCount = required.filter((s) => s.done).length;
+    return {
+      dismissed: Boolean(dismissed),
+      complete: doneCount === required.length,
+      doneCount,
+      totalRequired: required.length,
+      steps,
+    };
+  });
+
+  app.post<{ Body: { dismissed: boolean } }>('/api/system/onboarding/dismiss', {
+    schema: { body: { type: 'object', required: ['dismissed'], additionalProperties: false, properties: { dismissed: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    await setSetting(db, 'onboarding.dismissed', req.body.dismissed);
+    return { ok: true, dismissed: req.body.dismissed };
   });
 }

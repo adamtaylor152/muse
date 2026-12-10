@@ -150,13 +150,14 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     return { entry, files: files.rows, seasons, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
   });
 
-  app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[] } }>('/api/works/:id', {
+  app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[]; tags?: string[] } }>('/api/works/:id', {
     schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: {
       monitored: { type: 'boolean' }, targetId: { type: ['string', 'null'], format: 'uuid' }, ordering: { enum: ['aired', 'dvd', 'absolute'] },
       versions: { type: 'array', maxItems: 4, uniqueItems: true, items: { type: 'string', format: 'uuid' } },
+      tags: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 40 } },
     } } },
   }, async (req, reply) => {
-    const { monitored, targetId, ordering, versions } = req.body;
+    const { monitored, targetId, ordering, versions, tags } = req.body;
     if (versions) {
       // Extra copies at other quality targets (e.g. 4K next to 1080p); each is searched and upgraded on its own.
       const known = await db.query(`select 1 from quality_target where id = any ($1::uuid[])`, [versions]);
@@ -168,14 +169,19 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       await db.query(`update work set metadata = metadata || jsonb_build_object('ordering', $2::text) where id = $1`, [req.params.id, ordering]);
       await mapFileUnits(db, req.params.id);
     }
+    const cleanTags = tags ? [...new Set(tags.map((t) => t.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '')).filter(Boolean))].slice(0, 20) : null;
     const r = await db.query(
-      `update work set monitored = coalesce($2, monitored), target_id = case when $4 then $3::uuid else target_id end, updated_at = now() where id = $1 returning id`,
-      [req.params.id, monitored ?? null, targetId ?? null, targetId !== undefined],
+      `update work set monitored = coalesce($2, monitored), target_id = case when $4 then $3::uuid else target_id end, tags = case when $6 then $5::text[] else tags end, updated_at = now() where id = $1 returning id`,
+      [req.params.id, monitored ?? null, targetId ?? null, targetId !== undefined, cleanTags ?? [], tags !== undefined],
     );
     if (!r.rowCount) throw notFound('Title');
     if (monitored) await enqueue(db, 'search-work', { workId: req.params.id }, { dedupeKey: `search-work:${req.params.id}` });
     return entryById(db, req.params.id);
   });
+
+  app.get('/api/tags', async () => (await db.query<{ tag: string; count: number }>(
+    `select tag, count(*)::int as count from (select unnest(tags) as tag from work where added_at is not null and status = 'active') t group by tag order by count desc, tag asc`,
+  )).rows);
 
   /** Monitoring a season monitors its episodes too. */
   app.patch<{ Params: { id: string }; Body: { monitored: boolean } }>('/api/units/:id', {
@@ -248,10 +254,11 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{
     Body: {
       workIds: string[];
-      action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection';
+      action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag';
       targetId?: string | null;
       rootFolderId?: string | null;
       collectionId?: string;
+      tag?: string;
     };
   }>('/api/works/bulk', {
     schema: {
@@ -261,10 +268,11 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
         additionalProperties: false,
         properties: {
           workIds: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', format: 'uuid' } },
-          action: { enum: ['monitor', 'unmonitor', 'set-target', 'set-root', 'search', 'keep', 'add-collection'] },
+          action: { enum: ['monitor', 'unmonitor', 'set-target', 'set-root', 'search', 'keep', 'add-collection', 'add-tag', 'remove-tag'] },
           targetId: { type: ['string', 'null'], format: 'uuid' },
           rootFolderId: { type: ['string', 'null'], format: 'uuid' },
           collectionId: { type: 'string', format: 'uuid' },
+          tag: { type: 'string', minLength: 1, maxLength: 40 },
         },
       },
     },
@@ -316,6 +324,13 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
       const merged = [...new Set([...(col.rules?.workIds ?? []), ...ids])];
       await db.query(`update smart_collection set rules = rules || jsonb_build_object('workIds', $2::jsonb) where id = $1`, [req.body.collectionId, JSON.stringify(merged)]);
       updated = ids.length;
+    } else if (action === 'add-tag' || action === 'remove-tag') {
+      const clean = (req.body.tag ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
+      if (!clean) return reply.code(400).send({ error: 'Enter a tag name first' });
+      const r = action === 'add-tag'
+        ? await db.query(`update work set tags = (select array_agg(distinct t order by t) from unnest(array_append(tags, $2)) t), updated_at = now() where id = any ($1::uuid[])`, [ids, clean])
+        : await db.query(`update work set tags = array_remove(tags, $2), updated_at = now() where id = any ($1::uuid[])`, [ids, clean]);
+      updated = r.rowCount ?? 0;
     }
 
     forgetWanted();

@@ -643,6 +643,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
       pinToHome: { type: 'boolean' },
       rescueOnPlay: { type: 'boolean' },
       autoRecycle: { type: 'boolean' },
+      excludeTags: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 40 } },
     } } },
   }, async (req) => {
     const next = { ...(await getRetentionConfig(db)), ...req.body };

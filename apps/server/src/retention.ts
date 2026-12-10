@@ -13,6 +13,7 @@ export type RetentionConfig = {
   pinToHome: boolean;
   rescueOnPlay: boolean;
   autoRecycle: boolean;
+  excludeTags?: string[];
 };
 
 export const DEFAULT_RETENTION: RetentionConfig = {
@@ -22,10 +23,14 @@ export const DEFAULT_RETENTION: RetentionConfig = {
   pinToHome: true,
   rescueOnPlay: true,
   autoRecycle: false,
+  excludeTags: ['keep-forever'],
 };
 
 export async function getRetentionConfig(db: pg.Pool): Promise<RetentionConfig> {
   const raw = (await getSetting<Partial<RetentionConfig>>(db, 'retention')) ?? {};
+  const excludeTags = Array.isArray(raw.excludeTags)
+    ? [...new Set(raw.excludeTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean))]
+    : DEFAULT_RETENTION.excludeTags;
   return {
     keepDaysAfterWatched: Number(raw.keepDaysAfterWatched) || 0,
     graceDays: raw.graceDays === undefined ? DEFAULT_RETENTION.graceDays : Math.max(0, Number(raw.graceDays) || 0),
@@ -33,6 +38,7 @@ export async function getRetentionConfig(db: pg.Pool): Promise<RetentionConfig> 
     pinToHome: raw.pinToHome ?? DEFAULT_RETENTION.pinToHome,
     rescueOnPlay: raw.rescueOnPlay ?? DEFAULT_RETENTION.rescueOnPlay,
     autoRecycle: raw.autoRecycle ?? DEFAULT_RETENTION.autoRecycle,
+    excludeTags,
   };
 }
 
@@ -237,7 +243,8 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
     }
   }
 
-  // Find candidate titles past keepDaysAfterWatched (excluding kept titles and titles with an unwatched request by their requester).
+  // Find candidate titles past keepDaysAfterWatched (excluding kept titles, excluded tags, and titles with an unwatched request by their requester).
+  const excludedTags = cfg.excludeTags ?? [];
   const { rows } = await db.query<{ id: string; title: string; watched: number | null; views: number; added: Date }>(
     `select w.id, w.title,
        greatest((w.metadata->'watch'->>'lastViewedAt')::bigint, extract(epoch from p.last)::bigint) as watched,
@@ -246,6 +253,7 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
      from work w
      left join (select work_id, max(stopped_at) as last, count(*)::int as n from play_history where complete group by work_id) p on p.work_id = w.id
      where w.added_at is not null and w.kind in ('movie', 'series')
+       and ($1::text[] = '{}' or not (w.tags && $1::text[]))
        and exists (select 1 from file where work_id = w.id)
        and not exists (select 1 from retention_item ri where ri.work_id = w.id and ri.status = 'kept')
        and not exists (
@@ -253,6 +261,7 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
          where r.work_id = w.id and r.status = 'available' and coalesce(u.plex_id, u.jellyfin_id) is not null
            and not exists (select 1 from play_history h where h.work_id = w.id and h.account in (u.plex_id, u.jellyfin_id) and h.complete)
        )`,
+    [excludedTags],
   );
 
   const picks = retentionCandidates(
