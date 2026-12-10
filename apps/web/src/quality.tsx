@@ -73,7 +73,7 @@ const QUICK_CUSTOM_RULES: CustomRule[] = [
 const RULES: [Rule | '', string][] = [['must', 'Must'], ['prefer', 'Prefer'], ['', 'Either'], ['avoid', 'Avoid'], ['never', 'Never']];
 
 export function QualityTargets() {
-  const { data, reload } = useApi<Target[]>('/quality/targets');
+  const { data, reload } = useApi<Target[]>('/quality/targets', ['activity']);
   const { data: presets } = useApi<Preset[]>('/quality/presets');
   const [editing, setEditing] = useState<{ id?: string; config: Config; isDefault: boolean }>();
   if (editing) return <Editor {...editing} onDone={() => { setEditing(undefined); reload(); }} />;

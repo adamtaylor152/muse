@@ -356,7 +356,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     Subtitles
                   </button>
                 )}
-                {admin && series && (
+                {admin && e.kind === 'series' && (
                   <button role="tab" aria-selected={activeTab === 'scene'} onClick={() => setHubTab('scene')}>
                     Scene numbering
                   </button>
@@ -371,7 +371,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
 
             <div className="hub-card-body">
               {activeTab === 'subtitles' && admin && <SubtitlesTab key={workId} workId={workId} />}
-              {activeTab === 'scene' && admin && series && <SceneMappingsTab key={workId} workId={workId} />}
+              {activeTab === 'scene' && admin && e.kind === 'series' && <SceneMappingsTab key={workId} workId={workId} />}
               {activeTab === 'plex' && admin && <PlexWorkTab workId={workId} files={data.files} />}
               {activeTab === 'file' && !series && (
                 data.files.length > 0 ? (

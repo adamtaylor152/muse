@@ -1,13 +1,14 @@
 // TRaSH Guides & Community Quality Rule Packs (built-in Recyclarr replacement)
 // + Interactive "Test any release name" debugger against any Quality Target.
+import { createHash } from 'node:crypto';
 import type { Aggregator } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { evaluate, isUpgrade, type QualityTarget } from '@muse/quality';
+import { DEFAULT_ORDER, evaluate, isUpgrade, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { engineOptions } from './acquire.ts';
 import { can } from './auth.ts';
-import { logActivity } from './jobs.ts';
+import { logActivity, publish } from './jobs.ts';
 
 export const BUILTIN_PACKS_VERSION = '2026.12.1';
 
@@ -34,6 +35,11 @@ const COMMON_VIDEO_TRAP_RULES: NonNullable<QualityTarget['customRules']> = [
   { pattern: '\\b(?:3D|HSBS|SBS|H-?OU|Half-?OU)\\b', rule: 'never', label: 'Block 3D encodes' },
   { pattern: '\\b(?:AI[\\s._-]?Upscal|Upscaled)\\b', rule: 'never', label: 'Block AI upscales' },
   { pattern: '\\b(?:DV|DoVi|Dolby[\\s._-]?Vision)\\b(?!.*HDR)', rule: 'avoid', label: 'Avoid DV-only without HDR10 fallback' },
+];
+
+const STRICT_DV_TRAP_RULES: NonNullable<QualityTarget['customRules']> = [
+  ...COMMON_VIDEO_TRAP_RULES.slice(0, 3),
+  { pattern: '\\b(?:DV|DoVi|Dolby[\\s._-]?Vision)\\b(?!.*HDR)', rule: 'never', label: 'Reject DV-only without HDR10 fallback' },
 ];
 
 export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
@@ -75,8 +81,8 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: 'Crisp 4K HDR/DV streaming releases without 70 GB remux storage overhead.',
-    description: 'Targets 2160p WEB-DL and Bluray encodes from top streaming services (ATVP, AMZN, DSNP, NF, MAX) with Dolby Digital Plus Atmos / TrueHD while rejecting remuxes, LQ groups, and DV-only traps.',
-    highlights: ['2160p WEB-DL / Bluray', 'ATVP / AMZN / DSNP / NF', 'No 70GB remux bloat', 'Blocks LQ & 3D'],
+    description: 'Targets 2160p WEB-DL and Bluray encodes from top streaming services (ATVP, AMZN, DSNP, NF, MAX) with Dolby Digital Plus Atmos / TrueHD while rejecting remuxes, LQ groups, and DV-only releases without HDR10 fallback.',
+    highlights: ['2160p WEB-DL / Bluray', 'ATVP / AMZN / DSNP / NF', 'No 70GB remux bloat', 'Blocks LQ, 3D & DV-only'],
     target: {
       name: 'TRaSH 4K Streaming (WEB-DL)',
       kind: 'video',
@@ -96,7 +102,7 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
       delay: { minutes: 90 },
       criteriaOrder: ['resolution', 'hdr', 'source', 'streamingService', 'releaseGroup', 'audio', 'customRules', 'videoCodec', 'language', 'edition', 'indexer', 'size'],
       customRules: [
-        ...COMMON_VIDEO_TRAP_RULES,
+        ...STRICT_DV_TRAP_RULES,
         { pattern: '\\bIMAX(?:[\\s._-]?Enhanced)?\\b', rule: 'prefer', label: 'Prefer IMAX Enhanced' },
       ],
     },
@@ -107,7 +113,7 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: 'Daily-driver 1080p profile for fast Direct Play across every TV and mobile client.',
-    description: 'Balances picture quality and storage with trusted 1080p WEB-DL and Bluray releases, top streaming sources, DDP/AC3 Direct-Play audio, and strict LQ/cam/BR-DISK blocking.',
+    description: 'Balances picture quality and storage with trusted 1080p WEB-DL and Bluray releases, top streaming sources, DDP/DD Direct-Play audio, and strict LQ/cam/BR-DISK blocking.',
     highlights: ['1080p WEB-DL + Bluray', 'Direct-Play friendly audio', 'Trusted WEB groups', 'Blocks LQ & cams'],
     target: {
       name: 'TRaSH 1080p Streaming & Bluray',
@@ -135,8 +141,8 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'anime',
     tagline: 'Bluray/WEB-DL anime with Dual-Audio preference, trusted fansub groups, and hardsub blocking.',
-    description: 'Built for seasonal and completed anime libraries: prioritizes trusted fansub & Blu-ray encode groups (SubsPlease, Erai-raws, EMBER, Judas, MTBB, GJM), prefers Dual-Audio and Uncensored releases, and blocks hardsubs and low-quality mini-encodes.',
-    highlights: ['Dual-Audio + Original JP', 'SubsPlease / Erai-raws / EMBER', 'Prefers Uncensored', 'Blocks hardsubs & dub-only'],
+    description: 'Built for seasonal and completed anime libraries: prioritizes trusted fansub & Blu-ray encode groups (SubsPlease, Erai-raws, EMBER, Judas, MTBB, GJM), prefers Dual-Audio and Uncensored releases, blocks hardsubs, and discourages dub-only releases.',
+    highlights: ['Dual-Audio + Original JP', 'SubsPlease / Erai-raws / EMBER', 'Prefers Uncensored', 'Blocks hardsubs · avoids dub-only'],
     target: {
       name: 'TRaSH Anime Dual-Audio & Fansubs',
       kind: 'video',
@@ -165,15 +171,15 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     name: 'Audiophile Lossless & Hi-Res Music',
     version: BUILTIN_PACKS_VERSION,
     category: 'music',
-    tagline: '24-bit Hi-Res and 16-bit FLAC/ALAC masters, rejecting lossy transcodes and bootlegs.',
-    description: 'Prefers 24-bit and 16-bit lossless WEB/CD masters in FLAC, ALAC, or WAV while avoiding vinyl rips/bootlegs and blocking low-bitrate MP3s.',
-    highlights: ['FLAC 24-bit > FLAC 16-bit', 'WEB & CD masters', 'Blocks lossy MP3s', 'Avoids bootlegs'],
+    tagline: 'Requires lossless 24-bit Hi-Res or 16-bit FLAC/ALAC/WAV masters, rejecting lossy formats and bootlegs.',
+    description: 'Requires lossless WEB/CD masters in FLAC 24-bit, FLAC, ALAC, or WAV so lossy MP3/AAC/Opus releases never qualify, while avoiding vinyl rips and blocking bootlegs.',
+    highlights: ['Requires FLAC / ALAC / WAV', '24-bit Hi-Res prioritized', 'Blocks all lossy releases', 'Avoids bootlegs'],
     target: {
       name: 'Audiophile Lossless & Hi-Res Music',
       kind: 'music',
       audio: {
-        'flac-24bit': 'prefer', flac: 'prefer', alac: 'prefer', wav: 'prefer',
-        'mp3-320': 'never', 'mp3-v0': 'never', 'mp3-256': 'never', 'mp3-192': 'never', 'mp3-128': 'never',
+        'flac-24bit': 'must', flac: 'must', alac: 'must', wav: 'must',
+        'mp3-320': 'never', 'mp3-v0': 'never', 'mp3-v2': 'never', 'mp3-256': 'never', 'mp3-192': 'never', 'mp3-128': 'never', mp3: 'never',
       },
       sizeMbPerHour: { min: 150 },
       upgrade: { until: { audio: 'flac-24bit' }, stopAfterDays: 60 },
@@ -188,17 +194,61 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
   },
 ];
 
+const VALID_CRITERIA = new Set<string>(DEFAULT_ORDER);
+const VALID_CATEGORIES = new Set(['movies-tv', 'anime', 'music']);
+
+/** Validates and normalizes a remote Aggregator pack so malformed entries cannot break UI or quality evaluation. */
+function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== 'string' || !r.id.trim() || typeof r.name !== 'string' || !r.name.trim()) return null;
+  if (!r.target || typeof r.target !== 'object') return null;
+  const t = structuredClone(r.target) as Record<string, unknown>;
+  if (typeof t.name !== 'string' || !t.name.trim()) t.name = r.name.trim();
+  const order = Array.isArray(t.criteriaOrder)
+    ? t.criteriaOrder.filter((k): k is string => typeof k === 'string' && VALID_CRITERIA.has(k))
+    : [];
+  if (!order.length) return null;
+  t.criteriaOrder = order;
+  // Normalize legacy `ac3` audio key to parser's `dd` codec key.
+  if (t.audio && typeof t.audio === 'object' && 'ac3' in (t.audio as Record<string, unknown>)) {
+    const audio = t.audio as Record<string, unknown>;
+    if (!('dd' in audio)) audio.dd = audio.ac3;
+    delete audio.ac3;
+  }
+  const version = typeof r.version === 'string' && r.version.trim() ? r.version.trim() : fallbackVersion;
+  const category = typeof r.category === 'string' && VALID_CATEGORIES.has(r.category)
+    ? (r.category as QualityPack['category'])
+    : 'movies-tv';
+  const highlights = Array.isArray(r.highlights) ? r.highlights.filter((h): h is string => typeof h === 'string') : [];
+  return {
+    id: r.id.trim(),
+    name: r.name.trim(),
+    version,
+    category,
+    tagline: typeof r.tagline === 'string' ? r.tagline : '',
+    description: typeof r.description === 'string' ? r.description : '',
+    highlights,
+    target: t as QualityTarget,
+  };
+}
+
+export function packConfigHash(version: string, target: QualityTarget): string {
+  return createHash('sha256').update(JSON.stringify({ version, target })).digest('hex').slice(0, 24);
+}
+
 export type PackDiffEntry = {
   field: string;
   before: unknown;
   after: unknown;
 };
 
-/** Computes human-readable field-level differences between an existing Quality Target and an incoming Quality Pack. */
+/** Computes human-readable field-level differences across the full persisted Quality Target config. */
 export function diffQualityTargets(current: QualityTarget | null, incoming: QualityTarget): PackDiffEntry[] {
   const keys: (keyof QualityTarget)[] = [
-    'resolutions', 'sources', 'hdr', 'videoCodecs', 'audio', 'languages',
-    'streamingServices', 'editions', 'groups', 'sizeMbPerHour', 'upgrade', 'delay', 'criteriaOrder', 'customRules',
+    'name', 'kind', 'resolutions', 'sources', 'hdr', 'videoCodecs', 'audio', 'languages',
+    'streamingServices', 'editions', 'groups', 'indexers', 'indexerFlags',
+    'sizeMbPerHour', 'sizeAround', 'upgrade', 'delay', 'criteriaOrder', 'customRules',
   ];
   const diffs: PackDiffEntry[] = [];
   for (const k of keys) {
@@ -211,12 +261,14 @@ export function diffQualityTargets(current: QualityTarget | null, incoming: Qual
   return diffs;
 }
 
-/** Loads quality packs from the Aggregator API first, falling back cleanly to the built-in curated registry. */
+/** Loads and validates quality packs from the Aggregator API first, falling back cleanly to the built-in curated registry. */
 export async function fetchQualityPacks(agg?: Aggregator): Promise<{ source: 'aggregator' | 'builtin'; version: string; packs: QualityPack[] }> {
   if (agg) {
-    const remote = await agg.qualityPacks<{ version: string; packs: QualityPack[] }>().catch(() => undefined);
-    if (remote && Array.isArray(remote.packs) && remote.packs.length > 0) {
-      return { source: 'aggregator', version: remote.version || BUILTIN_PACKS_VERSION, packs: remote.packs };
+    const remote = await agg.qualityPacks<{ version?: string; packs?: unknown[] }>().catch(() => undefined);
+    if (remote && Array.isArray(remote.packs)) {
+      const ver = typeof remote.version === 'string' && remote.version.trim() ? remote.version.trim() : BUILTIN_PACKS_VERSION;
+      const valid = remote.packs.map((p) => normalizePack(p, ver)).filter((p): p is QualityPack => Boolean(p));
+      if (valid.length > 0) return { source: 'aggregator', version: ver, packs: valid };
     }
   }
   return { source: 'builtin', version: BUILTIN_PACKS_VERSION, packs: [...BUILTIN_QUALITY_PACKS] };
@@ -287,13 +339,14 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
       mode: existing ? 'update' : 'create',
       targetId: existing?.id ?? null,
       targetName: incoming.name,
+      configHash: packConfigHash(pack.version, incoming),
       changedFields: diffs.length,
       diffs,
     };
   });
 
-  /** Apply a TRaSH quality pack to create a new Quality Target or sync an existing one. */
-  app.post<{ Params: { id: string }; Body?: { targetId?: string; name?: string; setDefault?: boolean } }>('/api/quality-packs/:id/apply', {
+  /** Apply a TRaSH quality pack to create a new Quality Target or sync an existing one atomically. */
+  app.post<{ Params: { id: string }; Body?: { targetId?: string; name?: string; setDefault?: boolean; expectedHash?: string } }>('/api/quality-packs/:id/apply', {
     schema: {
       params: { type: 'object', properties: { id: { type: 'string', minLength: 2, maxLength: 80 } } },
       body: {
@@ -303,6 +356,7 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
           targetId: { type: 'string', format: 'uuid' },
           name: { type: 'string', minLength: 1, maxLength: 80 },
           setDefault: { type: 'boolean' },
+          expectedHash: { type: 'string', maxLength: 64 },
         },
       },
     },
@@ -312,40 +366,73 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
     const pack = catalog.packs.find((p) => p.id === req.params.id);
     if (!pack) return reply.code(404).send({ error: 'Quality pack not found' });
 
+    const client = await db.connect();
     let targetId = req.body?.targetId ?? null;
     let targetName = req.body?.name?.trim() || pack.target.name;
-    const config: QualityTarget = { ...structuredClone(pack.target), name: targetName };
+    try {
+      await client.query('begin');
 
-    if (targetId) {
-      const { rows: [cur] } = await db.query<{ id: string; name: string }>(`select id, name from quality_target where id = $1`, [targetId]);
-      if (!cur) return reply.code(404).send({ error: 'Quality target not found' });
-      targetName = req.body?.name?.trim() || cur.name;
-      config.name = targetName;
-      await db.query(`update quality_target set name = $2, config = $3, updated_at = now() where id = $1`, [targetId, targetName, JSON.stringify(config)]);
-    } else {
-      const { rows: [dup] } = await db.query<{ id: string }>(`select id from quality_target where name = $1`, [targetName]);
-      if (dup) {
-        targetId = dup.id;
-        await db.query(`update quality_target set config = $2, updated_at = now() where id = $1`, [targetId, JSON.stringify(config)]);
+      if (targetId) {
+        const { rows: [cur] } = await client.query<{ id: string; name: string }>(`select id, name from quality_target where id = $1 for update`, [targetId]);
+        if (!cur) {
+          await client.query('rollback');
+          return reply.code(404).send({ error: 'Quality target not found' });
+        }
+        targetName = req.body?.name?.trim() || cur.name;
+      }
+
+      const config: QualityTarget = { ...structuredClone(pack.target), name: targetName };
+      const currentHash = packConfigHash(pack.version, config);
+      if (req.body?.expectedHash && req.body.expectedHash !== currentHash) {
+        await client.query('rollback');
+        return reply.code(409).send({ error: 'This quality pack changed since you previewed it. Preview again before applying.' });
+      }
+
+      let makeDefault = Boolean(req.body?.setDefault);
+      if (targetId) {
+        await client.query(`update quality_target set name = $2, config = $3, updated_at = now() where id = $1`, [targetId, targetName, JSON.stringify(config)]);
       } else {
-        const { rows: [created] } = await db.query<{ id: string }>(
+        const { rows: [dup] } = await client.query<{ id: string }>(`select id from quality_target where name = $1`, [targetName]);
+        if (dup) {
+          await client.query('rollback');
+          return reply.code(409).send({ error: `A quality target named “${targetName}” already exists. Pick a different name or select that target to update it.` });
+        }
+        // Preserve first-video-target default behavior on fresh installs.
+        if (!makeDefault && config.kind !== 'music') {
+          const { rows: [def] } = await client.query<{ n: number }>(`select count(*)::int as n from quality_target where is_default`);
+          if ((def?.n ?? 0) === 0) makeDefault = true;
+        }
+        const { rows: [created] } = await client.query<{ id: string }>(
           `insert into quality_target (name, config) values ($1, $2) returning id`,
           [targetName, JSON.stringify(config)],
         );
         targetId = created!.id;
       }
+
+      if (makeDefault && targetId) {
+        // Two-step update avoids partial unique index violations on `is_default`.
+        await client.query(`update quality_target set is_default = false where is_default and id <> $1`, [targetId]);
+        await client.query(`update quality_target set is_default = true where id = $1`, [targetId]);
+      }
+
+      await client.query(
+        `insert into quality_pack_sync (target_id, pack_id, pack_version, synced_at) values ($1, $2, $3, now())
+         on conflict (target_id) do update set pack_id = excluded.pack_id, pack_version = excluded.pack_version, synced_at = now()`,
+        [targetId, pack.id, pack.version],
+      );
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      if ((err as { code?: string }).code === '23505') {
+        return reply.code(409).send({ error: `A quality target named “${targetName}” already exists.` });
+      }
+      throw err;
+    } finally {
+      client.release();
     }
 
-    if (req.body?.setDefault) {
-      await db.query(`update quality_target set is_default = (id = $1)`, [targetId]);
-    }
-
-    await db.query(
-      `insert into quality_pack_sync (target_id, pack_id, pack_version, synced_at) values ($1, $2, $3, now())
-       on conflict (target_id) do update set pack_id = excluded.pack_id, pack_version = excluded.pack_version, synced_at = now()`,
-      [targetId, pack.id, pack.version],
-    );
     await logActivity(db, { kind: 'quality-pack', message: `Synced Quality Target “${targetName}” with ${pack.name} (${pack.version})` });
+    publish('activity', { kind: 'quality-pack', targetId });
     return { ok: true, targetId, targetName, packId: pack.id, version: pack.version };
   });
 
@@ -360,6 +447,7 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
       currentTitle?: string;
       currentSizeGb?: number;
       seeders?: number;
+      indexer?: string;
     };
   }>('/api/quality-targets/:id/test-release', {
     schema: {
@@ -376,6 +464,7 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
           currentTitle: { type: 'string', maxLength: 500 },
           currentSizeGb: { type: 'number', minimum: 0, maximum: 500 },
           seeders: { type: 'integer', minimum: 0, maximum: 100000 },
+          indexer: { type: 'string', maxLength: 120 },
         },
       },
     },
@@ -392,6 +481,7 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
       title: req.body.releaseTitle,
       sizeBytes: req.body.sizeGb !== undefined ? Math.round(req.body.sizeGb * 1024 * 1024 * 1024) : undefined,
       seeders: req.body.seeders,
+      ...(req.body.indexer?.trim() ? { indexer: req.body.indexer.trim() } : {}),
     };
     const current = req.body.currentTitle
       ? {
@@ -402,8 +492,15 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
       : undefined;
 
     const opts = await engineOptions(db);
+    // When testing with an explicit seeder count and no specific indexer name, apply the strictest configured minimumSeeders if any.
+    let limits: NonNullable<Parameters<typeof evaluate>[2]>['limits'] = opts.limits;
+    if (req.body.seeders !== undefined && !candidate.indexer && limits.minimumSeeders && typeof limits.minimumSeeders === 'object') {
+      const mins = Object.values(limits.minimumSeeders).filter((n) => n > 0);
+      if (mins.length) limits = { ...limits, minimumSeeders: Math.max(...mins) };
+    }
     const ctx = {
       ...opts,
+      limits,
       runtimeMinutes: req.body.runtimeMinutes ?? (parsed.season !== undefined ? 45 : 120),
       originalLanguage: req.body.originalLanguage,
       current,
