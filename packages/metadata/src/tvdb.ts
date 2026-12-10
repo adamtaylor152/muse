@@ -83,6 +83,24 @@ export class Tvdb {
     return (await this.#get<Record<string, unknown>>(`/movies/${id}/extended?short=true`)).data;
   }
 
+  /** Searches TheTVDB v4 by title (useful for anime romaji and international series). */
+  async search(query: string, opts: { type?: 'series' | 'movie'; year?: number; limit?: number } = {}) {
+    const q = new URLSearchParams({ query, limit: String(opts.limit ?? 8) });
+    if (opts.type) q.set('type', opts.type);
+    if (opts.year) q.set('year', String(opts.year));
+    const res = await this.#get<{
+      tvdb_id?: string | number;
+      id?: string;
+      name?: string;
+      year?: string;
+      country?: string;
+      translations?: Record<string, string>;
+      aliases?: string[];
+      remote_ids?: { id: string; sourceName?: string }[];
+    }[] | null>(`/search?${q}`);
+    return res.data ?? [];
+  }
+
   /** `since` is Unix seconds and must be under 90 days old (API limit). */
   async updates(since: number, opts: { type?: string; action?: 'create' | 'update' | 'delete'; page?: number } = {}) {
     const q = new URLSearchParams({ since: String(since), page: String(opts.page ?? 0) });

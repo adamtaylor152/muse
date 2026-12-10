@@ -1931,3 +1931,43 @@ span.row-poster { display: block; }
   .libimp-col-status { flex-direction: row; align-items: center; justify-content: space-between; }
   .libimp-cover-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
 }
+
+/* Library import v2 additions: resumable sessions, duplicate banner, per-row overrides, keyboard legend & organize preview */
+.libimp-recent { margin-top: 16px; gap: 12px; }
+.libimp-dupe-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+  max-width: 1240px; padding: 14px 20px; margin-bottom: 14px; border-radius: 16px;
+  background: linear-gradient(115deg, rgb(191 90 242 / 0.14), rgb(125 122 255 / 0.08) 65%, var(--surface-1));
+  border: 1px solid rgb(191 90 242 / 0.36); box-shadow: var(--rim);
+}
+.libimp-dupe-banner strong { font-family: var(--font-display); font-size: 15px; color: var(--brand-violet); }
+.libimp-dupe-banner p { font-size: 13px; margin-top: 2px; }
+.libimp-dupe-inline { margin-top: 6px; }
+.libimp-dupe-inline select {
+  height: 30px; padding: 0 26px 0 10px; border-radius: 8px; border: 1px solid var(--hairline-strong);
+  background: var(--surface-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+}
+
+.libimp-row-btns { display: flex; align-items: center; gap: 6px; }
+.libimp-row-opts {
+  grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
+  padding: 12px 14px; margin-top: 4px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--hairline);
+}
+.libimp-ignore-btn { margin-left: auto; color: var(--problem); }
+
+.libimp-cover-top-left { display: flex; align-items: center; gap: 5px; }
+.libimp-cover-kbd {
+  display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 6px;
+  background: rgb(10 10 18 / 0.85); color: #fff; border: 1px solid rgb(255 255 255 / 0.28);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
+}
+.libimp-popup-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px;
+  padding-top: 10px; border-top: 1px solid var(--hairline); font-size: 12px; color: var(--muted);
+}
+.libimp-popup-foot > span { display: inline-flex; align-items: center; gap: 5px; }
+
+.libimp-preview-panel { margin-bottom: 16px; }
+.libimp-preview-table { font-size: 13px; }
+.libimp-path-cell { font-size: 12px; word-break: break-all; }

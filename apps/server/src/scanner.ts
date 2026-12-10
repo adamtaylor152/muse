@@ -9,6 +9,8 @@ import { upsertWork, type Alias } from './library.ts';
 import {
   extractEmbeddedIds,
   extractFolderMeta,
+  getIgnoredPaths,
+  isSystemJunkDir,
   matchVideoItem,
   parseNfoContent,
 } from './library-import.ts';
@@ -23,7 +25,7 @@ const SAMPLE = /(^|[ ._-])sample([ ._-]|$)/i;
 
 async function walk(dir: string, out: string[] = []): Promise<string[]> {
   for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
-    if (e.name.startsWith('.')) continue;
+    if (isSystemJunkDir(e.name)) continue;
     const p = join(dir, e.name);
     if (e.isDirectory()) await walk(p, out);
     else if (e.isFile()) out.push(p);
@@ -110,7 +112,7 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
       nfoSource: false,
       nfoTitle: nfo.title ?? null,
       nfoYear: nfo.year ?? null,
-    });
+    }, { primaryFile: sampleFile });
     if ((outcome.confidence === 'exact' || outcome.confidence === 'high') && outcome.match) {
       const m = outcome.match;
       const work = await upsertWork(db, {
@@ -235,17 +237,20 @@ const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([
 /** Scans every title folder in a root folder (and flags loose movie files at its top level for Library import). */
 export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder) {
   const entries = await readdir(root.path, { withFileTypes: true });
+  const ignored = new Set(await getIgnoredPaths(db));
   let added = 0, removed = 0, folders = 0;
   const looseVideos: string[] = [];
   for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
+    if (isSystemJunkDir(e.name)) continue;
+    const full = join(root.path, e.name);
+    if (ignored.has(full)) continue;
     if (e.isDirectory()) {
-      const r = await scanFolder(db, tmdb, root, join(root.path, e.name));
+      const r = await scanFolder(db, tmdb, root, full);
       folders++;
       added += r.added;
       removed += r.removed;
     } else if (e.isFile() && root.kind === 'movie' && VIDEO.test(e.name) && !SAMPLE.test(e.name)) {
-      looseVideos.push(join(root.path, e.name));
+      looseVideos.push(full);
     }
   }
   if (looseVideos.length) {
