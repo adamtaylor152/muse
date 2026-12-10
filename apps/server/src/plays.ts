@@ -565,7 +565,7 @@ export async function sendWeeklyDigest(db: pg.Pool, opts: { force?: boolean } = 
  * someone without a MUSE account are admin-only. `$n` is the viewer's user ID (or null for admins).
  */
 export const visibleTo = (n: number) =>
-  `($${n}::uuid is null or h.account in (select a from app_user, unnest(array[plex_id, jellyfin_id]) a where a is not null and (id = $${n}::uuid or share_activity)))`;
+  `($${n}::uuid is null or h.account in (select a from app_user, unnest(array[plex_id, jellyfin_id, 'muse:' || id::text]) a where a is not null and (id = $${n}::uuid or share_activity)))`;
 const viewer = (req: FastifyRequest) => (can(req.user, 'admin') ? null : req.user!.id);
 
 export const HISTORY_COLS = `h.server_id as "serverId", h.id, h.account, h.account_name as "accountName", h.account_thumb as "accountThumb",
@@ -582,7 +582,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   }, async (req) => {
     const q = req.query;
     return (await db.query(
-      `select ${HISTORY_COLS} from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+      `select ${HISTORY_COLS} from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
        where ${visibleTo(1)} and ($2::uuid is null or h.work_id = $2) and ($3::uuid is null or u.id = $3) and ($4::text is null or h.account = $4)
          and ($5::text is null or h.media_type = $5) and ($6::timestamptz is null or h.started_at < $6)
        order by h.started_at desc limit $7`,
@@ -594,7 +594,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   app.get<{ Params: { id: string } }>('/api/works/:id/watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
     `select h.account, coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar, u.id as "userId",
        count(*)::int as plays, count(*) filter (where h.complete)::int as finished, sum(h.watched_ms)::float8 as "watchedMs", max(h.stopped_at) as "lastAt"
-     from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+     from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
      where h.work_id = $2 and ${visibleTo(1)}
      group by h.account, u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
     [viewer(req), req.params.id],
@@ -604,7 +604,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   app.get<{ Params: { id: string } }>('/api/works/:id/episode-watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
     `select h.unit_id as "unitId", h.account, u.id as "userId", coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar,
        bool_or(h.complete) as finished, max(h.stopped_at) as "lastAt"
-     from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+     from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
      where h.work_id = $2 and h.unit_id is not null and ${visibleTo(1)}
      group by h.unit_id, h.account, u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
     [viewer(req), req.params.id],

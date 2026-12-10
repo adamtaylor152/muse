@@ -90,6 +90,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/library/duplicates/clean` | `{ paths? }` (admin): moves the extra copies (all, or just these paths; kept copies are never moved) to the recycle folder and rescans the media servers. Returns `{ removed, freedBytes }`. One undoable Activity entry (`cleanup`) per title. |
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. For someone with a rating cap (a kid's Plex Home profile, or set by an admin), lists of titles keep only those with a US rating within the cap; unrated titles are left out. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. 403 when it's rated above the viewer's cap. |
+| GET | `/api/artwork/:kind/:id` | Transparent ClearLogos, Fanart.tv backdrops/banners, and HD artist portraits (`kind`: `movie \| tv \| artist \| album`, optional `?tmdb=` fallback for TV), cached locally from the shared aggregator. |
+| GET | `/api/anime/relations/:provider/:id` | AniList community score, studios, live next-episode countdown, and franchise watch order (`Prequel → Sequel → Movie → OVA`), annotated with TMDB links and local library status. |
+| GET | `/api/releases/dates/:tmdbId` | `?region=US`: normalized Theatrical, Digital, and Physical (Blu-ray) street dates plus streaming providers for a movie (also used by movie release-date availability automation). |
+| POST | `/api/aggregator/batch` | `{ kind: 'titles' \| 'music', items, cacheOnly?, language? }`: 1-call batch hydration for up to 50 movie/TV titles or music artists/albums through the aggregator. |
 | GET | `/api/popular?kind=movie\|tv` | The 20 titles most MUSE installs read this week, from the aggregator: `{ titles: [{ id, installs, title or name, poster_path, … }] }`. Empty without an aggregator. Filtered by the viewer's rating cap, like `/api/tmdb/*`. |
 | GET | `/api/lists` | MUSE's featured lists, from the aggregator: its own charts first (trending, top 250, coming soon, popular on MUSE, best of the year; IDs `muse-…`), then featured copies of Trakt lists (`trakt-…`). `{ lists: [{ id, source (muse, trakt or tmdb), title, description, url, owner, count, etag, builtAt, items }] }`, each with its first 20 titles. A title is `{ media_type, id (TMDB), rank, title or name, overview, release_date or first_air_date, vote_average, poster_path, backdrop_path }`. Empty without an aggregator. |
 | GET | `/api/lists/search?q=` | Lists whose title matches (`q` 2–100 characters): ours first, then public Trakt lists not copied yet (opening one copies it). `{ lists: [...] }` without `items`. |
@@ -103,8 +107,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/lists/exclusions` | Titles no list adds again: `{ type, tmdbId, title, reason, createdAt }`. A title lands here when it's removed from the library after a list added or asked for it. |
 | PUT, DELETE | `/api/lists/exclusions/:type/:tmdbId` | Exclude one (`{ title }`), or allow it again. Admin only. |
 | GET | `/api/me/trakt` | `{ available, connected, username, expired, history }`. `available` is false when the aggregator has no Trakt app. |
-| POST | `/api/me/trakt/device` | Starts Trakt sign-in: `{ userCode, verificationUrl, expiresIn, interval }`. The user enters the code at the URL. |
-| POST | `/api/me/trakt/device/poll` | `{ state }`: `pending`, `slow_down`, `connected` (with `username`; the watchlist is synced right away), `expired`, `denied` or `failed`. |
+| POST | `/api/me/trakt/auth` | Starts Trakt OAuth 2.0 + PKCE sign-in (`{ mode: 'pkce', authUrl, expiresIn, interval }`, redirecting back through the aggregator's `/trakt/callback` relay), falling back automatically to device code (`{ mode: 'device', userCode, verificationUrl, expiresIn, interval }`) on older aggregators. |
+| POST | `/api/me/trakt/auth/poll` | `{ state }`: `pending`, `slow_down`, `connected` (with `username`; exchanges the PKCE code directly with `auth.trakt.tv/oauth/token` and syncs the watchlist right away), `expired`, `denied` or `failed`. |
+| DELETE | `/api/me/trakt/auth` | Cancels an in-progress Trakt sign-in (`204`). |
+| POST | `/api/me/trakt/device` | Legacy device-code sign-in start: `{ mode: 'device', userCode, verificationUrl, expiresIn, interval }`. |
+| POST | `/api/me/trakt/device/poll` | Legacy poll alias for `/api/me/trakt/auth/poll`. |
 | PUT | `/api/me/trakt/history` | `{ enabled, past? }`: send the user's finished plays (Plex or Jellyfin, matched to a TMDB title) to their Trakt history, from now on, or with `past` everything already recorded too. Each play is sent once, every 15 minutes. 409 when Trakt isn't connected. Returns `{ history }`. |
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
@@ -137,14 +144,19 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/music/discover` | Trending albums & artists (ListenBrainz sitewide), fresh & upcoming releases, and browsable music genres, annotated with library status. |
 | GET | `/api/music/recommended` | Personalized music suggestions (`forYou`, `similarGroups`, `rediscover`, `topGenres`) from library genres, ratings, track plays, and ListenBrainz. |
 | GET | `/api/music/genre/:genre` | Top MusicBrainz artists & albums for a genre/tag, annotated with library status. |
-| GET | `/api/music/artist/:mbid` | Full discovery + library artist profile by MusicBrainz ID: Wikipedia bio & portrait, genres, rating, ListenBrainz top songs (`topTracks`), categorized discography (albums, EPs, singles, other), similar artists, and local library/play info. |
+| GET | `/api/music/artist/:mbid` | Full discovery + library artist profile by MusicBrainz ID: Wikipedia bio & portrait, Fanart.tv ClearLogo & 16:9 backdrop, genres, rating, ListenBrainz top songs (`topTracks`), categorized discography (albums, EPs, singles, other), similar artists, and local library/play info. |
+| GET | `/api/music/artist/:mbid/events` | Upcoming and recent live concerts & tours for an artist (cached from the shared aggregator). |
+| GET | `/api/music/concerts` | `?limit=20`: upcoming non-cancelled concerts across followed artists in the local music library, sorted soonest first. |
 | GET | `/api/music/album/:mbid` | Full discovery + library album profile by MusicBrainz ID: cover art, artist link, tracklist (from library or earliest official pressing, annotated with standalone song status), edition details, more by artist, similar artists, and local library/play info. |
 | GET | `/api/music/track/:mbid` | Rich individual song (MusicBrainz recording) profile: album cover art, artist & album links, duration, genres, rating, MusicBrainz production/writing credits, releases it appears on, more by artist, and local standalone or album-track library info. |
 | GET | `/api/music/lyrics` | `?artist&title&album?&duration?`: keyless synced LRC & plain-text lyrics via LRCLIB (cached). |
 | GET | `/api/music/preview` | `?artist?&title`: keyless 30-second audio preview URL (cached). |
 | GET | `/api/music/stream/:fileId` | Stream an owned music audio file directly with full HTTP `Range` (`206 Partial Content`) support for in-app playback. |
+| POST | `/api/music/scrobble-play` | `{ fileId, listenedMs, durationMs?, title?, artistName?, albumTitle? }`: records a completed full-track in-app playback into local `play_event`/`play_history`, feeding Music Stats, Smart Mixes, and ListenBrainz scrobbling. |
 | GET | `/api/music/mixes` | Dynamic Smart Music Auto-Mixes (`forgotten-favorites`, `unplayed-albums`, `new-arrivals`, `lossless-showcase`) built from owned files and listening history. |
 | POST | `/api/music/mixes/:slug/sync` | Admin. Sync a Smart Music Auto-Mix as a playable audio playlist on all connected Plex, Jellyfin, Emby, and Navidrome/Subsonic servers. |
+| POST | `/api/music/mixes/sync-all` | Admin. Sync all configured Smart Mixes to connected media servers immediately. |
+| GET, PUT | `/api/settings/music-mixes` | Admin (PUT). Configure auto-scheduled Smart Mix playlist sync (`{ enabled, slugs, everyHours }`) for the background `sync-smart-mixes` job. |
 | GET | `/api/music/radar` | New Release Radar: recent and upcoming releases from artists followed in the library. |
 | GET | `/api/music/fold-suggestions` | Albums where standalone songs exist in the library that can be upgraded and folded into the full album. |
 | POST | `/api/music/albums/:mbid/complete` | Admin. Add the full album, sync tracks, and fold any standalone song files into it without duplicates. |
@@ -446,5 +458,43 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | PUT, DELETE | `/api/hooks/:id` | Admin. Update or delete an automation hook. |
 | POST | `/api/hooks/:id/test` | Admin. `{ event? }`: execute a hook immediately with a sample event payload and record the result. |
 | GET | `/api/hooks/:id/runs` | Admin. Recent execution logs (`status`, `statusCode`, `durationMs`, `output`) for a hook. |
+
+### TRaSH Guides quality packs & release debugger (`quality-packs.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/quality-packs` | List versioned TRaSH-aligned community quality packs (synced from the MUSE Aggregator with built-in fallback) and any linked local Quality Targets. |
+| POST | `/api/quality-packs/:id/preview` | Admin. Preview field-level diff and `configHash` before creating or updating a Quality Target from a pack. |
+| POST | `/api/quality-packs/:id/apply` | Admin. Create or sync a Quality Target from a TRaSH pack (verifying optional `expectedHash`, returning `409` on drift or duplicate name) and record its synced version. |
+| POST | `/api/quality-targets/:id/test-release` | Interactive release debugger: parse and score any release title against a Quality Target (with optional upgrade comparison and indexer seeders). |
+
+### Queue rescue & manual import studio (`queue-rescue.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/queue/rescue` | Admin. List failed, stuck, or active grabs available for manual rescue. |
+| GET | `/api/queue/rescue/:grabId` | Admin. Inspect a grab's local download folder (`?path=` optional, `?unpack=1` stages archive contents with a `stagingId`) with guessed file-to-episode/work mappings. |
+| POST | `/api/queue/rescue/:grabId/import` | Admin. Manually import confirmed file-to-unit mappings (supports `stagingId` and `force` for active client downloads), mark the grab imported, finalize requests, and resolve attention items. |
+| POST | `/api/queue/rescue/:grabId/retry-next` | Admin. Blocklist the bad release, optionally remove it from the download client, and queue a fresh search for the next best release. |
+
+### Storage intelligence & disk runway (`storage-intel.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/storage/overview` | Admin. Live per-root disk capacity (`statfs`, deduplicated by filesystem device), growth-velocity runway forecast from `library_snapshot`, space hogs, unwatched 4K remuxes, extra versions, and untracked orphan files (`orphansTruncated`). |
+| POST | `/api/storage/reclaim/plan` | Admin. Build a deduplicated, safe space reclamation preview (up to 100 items) across `extra-versions`, `unwatched-4k`, `old-unwatched`, and `orphan-files` while respecting H&R and keep-forever protection. |
+| POST | `/api/storage/reclaim/execute` | Admin. Move selected reclaim candidates to the recycle bin safely (rechecking H&R, keep-forever, and unwatched status) and return `recycledBytes` (also `reclaimedBytes`). |
+
+### Anime & scene numbering / XEM (`xem.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/works/:id/scene-mappings` | List active XEM and custom manual scene-to-TVDB season/episode mapping rules for a series. |
+| POST | `/api/works/:id/scene-mappings/sync` | Admin. Pull XEM scene numbering rules via the Aggregator API (with direct `thexem.info` fallback) and re-map files. |
+| POST, DELETE | `/api/works/:id/scene-mappings`, `/api/works/:id/scene-mappings/:mapId` | Admin. Add or delete custom scene-to-canonical season/episode/absolute mapping rules. |
+
+### Personalized "For You" discovery & Movie Night (`discovery-personal.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/discover/for-you` | Personalized unwatched library picks and "Because you watched" recommendations derived from real play history, respecting viewer rating caps (including TMDB recommendations). |
+| GET | `/api/movie-night/participants` | List household users and rating caps for Watch-Together selection. |
+| POST | `/api/movie-night/pick` | Household Movie Night picker: enforces strictest participant rating cap (MPAA and TV), filters unwatched-by-all, ranks by shared taste, and includes direct Plex/Jellyfin Play URLs. |
+| GET, POST | `/api/movie-night/sessions`, `/api/movie-night/sessions/:id/vote` | Create a shareable household Movie Night ballot (enforcing participant & viewer rating caps) and cast serialized live votes to pick tonight's winner. |
 
 Everything outside `/api` serves the web app (`web.ts`).

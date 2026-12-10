@@ -41,6 +41,7 @@ type PlayerState = {
   queue: PlayableTrack[];
   queueIndex: number;
   lyricsOpen: boolean;
+  queueOpen: boolean;
 };
 
 export type LrcLine = { timeSec: number; text: string };
@@ -72,9 +73,83 @@ function fmtClock(sec: number): string {
 let previewState: PlayerState | null = null;
 let audioEl: HTMLAudioElement | null = null;
 let previewSeq = 0;
+let scrobbledSeq = -1;
+let mediaSessionBound = false;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
-const setPreview = (next: PlayerState | null) => { previewState = next; emitPreview(); };
+
+function syncMediaSession(state: PlayerState | null) {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  const ms = navigator.mediaSession;
+  if (!state) {
+    try {
+      ms.metadata = null;
+      ms.playbackState = 'none';
+    } catch { /* unsupported browser */ }
+    return;
+  }
+  try {
+    if (typeof MediaMetadata !== 'undefined') {
+      const artSrc = state.coverUrl && typeof window !== 'undefined'
+        ? new URL(img(state.coverUrl, { w: 500 }), window.location.href).href
+        : null;
+      ms.metadata = new MediaMetadata({
+        title: state.title,
+        artist: state.artist,
+        album: state.album ?? '',
+        artwork: artSrc ? [{ src: artSrc, sizes: '500x500' }] : [],
+      });
+    }
+    ms.playbackState = state.playing ? 'playing' : 'paused';
+    if (typeof ms.setPositionState === 'function' && Number.isFinite(state.durationSec) && state.durationSec > 0) {
+      ms.setPositionState({
+        duration: state.durationSec,
+        playbackRate: 1,
+        position: Math.max(0, Math.min(state.durationSec, state.currentTimeSec)),
+      });
+    }
+  } catch { /* ignore mediaSession errors */ }
+  if (!mediaSessionBound) {
+    mediaSessionBound = true;
+    const bind = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try { ms.setActionHandler(action, handler); } catch { /* action unsupported */ }
+    };
+    bind('play', () => { if (previewState && !previewState.playing) void toggleCurrentPlayback(); });
+    bind('pause', () => { if (previewState && previewState.playing) void toggleCurrentPlayback(); });
+    bind('previoustrack', () => prevMusicTrack());
+    bind('nexttrack', () => nextMusicTrack());
+    bind('seekbackward', (d) => { if (previewState) seekMusicPlayer(previewState.currentTimeSec - (d.seekOffset ?? 10)); });
+    bind('seekforward', (d) => { if (previewState) seekMusicPlayer(previewState.currentTimeSec + (d.seekOffset ?? 10)); });
+    bind('seekto', (d) => { if (typeof d.seekTime === 'number') seekMusicPlayer(d.seekTime); });
+    bind('stop', () => stopMusicPreview());
+  }
+}
+
+function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) {
+  if (!previewState || !previewState.isFullTrack || !previewState.fileId) return;
+  if (scrobbledSeq === previewSeq) return;
+  const threshold = durSec > 0 ? Math.max(5, Math.min(30, durSec * 0.5)) : 30;
+  if (!forceEnd && curSec < threshold) return;
+  if (forceEnd && curSec < 5) return;
+  scrobbledSeq = previewSeq;
+  const { fileId, title, artist, album } = previewState;
+  void api('/music/scrobble-play', {
+    json: {
+      fileId,
+      listenedMs: Math.round(curSec * 1000),
+      durationMs: durSec > 0 ? Math.round(durSec * 1000) : null,
+      title,
+      artistName: artist,
+      albumTitle: album ?? null,
+    },
+  }).catch(() => undefined);
+}
+
+const setPreview = (next: PlayerState | null) => {
+  previewState = next;
+  syncMediaSession(next);
+  emitPreview();
+};
 
 function ensureAudioEl(): HTMLAudioElement {
   if (audioEl) return audioEl;
@@ -88,6 +163,7 @@ function ensureAudioEl(): HTMLAudioElement {
     if (!previewState || !audioEl) return;
     const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
     const cur = audioEl.currentTime;
+    maybeScrobbleCurrent(cur, dur, false);
     setPreview({
       ...previewState,
       currentTimeSec: cur,
@@ -97,8 +173,13 @@ function ensureAudioEl(): HTMLAudioElement {
   });
   audioEl.addEventListener('ended', () => {
     if (!previewState) return;
+    const dur = audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
+    maybeScrobbleCurrent(audioEl?.currentTime ?? dur, dur, true);
     if (previewState.queueIndex + 1 < previewState.queue.length) {
-      void startQueueIndex(previewState.queue, previewState.queueIndex + 1, previewState.lyricsOpen);
+      void startQueueIndex(previewState.queue, previewState.queueIndex + 1, {
+        lyricsOpen: previewState.lyricsOpen,
+        queueOpen: previewState.queueOpen,
+      });
     } else {
       setPreview({ ...previewState, playing: false, progress: 1 });
     }
@@ -128,13 +209,15 @@ function ensureAudioEl(): HTMLAudioElement {
   return audioEl;
 }
 
-async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyricsOpen = false) {
+async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: { lyricsOpen?: boolean; queueOpen?: boolean } = {}) {
   const track = queue[index];
   if (!track) return;
   const seq = ++previewSeq;
   if (audioEl) audioEl.pause();
   const isFullTrack = Boolean(track.fileId);
   const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
+  const lyricsOpen = Boolean(drawers.lyricsOpen);
+  const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
   setPreview({
     ...track,
     isFullTrack,
@@ -146,7 +229,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
     durationSec: estDur,
     queue,
     queueIndex: index,
-    lyricsOpen: keepLyricsOpen,
+    lyricsOpen,
+    queueOpen,
   });
 
   const handleFailure = (msg: string) => {
@@ -167,7 +251,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
         durationSec: estDur,
         queue,
         queueIndex: index,
-        lyricsOpen: previewState?.lyricsOpen ?? keepLyricsOpen,
+        lyricsOpen: previewState?.lyricsOpen ?? lyricsOpen,
+        queueOpen: previewState?.queueOpen ?? queueOpen,
       });
     } else {
       setPreview(null);
@@ -207,7 +292,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyrics
       durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : estDur,
       queue,
       queueIndex: index,
-      lyricsOpen: previewState?.lyricsOpen ?? keepLyricsOpen,
+      lyricsOpen: previewState?.lyricsOpen ?? lyricsOpen,
+      queueOpen: previewState?.queueOpen ?? queueOpen,
     });
   } catch {
     if (seq !== previewSeq) return;
@@ -235,7 +321,10 @@ export function seekMusicPlayer(sec: number) {
 
 export function nextMusicTrack() {
   if (!previewState || previewState.queueIndex + 1 >= previewState.queue.length) return;
-  void startQueueIndex(previewState.queue, previewState.queueIndex + 1, previewState.lyricsOpen);
+  void startQueueIndex(previewState.queue, previewState.queueIndex + 1, {
+    lyricsOpen: previewState.lyricsOpen,
+    queueOpen: previewState.queueOpen,
+  });
 }
 
 export function prevMusicTrack() {
@@ -245,26 +334,117 @@ export function prevMusicTrack() {
     return;
   }
   if (previewState.queueIndex > 0) {
-    void startQueueIndex(previewState.queue, previewState.queueIndex - 1, previewState.lyricsOpen);
+    void startQueueIndex(previewState.queue, previewState.queueIndex - 1, {
+      lyricsOpen: previewState.lyricsOpen,
+      queueOpen: previewState.queueOpen,
+    });
   }
 }
 
 export function togglePlayerLyrics() {
   if (!previewState) return;
-  setPreview({ ...previewState, lyricsOpen: !previewState.lyricsOpen });
+  const next = !previewState.lyricsOpen;
+  setPreview({ ...previewState, lyricsOpen: next, queueOpen: next ? false : previewState.queueOpen });
+}
+
+export function togglePlayerQueue() {
+  if (!previewState) return;
+  const next = !previewState.queueOpen;
+  setPreview({ ...previewState, queueOpen: next, lyricsOpen: next ? false : previewState.lyricsOpen });
+}
+
+export async function toggleCurrentPlayback() {
+  if (!previewState) return;
+  await toggleMusicPreview(
+    {
+      key: previewState.key,
+      title: previewState.title,
+      artist: previewState.artist,
+      album: previewState.album,
+      coverUrl: previewState.coverUrl,
+      fileId: previewState.fileId,
+      durationMs: previewState.durationMs,
+    },
+    previewState.queue,
+  );
 }
 
 export async function playMusicQueue(tracks: PlayableTrack[], startIndex = 0) {
   if (!tracks.length) return;
   const idx = Math.max(0, Math.min(tracks.length - 1, startIndex));
-  await startQueueIndex(tracks, idx, previewState?.lyricsOpen ?? false);
+  await startQueueIndex(tracks, idx, { lyricsOpen: previewState?.lyricsOpen, queueOpen: previewState?.queueOpen });
+}
+
+export function playNextInQueue(track: PlayableTrack) {
+  if (!previewState) {
+    void playMusicQueue([track], 0);
+    return;
+  }
+  const head = previewState.queue.slice(0, previewState.queueIndex + 1);
+  const tail = previewState.queue.slice(previewState.queueIndex + 1).filter((t) => t.key !== track.key);
+  setPreview({ ...previewState, queue: [...head, track, ...tail] });
+  toast(`Playing “${track.title}” next.`);
+}
+
+export function addToMusicQueue(track: PlayableTrack) {
+  if (!previewState) {
+    void playMusicQueue([track], 0);
+    return;
+  }
+  const nextQueue = [...previewState.queue, { ...track, key: previewState.queue.some((t) => t.key === track.key) ? `${track.key}-${Date.now()}` : track.key }];
+  setPreview({ ...previewState, queue: nextQueue });
+  toast(`Added “${track.title}” to queue.`);
+}
+
+export function jumpToMusicQueueIndex(index: number) {
+  if (!previewState || index < 0 || index >= previewState.queue.length) return;
+  void startQueueIndex(previewState.queue, index, { lyricsOpen: previewState.lyricsOpen, queueOpen: previewState.queueOpen });
+}
+
+export function removeFromMusicQueue(index: number) {
+  if (!previewState || index < 0 || index >= previewState.queue.length) return;
+  const nextQueue = previewState.queue.filter((_, i) => i !== index);
+  if (!nextQueue.length) {
+    stopMusicPreview();
+    return;
+  }
+  if (index === previewState.queueIndex) {
+    const nextIdx = Math.min(index, nextQueue.length - 1);
+    void startQueueIndex(nextQueue, nextIdx, { lyricsOpen: previewState.lyricsOpen, queueOpen: previewState.queueOpen });
+    return;
+  }
+  const nextIdx = index < previewState.queueIndex ? previewState.queueIndex - 1 : previewState.queueIndex;
+  setPreview({ ...previewState, queue: nextQueue, queueIndex: nextIdx });
+}
+
+export function moveInMusicQueue(from: number, to: number) {
+  if (!previewState) return;
+  const len = previewState.queue.length;
+  if (from < 0 || from >= len || to < 0 || to >= len || from === to) return;
+  const nextQueue = [...previewState.queue];
+  const [item] = nextQueue.splice(from, 1);
+  nextQueue.splice(to, 0, item!);
+  let nextIdx = previewState.queueIndex;
+  if (previewState.queueIndex === from) nextIdx = to;
+  else if (from < previewState.queueIndex && to >= previewState.queueIndex) nextIdx -= 1;
+  else if (from > previewState.queueIndex && to <= previewState.queueIndex) nextIdx += 1;
+  setPreview({ ...previewState, queue: nextQueue, queueIndex: nextIdx });
+}
+
+export function clearUpNextQueue() {
+  if (!previewState) return;
+  const kept = previewState.queue.slice(0, previewState.queueIndex + 1);
+  setPreview({ ...previewState, queue: kept });
 }
 
 export async function toggleMusicPreview(opts: PlayableTrack, queue?: PlayableTrack[]) {
   if (previewState?.key === opts.key) {
     if (previewState.loading) return;
     if (previewState.error || !previewState.url || !audioEl?.getAttribute('src')) {
-      await startQueueIndex(previewState.queue, previewState.queueIndex, previewState.lyricsOpen);
+      await startQueueIndex(previewState.queue, previewState.queueIndex, {
+        lyricsOpen: previewState.lyricsOpen,
+        queueOpen: previewState.queueOpen,
+      });
       return;
     }
     if (audioEl) {
@@ -290,7 +470,7 @@ export async function toggleMusicPreview(opts: PlayableTrack, queue?: PlayableTr
   }
   const list = queue && queue.length ? queue : [opts];
   const idx = Math.max(0, list.findIndex((t) => t.key === opts.key));
-  await startQueueIndex(list, idx, previewState?.lyricsOpen ?? false);
+  await startQueueIndex(list, idx, { lyricsOpen: previewState?.lyricsOpen, queueOpen: previewState?.queueOpen });
 }
 
 export function useMusicPreview() {
@@ -421,8 +601,76 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
   );
 }
 
+function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; currentIndex: number }) {
+  const upNextCount = Math.max(0, queue.length - currentIndex - 1);
+  return (
+    <div className="lyrics-drawer queue-drawer" role="region" aria-label="Play queue">
+      <div className="lyrics-drawer-head">
+        <div>
+          <strong>Up next</strong>
+          <small className="muted"> · {queue.length} {queue.length === 1 ? 'track' : 'tracks'}</small>
+        </div>
+        <div className="toolbar" style={{ gap: 10 }}>
+          {upNextCount > 0 && (
+            <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
+          )}
+          <button type="button" className="link-btn" onClick={togglePlayerQueue}>Hide</button>
+        </div>
+      </div>
+      <ol className="queue-list">
+        {queue.map((t, i) => {
+          const active = i === currentIndex;
+          return (
+            <li key={`${t.key}-${i}`} className={`queue-item${active ? ' active' : ''}`}>
+              <button
+                type="button"
+                className="queue-item-main"
+                onClick={() => jumpToMusicQueueIndex(i)}
+                title={active ? 'Now playing' : `Play ${t.title}`}
+              >
+                <span className="queue-idx">{active ? '▶' : i + 1}</span>
+                <span className="queue-text">
+                  <strong>{t.title}</strong>
+                  <small className="muted">{t.artist}{t.fileId ? '' : ' · 30s'}</small>
+                </span>
+              </button>
+              <span className="queue-item-actions">
+                <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} up`} disabled={i === 0} onClick={() => moveInMusicQueue(i, i - 1)}>↑</button>
+                <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} down`} disabled={i === queue.length - 1} onClick={() => moveInMusicQueue(i, i + 1)}>↓</button>
+                <button type="button" className="queue-icon-btn" aria-label={`Remove ${t.title} from queue`} onClick={() => removeFromMusicQueue(i)}>×</button>
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
 export function MusicPreviewBar() {
   const cur = useMusicPreview();
+  const isOpen = Boolean(cur);
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName))) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        void toggleCurrentPlayback();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (previewState) seekMusicPlayer(previewState.currentTimeSec - 10);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (previewState) seekMusicPlayer(previewState.currentTimeSec + 10);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen]);
+
   if (!cur) return null;
   const hasQueue = cur.queue.length > 1;
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
@@ -430,6 +678,7 @@ export function MusicPreviewBar() {
   return (
     <div className="preview-dock">
       {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
+      {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
       <div className="preview-bar" role="region" aria-label="Music player">
         {cur.coverUrl && <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />}
         <div className="preview-meta">
@@ -467,7 +716,8 @@ export function MusicPreviewBar() {
           <button
             type="button"
             className="pill pill-white pill-sm"
-            onClick={() => void toggleMusicPreview({ key: cur.key, title: cur.title, artist: cur.artist, album: cur.album, coverUrl: cur.coverUrl, fileId: cur.fileId, durationMs: cur.durationMs }, cur.queue)}
+            onClick={() => void toggleCurrentPlayback()}
+            title="Play or pause (Space)"
           >
             {cur.loading ? '…' : cur.playing ? 'Pause' : cur.error ? 'Retry' : 'Play'}
           </button>
@@ -476,6 +726,9 @@ export function MusicPreviewBar() {
               ››
             </button>
           )}
+          <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
+            Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
+          </button>
           <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
             Lyrics
           </button>
@@ -510,12 +763,35 @@ type SmartMusicMix = {
   tracks: SmartMixTrack[];
 };
 
+type SmartMixAutoSyncCfg = {
+  enabled: boolean;
+  slugs: SmartMusicMix['slug'][];
+  everyHours: number;
+  lastRunAt: string | null;
+  lastSummary: string | null;
+};
+
 export function MusicMixesShelf() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data } = useApi<{ mixes: SmartMusicMix[]; hasMediaServers: boolean }>('/music/mixes', ['activity']);
+  const { data: autoSync, setData: setAutoSync } = useApi<SmartMixAutoSyncCfg>(admin && data?.hasMediaServers ? '/settings/music-mixes' : null);
   const [syncingSlugs, setSyncingSlugs] = useState<ReadonlySet<string>>(() => new Set());
+  const [savingAuto, setSavingAuto] = useState(false);
   if (!data?.mixes.length) return null;
+
+  const updateAutoSync = async (patch: Partial<Pick<SmartMixAutoSyncCfg, 'enabled' | 'everyHours'>>) => {
+    setSavingAuto(true);
+    try {
+      const next = await api<SmartMixAutoSyncCfg>('/settings/music-mixes', { method: 'PUT', json: patch });
+      setAutoSync(next);
+      toast(next.enabled ? `Smart Mix auto-sync enabled (every ${next.everyHours === 24 ? 'day' : next.everyHours === 168 ? 'week' : `${next.everyHours}h`}).` : 'Smart Mix auto-sync paused.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSavingAuto(false);
+    }
+  };
 
   const playMix = (mix: SmartMusicMix) => {
     const queue: PlayableTrack[] = mix.tracks.map((t) => ({
@@ -561,8 +837,35 @@ export function MusicMixesShelf() {
   return (
     <section className="shelf" aria-label="Smart mixes">
       <div className="shelf-head">
-        <h2>Smart mixes</h2>
-        <span className="muted" style={{ fontSize: 13 }}>Built from your library &amp; listening history</span>
+        <div>
+          <h2>Smart mixes</h2>
+          <span className="muted" style={{ fontSize: 13 }}>Built from your library &amp; listening history</span>
+        </div>
+        {admin && data.hasMediaServers && autoSync && (
+          <div className="mix-autosync-bar">
+            <label className="switch" style={{ fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={autoSync.enabled}
+                disabled={savingAuto}
+                onChange={(e) => void updateAutoSync({ enabled: e.target.checked })}
+              />
+              <span>Auto-sync playlists</span>
+            </label>
+            {autoSync.enabled && (
+              <select
+                aria-label="Smart Mix auto-sync frequency"
+                value={autoSync.everyHours}
+                disabled={savingAuto}
+                onChange={(e) => void updateAutoSync({ everyHours: Number(e.target.value) })}
+              >
+                <option value={24}>Daily</option>
+                <option value={72}>Every 3 days</option>
+                <option value={168}>Weekly</option>
+              </select>
+            )}
+          </div>
+        )}
       </div>
       <div className="mix-grid">
         {data.mixes.map((mix) => (
@@ -621,6 +924,113 @@ export function MusicRadarShelf() {
         />
       ))}
     </Shelf>
+  );
+}
+
+// ---------- 2B. Artist Concerts & Library Tour Radar ----------
+export type ConcertEvent = {
+  mbid: string;
+  name: string;
+  type: string | null;
+  date: string | null;
+  endDate: string | null;
+  time: string | null;
+  cancelled: boolean;
+  venue: string | null;
+  address: string | null;
+  city: string | null;
+  upcoming: boolean;
+};
+
+type LibraryConcert = ConcertEvent & {
+  artistMbid: string;
+  artistName: string;
+  artistWorkId: string;
+  artistImage: string | null;
+};
+
+function splitConcertDate(iso: string | null): { mon: string; day: string; year: string } {
+  if (!iso) return { mon: 'TBA', day: '—', year: '' };
+  const parsed = Date.parse(iso.length === 10 ? `${iso}T12:00:00Z` : iso);
+  if (!Number.isFinite(parsed)) return { mon: iso.slice(0, 4), day: '', year: '' };
+  const d = new Date(parsed);
+  return {
+    mon: d.toLocaleDateString(undefined, { month: 'short' }).toUpperCase(),
+    day: String(d.getDate()),
+    year: String(d.getFullYear()),
+  };
+}
+
+export function ArtistConcertsBand({ mbid, artistName }: { mbid: string; artistName: string }) {
+  const { data } = useApi<{ artistMbid: string; upcomingCount: number; upcoming: ConcertEvent[] }>(`/music/artist/${mbid}/events`);
+  const shows = (data?.upcoming ?? []).slice(0, 10);
+  if (!shows.length) return null;
+  return (
+    <section className="title-band" aria-labelledby="concerts-heading">
+      <div className="band-head">
+        <div className="band-title-group">
+          <span className="section-kicker kicker-music">Music · Live</span>
+          <div className="band-title-row">
+            <h2 id="concerts-heading">Upcoming shows</h2>
+            <span className="band-meta muted">{data?.upcomingCount ?? shows.length} scheduled for {artistName}</span>
+          </div>
+        </div>
+      </div>
+      <ul className="concert-list">
+        {shows.map((s) => {
+          const dt = splitConcertDate(s.date);
+          return (
+            <li key={s.mbid} className={`concert-row${s.cancelled ? ' concert-cancelled' : ''}`}>
+              <div className="concert-date-badge" aria-hidden="true">
+                <span className="concert-mon">{dt.mon}</span>
+                <strong className="concert-day">{dt.day}</strong>
+              </div>
+              <div className="concert-info">
+                <strong className="concert-name">
+                  {s.name}
+                  {s.cancelled && <span className="tag" style={{ marginLeft: 8 }}>Cancelled</span>}
+                </strong>
+                <span className="muted concert-where">
+                  {[s.venue, s.city, s.time].filter(Boolean).join(' · ') || s.date || 'Date TBA'}
+                </span>
+              </div>
+              {s.type && <span className="tag">{s.type}</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+export function MusicConcertsShelf() {
+  const { data } = useApi<{ shows: LibraryConcert[]; artistsChecked: number }>('/music/concerts');
+  if (!data?.shows.length) return null;
+  return (
+    <section className="shelf" aria-label="Live shows from your artists">
+      <div className="shelf-head">
+        <h2>Live shows from your artists</h2>
+        <span className="muted" style={{ fontSize: 13 }}>Upcoming concerts from your music library</span>
+      </div>
+      <div className="concerts-grid">
+        {data.shows.slice(0, 8).map((s) => {
+          const dt = splitConcertDate(s.date);
+          return (
+            <Link key={`${s.artistMbid}-${s.mbid}`} to="/music/artist/$mbid" params={{ mbid: s.artistMbid }} className="panel concert-card">
+              <div className="concert-date-badge" aria-hidden="true">
+                <span className="concert-mon">{dt.mon}</span>
+                <strong className="concert-day">{dt.day}</strong>
+              </div>
+              <div className="concert-info">
+                <strong className="concert-artist">{s.artistName}</strong>
+                <span className="concert-name">{s.name}</span>
+                <span className="muted concert-where">{[s.venue, s.city].filter(Boolean).join(' · ') || s.date}</span>
+              </div>
+            </Link>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

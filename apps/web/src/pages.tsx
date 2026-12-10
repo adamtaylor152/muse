@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from 'react';
 import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { allItems, fromTmdb, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
+import { allItems, fromTmdb, img, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
 import { entryOf, entryToItem, reloadLibrary, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { LogoMark } from './logo.tsx';
-import { Art, Badge, detailLink, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
+import { Art, Badge, detailLink, HeroTitleLogo, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
 import { AddFromServers } from './settings.tsx';
 import { Watchers } from './history.tsx';
@@ -15,6 +15,7 @@ import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
 import { MusicHomeShelves } from './music.tsx';
 import { FranchisesView, SetupChecklist } from './franchises.tsx';
+import { ForYouShelf } from './power-intelligence-panels.tsx';
 import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Provider } from './title-facts.ts';
 
 
@@ -95,6 +96,7 @@ export function Home() {
             })}
           </Shelf>
         )}
+        <ForYouShelf />
         {downloading.length > 0 && (
           <Shelf title="Downloading" more={{ to: '/downloads', label: 'All downloads' }}>
             {downloading.map((q) => {
@@ -613,9 +615,220 @@ type Season = { season_number: number; name: string; episode_count: number; air_
 type CastMember = { id: number; name: string; profile_path: string | null; character?: string; roles?: { character: string }[] };
 type Details = {
   runtime?: number; genres?: { name: string }[]; tagline?: string; seasons?: Season[]; number_of_seasons?: number; status?: string;
+  original_language?: string; origin_country?: string[];
+  external_ids?: { tvdb_id?: number | null; imdb_id?: string | null };
   credits?: { cast: CastMember[] }; aggregate_credits?: { cast: CastMember[] }; // movies / TV (every season's cast)
   recommendations?: { results: Parameters<typeof fromTmdb>[0][] }; similar?: { results: Parameters<typeof fromTmdb>[0][] };
 };
+
+type ReleaseDatesData = {
+  tmdbId: number;
+  region: string;
+  premiere: string | null;
+  theatrical: string | null;
+  digital: string | null;
+  physical: string | null;
+  tv: string | null;
+  bestAvailableDate: string | null;
+  releasedDigitally: boolean;
+  certification: string | null;
+  streamingProviders: { id: number; name: string; logoPath: string | null }[];
+};
+
+type AnimeWatchEntry = {
+  relationType: string;
+  anilistId: number;
+  malId: number | null;
+  title: string;
+  format: string | null;
+  status: string | null;
+  year: number | null;
+  episodes: number | null;
+  coverImage: string | null;
+  tmdbId: number | null;
+  mediaType: 'movie' | 'tv';
+  inLibrary: boolean;
+  workId: string | null;
+  libraryStatus: Status;
+};
+
+type AnimeRelationsData = {
+  found: boolean;
+  anilistId?: number;
+  malId?: number | null;
+  title?: string;
+  format?: string | null;
+  status?: string | null;
+  episodes?: number | null;
+  score?: number | null;
+  studios?: string[];
+  nextAiringEpisode?: { episode: number; airingAt: number; timeUntilAiring: number } | null;
+  watchOrder?: AnimeWatchEntry[];
+};
+
+const RELATION_LABELS: Record<string, string> = {
+  PREQUEL: 'Prequel',
+  SEQUEL: 'Sequel',
+  PARENT: 'Main story',
+  SIDE_STORY: 'Side story',
+  SPIN_OFF: 'Spin-off',
+  ALTERNATIVE: 'Alternative',
+  SUMMARY: 'Summary',
+  CHARACTER: 'Related',
+};
+
+function fmtStreetDate(iso: string | null): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso.length === 10 ? `${iso}T12:00:00Z` : iso);
+  if (!Number.isFinite(parsed)) return iso.slice(0, 10);
+  return new Date(parsed).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function fmtCountdown(sec: number): string {
+  if (sec <= 0) return 'airing now';
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days > 0) return `in ${days}d ${hours}h`;
+  if (hours > 0) return `in ${hours}h ${mins}m`;
+  return `in ${Math.max(1, mins)}m`;
+}
+
+function MovieReleaseDatesBar({ dates }: { dates?: ReleaseDatesData }) {
+  if (!dates) return null;
+  const rows = [
+    dates.theatrical && { label: 'Theatrical', value: fmtStreetDate(dates.theatrical) },
+    dates.digital && { label: 'Digital', value: fmtStreetDate(dates.digital) },
+    dates.physical && { label: 'Blu-ray', value: fmtStreetDate(dates.physical) },
+  ].filter((x): x is { label: string; value: string } => Boolean(x && x.value));
+  const providers = (dates.streamingProviders ?? []).slice(0, 4);
+  if (!rows.length && !providers.length) return null;
+  return (
+    <div className="release-dates-bar" aria-label="Release dates and streaming availability">
+      {rows.map((r) => (
+        <span key={r.label} className="release-chip">
+          <span className="release-chip-label">{r.label}</span>
+          <strong>{r.value}</strong>
+        </span>
+      ))}
+      {providers.length > 0 && (
+        <span className="release-chip release-chip-stream">
+          <span className="release-chip-label">Streaming</span>
+          <span className="release-providers">
+            {providers.map((p) => (
+              <span key={p.id} className="release-provider" title={p.name}>
+                {p.logoPath && <img src={tmdbImg('w92', p.logoPath)} alt="" loading="lazy" />}
+                <span>{p.name}</span>
+              </span>
+            ))}
+          </span>
+        </span>
+      )}
+    </div>
+  );
+}
+
+function AnimeWatchOrderSection({ data, onChanged }: { data?: AnimeRelationsData; onChanged: () => void }) {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
+  const canReq = Boolean(admin || canDo(me, 'request') || canDo(me, 'request_tv'));
+  const [busyId, setBusyId] = useState<number>();
+  if (!data?.found) return null;
+  const entries = data.watchOrder ?? [];
+  const hasMeta = Boolean(data.score || data.studios?.length || data.nextAiringEpisode);
+  if (!hasMeta && !entries.length) return null;
+
+  const quickAdd = async (e: AnimeWatchEntry) => {
+    if (!e.tmdbId) return;
+    setBusyId(e.anilistId);
+    try {
+      if (admin) {
+        await api('/library', { json: { type: e.mediaType, tmdbId: e.tmdbId } });
+        toast(`Added ${e.title} to your library.`);
+      } else {
+        const r = await api<{ status: string }>('/requests', { json: { type: e.mediaType, tmdbId: e.tmdbId } });
+        toast(r.status === 'pending' ? `Asked for ${e.title}. You’ll hear when it’s approved.` : `Added ${e.title} to your library.`);
+      }
+      void reloadLibrary();
+      onChanged();
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusyId(undefined);
+    }
+  };
+
+  return (
+    <section className="title-band anime-band" aria-labelledby="anime-order-heading">
+      <div className="band-head">
+        <div className="band-title-group">
+          <span className="section-kicker">Anime · Franchise &amp; watch order</span>
+          <h2 id="anime-order-heading">Watch order &amp; AniList</h2>
+        </div>
+        {hasMeta && (
+          <div className="anime-meta-strip">
+            {data.score != null && <span className="release-chip"><span className="release-chip-label">AniList</span><strong>★ {data.score}%</strong></span>}
+            {data.studios && data.studios.length > 0 && <span className="release-chip"><span className="release-chip-label">Studio</span><strong>{data.studios.slice(0, 2).join(', ')}</strong></span>}
+            {data.nextAiringEpisode && (
+              <span className="release-chip release-chip-live">
+                <span className="release-chip-label">Next</span>
+                <strong>Ep {data.nextAiringEpisode.episode} airs {fmtCountdown(data.nextAiringEpisode.timeUntilAiring)}</strong>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+      {entries.length > 0 && (
+        <div className="shelves title-shelves" style={{ marginTop: '0.5rem' }}>
+          <Shelf title="Related entries">
+            {entries.map((e) => {
+              const relLabel = RELATION_LABELS[e.relationType] ?? e.relationType.replace(/_/g, ' ').toLowerCase();
+              const sub = [relLabel, e.year, e.format === 'MOVIE' ? 'Movie' : e.episodes ? `${e.episodes} ep` : e.format].filter(Boolean).join(' · ');
+              const cardBody = (
+                <>
+                  <div className="card-frame">
+                    {e.coverImage ? (
+                      <img className="art" src={img(e.coverImage, { w: 342 })} alt="" loading="lazy" decoding="async" />
+                    ) : (
+                      <div className="art art-fallback art-poster" aria-hidden="true"><span>{e.title}</span></div>
+                    )}
+                    <span className="anime-rel-pill">{relLabel}</span>
+                    <Badge status={e.libraryStatus} compact />
+                  </div>
+                  <span className="card-title">{e.title}</span>
+                  <span className="card-sub" title={sub}>{sub}</span>
+                </>
+              );
+              return (
+                <div key={`${e.relationType}-${e.anilistId}`} className="card poster-card anime-order-card">
+                  {e.tmdbId ? (
+                    <Link to="/title/$id" params={{ id: `${e.mediaType}-${e.tmdbId}` }} className="anime-card-link">
+                      {cardBody}
+                    </Link>
+                  ) : (
+                    <a href={`https://anilist.co/anime/${e.anilistId}`} target="_blank" rel="noreferrer" className="anime-card-link">
+                      {cardBody}
+                    </a>
+                  )}
+                  {e.tmdbId && !e.inLibrary && canReq && (
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm anime-add-btn"
+                      disabled={busyId === e.anilistId}
+                      onClick={() => void quickAdd(e)}
+                    >
+                      {busyId === e.anilistId ? 'Adding…' : admin ? '+ Add' : 'Ask'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </Shelf>
+        </div>
+      )}
+    </section>
+  );
+}
 
 export function Title() {
   const me = useMe();
@@ -644,6 +857,22 @@ export function Title() {
   }, [type, tmdbId, c?.live]);
 
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
+  const validTmdb = Boolean(c?.live && /^\d+$/.test(tmdbId ?? ''));
+  const artworkPath = !validTmdb
+    ? null
+    : type === 'movie'
+      ? `/artwork/movie/${tmdbId}`
+      : details
+        ? `/artwork/tv/${details.external_ids?.tvdb_id || tmdbId}?tmdb=${tmdbId}`
+        : null;
+  const { data: artwork } = useApi<{ clearLogo: string | null }>(artworkPath);
+  const { data: releaseDates } = useApi<ReleaseDatesData>(validTmdb && type === 'movie' ? `/releases/dates/${tmdbId}?region=${encodeURIComponent(region)}` : null);
+  const isAnime = Boolean(
+    validTmdb
+    && details?.genres?.some((g) => g.name.toLowerCase() === 'animation')
+    && (details?.original_language === 'ja' || details?.origin_country?.includes('JP')),
+  );
+  const { data: animeRel, reload: reloadAnimeRel } = useApi<AnimeRelationsData>(isAnime ? `/anime/relations/tmdb/${tmdbId}` : null, ['activity']);
 
   if (refused) return <div className="page"><h1 className="page-title">Not available</h1><p className="empty">{refused}.</p></div>;
   if (!c || (!item && c.live && !details)) return <div className="hero hero-loading" aria-busy="true" />;
@@ -704,8 +933,9 @@ export function Title() {
         <div className="title-poster"><Art item={item} kind="poster" /></div>
         <div className="title-info">
           <Badge status={status} resolution={resolutionOf(item, lib)} />
-          <h1>{item.title}</h1>
+          <HeroTitleLogo title={item.title} clearLogo={artwork?.clearLogo} />
           <Meta item={item} extra={[details && certification(details, region), genres, runtime]} />
+          {type === 'movie' && <MovieReleaseDatesBar dates={releaseDates} />}
           {entry && <Watchers workId={entry.id} movie={type === 'movie'} rate={type === 'movie' || type === 'tv'} />}
           {about && about.scores.length > 0 && (
             <ul className="hero-scores" aria-label="Ratings">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
@@ -753,6 +983,7 @@ export function Title() {
           </>
         );
       })()}
+      <AnimeWatchOrderSection data={animeRel} onChanged={reloadAnimeRel} />
       {related.length > 0 && (
         <div className="shelves title-shelves">
           <Shelf title="More like this">{related.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>
