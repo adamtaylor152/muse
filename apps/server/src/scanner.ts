@@ -6,6 +6,7 @@ import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
 import { upsertWork, type Alias } from './library.ts';
+import { mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 
 export type RootFolder = { id: string; path: string; kind: 'movie' | 'series' | 'music' };
@@ -126,7 +127,7 @@ export async function mapFileUnits(db: pg.Pool | pg.ClientBase, workId: string) 
 export type ScanResult = { workId?: string; added: number; removed: number; unchanged: number };
 
 /** Scans one title folder: identifies it, records new or changed files, forgets files gone from disk. Never deletes anything on disk. */
-export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string): Promise<ScanResult> {
+export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, probeRunner?: ProbeRunner): Promise<ScanResult> {
   const result: ScanResult = { added: 0, removed: 0, unchanged: 0 };
   const media = root.kind === 'music' ? AUDIO : VIDEO;
   const files = [];
@@ -154,7 +155,9 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
       result.unchanged++;
       continue;
     }
-    changed.push({ ...f, facts: fileFacts(f.path) });
+    const baseFacts = fileFacts(f.path);
+    const probed = await probeFile(f.path, probeRunner).catch(() => null);
+    changed.push({ ...f, facts: mergeMediaInfo(baseFacts, probed) });
   }
   if (changed.length) {
     // One statement per title folder, however many episodes it holds.

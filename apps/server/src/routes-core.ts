@@ -11,6 +11,7 @@ import { can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
+import { ffprobeAvailable, mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits } from './scanner.ts';
@@ -223,6 +224,24 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
     await enqueue(db, 'search-work', { workId: req.params.id, manual: true }, { dedupeKey: `search-work:${req.params.id}` });
     return reply.code(202).send({ queued: true });
+  });
+
+  /** Admin: inspect every file for a work with ffprobe and persist real codec/HDR/audio/subtitle MediaInfo into file.facts. */
+  app.post<{ Params: { id: string } }>('/api/works/:id/probe', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect media files' });
+    const available = await ffprobeAvailable();
+    if (!available) return reply.code(503).send({ error: 'ffprobe is not installed on this server' });
+    const { rows } = await db.query<{ id: string; path: string; facts: Record<string, unknown> }>(`select id, path, facts from file where work_id = $1 order by path`, [req.params.id]);
+    let probed = 0;
+    for (const f of rows) {
+      const info = await probeFile(f.path);
+      if (!info) continue;
+      const merged = mergeMediaInfo(f.facts ?? {}, info);
+      await db.query(`update file set facts = $2 where id = $1`, [f.id, JSON.stringify(merged)]);
+      probed++;
+    }
+    forgetWanted();
+    return { total: rows.length, probed };
   });
 
   /** Admin bulk operations over selected library works. */
