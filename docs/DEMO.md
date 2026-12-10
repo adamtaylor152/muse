@@ -19,7 +19,7 @@ Use the preview for design and UI work. It is the one to reach for unless you ne
 - `pnpm install` done.
 - The preview also needs TMDB data: the shared metadata cache (default, `MUSE_AGGREGATOR_URL`) or `TMDB_API_KEY`. It creates a sign-in from `MUSE_DEV_USERNAME` and `MUSE_DEV_PASSWORD` in `.env`. Never print, paste or commit those values.
 
-The servers are defined in `.claude/launch.json`. Agents start them with the browser preview tool (`preview_start` with the name); people can run the command from that file in a terminal.
+Start each server below in its own terminal (or background process when running as an agent).
 
 ## Preview
 
@@ -27,7 +27,18 @@ The servers are defined in `.claude/launch.json`. Agents start them with the bro
    ```bash
    node --env-file=.env scripts/preview/seed.ts
    ```
-2. Start `preview-fakes` (4180), `preview-server` (4110) and `preview-web` (5176).
+2. Start the preview processes (`preview-fakes` on 4180, `preview-server` on 4110, and `preview-web` on 5176):
+   ```bash
+   # Terminal 1 — preview-fakes (port 4180)
+   node scripts/preview/fakes.ts
+
+   # Terminal 2 — preview-server (port 4110)
+   set -a; . ./.env; set +a
+   DATABASE_URL="${DATABASE_URL%/*}/muse_preview" MUSE_PLEX_TV_URL=http://127.0.0.1:4180/plextv PORT=4110 node apps/server/src/main.ts
+
+   # Terminal 3 — preview-web (port 5176)
+   MUSE_API=http://127.0.0.1:4110 pnpm --filter @muse/web exec vite --port 5176 --strictPort --bypass-lock
+   ```
 3. Open http://localhost:5176 and sign in with the dev account from `.env`.
 
 Good pages to check: a movie with a 4K file (Dune: Part Two, `/#/title/movie-693134`), a 1080p movie (Oppenheimer, `/#/title/movie-872585`), a partly downloaded show (Severance, `/#/title/tv-95396`), something not downloaded yet (Avengers: Doomsday, `/#/title/movie-1003596`) and a title outside the library (Fight Club, `/#/title/movie-550`).
@@ -57,7 +68,15 @@ Things to know:
    ```bash
    node --env-file=.env scripts/demo-from-arr.ts ~/muse-demo
    ```
-3. Start `demo-server` (4100) and `demo-web` (5174), then open http://localhost:5174.
+3. Start `demo-server` (4100) and `demo-web` (5174), then open http://localhost:5174:
+   ```bash
+   # Terminal 1 — demo-server (port 4100)
+   set -a; . ./.env; set +a
+   DATABASE_URL="${DATABASE_URL%/*}/muse_demo" PORT=4100 MUSE_WORKER=off node apps/server/src/main.ts
+
+   # Terminal 2 — demo-web (port 5174)
+   MUSE_API=http://127.0.0.1:4100 pnpm --filter @muse/web exec vite --port 5174 --strictPort --bypass-lock
+   ```
 
 Indexers and download clients are never imported (the copies hold real keys), and the server runs with `MUSE_WORKER=off`: no scheduled jobs, searches, downloads or folder watching.
 

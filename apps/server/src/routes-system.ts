@@ -23,6 +23,8 @@ export const SYSTEM_TASKS = [
   { kind: 'sync-watchlists', label: 'Watchlist sync', description: 'Sync user Plex and Trakt watchlists', interval: 'Every 30 min' },
   { kind: 'sync-lists', label: 'Subscribed lists', description: 'Refresh Trakt, TMDB, and MUSE chart subscriptions', interval: 'Every 3 hours' },
   { kind: 'sync-artists', label: 'Artist discographies', description: 'Check MusicBrainz for new albums from followed artists', interval: 'Daily' },
+  { kind: 'music-radar', label: 'Music release radar', description: 'Check newly dropped releases from followed artists and notify', interval: 'Daily' },
+  { kind: 'listenbrainz-scrobble', label: 'ListenBrainz scrobbling', description: 'Submit finished Plexamp and Jellyfin track plays to ListenBrainz', interval: 'Every 15 min' },
   { kind: 'retention', label: 'Storage clean-up', description: 'Run configured retention & leaving-soon rules', interval: 'Daily' },
   { kind: 'empty-recycle-bin', label: 'Empty expired recycle bin', description: 'Remove recycled files older than your retention window', interval: 'Daily' },
   { kind: 'backup', label: 'Settings backup', description: 'Save a snapshot of your MUSE settings and rules', interval: 'Daily' },

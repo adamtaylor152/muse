@@ -1,13 +1,13 @@
 // Ask each provider once: TMDB responses are kept in Postgres, images on disk.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type pg from 'pg';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-const LIST = /^\/(trending|discover|search)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air|changes)$/;
+const LIST = /^\/(trending|discover|search|lists|charts|fresh|radar)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air|changes|discover|fresh-releases|radar)$/;
 /** How long a copy is used before TMDB is asked again: lists 6 hours, a show still airing a week, anything else a month. */
 export const ttlFor = (path: string, body?: unknown) => {
   if (LIST.test(path)) return 6 * HOUR;
@@ -54,7 +54,7 @@ export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, s
 }
 
 /** Only the art hosts MUSE links to; anything else would turn the endpoint into an open proxy. */
-const IMAGE_HOSTS = new Set(['image.tmdb.org', 'artworks.thetvdb.com', 'coverartarchive.org', 'plex.tv']); // plex.tv: people's avatars
+const IMAGE_HOSTS = new Set(['image.tmdb.org', 'artworks.thetvdb.com', 'coverartarchive.org', 'upload.wikimedia.org', 'thumb.wikimedia.org', 'plex.tv']); // plex.tv: people's avatars
 export const imageDir = () => join(process.env.MUSE_CACHE_DIR ?? join(homedir(), '.cache', 'muse'), 'images');
 
 const sniff = (b: Buffer) =>
@@ -79,7 +79,12 @@ export function cachedImage(dir: string, url: string, fetchImpl: typeof fetch): 
   };
   return once(file, async () => {
     const hit = await readFile(file).catch(() => null);
-    if (hit) return serve(hit);
+    if (hit) {
+      // Valid artwork is kept forever; a 0-byte 404 marker is re-checked after 24 hours so newly uploaded covers appear.
+      if (hit.length > 0) return serve(hit);
+      const st = await stat(file).catch(() => null);
+      if (st && Date.now() - st.mtimeMs < DAY) return serve(hit);
+    }
     const res = await fetchImpl(u.href, { redirect: 'follow' }).catch(() => null);
     if (!res || (!res.ok && res.status !== 404)) return { status: 502 } as const; // not remembered: may work next time
     const body = res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
@@ -107,18 +112,53 @@ export type Aggregator = ReturnType<typeof aggregator>;
 /** Where an install keeps the token the aggregator issued it. */
 export type TokenStore = { get(): Promise<string | null | undefined>; set(token: string | null): Promise<void> };
 
+/** Maps a public music-provider GET URL to its path under the aggregator's `/v1/music/*` namespace, or null if not proxied. */
+export function musicAggregatorPath(u: URL): string | null {
+  if (u.hostname === 'musicbrainz.org' && u.pathname.startsWith('/ws/2/')) return `/v1/music/mb${u.pathname.slice(5)}${u.search}`;
+  if (u.hostname === 'api.listenbrainz.org' && u.pathname.startsWith('/1/')) return `/v1/music/lb${u.pathname.slice(2)}${u.search}`;
+  if (u.hostname === 'labs.api.listenbrainz.org') return `/v1/music/lb-labs${u.pathname}${u.search}`;
+  if (u.hostname === 'lrclib.net' && u.pathname.startsWith('/api/')) return `/v1/music/lrclib${u.pathname.slice(4)}${u.search}`;
+  if (u.hostname === 'en.wikipedia.org' && u.pathname.startsWith('/api/rest_v1/')) return `/v1/music/wiki${u.pathname.slice(12)}${u.search}`;
+  if (u.hostname === 'www.wikidata.org' && u.pathname.startsWith('/wiki/Special:EntityData/')) return `/v1/music/wikidata${u.pathname.slice(24)}${u.search}`;
+  if (u.hostname === 'itunes.apple.com' && u.pathname === '/search') return `/v1/music/preview${u.search}`;
+  return null;
+}
+
+const hasAuthHeader = (headers?: HeadersInit) => {
+  if (!headers) return false;
+  if (headers instanceof Headers) return headers.has('authorization');
+  if (Array.isArray(headers)) return headers.some(([k]) => k.toLowerCase() === 'authorization');
+  return Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+};
+
+/** Detects an unimplemented `/v1/music/*` route on an older aggregator (Fastify's 404 route message or 501) vs a real upstream 404. */
+async function isRouteMissing(res: Response): Promise<boolean> {
+  if (res.status === 501) return true;
+  if (res.status !== 404) return false;
+  const ct = res.headers.get('content-type') ?? '';
+  if (!ct.includes('application/json')) return false;
+  try {
+    const body = (await res.clone().json()) as { message?: string };
+    return typeof body?.message === 'string' && /^Route [A-Z]+:\/v1\/music\//.test(body.message);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
  * callers then go to the provider themselves, and for a minute after a failure don't wait on it at all.
  * A 404 is an answer ("gone upstream"), not a failure.
  * With a `store` (and no fixed `token`), the install registers once for its own token and keeps it.
  */
-export function aggregator(base: string, opts: { token?: string; store?: TokenStore; fetch?: typeof fetch; timeoutMs?: number } = {}) {
+export function aggregator(base: string, opts: { token?: string; store?: TokenStore; fetch?: typeof fetch; fallbackFetch?: typeof fetch; timeoutMs?: number } = {}) {
   const f = opts.fetch ?? fetch;
-  const timeout = () => AbortSignal.timeout(opts.timeoutMs ?? 8000);
+  const fallback = opts.fallbackFetch ?? f;
+  const timeout = (ms = opts.timeoutMs ?? 8000) => AbortSignal.timeout(ms);
   const root = base.replace(/\/+$/, '');
   const store = opts.token ? undefined : opts.store;
   let downUntil = 0;
+  let musicUnsupportedUntil = 0;
   let token: Promise<string | undefined> | undefined;
   let registerAfter = 0;
   /** This install's token: the fixed one, the kept one, or a new one (then kept). Undefined: ask anonymously. */
@@ -142,12 +182,20 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     return token ?? Promise.resolve(undefined);
   };
   /** The aggregator's answer, or undefined when it's away (unreachable, an impostor, an error, refusing us): the caller goes direct. */
-  const ask = async (url: string, body?: object): Promise<Response | undefined> => {
+  const ask = async (
+    url: string,
+    body?: object,
+    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
+  ): Promise<Response | undefined> => {
+    askOpts.signal?.throwIfAborted();
     if (Date.now() < downUntil) return undefined;
     try {
       const t = await currentToken();
+      askOpts.signal?.throwIfAborted();
       const headers: Record<string, string> = { ...(t ? { authorization: `Bearer ${t}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) };
-      const res = await f(url, { signal: timeout(), headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+      const aggTimeout = timeout(askOpts.timeoutMs);
+      const signal = askOpts.signal ? AbortSignal.any([askOpts.signal, aggTimeout]) : aggTimeout;
+      const res = await f(url, { signal, headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       if (res.headers.has(AGGREGATOR_HEADER)) {
         if (res.status === 401 && store) {
           // The aggregator no longer knows this token (its secret changed): drop it and register again.
@@ -159,9 +207,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
           return undefined;
         }
-        if (res.status < 500) return res;
+        if (res.status < 500 || (askOpts.allow501 && res.status === 501)) return res;
       }
-    } catch { /* unreachable */ }
+    } catch (err) {
+      if (askOpts.signal?.aborted) throw askOpts.signal.reason ?? err;
+      // A single slow image redirect timing out must not knock out the aggregator for all JSON/TMDB requests.
+      if (askOpts.tripOnTimeout === false && (err as { name?: string })?.name === 'TimeoutError') return undefined;
+    }
     downUntil = Date.now() + 60_000;
     return undefined;
   };
@@ -173,10 +225,32 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) throw Object.assign(new Error(res.status === 404 ? 'Not found on TMDB' : `Aggregator answered ${res.status}`), { statusCode: res.status === 404 ? 404 : 502 });
       return (await res.json()) as T;
     },
-    /** A fetch for provider images: through the aggregator, else straight from the image host. */
+    /**
+     * Fetches an assembled `/v1/music/*` JSON endpoint from the aggregator. Returns `undefined` if the aggregator is
+     * away or hasn't deployed that music endpoint yet (without tripping the main circuit breaker), so the caller
+     * falls back cleanly to `musicFetch` + local Postgres cache.
+     */
+    async musicJson<T>(path: string): Promise<T | undefined> {
+      if (Date.now() < musicUnsupportedUntil) return undefined;
+      const res = await ask(`${root}${path}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        musicUnsupportedUntil = Date.now() + 300_000;
+        return undefined;
+      }
+      if (res.status === 404) throw Object.assign(new Error('Not found'), { statusCode: 404 });
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
+    /** A fetch for provider images: through the aggregator (15s timeout for slow archive.org redirects), else straight from the image host. */
     imageFetch: (async (url: string | URL | Request, fallbackInit?: RequestInit) => {
-      const res = await ask(`${root}/v1/img?u=${encodeURIComponent(String(url))}`);
-      return res && (res.ok || res.status === 404) ? res : f(url, fallbackInit);
+      const signal = fallbackInit?.signal ?? (url instanceof Request ? url.signal : undefined);
+      const res = await ask(`${root}/v1/img?u=${encodeURIComponent(String(url))}`, undefined, {
+        timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000),
+        tripOnTimeout: false,
+        signal: signal ?? undefined,
+      });
+      return res && (res.ok || res.status === 404) ? res : fallback(url, fallbackInit);
     }) as typeof fetch,
     /**
      * A fetch for the TMDB client: its reads go to the aggregator, and to TMDB itself (with this install's key, through
@@ -186,8 +260,34 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const u = new URL(input instanceof Request ? input.url : String(input));
       if (u.hostname === 'api.themoviedb.org' && u.pathname.startsWith('/3/') && (reqInit?.method ?? 'GET') === 'GET') {
         u.searchParams.delete('api_key');
-        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`);
+        const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
+        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`, undefined, { signal: signal ?? undefined });
         if (res && (res.ok || res.status === 404)) return res;
+      }
+      return direct(input, reqInit);
+    }) as typeof fetch,
+    /**
+     * A fetch for music metadata providers (MusicBrainz, ListenBrainz, LRCLIB, Wikipedia/Wikidata, iTunes previews):
+     * public GET reads go through the aggregator's `/v1/music/*` cache first, falling back to `direct` (paced) only
+     * when the aggregator is away, hasn't deployed `/v1/music/*` yet, or the request carries private user credentials.
+     */
+    musicFetch: (direct: typeof fetch): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
+      const method = (reqInit?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      const headers = reqInit?.headers ?? (input instanceof Request ? input.headers : undefined);
+      const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
+      if (method === 'GET' && !hasAuthHeader(headers) && Date.now() >= musicUnsupportedUntil) {
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        const aggPath = musicAggregatorPath(u);
+        if (aggPath) {
+          const res = await ask(`${root}${aggPath}`, undefined, { allow501: true, signal: signal ?? undefined });
+          if (res) {
+            if (await isRouteMissing(res)) {
+              musicUnsupportedUntil = Date.now() + 300_000;
+            } else if (res.ok || res.status === 404) {
+              return res;
+            }
+          }
+        }
       }
       return direct(input, reqInit);
     }) as typeof fetch,
@@ -218,7 +318,16 @@ export const PROVIDER_RATES: Record<string, number> = {
   'www.omdbapi.com': 2,
   'api4.thetvdb.com': 5,
   'artworks.thetvdb.com': 10,
+  'musicbrainz.org': 1,
   'coverartarchive.org': 5,
+  'api.listenbrainz.org': 2,
+  'labs.api.listenbrainz.org': 2,
+  'en.wikipedia.org': 5,
+  'upload.wikimedia.org': 10,
+  'thumb.wikimedia.org': 10,
+  'www.wikidata.org': 1,
+  'lrclib.net': 5,
+  'itunes.apple.com': 4,
   'api.tvmaze.com': 2,
   'query.wikidata.org': 1,
   'api.trakt.tv': 3,

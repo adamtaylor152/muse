@@ -47,7 +47,7 @@ async function missing(db: pg.Pool): Promise<Base[]> {
             coalesce(eps.latest, (s.payload->>'release_date')::date, w.added_at::date)::text as latest
      from work w left join eps on eps.work_id = w.id ${TMDB_JOIN}
      where w.added_at is not null and w.monitored and w.status = 'active'
-       and ((w.kind in ('movie', 'album') and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))`,
+       and ((w.kind in ('movie', 'album', 'track') and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))`,
   );
   return rows;
 }
@@ -59,8 +59,8 @@ async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
             array(select ${LABEL} from unit u where u.id = any (f.unit_ids) order by (u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int) as labels,
             (select config from quality_target where id = w.target_id) as target
      from file f join work w on w.id = f.work_id ${TMDB_JOIN}
-     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album') and ${MAIN_COPY}
-       and (w.kind in ('movie', 'album') or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
+     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album', 'track') and ${MAIN_COPY}
+       and (w.kind in ('movie', 'album', 'track') or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
      order by f.imported_at desc`,
   );
   const { rows: defaults } = await db.query<{ config: QualityTarget; is_default: boolean }>(`select config, is_default from quality_target order by is_default desc, created_at`);
@@ -69,7 +69,8 @@ async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
   const out = new Map<string, Base & { labels: string[] }>();
   const seenAlbum = new Set<string>();
   for (const r of rows) {
-    if (r.kind === 'album') {
+    const isMusic = r.kind === 'album' || r.kind === 'track';
+    if (isMusic) {
       if (seenAlbum.has(r.workId)) continue;
       seenAlbum.add(r.workId);
     }
@@ -90,12 +91,12 @@ async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
       sizeBytes: Number(r.size),
       firstImportedDaysAgo: r.imported_at ? (Date.now() - r.imported_at.getTime()) / 86_400_000 : undefined,
     };
-    const tgt = r.target ?? (r.kind === 'album' ? musicFallback : videoFallback);
+    const tgt = r.target ?? (isMusic ? musicFallback : videoFallback);
     if (!upgradesWanted(current, tgt, { originalLanguage: r.original_language ?? undefined })) continue;
     const row = out.get(r.workId) ?? { workId: r.workId, title: r.title, year: r.year, kind: r.kind, count: 0, labels: [], lastSearchAt: r.lastSearchAt, latest: r.imported_at?.toISOString() ?? null };
     row.count += Math.max(1, r.labels.length);
-    const mFmt = r.kind === 'album' ? (musicHint ?? parseMusic(title).formats[0]) : undefined;
-    const q = r.kind === 'album' ? (mFmt ? label(mFmt) : 'Unknown audio') : (qualityLabel(r.facts) || 'Unknown quality');
+    const mFmt = isMusic ? (musicHint ?? parseMusic(title).formats[0]) : undefined;
+    const q = isMusic ? (mFmt ? label(mFmt) : 'Unknown audio') : (qualityLabel(r.facts) || 'Unknown quality');
     const eps = r.labels.length > 2 ? `${r.labels[0]}–${r.labels.at(-1)}` : r.labels.join(', ');
     if (row.labels.length < 6) row.labels.push(r.kind === 'series' ? `${eps || 'Unmatched file'}: ${q}` : q);
     out.set(r.workId, row);
@@ -119,7 +120,7 @@ const listFor = (db: pg.Pool, tab: string) => {
 export const forgetWanted = () => lists.clear();
 
 const filtered = (rows: Base[], type?: string, q?: string) => rows.filter((r) =>
-  (!type || type === 'all' || (type === 'movie' ? r.kind === 'movie' : type === 'music' ? r.kind === 'album' : r.kind === 'series')) && (!q || r.title.toLowerCase().includes(q.toLowerCase())));
+  (!type || type === 'all' || (type === 'movie' ? r.kind === 'movie' : type === 'music' ? (r.kind === 'album' || r.kind === 'track') : r.kind === 'series')) && (!q || r.title.toLowerCase().includes(q.toLowerCase())));
 
 /** When each movie can be searched for (null: now), by the release-date setting. */
 async function notOutUntil(db: pg.Pool, workIds: string[]) {

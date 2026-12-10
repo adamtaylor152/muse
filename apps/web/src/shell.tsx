@@ -2,12 +2,13 @@ import { Link, Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { allItems, fromTmdb, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
+import { allItems, fromTmdb, img, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
 import { Face } from './history.tsx';
 import { entryToItem, remember, statusOf, toast, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
 import { Art, detailLink, Icon } from './ui.tsx';
+import { MusicPreviewBar } from './music-extras.tsx';
 
 const TABS = [
   { path: '/', label: 'Home' },
@@ -59,8 +60,10 @@ const SOURCES = [
   ['TheTVDB', 'https://thetvdb.com', 'TV episode lists, orderings and changes.', 'Metadata provided by TheTVDB.'],
   ['TVmaze', 'https://www.tvmaze.com', 'TV schedules and show updates.', 'CC BY-SA 4.0.'],
   ['Wikidata', 'https://www.wikidata.org', 'Links between IMDb, TMDB, TheTVDB and MusicBrainz IDs, and merged records.', 'CC0.'],
-  ['MusicBrainz', 'https://musicbrainz.org', 'Artists, albums, editions and tracks.', 'Core data CC0.'],
+  ['MusicBrainz', 'https://musicbrainz.org', 'Artists, albums, editions, tracks, genres and curated series.', 'Core data CC0.'],
+  ['ListenBrainz', 'https://listenbrainz.org', 'Music charts, fresh releases, similar artists and personal playlists.', 'MetaBrainz open data.'],
   ['Cover Art Archive', 'https://coverartarchive.org', 'Album covers.', 'Each image is under the licence its uploader chose.'],
+  ['Wikipedia', 'https://www.wikipedia.org', 'Artist and album summaries and portraits.', 'CC BY-SA 4.0.'],
   ['AcoustID', 'https://acoustid.org', 'Recognising music files by their sound.', 'CC BY-SA 3.0.'],
   ['Trakt', 'https://trakt.tv', 'Public lists and what people are watching, for Muse 360’s lists and charts.', 'Data from Trakt.'],
   ['TRaSH Guides', 'https://trash-guides.info', 'Suggested lists of good and low-quality release groups.', 'MIT licence.'],
@@ -98,8 +101,8 @@ export function Shell() {
     path === '/' ? 'home'
       : path.startsWith('/movies') ? 'movie'
         : path.startsWith('/tv') ? 'tv'
-          : path.startsWith('/music') ? 'music'
-            : path.startsWith('/title/') ? 'title'
+          : path.startsWith('/music/artist/') || path.startsWith('/music/album/') || path.startsWith('/title/') ? 'title'
+            : path.startsWith('/music') ? 'music'
               : 'utility';
   const closeMore = () => more.current?.removeAttribute('open');
   useEffect(closeMore, [path]);
@@ -174,6 +177,7 @@ export function Shell() {
       </footer>
       <Spotlight open={open} onClose={() => setOpen(false)} />
       <AutoOnboarding />
+      <MusicPreviewBar />
       <Toaster />
     </>
   );
@@ -202,6 +206,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
   const [q, setQ] = useState('');
   const [remote, setRemote] = useState<Item[]>([]);
+  const [remoteMusic, setRemoteMusic] = useState<Item[]>([]);
   const [mine, setMine] = useState<Item[]>([]);
   const [tags, setTags] = useState<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>([]);
   const [active, setActive] = useState(0);
@@ -212,6 +217,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     if (open && !d.open) {
       setQ('');
       setRemote([]);
+      setRemoteMusic([]);
       setMine([]);
       setActive(0);
       d.showModal();
@@ -238,17 +244,70 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     const t = setTimeout(() => {
       type R = { results: (Parameters<typeof fromTmdb>[0] & { media_type: string })[] };
       tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
-        .then((r) => setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 8).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv'))))
+        .then((r) => setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 6).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv'))))
         .catch(() => setRemote([]));
     }, 250);
     return () => clearTimeout(t);
   }, [q, catalog?.live]);
 
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 2) return setRemoteMusic([]);
+    let live = true;
+    const t = setTimeout(() => {
+      type MbHit = { mbid: string; name: string; artistName?: string | null; albumTitle?: string | null; albumMbid?: string | null; lengthMs?: number | null; year?: number | null; coverUrl?: string; inLibrary?: boolean; workId?: string | null; status?: 'none' | 'available' | 'wanted' | 'skipped' };
+      void Promise.all([
+        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=artist`).catch(() => []),
+        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=album`).catch(() => []),
+        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=track`).catch(() => []),
+      ]).then(async ([artists, albums, tracks]) => {
+        if (!live) return;
+        const topArtists = artists.slice(0, 2);
+        const topAlbums = albums.slice(0, 2);
+        const topTracks = tracks.slice(0, 3);
+        const lookupKey = (kind: 'artist' | 'album' | 'track', hit: MbHit) => hit.workId ?? `${kind}-${hit.mbid.toLowerCase()}`;
+        const toLookup: string[] = [];
+        for (const a of topArtists) if (!a.status && (a.inLibrary || a.workId)) toLookup.push(lookupKey('artist', a));
+        for (const a of topAlbums) if (!a.status && (a.inLibrary || a.workId)) toLookup.push(lookupKey('album', a));
+        for (const tr of topTracks) if (!tr.status && (tr.inLibrary || tr.workId)) toLookup.push(lookupKey('track', tr));
+        const looked = toLookup.length
+          ? await api<Record<string, Entry>>('/library/lookup', { json: { keys: toLookup } }).catch(() => ({} as Record<string, Entry>))
+          : ({} as Record<string, Entry>);
+        if (!live) return;
+        const entries = Object.values(looked);
+        if (entries.length) remember(entries);
+        const statusFor = (kind: 'artist' | 'album' | 'track', hit: MbHit) =>
+          hit.status ?? looked[lookupKey(kind, hit)]?.status ?? 'none';
+        const hits: Item[] = [
+          ...topArtists.map((a) => ({
+            id: `artist-${a.mbid.toLowerCase()}`, mbid: a.mbid, workId: a.workId ?? undefined, type: 'music' as const, kind: 'artist',
+            title: a.name, overview: '', status: statusFor('artist', a),
+          })),
+          ...topAlbums.map((a) => ({
+            id: `album-${a.mbid.toLowerCase()}`, mbid: a.mbid, workId: a.workId ?? undefined, type: 'music' as const, kind: 'album',
+            title: a.name, artistName: a.artistName ?? undefined, year: a.year ?? undefined,
+            poster: a.coverUrl ? img(a.coverUrl) : undefined, overview: '', status: statusFor('album', a),
+          })),
+          ...topTracks.map((tr) => ({
+            id: `track-${tr.mbid.toLowerCase()}`, mbid: tr.mbid, workId: tr.workId ?? undefined, type: 'music' as const, kind: 'track',
+            title: tr.name, artistName: tr.artistName ?? undefined, albumTitle: tr.albumTitle ?? undefined, albumMbid: tr.albumMbid ?? undefined,
+            lengthMs: tr.lengthMs ?? undefined, year: tr.year ?? undefined,
+            poster: tr.coverUrl ? img(tr.coverUrl) : undefined, overview: '', status: statusFor('track', tr),
+          })),
+        ];
+        setRemoteMusic(hits);
+      });
+    }, 320);
+    return () => { live = false; clearTimeout(t); };
+  }, [q]);
+
   const needle = q.trim().toLowerCase();
   const tagNeedle = needle.startsWith('#') ? needle.slice(1) : needle;
   const match = (i: Item) => i.title.toLowerCase().includes(needle);
+  // Library matches (ranked by the server: exact, starts-with, contains), then matching catalog / TMDB / MusicBrainz titles.
   const local = needle && !needle.startsWith('#') ? [...new Map([...mine, ...(catalog ? allItems(catalog).filter(match) : [])].map((i) => [i.id, i])).values()].slice(0, 5) : [];
   const discover = needle && !needle.startsWith('#') ? remote.filter((r) => !local.some((l) => l.id === r.id)).slice(0, Math.max(3, 8 - local.length)) : [];
+  const discoverMusic = needle && !needle.startsWith('#') ? remoteMusic.filter((r) => !local.some((l) => l.id === r.id)).slice(0, 5) : [];
 
   const settingsDeepLinks: PaletteEntry[] = admin ? [
     { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
@@ -300,7 +359,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   ];
 
   const rows: (Item | PaletteEntry)[] = needle
-    ? [...matchedPages, ...matchedActions, ...matchedTags, ...local, ...discover]
+    ? [...matchedPages, ...matchedActions, ...matchedTags, ...local, ...discover, ...discoverMusic]
     : quickPages;
 
   const isPalette = (r: Item | PaletteEntry): r is PaletteEntry => 'sub' in r;
@@ -334,7 +393,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       <Art item={h} kind="poster" className="thumb" />
       <span className="hit-text">
         <span>{h.title}</span>
-        <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : h.kind === 'artist' ? 'Artist' : 'Album', h.year].filter(Boolean).join(' · ')}</small>
+        <small>{[h.type === 'tv' ? 'TV show' : h.type === 'movie' ? 'Movie' : h.kind === 'artist' ? 'Artist' : h.kind === 'track' ? 'Song' : 'Album', h.artistName, h.albumTitle, h.year].filter(Boolean).join(' · ')}</small>
       </span>
       {statusOf(h, lib) !== 'none' && <small className={`hit-status s-${statusOf(h, lib)}`}>{STATUS_LABEL[statusOf(h, lib)]}</small>}
     </li>
@@ -344,6 +403,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const tagOffset = actionOffset + matchedActions.length;
   const localOffset = tagOffset + matchedTags.length;
   const discoverOffset = localOffset + local.length;
+  const discoverMusicOffset = discoverOffset + discover.length;
 
   return (
     <dialog ref={ref} className="spotlight" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()} aria-label="Command palette">
@@ -382,6 +442,8 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
             {local.map((h, i) => renderItem(h, localOffset + i))}
             {discover.length > 0 && <li role="presentation" className="spotlight-group">Discover on TMDB</li>}
             {discover.map((h, i) => renderItem(h, discoverOffset + i))}
+            {discoverMusic.length > 0 && <li role="presentation" className="spotlight-group">Discover music</li>}
+            {discoverMusic.map((h, i) => renderItem(h, discoverMusicOffset + i))}
             {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try a title, #tag, setting, or task name.</li>}
           </>
         )}

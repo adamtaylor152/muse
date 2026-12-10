@@ -1,7 +1,7 @@
 // Library side of a title: monitoring, episodes, manual release search, files and renames. Plus artist pages.
 import { Icon, localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type React from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -24,19 +24,44 @@ type MediaInfoFacts = {
   audioBitDepth?: number; audioSampleRateKhz?: number; musicFormat?: string; probedAt?: string;
 };
 type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
-export type WorkDetail = { entry: Entry; files: FileRow[]; seasons: Season[]; activity: { id: string; at: string; message: string }[]; upgradeStatus?: { wanted: boolean; summary: string } | null };
+type TrackRow = { id: string; title: string | null; disc: number; track: number; lengthMs: number | null; recordingMbid: string | null; monitored: boolean; status: string; hasFile: boolean };
+export type WorkDetail = {
+  entry: Entry;
+  files: FileRow[];
+  seasons: Season[];
+  tracks?: TrackRow[];
+  music?: {
+    mbid: string | null; artistMbid: string | null; parentWorkId: string | null; artistName: string | null;
+    genres: string[]; edition: { mbid?: string; title?: string; date?: string | null; country?: string | null; pinned?: boolean } | null;
+    releaseDate: string | null; primaryType: string | null; country: string | null; begin: string | null; end: string | null;
+    links: { label: string; url: string }[];
+  } | null;
+  activity: { id: string; at: string; message: string }[];
+  upgradeStatus?: { wanted: boolean; summary: string } | null;
+};
 type Target = { id: string; name: string; isDefault: boolean };
 
-/** /work/:id: library titles from TMDB open their discovery page; music and unmatched titles get a plain header. */
+/** /work/:id: library titles from TMDB or MusicBrainz open their discovery page; unmatched titles get a plain header. */
 export function WorkPage() {
   const { id } = useParams({ from: '/work/$id' });
   const navigate = useNavigate();
   const { data, error } = useApi<WorkDetail>(`/works/${id}`);
   useEffect(() => {
-    if (data?.entry.tmdbId && data.entry.type !== 'music') void navigate({ to: '/title/$id', params: { id: `${data.entry.type}-${data.entry.tmdbId}` }, replace: true });
+    if (!data) return;
+    if (data.entry.tmdbId && data.entry.type !== 'music') {
+      void navigate({ to: '/title/$id', params: { id: `${data.entry.type}-${data.entry.tmdbId}` }, replace: true });
+    } else if (data.entry.mbid && data.entry.kind === 'artist') {
+      void navigate({ to: '/music/artist/$mbid', params: { mbid: data.entry.mbid }, replace: true });
+    } else if (data.entry.mbid && data.entry.kind === 'album') {
+      void navigate({ to: '/music/album/$mbid', params: { mbid: data.entry.mbid }, replace: true });
+    } else if (data.entry.mbid && data.entry.kind === 'track') {
+      void navigate({ to: '/music/song/$mbid', params: { mbid: data.entry.mbid }, replace: true });
+    }
   }, [data, navigate]);
   if (error) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">{error}</p></div>;
-  if (!data || data.entry.tmdbId && data.entry.type !== 'music') return <div className="hero hero-loading" aria-busy="true" />;
+  if (!data || (data.entry.tmdbId && data.entry.type !== 'music') || (data.entry.mbid && (data.entry.kind === 'artist' || data.entry.kind === 'album' || data.entry.kind === 'track'))) {
+    return <div className="hero hero-loading" aria-busy="true" />;
+  }
   if (data.entry.kind === 'artist') return <Artist entry={data.entry} />;
   const e = data.entry;
   return (
@@ -45,8 +70,8 @@ export function WorkPage() {
         {e.posterPath ? <img className={e.type === 'music' ? 'work-cover square' : 'work-cover'} src={e.posterPath.startsWith('http') ? img(e.posterPath) : tmdbImg('w342', e.posterPath)} alt="" /> : <div className="work-cover art-fallback" style={{ '--h': hue(e.title) } as CSSProperties}><span>{e.title}</span></div>}
         <div>
           <h1 className="page-title">{e.title}</h1>
-          <p className="muted">{[e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.year].filter(Boolean).join(', ')}</p>
-          <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album'} rate={e.type !== 'music' && e.kind !== 'album'} />
+          <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year].filter(Boolean).join(' · ')}</p>
+          <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
         </div>
       </div>
       <WorkPanel workId={id} standalone />
@@ -97,7 +122,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       toast((err as Error).message);
     }
   };
+  const tracks = data.tracks ?? [];
   const unmatched = data.seasons.length ? data.files.filter((f) => !f.unitIds.length) : [];
+  const unmatchedTracks = e.kind === 'album' && tracks.length ? data.files.filter((f) => !f.unitIds.length) : [];
   // A series shows each file on its episode's row; the flat Files list is for movies and albums.
   const downloading = new Map((queue ?? []).filter((q) => q.workId === workId && ['grabbed', 'downloading', 'importing'].includes(q.status)).flatMap((q) => q.unitIds.map((u) => [u, q] as const)));
   const fileOf = new Map(data.files.flatMap((f) => f.unitIds.map((u) => [u, f] as const)));
@@ -155,6 +182,24 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
             <select aria-label={`Episode for ${f.path.split('/').pop()}`} value="" onChange={(ev) => ev.target.value && matchFile(f.id, [ev.target.value])}>
               <option value="">Pick an episode…</option>
               {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
+            </select>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+
+  const unmatchedTrackCallout = admin && unmatchedTracks.length > 0 && (
+    <div className="callout">
+      <strong>{unmatchedTracks.length} {unmatchedTracks.length === 1 ? 'audio file isn’t' : 'audio files aren’t'} matched to a track</strong>
+      <p className="muted">Pick the matching track from the list below to map it by hand.</p>
+      <ul className="unmatched">
+        {unmatchedTracks.map((f) => (
+          <li key={f.id}>
+            <span className="file-name">{f.path.split('/').pop()}</span>
+            <select aria-label={`Track for ${f.path.split('/').pop()}`} value="" onChange={(ev) => ev.target.value && matchFile(f.id, [ev.target.value])}>
+              <option value="">Pick a track…</option>
+              {tracks.map((t) => <option key={t.id} value={t.id}>{t.disc > 1 ? `${t.disc}-` : ''}{String(t.track).padStart(2, '0')}. {t.title ?? `Track ${t.track}`}</option>)}
             </select>
           </li>
         ))}
@@ -283,11 +328,12 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
             {admin && standalone && <button className="pill pill-glass hub-btn" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
             {admin && data.files.length > 0 && <button className="pill pill-glass hub-btn" onClick={() => setRename(true)}>Rename files</button>}
             {admin && e.kind === 'album' && <button className="pill pill-glass hub-btn" onClick={() => setEdition(true)}>Choose an edition</button>}
-            <ReportProblem workId={workId} title={e.title} />
+            <ReportProblem workId={workId} title={e.title} defaultKind={e.type === 'music' ? 'audio' : 'video'} />
           </div>
         </div>
 
         {unmatchedCallout}
+        {unmatchedTrackCallout}
 
         <div className={admin ? 'hub-grid' : 'hub-grid hub-grid-single'}>
           <div className="hub-card hub-main">
@@ -299,7 +345,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                   </button>
                 )}
                 <button role="tab" aria-selected={activeTab === 'watch'} onClick={() => setHubTab('watch')}>
-                  Watch history{playsCount > 0 ? <span className="hub-tab-count">{playsCount}{playsCount === 20 ? '+' : ''}</span> : null}
+                  {e.type === 'music' ? 'Listening history' : 'Watch history'}{playsCount > 0 ? <span className="hub-tab-count">{playsCount}{playsCount === 20 ? '+' : ''}</span> : null}
                 </button>
                 <button role="tab" aria-selected={activeTab === 'log'} onClick={() => setHubTab('log')}>
                   Download log{data.activity.length > 0 ? <span className="hub-tab-count">{data.activity.length}</span> : null}
@@ -879,7 +925,7 @@ function RenamePreview({ workId, onClose }: { workId: string; onClose: () => voi
 type Edition = { mbid: string; title: string; date: string | null; country: string | null; status: string | null; disambiguation: string; formats: string[]; tracks: number; current: boolean };
 
 /** Pick which pressing of an album MUSE follows: its track list decides what counts as complete. */
-function EditionPicker({ workId, onClose }: { workId: string; onClose: () => void }) {
+export function EditionPicker({ workId, onClose }: { workId: string; onClose: () => void }) {
   const { data } = useApi<Edition[]>(`/music/albums/${workId}/editions`);
   const choose = async (mbid: string | null, label: string) => {
     try {
@@ -982,30 +1028,78 @@ function Artist({ entry }: { entry: Entry }) {
   );
 }
 
-/** Search MusicBrainz to add (admins) or request (household) artists and albums on the Music page. */
-export function AddArtist() {
+/** Search MusicBrainz to add (admins) or request (household) artists, albums, and individual songs on the Music page. */
+export function AddArtist({ defaultKind = 'artist', onAdded }: { defaultKind?: 'artist' | 'album' | 'track'; onAdded?: () => void } = {}) {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const [kind, setKind] = useState<'artist' | 'album'>('artist');
+  const [kind, setKind] = useState<'artist' | 'album' | 'track'>(defaultKind);
   const [q, setQ] = useState('');
   const [hits, setHits] = useState<{
-    mbid: string; name: string; title?: string; artistName?: string | null; year?: number | null;
-    primaryType?: string | null; disambiguation: string; country?: string | null; coverUrl?: string; inLibrary: boolean;
+    mbid: string; name: string; title?: string; artistName?: string | null; artistMbid?: string | null;
+    albumTitle?: string | null; albumMbid?: string | null; lengthMs?: number | null; year?: number | null;
+    primaryType?: string | null; disambiguation: string; country?: string | null; coverUrl?: string | null; inLibrary: boolean;
   }[]>();
   const [busy, setBusy] = useState<string>();
+  const searchSeq = useRef(0);
+  const activeKind = useRef<'artist' | 'album' | 'track'>(defaultKind);
   const navigate = useNavigate();
+  const fmtLen = (ms?: number | null) => {
+    if (!ms || ms <= 0) return '';
+    const s = Math.round(ms / 1000);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+  const linkFor = (h: { mbid: string }) =>
+    kind === 'artist' ? ({ to: '/music/artist/$mbid' as const, params: { mbid: h.mbid } })
+      : kind === 'album' ? ({ to: '/music/album/$mbid' as const, params: { mbid: h.mbid } })
+      : ({ to: '/music/song/$mbid' as const, params: { mbid: h.mbid } });
+  const selectKind = (next: 'artist' | 'album' | 'track') => {
+    searchSeq.current += 1;
+    activeKind.current = next;
+    setKind(next);
+    setHits(undefined);
+  };
   const find = async (nextKind = kind) => {
     if (!q.trim()) return;
+    const seq = ++searchSeq.current;
+    activeKind.current = nextKind;
     setHits(undefined);
-    setHits(await api(`/music/search?q=${encodeURIComponent(q)}&type=${nextKind}`).catch((e: Error) => { toast(e.message); return []; }) as typeof hits);
+    try {
+      const res = await api<NonNullable<typeof hits>>(`/music/search?q=${encodeURIComponent(q)}&type=${nextKind}`);
+      if (seq !== searchSeq.current || activeKind.current !== nextKind) return;
+      setHits(res);
+    } catch (e) {
+      if (seq !== searchSeq.current || activeKind.current !== nextKind) return;
+      toast((e as Error).message);
+      setHits([]);
+    }
   };
   const add = async (h: NonNullable<typeof hits>[number]) => {
     setBusy(h.mbid);
     try {
-      const { id } = await api<{ id: string }>(kind === 'artist' ? '/music/artists' : '/music/albums', { json: { mbid: h.mbid } });
-      toast(kind === 'artist' ? `Added ${h.name} with their albums.` : `Added ${h.name} to your library.`);
-      void reloadLibrary();
-      void navigate({ to: '/work/$id', params: { id } });
+      if (kind === 'track') {
+        await api<{ id: string }>('/music/tracks', {
+          json: {
+            mbid: h.mbid,
+            title: h.name,
+            artistName: h.artistName ?? null,
+            artistMbid: h.artistMbid ?? null,
+            albumTitle: h.albumTitle ?? null,
+            albumMbid: h.albumMbid ?? null,
+            year: h.year ?? null,
+            lengthMs: h.lengthMs ?? null,
+          },
+        });
+        toast(`Added song “${h.name}”${h.artistName ? ` by ${h.artistName}` : ''} to your library.`);
+        setHits((prev) => prev?.map((x) => (x.mbid === h.mbid ? { ...x, inLibrary: true } : x)));
+        void reloadLibrary();
+        onAdded?.();
+      } else {
+        await api<{ id: string }>(kind === 'artist' ? '/music/artists' : '/music/albums', { json: { mbid: h.mbid } });
+        toast(kind === 'artist' ? `Added ${h.name} with their albums.` : `Added ${h.name} to your library.`);
+        void reloadLibrary();
+        onAdded?.();
+        void navigate(linkFor(h));
+      }
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -1016,25 +1110,43 @@ export function AddArtist() {
     setBusy(h.mbid);
     try {
       const r = await api<{ status: string }>('/requests/music', {
-        json: { type: kind, mbid: h.mbid, title: h.name, artistName: h.artistName ?? undefined, year: h.year ?? null },
+        json: {
+          type: kind,
+          mbid: h.mbid,
+          title: h.name,
+          artistName: h.artistName ?? undefined,
+          ...(kind === 'track' && h.albumTitle ? { albumTitle: h.albumTitle } : {}),
+          ...(kind === 'track' && h.albumMbid ? { albumMbid: h.albumMbid } : {}),
+          year: h.year ?? null,
+        },
       });
       toast(r.status === 'pending' ? `Asked for ${h.name}. You’ll hear when it’s approved.` : `Added ${h.name}. Muse 360 is looking for it.`);
+      setHits((prev) => prev?.map((x) => (x.mbid === h.mbid ? { ...x, inLibrary: true } : x)));
       void reloadLibrary();
+      onAdded?.();
     } catch (e) {
       toast((e as Error).message);
     } finally {
       setBusy(undefined);
     }
   };
+  const labelNoun = kind === 'artist' ? 'artist' : kind === 'album' ? 'album' : 'song';
   return (
     <div className="add-artist">
       <div className="toolbar">
         <div className="chips" role="group" aria-label="Search music by">
-          <button type="button" aria-pressed={kind === 'artist'} onClick={() => { setKind('artist'); setHits(undefined); }}>Artists</button>
-          <button type="button" aria-pressed={kind === 'album'} onClick={() => { setKind('album'); setHits(undefined); }}>Albums</button>
+          <button type="button" aria-pressed={kind === 'track'} onClick={() => selectKind('track')}>Songs</button>
+          <button type="button" aria-pressed={kind === 'album'} onClick={() => selectKind('album')}>Albums</button>
+          <button type="button" aria-pressed={kind === 'artist'} onClick={() => selectKind('artist')}>Artists</button>
         </div>
         <div className="inline-form grow">
-          <input aria-label={kind === 'artist' ? 'Find an artist' : 'Find an album'} placeholder={kind === 'artist' ? 'Find an artist to add or request' : 'Find an album to add or request'} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void find()} />
+          <input
+            aria-label={`Find a ${labelNoun}`}
+            placeholder={kind === 'track' ? 'Find an individual song (e.g. Weird Fishes, Get Lucky)' : `Find an ${labelNoun} to add or request`}
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void find()}
+          />
           <button className="pill pill-glass" onClick={() => void find()}>Find</button>
         </div>
       </div>
@@ -1042,44 +1154,59 @@ export function AddArtist() {
         <ul className="rows">
           {hits.map((h) => (
             <li key={h.mbid} className="row">
-              {h.coverUrl && <img className="row-poster" src={img(h.coverUrl)} alt="" loading="lazy" style={{ width: 44, height: 44, objectFit: 'cover' }} />}
+              {h.coverUrl && (
+                <Link {...linkFor(h)} aria-label={h.name}>
+                  <img className="row-poster" src={img(h.coverUrl)} alt="" loading="lazy" style={{ width: 44, height: 44, objectFit: 'cover' }} />
+                </Link>
+              )}
               <div className="row-main">
-                <span className="row-title">{h.name}{h.year ? ` (${h.year})` : ''}</span>
-                <small className="muted">{[h.artistName, h.primaryType, h.disambiguation, h.country].filter(Boolean).join(' · ')}</small>
+                <Link {...linkFor(h)} className="row-title">
+                  {h.name}{h.year ? ` (${h.year})` : ''}
+                </Link>
+                <small className="muted">
+                  {[h.artistName, h.albumTitle, fmtLen(h.lengthMs), h.primaryType, h.disambiguation, h.country].filter(Boolean).join(' · ')}
+                </small>
               </div>
               {h.inLibrary ? (
-                <span className="s-available">In library</span>
+                <Link {...linkFor(h)} className="s-available">In library</Link>
               ) : (
                 <div className="row-actions">
                   {admin ? (
                     <button className="pill pill-white" disabled={busy === h.mbid} onClick={() => void add(h)}>
-                      {busy === h.mbid ? 'Adding…' : kind === 'artist' ? 'Add artist' : 'Add album'}
+                      {busy === h.mbid ? 'Adding…' : `Add ${labelNoun}`}
                     </button>
                   ) : (
                     <button className="pill pill-white" disabled={busy === h.mbid} onClick={() => void request(h)}>
-                      {busy === h.mbid ? 'Asking…' : canDo(me, 'auto_approve') ? (kind === 'artist' ? 'Add artist' : 'Add album') : 'Ask for this'}
+                      {busy === h.mbid ? 'Asking…' : canDo(me, 'auto_approve') ? `Add ${labelNoun}` : 'Ask for this'}
                     </button>
                   )}
                 </div>
               )}
             </li>
           ))}
-          {!hits.length && <li className="empty">No {kind === 'artist' ? 'artists' : 'albums'} found.</li>}
+          {!hits.length && <li className="empty">No {labelNoun}s found.</li>}
         </ul>
       )}
     </div>
   );
 }
 
-/** Match a title MUSE couldn't identify: search TMDB and pick the right one. */
+/** Match a title MUSE couldn't identify: search TMDB (movie/TV) or MusicBrainz (artist/album) and pick the right one. */
 export function Identify({ workId, title, kind }: { workId: string; title: string; kind: string }) {
-  const type = kind === 'movie' ? 'movie' : 'tv';
+  const isMusic = kind === 'artist' || kind === 'album';
+  const type = isMusic ? (kind as 'artist' | 'album') : kind === 'movie' ? 'movie' : 'tv';
   const [q, setQ] = useState(title);
-  const [hits, setHits] = useState<{ id: number; title?: string; name?: string; release_date?: string; first_air_date?: string }[]>();
-  const find = async () => setHits((await api<{ results: NonNullable<typeof hits> }>(`/tmdb/search/${type}?query=${encodeURIComponent(q)}`)).results.slice(0, 6));
-  const pick = async (id: number) => {
+  const [hits, setHits] = useState<{ id?: number; mbid?: string; title?: string; name?: string; artistName?: string | null; release_date?: string; first_air_date?: string; year?: number | null; country?: string | null }[]>();
+  const find = async () => {
+    if (isMusic) {
+      setHits((await api<NonNullable<typeof hits>>(`/music/search?q=${encodeURIComponent(q)}&type=${type}`)).slice(0, 6));
+    } else {
+      setHits((await api<{ results: NonNullable<typeof hits> }>(`/tmdb/search/${type}?query=${encodeURIComponent(q)}`)).results.slice(0, 6));
+    }
+  };
+  const pick = async (h: NonNullable<typeof hits>[number]) => {
     try {
-      await api(`/works/${workId}/match`, { json: { type, tmdbId: id } });
+      await api(`/works/${workId}/match`, { json: isMusic ? { type, mbid: h.mbid } : { type, tmdbId: h.id } });
       toast(`Matched ${title}. Fresh details are on the way.`);
       setHits([]);
     } catch (e) {
@@ -1089,10 +1216,21 @@ export function Identify({ workId, title, kind }: { workId: string; title: strin
   return (
     <div className="identify">
       <div className="inline-form">
-        <input aria-label={`Search for ${title}`} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && find()} />
-        <button className="pill pill-glass" onClick={find}>Search</button>
+        <input aria-label={`Search for ${title}`} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void find()} />
+        <button className="pill pill-glass" onClick={() => void find()}>Search</button>
       </div>
-      {hits && <div className="chips">{hits.map((h) => <button key={h.id} onClick={() => pick(h.id)}>{h.title ?? h.name} ({(h.release_date || h.first_air_date || '').slice(0, 4) || 'no year'})</button>)}{!hits.length && <span className="muted">No matches.</span>}</div>}
+      {hits && (
+        <div className="chips">
+          {hits.map((h) => (
+            <button key={h.mbid ?? h.id} onClick={() => void pick(h)}>
+              {h.title ?? h.name}
+              {h.artistName ? ` · ${h.artistName}` : ''}
+              {isMusic ? (h.year ? ` (${h.year})` : h.country ? ` (${h.country})` : '') : ` (${(h.release_date || h.first_air_date || '').slice(0, 4) || 'no year'})`}
+            </button>
+          ))}
+          {!hits.length && <span className="muted">No matches.</span>}
+        </div>
+      )}
     </div>
   );
 }

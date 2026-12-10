@@ -20,6 +20,7 @@ function formatRequestScope(r: RequestRow): string | null {
     return epEntries.map(([s, eps]) => `S${s} ${eps.map((e) => `E${e}`).join(', ')}`).join(' · ');
   }
   if (r.seasons.length) return `Seasons ${r.seasons.join(', ')}`;
+  if (r.kind === 'track') return r.artistName ? `Song · ${r.artistName}` : 'Song';
   if (r.kind === 'album') return r.artistName ? `Album · ${r.artistName}` : 'Album';
   if (r.kind === 'artist') return 'Artist';
   return null;
@@ -182,9 +183,9 @@ function Comments({ id }: { id: string }) {
 }
 
 /** Report a problem with a title's file (any signed-in user). */
-export function ReportProblem({ workId, title }: { workId: string; title: string }) {
+export function ReportProblem({ workId, title, defaultKind = 'video' }: { workId: string; title: string; defaultKind?: string }) {
   const [open, setOpen] = useState(false);
-  const [kind, setKind] = useState('video');
+  const [kind, setKind] = useState(defaultKind);
   const [message, setMessage] = useState('');
   const send = async () => {
     try {
