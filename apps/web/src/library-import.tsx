@@ -67,7 +67,9 @@ type ScanItem = {
   kind: ImportKind;
   isLooseFile: boolean;
   loosePaths?: string[];
+  flatAlbumDirs?: string[];
   discRip?: 'bluray' | 'dvd' | null;
+  isCompilation?: boolean;
   fileCount: number;
   seasonCount: number;
   albumCount: number;
@@ -173,6 +175,52 @@ type DetectedSubfolder = {
   kind: ImportKind;
   estimatedItems: number;
   reason: string;
+};
+
+type BatchQueueItem = {
+  path: string;
+  name: string;
+  kind: ImportKind;
+  status: 'pending' | 'active' | 'done';
+  sessionId?: string;
+};
+
+type InspectResult = {
+  id: string;
+  path: string;
+  name: string;
+  files: { relPath: string; size: number }[];
+  mediaInfo: {
+    resolution?: string;
+    videoCodec?: string;
+    hdr?: string[];
+    audioCodecs?: string[];
+    audioChannels?: string;
+    atmos?: boolean;
+    durationSec?: number;
+    subtitleLanguages?: string[];
+    musicFormat?: string;
+  } | null;
+  containerTags: {
+    title?: string;
+    year?: number;
+    artist?: string;
+    albumArtist?: string;
+    album?: string;
+    aliases: Alias[];
+  } | null;
+  nfo: { title: string | null; year: number | null; aliases: Alias[] };
+};
+
+type UnmappedEpisodesResult = {
+  unmappedCount: number;
+  groups: {
+    workId: string;
+    title: string;
+    year: number | null;
+    files: { id: string; path: string; name: string; size: number }[];
+    units: { id: string; season: number; episode: number; title: string }[];
+  }[];
 };
 
 type EnrichmentStatus = {
@@ -371,6 +419,7 @@ function FolderBrowser({
  * 1–6 picks a cover immediately, / focuses search, S or → skips to next, Esc blurs/closes.
  */
 function ConfirmMatchPopup({
+  sessionId,
   item,
   noun,
   queuePosition,
@@ -379,6 +428,7 @@ function ConfirmMatchPopup({
   onSkipNext,
   onClose,
 }: {
+  sessionId: string;
   item: ScanItem;
   noun: string;
   queuePosition?: number;
@@ -390,6 +440,9 @@ function ConfirmMatchPopup({
   const [query, setQuery] = useState('');
   const [searchHits, setSearchHits] = useState<MatchCandidate[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [inspectOpen, setInspectOpen] = useState(false);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectData, setInspectData] = useState<InspectResult | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -407,8 +460,25 @@ function ConfirmMatchPopup({
   useEffect(() => {
     setQuery(!suggested.length && item.parsedTitle ? (item.parsedYear ? `${item.parsedTitle} ${item.parsedYear}` : item.parsedTitle) : '');
     setSearchHits(null);
+    setInspectOpen(false);
+    setInspectData(null);
     if (!suggested.length) inputRef.current?.focus();
   }, [item.id, item.parsedTitle, item.parsedYear, suggested.length]);
+
+  const toggleInspect = async () => {
+    if (inspectOpen) { setInspectOpen(false); return; }
+    setInspectOpen(true);
+    if (inspectData) return;
+    setInspectLoading(true);
+    try {
+      const data = await api<InspectResult>(`/library-import/${sessionId}/inspect/${encodeURIComponent(item.id)}`);
+      setInspectData(data);
+    } catch {
+      setInspectData(null);
+    } finally {
+      setInspectLoading(false);
+    }
+  };
 
   const isSearchingMode = query.trim().length > 0;
   const cards = isSearchingMode ? (searchHits ?? []) : suggested;
@@ -500,12 +570,65 @@ function ConfirmMatchPopup({
           </p>
         </div>
         <div className="libimp-popup-head-actions">
+          <button type="button" className="pill pill-glass pill-sm" aria-expanded={inspectOpen} onClick={() => void toggleInspect()}>
+            {inspectOpen ? 'Hide files' : 'Inspect files'}
+          </button>
           {onSkipNext && (
             <button type="button" className="pill pill-glass pill-sm" onClick={onSkipNext}>Skip to next →</button>
           )}
           <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
         </div>
       </div>
+
+      {inspectOpen && (
+        <div className="libimp-inspect-box" role="region" aria-label="Folder and file inspection">
+          {inspectLoading ? (
+            <p className="muted">Inspecting files &amp; container metadata…</p>
+          ) : !inspectData ? (
+            <p className="muted">Couldn’t inspect files for this folder.</p>
+          ) : (
+            <>
+              <div className="libimp-inspect-pills">
+                {inspectData.mediaInfo?.resolution && <span className="q-chip">{inspectData.mediaInfo.resolution}</span>}
+                {inspectData.mediaInfo?.videoCodec && <span className="libimp-sig">{inspectData.mediaInfo.videoCodec.toUpperCase()}</span>}
+                {inspectData.mediaInfo?.hdr?.length ? <span className="libimp-sig">{inspectData.mediaInfo.hdr.join(' / ').toUpperCase()}</span> : null}
+                {inspectData.mediaInfo?.audioCodecs?.length ? (
+                  <span className="libimp-sig">
+                    {inspectData.mediaInfo.audioCodecs[0]!.toUpperCase()}
+                    {inspectData.mediaInfo.audioChannels ? ` ${inspectData.mediaInfo.audioChannels}` : ''}
+                    {inspectData.mediaInfo.atmos ? ' Atmos' : ''}
+                  </span>
+                ) : null}
+                {inspectData.mediaInfo?.durationSec ? (
+                  <span className="libimp-sig">{Math.round(inspectData.mediaInfo.durationSec / 60)} min</span>
+                ) : null}
+                {inspectData.mediaInfo?.subtitleLanguages?.length ? (
+                  <span className="libimp-sig">Subs: {inspectData.mediaInfo.subtitleLanguages.slice(0, 5).join(', ')}</span>
+                ) : null}
+                {inspectData.containerTags?.title && (
+                  <span className="libimp-sig">Container title: “{inspectData.containerTags.title}”</span>
+                )}
+                {inspectData.containerTags?.albumArtist && (
+                  <span className="libimp-sig">Album artist: “{inspectData.containerTags.albumArtist}”</span>
+                )}
+                {inspectData.nfo.title && (
+                  <span className="libimp-sig">NFO: “{inspectData.nfo.title}{inspectData.nfo.year ? ` (${inspectData.nfo.year})` : ''}”</span>
+                )}
+              </div>
+              {inspectData.files.length > 0 && (
+                <ul className="libimp-inspect-files">
+                  {inspectData.files.map((f) => (
+                    <li key={f.relPath}>
+                      <code title={f.relPath}>{f.relPath}</code>
+                      <small className="muted">{bytes(f.size)}</small>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       <div className="libimp-popup-search">
         <Icon.search />
@@ -650,12 +773,14 @@ function OrganizePreviewDrawer({ preview, onClose }: { preview: OrganizePreview;
 }
 
 /** Live post-import enrichment progress bar (metadata, episode lists, MediaInfo probing). */
-function EnrichmentProgress({ sessionId }: { sessionId: string }) {
+function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFinished?: () => void }) {
   const [status, setStatus] = useState<EnrichmentStatus | null>(null);
+  const finishedOnce = useRef(false);
 
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    finishedOnce.current = false;
     const poll = async () => {
       try {
         const res = await api<EnrichmentStatus>(`/library-import/${sessionId}/enrichment`);
@@ -663,6 +788,9 @@ function EnrichmentProgress({ sessionId }: { sessionId: string }) {
         setStatus(res);
         if (res.total > 0 && (res.running > 0 || res.queued > 0)) {
           timer = setTimeout(() => void poll(), 2000);
+        } else if (!finishedOnce.current) {
+          finishedOnce.current = true;
+          onFinished?.();
         }
       } catch {
         // Ignore transient errors on background polling
@@ -670,7 +798,7 @@ function EnrichmentProgress({ sessionId }: { sessionId: string }) {
     };
     void poll();
     return () => { live = false; if (timer) clearTimeout(timer); };
-  }, [sessionId]);
+  }, [sessionId, onFinished]);
 
   if (!status || status.total === 0) return null;
   const active = status.running > 0 || status.queued > 0;
@@ -706,18 +834,179 @@ function EnrichmentProgress({ sessionId }: { sessionId: string }) {
   );
 }
 
+/** Post-import unmapped TV episode cleanup handoff: maps stubborn OVAs/specials directly via PATCH /api/files/:id. */
+function UnmappedEpisodesPanel({ sessionId, refreshKey }: { sessionId: string; refreshKey: number }) {
+  const [data, setData] = useState<UnmappedEpisodesResult | null>(null);
+  const [busyFileId, setBusyFileId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api<UnmappedEpisodesResult>(`/library-import/${sessionId}/unmapped`);
+      setData(res);
+    } catch {
+      setData(null);
+    }
+  }, [sessionId]);
+
+  useEffect(() => { void load(); }, [load, refreshKey]);
+
+  if (!data || data.unmappedCount === 0) return null;
+
+  const mapFile = async (fileId: string, unitId: string) => {
+    if (!unitId) return;
+    setBusyFileId(fileId);
+    try {
+      await api(`/files/${fileId}`, { method: 'PATCH', json: { unitIds: [unitId] } });
+      toast('Mapped file to episode.');
+      await load();
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusyFileId(null);
+    }
+  };
+
+  return (
+    <div className="libimp-unmapped-box" role="region" aria-label="Unmapped episode files">
+      <div className="libimp-enrich-head">
+        <strong className="s-wanted">{plural(data.unmappedCount, 'episode file')} couldn’t be matched automatically</strong>
+        <button type="button" className="link-btn" onClick={() => void load()}>Refresh</button>
+      </div>
+      <p className="muted" style={{ fontSize: 13 }}>
+        Pick the right episode for any specials, OVAs, or unusually named files below.
+      </p>
+      {data.groups.map((g) => (
+        <div key={g.workId} className="libimp-unmapped-group">
+          <div className="libimp-unmapped-show">
+            <strong>{g.title}{g.year ? ` (${g.year})` : ''}</strong>
+            {!g.units.length && <small className="muted">Episode list still syncing…</small>}
+          </div>
+          <ul className="libimp-unmapped-list">
+            {g.files.map((f) => (
+              <li key={f.id}>
+                <div className="libimp-unmapped-file">
+                  <code title={f.path}>{f.name}</code>
+                  <small className="muted">{bytes(f.size)}</small>
+                </div>
+                {g.units.length > 0 && (
+                  <select
+                    aria-label={`Assign episode for ${f.name}`}
+                    defaultValue=""
+                    disabled={busyFileId === f.id}
+                    onChange={(e) => void mapFile(f.id, e.target.value)}
+                  >
+                    <option value="">Choose episode…</option>
+                    {g.units.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        S{String(u.season).padStart(2, '0')}E{String(u.episode).padStart(2, '0')} — {u.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Combined Ignored Folders & Custom Glob Patterns manager drawer. */
+function IgnoreManagerCard({
+  ignoredPaths,
+  ignorePatterns,
+  onUnignorePath,
+  onSavePatterns,
+  onClose,
+}: {
+  ignoredPaths: string[];
+  ignorePatterns: string[];
+  onUnignorePath: (p: string) => void;
+  onSavePatterns: (next: string[]) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState('');
+
+  const addPattern = async () => {
+    const clean = draft.trim();
+    if (!clean) return;
+    setDraft('');
+    await onSavePatterns([...new Set([...ignorePatterns, clean])]);
+  };
+
+  const removePattern = async (pat: string) => {
+    await onSavePatterns(ignorePatterns.filter((p) => p !== pat));
+  };
+
+  return (
+    <section className="libimp-card libimp-recent" style={{ marginBottom: 14 }}>
+      <div className="libimp-progress-head">
+        <h3 className="libimp-summary-title">Ignored folders &amp; glob patterns</h3>
+        <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
+      </div>
+
+      <div className="libimp-pattern-wrap">
+        <label className="muted" htmlFor="libimp-glob-input" style={{ fontSize: 13 }}>
+          Skip any folder or filename matching a glob pattern (e.g. <code>*_sample.*</code>, <code>Trailers</code>, <code>Unsorted*</code>, <code>*.part</code>):
+        </label>
+        <div className="libimp-path-input-row">
+          <input
+            id="libimp-glob-input"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void addPattern(); } }}
+            placeholder="Add glob pattern, e.g. Unsorted* or *_preview.mkv…"
+          />
+          <button type="button" className="pill pill-glass pill-sm" disabled={!draft.trim()} onClick={() => void addPattern()}>
+            Add pattern
+          </button>
+        </div>
+        {ignorePatterns.length > 0 && (
+          <div className="libimp-pattern-chips">
+            {ignorePatterns.map((pat) => (
+              <span key={pat} className="libimp-tag-chip">
+                <code>{pat}</code>
+                <button type="button" aria-label={`Remove pattern ${pat}`} onClick={() => void removePattern(pat)}>×</button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {ignoredPaths.length > 0 && (
+        <div>
+          <small className="muted block" style={{ marginBottom: 6 }}>Ignored folders ({ignoredPaths.length}):</small>
+          <ul className="rows">
+            {ignoredPaths.map((p) => (
+              <li key={p} className="row">
+                <div className="row-main"><code>{p}</code></div>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => onUnignorePath(p)}>Un-ignore</button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function LibraryImportPage() {
   const initial = useMemo(() => readUrlParams(), []);
   const { data: rootFolders } = useApi<RootFolder[]>('/root-folders');
   const { data: targets } = useApi<Target[]>('/quality/targets');
   const { data: recentScans, reload: reloadRecent } = useApi<RecentSession[]>('/library-import/sessions');
   const { data: ignoredPaths, reload: reloadIgnored } = useApi<string[]>('/library-import/ignored');
+  const { data: ignorePatterns, reload: reloadPatterns } = useApi<string[]>('/library-import/ignore-patterns');
 
   const [kind, setKind] = useState<ImportKind>(initial.kind);
   const [path, setPath] = useState(() => initial.path || localStorage.getItem('muse.libraryImportPath') || '');
   const [browsing, setBrowsing] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [detectedFolders, setDetectedFolders] = useState<DetectedSubfolder[] | null>(null);
+  const [detectedSelected, setDetectedSelected] = useState<Record<string, boolean>>({});
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const [unmappedRefresh, setUnmappedRefresh] = useState(0);
   const [showIgnored, setShowIgnored] = useState(false);
   const [startError, setStartError] = useState<string>();
   const [starting, setStarting] = useState(false);
@@ -801,6 +1090,7 @@ export function LibraryImportPage() {
       if (res.phase === 'done') {
         void reloadLibrary();
         reloadRecent();
+        setBatchQueue((q) => q.map((item) => (item.sessionId === res.id || item.path === res.path ? { ...item, status: 'done', sessionId: res.id } : item)));
       }
       return res;
     } finally {
@@ -855,6 +1145,7 @@ export function LibraryImportPage() {
     try {
       const res = await api<{ folders: DetectedSubfolder[] }>(`/library-import/detect?path=${encodeURIComponent(p)}`);
       setDetectedFolders(res.folders);
+      setDetectedSelected(Object.fromEntries(res.folders.map((f) => [f.path, true])));
       if (!res.folders.length) toast(`No child Movies / TV / Music subfolders found inside ${p}.`);
     } catch (err) {
       setStartError((err as Error).message);
@@ -892,6 +1183,7 @@ export function LibraryImportPage() {
       setPath(targetPath);
       setSummary(s);
       setSessionHash(s.id);
+      setBatchQueue((q) => q.map((item) => (item.path === targetPath ? { ...item, status: 'active', sessionId: s.id } : item)));
       setTimeout(() => void fetchSessionPage(s.id, { filter: 'all', q: '', pageIdx: 0 }).catch(() => undefined), 180);
     } catch (err) {
       setStartError((err as Error).message);
@@ -1052,6 +1344,30 @@ export function LibraryImportPage() {
     toast('Removed from ignored folders.');
   };
 
+  const saveIgnorePatterns = async (next: string[]) => {
+    await api('/library-import/ignore-patterns', { method: 'PUT', json: { patterns: next } });
+    reloadPatterns();
+    toast('Saved ignore patterns. Rescan to apply them to this folder.');
+  };
+
+  const startBatchQueue = async (folders: DetectedSubfolder[]) => {
+    if (!folders.length) return;
+    const queue: BatchQueueItem[] = folders.map((f, idx) => ({
+      path: f.path,
+      name: f.name,
+      kind: f.kind,
+      status: idx === 0 ? 'active' : 'pending',
+    }));
+    setBatchQueue(queue);
+    await startScan(undefined, folders[0]!.path, folders[0]!.kind);
+  };
+
+  const nextBatchItem = useMemo(
+    () => batchQueue.find((b) => b.status === 'pending'),
+    [batchQueue],
+  );
+  const totalIgnoreRules = (ignoredPaths?.length ?? 0) + (ignorePatterns?.length ?? 0);
+
   const addDraftTag = () => {
     const parts = tagDraft.split(/[,\s]+/).map(normalizeTag).filter(Boolean);
     if (!parts.length) { setTagDraft(''); return; }
@@ -1122,8 +1438,36 @@ export function LibraryImportPage() {
         <h1 className="page-title">Import existing library</h1>
       </div>
       <p className="lede">
-        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, container &amp; audio tags, runtime tie-breakers, Blu-ray/DVD disc rips, and loose files, flags duplicates, and pops open full cover art whenever a title needs confirmation.
+        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, Plex/Jellyfin matches, container &amp; audio tags, runtime tie-breakers, Blu-ray/DVD disc rips, and loose files, flags duplicates, and pops open full cover art whenever a title needs confirmation.
       </p>
+
+      {/* Multi-root Batch Import Queue Strip */}
+      {batchQueue.length > 1 && (
+        <section className="libimp-batch-bar" role="region" aria-label="Multi-library import queue">
+          <div className="libimp-batch-steps">
+            {batchQueue.map((b, i) => {
+              const meta = KIND_META.find((m) => m.id === b.kind)!;
+              const isCurrent = summary?.path === b.path;
+              return (
+                <button
+                  key={b.path}
+                  type="button"
+                  className={`libimp-batch-step ${isCurrent ? 'is-current' : ''} is-${b.status}`}
+                  onClick={() => {
+                    if (b.sessionId) void fetchSessionPage(b.sessionId, { filter: 'all', q: '', pageIdx: 0 });
+                    else void startScan(undefined, b.path, b.kind);
+                  }}
+                >
+                  <span className="libimp-batch-num">{b.status === 'done' ? '✓' : i + 1}</span>
+                  <span>{b.name}</span>
+                  <small className="muted">{meta.label}</small>
+                </button>
+              );
+            })}
+          </div>
+          <button type="button" className="link-btn" onClick={() => setBatchQueue([])}>Clear queue</button>
+        </section>
+      )}
 
       {/* ---------- Stage 1: Setup card ---------- */}
       {(!summary || summary.phase === 'cancelled' || summary.phase === 'error') && (
@@ -1204,23 +1548,46 @@ export function LibraryImportPage() {
               <div className="libimp-detect-grid" role="region" aria-label="Detected media libraries">
                 <div className="libimp-detect-head">
                   <strong>Detected {plural(detectedFolders.length, 'library folder')} inside <code>{path}</code></strong>
-                  <button type="button" className="link-btn" onClick={() => setDetectedFolders(null)}>Dismiss</button>
+                  <div className="toolbar">
+                    {detectedFolders.length > 1 && (
+                      <button
+                        type="button"
+                        className="pill pill-brand pill-sm"
+                        disabled={!detectedFolders.some((d) => detectedSelected[d.path])}
+                        onClick={() => void startBatchQueue(detectedFolders.filter((d) => detectedSelected[d.path]))}
+                      >
+                        Queue &amp; scan selected ({detectedFolders.filter((d) => detectedSelected[d.path]).length})
+                      </button>
+                    )}
+                    <button type="button" className="link-btn" onClick={() => setDetectedFolders(null)}>Dismiss</button>
+                  </div>
                 </div>
                 <div className="libimp-detect-cards">
                   {detectedFolders.map((d) => {
                     const meta = KIND_META.find((m) => m.id === d.kind)!;
+                    const checked = Boolean(detectedSelected[d.path]);
                     return (
                       <div key={d.path} className={`libimp-detect-card libimp-accent-${meta.accent}`}>
-                        <div>
-                          <div className="libimp-detect-title">
-                            <strong>{d.name}</strong>
-                            <span className="tag">{meta.label}</span>
+                        <div className="libimp-detect-left">
+                          {detectedFolders.length > 1 && (
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              aria-label={`Include ${d.name} in import queue`}
+                              onChange={(e) => setDetectedSelected((s) => ({ ...s, [d.path]: e.target.checked }))}
+                            />
+                          )}
+                          <div>
+                            <div className="libimp-detect-title">
+                              <strong>{d.name}</strong>
+                              <span className="tag">{meta.label}</span>
+                            </div>
+                            <small className="muted block"><code>{d.path}</code></small>
+                            <small className="muted block">{plural(d.estimatedItems, 'item')} · {d.reason}</small>
                           </div>
-                          <small className="muted block"><code>{d.path}</code></small>
-                          <small className="muted block">{plural(d.estimatedItems, 'item')} · {d.reason}</small>
                         </div>
-                        <button type="button" className="pill pill-brand pill-sm" onClick={() => void startScan(undefined, d.path, d.kind)}>
-                          Scan {meta.label}
+                        <button type="button" className="pill pill-glass pill-sm" onClick={() => void startScan(undefined, d.path, d.kind)}>
+                          Scan now
                         </button>
                       </div>
                     );
@@ -1250,11 +1617,9 @@ export function LibraryImportPage() {
             <section className="libimp-card libimp-recent">
               <div className="libimp-progress-head">
                 <h2 className="libimp-summary-title">Resume a recent scan</h2>
-                {ignoredPaths && ignoredPaths.length > 0 && (
-                  <button type="button" className="link-btn" onClick={() => setShowIgnored((v) => !v)}>
-                    {showIgnored ? 'Hide' : 'Manage'} ignored folders ({ignoredPaths.length})
-                  </button>
-                )}
+                <button type="button" className="link-btn" onClick={() => setShowIgnored((v) => !v)}>
+                  {showIgnored ? 'Hide' : 'Manage'} ignore rules{totalIgnoreRules ? ` (${totalIgnoreRules})` : ''}
+                </button>
               </div>
               <ul className="rows">
                 {recentScans.map((rs) => (
@@ -1275,26 +1640,22 @@ export function LibraryImportPage() {
             </section>
           )}
 
-          {(!recentScans || !recentScans.length) && ignoredPaths && ignoredPaths.length > 0 && (
+          {(!recentScans || !recentScans.length) && (
             <div style={{ marginTop: 14 }}>
               <button type="button" className="link-btn" onClick={() => setShowIgnored((v) => !v)}>
-                {showIgnored ? 'Hide' : 'Manage'} ignored folders ({ignoredPaths.length})
+                {showIgnored ? 'Hide' : 'Manage'} ignore rules{totalIgnoreRules ? ` (${totalIgnoreRules})` : ''}
               </button>
             </div>
           )}
 
-          {showIgnored && ignoredPaths && ignoredPaths.length > 0 && (
-            <section className="libimp-card libimp-recent">
-              <h3 className="libimp-summary-title">Ignored folders</h3>
-              <ul className="rows">
-                {ignoredPaths.map((p) => (
-                  <li key={p} className="row">
-                    <div className="row-main"><code>{p}</code></div>
-                    <button type="button" className="pill pill-glass pill-sm" onClick={() => void unignoreFolder(p)}>Un-ignore</button>
-                  </li>
-                ))}
-              </ul>
-            </section>
+          {showIgnored && (
+            <IgnoreManagerCard
+              ignoredPaths={ignoredPaths ?? []}
+              ignorePatterns={ignorePatterns ?? []}
+              onUnignorePath={(p) => void unignoreFolder(p)}
+              onSavePatterns={saveIgnorePatterns}
+              onClose={() => setShowIgnored(false)}
+            />
           )}
         </>
       )}
@@ -1361,7 +1722,11 @@ export function LibraryImportPage() {
             {summary.importResult.probeQueued ? ` Queued ${plural(summary.importResult.probeQueued, 'MediaInfo probe')}.` : ''}
           </p>
 
-          <EnrichmentProgress sessionId={summary.id} />
+          <EnrichmentProgress sessionId={summary.id} onFinished={() => setUnmappedRefresh((n) => n + 1)} />
+
+          {summary.kind === 'series' && (
+            <UnmappedEpisodesPanel sessionId={summary.id} refreshKey={unmappedRefresh} />
+          )}
 
           {summary.importResult.failed.length > 0 && (
             <div className="callout">
@@ -1372,7 +1737,16 @@ export function LibraryImportPage() {
             </div>
           )}
           <div className="toolbar">
-            <Link to={kindInfo.libraryTo} className="pill pill-brand pill-lg">Open {kindInfo.label} library</Link>
+            {nextBatchItem && (
+              <button
+                type="button"
+                className="pill pill-brand pill-lg"
+                onClick={() => void startScan(undefined, nextBatchItem.path, nextBatchItem.kind)}
+              >
+                Next queued library: {nextBatchItem.name} →
+              </button>
+            )}
+            <Link to={kindInfo.libraryTo} className={`pill ${nextBatchItem ? 'pill-glass' : 'pill-brand'} pill-lg`}>Open {kindInfo.label} library</Link>
             <button type="button" className="pill pill-glass pill-lg" onClick={resetToSetup}>Import another folder</button>
           </div>
         </section>
@@ -1398,11 +1772,23 @@ export function LibraryImportPage() {
               </div>
             </div>
             <div className="toolbar">
-              {ignoredPaths && ignoredPaths.length > 0 && (
-                <button type="button" className="pill pill-glass" onClick={() => setShowIgnored((v) => !v)}>
-                  Ignored ({ignoredPaths.length})
-                </button>
-              )}
+              <a
+                className="pill pill-glass"
+                href={`api/library-import/${summary.id}/export?format=csv&filter=${tab}${debouncedSearch ? `&q=${encodeURIComponent(debouncedSearch)}` : ''}`}
+                download
+              >
+                Export CSV
+              </a>
+              <a
+                className="pill pill-glass"
+                href={`api/library-import/${summary.id}/export?format=json&filter=${tab}${debouncedSearch ? `&q=${encodeURIComponent(debouncedSearch)}` : ''}`}
+                download
+              >
+                JSON
+              </a>
+              <button type="button" className="pill pill-glass" onClick={() => setShowIgnored((v) => !v)}>
+                Ignore rules{totalIgnoreRules ? ` (${totalIgnoreRules})` : ''}
+              </button>
               <button type="button" className="pill pill-glass" onClick={() => void startScan(undefined, summary.path, summary.kind)}>Rescan</button>
               <button type="button" className="pill pill-glass" onClick={resetToSetup}>Change folder</button>
             </div>
@@ -1425,18 +1811,14 @@ export function LibraryImportPage() {
             </section>
           )}
 
-          {showIgnored && ignoredPaths && ignoredPaths.length > 0 && (
-            <section className="libimp-card libimp-recent" style={{ marginBottom: 14 }}>
-              <h3 className="libimp-summary-title">Ignored folders</h3>
-              <ul className="rows">
-                {ignoredPaths.map((p) => (
-                  <li key={p} className="row">
-                    <div className="row-main"><code>{p}</code></div>
-                    <button type="button" className="pill pill-glass pill-sm" onClick={() => void unignoreFolder(p)}>Un-ignore</button>
-                  </li>
-                ))}
-              </ul>
-            </section>
+          {showIgnored && (
+            <IgnoreManagerCard
+              ignoredPaths={ignoredPaths ?? []}
+              ignorePatterns={ignorePatterns ?? []}
+              onUnignorePath={(p) => void unignoreFolder(p)}
+              onSavePatterns={saveIgnorePatterns}
+              onClose={() => setShowIgnored(false)}
+            />
           )}
 
           {stats.total === 0 ? (
@@ -1643,6 +2025,8 @@ export function LibraryImportPage() {
                           <span className="libimp-folder-name" title={it.path}>{it.name}</span>
                           {it.isLooseFile && <span className="tag tag-info">{it.kind === 'series' ? 'Loose episodes' : 'Loose file'}</span>}
                           {it.discRip && <span className="tag tag-info">{it.discRip === 'bluray' ? 'Blu-ray Disc' : 'DVD Disc'}</span>}
+                          {it.isCompilation && <span className="tag tag-info">Compilation</span>}
+                          {it.flatAlbumDirs && it.flatAlbumDirs.length > 0 && <span className="tag tag-info">Flat albums</span>}
                           {it.quality && <span className="q-chip">{it.quality}</span>}
                           {it.episodeAnalysis?.suggestedOrdering === 'absolute' && <span className="tag tag-info">Anime · Absolute</span>}
                           {it.episodeAnalysis?.numberingStyle === 'daily' && <span className="tag">Daily</span>}
@@ -1881,6 +2265,7 @@ export function LibraryImportPage() {
                       {isEditing && (
                         <div className="libimp-popup-slot">
                           <ConfirmMatchPopup
+                            sessionId={summary.id}
                             item={it}
                             noun={kindInfo.noun}
                             queuePosition={queueIdx >= 0 ? queueIdx + 1 : undefined}

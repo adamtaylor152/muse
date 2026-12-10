@@ -2340,3 +2340,61 @@ span.row-poster { display: block; }
 }
 .libimp-enrich-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
 .libimp-enrich-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Library import v4 additions: batch queue bar, popup file inspector, unmapped episode mapper & glob ignore patterns */
+.libimp-batch-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  max-width: 1240px; padding: 10px 14px; margin-bottom: 14px; border-radius: 14px;
+  background: var(--surface-1); border: 1px solid var(--hairline-strong);
+}
+.libimp-batch-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.libimp-batch-step {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--hairline); color: var(--text); font-size: 13px; cursor: pointer;
+  transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
+}
+.libimp-batch-step.is-current { border-color: var(--brand-indigo); background: rgb(125 122 255 / 0.16); }
+.libimp-batch-step.is-done { border-color: color-mix(in srgb, var(--available) 45%, transparent); }
+.libimp-batch-num {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 999px;
+  background: var(--surface-3); font-size: 11px; font-weight: 700;
+}
+.libimp-batch-step.is-done .libimp-batch-num { background: var(--available); color: var(--on-available); }
+
+.libimp-detect-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.libimp-detect-left input[type='checkbox'] { margin-top: 3px; }
+
+.libimp-inspect-box {
+  display: grid; gap: 10px; padding: 12px 14px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--hairline);
+}
+.libimp-inspect-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.libimp-inspect-files {
+  list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 180px; overflow-y: auto;
+}
+.libimp-inspect-files li {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 4px 8px; border-radius: 8px; background: var(--surface-1); font-size: 12px;
+}
+.libimp-inspect-files code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.libimp-unmapped-box {
+  width: 100%; max-width: 720px; display: grid; gap: 10px; padding: 14px 16px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid rgb(255 184 0 / 0.32); text-align: left;
+}
+.libimp-unmapped-group { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+.libimp-unmapped-show { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 14px; }
+.libimp-unmapped-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.libimp-unmapped-list li {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 6px 10px; border-radius: 10px; background: var(--surface-1);
+}
+.libimp-unmapped-file { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 220px; font-size: 12px; }
+.libimp-unmapped-file code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.libimp-unmapped-list select {
+  height: 30px; max-width: 280px; padding: 0 26px 0 10px; border-radius: 8px;
+  border: 1px solid var(--hairline-strong); background: var(--surface-2); color: var(--text); font: inherit; font-size: 12px;
+}
+
+.libimp-pattern-wrap { display: grid; gap: 8px; }
+.libimp-pattern-chips { display: flex; flex-wrap: wrap; gap: 6px; }
