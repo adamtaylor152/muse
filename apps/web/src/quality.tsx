@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { Panel } from './settings.tsx';
+import { KindTag, Panel, StatusPill } from './settings.tsx';
 
 type Rule = 'must' | 'prefer' | 'avoid' | 'never';
 type Rules = Record<string, Rule>;
@@ -79,34 +79,48 @@ export function QualityTargets() {
   if (editing) return <Editor {...editing} onDone={() => { setEditing(undefined); reload(); }} />;
   return (
     <Panel title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal.">
-      <ul className="rows">
-        {data?.map((t) => (
-          <li key={t.id} className="row">
-            <div className="row-main">
-              <span className="row-title">
-                {t.name}
-                {t.isDefault && <small className="muted"> (default)</small>}
-                {t.config.kind === 'music' && <span className="now-tag" style={{ marginLeft: '0.45rem' }}>Music</span>}
-              </span>
-              <small className="muted">
-                {t.titles} {t.titles === 1 ? 'title uses' : 'titles use'} it
-                {t.config.customRules?.length ? ` · ${t.config.customRules.length} custom ${t.config.customRules.length === 1 ? 'rule' : 'rules'}` : ''}
-              </small>
-            </div>
-            <div className="row-actions">
-              <button className="pill pill-glass" onClick={() => setEditing({ id: t.id, config: t.config, isDefault: t.isDefault })}>Edit</button>
-              <button className="pill pill-glass" onClick={() => setEditing({ config: { ...structuredClone(t.config), name: `${t.name} (copy)` }, isDefault: false })}>Duplicate</button>
-              {!t.isDefault && <button className="pill pill-glass" onClick={async () => { await api(`/quality/targets/${t.id}`, { method: 'PUT', json: { name: t.name, config: t.config, isDefault: true } }); reload(); }}>Make default</button>}
-              {!t.isDefault && <button className="pill pill-glass" onClick={async () => { if (confirm(`Delete ${t.name}?`)) { await api(`/quality/targets/${t.id}`, { method: 'DELETE' }).catch((e: Error) => toast(e.message)); reload(); } }}>Delete</button>}
-            </div>
-          </li>
-        ))}
-        {data && !data.length && <li className="empty">No targets yet. Muse 360 uses “1080p Balanced” until you pick one.</li>}
-      </ul>
-      <p className="muted">Start from a preset:</p>
-      <div className="chips">
-        {presets?.map(({ id, ...p }) => <button key={id} onClick={() => setEditing({ config: p, isDefault: !data?.length })}>{p.name}</button>)}
-      </div>
+      {data && data.length > 0 ? (
+        <ul className="rows">
+          {data.map((t) => (
+            <li key={t.id} className="row">
+              <div className="row-main">
+                <span className="row-title">
+                  {t.name}
+                  {t.isDefault && <StatusPill tone="ok">Default</StatusPill>}
+                  {t.config.kind === 'music' && <KindTag kind="music" />}
+                </span>
+                <small className="muted">
+                  {t.titles} {t.titles === 1 ? 'title uses' : 'titles use'} it
+                  {t.config.customRules?.length ? ` · ${t.config.customRules.length} custom ${t.config.customRules.length === 1 ? 'rule' : 'rules'}` : ''}
+                </small>
+              </div>
+              <div className="row-actions">
+                <button className="pill pill-glass" onClick={() => setEditing({ id: t.id, config: t.config, isDefault: t.isDefault })}>Edit</button>
+                <button className="pill pill-glass" onClick={() => setEditing({ config: { ...structuredClone(t.config), name: `${t.name} (copy)` }, isDefault: false })}>Duplicate</button>
+                {!t.isDefault && <button className="pill pill-glass" onClick={async () => { await api(`/quality/targets/${t.id}`, { method: 'PUT', json: { name: t.name, config: t.config, isDefault: true } }); reload(); }}>Make default</button>}
+                {!t.isDefault && <button className="pill pill-glass pill-danger" onClick={async () => { if (confirm(`Delete ${t.name}?`)) { await api(`/quality/targets/${t.id}`, { method: 'DELETE' }).catch((e: Error) => toast(e.message)); reload(); } }}>Delete</button>}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : data ? (
+        <div className="settings-empty">
+          <p>No targets yet. Muse 360 uses “1080p Balanced” until you pick one below.</p>
+        </div>
+      ) : null}
+
+      {presets && presets.length > 0 && (
+        <div className="panel-sub">
+          <h3 className="sub-label">Create a target from a preset</h3>
+          <div className="chips">
+            {presets.map(({ id, ...p }) => (
+              <button key={id} onClick={() => setEditing({ config: p, isDefault: !data?.length })}>
+                + {p.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </Panel>
   );
 }
@@ -180,27 +194,39 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
 
   return (
     <div className="quality-editor">
-      <Panel title={id ? `Edit ${initial.name}` : 'New Quality Target'}>
-        <div className="inline-form">
-          <label className="field grow">Name<input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} /></label>
+      <Panel
+        title={id ? `Edit ${initial.name}` : 'New Quality Target'}
+        badge={isMusic ? <KindTag kind="music" /> : <StatusPill tone="info">Movies &amp; TV</StatusPill>}
+        actions={
+          <>
+            <button type="button" className="pill pill-glass" onClick={onDone}>Cancel</button>
+            <button type="button" className="pill pill-white" onClick={save}>Save</button>
+          </>
+        }
+      >
+        <div className="field-grid">
+          <label className="stacked-field">Name
+            <input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} />
+          </label>
           {!id && (
-            <label className="select-label">Media
+            <label className="stacked-field">Media
               <select value={c.kind ?? 'video'} onChange={(e) => setC({ ...c, kind: e.target.value as 'video' | 'music' })}>
                 <option value="video">Movies &amp; TV</option>
                 <option value="music">Music</option>
               </select>
             </label>
           )}
+          {!isMusic && (
+            <label className="stacked-field">Encoding preference
+              <select value={encoding} onChange={(e) => setEncoding(e.target.value)}>
+                <option value="">No preference</option>
+                <option value="h265">Prefer H.265 (HEVC): smaller files, same picture</option>
+                <option value="h264">Prefer H.264: plays on older devices</option>
+              </select>
+            </label>
+          )}
         </div>
-        {!isMusic && (
-          <label className="select-label">Encoding
-            <select value={encoding} onChange={(e) => setEncoding(e.target.value)}>
-              <option value="">No preference</option>
-              <option value="h265">Prefer H.265 (HEVC): smaller files, same picture</option>
-              <option value="h264">Prefer H.264: plays on older devices</option>
-            </select>
-          </label>
-        )}
+
         {groups.map((g) => {
           // Rows in preference order: ruled keys first (their order matters), then the rest.
           const ruled = Object.keys(c[g.key] ?? {});
@@ -214,7 +240,7 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
                   <div className="segmented" role="radiogroup" aria-label={`${label}`}>
                     {RULES.map(([r, rl]) => <button key={rl} type="button" role="radio" aria-checked={(c[g.key]?.[k] ?? '') === r} className={`seg-${r || 'either'}`} onClick={() => setRule(g.key, k, r)}>{rl}</button>)}
                   </div>
-                  {i > 0 && i < ruled.length ? <button type="button" className="icon-link" aria-label={`Prefer ${label} over the one above`} onClick={() => moveUp(g.key, k)}>Move up</button> : <span />}
+                  {i > 0 && i < ruled.length ? <button type="button" className="icon-link" aria-label={`Prefer ${label} over the one above`} onClick={() => moveUp(g.key, k)}>↑ Move up</button> : <span />}
                 </div>
               ))}
             </fieldset>
@@ -223,28 +249,33 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
 
         <fieldset className="rule-group">
           <legend>Custom keyword rules (replaces Custom Formats)</legend>
-          <small className="muted block" style={{ marginBottom: '0.5rem' }}>Match any word or pattern in a release title without wrestling with scoring spreadsheets.</small>
-          <div className="chips" style={{ marginBottom: '0.6rem' }}>
+          <small className="muted block">Match any word or regex pattern in a release title without wrestling with scoring spreadsheets.</small>
+          <div className="chips">
             {QUICK_CUSTOM_RULES.map((qr) => (
               <button key={qr.pattern} type="button" onClick={() => addCustomRule(qr)}>+ {qr.label}</button>
             ))}
           </div>
           {(c.customRules ?? []).length > 0 && (
-            <ul className="rows" style={{ marginBottom: '0.6rem' }}>
+            <ul className="rows">
               {(c.customRules ?? []).map((cr, idx) => (
                 <li key={`${cr.pattern}-${idx}`} className="row">
                   <div className="row-main">
-                    <span className="row-title">{cr.label || cr.pattern}</span>
-                    <small className="muted"><code>{cr.pattern}</code> · {cr.rule.toUpperCase()}</small>
+                    <span className="row-title">
+                      {cr.label || cr.pattern}
+                      <StatusPill tone={cr.rule === 'must' || cr.rule === 'prefer' ? 'ok' : cr.rule === 'never' ? 'bad' : 'warn'}>{cr.rule.toUpperCase()}</StatusPill>
+                    </span>
+                    <small className="muted"><code>{cr.pattern}</code></small>
                   </div>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={() => removeCustomRule(idx)}>Remove</button>
+                  <div className="row-actions">
+                    <button type="button" className="pill pill-glass pill-danger" onClick={() => removeCustomRule(idx)}>Remove</button>
+                  </div>
                 </li>
               ))}
             </ul>
           )}
           <div className="inline-form">
             <input aria-label="Rule label" placeholder="Label (e.g. IMAX)" value={ruleLabel} onChange={(e) => setRuleLabel(e.target.value)} />
-            <input aria-label="Word or pattern" placeholder="Word or regex (e.g. IMAX)" value={rulePattern} onChange={(e) => setRulePattern(e.target.value)} className="grow" />
+            <input aria-label="Word or pattern" className="input-mono grow" placeholder="Word or regex (e.g. IMAX)" value={rulePattern} onChange={(e) => setRulePattern(e.target.value)} />
             <select aria-label="Rule action" value={ruleKind} onChange={(e) => setRuleKind(e.target.value as Rule)}>
               <option value="must">Must have</option>
               <option value="prefer">Prefer</option>
@@ -257,21 +288,38 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
 
         <fieldset className="rule-group">
           <legend>Size and upgrades</legend>
-          <div className="inline-form">
-            <label className="select-label">Smallest (MB per hour)<input type="number" value={c.sizeMbPerHour?.min ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, min: e.target.value ? Number(e.target.value) : undefined } })} /></label>
-            <label className="select-label">Largest (MB per hour)<input type="number" value={c.sizeMbPerHour?.max ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, max: e.target.value ? Number(e.target.value) : undefined } })} /></label>
+          <div className="field-grid">
+            <label className="stacked-field">Smallest (MB per hour)
+              <input type="number" min={0} placeholder="No min" value={c.sizeMbPerHour?.min ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, min: e.target.value ? Number(e.target.value) : undefined } })} />
+            </label>
+            <label className="stacked-field">Largest (MB per hour)
+              <input type="number" min={0} placeholder="No max" value={c.sizeMbPerHour?.max ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, max: e.target.value ? Number(e.target.value) : undefined } })} />
+            </label>
+            {!isMusic && (
+              <>
+                <label className="stacked-field">Prefer episodes around (MB)
+                  <input type="number" min={0} placeholder="e.g. 1000" value={c.sizeAround?.episodeMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, episodeMb: mb(e.target.value) } })} />
+                </label>
+                <label className="stacked-field">Prefer movies around (MB)
+                  <input type="number" min={0} placeholder="e.g. 2000" value={c.sizeAround?.movieMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, movieMb: mb(e.target.value) } })} />
+                </label>
+              </>
+            )}
           </div>
-          {!isMusic && <>
-            <div className="inline-form">
-              <label className="select-label">Prefer episodes around (MB)<input type="number" min={0} placeholder="e.g. 1000" value={c.sizeAround?.episodeMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, episodeMb: mb(e.target.value) } })} /></label>
-              <label className="select-label">Prefer movies around (MB)<input type="number" min={0} placeholder="e.g. 2000" value={c.sizeAround?.movieMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, movieMb: mb(e.target.value) } })} /></label>
+          {!isMusic && (
+            <div className="settings-list">
+              <label className="setting-row is-switch switch">
+                <span className="setting-row-main">
+                  <span className="setting-row-title">Size counts more than HDR, audio and encoding</span>
+                  <small className="muted">The release closest to your size wins. Season packs count per episode. {sizeFirst ? 'Resolution and source still come first.' : 'Otherwise size only decides between releases that are equally good on everything else.'}</small>
+                </span>
+                <input type="checkbox" checked={sizeFirst} onChange={(e) => setSizeFirst(e.target.checked)} />
+              </label>
             </div>
-            <label className="switch"><input type="checkbox" checked={sizeFirst} onChange={(e) => setSizeFirst(e.target.checked)} /> <span>Size counts more than HDR, audio and encoding</span></label>
-            <small className="muted block">The release closest to your size wins. Season packs count per episode. {sizeFirst ? 'Resolution and source still come first.' : 'Otherwise size only decides between releases that are equally good on everything else.'}</small>
-          </>}
-          <div className="inline-form">
+          )}
+          <div className="field-grid">
             {isMusic ? (
-              <label className="select-label">Keep upgrading until format
+              <label className="stacked-field">Keep upgrading until format
                 <select value={c.upgrade?.until?.audio ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, audio: e.target.value || undefined } } })}>
                   <option value="">Any format</option>
                   {MUSIC_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
@@ -279,22 +327,24 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
               </label>
             ) : (
               <>
-                <label className="select-label">Keep upgrading until
+                <label className="stacked-field">Keep upgrading until
                   <select value={c.upgrade?.until?.resolution ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, resolution: e.target.value || undefined } } })}>
                     <option value="">Any resolution</option>{VIDEO_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
                   </select>
                 </label>
-                <label className="select-label">from
+                <label className="stacked-field">From source
                   <select value={c.upgrade?.until?.source ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, source: e.target.value || undefined } } })}>
                     <option value="">Any source</option>{VIDEO_GROUPS[1]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
                   </select>
                 </label>
               </>
             )}
-            <label className="select-label">Stop upgrading after (days)<input type="number" value={c.upgrade?.stopAfterDays ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, stopAfterDays: e.target.value === '' ? undefined : Number(e.target.value) } })} /></label>
+            <label className="stacked-field">Stop upgrading after (days)
+              <input type="number" min={0} placeholder="Never" value={c.upgrade?.stopAfterDays ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, stopAfterDays: e.target.value === '' ? undefined : Number(e.target.value) } })} />
+            </label>
           </div>
-          <div className="inline-form" style={{ marginTop: '0.5rem' }}>
-            <label className="select-label">Wait for better releases (minutes)
+          <div className="field-grid">
+            <label className="stacked-field">Wait for better releases (minutes)
               <input
                 type="number"
                 min={0}
@@ -309,7 +359,7 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
               />
             </label>
             {c.delay?.minutes ? (
-              <label className="select-label">Only wait on
+              <label className="stacked-field">Only wait on
                 <select
                   value={c.delay.protocol ?? ''}
                   onChange={(e) => setC({
@@ -328,40 +378,56 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
             <small className="muted block">Held releases appear in Downloads → Pending with a countdown and a Grab now button. Releases that already hit your upgrade goal skip the wait automatically.</small>
           ) : null}
         </fieldset>
+
         <fieldset className="rule-group">
           <legend>Release groups</legend>
-          <label className="field">Trusted (comma separated)<input value={c.groups?.trusted?.join(', ') ?? ''} onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} /></label>
-          <label className="field">Never use (comma separated)<input value={c.groups?.blocked?.join(', ') ?? ''} onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} /></label>
+          <div className="field-grid">
+            <label className="stacked-field">Trusted (comma separated)
+              <input value={c.groups?.trusted?.join(', ') ?? ''} placeholder="FLUX, NTb, Framestor" onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
+            </label>
+            <label className="stacked-field">Never use (comma separated)
+              <input value={c.groups?.blocked?.join(', ') ?? ''} placeholder="YIFY, RARBG" onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
+            </label>
+          </div>
           <GroupLists add={(l) => setC({ ...c, groups: {
             trusted: [...new Set([...(c.groups?.trusted ?? []), ...(l.trusted ?? [])])],
             blocked: [...new Set([...(c.groups?.blocked ?? []), ...(l.blocked ?? [])])],
           } })} />
         </fieldset>
-        <div className="toolbar">
-          <button className="pill pill-white" onClick={save}>Save</button>
-          <button className="pill pill-glass" onClick={onDone}>Cancel</button>
+
+        <div className="form-actions">
+          <button type="button" className="pill pill-white" onClick={save}>Save</button>
+          <button type="button" className="pill pill-glass" onClick={onDone}>Cancel</button>
         </div>
       </Panel>
+
       <aside className="panel test-panel" aria-live="polite">
-        <h2>What this would pick</h2>
-        <label className="field" style={{ marginBottom: '0.75rem' }}>
-          <small className="muted">Paste release names to test (one per line)</small>
+        <div className="panel-head">
+          <div className="panel-head-main">
+            <h2>What this would pick</h2>
+            <p className="muted">Live ranking against pasted or recent releases.</p>
+          </div>
+        </div>
+        <label className="stacked-field">
+          Paste release names to test (one per line)
           <textarea
-            rows={3}
+            rows={4}
+            className="input-mono"
             aria-label="Test release names"
             placeholder={isMusic ? 'Radiohead - In Rainbows (2007) [FLAC 24bit 96kHz]' : 'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-FLUX'}
             value={sampleInput}
             onChange={(e) => setSampleInput(e.target.value)}
-            style={{ width: '100%', fontFamily: 'monospace', fontSize: '0.82rem', padding: '0.5rem', borderRadius: 8, background: 'var(--surface-2)', color: 'inherit', border: '1px solid var(--hairline)' }}
           />
         </label>
         {!test ? <p className="muted">Testing…</p> : !test.total ? <p className="muted">Paste any release name above — or run a search — to preview how this target ranks and filters releases.</p> : (
-          <>
-            <p><strong>{test.accepted}</strong> of {test.total} {sampleInput.trim() ? 'pasted' : 'recent'} releases fit.</p>
-            {test.chosen && <p className="muted">Best: <span className="s-available">{test.chosen}</span></p>}
-            {test.commonRejections.slice(0, 4).map((r) => <p key={r.reason} className="muted">{r.count} rejected: {r.reason}</p>)}
+          <div className="settings-stack">
+            <div className="test-summary">
+              <span><strong>{test.accepted}</strong> of {test.total} {sampleInput.trim() ? 'pasted' : 'recent'} releases fit.</span>
+              {test.chosen && <span className="muted">Best: <strong className="s-available">{test.chosen}</strong></span>}
+              {test.commonRejections.slice(0, 4).map((r) => <small key={r.reason} className="muted">{r.count} rejected: {r.reason}</small>)}
+            </div>
             <ul className="verdicts">{test.results.slice(0, 12).map((r) => <li key={r.title} className={r.accepted ? 'ok' : 'no'}><span>{r.title}</span><small className="muted">{r.verdict}</small></li>)}</ul>
-          </>
+          </div>
         )}
       </aside>
     </div>
