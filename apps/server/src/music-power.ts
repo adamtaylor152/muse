@@ -27,6 +27,92 @@ import { sendNotification } from './routes-people.ts';
 const execFileP = promisify(execFile);
 const UA = 'MUSE/0.1 ( https://github.com/muse-media )';
 const MBID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+const UUID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+
+export type AudioQualityTier = 'hires' | 'lossless' | 'high' | 'standard' | 'unknown';
+export type AudioQualitySummary = {
+  tier: AudioQualityTier;
+  label: string | null;
+  detail: string | null;
+  isLossless: boolean;
+  upgradeEligible: boolean;
+  bitDepth: number | null;
+  sampleRateKhz: number | null;
+  bitrateKbps: number | null;
+};
+
+const LOSSLESS_FORMATS = new Set(['flac', 'alac', 'wav', 'aiff', 'aif', 'ape', 'wv', 'dsd', 'dsf', 'dff', 'pcm']);
+const LOSSY_FORMATS = new Set(['mp3', 'aac', 'm4a', 'ogg', 'opus', 'wma']);
+
+/** Classifies an audio file's ffprobe / extension facts into a display quality tier & lossless upgrade eligibility. */
+export function classifyAudioQuality(info: {
+  musicFormat?: string | null;
+  bitDepth?: number | null;
+  sampleRateKhz?: number | null;
+  bitrateKbps?: number | null;
+  path?: string | null;
+}): AudioQualitySummary {
+  const ext = info.path ? extname(info.path).replace(/^\./, '').toLowerCase() : '';
+  const rawFmt = (info.musicFormat ?? '').trim().toLowerCase();
+  const baseFmt = rawFmt.replace(/[\s_-]*24(?:bit)?$/i, '').replace(/^mp3[\s_-]*(320|v0|v2|192|128)$/i, 'mp3') || ext;
+  const bitDepth = info.bitDepth && info.bitDepth > 0 ? info.bitDepth : /24/.test(rawFmt) ? 24 : null;
+  const sampleRateKhz = info.sampleRateKhz && info.sampleRateKhz > 0 ? info.sampleRateKhz : null;
+  const bitrateKbps = info.bitrateKbps && info.bitrateKbps > 0 ? info.bitrateKbps : null;
+
+  if (!baseFmt) {
+    return { tier: 'unknown', label: null, detail: null, isLossless: false, upgradeEligible: false, bitDepth, sampleRateKhz, bitrateKbps };
+  }
+
+  const fmtLabel = baseFmt === 'm4a' ? 'AAC' : baseFmt.toUpperCase();
+  const rateText = bitDepth && sampleRateKhz
+    ? `${bitDepth}-bit / ${sampleRateKhz}kHz`
+    : bitDepth ? `${bitDepth}-bit`
+    : sampleRateKhz ? `${sampleRateKhz}kHz`
+    : null;
+
+  if (LOSSLESS_FORMATS.has(baseFmt)) {
+    const isHiRes = (bitDepth !== null && bitDepth >= 24) || (sampleRateKhz !== null && sampleRateKhz >= 88.2) || baseFmt === 'dsd' || baseFmt === 'dsf';
+    const compactRate = bitDepth && sampleRateKhz ? `${bitDepth}/${sampleRateKhz}` : bitDepth ? `${bitDepth}-bit` : null;
+    return {
+      tier: isHiRes ? 'hires' : 'lossless',
+      label: isHiRes
+        ? `Hi-Res ${compactRate ? `${compactRate} ` : ''}${fmtLabel}`
+        : compactRate ? `${fmtLabel} ${compactRate}` : fmtLabel,
+      detail: rateText ? `${fmtLabel} · ${rateText}${bitrateKbps ? ` · ${bitrateKbps} kbps` : ''}` : fmtLabel,
+      isLossless: true,
+      upgradeEligible: false,
+      bitDepth,
+      sampleRateKhz,
+      bitrateKbps,
+    };
+  }
+
+  if (LOSSY_FORMATS.has(baseFmt)) {
+    const br = bitrateKbps ?? (/320/.test(rawFmt) ? 320 : /v0/.test(rawFmt) ? 256 : null);
+    const isHigh = br !== null && br >= 256;
+    return {
+      tier: isHigh ? 'high' : 'standard',
+      label: br ? `${fmtLabel} ${br}` : fmtLabel,
+      detail: br ? `${fmtLabel} · ${br} kbps (lossy)` : `${fmtLabel} (lossy)`,
+      isLossless: false,
+      upgradeEligible: true,
+      bitDepth,
+      sampleRateKhz,
+      bitrateKbps: br,
+    };
+  }
+
+  return {
+    tier: 'unknown',
+    label: fmtLabel,
+    detail: rateText ? `${fmtLabel} · ${rateText}` : fmtLabel,
+    isLossless: false,
+    upgradeEligible: false,
+    bitDepth,
+    sampleRateKhz,
+    bitrateKbps,
+  };
+}
 
 // ---------- 1. Music Post-Processing (Tags, cover.jpg, synced .lrc lyrics) ----------
 export type MusicPostProcessConfig = {
@@ -1750,6 +1836,65 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     await syncAlbumTracks(db, mb, albumId).catch(() => undefined);
     const folded = await foldStandaloneSongsIntoAlbum(db, albumId, req.params.mbid);
     return { albumId, ...folded };
+  });
+
+  /** One-click Lossless (FLAC) upgrade: admins/auto-approve switch target to lossless & search now; requesters open a lossless upgrade request. */
+  app.post<{ Params: { id: string } }>('/api/music/albums/:id/upgrade-lossless', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: UUID_RE } } } },
+  }, async (req, reply) => {
+    const canSearch = !req.user || can(req.user, 'admin') || can(req.user, 'auto_approve');
+    if (!canSearch && !can(req.user, 'request')) {
+      return reply.code(403).send({ error: 'You do not have permission to request lossless upgrades' });
+    }
+    const { rows: [work] } = await db.query<{ id: string; kind: string; title: string; target_id: string | null }>(
+      `select id, kind, title, target_id from work where id = $1 and kind in ('album', 'track') and status = 'active'`,
+      [req.params.id],
+    );
+    if (!work) return reply.code(404).send({ error: 'Album or track not found in library' });
+
+    if (canSearch) {
+      const { rows: [losslessTarget] } = await db.query<{ id: string; name: string }>(
+        `select id, name from quality_target
+          where (lower(name) ~ '(hi-?res|lossless|flac|24-?bit)' or config->>'mediaType' = 'music')
+          order by
+            case when lower(name) ~ '(hi-?res|24-?bit)' then 0
+                 when lower(name) ~ '(lossless|flac)' then 1
+                 else 2 end,
+            is_default desc
+          limit 1`,
+      );
+      await db.query(
+        `update work
+            set monitored = true,
+                target_id = coalesce($2::uuid, target_id),
+                metadata = jsonb_set(coalesce(metadata, '{}'::jsonb), '{losslessUpgradeRequestedAt}', to_jsonb(now()::text), true)
+          where id = $1`,
+        [work.id, losslessTarget?.id ?? null],
+      );
+      await enqueue(db, 'search', { workId: work.id, upgrade: true, lossless: true });
+      await logActivity(db, {
+        kind: 'music.lossless_upgrade',
+        workId: work.id,
+        message: losslessTarget ? `Queued lossless upgrade search for “${work.title}” (${losslessTarget.name})` : `Queued lossless upgrade search for “${work.title}”`,
+      });
+      publish('activity', { kind: 'music.lossless_upgrade', workId: work.id });
+      return { ok: true, mode: 'searching' as const, workId: work.id, targetName: losslessTarget?.name ?? null };
+    }
+
+    const { rows: [existing] } = await db.query<{ id: string }>(
+      `select id from request where work_id = $1 and status = 'pending' and note ilike '%lossless%' limit 1`,
+      [work.id],
+    );
+    if (existing) {
+      return { ok: true, mode: 'requested' as const, workId: work.id, requestId: existing.id, alreadyRequested: true };
+    }
+    const { rows: [created] } = await db.query<{ id: string }>(
+      `insert into request (work_id, user_id, status, note) values ($1, $2, 'pending', 'Lossless (FLAC) quality upgrade requested') returning id`,
+      [work.id, req.user?.id ?? null],
+    );
+    await logActivity(db, { kind: 'request.created', workId: work.id, message: `${req.user?.username ?? 'Someone'} requested a lossless upgrade for “${work.title}”` });
+    publish('activity', { kind: 'request.created', workId: work.id });
+    return reply.code(201).send({ ok: true, mode: 'requested' as const, workId: work.id, requestId: created!.id, alreadyRequested: false });
   });
 
   /** Music Health Audit: incomplete albums, lossy upgrade candidates, missing cover art, unmatched audio, foldable singles. */

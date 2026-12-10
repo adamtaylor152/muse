@@ -2801,3 +2801,27 @@ span.row-poster { display: block; }
 }
 .playlist-pop-item:hover { background: rgb(255 255 255 / 0.09); }
 .playlist-pop-new { color: var(--brand-violet); border-top: 1px solid var(--hairline); margin-top: 4px; padding-top: 8px; }
+
+.tag-hires {
+  background: linear-gradient(135deg, rgb(245 158 11 / 0.25), rgb(168 85 247 / 0.28));
+  border: 1px solid rgb(245 158 11 / 0.55);
+  color: #fde68a;
+  font-weight: 600;
+}
+.tag-lossless {
+  background: rgb(16 185 129 / 0.18);
+  border: 1px solid rgb(16 185 129 / 0.45);
+  color: #6ee7b7;
+  font-weight: 600;
+}
+.player-xfade-select {
+  height: 28px; padding: 0 8px; border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--hairline);
+  color: inherit; font: inherit; font-size: 11px; cursor: pointer;
+}
+.player-volume-wrap {
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.player-volume-range {
+  width: 68px; accent-color: var(--brand-violet); cursor: pointer;
+}
