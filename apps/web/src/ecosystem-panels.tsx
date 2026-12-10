@@ -263,6 +263,9 @@ type AuditedTorrent = {
   workId: string | null;
   workTitle: string | null;
   indexer: string | null;
+  hnrProtected?: boolean;
+  hnrRemainingMinutes?: number;
+  hnrRemainingRatio?: number;
   issue: 'tracker-error' | 'orphaned' | null;
   issueDetail: string | null;
 };
@@ -270,7 +273,7 @@ type AuditedTorrent = {
 type AuditRes = {
   clients: { id: string; name: string; implementation: string; ok: boolean; error?: string }[];
   torrents: AuditedTorrent[];
-  summary: { total: number; seeding: number; orphaned: number; trackerErrors: number; reclaimableBytes: number };
+  summary: { total: number; seeding: number; hnrProtected?: number; orphaned: number; trackerErrors: number; reclaimableBytes: number };
 };
 
 type CrossSeedRes = {
@@ -410,6 +413,11 @@ export function SeedingManagerPanel() {
                       {t.issue === 'tracker-error' && <StatusPill tone="bad">Tracker error</StatusPill>}
                       {t.issue === 'orphaned' && <StatusPill tone="warn">Orphaned</StatusPill>}
                       {!t.issue && <StatusPill tone="ok">{t.state}</StatusPill>}
+                      {t.hnrProtected && (
+                        <StatusPill tone="info">
+                          H&amp;R protected{t.hnrRemainingMinutes ? ` · ${seedDuration(t.hnrRemainingMinutes)} left` : t.hnrRemainingRatio ? ` · +${t.hnrRemainingRatio.toFixed(2)} ratio` : ''}
+                        </StatusPill>
+                      )}
                     </span>
                     <small className="muted row-sub">
                       {[t.clientName, bytes(t.sizeBytes), t.ratio !== null ? `Ratio ${t.ratio.toFixed(2)}` : null, t.seedingMinutes > 0 ? `Seeded ${seedDuration(t.seedingMinutes)}` : null, t.indexer].filter(Boolean).join(' · ')}
@@ -531,6 +539,374 @@ export function HouseholdVotingPanel() {
           {busy ? 'Saving…' : 'Save'}
         </button>
       </div>
+    </Panel>
+  );
+}
+
+// ---------- 5. Direct-Play Media Optimizer (Tdarr / Unmanic-lite) ----------
+type OptimizerPolicy = {
+  enabled: boolean;
+  autoOptimizeOnImport: boolean;
+  remuxLegacyContainers: boolean;
+  addCompatAudio: 'off' | 'aac' | 'ac3';
+  faststartMp4: boolean;
+  keepAudioLanguages: string[];
+  keepSubtitleLanguages: string[];
+};
+type OptimizerIssue = {
+  fileId: string;
+  workId: string;
+  title: string;
+  kind: string;
+  path: string;
+  size: number;
+  issues: { code: string; severity: 'warning' | 'info'; label: string; recommendedAction?: 'remux-mkv' | 'remux-mp4-faststart' | 'add-compat-audio' | 'strip-streams' }[];
+};
+type OptimizerAuditRes = {
+  totalScanned: number;
+  issueFiles: number;
+  summary: { legacyContainers: number; losslessAudioOnly: number; imageSubsOnly: number; unwantedLanguages: number };
+  items: OptimizerIssue[];
+};
+
+export function MediaOptimizerPanel() {
+  const { data: policy, reload: reloadPolicy } = useApi<OptimizerPolicy>('/settings/optimizer');
+  const { data: audit, reload: reloadAudit } = useApi<OptimizerAuditRes>('/optimizer/audit');
+  const [busy, setBusy] = useState(false);
+  const [runningFile, setRunningFile] = useState<string>();
+
+  const save = async (patch: Partial<OptimizerPolicy>) => {
+    setBusy(true);
+    try {
+      await api('/settings/optimizer', { method: 'PUT', json: patch });
+      toast('Direct-Play optimizer settings saved.');
+      reloadPolicy();
+      reloadAudit();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runAction = async (fileId: string, action: 'remux-mkv' | 'remux-mp4-faststart' | 'add-compat-audio' | 'strip-streams') => {
+    setRunningFile(fileId);
+    try {
+      const r = await api<{ detail: string }>('/optimizer/run', { method: 'POST', json: { fileId, action } });
+      toast(r.detail);
+      reloadAudit();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setRunningFile(undefined);
+    }
+  };
+
+  const checkIntegrity = async (fileId: string) => {
+    setRunningFile(fileId);
+    try {
+      const r = await api<{ ok: boolean; detail: string }>(`/optimizer/integrity/${fileId}`, { method: 'POST' });
+      toast(r.ok ? `Integrity OK: ${r.detail}` : `Integrity issue: ${r.detail}`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setRunningFile(undefined);
+    }
+  };
+
+  if (!policy) return null;
+  return (
+    <Panel
+      title="Direct-Play media optimizer"
+      lede="Find files that trigger Plex or Jellyfin transcodes (legacy containers, TrueHD/DTS-HD without AAC/AC3, PGS-only subtitles) and fix them with lossless ffmpeg stream copy."
+      badge={<StatusPill tone={policy.enabled ? 'ok' : 'muted'}>{policy.enabled ? 'Active' : 'Manual'}</StatusPill>}
+      actions={<button type="button" className="pill pill-glass pill-sm" onClick={reloadAudit}>Re-scan audit</button>}
+    >
+      <div className="settings-list">
+        <label className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Enable Direct-Play optimizer</span>
+            <small className="muted">Uses zero-reencode ffmpeg stream copy and atomic file swaps.</small>
+          </span>
+          <input type="checkbox" checked={policy.enabled} disabled={busy} onChange={(e) => void save({ enabled: e.target.checked })} />
+        </label>
+        <div className="setting-row">
+          <div className="setting-row-main">
+            <span className="setting-row-title">Compatibility audio track</span>
+            <small className="muted">Append a stereo AAC or 5.1 AC3 track alongside TrueHD/DTS-HD so clients direct-play without video transcoding.</small>
+          </div>
+          <select value={policy.addCompatAudio} disabled={busy} onChange={(e) => void save({ addCompatAudio: e.target.value as OptimizerPolicy['addCompatAudio'] })}>
+            <option value="aac">AAC Stereo (192k)</option>
+            <option value="ac3">AC3 5.1 (384k)</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <label className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Faststart MP4 remux</span>
+            <small className="muted">Flag MP4 files that can be remuxed with +faststart for instant playback start.</small>
+          </span>
+          <input type="checkbox" checked={policy.faststartMp4} disabled={busy} onChange={(e) => void save({ faststartMp4: e.target.checked })} />
+        </label>
+      </div>
+
+      {audit && (
+        <div className="panel-sub">
+          <dl className="kpi-grid">
+            <div className="kpi-card"><dt>Files audited</dt><dd>{audit.totalScanned}</dd></div>
+            <div className="kpi-card"><dt>Legacy containers</dt><dd className={audit.summary.legacyContainers > 0 ? 's-wanted' : 's-available'}>{audit.summary.legacyContainers}</dd></div>
+            <div className="kpi-card"><dt>Lossless-only audio</dt><dd className={audit.summary.losslessAudioOnly > 0 ? 's-wanted' : 's-available'}>{audit.summary.losslessAudioOnly}</dd></div>
+            <div className="kpi-card"><dt>Image subs only</dt><dd>{audit.summary.imageSubsOnly}</dd></div>
+          </dl>
+          {audit.items.length === 0 ? (
+            <p className="muted">Every scanned video file is Direct-Play friendly.</p>
+          ) : (
+            <ul className="rows">
+              {audit.items.slice(0, 20).map((item) => {
+                const actionIssue = item.issues.find((x) => x.recommendedAction);
+                return (
+                  <li key={item.fileId} className="row">
+                    <div className="row-main">
+                      <span className="row-title">{item.title} <small className="muted">({bytes(item.size)})</small></span>
+                      <small className="muted row-sub">{item.issues.map((i) => i.label).join(' · ')}</small>
+                    </div>
+                    <div className="row-actions">
+                      {actionIssue?.recommendedAction && (
+                        <button
+                          type="button"
+                          className="pill pill-white pill-sm"
+                          disabled={runningFile === item.fileId}
+                          onClick={() => void runAction(item.fileId, actionIssue.recommendedAction!)}
+                        >
+                          {runningFile === item.fileId ? 'Optimizing…' : actionIssue.recommendedAction === 'remux-mkv' ? 'Remux MKV' : actionIssue.recommendedAction === 'add-compat-audio' ? 'Add compat audio' : 'Optimize'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="pill pill-glass pill-sm"
+                        disabled={runningFile === item.fileId}
+                        onClick={() => void checkIntegrity(item.fileId)}
+                      >
+                        Verify file
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+// ---------- 6. Indexer Health, Daily API Budgets & Cooldowns ----------
+type IndexerHealthItem = {
+  indexerId: string;
+  name: string;
+  implementation: string;
+  enabled: boolean;
+  requestsToday: number;
+  dailyApiLimit: number;
+  grabsToday: number;
+  dailyGrabLimit: number;
+  consecutiveFailures: number;
+  avgLatencyMs: number;
+  lastError: string | null;
+  cooldownUntil: string | null;
+  status: 'healthy' | 'cooldown' | 'budget-exceeded' | 'disabled';
+};
+
+export function IndexerHealthPanel() {
+  const { data, reload } = useApi<{ indexers: IndexerHealthItem[] }>('/indexers/health');
+  const [busyId, setBusyId] = useState<string>();
+  if (!data?.indexers.length) return null;
+
+  const reset = async (id: string, name: string) => {
+    setBusyId(id);
+    try {
+      await api(`/indexers/${id}/reset-health`, { method: 'POST' });
+      toast(`Cleared cooldown for ${name}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyId(undefined);
+    }
+  };
+
+  return (
+    <Panel
+      title="Indexer health & daily budgets"
+      lede="Live request latency, daily API/grab caps, and automatic cooldown backoff when indexers rate-limit or fail."
+      actions={<button type="button" className="pill pill-glass pill-sm" onClick={reload}>Refresh</button>}
+    >
+      <ul className="rows">
+        {data.indexers.map((ix) => (
+          <li key={ix.indexerId} className="row">
+            <div className="row-main">
+              <span className="row-title">
+                {ix.name}{' '}
+                <StatusPill tone={ix.status === 'healthy' ? 'ok' : ix.status === 'disabled' ? 'muted' : ix.status === 'budget-exceeded' ? 'warn' : 'bad'}>
+                  {ix.status === 'healthy' ? 'Healthy' : ix.status === 'cooldown' ? 'Cooling down' : ix.status === 'budget-exceeded' ? 'Budget reached' : 'Disabled'}
+                </StatusPill>
+              </span>
+              <small className="muted row-sub">
+                API today: {ix.requestsToday}{ix.dailyApiLimit > 0 ? `/${ix.dailyApiLimit}` : ''} · Grabs today: {ix.grabsToday}{ix.dailyGrabLimit > 0 ? `/${ix.dailyGrabLimit}` : ''}
+                {ix.avgLatencyMs > 0 ? ` · ${ix.avgLatencyMs}ms avg` : ''}
+                {ix.lastError ? ` · Last error: ${ix.lastError}` : ''}
+              </small>
+            </div>
+            {(ix.status === 'cooldown' || ix.consecutiveFailures > 0) && (
+              <button type="button" className="pill pill-glass pill-sm" disabled={busyId === ix.indexerId} onClick={() => void reset(ix.indexerId, ix.name)}>
+                Reset cooldown
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+// ---------- 7. Custom Automation Hooks (Webhooks & Scripts) ----------
+type HookItem = {
+  id: string;
+  name: string;
+  kind: 'webhook' | 'script';
+  events: string[];
+  enabled: boolean;
+  config: { url?: string; scriptPath?: string; bodyTemplate?: string };
+  timeoutMs: number;
+  lastStatus: string | null;
+  lastRunAt: string | null;
+};
+
+export function AutomationHooksPanel() {
+  const { data, reload } = useApi<{ events: string[]; hooks: HookItem[] }>('/hooks');
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState('');
+  const [kind, setKind] = useState<'webhook' | 'script'>('webhook');
+  const [url, setUrl] = useState('');
+  const [scriptPath, setScriptPath] = useState('');
+  const [events, setEvents] = useState<string[]>(['import', 'upgrade']);
+  const [busy, setBusy] = useState(false);
+
+  const toggleEvent = (ev: string) => setEvents((prev) => (prev.includes(ev) ? prev.filter((x) => x !== ev) : [...prev, ev]));
+
+  const createHook = async () => {
+    if (!name.trim() || !events.length) return;
+    setBusy(true);
+    try {
+      await api('/hooks', {
+        method: 'POST',
+        json: {
+          name: name.trim(),
+          kind,
+          events,
+          enabled: true,
+          config: kind === 'webhook' ? { url: url.trim() } : { scriptPath: scriptPath.trim() },
+        },
+      });
+      toast(`Added automation hook “${name.trim()}”.`);
+      setName('');
+      setUrl('');
+      setScriptPath('');
+      setAdding(false);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const testHook = async (h: HookItem) => {
+    setBusy(true);
+    try {
+      const r = await api<{ status: string; statusCode?: number; durationMs: number; output: string }>(`/hooks/${h.id}/test`, { method: 'POST', json: {} });
+      toast(r.status === 'ok' ? `Test succeeded (${r.durationMs}ms${r.statusCode ? `, HTTP ${r.statusCode}` : ''}).` : `Test ${r.status}: ${r.output || 'failed'}`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteHook = async (h: HookItem) => {
+    if (!confirm(`Delete automation hook “${h.name}”?`)) return;
+    try {
+      await api(`/hooks/${h.id}`, { method: 'DELETE' });
+      toast(`Deleted “${h.name}”.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  return (
+    <Panel
+      title="Automation hooks & scripts"
+      lede="Run custom webhooks (templated JSON) or local scripts (no shell injection, MUSE_* env vars) on grab, import, upgrade, rename, or request events."
+      actions={
+        <button type="button" className="pill pill-white pill-sm" onClick={() => setAdding((v) => !v)}>
+          {adding ? 'Cancel' : 'Add hook'}
+        </button>
+      }
+    >
+      {adding && (
+        <div className="callout" style={{ display: 'grid', gap: '0.65rem', marginBottom: '0.75rem' }}>
+          <div className="inline-form">
+            <input placeholder="Hook name (e.g. Notify NAS script)" value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 2 }} />
+            <select value={kind} onChange={(e) => setKind(e.target.value as 'webhook' | 'script')}>
+              <option value="webhook">HTTP webhook</option>
+              <option value="script">Local script</option>
+            </select>
+          </div>
+          {kind === 'webhook' ? (
+            <input type="url" placeholder="https://hooks.example.com/muse" value={url} onChange={(e) => setUrl(e.target.value)} />
+          ) : (
+            <input placeholder="/scripts/on-import.sh (must be executable)" value={scriptPath} onChange={(e) => setScriptPath(e.target.value)} />
+          )}
+          <div className="chips" role="group" aria-label="Trigger events">
+            {(data?.events ?? ['grab', 'import', 'upgrade', 'rename', 'delete', 'request', 'health']).map((ev) => (
+              <button key={ev} type="button" aria-pressed={events.includes(ev)} onClick={() => toggleEvent(ev)}>{ev}</button>
+            ))}
+          </div>
+          <div>
+            <button type="button" className="pill pill-white pill-sm" disabled={busy || !name.trim() || !events.length} onClick={() => void createHook()}>
+              {busy ? 'Saving…' : 'Save hook'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!data?.hooks.length ? (
+        <p className="muted">No custom automation hooks configured yet.</p>
+      ) : (
+        <ul className="rows">
+          {data.hooks.map((h) => (
+            <li key={h.id} className="row">
+              <div className="row-main">
+                <span className="row-title">
+                  {h.name}{' '}
+                  <StatusPill tone="muted">{h.kind}</StatusPill>{' '}
+                  {h.lastStatus && <StatusPill tone={h.lastStatus === 'ok' ? 'ok' : 'bad'}>{h.lastStatus}</StatusPill>}
+                </span>
+                <small className="muted row-sub">
+                  Events: {h.events.join(', ')} · {h.kind === 'webhook' ? h.config.url : h.config.scriptPath}
+                </small>
+              </div>
+              <div className="row-actions">
+                <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void testHook(h)}>Test</button>
+                <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy} onClick={() => void deleteHook(h)}>Delete</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </Panel>
   );
 }

@@ -125,7 +125,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     retention: async () => retentionJob(db, f),
     'media-digest': async () => { await sendWeeklyDigest(db); },
     'plex-share-expiry': async () => { await enforceShareExpiries(db, f); },
-    'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined }); },
+    'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined, agg }); },
     'sync-smart-collections': async () => { await syncSmartCollections(db, f); },
     'sync-franchises': async () => { await syncMonitoredFranchises(db, tmdb); },
     'sync-overlays': async () => {

@@ -408,13 +408,43 @@ Authenticates via `X-Api-Key` header or `?apikey=` query parameter (admin key). 
 | POST | `/api/overlays/apply` | Admin. `{ workIds? }`: back up original Plex posters and upload composited badge overlays via `ffmpeg`. |
 | POST | `/api/overlays/restore` | Admin. `{ workIds? }`: restore clean original posters back to Plex and clear backups. |
 
-### Seeding, ratio & cross-seed manager (`seeding.ts`)
+### Seeding, ratio, H&R protection & cross-seed manager (`seeding.ts`, `indexer-health.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/seeding/audit` | Admin. Audit all enabled torrent clients for orphaned torrents (not linked to any grab or library file) and unregistered/failing trackers with reclaimable byte totals. |
-| POST | `/api/seeding/enforce` | Admin. Remove completed/imported torrents that have reached their indexer's `seedRatioLimit` or `seedTimeMinutes` goal (preserving hardlinked library files). |
+| GET | `/api/seeding/audit` | Admin. Audit all enabled torrent clients for orphaned torrents, unregistered/failing trackers, and Hit-and-Run (H&R) protected seeds (`hnrProtected`, `hnrRemainingMinutes`, `hnrRemainingRatio`). |
+| POST | `/api/seeding/enforce` | Admin. Remove completed/imported torrents that have reached their indexer's `seedRatioLimit` or `seedTimeMinutes` goal while respecting H&R minimums (`minSeedRatio`, `minSeedTimeMinutes`) and preserving hardlinked library files. |
 | DELETE | `/api/seeding/torrents/:clientId/:hash` | Admin. `?deleteData=true\|false`: remove a specific torrent from a client. |
 | POST | `/api/seeding/cross-seed/search` | Admin. `{ workId }`: search other enabled Torznab indexers for exact/near file-size or release-name cross-seed matches. |
 | POST | `/api/seeding/cross-seed/add` | Admin. `{ downloadUrl, title, clientId?, savePath? }`: add a matching cross-seed torrent paused for data verification. |
+| GET | `/api/indexers/health` | Admin. Per-indexer daily API/grab budget usage, rolling latency, consecutive failures, and exponential cooldown status. |
+| POST | `/api/indexers/:id/reset-health` | Admin. Clear an indexer's failure counter and cooldown timer immediately. |
+
+### Direct-Play media optimizer (`media-optimizer.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/settings/optimizer` | Admin. Read or update Direct-Play optimizer policy (`enabled`, `autoOptimizeOnImport`, `remuxLegacyContainers`, `addCompatAudio`, `faststartMp4`, `keepAudioLanguages`, `keepSubtitleLanguages`). |
+| GET | `/api/optimizer/audit` | Admin. Scan library video files for Direct-Play transcode traps (legacy containers, lossless-only audio without AAC/AC3, PGS-only subs, non-preferred subtitle languages, MP4 faststart). |
+| GET | `/api/optimizer/jobs` | Admin. Recent media optimization and file integrity check history. |
+| POST | `/api/optimizer/run` | Admin. `{ fileId, action }`: execute a lossless stream-copy optimization (`remux-mkv`, `remux-mp4-faststart`, `add-compat-audio`, `strip-streams`) using atomic temp-file replacement. |
+| POST | `/api/optimizer/integrity/:fileId` | Admin. Run a fast `ffmpeg` container/stream decode integrity check on a library file. |
+
+### Subtitle Studio (`subtitles.ts`)
+Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podnapisi`, `AnimeTosho`) through the MUSE Aggregator API first (zero local keys required), with direct OpenSubtitles fallback.
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/settings/subtitles` | Admin. Read or update subtitle policy (`enabled`, `languages`, `fix4kBurnIn`, `hearingImpaired`, `autoClean`) plus live provider source (`aggregator` \| `direct`). |
+| POST | `/api/works/:id/subtitles/download` | Admin. `{ candidateId? \| fileId?, targetFileId, language?, format? }`: download a subtitle from the Aggregator cache or OpenSubtitles next to a video file. |
+| POST | `/api/works/:id/subtitles/shift` | Admin. `{ path, offsetMs }`: shift all cue timestamps in a sidecar `.srt`/`.vtt` by `offsetMs` atomically. |
+| POST | `/api/works/:id/subtitles/clean` | Admin. `{ path }`: strip hearing-impaired `[sound]`/`(cue)` tags, speaker prefixes, and watermark/ad lines from a sidecar `.srt`. |
+| POST | `/api/works/:id/subtitles/extract` | Admin. `{ targetFileId, language?, streamIndex? }`: extract an embedded text subtitle track into a sidecar `.srt` via `ffmpeg`. |
+| POST | `/api/works/:id/subtitles/sync-audio` | Admin. `{ targetFileId, path }`: auto-align a sidecar subtitle to the video's audio track using `ffsubsync` or `alass` when installed. |
+
+### Custom automation hooks (`hooks.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, POST | `/api/hooks` | Admin. List or create custom webhook (templated JSON) or executable script (`execFile`, `shell: false`) hooks triggered by `grab`, `import`, `upgrade`, `rename`, `delete`, `request`, or `health` events. |
+| PUT, DELETE | `/api/hooks/:id` | Admin. Update or delete an automation hook. |
+| POST | `/api/hooks/:id/test` | Admin. `{ event? }`: execute a hook immediately with a sample event payload and record the result. |
+| GET | `/api/hooks/:id/runs` | Admin. Recent execution logs (`status`, `statusCode`, `durationMs`, `output`) for a hook. |
 
 Everything outside `/api` serves the web app (`web.ts`).

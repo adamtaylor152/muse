@@ -5,10 +5,13 @@ import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type IndexerFlag, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
+import { dispatchAutomationHooks } from './hooks.ts';
+import { canQueryIndexer, recordIndexerCall, recordIndexerGrab } from './indexer-health.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
+import { unpackDownloadArchives } from './unpack.ts';
 
 type Fetch = typeof fetch;
 export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
@@ -156,7 +159,10 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
   const alias = (p: string) => w.aliases.find((a) => a.provider === p)?.value;
   const out: IndexerRelease[] = [];
   await Promise.all(rows.map(async (row) => {
+    const budget = await canQueryIndexer(db, row.id, indexerOptions(row), 'api');
+    if (!budget.allowed) return;
     const idx = indexerFor(row, f);
+    const t0 = Date.now();
     try {
       const q = text ? { type: 'search' as const, q: text }
         : w.kind === 'album'
@@ -167,11 +173,14 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
         ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined }
         : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, imdbId: alias('imdb'), season: want.season, episode: want.episodes?.[0] };
       out.push(...(await idx.search(q)));
-      await db.query(`update indexer set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, latency_ms = $2 where id = $1`, [row.id, idx.lastLatencyMs ?? null]);
+      const lat = idx.lastLatencyMs ?? Math.max(1, Date.now() - t0);
+      await db.query(`update indexer set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, latency_ms = $2 where id = $1`, [row.id, lat]);
+      await recordIndexerCall(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
       await resolve(db, `indexer:${row.id}`);
     } catch (err) {
       // Back off a failing indexer: 1h, 2h, 4h ... up to a day.
       const msg = (err as Error).message;
+      await recordIndexerCall(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: msg }).catch(() => undefined);
       const { rows: [r] } = await db.query<{ failures: number }>(
         `update indexer set failures = failures + 1, last_error = $2, disabled_until = now() + make_interval(hours => least(power(2, failures)::int, 24)) where id = $1 returning failures`,
         [row.id, msg],
@@ -606,7 +615,9 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     [workId, version, unitIds],
   );
   await logActivity(db, { kind: 'grabbed', workId, message: `Sent ${d.release.title} to ${row.name}`, data: { grabId: g!.id, verdict: d.verdict, indexer: d.release.indexer } });
+  if (d.release.indexer) await recordIndexerGrab(db, d.release.indexer).catch(() => undefined);
   await notifyHook.send?.(db, { type: 'grabbed', workId, quality: d.release.title });
+  void dispatchAutomationHooks(db, { event: 'grab', workId, quality: d.release.title, message: `Sent ${d.release.title} to ${row.name}` }, { fetch: f }).catch(() => undefined);
   return g!.id;
 }
 
@@ -1113,7 +1124,17 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   const w = await workInfo(db, g.work_id);
   if (!w || !path) return;
   if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
-  const files = await mediaFiles(path, isMusicKind(w.kind) ? AUDIO : VIDEO);
+  const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
+  let files = await mediaFiles(path, wantExt);
+  let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
+  if (!files.length) {
+    const dlCfg = await getConfig(db, 'downloads');
+    if (dlCfg.autoUnpack) {
+      unpacked = await unpackDownloadArchives(path).catch(() => null);
+      if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+    }
+  }
+  try {
   if (!files.length) {
     const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
     await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, `No ${kindWord} files in the download`]);
@@ -1178,8 +1199,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     await postProcessMusicImport(db, w.id, imported).catch(() => undefined);
   }
   await db.query(`update grab set status = 'imported', updated_at = now() where id = $1`, [grabId]);
-  await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}`, data: { files: imported } });
+  await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}${unpacked ? ` (unpacked ${unpacked.archives} archive${unpacked.archives === 1 ? '' : 's'})` : ''}`, data: { files: imported } });
   await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
+  void dispatchAutomationHooks(db, { event: 'import', workId: w.id, title: w.title, year: w.year, kind: w.kind, quality: qualityLabel(releaseFacts), path: imported[0] }).catch(() => undefined);
   await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
   if (w.kind === 'movie' || w.kind === 'series') {
     const subPolicy = await getSetting<{ enabled?: boolean }>(db, 'subtitles.policy');
@@ -1199,6 +1221,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       [w.id],
     );
     for (const r of reqs) await notifyHook.send?.(db, { type: 'request.available', workId: w.id, userId: r.user_id ?? undefined, quality: qualityLabel(releaseFacts) });
+  }
+  } finally {
+    await unpacked?.cleanup();
   }
 }
 
@@ -1239,6 +1264,7 @@ async function replaceOlder(db: pg.Pool, w: WorkInfo, newFileId: string, newPath
     const bin = await recycle(db, old.path, root?.path ?? null);
     await db.query(`delete from file where id = $1`, [old.id]);
     await logActivity(db, { kind: 'upgraded', workId: w.id, message: `Replaced ${basename(old.path)} with a better file`, undo: { action: 'restore-file', from: bin, to: old.path } });
+    void dispatchAutomationHooks(db, { event: 'upgrade', workId: w.id, title: w.title, year: w.year, kind: w.kind, path: newPath, message: `Upgraded ${basename(old.path)}` }).catch(() => undefined);
   }
 }
 
@@ -1265,7 +1291,10 @@ export async function applyRename(db: pg.Pool, workId: string) {
     await db.query(`update file set path = $2 where id = $1`, [p.fileId, p.to]);
     if (deleteEmptyFolders && root?.path) await removeEmptyFolders(dirname(p.from), root.path);
   }
-  if (plan.length) await logActivity(db, { kind: 'renamed', workId, message: `Renamed ${plan.length} file${plan.length === 1 ? '' : 's'}`, undo: { action: 'rename-back', moves: plan.map((p) => ({ from: p.to, to: p.from })) } });
+  if (plan.length) {
+    await logActivity(db, { kind: 'renamed', workId, message: `Renamed ${plan.length} file${plan.length === 1 ? '' : 's'}`, undo: { action: 'rename-back', moves: plan.map((p) => ({ from: p.to, to: p.from })) } });
+    void dispatchAutomationHooks(db, { event: 'rename', workId, path: plan[0]!.to, message: `Renamed ${plan.length} file${plan.length === 1 ? '' : 's'}` }).catch(() => undefined);
+  }
   return plan.length;
 }
 
