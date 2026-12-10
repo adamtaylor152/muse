@@ -6,5 +6,18 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   base: './',
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)/ },
+            { name: 'vendor-router', test: /node_modules[\\/]@tanstack/ },
+            { name: 'settings-bundle', test: /src[\\/](settings|system-panel|quality|naming-studio|import|plex-panel)\.tsx$/ },
+          ],
+        },
+      },
+    },
+  },
   server: { port: 5173, proxy: { '/api': process.env.MUSE_API ?? 'http://127.0.0.1:4000' } },
 });

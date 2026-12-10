@@ -115,4 +115,18 @@ export class QBittorrentClient implements DownloadClient {
     const body = new URLSearchParams({ hashes: id, deleteFiles: String(deleteData) });
     await this.call('torrents/delete', { method: 'POST', body });
   }
+
+  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
+    if (limitKbps > 0) {
+      await this.call('transfer/setDownloadLimit', {
+        method: 'POST',
+        body: new URLSearchParams({ limit: String(limited ? limitKbps * 1024 : 0) }),
+      });
+      return;
+    }
+    const mode = Number((await (await this.call('transfer/speedLimitsMode')).text()).trim());
+    if ((mode === 1) !== limited) {
+      await this.call('transfer/toggleSpeedLimitsMode', { method: 'POST' });
+    }
+  }
 }
