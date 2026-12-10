@@ -17,7 +17,7 @@ let source: EventSource | undefined;
 function connect() {
   if (source) return;
   source = new EventSource('api/events');
-  for (const type of ['activity', 'attention', 'queue', 'library-import']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
+  for (const type of ['activity', 'attention', 'queue', 'library-import', 'log']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
 }
 /** Tell this page something changed, as if the server had sent the event (e.g. 'watched' after marking something). */
 export const announce = (type: string) => listeners.forEach((l) => l(type, null));

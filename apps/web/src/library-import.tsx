@@ -1,10 +1,12 @@
-// First-class from-scratch Library Import workspace (v2):
-// - Server folder browser, persistent resumable scan sessions (?session=<id>), and ignored-folder manager.
-// - Live SSE progress for multi-thousand-item scans with multi-signal auto-matching.
+// First-class from-scratch Library Import workspace (v3):
+// - Server folder browser, multi-folder /media auto-detect, persistent resumable scan sessions (?session=<id>), and ignored-folder manager.
+// - Live SSE progress for multi-thousand-item scans with multi-signal auto-matching (embedded IDs, .nfo, tags, runtime tie-break, TVDB, discography).
+// - True server-side pagination + delta edit saves + server-side session apply so 25,000+ item libraries stay instant.
 // - Rich inline "Needs confirmation" full-cover-art chooser with keyboard shortcuts (1–6, /, S, Esc).
-// - Duplicate & multi-version detection, TV monitoring presets, per-title overrides, and Naming Studio rename preview.
+// - Wrong media-type guard, duplicate & multi-version detection, TV episode preview & auto anime ordering,
+//   Blu-ray/DVD disc rip badges, bulk tags, optional background MediaInfo probe, Naming Studio preview, and live post-import enrichment progress.
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ago, api, bytes, useApi, useLive } from './api.ts';
 import { hue, tmdbImg } from './data.ts';
 import { reloadLibrary, toast } from './library.ts';
@@ -15,6 +17,7 @@ type MatchConfidence = 'exact' | 'high' | 'review' | 'unmatched' | 'manual';
 type FilterTab = 'all' | 'ready' | 'review' | 'unmatched' | 'duplicates' | 'existing';
 type MonitorPreset = 'all' | 'future' | 'missing' | 'first-season' | 'latest-season' | 'none';
 type DuplicateMode = 'replace' | 'version' | 'skip';
+type EpisodeOrdering = 'aired' | 'dvd' | 'absolute';
 
 type Alias = { provider: string; namespace: string; value: string };
 
@@ -33,6 +36,29 @@ type MatchCandidate = {
   aliases: Alias[];
 };
 
+type EpisodeAnalysis = {
+  parsedCount: number;
+  unparsedCount: number;
+  numberingStyle: 'aired' | 'absolute' | 'daily' | 'mixed' | 'unknown';
+  suggestedOrdering?: EpisodeOrdering;
+  parsedSamples: { file: string; label: string }[];
+  unparsedSamples: string[];
+};
+
+type KindHint = {
+  suggestedKind: ImportKind;
+  reason: string;
+};
+
+type PerItemOverride = {
+  targetId?: string | null;
+  monitored?: boolean;
+  monitorPreset?: MonitorPreset;
+  ordering?: EpisodeOrdering;
+  duplicateMode?: DuplicateMode;
+  tags?: string[];
+};
+
 type ScanItem = {
   id: string;
   path: string;
@@ -41,12 +67,16 @@ type ScanItem = {
   kind: ImportKind;
   isLooseFile: boolean;
   loosePaths?: string[];
+  flatAlbumDirs?: string[];
+  discRip?: 'bluray' | 'dvd' | null;
+  isCompilation?: boolean;
   fileCount: number;
   seasonCount: number;
   albumCount: number;
   totalBytes: number;
   quality: string | null;
   sampleFiles: string[];
+  episodeAnalysis?: EpisodeAnalysis;
   parsedTitle: string;
   parsedYear: number | null;
   parsedCountry: string | null;
@@ -64,6 +94,8 @@ type ScanItem = {
   duplicateOfExistingWorkId?: string | null;
   duplicateOfExistingTitle?: string | null;
   recommendedBest?: boolean;
+  selected?: boolean;
+  perItem?: PerItemOverride | null;
 };
 
 type ScanCounts = {
@@ -76,17 +108,22 @@ type ScanCounts = {
   duplicates?: number;
 };
 
-type PerItemOverride = {
-  targetId?: string | null;
-  monitored?: boolean;
-  monitorPreset?: MonitorPreset;
-  duplicateMode?: DuplicateMode;
-};
-
-type SessionEdits = {
-  overrides: Record<string, MatchCandidate>;
-  selected: Record<string, boolean>;
-  perItem: Record<string, PerItemOverride>;
+type SessionStats = {
+  total: number;
+  ready: number;
+  review: number;
+  unmatched: number;
+  duplicates: number;
+  existing: number;
+  loose: number;
+  totalSize: number;
+  totalFiles: number;
+  matchPct: number;
+  selectedCount: number;
+  selectedFiles: number;
+  selectedBytes: number;
+  selectedLoose: number;
+  confirmCount: number;
 };
 
 type ImportResult = {
@@ -96,6 +133,8 @@ type ImportResult = {
   moved: number;
   failed: string[];
   rootFolderId: string | null;
+  workIds?: string[];
+  probeQueued?: number;
 };
 
 type SessionSummary = {
@@ -108,13 +147,15 @@ type SessionSummary = {
   total: number;
   current: string;
   counts: ScanCounts;
+  kindHint?: KindHint;
   elapsedMs: number;
   etaMs: number;
-  edits?: SessionEdits;
   importResult?: ImportResult;
 };
 
-type SessionDetail = SessionSummary & {
+type SessionPage = SessionSummary & {
+  stats: SessionStats;
+  confirmQueueIds: string[];
   filteredTotal: number;
   items: ScanItem[];
 };
@@ -126,6 +167,74 @@ type RecentSession = {
   phase: string;
   updatedAt: string;
   counts: ScanCounts;
+};
+
+type DetectedSubfolder = {
+  path: string;
+  name: string;
+  kind: ImportKind;
+  estimatedItems: number;
+  reason: string;
+};
+
+type BatchQueueItem = {
+  path: string;
+  name: string;
+  kind: ImportKind;
+  status: 'pending' | 'active' | 'done';
+  sessionId?: string;
+};
+
+type InspectResult = {
+  id: string;
+  path: string;
+  name: string;
+  files: { relPath: string; size: number }[];
+  mediaInfo: {
+    resolution?: string;
+    videoCodec?: string;
+    hdr?: string[];
+    audioCodecs?: string[];
+    audioChannels?: string;
+    atmos?: boolean;
+    durationSec?: number;
+    subtitleLanguages?: string[];
+    musicFormat?: string;
+  } | null;
+  containerTags: {
+    title?: string;
+    year?: number;
+    artist?: string;
+    albumArtist?: string;
+    album?: string;
+    aliases: Alias[];
+  } | null;
+  nfo: { title: string | null; year: number | null; aliases: Alias[] };
+};
+
+type UnmappedEpisodesResult = {
+  unmappedCount: number;
+  groups: {
+    workId: string;
+    title: string;
+    year: number | null;
+    files: { id: string; path: string; name: string; size: number }[];
+    units: { id: string; season: number; episode: number; title: string }[];
+  }[];
+};
+
+type EnrichmentStatus = {
+  total: number;
+  done: number;
+  running: number;
+  queued: number;
+  failed: number;
+  pct: number;
+  breakdown: {
+    metadata: { done: number; total: number };
+    episodes: { done: number; total: number };
+    probe: { done: number; total: number };
+  };
 };
 
 type OrganizePreview = {
@@ -147,8 +256,13 @@ type RootFolder = { id: string; path: string; kind: ImportKind; works: number };
 
 const PAGE_SIZE = 60;
 
+const EMPTY_STATS: SessionStats = {
+  total: 0, ready: 0, review: 0, unmatched: 0, duplicates: 0, existing: 0, loose: 0,
+  totalSize: 0, totalFiles: 0, matchPct: 100, selectedCount: 0, selectedFiles: 0, selectedBytes: 0, selectedLoose: 0, confirmCount: 0,
+};
+
 const KIND_META: { id: ImportKind; label: string; noun: string; plural: string; hint: string; libraryTo: string; accent: string }[] = [
-  { id: 'movie', label: 'Movies', noun: 'movie', plural: 'movies', hint: 'Subfolders, nested collections, or loose movie files', libraryTo: '/movies', accent: 'cyan' },
+  { id: 'movie', label: 'Movies', noun: 'movie', plural: 'movies', hint: 'Subfolders, nested collections, disc rips, or loose files', libraryTo: '/movies', accent: 'cyan' },
   { id: 'series', label: 'TV shows', noun: 'show', plural: 'shows', hint: 'Show folders, season folders, anime, or loose episodes', libraryTo: '/tv', accent: 'indigo' },
   { id: 'music', label: 'Music', noun: 'artist', plural: 'artists', hint: 'Artist folders with audio tags & discography matching', libraryTo: '/music', accent: 'violet' },
 ];
@@ -171,13 +285,8 @@ const formatDuration = (ms: number) => {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
-function qualityRank(it: Pick<ScanItem, 'quality' | 'totalBytes'>): number {
-  const q = it.quality ?? '';
-  const res = q.includes('4K') ? 500 : q.includes('1080p') ? 400 : q.includes('720p') ? 300 : q.includes('576p') ? 200 : q.includes('480p') ? 100 : 0;
-  const src = q.includes('Remux') ? 40 : q.includes('BluRay') ? 30 : q.includes('WEB-DL') ? 20 : 0;
-  const hdr = q.includes('DV') ? 12 : q.includes('HDR') ? 8 : 0;
-  return res + src + hdr + Math.min(50, it.totalBytes / 1e9);
-}
+const normalizeTag = (raw: string) =>
+  raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
 
 function readUrlParams(): { path: string; kind: ImportKind; autostart: boolean; session: string } {
   const hash = location.hash;
@@ -221,7 +330,17 @@ function CoverArt({ title, year, posterPath, kind }: { title: string; year: numb
   );
 }
 
-function FolderBrowser({ initialPath, onPick, onClose }: { initialPath: string; onPick: (p: string) => void; onClose: () => void }) {
+function FolderBrowser({
+  initialPath,
+  onPick,
+  onDetect,
+  onClose,
+}: {
+  initialPath: string;
+  onPick: (p: string) => void;
+  onDetect: (p: string) => void;
+  onClose: () => void;
+}) {
   const [cur, setCur] = useState(initialPath || '');
   const [data, setData] = useState<BrowseResult>();
   const [err, setErr] = useState<string>();
@@ -254,6 +373,11 @@ function FolderBrowser({ initialPath, onPick, onClose }: { initialPath: string; 
           <code className="libimp-code">{data?.path ?? (cur || '/')}</code>
         </div>
         <div className="libimp-browser-actions">
+          {data?.path && (
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => { onPick(data.path); onDetect(data.path); onClose(); }}>
+              Detect subfolders
+            </button>
+          )}
           {data?.path && <button type="button" className="pill pill-brand pill-sm" onClick={() => { onPick(data.path); onClose(); }}>Use this folder</button>}
           <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
         </div>
@@ -295,6 +419,7 @@ function FolderBrowser({ initialPath, onPick, onClose }: { initialPath: string; 
  * 1–6 picks a cover immediately, / focuses search, S or → skips to next, Esc blurs/closes.
  */
 function ConfirmMatchPopup({
+  sessionId,
   item,
   noun,
   queuePosition,
@@ -303,6 +428,7 @@ function ConfirmMatchPopup({
   onSkipNext,
   onClose,
 }: {
+  sessionId: string;
   item: ScanItem;
   noun: string;
   queuePosition?: number;
@@ -314,6 +440,9 @@ function ConfirmMatchPopup({
   const [query, setQuery] = useState('');
   const [searchHits, setSearchHits] = useState<MatchCandidate[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [inspectOpen, setInspectOpen] = useState(false);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectData, setInspectData] = useState<InspectResult | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -331,8 +460,25 @@ function ConfirmMatchPopup({
   useEffect(() => {
     setQuery(!suggested.length && item.parsedTitle ? (item.parsedYear ? `${item.parsedTitle} ${item.parsedYear}` : item.parsedTitle) : '');
     setSearchHits(null);
+    setInspectOpen(false);
+    setInspectData(null);
     if (!suggested.length) inputRef.current?.focus();
   }, [item.id, item.parsedTitle, item.parsedYear, suggested.length]);
+
+  const toggleInspect = async () => {
+    if (inspectOpen) { setInspectOpen(false); return; }
+    setInspectOpen(true);
+    if (inspectData) return;
+    setInspectLoading(true);
+    try {
+      const data = await api<InspectResult>(`/library-import/${sessionId}/inspect/${encodeURIComponent(item.id)}`);
+      setInspectData(data);
+    } catch {
+      setInspectData(null);
+    } finally {
+      setInspectLoading(false);
+    }
+  };
 
   const isSearchingMode = query.trim().length > 0;
   const cards = isSearchingMode ? (searchHits ?? []) : suggested;
@@ -424,12 +570,65 @@ function ConfirmMatchPopup({
           </p>
         </div>
         <div className="libimp-popup-head-actions">
+          <button type="button" className="pill pill-glass pill-sm" aria-expanded={inspectOpen} onClick={() => void toggleInspect()}>
+            {inspectOpen ? 'Hide files' : 'Inspect files'}
+          </button>
           {onSkipNext && (
             <button type="button" className="pill pill-glass pill-sm" onClick={onSkipNext}>Skip to next →</button>
           )}
           <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
         </div>
       </div>
+
+      {inspectOpen && (
+        <div className="libimp-inspect-box" role="region" aria-label="Folder and file inspection">
+          {inspectLoading ? (
+            <p className="muted">Inspecting files &amp; container metadata…</p>
+          ) : !inspectData ? (
+            <p className="muted">Couldn’t inspect files for this folder.</p>
+          ) : (
+            <>
+              <div className="libimp-inspect-pills">
+                {inspectData.mediaInfo?.resolution && <span className="q-chip">{inspectData.mediaInfo.resolution}</span>}
+                {inspectData.mediaInfo?.videoCodec && <span className="libimp-sig">{inspectData.mediaInfo.videoCodec.toUpperCase()}</span>}
+                {inspectData.mediaInfo?.hdr?.length ? <span className="libimp-sig">{inspectData.mediaInfo.hdr.join(' / ').toUpperCase()}</span> : null}
+                {inspectData.mediaInfo?.audioCodecs?.length ? (
+                  <span className="libimp-sig">
+                    {inspectData.mediaInfo.audioCodecs[0]!.toUpperCase()}
+                    {inspectData.mediaInfo.audioChannels ? ` ${inspectData.mediaInfo.audioChannels}` : ''}
+                    {inspectData.mediaInfo.atmos ? ' Atmos' : ''}
+                  </span>
+                ) : null}
+                {inspectData.mediaInfo?.durationSec ? (
+                  <span className="libimp-sig">{Math.round(inspectData.mediaInfo.durationSec / 60)} min</span>
+                ) : null}
+                {inspectData.mediaInfo?.subtitleLanguages?.length ? (
+                  <span className="libimp-sig">Subs: {inspectData.mediaInfo.subtitleLanguages.slice(0, 5).join(', ')}</span>
+                ) : null}
+                {inspectData.containerTags?.title && (
+                  <span className="libimp-sig">Container title: “{inspectData.containerTags.title}”</span>
+                )}
+                {inspectData.containerTags?.albumArtist && (
+                  <span className="libimp-sig">Album artist: “{inspectData.containerTags.albumArtist}”</span>
+                )}
+                {inspectData.nfo.title && (
+                  <span className="libimp-sig">NFO: “{inspectData.nfo.title}{inspectData.nfo.year ? ` (${inspectData.nfo.year})` : ''}”</span>
+                )}
+              </div>
+              {inspectData.files.length > 0 && (
+                <ul className="libimp-inspect-files">
+                  {inspectData.files.map((f) => (
+                    <li key={f.relPath}>
+                      <code title={f.relPath}>{f.relPath}</code>
+                      <small className="muted">{bytes(f.size)}</small>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       <div className="libimp-popup-search">
         <Icon.search />
@@ -545,7 +744,7 @@ function OrganizePreviewDrawer({ preview, onClose }: { preview: OrganizePreview;
             <strong>{plural(preview.changedCount, 'file')}</strong> will move to your Naming Studio format
             {preview.unchangedCount > 0 ? ` · ${plural(preview.unchangedCount, 'file')} already match` : ''}
             {preview.conflictCount > 0 ? ` · ${plural(preview.conflictCount, 'destination conflict')} will be skipped safely` : ''}.
-            {' '}Matching sidecars (<code>.srt</code>, <code>.nfo</code>) move along automatically and can be undone from Activity.
+            {' '}Matching sidecars (<code>.srt</code>, <code>.nfo</code>) move along automatically, empty folders are tidied up, disc rips stay intact, and moves can be undone from Activity.
           </p>
         </div>
         <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close preview</button>
@@ -573,36 +772,264 @@ function OrganizePreviewDrawer({ preview, onClose }: { preview: OrganizePreview;
   );
 }
 
+/** Live post-import enrichment progress bar (metadata, episode lists, MediaInfo probing). */
+function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFinished?: () => void }) {
+  const [status, setStatus] = useState<EnrichmentStatus | null>(null);
+  const finishedOnce = useRef(false);
+
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    finishedOnce.current = false;
+    const poll = async () => {
+      try {
+        const res = await api<EnrichmentStatus>(`/library-import/${sessionId}/enrichment`);
+        if (!live) return;
+        setStatus(res);
+        if (res.total > 0 && (res.running > 0 || res.queued > 0)) {
+          timer = setTimeout(() => void poll(), 2000);
+        } else if (!finishedOnce.current) {
+          finishedOnce.current = true;
+          onFinished?.();
+        }
+      } catch {
+        // Ignore transient errors on background polling
+      }
+    };
+    void poll();
+    return () => { live = false; if (timer) clearTimeout(timer); };
+  }, [sessionId, onFinished]);
+
+  if (!status || status.total === 0) return null;
+  const active = status.running > 0 || status.queued > 0;
+
+  return (
+    <div className="libimp-enrich-box" role="region" aria-label="Background enrichment progress">
+      <div className="libimp-enrich-head">
+        <strong>
+          {active
+            ? `Enriching library in background (${status.done.toLocaleString()} of ${status.total.toLocaleString()})`
+            : `Background enrichment complete (${status.done.toLocaleString()} of ${status.total.toLocaleString()})`}
+        </strong>
+        <span className="muted">{status.pct}%</span>
+      </div>
+      <div className="libimp-bar" role="progressbar" aria-valuenow={status.pct} aria-valuemin={0} aria-valuemax={100}>
+        <span style={{ width: `${status.pct}%` }} />
+      </div>
+      <div className="libimp-enrich-pills">
+        {status.breakdown.metadata.total > 0 && (
+          <span className="libimp-sig">Posters &amp; metadata: {status.breakdown.metadata.done}/{status.breakdown.metadata.total}</span>
+        )}
+        {status.breakdown.episodes.total > 0 && (
+          <span className="libimp-sig">Episode lists: {status.breakdown.episodes.done}/{status.breakdown.episodes.total}</span>
+        )}
+        {status.breakdown.probe.total > 0 && (
+          <span className="libimp-sig">MediaInfo probe: {status.breakdown.probe.done}/{status.breakdown.probe.total}</span>
+        )}
+        {status.failed > 0 && (
+          <span className="libimp-badge libimp-badge-warn">{plural(status.failed, 'job')} failed</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Post-import unmapped TV episode cleanup handoff: maps stubborn OVAs/specials directly via PATCH /api/files/:id. */
+function UnmappedEpisodesPanel({ sessionId, refreshKey }: { sessionId: string; refreshKey: number }) {
+  const [data, setData] = useState<UnmappedEpisodesResult | null>(null);
+  const [busyFileId, setBusyFileId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api<UnmappedEpisodesResult>(`/library-import/${sessionId}/unmapped`);
+      setData(res);
+    } catch {
+      setData(null);
+    }
+  }, [sessionId]);
+
+  useEffect(() => { void load(); }, [load, refreshKey]);
+
+  if (!data || data.unmappedCount === 0) return null;
+
+  const mapFile = async (fileId: string, unitId: string) => {
+    if (!unitId) return;
+    setBusyFileId(fileId);
+    try {
+      await api(`/files/${fileId}`, { method: 'PATCH', json: { unitIds: [unitId] } });
+      toast('Mapped file to episode.');
+      await load();
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusyFileId(null);
+    }
+  };
+
+  return (
+    <div className="libimp-unmapped-box" role="region" aria-label="Unmapped episode files">
+      <div className="libimp-enrich-head">
+        <strong className="s-wanted">{plural(data.unmappedCount, 'episode file')} couldn’t be matched automatically</strong>
+        <button type="button" className="link-btn" onClick={() => void load()}>Refresh</button>
+      </div>
+      <p className="muted" style={{ fontSize: 13 }}>
+        Pick the right episode for any specials, OVAs, or unusually named files below.
+      </p>
+      {data.groups.map((g) => (
+        <div key={g.workId} className="libimp-unmapped-group">
+          <div className="libimp-unmapped-show">
+            <strong>{g.title}{g.year ? ` (${g.year})` : ''}</strong>
+            {!g.units.length && <small className="muted">Episode list still syncing…</small>}
+          </div>
+          <ul className="libimp-unmapped-list">
+            {g.files.map((f) => (
+              <li key={f.id}>
+                <div className="libimp-unmapped-file">
+                  <code title={f.path}>{f.name}</code>
+                  <small className="muted">{bytes(f.size)}</small>
+                </div>
+                {g.units.length > 0 && (
+                  <select
+                    aria-label={`Assign episode for ${f.name}`}
+                    defaultValue=""
+                    disabled={busyFileId === f.id}
+                    onChange={(e) => void mapFile(f.id, e.target.value)}
+                  >
+                    <option value="">Choose episode…</option>
+                    {g.units.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        S{String(u.season).padStart(2, '0')}E{String(u.episode).padStart(2, '0')} — {u.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Combined Ignored Folders & Custom Glob Patterns manager drawer. */
+function IgnoreManagerCard({
+  ignoredPaths,
+  ignorePatterns,
+  onUnignorePath,
+  onSavePatterns,
+  onClose,
+}: {
+  ignoredPaths: string[];
+  ignorePatterns: string[];
+  onUnignorePath: (p: string) => void;
+  onSavePatterns: (next: string[]) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState('');
+
+  const addPattern = async () => {
+    const clean = draft.trim();
+    if (!clean) return;
+    setDraft('');
+    await onSavePatterns([...new Set([...ignorePatterns, clean])]);
+  };
+
+  const removePattern = async (pat: string) => {
+    await onSavePatterns(ignorePatterns.filter((p) => p !== pat));
+  };
+
+  return (
+    <section className="libimp-card libimp-recent" style={{ marginBottom: 14 }}>
+      <div className="libimp-progress-head">
+        <h3 className="libimp-summary-title">Ignored folders &amp; glob patterns</h3>
+        <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
+      </div>
+
+      <div className="libimp-pattern-wrap">
+        <label className="muted" htmlFor="libimp-glob-input" style={{ fontSize: 13 }}>
+          Skip any folder or filename matching a glob pattern (e.g. <code>*_sample.*</code>, <code>Trailers</code>, <code>Unsorted*</code>, <code>*.part</code>):
+        </label>
+        <div className="libimp-path-input-row">
+          <input
+            id="libimp-glob-input"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void addPattern(); } }}
+            placeholder="Add glob pattern, e.g. Unsorted* or *_preview.mkv…"
+          />
+          <button type="button" className="pill pill-glass pill-sm" disabled={!draft.trim()} onClick={() => void addPattern()}>
+            Add pattern
+          </button>
+        </div>
+        {ignorePatterns.length > 0 && (
+          <div className="libimp-pattern-chips">
+            {ignorePatterns.map((pat) => (
+              <span key={pat} className="libimp-tag-chip">
+                <code>{pat}</code>
+                <button type="button" aria-label={`Remove pattern ${pat}`} onClick={() => void removePattern(pat)}>×</button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {ignoredPaths.length > 0 && (
+        <div>
+          <small className="muted block" style={{ marginBottom: 6 }}>Ignored folders ({ignoredPaths.length}):</small>
+          <ul className="rows">
+            {ignoredPaths.map((p) => (
+              <li key={p} className="row">
+                <div className="row-main"><code>{p}</code></div>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => onUnignorePath(p)}>Un-ignore</button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function LibraryImportPage() {
   const initial = useMemo(() => readUrlParams(), []);
   const { data: rootFolders } = useApi<RootFolder[]>('/root-folders');
   const { data: targets } = useApi<Target[]>('/quality/targets');
   const { data: recentScans, reload: reloadRecent } = useApi<RecentSession[]>('/library-import/sessions');
   const { data: ignoredPaths, reload: reloadIgnored } = useApi<string[]>('/library-import/ignored');
+  const { data: ignorePatterns, reload: reloadPatterns } = useApi<string[]>('/library-import/ignore-patterns');
 
   const [kind, setKind] = useState<ImportKind>(initial.kind);
   const [path, setPath] = useState(() => initial.path || localStorage.getItem('muse.libraryImportPath') || '');
   const [browsing, setBrowsing] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [detectedFolders, setDetectedFolders] = useState<DetectedSubfolder[] | null>(null);
+  const [detectedSelected, setDetectedSelected] = useState<Record<string, boolean>>({});
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const [unmappedRefresh, setUnmappedRefresh] = useState(0);
   const [showIgnored, setShowIgnored] = useState(false);
   const [startError, setStartError] = useState<string>();
   const [starting, setStarting] = useState(false);
 
-  // Active scan session + hydrated items
+  // Active scan session + server-paginated slice
   const [summary, setSummary] = useState<SessionSummary>();
-  const [items, setItems] = useState<ScanItem[]>([]);
-  const [hiddenPaths, setHiddenPaths] = useState<Set<string>>(() => new Set());
+  const [stats, setStats] = useState<SessionStats>(EMPTY_STATS);
+  const [confirmQueueIds, setConfirmQueueIds] = useState<string[]>([]);
+  const [pageItems, setPageItems] = useState<ScanItem[]>([]);
+  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [pageLoading, setPageLoading] = useState(false);
 
-  // Persisted user edits on top of scanned items
-  const [overrides, setOverrides] = useState<Record<string, MatchCandidate>>({});
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [perItem, setPerItem] = useState<Record<string, PerItemOverride>>({});
+  // Row drawers & walkthrough state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [optionsRowId, setOptionsRowId] = useState<string | null>(null);
+  const [episodesRowId, setEpisodesRowId] = useState<string | null>(null);
   const [walkthroughMode, setWalkthroughMode] = useState(false);
+  const pendingOpenFirstRef = useRef(false);
 
-  // Review filters & pagination
+  // Server-side filters & pagination
   const [tab, setTab] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(0);
 
   // Import defaults
@@ -611,12 +1038,13 @@ export function LibraryImportPage() {
   const [addRootFolder, setAddRootFolder] = useState(true);
   const [organizeLooseFiles, setOrganizeLooseFiles] = useState(true);
   const [organizeWithNaming, setOrganizeWithNaming] = useState(false);
+  const [probeMediaInfo, setProbeMediaInfo] = useState(false);
+  const [importTags, setImportTags] = useState<string[]>([]);
+  const [tagDraft, setTagDraft] = useState('');
   const [organizePreview, setOrganizePreview] = useState<OrganizePreview | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [targetId, setTargetId] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
-
-  const editsLoadedRef = useRef(false);
 
   useEffect(() => {
     if (!targetId && targets?.length) {
@@ -625,76 +1053,106 @@ export function LibraryImportPage() {
     }
   }, [targets, targetId]);
 
-  const hydrateSession = useCallback(async (id: string, restoreSavedEdits = false) => {
-    const detail = await api<SessionDetail>(`/library-import/${id}`);
-    setSummary(detail);
-    setSessionHash(detail.id);
-    if (detail.phase === 'ready' || detail.phase === 'done') {
-      setItems(detail.items);
-      if (restoreSavedEdits && detail.edits) {
-        if (Object.keys(detail.edits.overrides ?? {}).length) setOverrides(detail.edits.overrides);
-        if (Object.keys(detail.edits.perItem ?? {}).length) setPerItem(detail.edits.perItem);
-        if (Object.keys(detail.edits.selected ?? {}).length) {
-          setSelected(detail.edits.selected);
-          editsLoadedRef.current = true;
-          return;
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(0);
+    }, 200);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const fetchSessionPage = useCallback(async (
+    id: string,
+    opts?: { filter?: FilterTab; q?: string; pageIdx?: number },
+  ) => {
+    const f = opts?.filter ?? tab;
+    const q = opts?.q ?? debouncedSearch;
+    const p = opts?.pageIdx ?? page;
+    setPageLoading(true);
+    try {
+      const sp = new URLSearchParams({ filter: f, offset: String(p * PAGE_SIZE), limit: String(PAGE_SIZE) });
+      if (q) sp.set('q', q);
+      const res = await api<SessionPage>(`/library-import/${id}?${sp.toString()}`);
+      setSummary(res);
+      setSessionHash(res.id);
+      if (res.stats) setStats(res.stats);
+      setConfirmQueueIds(res.confirmQueueIds ?? []);
+      setFilteredTotal(res.filteredTotal ?? 0);
+      if (res.phase === 'ready' || res.phase === 'done') {
+        setPageItems(res.items);
+        if (pendingOpenFirstRef.current) {
+          pendingOpenFirstRef.current = false;
+          const firstNeed = res.items.find((x) => !x.alreadyInLibrary && (x.confidence === 'review' || x.confidence === 'unmatched')) ?? res.items[0];
+          setEditingId(firstNeed ? firstNeed.id : null);
+          if (!firstNeed) setWalkthroughMode(false);
         }
       }
-      setSelected((prev) => {
-        if (Object.keys(prev).length) return prev;
-        const next: Record<string, boolean> = {};
-        for (const it of detail.items) {
-          // Auto-select exact/high matches, skipping non-best duplicates so users don't double-import by accident.
-          const skipNonBestDupe = Boolean(it.duplicateGroupKey && !it.duplicateOfExistingWorkId && !it.recommendedBest);
-          next[it.id] = !it.alreadyInLibrary && Boolean(it.match) && (it.confidence === 'exact' || it.confidence === 'high') && !skipNonBestDupe;
-        }
-        return next;
-      });
-      editsLoadedRef.current = true;
+      if (res.phase === 'done') {
+        void reloadLibrary();
+        reloadRecent();
+        setBatchQueue((q) => q.map((item) => (item.sessionId === res.id || item.path === res.path ? { ...item, status: 'done', sessionId: res.id } : item)));
+      }
+      return res;
+    } finally {
+      setPageLoading(false);
     }
-    if (detail.phase === 'done') {
-      void reloadLibrary();
-      reloadRecent();
+  }, [tab, debouncedSearch, page, reloadRecent]);
+
+  // Refetch server page whenever filter, debounced search, or page changes during review.
+  useEffect(() => {
+    if (summary?.id && summary.phase === 'ready') {
+      void fetchSessionPage(summary.id, { filter: tab, q: debouncedSearch, pageIdx: page }).catch(() => undefined);
     }
-  }, [reloadRecent]);
+  }, [summary?.id, summary?.phase, tab, debouncedSearch, page, fetchSessionPage]);
 
   // Resume session from URL ?session=<id> on first load.
   const resumedOnce = useRef(false);
   useEffect(() => {
     if (initial.session && !resumedOnce.current) {
       resumedOnce.current = true;
-      void hydrateSession(initial.session, true).catch(() => setSessionHash(undefined));
+      void fetchSessionPage(initial.session, { filter: 'all', q: '', pageIdx: 0 }).catch(() => setSessionHash(undefined));
     }
-  }, [initial.session, hydrateSession]);
+  }, [initial.session, fetchSessionPage]);
 
-  // Debounced persistence of user confirmations, selections, and per-item overrides to Postgres.
-  useEffect(() => {
-    if (!summary || summary.phase !== 'ready' || !editsLoadedRef.current) return;
-    const id = summary.id;
-    const t = setTimeout(() => {
-      void api(`/library-import/${id}/edits`, { method: 'PATCH', json: { overrides, selected, perItem } }).catch(() => undefined);
-    }, 600);
-    return () => clearTimeout(t);
-  }, [summary?.id, summary?.phase, overrides, selected, perItem]);
-
+  // Live SSE progress updates for scanning & importing phases.
   useLive(useCallback((type: string, data: unknown) => {
     if (type !== 'library-import' || !data || typeof data !== 'object') return;
     const ev = data as SessionSummary;
     setSummary((cur) => {
       if (!cur || cur.id !== ev.id) return cur;
       if ((ev.phase === 'ready' && cur.phase !== 'ready') || (ev.phase === 'done' && cur.phase !== 'done')) {
-        void hydrateSession(ev.id);
+        void fetchSessionPage(ev.id, { filter: 'all', q: '', pageIdx: 0 }).catch(() => undefined);
       }
       return ev;
     });
-  }, [hydrateSession]));
+  }, [fetchSessionPage]));
 
+  // Fallback poll while discovering/matching/importing in case SSE lags.
   useEffect(() => {
     if (!summary || !['discovering', 'matching', 'importing'].includes(summary.phase)) return;
     const id = summary.id;
-    const timer = setInterval(() => { void hydrateSession(id).catch(() => undefined); }, 1500);
+    const timer = setInterval(() => {
+      void fetchSessionPage(id, { filter: 'all', q: '', pageIdx: 0 }).catch(() => undefined);
+    }, 1500);
     return () => clearInterval(timer);
-  }, [summary?.id, summary?.phase, hydrateSession]);
+  }, [summary?.id, summary?.phase, fetchSessionPage]);
+
+  const detectSubfolders = useCallback(async (targetPath?: string) => {
+    const p = (targetPath ?? path).trim();
+    if (!p) return;
+    setDetecting(true);
+    setStartError(undefined);
+    try {
+      const res = await api<{ folders: DetectedSubfolder[] }>(`/library-import/detect?path=${encodeURIComponent(p)}`);
+      setDetectedFolders(res.folders);
+      setDetectedSelected(Object.fromEntries(res.folders.map((f) => [f.path, true])));
+      if (!res.folders.length) toast(`No child Movies / TV / Music subfolders found inside ${p}.`);
+    } catch (err) {
+      setStartError((err as Error).message);
+    } finally {
+      setDetecting(false);
+    }
+  }, [path]);
 
   const startScan = useCallback(async (e?: FormEvent, overridePath?: string, overrideKind?: ImportKind) => {
     e?.preventDefault();
@@ -704,31 +1162,35 @@ export function LibraryImportPage() {
     setStarting(true);
     setStartError(undefined);
     setBrowsing(false);
-    setItems([]);
-    setHiddenPaths(new Set());
-    setOverrides({});
-    setSelected({});
-    setPerItem({});
+    setDetectedFolders(null);
+    setPageItems([]);
+    setStats(EMPTY_STATS);
+    setConfirmQueueIds([]);
+    setFilteredTotal(0);
     setEditingId(null);
     setOptionsRowId(null);
+    setEpisodesRowId(null);
     setOrganizePreview(null);
     setWalkthroughMode(false);
     setTab('all');
     setSearch('');
+    setDebouncedSearch('');
     setPage(0);
-    editsLoadedRef.current = false;
     try {
       const s = await api<SessionSummary>('/library-import/scan', { json: { path: targetPath, kind: targetKind } });
       localStorage.setItem('muse.libraryImportPath', targetPath);
+      setKind(targetKind);
+      setPath(targetPath);
       setSummary(s);
       setSessionHash(s.id);
-      setTimeout(() => void hydrateSession(s.id).catch(() => undefined), 180);
+      setBatchQueue((q) => q.map((item) => (item.path === targetPath ? { ...item, status: 'active', sessionId: s.id } : item)));
+      setTimeout(() => void fetchSessionPage(s.id, { filter: 'all', q: '', pageIdx: 0 }).catch(() => undefined), 180);
     } catch (err) {
       setStartError((err as Error).message);
     } finally {
       setStarting(false);
     }
-  }, [path, kind, hydrateSession]);
+  }, [path, kind, fetchSessionPage]);
 
   const autoStarted = useRef(false);
   useEffect(() => {
@@ -742,195 +1204,133 @@ export function LibraryImportPage() {
     if (!summary) return;
     await api(`/library-import/${summary.id}`, { method: 'DELETE' }).catch(() => undefined);
     setSummary(undefined);
-    setItems([]);
+    setPageItems([]);
     setSessionHash(undefined);
   };
 
   const resetToSetup = () => {
     setSummary(undefined);
-    setItems([]);
-    setHiddenPaths(new Set());
-    setOverrides({});
-    setSelected({});
-    setPerItem({});
+    setPageItems([]);
+    setStats(EMPTY_STATS);
+    setConfirmQueueIds([]);
     setEditingId(null);
     setOptionsRowId(null);
+    setEpisodesRowId(null);
     setOrganizePreview(null);
     setWalkthroughMode(false);
     setSessionHash(undefined);
     reloadRecent();
   };
 
-  // Effective view of each item with manual overrides AND live duplicate recomputation!
-  const effectiveItems = useMemo(() => {
-    const base = items
-      .filter((it) => !hiddenPaths.has(it.path))
-      .map((it) => {
-        const manual = overrides[it.id];
-        return manual ? { ...it, match: manual, confidence: 'manual' as MatchConfidence, reason: '' } : it;
+  /** Sends a lightweight delta edit to the server and refreshes stats & the current page. */
+  const sendEditDelta = useCallback(async (
+    delta: {
+      overrides?: Record<string, MatchCandidate>;
+      removeOverrides?: string[];
+      selected?: Record<string, boolean>;
+      perItem?: Record<string, PerItemOverride>;
+      bulkAction?: 'select-matched' | 'keep-best-duplicates' | 'deselect-all';
+    },
+    opts?: { reloadPage?: boolean; nextTab?: FilterTab; nextPage?: number },
+  ) => {
+    if (!summary) return null;
+    const res = await api<{ stats?: SessionStats; confirmQueueIds?: string[] }>(`/library-import/${summary.id}/edits`, {
+      method: 'PATCH',
+      json: delta,
+    });
+    if (res.stats) setStats(res.stats);
+    if (res.confirmQueueIds) setConfirmQueueIds(res.confirmQueueIds);
+    if (opts?.reloadPage !== false) {
+      await fetchSessionPage(summary.id, {
+        filter: opts?.nextTab ?? tab,
+        q: debouncedSearch,
+        pageIdx: opts?.nextPage ?? page,
       });
-    const byMatchKey = new Map<string, ScanItem[]>();
-    for (const it of base) {
-      if (it.alreadyInLibrary || !it.match?.id) continue;
-      const k = `${it.match.provider}:${it.match.id}`;
-      const list = byMatchKey.get(k) ?? [];
-      list.push(it);
-      byMatchKey.set(k, list);
     }
-    const bestIdByKey = new Map<string, string>();
-    for (const [k, group] of byMatchKey) {
-      if (group.length > 1) {
-        const sorted = [...group].sort((a, b) => qualityRank(b) - qualityRank(a));
-        bestIdByKey.set(k, sorted[0]!.id);
-      }
-    }
-    return base.map((it) => {
-      if (it.alreadyInLibrary || !it.match?.id) return it;
-      const k = `${it.match.provider}:${it.match.id}`;
-      const group = byMatchKey.get(k);
-      if (group && group.length > 1) {
-        return { ...it, duplicateGroupKey: k, recommendedBest: bestIdByKey.get(k) === it.id };
-      }
-      if (it.duplicateOfExistingWorkId) return { ...it, duplicateGroupKey: k, recommendedBest: false };
-      return { ...it, duplicateGroupKey: null, recommendedBest: false };
-    });
-  }, [items, hiddenPaths, overrides]);
-
-  const stats = useMemo(() => {
-    let ready = 0, review = 0, unmatched = 0, existing = 0, duplicates = 0, loose = 0, totalSize = 0;
-    for (const it of effectiveItems) {
-      totalSize += it.totalBytes;
-      if (it.isLooseFile && !it.alreadyInLibrary) loose++;
-      if (!it.alreadyInLibrary && (it.duplicateGroupKey || it.duplicateOfExistingWorkId)) duplicates++;
-      if (it.alreadyInLibrary) existing++;
-      else if (it.confidence === 'exact' || it.confidence === 'high' || it.confidence === 'manual') ready++;
-      else if (it.confidence === 'review') review++;
-      else unmatched++;
-    }
-    const newTotal = effectiveItems.length - existing;
-    const autoMatched = effectiveItems.filter((it) => !it.alreadyInLibrary && (it.confidence === 'exact' || it.confidence === 'high' || it.confidence === 'manual')).length;
-    const matchPct = newTotal > 0 ? Math.round((autoMatched / newTotal) * 100) : 100;
-    return { ready, review, unmatched, existing, duplicates, loose, totalSize, newTotal, matchPct };
-  }, [effectiveItems]);
-
-  const confirmQueue = useMemo(
-    () => effectiveItems.filter((it) => !it.alreadyInLibrary && (it.confidence === 'review' || it.confidence === 'unmatched')),
-    [effectiveItems],
-  );
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return effectiveItems.filter((it) => {
-      if (tab === 'ready' && (it.alreadyInLibrary || !['exact', 'high', 'manual'].includes(it.confidence))) return false;
-      if (tab === 'review' && (it.alreadyInLibrary || it.confidence !== 'review')) return false;
-      if (tab === 'unmatched' && (it.alreadyInLibrary || it.confidence !== 'unmatched')) return false;
-      if (tab === 'duplicates' && (it.alreadyInLibrary || (!it.duplicateGroupKey && !it.duplicateOfExistingWorkId))) return false;
-      if (tab === 'existing' && !it.alreadyInLibrary) return false;
-      if (q) {
-        return it.name.toLowerCase().includes(q)
-          || it.relPath.toLowerCase().includes(q)
-          || it.parsedTitle.toLowerCase().includes(q)
-          || (it.match?.title.toLowerCase().includes(q) ?? false);
-      }
-      return true;
-    });
-  }, [effectiveItems, tab, search]);
-
-  useEffect(() => { setPage(0); }, [tab, search]);
-
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const visible = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-
-  const selectedItems = useMemo(
-    () => effectiveItems.filter((it) => selected[it.id] && !it.alreadyInLibrary && it.match && perItem[it.id]?.duplicateMode !== 'skip'),
-    [effectiveItems, selected, perItem],
-  );
-  const selectedFiles = useMemo(() => selectedItems.reduce((s, it) => s + it.fileCount, 0), [selectedItems]);
-  const selectedBytes = useMemo(() => selectedItems.reduce((s, it) => s + it.totalBytes, 0), [selectedItems]);
-  const selectedLoose = useMemo(() => selectedItems.filter((it) => it.isLooseFile).length, [selectedItems]);
-
-  const openConfirmFor = (itemId: string, walk = false) => {
-    setWalkthroughMode(walk);
-    setEditingId(itemId);
-    const targetItem = effectiveItems.find((x) => x.id === itemId);
-    if (!targetItem) return;
-    let nextTab = tab;
-    if (tab !== 'all') {
-      if (targetItem.confidence === 'review' && tab !== 'review') nextTab = 'review';
-      else if (targetItem.confidence === 'unmatched' && tab !== 'unmatched') nextTab = 'unmatched';
-    }
-    if (nextTab !== tab) setTab(nextTab);
-    const listAfterTab = effectiveItems.filter((it) => {
-      if (nextTab === 'ready' && (it.alreadyInLibrary || !['exact', 'high', 'manual'].includes(it.confidence))) return false;
-      if (nextTab === 'review' && (it.alreadyInLibrary || it.confidence !== 'review')) return false;
-      if (nextTab === 'unmatched' && (it.alreadyInLibrary || it.confidence !== 'unmatched')) return false;
-      if (nextTab === 'duplicates' && (it.alreadyInLibrary || (!it.duplicateGroupKey && !it.duplicateOfExistingWorkId))) return false;
-      if (nextTab === 'existing' && !it.alreadyInLibrary) return false;
-      return true;
-    });
-    const idx = listAfterTab.findIndex((x) => x.id === itemId);
-    if (idx >= 0) setPage(Math.floor(idx / PAGE_SIZE));
-  };
+    return res;
+  }, [summary, fetchSessionPage, tab, debouncedSearch, page]);
 
   const startConfirmWalkthrough = () => {
-    const first = confirmQueue[0];
-    if (!first) return;
-    setSearch('');
-    setTab(first.confidence === 'review' ? 'review' : 'unmatched');
+    if (!summary || stats.confirmCount === 0) return;
+    const nextTab: FilterTab = stats.review > 0 ? 'review' : 'unmatched';
     setWalkthroughMode(true);
-    setEditingId(first.id);
-    setPage(0);
+    setSearch('');
+    setDebouncedSearch('');
+    pendingOpenFirstRef.current = true;
+    if (tab === nextTab && page === 0 && !debouncedSearch) {
+      const firstNeed = pageItems.find((x) => !x.alreadyInLibrary && (x.confidence === 'review' || x.confidence === 'unmatched'));
+      if (firstNeed) {
+        pendingOpenFirstRef.current = false;
+        setEditingId(firstNeed.id);
+      } else {
+        void fetchSessionPage(summary.id, { filter: nextTab, q: '', pageIdx: 0 });
+      }
+    } else {
+      setTab(nextTab);
+      setPage(0);
+    }
   };
 
-  const applyManualMatch = (itemId: string, candidate: MatchCandidate) => {
-    const remaining = confirmQueue.filter((x) => x.id !== itemId);
-    setOverrides((o) => ({ ...o, [itemId]: candidate }));
-    setSelected((s) => ({ ...s, [itemId]: true }));
+  const applyManualMatch = async (itemId: string, candidate: MatchCandidate) => {
     toast(`Confirmed “${candidate.title}${candidate.year ? ` (${candidate.year})` : ''}”.`);
-    if (walkthroughMode && remaining.length > 0) {
-      openConfirmFor(remaining[0]!.id, true);
+    const res = await sendEditDelta({ overrides: { [itemId]: candidate }, selected: { [itemId]: true } }, { reloadPage: false });
+    const nextStats = res?.stats ?? stats;
+    if (walkthroughMode && nextStats.confirmCount > 0) {
+      const targetTab: FilterTab = nextStats.review > 0 ? 'review' : 'unmatched';
+      pendingOpenFirstRef.current = true;
+      if (tab !== targetTab) {
+        setTab(targetTab);
+        setPage(0);
+      } else if (summary) {
+        await fetchSessionPage(summary.id, { filter: targetTab, q: debouncedSearch, pageIdx: 0 });
+      }
     } else {
       setEditingId(null);
       setWalkthroughMode(false);
+      if (summary) await fetchSessionPage(summary.id);
     }
   };
 
   const skipToNextConfirm = (currentId: string) => {
-    if (confirmQueue.length <= 1) { setEditingId(null); setWalkthroughMode(false); return; }
-    const idx = confirmQueue.findIndex((x) => x.id === currentId);
-    const next = confirmQueue[(idx + 1) % confirmQueue.length]!;
-    openConfirmFor(next.id, true);
+    if (!summary) return;
+    const idxOnPage = pageItems.findIndex((x) => x.id === currentId);
+    const nextOnPage = pageItems.slice(idxOnPage + 1).find((x) => !x.alreadyInLibrary && (x.confidence === 'review' || x.confidence === 'unmatched'));
+    if (nextOnPage) {
+      setEditingId(nextOnPage.id);
+      return;
+    }
+    const pageCount = Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE));
+    if (page + 1 < pageCount) {
+      pendingOpenFirstRef.current = true;
+      setPage(page + 1);
+      return;
+    }
+    const firstOnPage = pageItems.find((x) => x.id !== currentId && !x.alreadyInLibrary && (x.confidence === 'review' || x.confidence === 'unmatched'));
+    if (firstOnPage) setEditingId(firstOnPage.id);
+    else { setEditingId(null); setWalkthroughMode(false); }
   };
 
-  const resolveDuplicatesKeepBest = () => {
-    const nextSel = { ...selected };
-    const nextPer = { ...perItem };
-    for (const it of effectiveItems) {
-      if (!it.duplicateGroupKey && !it.duplicateOfExistingWorkId) continue;
-      if (it.duplicateOfExistingWorkId) {
-        nextSel[it.id] = false;
-        nextPer[it.id] = { ...nextPer[it.id], duplicateMode: 'skip' };
-      } else if (it.recommendedBest) {
-        nextSel[it.id] = true;
-        nextPer[it.id] = { ...nextPer[it.id], duplicateMode: 'replace' };
-      } else {
-        nextSel[it.id] = false;
-        nextPer[it.id] = { ...nextPer[it.id], duplicateMode: 'skip' };
-      }
-    }
-    setSelected(nextSel);
-    setPerItem(nextPer);
+  const resolveDuplicatesKeepBest = async () => {
+    await sendEditDelta({ bulkAction: 'keep-best-duplicates' });
     toast('Selected the highest-quality copy for each duplicate group.');
+  };
+
+  const selectAllReady = async () => {
+    await sendEditDelta({ bulkAction: 'select-matched' });
+  };
+
+  const clearSelection = async () => {
+    await sendEditDelta({ bulkAction: 'deselect-all' });
   };
 
   const ignoreFolder = async (it: ScanItem) => {
     try {
       await api('/library-import/ignore', { json: { path: it.path } });
-      setHiddenPaths((prev) => new Set(prev).add(it.path));
-      setSelected((s) => ({ ...s, [it.id]: false }));
       if (editingId === it.id) setEditingId(null);
       if (optionsRowId === it.id) setOptionsRowId(null);
+      if (episodesRowId === it.id) setEpisodesRowId(null);
       reloadIgnored();
+      if (summary) await fetchSessionPage(summary.id);
       toast(`Ignored “${it.name}”. It won’t appear in future scans.`);
     } catch (err) {
       toast((err as Error).message);
@@ -939,54 +1339,56 @@ export function LibraryImportPage() {
 
   const unignoreFolder = async (p: string) => {
     await api(`/library-import/ignored?path=${encodeURIComponent(p)}`, { method: 'DELETE' }).catch(() => undefined);
-    setHiddenPaths((prev) => { const n = new Set(prev); n.delete(p); return n; });
     reloadIgnored();
+    if (summary && summary.phase === 'ready') await fetchSessionPage(summary.id);
     toast('Removed from ignored folders.');
   };
 
-  const selectAllReady = () => {
-    const next = { ...selected };
-    for (const it of effectiveItems) {
-      if (!it.alreadyInLibrary && it.match && ['exact', 'high', 'manual'].includes(it.confidence)) next[it.id] = true;
+  const saveIgnorePatterns = async (next: string[]) => {
+    await api('/library-import/ignore-patterns', { method: 'PUT', json: { patterns: next } });
+    reloadPatterns();
+    toast('Saved ignore patterns. Rescan to apply them to this folder.');
+  };
+
+  const startBatchQueue = async (folders: DetectedSubfolder[]) => {
+    if (!folders.length) return;
+    const queue: BatchQueueItem[] = folders.map((f, idx) => ({
+      path: f.path,
+      name: f.name,
+      kind: f.kind,
+      status: idx === 0 ? 'active' : 'pending',
+    }));
+    setBatchQueue(queue);
+    await startScan(undefined, folders[0]!.path, folders[0]!.kind);
+  };
+
+  const nextBatchItem = useMemo(
+    () => batchQueue.find((b) => b.status === 'pending'),
+    [batchQueue],
+  );
+  const totalIgnoreRules = (ignoredPaths?.length ?? 0) + (ignorePatterns?.length ?? 0);
+
+  const addDraftTag = () => {
+    const parts = tagDraft.split(/[,\s]+/).map(normalizeTag).filter(Boolean);
+    if (!parts.length) { setTagDraft(''); return; }
+    setImportTags((prev) => [...new Set([...prev, ...parts])].slice(0, 20));
+    setTagDraft('');
+  };
+
+  const onTagKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      addDraftTag();
+    } else if (e.key === 'Backspace' && !tagDraft && importTags.length) {
+      setImportTags((prev) => prev.slice(0, -1));
     }
-    setSelected(next);
   };
-
-  const clearSelection = () => {
-    const next: Record<string, boolean> = {};
-    for (const it of effectiveItems) next[it.id] = false;
-    setSelected(next);
-  };
-
-  const buildApplyPayloadItems = () => selectedItems.map((it) => {
-    const ov = perItem[it.id];
-    return {
-      path: it.path,
-      isLooseFile: it.isLooseFile,
-      ...(it.loosePaths?.length ? { loosePaths: it.loosePaths } : {}),
-      ...(ov?.targetId !== undefined ? { targetId: ov.targetId } : {}),
-      ...(ov?.monitored !== undefined ? { monitored: ov.monitored } : {}),
-      ...(ov?.monitorPreset ? { monitorPreset: ov.monitorPreset } : {}),
-      ...(ov?.duplicateMode ? { duplicateMode: ov.duplicateMode } : {}),
-      match: {
-        provider: it.match!.provider,
-        id: it.match!.id,
-        title: it.match!.title,
-        year: it.match!.year,
-        posterPath: it.match!.posterPath ?? null,
-        overview: it.match!.overview ?? null,
-        aliases: it.match!.aliases,
-      },
-    };
-  });
 
   const loadOrganizePreview = async () => {
-    if (!summary || !selectedItems.length) return;
+    if (!summary || !stats.selectedCount) return;
     setPreviewBusy(true);
     try {
-      const p = await api<OrganizePreview>('/library-import/organize-preview', {
-        json: { rootPath: summary.path, kind: summary.kind, items: buildApplyPayloadItems() },
-      });
+      const p = await api<OrganizePreview>(`/library-import/${summary.id}/organize-preview`, { json: { limit: 200 } });
       setOrganizePreview(p);
     } catch (err) {
       toast((err as Error).message);
@@ -996,26 +1398,28 @@ export function LibraryImportPage() {
   };
 
   const runImport = async () => {
-    if (!summary || !selectedItems.length) return;
+    if (!summary || !stats.selectedCount) return;
+    const extraDraft = tagDraft.split(/[,\s]+/).map(normalizeTag).filter(Boolean);
+    const finalTags = [...new Set([...importTags, ...extraDraft])].slice(0, 20);
+    if (extraDraft.length) { setImportTags(finalTags); setTagDraft(''); }
+
     setSubmitting(true);
     setOrganizePreview(null);
     try {
-      await api('/library-import/apply', {
+      await api(`/library-import/${summary.id}/apply-session`, {
         json: {
-          sessionId: summary.id,
-          rootPath: summary.path,
-          kind: summary.kind,
           addRootFolder,
           organizeLooseFiles: !organizeWithNaming && (summary.kind === 'movie' || summary.kind === 'series') ? organizeLooseFiles : false,
           organizeWithNaming,
           monitored: summary.kind === 'series' ? monitorPreset !== 'none' : monitored,
           ...(summary.kind === 'series' ? { monitorPreset } : {}),
           targetId: targetId || null,
+          ...(finalTags.length ? { tags: finalTags } : {}),
+          probeMediaInfo,
           async: true,
-          items: buildApplyPayloadItems(),
         },
       });
-      setSummary((s) => (s ? { ...s, phase: 'importing', processed: 0, total: selectedItems.length } : s));
+      setSummary((s) => (s ? { ...s, phase: 'importing', processed: 0, total: stats.selectedCount } : s));
     } catch (err) {
       toast((err as Error).message);
     } finally {
@@ -1025,6 +1429,7 @@ export function LibraryImportPage() {
 
   const kindInfo = KIND_META.find((k) => k.id === (summary?.kind ?? kind))!;
   const progressPct = summary && summary.total > 0 ? Math.min(100, Math.round((summary.processed / summary.total) * 100)) : 0;
+  const pageCount = Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE));
 
   return (
     <div className="page libimp-page">
@@ -1033,8 +1438,36 @@ export function LibraryImportPage() {
         <h1 className="page-title">Import existing library</h1>
       </div>
       <p className="lede">
-        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, container &amp; audio tags, nested collections, and loose files, flags duplicates, and pops open full cover art whenever a title needs confirmation.
+        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, Plex/Jellyfin matches, container &amp; audio tags, runtime tie-breakers, Blu-ray/DVD disc rips, and loose files, flags duplicates, and pops open full cover art whenever a title needs confirmation.
       </p>
+
+      {/* Multi-root Batch Import Queue Strip */}
+      {batchQueue.length > 1 && (
+        <section className="libimp-batch-bar" role="region" aria-label="Multi-library import queue">
+          <div className="libimp-batch-steps">
+            {batchQueue.map((b, i) => {
+              const meta = KIND_META.find((m) => m.id === b.kind)!;
+              const isCurrent = summary?.path === b.path;
+              return (
+                <button
+                  key={b.path}
+                  type="button"
+                  className={`libimp-batch-step ${isCurrent ? 'is-current' : ''} is-${b.status}`}
+                  onClick={() => {
+                    if (b.sessionId) void fetchSessionPage(b.sessionId, { filter: 'all', q: '', pageIdx: 0 });
+                    else void startScan(undefined, b.path, b.kind);
+                  }}
+                >
+                  <span className="libimp-batch-num">{b.status === 'done' ? '✓' : i + 1}</span>
+                  <span>{b.name}</span>
+                  <small className="muted">{meta.label}</small>
+                </button>
+              );
+            })}
+          </div>
+          <button type="button" className="link-btn" onClick={() => setBatchQueue([])}>Clear queue</button>
+        </section>
+      )}
 
       {/* ---------- Stage 1: Setup card ---------- */}
       {(!summary || summary.phase === 'cancelled' || summary.phase === 'error') && (
@@ -1093,6 +1526,15 @@ export function LibraryImportPage() {
                   <button type="button" className="pill pill-glass" onClick={() => setBrowsing((b) => !b)}>
                     {browsing ? 'Hide folders' : 'Browse…'}
                   </button>
+                  <button
+                    type="button"
+                    className="pill pill-glass"
+                    disabled={detecting || !path.trim()}
+                    onClick={() => void detectSubfolders()}
+                    title="Auto-detect Movies, TV, and Music subfolders inside a parent folder like /media"
+                  >
+                    {detecting ? 'Detecting…' : 'Auto-detect'}
+                  </button>
                 </div>
               </label>
               <button type="submit" className="pill pill-brand pill-lg" disabled={starting || !path.trim()}>
@@ -1102,14 +1544,71 @@ export function LibraryImportPage() {
 
             {startError && <p className="form-error" role="alert">{startError}</p>}
 
+            {detectedFolders && detectedFolders.length > 0 && (
+              <div className="libimp-detect-grid" role="region" aria-label="Detected media libraries">
+                <div className="libimp-detect-head">
+                  <strong>Detected {plural(detectedFolders.length, 'library folder')} inside <code>{path}</code></strong>
+                  <div className="toolbar">
+                    {detectedFolders.length > 1 && (
+                      <button
+                        type="button"
+                        className="pill pill-brand pill-sm"
+                        disabled={!detectedFolders.some((d) => detectedSelected[d.path])}
+                        onClick={() => void startBatchQueue(detectedFolders.filter((d) => detectedSelected[d.path]))}
+                      >
+                        Queue &amp; scan selected ({detectedFolders.filter((d) => detectedSelected[d.path]).length})
+                      </button>
+                    )}
+                    <button type="button" className="link-btn" onClick={() => setDetectedFolders(null)}>Dismiss</button>
+                  </div>
+                </div>
+                <div className="libimp-detect-cards">
+                  {detectedFolders.map((d) => {
+                    const meta = KIND_META.find((m) => m.id === d.kind)!;
+                    const checked = Boolean(detectedSelected[d.path]);
+                    return (
+                      <div key={d.path} className={`libimp-detect-card libimp-accent-${meta.accent}`}>
+                        <div className="libimp-detect-left">
+                          {detectedFolders.length > 1 && (
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              aria-label={`Include ${d.name} in import queue`}
+                              onChange={(e) => setDetectedSelected((s) => ({ ...s, [d.path]: e.target.checked }))}
+                            />
+                          )}
+                          <div>
+                            <div className="libimp-detect-title">
+                              <strong>{d.name}</strong>
+                              <span className="tag">{meta.label}</span>
+                            </div>
+                            <small className="muted block"><code>{d.path}</code></small>
+                            <small className="muted block">{plural(d.estimatedItems, 'item')} · {d.reason}</small>
+                          </div>
+                        </div>
+                        <button type="button" className="pill pill-glass pill-sm" onClick={() => void startScan(undefined, d.path, d.kind)}>
+                          Scan now
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {browsing && (
-              <FolderBrowser initialPath={path} onPick={(p) => setPath(p)} onClose={() => setBrowsing(false)} />
+              <FolderBrowser
+                initialPath={path}
+                onPick={(p) => setPath(p)}
+                onDetect={(p) => void detectSubfolders(p)}
+                onClose={() => setBrowsing(false)}
+              />
             )}
 
             <div className="libimp-features">
-              <span><strong>Deep matching</strong> — reads <code>{'{tmdb-…}'}</code>, <code>.nfo</code>, container/audio tags, TVDB romaji &amp; discography cross-checks</span>
-              <span><strong>Smart layouts</strong> — handles loose movies &amp; grouped TV episodes, <code>A–Z</code> collections, and skips NAS junk (<code>@eaDir</code>, <code>#recycle</code>)</span>
-              <span><strong>Visual confirmation</strong> — multiple matches open full cover art with <code>1–6</code> keyboard selection and duplicate detection</span>
+              <span><strong>Deep matching</strong> — reads <code>{'{tmdb-…}'}</code>, <code>.nfo</code>, container/audio tags, runtime tie-breaks, TVDB romaji &amp; discography</span>
+              <span><strong>Smart layouts</strong> — handles loose movies, grouped TV episodes, anime absolute numbering, <code>BDMV</code>/<code>VIDEO_TS</code> rips &amp; skips NAS junk</span>
+              <span><strong>Visual confirmation</strong> — multiple matches open full cover art with <code>1–6</code> keyboard selection, bulk tags &amp; duplicate controls</span>
             </div>
           </section>
 
@@ -1118,11 +1617,9 @@ export function LibraryImportPage() {
             <section className="libimp-card libimp-recent">
               <div className="libimp-progress-head">
                 <h2 className="libimp-summary-title">Resume a recent scan</h2>
-                {ignoredPaths && ignoredPaths.length > 0 && (
-                  <button type="button" className="link-btn" onClick={() => setShowIgnored((v) => !v)}>
-                    {showIgnored ? 'Hide' : 'Manage'} ignored folders ({ignoredPaths.length})
-                  </button>
-                )}
+                <button type="button" className="link-btn" onClick={() => setShowIgnored((v) => !v)}>
+                  {showIgnored ? 'Hide' : 'Manage'} ignore rules{totalIgnoreRules ? ` (${totalIgnoreRules})` : ''}
+                </button>
               </div>
               <ul className="rows">
                 {recentScans.map((rs) => (
@@ -1134,7 +1631,7 @@ export function LibraryImportPage() {
                         {rs.counts.review ? ` · ${rs.counts.review} needing confirmation` : ''} · {rs.phase === 'done' ? 'Imported' : 'Ready to review'} · {ago(rs.updatedAt)}
                       </small>
                     </div>
-                    <button type="button" className="pill pill-glass pill-sm" onClick={() => void hydrateSession(rs.id, true)}>
+                    <button type="button" className="pill pill-glass pill-sm" onClick={() => void fetchSessionPage(rs.id, { filter: 'all', q: '', pageIdx: 0 })}>
                       {rs.phase === 'done' ? 'View summary' : 'Resume review'}
                     </button>
                   </li>
@@ -1143,26 +1640,22 @@ export function LibraryImportPage() {
             </section>
           )}
 
-          {(!recentScans || !recentScans.length) && ignoredPaths && ignoredPaths.length > 0 && (
+          {(!recentScans || !recentScans.length) && (
             <div style={{ marginTop: 14 }}>
               <button type="button" className="link-btn" onClick={() => setShowIgnored((v) => !v)}>
-                {showIgnored ? 'Hide' : 'Manage'} ignored folders ({ignoredPaths.length})
+                {showIgnored ? 'Hide' : 'Manage'} ignore rules{totalIgnoreRules ? ` (${totalIgnoreRules})` : ''}
               </button>
             </div>
           )}
 
-          {showIgnored && ignoredPaths && ignoredPaths.length > 0 && (
-            <section className="libimp-card libimp-recent">
-              <h3 className="libimp-summary-title">Ignored folders</h3>
-              <ul className="rows">
-                {ignoredPaths.map((p) => (
-                  <li key={p} className="row">
-                    <div className="row-main"><code>{p}</code></div>
-                    <button type="button" className="pill pill-glass pill-sm" onClick={() => void unignoreFolder(p)}>Un-ignore</button>
-                  </li>
-                ))}
-              </ul>
-            </section>
+          {showIgnored && (
+            <IgnoreManagerCard
+              ignoredPaths={ignoredPaths ?? []}
+              ignorePatterns={ignorePatterns ?? []}
+              onUnignorePath={(p) => void unignoreFolder(p)}
+              onSavePatterns={saveIgnorePatterns}
+              onClose={() => setShowIgnored(false)}
+            />
           )}
         </>
       )}
@@ -1226,8 +1719,15 @@ export function LibraryImportPage() {
             {summary.importResult.skipped > 0 ? ` (${summary.importResult.skipped.toLocaleString()} updated/skipped)` : ''}
             {' '}and indexed <strong>{plural(summary.importResult.files, 'file')}</strong>
             {summary.importResult.moved > 0 ? `, organizing ${plural(summary.importResult.moved, 'file')}` : ''}.
-            {' '}Artwork, cast, and episode lists are finishing in the background.
+            {summary.importResult.probeQueued ? ` Queued ${plural(summary.importResult.probeQueued, 'MediaInfo probe')}.` : ''}
           </p>
+
+          <EnrichmentProgress sessionId={summary.id} onFinished={() => setUnmappedRefresh((n) => n + 1)} />
+
+          {summary.kind === 'series' && (
+            <UnmappedEpisodesPanel sessionId={summary.id} refreshKey={unmappedRefresh} />
+          )}
+
           {summary.importResult.failed.length > 0 && (
             <div className="callout">
               <strong>{plural(summary.importResult.failed.length, 'item')} couldn’t be imported:</strong>
@@ -1237,7 +1737,16 @@ export function LibraryImportPage() {
             </div>
           )}
           <div className="toolbar">
-            <Link to={kindInfo.libraryTo} className="pill pill-brand pill-lg">Open {kindInfo.label} library</Link>
+            {nextBatchItem && (
+              <button
+                type="button"
+                className="pill pill-brand pill-lg"
+                onClick={() => void startScan(undefined, nextBatchItem.path, nextBatchItem.kind)}
+              >
+                Next queued library: {nextBatchItem.name} →
+              </button>
+            )}
+            <Link to={kindInfo.libraryTo} className={`pill ${nextBatchItem ? 'pill-glass' : 'pill-brand'} pill-lg`}>Open {kindInfo.label} library</Link>
             <button type="button" className="pill pill-glass pill-lg" onClick={resetToSetup}>Import another folder</button>
           </div>
         </section>
@@ -1254,56 +1763,81 @@ export function LibraryImportPage() {
               </div>
               <div>
                 <h2 className="libimp-summary-title">
-                  {plural(effectiveItems.length, kindInfo.noun, kindInfo.plural)} found in <code>{summary.path}</code>
+                  {plural(stats.total, kindInfo.noun, kindInfo.plural)} found in <code>{summary.path}</code>
                 </h2>
                 <p className="muted">
-                  {bytes(stats.totalSize)} across {plural(effectiveItems.reduce((s, i) => s + i.fileCount, 0), 'media file')}
+                  {bytes(stats.totalSize)} across {plural(stats.totalFiles, 'media file')}
                   {' '}· scanned in {formatDuration(summary.elapsedMs)} · progress saved automatically
                 </p>
               </div>
             </div>
             <div className="toolbar">
-              {ignoredPaths && ignoredPaths.length > 0 && (
-                <button type="button" className="pill pill-glass" onClick={() => setShowIgnored((v) => !v)}>
-                  Ignored ({ignoredPaths.length})
-                </button>
-              )}
+              <a
+                className="pill pill-glass"
+                href={`api/library-import/${summary.id}/export?format=csv&filter=${tab}${debouncedSearch ? `&q=${encodeURIComponent(debouncedSearch)}` : ''}`}
+                download
+              >
+                Export CSV
+              </a>
+              <a
+                className="pill pill-glass"
+                href={`api/library-import/${summary.id}/export?format=json&filter=${tab}${debouncedSearch ? `&q=${encodeURIComponent(debouncedSearch)}` : ''}`}
+                download
+              >
+                JSON
+              </a>
+              <button type="button" className="pill pill-glass" onClick={() => setShowIgnored((v) => !v)}>
+                Ignore rules{totalIgnoreRules ? ` (${totalIgnoreRules})` : ''}
+              </button>
               <button type="button" className="pill pill-glass" onClick={() => void startScan(undefined, summary.path, summary.kind)}>Rescan</button>
               <button type="button" className="pill pill-glass" onClick={resetToSetup}>Change folder</button>
             </div>
           </section>
 
-          {showIgnored && ignoredPaths && ignoredPaths.length > 0 && (
-            <section className="libimp-card libimp-recent" style={{ marginBottom: 14 }}>
-              <h3 className="libimp-summary-title">Ignored folders</h3>
-              <ul className="rows">
-                {ignoredPaths.map((p) => (
-                  <li key={p} className="row">
-                    <div className="row-main"><code>{p}</code></div>
-                    <button type="button" className="pill pill-glass pill-sm" onClick={() => void unignoreFolder(p)}>Un-ignore</button>
-                  </li>
-                ))}
-              </ul>
+          {/* Wrong media-type guard banner */}
+          {summary.kindHint && (
+            <section className="libimp-kind-hint-banner" role="alert">
+              <div>
+                <strong>Wrong media type?</strong>
+                <p className="muted">{summary.kindHint.reason}</p>
+              </div>
+              <button
+                type="button"
+                className="pill pill-white pill-sm"
+                onClick={() => void startScan(undefined, summary.path, summary.kindHint!.suggestedKind)}
+              >
+                Switch to {KIND_META.find((m) => m.id === summary.kindHint!.suggestedKind)?.label} &amp; rescan
+              </button>
             </section>
           )}
 
-          {!effectiveItems.length ? (
+          {showIgnored && (
+            <IgnoreManagerCard
+              ignoredPaths={ignoredPaths ?? []}
+              ignorePatterns={ignorePatterns ?? []}
+              onUnignorePath={(p) => void unignoreFolder(p)}
+              onSavePatterns={saveIgnorePatterns}
+              onClose={() => setShowIgnored(false)}
+            />
+          )}
+
+          {stats.total === 0 ? (
             <div className="empty-card">
               <p className="empty">No {kindInfo.plural} were found in <code>{summary.path}</code>. Check that you selected the right media type and folder.</p>
             </div>
           ) : (
             <>
               {/* Needs confirmation walkthrough callout */}
-              {confirmQueue.length > 0 && (
+              {stats.confirmCount > 0 && (
                 <section className="libimp-confirm-banner" role="region" aria-label="Titles needing confirmation">
                   <div>
-                    <strong>{plural(confirmQueue.length, kindInfo.noun, kindInfo.plural)} need confirmation</strong>
+                    <strong>{plural(stats.confirmCount, kindInfo.noun, kindInfo.plural)} need confirmation</strong>
                     <p className="muted">
                       Multiple possible titles were found on disk. Open the cover-art chooser to pick with one click (or press <code>1–6</code>).
                     </p>
                   </div>
                   <button type="button" className="pill pill-white" onClick={startConfirmWalkthrough}>
-                    Review covers ({confirmQueue.length})
+                    Review covers ({stats.confirmCount})
                   </button>
                 </section>
               )}
@@ -1318,8 +1852,8 @@ export function LibraryImportPage() {
                     </p>
                   </div>
                   <div className="toolbar">
-                    <button type="button" className="pill pill-glass pill-sm" onClick={() => setTab('duplicates')}>Show duplicates</button>
-                    <button type="button" className="pill pill-white pill-sm" onClick={resolveDuplicatesKeepBest}>Keep best quality only</button>
+                    <button type="button" className="pill pill-glass pill-sm" onClick={() => { setTab('duplicates'); setPage(0); }}>Show duplicates</button>
+                    <button type="button" className="pill pill-white pill-sm" onClick={() => void resolveDuplicatesKeepBest()}>Keep best quality only</button>
                   </div>
                 </section>
               )}
@@ -1359,7 +1893,7 @@ export function LibraryImportPage() {
                 </label>
 
                 {organizeWithNaming && (
-                  <button type="button" className="pill pill-glass pill-sm" disabled={previewBusy || !selectedItems.length} onClick={() => void loadOrganizePreview()}>
+                  <button type="button" className="pill pill-glass pill-sm" disabled={previewBusy || !stats.selectedCount} onClick={() => void loadOrganizePreview()}>
                     {previewBusy ? 'Building preview…' : 'Preview renames'}
                   </button>
                 )}
@@ -1370,6 +1904,31 @@ export function LibraryImportPage() {
                     <span>Organize {plural(stats.loose, 'loose item')} into folders</span>
                   </label>
                 )}
+
+                <label className="switch">
+                  <input type="checkbox" checked={probeMediaInfo} onChange={(e) => setProbeMediaInfo(e.target.checked)} />
+                  <span>Probe MediaInfo in background</span>
+                </label>
+
+                <div className="libimp-tag-field">
+                  <label htmlFor="libimp-tags">Tags</label>
+                  <div className="libimp-tag-input-wrap">
+                    {importTags.map((t) => (
+                      <span key={t} className="libimp-tag-chip">
+                        #{t}
+                        <button type="button" aria-label={`Remove tag ${t}`} onClick={() => setImportTags((prev) => prev.filter((x) => x !== t))}>×</button>
+                      </span>
+                    ))}
+                    <input
+                      id="libimp-tags"
+                      value={tagDraft}
+                      onChange={(e) => setTagDraft(e.target.value)}
+                      onKeyDown={onTagKeyDown}
+                      onBlur={addDraftTag}
+                      placeholder={importTags.length ? 'Add tag…' : 'Tag imported items (e.g. 4k, anime)…'}
+                    />
+                  </div>
+                </div>
               </section>
 
               {organizePreview && (
@@ -1379,25 +1938,25 @@ export function LibraryImportPage() {
               {/* Filter Tabs & Search */}
               <div className="libimp-toolbar">
                 <div className="chips" role="tablist" aria-label="Filter matches">
-                  <button role="tab" aria-selected={tab === 'all'} aria-pressed={tab === 'all'} onClick={() => setTab('all')}>
-                    All <span className="libimp-cnt">{effectiveItems.length.toLocaleString()}</span>
+                  <button role="tab" aria-selected={tab === 'all'} aria-pressed={tab === 'all'} onClick={() => { setTab('all'); setPage(0); }}>
+                    All <span className="libimp-cnt">{stats.total.toLocaleString()}</span>
                   </button>
-                  <button role="tab" aria-selected={tab === 'ready'} aria-pressed={tab === 'ready'} onClick={() => setTab('ready')}>
+                  <button role="tab" aria-selected={tab === 'ready'} aria-pressed={tab === 'ready'} onClick={() => { setTab('ready'); setPage(0); }}>
                     Ready <span className="libimp-cnt s-available">{stats.ready.toLocaleString()}</span>
                   </button>
-                  <button role="tab" aria-selected={tab === 'review'} aria-pressed={tab === 'review'} onClick={() => setTab('review')}>
+                  <button role="tab" aria-selected={tab === 'review'} aria-pressed={tab === 'review'} onClick={() => { setTab('review'); setPage(0); }}>
                     Needs confirmation <span className={`libimp-cnt ${stats.review ? 's-wanted' : ''}`}>{stats.review.toLocaleString()}</span>
                   </button>
-                  <button role="tab" aria-selected={tab === 'unmatched'} aria-pressed={tab === 'unmatched'} onClick={() => setTab('unmatched')}>
+                  <button role="tab" aria-selected={tab === 'unmatched'} aria-pressed={tab === 'unmatched'} onClick={() => { setTab('unmatched'); setPage(0); }}>
                     Unmatched <span className={`libimp-cnt ${stats.unmatched ? 's-problem' : ''}`}>{stats.unmatched.toLocaleString()}</span>
                   </button>
                   {stats.duplicates > 0 && (
-                    <button role="tab" aria-selected={tab === 'duplicates'} aria-pressed={tab === 'duplicates'} onClick={() => setTab('duplicates')}>
+                    <button role="tab" aria-selected={tab === 'duplicates'} aria-pressed={tab === 'duplicates'} onClick={() => { setTab('duplicates'); setPage(0); }}>
                       Duplicates <span className="libimp-cnt s-wanted">{stats.duplicates.toLocaleString()}</span>
                     </button>
                   )}
                   {stats.existing > 0 && (
-                    <button role="tab" aria-selected={tab === 'existing'} aria-pressed={tab === 'existing'} onClick={() => setTab('existing')}>
+                    <button role="tab" aria-selected={tab === 'existing'} aria-pressed={tab === 'existing'} onClick={() => { setTab('existing'); setPage(0); }}>
                       In library <span className="libimp-cnt">{stats.existing.toLocaleString()}</span>
                     </button>
                   )}
@@ -1412,25 +1971,27 @@ export function LibraryImportPage() {
                     placeholder="Filter folders or titles…"
                     aria-label="Filter folders or titles"
                   />
-                  <button type="button" className="link-btn" onClick={selectAllReady}>Select matched</button>
-                  <button type="button" className="link-btn" onClick={clearSelection}>Clear</button>
+                  <button type="button" className="link-btn" onClick={() => void selectAllReady()}>Select matched</button>
+                  <button type="button" className="link-btn" onClick={() => void clearSelection()}>Clear</button>
                 </div>
               </div>
 
-              {/* Match Rows */}
-              <div className="libimp-list">
-                {!visible.length ? (
-                  <div className="empty-card"><p className="empty">No items match this filter.</p></div>
-                ) : visible.map((it) => {
-                  const ov = perItem[it.id];
+              {/* Match Rows (Server-paginated) */}
+              <div className={`libimp-list ${pageLoading ? 'is-loading' : ''}`}>
+                {!pageItems.length ? (
+                  <div className="empty-card"><p className="empty">{pageLoading ? 'Loading items…' : 'No items match this filter.'}</p></div>
+                ) : pageItems.map((it) => {
+                  const ov = it.perItem ?? undefined;
                   const isDupe = !it.alreadyInLibrary && Boolean(it.duplicateGroupKey || it.duplicateOfExistingWorkId);
-                  const isOn = Boolean(selected[it.id]) && !it.alreadyInLibrary && Boolean(it.match) && ov?.duplicateMode !== 'skip';
+                  const isOn = Boolean(it.selected);
                   const isEditing = editingId === it.id;
                   const showRowOpts = optionsRowId === it.id;
+                  const showEpisodes = episodesRowId === it.id;
                   const needsConfirm = !it.alreadyInLibrary && (it.confidence === 'review' || it.confidence === 'unmatched');
                   const totalCovers = (it.match ? 1 : 0) + it.alternatives.length;
-                  const queueIdx = confirmQueue.findIndex((x) => x.id === it.id);
-                  const hasCustomOverrides = Boolean(ov?.targetId !== undefined || ov?.monitored !== undefined || ov?.monitorPreset);
+                  const queueIdx = confirmQueueIds.indexOf(it.id);
+                  const effectiveOrdering = ov?.ordering ?? it.episodeAnalysis?.suggestedOrdering;
+                  const hasCustomOverrides = Boolean(ov?.targetId !== undefined || ov?.monitored !== undefined || ov?.monitorPreset || ov?.ordering);
                   const metaParts = [
                     it.kind === 'series'
                       ? `${plural(it.seasonCount, 'season')} · ${plural(it.fileCount, 'episode')}`
@@ -1450,10 +2011,10 @@ export function LibraryImportPage() {
                           aria-label={`Select ${it.name}`}
                           onChange={(e) => {
                             const on = e.target.checked;
-                            setSelected((s) => ({ ...s, [it.id]: on }));
-                            if (on && ov?.duplicateMode === 'skip') {
-                              setPerItem((p) => ({ ...p, [it.id]: { ...p[it.id], duplicateMode: 'replace' } }));
-                            }
+                            setPageItems((cur) => cur.map((row) => (row.id === it.id ? { ...row, selected: on } : row)));
+                            const delta: { selected: Record<string, boolean>; perItem?: Record<string, PerItemOverride> } = { selected: { [it.id]: on } };
+                            if (on && ov?.duplicateMode === 'skip') delta.perItem = { [it.id]: { duplicateMode: 'replace' } };
+                            void sendEditDelta(delta, { reloadPage: false });
                           }}
                         />
                       </div>
@@ -1463,7 +2024,15 @@ export function LibraryImportPage() {
                         <div className="libimp-disk-title">
                           <span className="libimp-folder-name" title={it.path}>{it.name}</span>
                           {it.isLooseFile && <span className="tag tag-info">{it.kind === 'series' ? 'Loose episodes' : 'Loose file'}</span>}
+                          {it.discRip && <span className="tag tag-info">{it.discRip === 'bluray' ? 'Blu-ray Disc' : 'DVD Disc'}</span>}
+                          {it.isCompilation && <span className="tag tag-info">Compilation</span>}
+                          {it.flatAlbumDirs && it.flatAlbumDirs.length > 0 && <span className="tag tag-info">Flat albums</span>}
                           {it.quality && <span className="q-chip">{it.quality}</span>}
+                          {it.episodeAnalysis?.suggestedOrdering === 'absolute' && <span className="tag tag-info">Anime · Absolute</span>}
+                          {it.episodeAnalysis?.numberingStyle === 'daily' && <span className="tag">Daily</span>}
+                          {it.episodeAnalysis && it.episodeAnalysis.unparsedCount > 0 && (
+                            <span className="libimp-badge libimp-badge-warn">{it.episodeAnalysis.unparsedCount} unparsed</span>
+                          )}
                           {isDupe && (
                             <span className={`libimp-badge ${it.recommendedBest ? 'libimp-badge-ok' : 'libimp-badge-warn'}`}>
                               {it.duplicateOfExistingWorkId ? 'In library (other folder)' : it.recommendedBest ? 'Duplicate · Best' : 'Duplicate'}
@@ -1471,7 +2040,19 @@ export function LibraryImportPage() {
                           )}
                         </div>
                         {it.relPath !== it.name && <small className="muted libimp-relpath">{it.relPath}</small>}
-                        <small className="muted">{metaParts.join(' · ')}</small>
+                        <div className="libimp-disk-meta-row">
+                          <small className="muted">{metaParts.join(' · ')}</small>
+                          {it.kind === 'series' && it.episodeAnalysis && (
+                            <button
+                              type="button"
+                              className="link-btn libimp-ep-toggle"
+                              aria-expanded={showEpisodes}
+                              onClick={() => setEpisodesRowId(showEpisodes ? null : it.id)}
+                            >
+                              {showEpisodes ? 'Hide episodes' : `Preview episodes (${it.episodeAnalysis.parsedCount}/${it.fileCount})`}
+                            </button>
+                          )}
+                        </div>
                         {it.signals.length > 0 && (
                           <div className="libimp-signals">
                             {it.signals.slice(0, 3).map((sig) => <span key={sig} className="libimp-sig">{sig}</span>)}
@@ -1489,7 +2070,7 @@ export function LibraryImportPage() {
                               type="button"
                               className="libimp-thumb-btn"
                               disabled={it.alreadyInLibrary}
-                              onClick={() => openConfirmFor(it.id, false)}
+                              onClick={() => { setWalkthroughMode(false); setEditingId(isEditing ? null : it.id); }}
                               aria-label={`Choose cover art for ${it.name}`}
                             >
                               <MatchThumb title={it.match.title} posterPath={it.match.posterPath} kind={it.kind} />
@@ -1515,8 +2096,10 @@ export function LibraryImportPage() {
                                     value={ov?.duplicateMode ?? (isOn ? 'replace' : 'skip')}
                                     onChange={(e) => {
                                       const mode = e.target.value as DuplicateMode;
-                                      setPerItem((p) => ({ ...p, [it.id]: { ...p[it.id], duplicateMode: mode } }));
-                                      setSelected((s) => ({ ...s, [it.id]: mode !== 'skip' }));
+                                      void sendEditDelta({
+                                        perItem: { [it.id]: { duplicateMode: mode } },
+                                        selected: { [it.id]: mode !== 'skip' },
+                                      });
                                     }}
                                   >
                                     <option value="replace">Import normally</option>
@@ -1550,7 +2133,7 @@ export function LibraryImportPage() {
                             type="button"
                             className="libimp-badge libimp-badge-warn libimp-badge-btn"
                             aria-expanded={isEditing}
-                            onClick={() => isEditing ? setEditingId(null) : openConfirmFor(it.id, false)}
+                            onClick={() => { setWalkthroughMode(false); setEditingId(isEditing ? null : it.id); }}
                           >
                             Needs confirmation{totalCovers > 1 ? ` · ${totalCovers} matches` : ''}
                           </button>
@@ -1559,7 +2142,7 @@ export function LibraryImportPage() {
                             type="button"
                             className="libimp-badge libimp-badge-err libimp-badge-btn"
                             aria-expanded={isEditing}
-                            onClick={() => isEditing ? setEditingId(null) : openConfirmFor(it.id, false)}
+                            onClick={() => { setWalkthroughMode(false); setEditingId(isEditing ? null : it.id); }}
                           >
                             Needs confirmation
                           </button>
@@ -1573,7 +2156,7 @@ export function LibraryImportPage() {
                               aria-expanded={isEditing}
                               onClick={() => {
                                 if (isEditing) { setEditingId(null); setWalkthroughMode(false); }
-                                else openConfirmFor(it.id, false);
+                                else { setWalkthroughMode(false); setEditingId(it.id); }
                               }}
                             >
                               {isEditing ? 'Close' : needsConfirm ? 'Choose match' : 'Change'}
@@ -1583,13 +2166,46 @@ export function LibraryImportPage() {
                               className="pill pill-glass pill-sm"
                               aria-expanded={showRowOpts}
                               onClick={() => setOptionsRowId(showRowOpts ? null : it.id)}
-                              title="Per-title quality, monitoring, or ignore"
+                              title="Per-title quality, monitoring, ordering, or ignore"
                             >
                               {showRowOpts ? 'Hide' : '•••'}
                             </button>
                           </div>
                         )}
                       </div>
+
+                      {/* Expandable TV episode parsing preview */}
+                      {showEpisodes && it.episodeAnalysis && (
+                        <div className="libimp-ep-drawer">
+                          <div className="libimp-ep-summary">
+                            <strong>Episode recognition: {it.episodeAnalysis.parsedCount} of {it.fileCount} files parsed</strong>
+                            <span className="muted">
+                              Detected pattern: <code>{it.episodeAnalysis.numberingStyle}</code>
+                              {effectiveOrdering ? ` · Ordering: ${effectiveOrdering}` : ''}
+                            </span>
+                          </div>
+                          {it.episodeAnalysis.parsedSamples.length > 0 && (
+                            <div className="libimp-ep-grid">
+                              {it.episodeAnalysis.parsedSamples.map((ep) => (
+                                <div key={`${ep.label}-${ep.file}`} className="libimp-ep-chip">
+                                  <span className="q-chip">{ep.label}</span>
+                                  <code title={ep.file}>{ep.file}</code>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {it.episodeAnalysis.unparsedSamples.length > 0 && (
+                            <div className="libimp-ep-unparsed">
+                              <strong className="s-wanted">Unparsed filenames ({it.episodeAnalysis.unparsedCount}):</strong>
+                              <div className="libimp-ep-grid">
+                                {it.episodeAnalysis.unparsedSamples.map((f) => (
+                                  <code key={f} className="libimp-ep-unparsed-file">{f}</code>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Per-title override & ignore drawer */}
                       {showRowOpts && !it.alreadyInLibrary && (
@@ -1598,29 +2214,43 @@ export function LibraryImportPage() {
                             <label>Quality target</label>
                             <select
                               value={ov?.targetId ?? ''}
-                              onChange={(e) => setPerItem((p) => ({ ...p, [it.id]: { ...p[it.id], targetId: e.target.value || undefined } }))}
+                              onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { targetId: e.target.value || undefined } } })}
                             >
                               <option value="">Use import default</option>
                               {targets?.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                             </select>
                           </div>
                           {it.kind === 'series' ? (
-                            <div className="libimp-default-field">
-                              <label>Monitor preset</label>
-                              <select
-                                value={ov?.monitorPreset ?? ''}
-                                onChange={(e) => setPerItem((p) => ({ ...p, [it.id]: { ...p[it.id], monitorPreset: (e.target.value || undefined) as MonitorPreset | undefined } }))}
-                              >
-                                <option value="">Use import default</option>
-                                {MONITOR_PRESETS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-                              </select>
-                            </div>
+                            <>
+                              <div className="libimp-default-field">
+                                <label>Monitor preset</label>
+                                <select
+                                  value={ov?.monitorPreset ?? ''}
+                                  onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { monitorPreset: (e.target.value || undefined) as MonitorPreset | undefined } } })}
+                                >
+                                  <option value="">Use import default</option>
+                                  {MONITOR_PRESETS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                                </select>
+                              </div>
+                              <div className="libimp-default-field">
+                                <label>Episode ordering</label>
+                                <select
+                                  value={ov?.ordering ?? ''}
+                                  onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { ordering: (e.target.value || undefined) as EpisodeOrdering | undefined } } })}
+                                >
+                                  <option value="">Auto ({it.episodeAnalysis?.suggestedOrdering === 'absolute' ? 'Absolute' : 'Aired'})</option>
+                                  <option value="aired">Aired (S01E01)</option>
+                                  <option value="absolute">Absolute (Anime)</option>
+                                  <option value="dvd">DVD order</option>
+                                </select>
+                              </div>
+                            </>
                           ) : (
                             <label className="switch">
                               <input
                                 type="checkbox"
                                 checked={ov?.monitored ?? monitored}
-                                onChange={(e) => setPerItem((p) => ({ ...p, [it.id]: { ...p[it.id], monitored: e.target.checked } }))}
+                                onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { monitored: e.target.checked } } })}
                               />
                               <span>Monitor this {kindInfo.noun}</span>
                             </label>
@@ -1635,12 +2265,13 @@ export function LibraryImportPage() {
                       {isEditing && (
                         <div className="libimp-popup-slot">
                           <ConfirmMatchPopup
+                            sessionId={summary.id}
                             item={it}
                             noun={kindInfo.noun}
                             queuePosition={queueIdx >= 0 ? queueIdx + 1 : undefined}
-                            queueTotal={queueIdx >= 0 ? confirmQueue.length : undefined}
-                            onSelect={(c) => applyManualMatch(it.id, c)}
-                            onSkipNext={queueIdx >= 0 && confirmQueue.length > 1 ? () => skipToNextConfirm(it.id) : undefined}
+                            queueTotal={queueIdx >= 0 ? stats.confirmCount : undefined}
+                            onSelect={(c) => void applyManualMatch(it.id, c)}
+                            onSkipNext={needsConfirm && stats.confirmCount > 1 ? () => skipToNextConfirm(it.id) : undefined}
                             onClose={() => { setEditingId(null); setWalkthroughMode(false); }}
                           />
                         </div>
@@ -1650,14 +2281,14 @@ export function LibraryImportPage() {
                 })}
               </div>
 
-              {/* Pagination for huge libraries */}
+              {/* Server-side Pagination for huge libraries */}
               {pageCount > 1 && (
                 <div className="toolbar pager">
                   <button type="button" className="pill pill-glass" disabled={page === 0} onClick={() => { setPage((p) => Math.max(0, p - 1)); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>
                     Previous
                   </button>
                   <span className="muted">
-                    Page {page + 1} of {pageCount} ({filtered.length.toLocaleString()} shown)
+                    Page {page + 1} of {pageCount} ({filteredTotal.toLocaleString()} matching)
                   </span>
                   <button type="button" className="pill pill-glass" disabled={page >= pageCount - 1} onClick={() => { setPage((p) => Math.min(pageCount - 1, p + 1)); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>
                     Next
@@ -1668,21 +2299,23 @@ export function LibraryImportPage() {
               {/* Sticky Bottom Action Dock */}
               <div className="libimp-dock" role="region" aria-label="Import summary">
                 <div className="libimp-dock-info">
-                  <strong>{plural(selectedItems.length, kindInfo.noun, kindInfo.plural)} selected</strong>
+                  <strong>{plural(stats.selectedCount, kindInfo.noun, kindInfo.plural)} selected</strong>
                   <small className="muted">
-                    {plural(selectedFiles, 'file')} · {bytes(selectedBytes)}
+                    {plural(stats.selectedFiles, 'file')} · {bytes(stats.selectedBytes)}
                     {organizeWithNaming ? ' · Naming Studio organize ON'
-                      : organizeLooseFiles && selectedLoose > 0 ? ` · ${plural(selectedLoose, 'loose item')} will be organized` : ''}
+                      : organizeLooseFiles && stats.selectedLoose > 0 ? ` · ${plural(stats.selectedLoose, 'loose item')} will be organized` : ''}
+                    {importTags.length ? ` · ${plural(importTags.length, 'tag')}` : ''}
+                    {probeMediaInfo ? ' · MediaInfo probe ON' : ''}
                     {' '}· {summary.kind === 'series' ? MONITOR_PRESETS.find((m) => m.id === monitorPreset)?.label : (monitored ? 'Monitored' : 'Unmonitored')}
                   </small>
                 </div>
                 <button
                   type="button"
                   className="pill pill-brand pill-lg"
-                  disabled={!selectedItems.length || submitting}
+                  disabled={!stats.selectedCount || submitting}
                   onClick={() => void runImport()}
                 >
-                  {submitting ? 'Starting import…' : `Import ${plural(selectedItems.length, kindInfo.noun, kindInfo.plural)}`}
+                  {submitting ? 'Starting import…' : `Import ${plural(stats.selectedCount, kindInfo.noun, kindInfo.plural)}`}
                 </button>
               </div>
             </>

@@ -13,13 +13,14 @@ interface TrTorrent {
   downloadDir?: string;
   labels?: string[];
   uploadRatio?: number;
+  secondsSeeding?: number;
   error?: number;
   errorString?: string;
   peersSendingToUs?: number;
   rateDownload?: number;
 }
 
-const FIELDS = ['hashString', 'name', 'sizeWhenDone', 'leftUntilDone', 'percentDone', 'eta', 'status', 'downloadDir', 'labels', 'uploadRatio', 'error', 'errorString', 'peersSendingToUs', 'rateDownload'];
+const FIELDS = ['hashString', 'name', 'sizeWhenDone', 'leftUntilDone', 'percentDone', 'eta', 'status', 'downloadDir', 'labels', 'uploadRatio', 'secondsSeeding', 'error', 'errorString', 'peersSendingToUs', 'rateDownload'];
 
 function state(t: TrTorrent): QueueState {
   if (t.error === 3) return 'failed'; // 1-2 are tracker warnings/errors, 3 is a local error
@@ -103,6 +104,8 @@ export class TransmissionClient implements DownloadClient {
         const label = category ?? t.labels?.[0];
         if (label) item.category = label;
         if (t.uploadRatio !== undefined && t.uploadRatio >= 0) item.ratio = t.uploadRatio;
+        if (t.secondsSeeding !== undefined && t.secondsSeeding >= 0) item.seedingSeconds = t.secondsSeeding;
+        if (t.error === 1 || t.error === 2) item.trackerError = t.errorString || 'Tracker warning/error';
         if (t.error && t.errorString) item.errorMessage = t.errorString;
         return item;
       });
