@@ -34,36 +34,34 @@ export type LibraryEntry = {
 const KIND = { movie: 'movie', tv: 'series' } as const;
 const TYPE: Record<string, LibraryEntry['type']> = { movie: 'movie', series: 'tv', artist: 'music', album: 'music' };
 
-// Aired, monitored episodes of a series and how many have a file. Unnesting the work's files once beats testing
-// every episode against every file's unit_ids; `w.kind = 'series'` is a one-time filter, so movies skip it.
+// Aired, monitored episodes of a series and how many have a file. `unit.file_count` is maintained by triggers on `file`;
+// `w.kind = 'series'` is a one-time filter, so movies skip it.
 const EPISODES = `
-    select count(*)::int as total, count(h.id)::int as have
-    from unit u left join (select distinct unnest(f.unit_ids) as id from file f where f.work_id = w.id) h on h.id = u.id
+    select count(*)::int as total, count(*) filter (where u.file_count > 0)::int as have
+    from unit u
     where w.kind = 'series' and u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date`;
 
-// The same, for every series at once: one pass over units joined to the set of every file's units. Joined on work_id and
-// grouped by it, so Postgres drops the join entirely when a query doesn't read these columns.
-// ponytail: a join, not `u.id in (select unnest(...))`: that is only hashed while the set fits in work_mem; past ~200k files
-// Postgres re-scans every file for every episode (minutes on a 4M-episode library). A join spills to disk instead.
+// Series with at least one aired, monitored episode still missing a file. Backed by `work_missing_episode`
+// (O(incomplete series) instead of scanning all episodes and files on every read).
+// Unique on work_id so Postgres drops the join entirely when a query doesn't read these columns.
 export const ALL_EPISODES = `
-    select u.work_id, count(*)::int as total, count(h.id)::int as have
-    from unit u left join (select distinct unnest(unit_ids) as id from file) h on h.id = u.id
-    where u.kind = 'episode' and u.monitored and u.air_date <= current_date
-      and u.work_id in (select work_id from file) -- a series with no files is wanted whatever its episodes say
-    group by u.work_id`;
-export const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
+    select work_id, 1 as total, 0 as have
+    from work_missing_episode
+    where earliest_air_date <= current_date`;
+export const ALL_FILES = `select work_id, size_on_disk::float8 as size, file_count as files from work_file_stats`;
 
 const SELECT = `
   select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, coalesce(w.tags, '{}') as tags, e.value as tmdb_id,
          coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
          coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
          coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
-         coalesce((select sum(f.size) from file f where f.work_id = w.id), 0)::float8 as size,
-         (select count(*) from file f where f.work_id = w.id)::int as files,
+         coalesce(fs.size_on_disk, 0)::float8 as size,
+         coalesce(fs.file_count, 0)::int as files,
          ep.total, ep.have,
          (select f.facts->>'resolution' from file f where f.work_id = w.id and f.facts ? 'resolution'
           group by 1 order by count(*) desc, array_position(array['2160p','1080p','720p','576p','480p'], f.facts->>'resolution') limit 1) as resolution
   from work w
+  left join work_file_stats fs on fs.work_id = w.id
   left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
   left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
   left join lateral (${EPISODES}) ep on true
