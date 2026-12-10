@@ -8,6 +8,7 @@ import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 
 export type SmartCollectionRules = {
   genres?: string[];
+  tags?: string[];
   resolution?: string;
   hdr?: string;
   minRating?: number;
@@ -74,6 +75,12 @@ export async function evaluateSmartCollection(
     const lower = r.genres.map((g) => g.trim().toLowerCase()).filter(Boolean);
     if (lower.length) {
       ruleConds.push(`exists (select 1 from jsonb_array_elements(coalesce(s.payload->'genres', '[]'::jsonb)) g where lower(g->>'name') = any (${p(lower)}::text[]))`);
+    }
+  }
+  if (r.tags?.length) {
+    const lower = r.tags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+    if (lower.length) {
+      ruleConds.push(`w.tags && ${p(lower)}::text[]`);
     }
   }
   if (r.resolution) {
@@ -287,6 +294,7 @@ const rulesSchema = {
   additionalProperties: false,
   properties: {
     genres: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 60 } },
+    tags: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 40 } },
     resolution: { type: 'string', maxLength: 20 },
     hdr: { type: 'string', maxLength: 20 },
     minRating: { type: 'number', minimum: 0, maximum: 10 },

@@ -28,6 +28,7 @@ export type LibraryEntry = {
   episodes: { have: number; total: number } | null;
   /** The resolution most of its files have (best wins a tie), for the badge beside "In library". */
   resolution: string | null;
+  tags: string[];
 };
 
 const KIND = { movie: 'movie', tv: 'series' } as const;
@@ -53,7 +54,7 @@ export const ALL_EPISODES = `
 export const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
 
 const SELECT = `
-  select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, e.value as tmdb_id,
+  select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, coalesce(w.tags, '{}') as tags, e.value as tmdb_id,
          coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
          coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
          coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
@@ -69,7 +70,7 @@ const SELECT = `
   where w.added_at is not null and w.status = 'active'`;
 
 type Row = {
-  id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tmdb_id: string | null;
+  id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null;
   overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null; resolution: string | null;
 };
 
@@ -94,6 +95,7 @@ const toEntry = (r: Row): LibraryEntry => ({
   sizeOnDisk: r.size,
   episodes: r.kind === 'series' ? { have: r.have ?? 0, total: r.total ?? 0 } : null,
   resolution: r.resolution,
+  tags: r.tags ?? [],
 });
 
 /**
@@ -116,7 +118,7 @@ export async function listLibrary(db: Db, allowed: Allowed = null): Promise<Libr
 }
 
 export type LibraryQuery = {
-  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; monitored?: boolean;
+  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; tag?: string; monitored?: boolean;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
 };
 
@@ -133,6 +135,7 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   if (text) where.push(`strpos(lower(w.title), lower(${arg(text)})) > 0`);
   if (q.decade) where.push(`w.year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
   if (q.genre) where.push(`w.genres @> array[${arg(q.genre)}::text]`); // @>, not = any: only @> uses the GIN index
+  if (q.tag) where.push(`w.tags @> array[${arg(q.tag.trim().toLowerCase())}::text]`);
   if (q.monitored !== undefined) where.push(`w.monitored = ${arg(q.monitored)}`);
   if (allowed) where.push(withinAllowed(arg(allowed)));
   const sort = q.sort ?? 'added';
@@ -160,8 +163,11 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   const { rows: g } = await db.query<{ genre: string }>(
     `select distinct unnest(genres) as genre from work where added_at is not null and status = 'active' and kind = any ($1) order by 1`, [kinds],
   );
+  const { rows: tg } = await db.query<{ tag: string }>(
+    `select distinct unnest(tags) as tag from work where added_at is not null and status = 'active' and kind = any ($1) order by 1`, [kinds],
+  );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
-  return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre) };
+  return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre), tags: tg.map((r) => r.tag) };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

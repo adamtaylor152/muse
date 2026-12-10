@@ -108,8 +108,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PUT | `/api/me/trakt/history` | `{ enabled, past? }`: send the user's finished plays (Plex or Jellyfin, matched to a TMDB title) to their Trakt history, from now on, or with `past` everything already recorded too. Each play is sent once, every 15 minutes. 409 when Trakt isn't connected. Returns `{ history }`. |
 | DELETE | `/api/me/trakt` | Disconnects Trakt and revokes the token. |
 | GET | `/api/me/trakt/lists` | The user's Trakt watchlist, recommendations, own lists and liked lists as list summaries (`{ lists }`; public liked lists use MUSE's `trakt-<id>` copy). Empty when not connected. |
-| GET, PATCH | `/api/works/:id` | One library title with its files, seasons, history, and live `upgradeStatus` (`{ wanted, summary }`) for movies and albums. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions? }`. |
-| POST | `/api/works/bulk` | Admin. `{ workIds, action: monitor \| unmonitor \| set-target \| set-root \| search \| keep \| add-collection, targetId?, rootFolderId?, collectionId? }`: bulk operations across up to 500 library works. |
+| GET, PATCH | `/api/works/:id` | One library title with its files, seasons, history, `tags`, and live `upgradeStatus` (`{ wanted, summary }`) for movies and albums. Each unit carries `poster` (season art), `still` (episode image), `overview` and `runtime` once episodes have synced from TMDB. PATCH `{ monitored?, targetId?, ordering?: aired/dvd/absolute, versions?, tags? }`. |
+| GET | `/api/tags` | All library tags in use with title counts (`[{ tag, count }]`). |
+| POST | `/api/works/bulk` | Admin. `{ workIds, action: monitor \| unmonitor \| set-target \| set-root \| search \| keep \| add-collection \| add-tag \| remove-tag, targetId?, rootFolderId?, collectionId?, tag? }`: bulk operations across up to 500 library works. |
 | PATCH | `/api/units/:id` | `{ monitored }`: one season or episode. |
 | POST | `/api/works/:id/monitor-future` | Only download new episodes from now on. |
 | POST | `/api/works/:id/monitor-preset` | Admin. `{ preset: all \| future \| missing \| first-season \| latest-season \| none }`: apply a Sonarr-style monitoring preset across a series' seasons and episodes. |
@@ -165,7 +166,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/queue/pending` | Releases currently held by a Quality Target's release delay ("waiting for a better release"). |
 | POST | `/api/queue/pending/:id/grab` | Admin. Bypass the release delay and grab a pending release immediately. |
 | DELETE | `/api/queue/pending/:id` | Admin. Cancel a pending delayed release. |
+| GET | `/api/naming/presets` | Built-in naming format presets (`standard`, `plex`, `jellyfin`, `mediainfo`) and supported filename/folder tokens. |
+| POST | `/api/naming/preview` | `{ naming, colonReplacement? }`: render live Movie, TV, and Music sample paths for a naming format. |
+| GET, POST | `/api/rename/library` | Admin. Dry-run preview (`?limit`) or apply bulk renames (`{ workIds? }`) across the library to match the configured naming format. |
 | GET, POST | `/api/works/:id/rename` | Preview / apply renames to the naming format. |
+| POST | `/api/release/push` | Admin. `{ title, downloadUrl, protocol, indexer?, sizeBytes?, seeders?, publishDate?, infoHash?, dryRun? }`: evaluate an externally pushed release (e.g. `autobrr` or `cross-seed`) against monitored titles and grab or hold via delay rules immediately. |
 | GET | `/api/wanted` | `?tab=missing\|upgrades&type=all\|movie\|tv\|music&q&limit&offset`. |
 | GET | `/api/audit` | Admin. Unified Quality & Media Audit (`belowTarget`, `missingSrt4k`, `duplicates`, `unidentified`, and `summary`). |
 | POST | `/api/search/missing` | Search for everything missing. |
@@ -299,5 +304,13 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET | `/api/system/recycle-bin` | Admin. List recycled files across configured recycle bin(s) with size, original path, and deletion timestamp. |
 | POST | `/api/system/recycle-bin/restore` | Admin. `{ path, destination? }`: restore a recycled file back to its original library path and trigger a folder scan. |
 | DELETE | `/api/system/recycle-bin` | Admin. `{ path? }`: permanently delete one recycled file, or empty all recycle bins when omitted. |
+| GET | `/api/system/onboarding` | Admin. Live first-run setup checklist (`dismissed`, `complete`, `doneCount`, `totalRequired`, `steps`). |
+| POST | `/api/system/onboarding/dismiss` | Admin. `{ dismissed }`: hide or re-show the first-run setup checklist on Home. |
+
+### Movie franchises (`franchises.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/franchises` | Groups library movies by TMDB collection/franchise with completion counts and missing sequels. |
+| POST | `/api/franchises/:collectionId/monitor` | Admin. `{ monitored, addMissing?, name?, targetId?, rootFolderId? }`: monitor a movie franchise and optionally add and search all missing sequels. |
 
 Everything outside `/api` serves the web app (`web.ts`).

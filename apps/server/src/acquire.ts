@@ -634,13 +634,76 @@ export function multiEpisode(season: number, episodes: number[], style: Config['
   return `${first}-E${p(episodes.at(-1)!)}`;
 }
 
-export type NamingFormat = { movieFolder: string; movieFile: string; seriesFolder: string; seasonFolder: string; episodeFile: string };
+export type NamingFormat = {
+  movieFolder: string;
+  movieFile: string;
+  seriesFolder: string;
+  seasonFolder: string;
+  episodeFile: string;
+  artistFolder?: string;
+  albumFolder?: string;
+  trackFile?: string;
+};
+
 export const DEFAULT_NAMING: NamingFormat = {
   movieFolder: '{title} ({year})',
   movieFile: '{title} ({year}) [{quality}]',
   seriesFolder: '{title} ({year})',
   seasonFolder: 'Season {season:00}',
   episodeFile: '{title} - S{season:00}E{episode:00} - {episodeTitle} [{quality}]',
+  artistFolder: '{artist}',
+  albumFolder: '{album} ({year})',
+  trackFile: '{track:00} - {trackTitle}',
+};
+
+export const NAMING_PRESETS: Record<string, { label: string; description: string; format: NamingFormat }> = {
+  standard: {
+    label: 'Clean & readable (default)',
+    description: 'Simple, clean folder and file names with quality tags.',
+    format: { ...DEFAULT_NAMING },
+  },
+  plex: {
+    label: 'Plex recommended ({tmdb-id})',
+    description: 'Embeds {tmdb-...} / {tvdb-...} and {edition-...} tags so Plex never misidentifies a title.',
+    format: {
+      movieFolder: '{title} ({year}) {tmdb-{tmdbId}}',
+      movieFile: '{title} ({year}) {tmdb-{tmdbId}} {edition-{edition}} [{quality}]',
+      seriesFolder: '{title} ({year}) {tvdb-{tvdbId}}',
+      seasonFolder: 'Season {season:00}',
+      episodeFile: '{title} ({year}) - S{season:00}E{episode:00} - {episodeTitle} [{quality}]',
+      artistFolder: '{artist}',
+      albumFolder: '{album} ({year})',
+      trackFile: '{track:00} - {trackTitle}',
+    },
+  },
+  jellyfin: {
+    label: 'Jellyfin / Emby ([tmdbid-id])',
+    description: 'Uses official Jellyfin bracket ID tags so metadata matches instantly.',
+    format: {
+      movieFolder: '{title} ({year}) [tmdbid-{tmdbId}]',
+      movieFile: '{title} ({year}) [tmdbid-{tmdbId}] - [{quality}]',
+      seriesFolder: '{title} ({year}) [tvdbid-{tvdbId}]',
+      seasonFolder: 'Season {season:00}',
+      episodeFile: '{title} S{season:00}E{episode:00} {episodeTitle} [{quality}]',
+      artistFolder: '{artist}',
+      albumFolder: '{album} ({year})',
+      trackFile: '{track:00} - {trackTitle}',
+    },
+  },
+  mediainfo: {
+    label: 'Full MediaInfo & release group',
+    description: 'Includes resolution, HDR, video/audio codecs, channels, edition, and release group (TRaSH style).',
+    format: {
+      movieFolder: '{title} ({year}) {tmdb-{tmdbId}}',
+      movieFile: '{title} ({year}) {edition-{edition}} [{quality} {videoCodec} {audioCodec} {audioChannels}]-{releaseGroup}',
+      seriesFolder: '{title} ({year}) {tvdb-{tvdbId}}',
+      seasonFolder: 'Season {season:00}',
+      episodeFile: '{title} ({year}) - S{season:00}E{episode:00} - {episodeTitle} [{quality} {videoCodec} {audioCodec}]-{releaseGroup}',
+      artistFolder: '{artist}',
+      albumFolder: '{album} ({year}) [{audioFormat}]',
+      trackFile: '{track:00} - {trackTitle}',
+    },
+  },
 };
 
 export function formatName(fmt: string, v: Record<string, string | number | undefined>, colons: Config['media']['colonReplacement'] = 'delete'): string {
@@ -649,45 +712,109 @@ export function formatName(fmt: string, v: Record<string, string | number | unde
     if (val === undefined || val === '') return '';
     return pad && typeof val === 'number' ? String(val).padStart(pad.length, '0') : String(val);
   });
-  return unsafe(replaceColons(out, colons).replace(/\(\s*\)|\[\s*\]/g, '')).replace(/(\s+-)+\s*$/, '').replace(/ - (?=- )/g, '').replace(/ - (?=\[)/g, ' ');
+  return unsafe(
+    replaceColons(out, colons)
+      .replace(/\{(?:tmdb|tvdb|imdb|edition)-\s*\}/gi, '')
+      .replace(/\[(?:tmdbid|tvdbid|imdbid)-\s*\]/gi, '')
+      .replace(/\(\s*\)|\[\s*\]|\{\s*\}/g, ''),
+  )
+    .replace(/(\s*-\s*)+$/g, '')
+    .replace(/ - (?=- )/g, '')
+    .replace(/ - (?=\[)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function previewNaming(input: Partial<NamingFormat>, colons: Config['media']['colonReplacement'] = 'smart') {
+  const n = { ...DEFAULT_NAMING, ...input };
+  const movieVars = {
+    title: 'Dune: Part Two', year: 2024, quality: '2160p WEB-DL Dolby Vision', resolution: '2160p', source: 'WEB-DL',
+    hdr: 'Dolby Vision', videoCodec: 'H.265', audioCodec: 'Atmos', audioChannels: '5.1', edition: 'IMAX',
+    releaseGroup: 'FLUX', tmdbId: '693134', imdbId: 'tt15239678',
+  };
+  const tvVars = {
+    title: 'Severance', year: 2022, season: 2, episode: 1, episodeTitle: 'Hello, Ms. Cobel',
+    quality: '2160p WEB-DL HDR10', resolution: '2160p', source: 'WEB-DL', hdr: 'HDR10',
+    videoCodec: 'H.265', audioCodec: 'DD+', audioChannels: '5.1', releaseGroup: 'NTb',
+    tmdbId: '95396', tvdbId: '371980', imdbId: 'tt11280740',
+  };
+  const musicVars = {
+    artist: 'Radiohead', album: 'In Rainbows', title: 'In Rainbows', year: 2007,
+    track: 1, trackTitle: '15 Step', audioFormat: 'FLAC 24-bit',
+  };
+  return {
+    movie: `${formatName(n.movieFolder, movieVars, colons)}/${formatName(n.movieFile, movieVars, colons)}.mkv`,
+    episode: `${formatName(n.seriesFolder, tvVars, colons)}/${formatName(n.seasonFolder, tvVars, colons)}/${formatName(n.episodeFile, tvVars, colons)}.mkv`,
+    album: `${formatName(n.artistFolder ?? '{artist}', musicVars, colons)}/${formatName(n.albumFolder ?? '{album} ({year})', musicVars, colons)}/${formatName(n.trackFile ?? '{track:00} - {trackTitle}', musicVars, colons)}.flac`,
+  };
 }
 
 export const qualityLabel = (r?: Partial<ReturnType<typeof parse>> | null) =>
   [r?.resolution, r?.source && label(r.source), r?.hdr?.[0] && label(r.hdr[0])].filter(Boolean).join(' ');
 
 /** Where a file for this work should live, following the naming format. */
-export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null }, facts: ReturnType<typeof parse>, ext: string): Promise<string | undefined> {
+export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; title: string; year: number | null; path: string | null; root_folder_id: string | null }, facts: ReturnType<typeof parse> & { file?: string; mediaInfo?: { audioChannels?: string; musicFormat?: string } }, ext: string): Promise<string | undefined> {
   const naming = { ...DEFAULT_NAMING, ...(await getSetting<Partial<NamingFormat>>(db, 'naming')) };
   const media = await getConfig(db, 'media');
   const name = (fmt: string, v: Record<string, string | number | undefined>) => formatName(fmt, v, media.colonReplacement);
+  const { rows: aliasRows } = await db.query<{ provider: string; value: string }>(
+    `select provider, value from external_id where work_id = $1 and status = 'current'`,
+    [w.id],
+  );
+  const idOf = (p: string) => aliasRows.find((a) => a.provider === p)?.value;
+  const quality = qualityLabel(facts);
+  const commonVars = {
+    title: w.title,
+    year: w.year ?? undefined,
+    quality,
+    resolution: facts.resolution,
+    source: facts.source ? label(facts.source) : undefined,
+    hdr: facts.hdr?.[0] ? label(facts.hdr[0]) : undefined,
+    videoCodec: facts.videoCodec ? label(facts.videoCodec) : undefined,
+    audioCodec: facts.atmos ? 'Atmos' : facts.audioCodecs?.[0] ? label(facts.audioCodecs[0]) : undefined,
+    audioChannels: facts.mediaInfo?.audioChannels ?? facts.audioChannels,
+    edition: facts.edition,
+    releaseGroup: facts.releaseGroup,
+    tmdbId: idOf('tmdb'),
+    tvdbId: idOf('tvdb'),
+    imdbId: idOf('imdb'),
+  };
+
   let folder = w.path;
   if (!folder && w.kind === 'album') {
-    // Artist/Album (Year)/ under the music folder.
     const { rows: [m] } = await db.query<{ id: string; path: string; artist: string | null }>(
       `select r.id, r.path, (select metadata->>'artistName' from work where id = $1) as artist from root_folder r where r.kind = 'music' order by created_at limit 1`, [w.id]);
     if (!m) return undefined;
-    folder = join(m.path, name('{title}', { title: m.artist ?? 'Unknown artist' }), name('{title} ({year})', { title: w.title, year: w.year ?? undefined }));
+    const artist = m.artist ?? 'Unknown artist';
+    const audioFormat = facts.mediaInfo?.musicFormat ? label(facts.mediaInfo.musicFormat) : undefined;
+    folder = join(
+      m.path,
+      name(naming.artistFolder ?? '{artist}', { artist, title: artist }),
+      name(naming.albumFolder ?? '{album} ({year})', { album: w.title, title: w.title, year: w.year ?? undefined, artist, audioFormat }),
+    );
     await db.query(`update work set path = $2, root_folder_id = $3 where id = $1`, [w.id, folder, m.id]);
   }
   if (!folder) {
     const kind = w.kind === 'movie' ? 'movie' : 'series';
     const { rows: [root] } = await db.query<{ id: string; path: string }>(`select id, path from root_folder where (id = $1 or ($1::uuid is null and kind = $2)) order by created_at limit 1`, [w.root_folder_id, kind]);
     if (!root) return undefined;
-    folder = join(root.path, name(kind === 'movie' ? naming.movieFolder : naming.seriesFolder, { title: w.title, year: w.year ?? undefined }));
+    folder = join(root.path, name(kind === 'movie' ? naming.movieFolder : naming.seriesFolder, commonVars));
     await db.query(`update work set path = $2, root_folder_id = $3 where id = $1`, [w.id, folder, root.id]);
   }
-  const quality = qualityLabel(facts);
-  if (w.kind === 'album') return join(folder, basename(String((facts as { file?: string }).file ?? 'track')) + ext);
-  if (w.kind === 'movie') return join(folder, name(naming.movieFile, { title: w.title, year: w.year ?? undefined, quality }) + ext);
+  if (w.kind === 'album') {
+    const stem = basename(String(facts.file ?? 'track'));
+    return join(folder, stem + ext);
+  }
+  if (w.kind === 'movie') return join(folder, name(naming.movieFile, commonVars) + ext);
   const season = facts.season ?? facts.seasons?.[0] ?? 1;
   const ep = facts.episodes?.[0];
   const { rows: [u] } = await db.query<{ title: string | null }>(
     `select title from unit where work_id = $1 and kind = 'episode' and (numbering->'aired'->>'season')::int = $2 and (numbering->'aired'->>'episode')::int = $3`, [w.id, season, ep ?? -1],
   );
-  let file = name(naming.episodeFile, { title: w.title, season, episode: ep, episodeTitle: u?.title ?? undefined, quality });
+  let file = name(naming.episodeFile, { ...commonVars, season, episode: ep, episodeTitle: u?.title ?? undefined });
   // ponytail: multi-episode styles rewrite the first SxxEyy in the name; formats without one keep the first episode only.
   if (ep !== undefined && facts.episodes!.length > 1) file = file.replace(/S\d{2,}E\d{2,}/, multiEpisode(season, facts.episodes!, media.multiEpisodeStyle));
-  return join(folder, name(naming.seasonFolder, { season }), file + ext);
+  return join(folder, name(naming.seasonFolder, { ...commonVars, season }), file + ext);
 }
 
 async function place(from: string, to: string, hardlinkOnly: boolean, minFreeSpaceMb = 0, move = false) {
@@ -949,6 +1076,165 @@ export async function applyRename(db: pg.Pool, workId: string) {
   }
   if (plan.length) await logActivity(db, { kind: 'renamed', workId, message: `Renamed ${plan.length} file${plan.length === 1 ? '' : 's'}`, undo: { action: 'rename-back', moves: plan.map((p) => ({ from: p.to, to: p.from })) } });
   return plan.length;
+}
+
+/** Library-wide dry-run rename preview (up to `limit` files needing a rename). */
+export async function libraryRenamePlan(db: pg.Pool, limit = 200) {
+  const { rows: works } = await db.query<{ id: string; title: string; kind: string }>(
+    `select distinct w.id, w.title, w.kind from work w join file f on f.work_id = w.id
+     where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series') order by w.title limit 500`,
+  );
+  const items: { workId: string; title: string; kind: string; fileId: string; from: string; to: string }[] = [];
+  const affectedWorks = new Set<string>();
+  for (const w of works) {
+    if (items.length >= limit) break;
+    const plan = await renamePlan(db, w.id);
+    for (const p of plan) {
+      affectedWorks.add(w.id);
+      items.push({ workId: w.id, title: w.title, kind: w.kind, ...p });
+      if (items.length >= limit) break;
+    }
+  }
+  return { totalFiles: items.length, totalWorks: affectedWorks.size, items };
+}
+
+/** Applies naming format renames across specified works (or all library works with pending renames). */
+export async function applyLibraryRename(db: pg.Pool, workIds?: string[]) {
+  const ids = workIds?.length
+    ? [...new Set(workIds)]
+    : [...new Set((await libraryRenamePlan(db, 500)).items.map((i) => i.workId))];
+  let renamed = 0, works = 0;
+  for (const id of ids) {
+    const n = await applyRename(db, id);
+    if (n > 0) {
+      renamed += n;
+      works++;
+    }
+  }
+  return { works, renamed };
+}
+
+export type PushReleaseInput = {
+  title: string;
+  downloadUrl: string;
+  protocol: 'torrent' | 'usenet';
+  indexer?: string;
+  sizeBytes?: number;
+  seeders?: number;
+  publishDate?: string;
+  infoHash?: string;
+  guid?: string;
+  categories?: number[];
+  flags?: IndexerFlag[];
+  dryRun?: boolean;
+};
+
+export type PushReleaseResult = {
+  matched: boolean;
+  workId?: string;
+  workTitle?: string;
+  decision: 'grabbed' | 'would-grab' | 'delayed' | 'rejected' | 'ignored';
+  verdict: string;
+  rejections: string[];
+  grabId?: string;
+};
+
+/**
+ * Evaluates a single externally pushed release (e.g. from autobrr, cross-seed, or IRC announce bots)
+ * against monitored library titles and grabs (or holds via delay) immediately if it fits.
+ */
+export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetch): Promise<PushReleaseResult> {
+  const parsed = parse(input.title);
+  const release: IndexerRelease = {
+    guid: input.guid || input.infoHash || `push:${input.title}`,
+    title: input.title,
+    downloadUrl: input.downloadUrl,
+    indexer: input.indexer || 'Release Push',
+    protocol: input.protocol,
+    categories: input.categories ?? [],
+    sizeBytes: input.sizeBytes,
+    seeders: input.seeders,
+    infoHash: input.infoHash,
+    publishedAt: input.publishDate ? new Date(input.publishDate) : new Date(),
+    flags: input.flags,
+  };
+
+  const { rows: works } = await db.query<{ id: string; kind: string; title: string; titles: string[]; artist: string | null }>(
+    `select w.id, w.kind, w.title, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist
+     from work w
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album')`,
+  );
+
+  const parsedNorm = norm(parsed.title);
+  const rawNorm = norm(input.title);
+  const candidates = works.filter((w) => {
+    if (w.kind === 'album') {
+      const alb = norm(w.title);
+      const art = norm(w.artist ?? '');
+      return Boolean(alb && rawNorm.includes(alb) && (!art || rawNorm.includes(art)));
+    }
+    return w.titles.some((t) => t && norm(t) === parsedNorm);
+  });
+
+  if (!candidates.length) {
+    return { matched: false, decision: 'ignored', verdict: 'No monitored title in your library matches this release name.', rejections: [] };
+  }
+
+  let bestRejection: PushReleaseResult | null = null;
+  for (const cand of candidates) {
+    const w = await workInfo(db, cand.id);
+    if (!w || !(await searchable(db, w))) continue;
+    if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [w.id, release.title])).rowCount) {
+      bestRejection = { matched: true, workId: w.id, workTitle: w.title, decision: 'rejected', verdict: 'Rejected: this release is blocklisted.', rejections: ['Blocklisted'] };
+      continue;
+    }
+    for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, w.id)]) {
+      const target = await targetFor(db, w.id, version);
+      const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, release.title));
+      if (!want) {
+        bestRejection ??= { matched: true, workId: w.id, workTitle: w.title, decision: 'ignored', verdict: `${w.title} does not currently need this release (already met or not matching episode/year).`, rejections: [] };
+        continue;
+      }
+      if (await activeGrab(db, w.id, want.unitIds, version)) {
+        bestRejection = { matched: true, workId: w.id, workTitle: w.title, decision: 'ignored', verdict: `${w.title} is already downloading.`, rejections: [] };
+        continue;
+      }
+      const current = await currentFile(db, w.id, want.unitIds, version);
+      const ctx = {
+        runtimeMinutes: w.runtime ? w.runtime * (want.unitIds.length || 1) : undefined,
+        episodes: want.unitIds.length || 1,
+        originalLanguage: w.original_language ?? undefined,
+        current,
+        ...(await engineOptions(db)),
+      };
+      const [d] = rank([candidateOf(release)], target, ctx);
+      if (!d) continue;
+      if (waitingOnly(d) && target.delay) {
+        if (!input.dryRun) {
+          await scheduleAfterDelay(db, w.id, want, target, d.candidate.ageMinutes, {
+            release,
+            verdict: d.verdict,
+            reason: d.rejections[0] ?? 'Waiting for a better release',
+            version,
+          });
+        }
+        return { matched: true, workId: w.id, workTitle: w.title, decision: 'delayed', verdict: d.verdict, rejections: d.rejections };
+      }
+      if (!d.accepted) {
+        bestRejection = { matched: true, workId: w.id, workTitle: w.title, decision: 'rejected', verdict: d.verdict, rejections: d.rejections };
+        continue;
+      }
+      if (input.dryRun) {
+        return { matched: true, workId: w.id, workTitle: w.title, decision: 'would-grab', verdict: d.verdict, rejections: [] };
+      }
+      await logActivity(db, { kind: 'search', workId: w.id, message: `Pushed release ${release.title} (${release.indexer}): fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: release.title, indexer: release.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
+      const grabId = await grab(db, w.id, want.unitIds, { release, verdict: d.verdict }, f, version);
+      return { matched: true, workId: w.id, workTitle: w.title, decision: grabId ? 'grabbed' : 'rejected', verdict: grabId ? d.verdict : 'Accepted, but no download client is configured for this protocol.', rejections: grabId ? [] : ['No download client configured'], grabId };
+    }
+  }
+  return bestRejection ?? { matched: true, workId: candidates[0]!.id, workTitle: candidates[0]!.title, decision: 'ignored', verdict: 'Title is not currently looking for releases.', rejections: [] };
 }
 
 export { evaluate };

@@ -10,6 +10,7 @@ import { OnboardingGuide } from './plex-panel.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
+import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 
 const GROUPS = [
   ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
@@ -49,7 +50,7 @@ function NavIcon({ id }: { id: SectionId }) {
 
 /** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
 const PANELS: Partial<Record<SectionId, string[]>> = {
-  files: ['Naming', 'Automatic subtitles', 'Importing files'], indexers: ['Indexers', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
+  files: ['Naming', 'Automatic subtitles', 'Importing files'], indexers: ['Indexers', 'Release push (autobrr & cross-seed)', 'Release searching'], clients: ['Download clients', 'Folder names', 'Download handling'],
   people: ['People', 'Request routing rules'],
   health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks'],
   cleanup: ['Clean-up', 'Backup'], lists: ['Your subscriptions', 'Excluded titles'],
@@ -687,6 +688,7 @@ function Indexers() {
         ]} onSubmit={async (v) => { await api('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } }); setMode(undefined); reload(); }} />
       )}
     </Panel>
+    <ReleasePushPanel />
     <ConfigPanel section="indexing" />
     </>
   );
@@ -841,33 +843,19 @@ function MetadataKeys() {
 }
 
 // ---------- Naming and files ----------
-/** What a naming format gives for a made-up title. Mirrors formatName on the server, without the colon and unsafe-character rules. */
-const SAMPLE: Record<string, string | number> = { year: 2023, quality: '1080p Blu-ray', season: 1, episode: 3, episodeTitle: 'In Perpetuity' };
-const sampleName = (title: string, ext = '') => (fmt: string) =>
-  fmt.replace(/\{(\w+)(?::(0+))?\}/g, (_m, k: string, pad?: string) => {
-    const val = k === 'title' ? title : SAMPLE[k];
-    return val === undefined ? '' : pad && typeof val === 'number' ? String(val).padStart(pad.length, '0') : String(val);
-  }).replace(/\(\s*\)|\[\s*\]/g, '').replace(/(\s+-)+\s*$/, '').trim() + ext;
 const NAMING: Field[] = [
-  { name: 'movieFolder', label: 'Movie folder', example: sampleName('Oppenheimer') },
-  { name: 'movieFile', label: 'Movie file', example: sampleName('Oppenheimer', '.mkv') },
-  { name: 'seriesFolder', label: 'Show folder', example: sampleName('Severance') },
-  { name: 'seasonFolder', label: 'Season folder', example: sampleName('Severance') },
-  { name: 'episodeFile', label: 'Episode file', example: sampleName('Severance', '.mkv') },
+  { name: 'movieFolder', label: 'Movie folder' },
+  { name: 'movieFile', label: 'Movie file' },
+  { name: 'seriesFolder', label: 'Show folder' },
+  { name: 'seasonFolder', label: 'Season folder' },
+  { name: 'episodeFile', label: 'Episode file' },
 ];
 function Files() {
-  const { data, reload } = useApi<{ naming: Record<string, string>; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
-  if (!data) return null;
   return (
     <>
-    <Panel title="Naming" lede="How Muse 360 names what it imports. Available pieces: {title} {year} {season:00} {episode:00} {episodeTitle} {quality}.">
-      <Form initial={{ ...data.naming, hardlinkOnly: data.hardlinkOnly ? 'true' : '', shareRuleTags: data.shareRuleTags ? 'true' : '' }}
-        fields={[...NAMING, { name: 'hardlinkOnly', label: 'Only hardlink, never copy', type: 'checkbox', hint: 'Keeps seeding without using extra space.' },
-          { name: 'shareRuleTags', label: 'Share the patterns of my custom rules', type: 'checkbox', hint: 'So Muse 360 can learn those tags. Only the patterns are sent.' }]}
-        onSubmit={async (v) => { const { hardlinkOnly, shareRuleTags, ...naming } = v; await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly: hardlinkOnly === 'true', shareRuleTags: shareRuleTags === 'true' } }); toast('Saved.'); reload(); }} />
-    </Panel>
-    <SubtitlesPanel />
-    <ConfigPanel section="media" />
+      <NamingStudio />
+      <SubtitlesPanel />
+      <ConfigPanel section="media" />
     </>
   );
 }
