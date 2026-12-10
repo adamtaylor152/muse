@@ -18,7 +18,60 @@ import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMapping
 type Fetch = typeof fetch;
 export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
 
-export const indexerFor = (r: IntegrationRow, f?: Fetch) => createIndexer(r.implementation, { ...(r.settings as { url: string; apiKey: string }), name: r.name, fetch: f });
+/**
+ * Wraps fetch with FlareSolverr fallback for Cloudflare-protected Torznab/Newznab endpoints.
+ * When a direct GET returns HTTP 403/503 with a Cloudflare challenge, forwards it through the configured
+ * FlareSolverr v1 endpoint and returns the solved response body.
+ */
+export function wrapIndexerFetch(
+  baseFetch: Fetch = fetch,
+  opts: { flaresolverrUrl?: string; proxyUrl?: string } = {},
+): Fetch {
+  const solver = opts.flaresolverrUrl?.trim();
+  const proxy = opts.proxyUrl?.trim();
+  if (!solver) return baseFetch;
+
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const direct = await baseFetch(input, init);
+    const urlStr = input instanceof Request ? input.url : String(input);
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (method !== 'GET' || (direct.status !== 403 && direct.status !== 503)) return direct;
+
+    const cfMitigated = direct.headers.get('cf-mitigated')?.toLowerCase() === 'challenge';
+    const text = await direct.clone().text().catch(() => '');
+    const looksCloudflare = cfMitigated || /just a moment|cf-challenge|challenge-platform|cloudflare/i.test(text);
+    if (!looksCloudflare) return direct;
+
+    const payload: Record<string, unknown> = {
+      cmd: 'request.get',
+      url: urlStr,
+      maxTimeout: 30_000,
+      ...(proxy ? { proxy: { url: proxy } } : {}),
+    };
+    const solved = await baseFetch(solver, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(35_000),
+    });
+    if (!solved.ok) return direct;
+    const json = (await solved.json().catch(() => null)) as {
+      status?: string;
+      solution?: { status?: number; response?: string; headers?: Record<string, string> };
+    } | null;
+    if (json?.status !== 'ok' || typeof json.solution?.response !== 'string') return direct;
+    return new Response(json.solution.response, {
+      status: json.solution.status ?? 200,
+      headers: { 'content-type': json.solution.headers?.['content-type'] ?? 'application/xml; charset=utf-8' },
+    });
+  }) as Fetch;
+}
+
+export const indexerFor = (r: IntegrationRow, f?: Fetch) => {
+  const opts = indexerOptions(r);
+  const wrapped = opts.flaresolverrUrl ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: opts.flaresolverrUrl, proxyUrl: opts.proxyUrl }) : f;
+  return createIndexer(r.implementation, { ...(r.settings as { url: string; apiKey: string }), name: r.name, fetch: wrapped });
+};
 export const indexerOptions = (r: IntegrationRow): IndexerOptions => ({ ...INDEXER_OPTIONS, ...r.options });
 export const clientOptions = (r: IntegrationRow): ClientOptions => ({ ...CLIENT_OPTIONS, ...r.options });
 export type SearchMode = 'automatic' | 'interactive' | 'rss';
@@ -1262,6 +1315,8 @@ export async function finalizeImportedWorkRequests(db: pg.Pool, w: Pick<WorkInfo
     );
     for (const r of reqs) await notifyHook.send?.(db, { type: 'request.available', workId: w.id, userId: r.user_id ?? undefined, quality: qualityLabel(releaseFacts) });
   }
+  const { autoResolveIssuesOnImport } = await import('./issue-remediation.ts');
+  await autoResolveIssuesOnImport(db, w.id).catch(() => undefined);
 }
 
 /** Imports a finished download: hardlinks (or copies) into the library under the naming format, records facts from the release name, replaces worse files. */

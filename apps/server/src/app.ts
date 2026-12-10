@@ -41,6 +41,11 @@ import { queueRescueRoutes } from './queue-rescue.ts';
 import { storageIntelRoutes } from './storage-intel.ts';
 import { xemRoutes } from './xem.ts';
 import { discoveryPersonalRoutes } from './discovery-personal.ts';
+import { backlogHunterRoutes } from './backlog-hunter.ts';
+import { companion4kRoutes } from './companion-4k.ts';
+import { newsletterRoutes } from './newsletter.ts';
+import { issueRemediationRoutes } from './issue-remediation.ts';
+import { indexerOpsRoutes } from './indexer-ops.ts';
 import { recordLog } from './diagnostics.ts';
 import { enqueue } from './jobs.ts';
 import {
@@ -190,6 +195,11 @@ export function buildApp({
   storageIntelRoutes(app, { db, fetch: fetchImpl });
   xemRoutes(app, { db, agg, fetch: fetchImpl });
   discoveryPersonalRoutes(app, { db, tmdb });
+  backlogHunterRoutes(app, { db });
+  companion4kRoutes(app, { db, fetch: fetchImpl });
+  newsletterRoutes(app, { db, fetch: fetchImpl });
+  issueRemediationRoutes(app, { db, fetch: fetchImpl, agg, optimizerRunner });
+  indexerOpsRoutes(app, { db, fetch: fetchImpl, agg });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 
