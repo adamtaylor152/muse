@@ -470,8 +470,8 @@ export function buildApp({
     }
   });
 
-  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' } }>('/api/system/aggregator/refresh', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb', 'packs', 'hygiene'] } } } },
+  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' } }>('/api/system/aggregator/refresh', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb', 'packs', 'hygiene', 'r2'] } } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh the aggregator' });
     if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });

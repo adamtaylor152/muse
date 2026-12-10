@@ -455,12 +455,19 @@ type AggStatsPayload = {
   stats?: {
     uptimeSec: number;
     memoryMb: { rss: number; heapUsed: number };
+    health?: { status: 'ok' | 'degraded'; flags: { flag: string; source: string; since: string; message: string }[] };
+    errors?: {
+      total: number;
+      lastHour: number;
+      bySource: Record<string, number>;
+      recent: { id: number; at: string; severity: 'error' | 'warn'; source: string; message: string; code?: string }[];
+    };
     providers: Record<string, { fresh: number; stale: number; miss: number; hitRate: number }>;
     apiCache: { provider: string; rows: number; bytes: number }[];
     hygiene?: { totalRows: number; hotRows7d: number; coldRows180d: number };
     artistArt: Record<string, number>;
     images: { files: number; bytes: number };
-    r2?: { enabled: boolean; bucket?: string; mirrored?: number; uploads?: number };
+    r2?: { enabled: boolean; bucket?: string; publicUrl?: string | null; mirrored?: number; uploads?: number };
     installs: { activeToday: number; active7d: number; flagged: number; revoked: number };
     jobs: Record<string, { lastRunAt: string; error?: string }>;
   };
@@ -483,6 +490,8 @@ function AggregatorOpsPanel() {
   }
   if (!data || !data.enabled || (!data.stats && !data.quotas)) return null;
   const s = data.stats;
+  const healthFlags = s?.health?.flags ?? [];
+  const recentErrors = s?.errors?.recent ?? [];
   const quotas = data.quotas?.buckets ?? [];
   const filteredQuotas = quotas.filter((b) => b.usedToday > 0 || b.exhausted || b.reserveOnly || ['omdb', 'opensubtitles:download', 'subdl:search', 'subdl:download', 'tmdb', 'musicbrainz'].includes(b.bucket));
   const visibleQuotas = showAllQuotas ? quotas : filteredQuotas;
@@ -490,7 +499,7 @@ function AggregatorOpsPanel() {
   const totalCacheBytes = s ? s.apiCache.reduce((n, r) => n + r.bytes, 0) : 0;
   const portraits = s ? (s.artistArt.wikimedia ?? 0) + (s.artistArt.caa ?? 0) : 0;
 
-  const trigger = async (target: 'all' | 'music' | 'lists' | 'anime' | 'packs' | 'hygiene') => {
+  const trigger = async (target: 'all' | 'music' | 'lists' | 'anime' | 'packs' | 'hygiene' | 'r2') => {
     setBusy(target);
     try {
       await api('/system/aggregator/refresh', { json: { target } });
@@ -506,9 +515,11 @@ function AggregatorOpsPanel() {
   return (
     <Panel
       title="Cloud metadata cache"
-      lede="Live upstream API quotas, store-once cache telemetry, and refresh triggers for the shared MUSE aggregator."
+      lede="Live upstream API quotas, store-once cache telemetry, R2 edge mirroring, and health flags for the shared MUSE aggregator."
       badge={s
-        ? <StatusPill tone="ok">{s.installs.active7d} active installs (7d)</StatusPill>
+        ? healthFlags.length > 0
+          ? <StatusPill tone="bad">Degraded ({healthFlags.length} {healthFlags.length === 1 ? 'flag' : 'flags'})</StatusPill>
+          : <StatusPill tone="ok">{s.installs.active7d} active installs (7d)</StatusPill>
         : data.statsError
           ? <StatusPill tone="warn">Stats unavailable{data.quotas ? ` · ${data.quotas.day}` : ''}</StatusPill>
           : data.quotas
@@ -520,6 +531,7 @@ function AggregatorOpsPanel() {
           <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('lists')}>{busy === 'lists' ? 'Refreshing…' : 'Refresh lists'}</button>
           <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('packs')}>{busy === 'packs' ? 'Syncing…' : 'Sync TRaSH packs'}</button>
           <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('hygiene')}>{busy === 'hygiene' ? 'Pruning…' : 'Prune cold cache'}</button>
+          {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('r2')}>{busy === 'r2' ? 'Mirroring…' : 'Backfill R2'}</button>}
         </div>
       ) : (
         <button type="button" className="pill pill-glass" onClick={reload}>Refresh</button>
@@ -531,13 +543,49 @@ function AggregatorOpsPanel() {
         </div>
       )}
 
+      {healthFlags.length > 0 && (
+        <div className="callout callout-bad" style={{ marginBottom: '0.9rem', display: 'grid', gap: '0.35rem' }}>
+          <strong className="s-problem">Active aggregator health flags</strong>
+          {healthFlags.map((f) => (
+            <div key={f.flag} style={{ fontSize: 13 }}>
+              <code>{f.flag}</code> — {f.message} <span className="muted">({ago(f.since)})</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {s && (
         <div className="stat-strip" style={{ marginBottom: '0.9rem' }}>
           <div className="stat-tile"><strong>{totalCacheRows.toLocaleString()}</strong><small>Cached records ({bytes(totalCacheBytes)})</small></div>
           <div className="stat-tile"><strong>{s.images.files.toLocaleString()}</strong><small>Cached images ({bytes(s.images.bytes)})</small></div>
           <div className="stat-tile"><strong>{portraits.toLocaleString()}</strong><small>Artist portraits</small></div>
-          <div className="stat-tile"><strong>{s.r2?.enabled ? `${s.r2.mirrored ?? 0} on R2` : 'Local PVC'}</strong><small>Image edge tier</small></div>
+          <div className="stat-tile">
+            <strong>{s.r2?.enabled ? `${(s.r2.mirrored ?? 0).toLocaleString()} on R2` : 'Local PVC'}</strong>
+            <small>{s.r2?.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : 'Image edge tier'}</small>
+          </div>
           {s.hygiene && <div className="stat-tile"><strong>{s.hygiene.hotRows7d.toLocaleString()}</strong><small>Hot rows (7d) · {s.hygiene.coldRows180d} cold</small></div>}
+          {s.errors && (
+            <div className="stat-tile">
+              <strong className={s.errors.lastHour > 0 ? 's-problem' : 's-available'}>{s.errors.lastHour}</strong>
+              <small>Errors (1h) · {s.errors.total} total</small>
+            </div>
+          )}
+        </div>
+      )}
+
+      {recentErrors.length > 0 && (
+        <div className="panel-sub" style={{ marginBottom: '0.9rem' }}>
+          <h3 className="sub-label">Recent aggregator errors</h3>
+          <div className="log-console" role="log" style={{ maxHeight: 220 }}>
+            {recentErrors.slice(0, 15).map((err) => (
+              <div key={err.id} className={`log-line log-${err.severity}`}>
+                <time dateTime={err.at}>{new Date(err.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+                <span className={`log-lvl log-lvl-${err.severity}`}>{err.severity.toUpperCase()}</span>
+                <span className="log-src">{err.source}</span>
+                <span className="log-msg">{err.message}{err.code ? ` (${err.code})` : ''}</span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

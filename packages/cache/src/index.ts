@@ -592,7 +592,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       return (await res.json()) as T;
     },
     /** Triggers an on-demand aggregator refresh via POST /v1/admin/refresh using the operator's ADMIN_TOKEN. */
-    async adminRefresh<T = Record<string, unknown>>(adminToken: string, target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' = 'all'): Promise<T> {
+    async adminRefresh<T = Record<string, unknown>>(adminToken: string, target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' = 'all'): Promise<T> {
       const res = await f(`${root}/v1/admin/refresh`, {
         method: 'POST',
         headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
