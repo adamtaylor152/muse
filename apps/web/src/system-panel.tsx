@@ -52,16 +52,19 @@ const uptimeLabel = (sec: number) => {
 };
 
 export function SystemHealthPanel() {
-  const { data: status, reload: reloadStatus } = useApi<SystemStatus>('/system/status', ['activity', 'queue']);
-  const { data: hardlinks, reload: reloadHardlinks } = useApi<HardlinkReport>('/system/hardlinks');
-  const { data: bin, reload: reloadBin } = useApi<RecycleBinData>('/system/recycle-bin', ['activity']);
+  const { data: status, error: statusError, reload: reloadStatus } = useApi<SystemStatus>('/system/status', ['activity', 'queue']);
+  const { data: hardlinks, error: hardlinksError, reload: reloadHardlinks } = useApi<HardlinkReport>('/system/hardlinks');
+  const { data: bin, error: binError, reload: reloadBin } = useApi<RecycleBinData>('/system/recycle-bin', ['activity']);
   const { data: updateInfo, reload: reloadUpdate } = useApi<UpdateStatus>('/system/update');
   const [logLevel, setLogLevel] = useState<'all' | 'info' | 'warn' | 'error'>('all');
   const [logQ, setLogQ] = useState('');
   const logUrl = `/system/logs?limit=150${logLevel !== 'all' ? `&level=${logLevel}` : ''}${logQ.trim() ? `&q=${encodeURIComponent(logQ.trim())}` : ''}`;
-  const { data: logsRes, reload: reloadLogs } = useApi<{ entries: LogEntry[] }>(logUrl, ['log', 'activity']);
+  const { data: logsRes, error: logsError, reload: reloadLogs } = useApi<{ entries: LogEntry[] }>(logUrl, ['log', 'activity']);
   const [runningTask, setRunningTask] = useState<string | null>(null);
   const [busyBin, setBusyBin] = useState(false);
+  const [binVisible, setBinVisible] = useState(50);
+  const [restoringPath, setRestoringPath] = useState<string | null>(null);
+  const [restoreDest, setRestoreDest] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [srcPath, setSrcPath] = useState('');
@@ -127,17 +130,38 @@ export function SystemHealthPanel() {
     }
   };
 
-  const restoreItem = async (item: RecycledItem) => {
+  const restoreItem = async (item: RecycledItem, destination?: string) => {
     setBusyBin(true);
     try {
-      const r = await api<{ to: string }>('/system/recycle-bin/restore', { method: 'POST', json: { path: item.path } });
+      const r = await api<{ to: string }>('/system/recycle-bin/restore', {
+        method: 'POST',
+        json: { path: item.path, ...(destination ? { destination } : {}) },
+      });
       toast(`Restored ${item.name} to ${r.to}.`);
+      setRestoringPath(null);
+      setRestoreDest('');
       reloadBin();
     } catch (e) {
       toast((e as Error).message);
     } finally {
       setBusyBin(false);
     }
+  };
+
+  const availableRoots = hardlinks?.roots.map((r) => ({ id: r.id, path: r.path, kind: r.kind }))
+    ?? status?.disks.map((d) => ({ id: d.id, path: d.path, kind: d.kind }))
+    ?? [];
+
+  const openCustomRestore = (item: RecycledItem) => {
+    if (restoringPath === item.path) {
+      setRestoringPath(null);
+      setRestoreDest('');
+      return;
+    }
+    const defaultRoot = availableRoots[0]?.path.replace(/\/+$/, '') ?? '';
+    const rel = item.relativePath.replace(/^\/+/, '');
+    setRestoringPath(item.path);
+    setRestoreDest(defaultRoot ? `${defaultRoot}/${rel}` : '');
   };
 
   const deleteItem = async (item: RecycledItem) => {
@@ -193,8 +217,19 @@ export function SystemHealthPanel() {
           </>
         }
       >
-        {!status ? <p className="muted">Checking system…</p> : (
+        {statusError && !status ? (
+          <div className="callout callout-bad">
+            <span className="s-problem">Couldn’t load system status: {statusError}</span>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
+          </div>
+        ) : !status ? <p className="muted">Checking system…</p> : (
           <>
+            {statusError && (
+              <div className="callout callout-warn">
+                <span className="s-wanted">Showing last loaded status — refresh failed: {statusError}</span>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
+              </div>
+            )}
             <dl className="kpi-grid">
               <div className="kpi-card">
                 <dt>Runtime</dt>
@@ -266,7 +301,12 @@ export function SystemHealthPanel() {
         title="Hardlink and atomic-move check"
         lede="Hardlinks let Muse 360 import finished torrents instantly without duplicating disk space while you seed. Both folders must live on the same filesystem."
       >
-        {!hardlinks ? <p className="muted">Inspecting filesystems…</p> : (
+        {hardlinksError && !hardlinks ? (
+          <div className="callout callout-bad">
+            <span className="s-problem">Couldn’t inspect filesystems: {hardlinksError}</span>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadHardlinks()}>Retry</button>
+          </div>
+        ) : !hardlinks ? <p className="muted">Inspecting filesystems…</p> : (
           <>
             {hardlinks.checks.length > 0 ? (
               <ul className="rows">
@@ -325,27 +365,108 @@ export function SystemHealthPanel() {
           <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void emptyAll()}>Empty bin ({bytes(bin.totalBytes)})</button>
         ) : undefined}
       >
-        {!bin ? <p className="muted">Scanning recycle bin…</p> : bin.items.length === 0 ? (
+        {binError && !bin ? (
+          <div className="callout callout-bad">
+            <span className="s-problem">Couldn’t scan recycle bin: {binError}</span>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadBin()}>Retry</button>
+          </div>
+        ) : !bin ? <p className="muted">Scanning recycle bin…</p> : bin.items.length === 0 ? (
           <div className="settings-empty">
             <p>The recycle bin is empty.</p>
           </div>
         ) : (
-          <ul className="rows">
-            {bin.items.slice(0, 50).map((item) => (
-              <li key={item.path} className="row">
-                <div className="row-main">
-                  <span className="row-title">{item.name}</span>
-                  <small className="muted row-sub">{item.relativePath} · {bytes(item.size)} · recycled {ago(item.deletedAt)}</small>
-                </div>
-                <div className="row-actions">
-                  {item.originalPath && (
-                    <button className="pill pill-white" disabled={busyBin} onClick={() => void restoreItem(item)}>Restore</button>
-                  )}
-                  <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void deleteItem(item)}>Delete</button>
-                </div>
-              </li>
-            ))}
-          </ul>
+          <>
+            {binError && (
+              <div className="callout callout-warn">
+                <span className="s-wanted">Showing last loaded recycle bin — refresh failed: {binError}</span>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadBin()}>Retry</button>
+              </div>
+            )}
+            <ul className="rows">
+              {bin.items.slice(0, binVisible).map((item) => {
+                const isCustomRestoreOpen = restoringPath === item.path;
+                return (
+                  <li key={item.path} className={`row${isCustomRestoreOpen ? ' row-open' : ''}`}>
+                    <div className="row-main">
+                      <span className="row-title">{item.name}</span>
+                      <small className="muted row-sub">{item.relativePath} · {bytes(item.size)} · recycled {ago(item.deletedAt)}</small>
+                    </div>
+                    <div className="row-actions">
+                      {item.originalPath ? (
+                        <button className="pill pill-white" disabled={busyBin} onClick={() => void restoreItem(item)}>Restore</button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="pill pill-white"
+                          disabled={busyBin}
+                          aria-expanded={isCustomRestoreOpen}
+                          onClick={() => openCustomRestore(item)}
+                        >
+                          {isCustomRestoreOpen ? 'Cancel' : 'Restore to…'}
+                        </button>
+                      )}
+                      <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void deleteItem(item)}>Delete</button>
+                    </div>
+                    {isCustomRestoreOpen && (
+                      <div className="row-detail">
+                        <div className="settings-stack">
+                          {availableRoots.length > 0 && (
+                            <div className="chips" role="group" aria-label="Library root folders">
+                              {availableRoots.map((root) => {
+                                const rel = item.relativePath.replace(/^\/+/, '');
+                                const candidate = `${root.path.replace(/\/+$/, '')}/${rel}`;
+                                return (
+                                  <button
+                                    key={root.id}
+                                    type="button"
+                                    aria-pressed={restoreDest === candidate}
+                                    onClick={() => setRestoreDest(candidate)}
+                                  >
+                                    {root.path}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                          <form
+                            className="inline-form"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              if (restoreDest.trim()) void restoreItem(item, restoreDest.trim());
+                            }}
+                          >
+                            <label className="stacked-field grow">
+                              Restore destination path
+                              <input
+                                className="input-mono"
+                                placeholder={`/media/movies/${item.relativePath}`}
+                                value={restoreDest}
+                                onChange={(e) => setRestoreDest(e.target.value)}
+                                required
+                              />
+                            </label>
+                            <button type="submit" className="pill pill-white pill-sm" disabled={busyBin || !restoreDest.trim()}>
+                              Restore file
+                            </button>
+                          </form>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            {bin.items.length > binVisible && (
+              <div className="toolbar" style={{ marginTop: '0.75rem' }}>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setBinVisible((n) => n + 50)}>
+                  Show more ({bin.items.length - binVisible} remaining)
+                </button>
+                <button type="button" className="link-btn" onClick={() => setBinVisible(bin.items.length)}>
+                  Show all ({bin.items.length})
+                </button>
+              </div>
+            )}
+          </>
         )}
       </Panel>
 
@@ -353,7 +474,12 @@ export function SystemHealthPanel() {
         title="Background tasks"
         lede="Every scheduled maintenance, sync, and search job — with one-click manual triggers."
       >
-        {!status ? <p className="muted">Loading tasks…</p> : (
+        {statusError && !status ? (
+          <div className="callout callout-bad">
+            <span className="s-problem">Couldn’t load background tasks: {statusError}</span>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
+          </div>
+        ) : !status ? <p className="muted">Loading tasks…</p> : (
           <ul className="rows">
             {status.tasks.map((t) => (
               <li key={t.kind} className="row">
@@ -412,19 +538,34 @@ export function SystemHealthPanel() {
               onChange={(e) => setLogQ(e.target.value)}
             />
           </div>
-          {!logsRes ? <p className="muted">Loading live logs…</p> : logsRes.entries.length === 0 ? (
-            <div className="settings-empty"><p>No log entries match this filter yet.</p></div>
-          ) : (
-            <div className="log-console" role="log" aria-live="polite">
-              {logsRes.entries.map((entry) => (
-                <div key={entry.id} className={`log-line log-${entry.level}`}>
-                  <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
-                  <span className={`log-lvl log-lvl-${entry.level}`}>{entry.level.toUpperCase()}</span>
-                  <span className="log-src">{entry.source}</span>
-                  <span className="log-msg">{entry.message}</span>
-                </div>
-              ))}
+          {logsError && !logsRes ? (
+            <div className="callout callout-bad">
+              <span className="s-problem">Couldn’t load live logs: {logsError}</span>
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadLogs()}>Retry</button>
             </div>
+          ) : !logsRes ? <p className="muted">Loading live logs…</p> : (
+            <>
+              {logsError && (
+                <div className="callout callout-warn">
+                  <span className="s-wanted">Showing stale logs — refresh failed: {logsError}</span>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadLogs()}>Retry</button>
+                </div>
+              )}
+              {logsRes.entries.length === 0 ? (
+                <div className="settings-empty"><p>No log entries match this filter yet.</p></div>
+              ) : (
+                <div className="log-console" role="log" aria-live="polite">
+                  {logsRes.entries.map((entry) => (
+                    <div key={entry.id} className={`log-line log-${entry.level}`}>
+                      <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+                      <span className={`log-lvl log-lvl-${entry.level}`}>{entry.level.toUpperCase()}</span>
+                      <span className="log-src">{entry.source}</span>
+                      <span className="log-msg">{entry.message}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
       </Panel>

@@ -57,9 +57,12 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
 
   app.get(base, async () => (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings), options: { ...defaults, ...r.options } })));
 
-  app.post<{ Body: { name: string; implementation: string; settings: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(base, {
-    schema: { body: { type: 'object', required: ['name', 'implementation', 'settings'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, implementation: { type: 'string' }, settings: { type: 'object', required: ['url'], properties: { url: { type: 'string', pattern: '^https?://' } } }, enabled: { type: 'boolean' }, priority: { type: 'integer' }, category: { type: 'string' } } } },
+  app.post<{ Body: { name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(base, {
+    schema: { body: { type: 'object', required: ['name', 'implementation', 'settings'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, implementation: { type: 'string' }, settings: { type: 'object', required: ['url'], properties: { url: { type: 'string', pattern: '^https?://' } } }, options: optionsSchema(table), enabled: { type: 'boolean' }, priority: { type: 'integer' }, category: { type: 'string' } } } },
   }, async (req, reply) => {
+    if (table === 'download_client' && req.body.implementation.toLowerCase() === 'slskd' && req.body.options?.addPaused === true) {
+      return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
+    }
     const r = { id: '', enabled: true, ...req.body } as IntegrationRow;
     let result;
     try {
@@ -69,8 +72,8 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     }
     if (!result.ok) return reply.code(400).send({ error: result.error });
     const { rows: [row] } = table === 'indexer'
-      ? await db.query(`insert into indexer (name, implementation, settings, enabled, priority) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), r.enabled, req.body.priority ?? 25])
-      : await db.query(`insert into download_client (name, implementation, settings, enabled, category) values ($1, $2, $3, $4, $5) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), r.enabled, req.body.category ?? 'muse']);
+      ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), req.body.options ?? {}, r.enabled, req.body.priority ?? 25])
+      : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), req.body.options ?? {}, r.enabled, req.body.category ?? 'muse']);
     return reply.code(201).send({ id: row.id, ...result });
   });
 
@@ -80,6 +83,9 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
   }, async (req, reply) => {
     const { rows: [cur] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from ${table} where id = $1`, [req.params.id]);
     if (!cur) return reply.code(404).send({ error: 'Not found' });
+    if (table === 'download_client' && cur.implementation.toLowerCase() === 'slskd' && req.body.options?.addPaused === true) {
+      return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
+    }
     const incoming = Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null)))));
     const next = { ...cur, ...req.body, settings: { ...cur.settings, ...incoming } };
     if (req.body.settings || req.body.enabled) {
@@ -94,8 +100,10 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     );
     if (table === 'indexer' && next.name !== cur.name) {
       await db.query(
-        `update grab set release = jsonb_set(release, '{indexer}', to_jsonb($2::text)) where release->>'indexer' = $1`,
-        [cur.name, next.name],
+        `update grab
+         set release = jsonb_set(jsonb_set(release, '{indexer}', to_jsonb($2::text), true), '{indexerId}', to_jsonb($3::text), true)
+         where release->>'indexerId' = $3 or (not (release ? 'indexerId') and lower(release->>'indexer') = lower($1))`,
+        [cur.name, next.name, cur.id],
       );
     }
     return { ok: true };
