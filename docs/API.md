@@ -429,14 +429,14 @@ Authenticates via `X-Api-Key` header or `?apikey=` query parameter (admin key). 
 | POST | `/api/optimizer/integrity/:fileId` | Admin. Run a fast `ffmpeg` container/stream decode integrity check on a library file. |
 
 ### Subtitle Studio (`subtitles.ts`)
-Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podnapisi`, `AnimeTosho`) through the MUSE Aggregator API first (zero local keys required), with direct OpenSubtitles fallback.
+Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podnapisi`, `AnimeTosho`) through the MUSE Aggregator API first (zero local keys required). Direct OpenSubtitles fallback requires a local `OPENSUBTITLES_API_KEY` and applies to searches and `opensubtitles:<fileId>` downloads (non-OpenSubtitles candidates return `502` if the Aggregator download fails).
 | Method | Path | What it does |
 |---|---|---|
-| GET, PUT | `/api/settings/subtitles` | Admin. Read or update subtitle policy (`enabled`, `languages`, `fix4kBurnIn`, `hearingImpaired`, `autoClean`) plus live provider source (`aggregator` \| `direct`). |
-| POST | `/api/works/:id/subtitles/download` | Admin. `{ candidateId? \| fileId?, targetFileId, language?, format? }`: download a subtitle from the Aggregator cache or OpenSubtitles next to a video file. |
+| GET, PUT | `/api/settings/subtitles` | Admin. Read or update subtitle policy (`enabled`, `languages`, `fix4kBurnIn`, `hearingImpaired`, `autoClean`) plus configured provider source (`aggregator` \| `direct` \| `none`). |
+| POST | `/api/works/:id/subtitles/download` | Admin. `{ candidateId? \| fileId?, targetFileId, language?, format? }`: download a subtitle from the Aggregator cache (or direct OpenSubtitles `srt`/`vtt` fallback for `opensubtitles:<fileId>` when a local key is configured) next to a video file. |
 | POST | `/api/works/:id/subtitles/shift` | Admin. `{ path, offsetMs }`: shift all cue timestamps in a sidecar `.srt`/`.vtt` by `offsetMs` atomically. |
-| POST | `/api/works/:id/subtitles/clean` | Admin. `{ path }`: strip hearing-impaired `[sound]`/`(cue)` tags, speaker prefixes, and watermark/ad lines from a sidecar `.srt`. |
-| POST | `/api/works/:id/subtitles/extract` | Admin. `{ targetFileId, language?, streamIndex? }`: extract an embedded text subtitle track into a sidecar `.srt` via `ffmpeg`. |
+| POST | `/api/works/:id/subtitles/clean` | Admin. `{ path }`: strip hearing-impaired `[sound]`/`(cue)` tags, speaker prefixes, and watermark/ad lines from a sidecar `.srt` (`400` for non-`.srt`). |
+| POST | `/api/works/:id/subtitles/extract` | Admin. `{ targetFileId, language?, streamIndex? }`: probe embedded subtitle tracks via `ffprobe` (matching `language` when `streamIndex` is omitted) and extract the text track into a sidecar `.srt` via `ffmpeg`. |
 | POST | `/api/works/:id/subtitles/sync-audio` | Admin. `{ targetFileId, path }`: auto-align a sidecar subtitle to the video's audio track using `ffsubsync` or `alass` when installed. |
 
 ### Custom automation hooks (`hooks.ts`)

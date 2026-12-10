@@ -1,12 +1,12 @@
-import { access, copyFile, link, mkdir, readdir, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
-import { basename, dirname, extname, join, relative, sep } from 'node:path';
+import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { createDownloadClient, createIndexer, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type IndexerFlag, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
-import { canQueryIndexer, recordIndexerCall, recordIndexerGrab } from './indexer-health.ts';
+import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
@@ -159,7 +159,7 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
   const alias = (p: string) => w.aliases.find((a) => a.provider === p)?.value;
   const out: IndexerRelease[] = [];
   await Promise.all(rows.map(async (row) => {
-    const budget = await canQueryIndexer(db, row.id, indexerOptions(row), 'api');
+    const budget = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
     if (!budget.allowed) return;
     const idx = indexerFor(row, f);
     const t0 = Date.now();
@@ -175,12 +175,12 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
       out.push(...(await idx.search(q)));
       const lat = idx.lastLatencyMs ?? Math.max(1, Date.now() - t0);
       await db.query(`update indexer set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, latency_ms = $2 where id = $1`, [row.id, lat]);
-      await recordIndexerCall(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
+      await recordIndexerOutcome(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
       await resolve(db, `indexer:${row.id}`);
     } catch (err) {
       // Back off a failing indexer: 1h, 2h, 4h ... up to a day.
       const msg = (err as Error).message;
-      await recordIndexerCall(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: msg }).catch(() => undefined);
+      await recordIndexerOutcome(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: msg }).catch(() => undefined);
       const { rows: [r] } = await db.query<{ failures: number }>(
         `update indexer set failures = failures + 1, last_error = $2, disabled_until = now() + make_interval(hours => least(power(2, failures)::int, 24)) where id = $1 returning failures`,
         [row.id, msg],
@@ -595,7 +595,7 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
   }
   const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by created_at`);
   // The indexer's chosen client if it has one, else the client with the best priority for this protocol.
-  const { rows: [ix] } = await db.query<IntegrationRow>(`select options from indexer where name = $1`, [d.release.indexer]);
+  const { rows: [ix] } = await db.query<IntegrationRow>(`select id, options from indexer where lower(name) = lower($1) limit 1`, [d.release.indexer ?? '']);
   const preferred = ix ? indexerOptions(ix).downloadClientId : null;
   const usable = rows.filter((r) => clientFor(r, f).protocol === d.release.protocol).sort((a, b) => clientOptions(a).priority - clientOptions(b).priority);
   const row = usable.find((r) => r.id === preferred) ?? usable[0];
@@ -603,6 +603,12 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     const protoLabel = d.release.protocol === 'torrent' ? 'torrent' : d.release.protocol === 'soulseek' ? 'Soulseek (slskd)' : 'Usenet';
     await raise(db, { kind: 'no-client', title: `No ${protoLabel} download client`, detail: `MUSE found ${d.release.title} but has nowhere to send it. Add a download client in Settings.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-client:${d.release.protocol}` });
     return undefined;
+  }
+  if (ix) {
+    const slot = await reserveIndexerSlot(db, ix.id, indexerOptions(ix), 'grab');
+    if (!slot.allowed) {
+      throw Object.assign(new Error(slot.reason ?? `Indexer ${d.release.indexer} daily grab limit reached`), { statusCode: 429 });
+    }
   }
   const { id } = await clientFor(row, f).add({ url: d.release.downloadUrl, category: row.category, ...(clientOptions(row).addPaused ? { paused: true } : {}) });
   const { rows: [g] } = await db.query<{ id: string }>(
@@ -615,7 +621,7 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     [workId, version, unitIds],
   );
   await logActivity(db, { kind: 'grabbed', workId, message: `Sent ${d.release.title} to ${row.name}`, data: { grabId: g!.id, verdict: d.verdict, indexer: d.release.indexer } });
-  if (d.release.indexer) await recordIndexerGrab(db, d.release.indexer).catch(() => undefined);
+  if (!ix && d.release.indexer) await recordIndexerGrab(db, d.release.indexer).catch(() => undefined);
   await notifyHook.send?.(db, { type: 'grabbed', workId, quality: d.release.title });
   void dispatchAutomationHooks(db, { event: 'grab', workId, quality: d.release.title, message: `Sent ${d.release.title} to ${row.name}` }, { fetch: f }).catch(() => undefined);
   return g!.id;
@@ -637,6 +643,8 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
         or (g.status = 'imported' and (c.options->>'removeCompleted')::boolean and g.updated_at > now() - interval '30 days')`,
   );
   const handling = await getConfig(db, 'downloads');
+  const { rows: idxRows } = await db.query<{ name: string; options: Record<string, unknown> }>(`select name, options from indexer`);
+  const idxOptsByName = new Map(idxRows.map((i) => [i.name, { ...INDEXER_OPTIONS, ...(i.options ?? {}) }]));
   const byClient = Map.groupBy(grabs, (g) => g.client_id);
   const snapshot: typeof lastQueue = [];
   for (const [clientId, gs] of byClient) {
@@ -654,8 +662,12 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
       const item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
       if (!item) continue;
       if (g.status === 'imported') {
-        // Already in the library; the client's "remove when done" option clears it once seeding has stopped.
-        if (item.state === 'completed') await clientFor(row, f).remove(item.id, true).catch(() => undefined);
+        // Already in the library; the client's "remove when done" option clears it once seeding & H&R obligations are met.
+        if (item.state === 'completed') {
+          const ixOpts = idxOptsByName.get(g.release?.indexer ?? '') ?? INDEXER_OPTIONS;
+          const hnr = evaluateHitAndRun(item.ratio, Math.floor((item.seedingSeconds ?? 0) / 60), ixOpts);
+          if (!hnr.protected) await clientFor(row, f).remove(item.id, true).catch(() => undefined);
+        }
         continue;
       }
       snapshot.push({ ...item, grabId: g.id, workId: g.work_id, title: g.title, client: row.name });
@@ -1069,15 +1081,25 @@ export async function emptyRecycleBin(db: pg.Pool) {
   return removed;
 }
 
-async function mediaFiles(p: string, media = VIDEO): Promise<string[]> {
-  const s = await stat(p).catch(() => undefined);
-  if (!s) return [];
-  if (s.isFile()) return media.test(p) ? [p] : [];
+async function mediaFiles(p: string, media = VIDEO, rootReal?: string): Promise<string[]> {
+  const s = await lstat(p).catch(() => undefined);
+  if (!s || s.isSymbolicLink()) return [];
+  const baseReal = rootReal ?? await realpath(p).catch(() => resolvePath(p));
+  if (s.isFile()) {
+    const realFile = await realpath(p).catch(() => null);
+    if (!realFile || (realFile !== baseReal && !realFile.startsWith(baseReal + sep))) return [];
+    return media.test(p) ? [p] : [];
+  }
   const out: string[] = [];
   for (const e of await readdir(p, { withFileTypes: true })) {
+    if (e.name.startsWith('.muse-unpack-')) continue;
+    if (e.isSymbolicLink()) continue;
     const full = join(p, e.name);
-    if (e.isDirectory()) out.push(...(await mediaFiles(full, media)));
-    else if (media.test(e.name) && !/sample/i.test(e.name)) out.push(full);
+    if (e.isDirectory()) out.push(...(await mediaFiles(full, media, baseReal)));
+    else if (e.isFile() && media.test(e.name) && !/sample/i.test(e.name)) {
+      const realFile = await realpath(full).catch(() => null);
+      if (realFile && (realFile === baseReal || realFile.startsWith(baseReal + sep))) out.push(full);
+    }
   }
   return out;
 }
@@ -1125,22 +1147,28 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   if (!w || !path) return;
   if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
   const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
-  let files = await mediaFiles(path, wantExt);
   let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
-  if (!files.length) {
-    const dlCfg = await getConfig(db, 'downloads');
-    if (dlCfg.autoUnpack) {
-      unpacked = await unpackDownloadArchives(path).catch(() => null);
-      if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
-    }
-  }
+  let unpackMissingTool: string | null = null;
   try {
-  if (!files.length) {
-    const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
-    await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, `No ${kindWord} files in the download`]);
-    await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: `No ${kindWord} files found in ${path}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
-    return;
-  }
+    let files = await mediaFiles(path, wantExt);
+    if (!files.length) {
+      const dlCfg = await getConfig(db, 'downloads');
+      if (dlCfg.autoUnpack) {
+        try {
+          unpacked = await unpackDownloadArchives(path);
+        } catch (err) {
+          if ((err as { code?: string }).code === 'MISSING_UNPACK_TOOL') unpackMissingTool = (err as Error).message;
+        }
+        if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+      }
+    }
+    if (!files.length) {
+      const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
+      const detail = unpackMissingTool ?? `No ${kindWord} files found in ${path}.`;
+      await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, unpackMissingTool ?? `No ${kindWord} files in the download`]);
+      await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+      return;
+    }
   if (w.kind === 'track') {
     const matched = files.filter((file) => matchesTrackFile(file, w));
     if (matched.length !== 1) {

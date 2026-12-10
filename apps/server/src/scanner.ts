@@ -172,6 +172,23 @@ export async function mapFileUnits(db: pg.Pool | pg.ClientBase, workId: string) 
 
 export type ScanResult = { workId?: string; added: number; removed: number; unchanged: number };
 
+const excludedWorks = new Map<string, number>();
+
+/** True while an in-flight filesystem move owns this work so background scans don't drop its file rows mid-move. */
+export const isWorkExcludedFromScan = (workId: string): boolean => (excludedWorks.get(workId) ?? 0) > 0;
+
+/** Runs `fn` while excluding `workId` from background scanner file reconciliation. */
+export async function withScannerExclusion<T>(workId: string, fn: () => Promise<T>): Promise<T> {
+  excludedWorks.set(workId, (excludedWorks.get(workId) ?? 0) + 1);
+  try {
+    return await fn();
+  } finally {
+    const next = (excludedWorks.get(workId) ?? 1) - 1;
+    if (next <= 0) excludedWorks.delete(workId);
+    else excludedWorks.set(workId, next);
+  }
+}
+
 /** Scans one title folder: identifies it, records new or changed files, forgets files gone from disk. Never deletes anything on disk. */
 export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, probeRunner?: ProbeRunner): Promise<ScanResult> {
   const result: ScanResult = { added: 0, removed: 0, unchanged: 0 };
@@ -186,11 +203,12 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   }
 
   let workId = (await db.query<{ id: string }>(`select id from work where path = $1`, [dir])).rows[0]?.id;
+  if (workId && isWorkExcludedFromScan(workId)) return result;
   if (!workId && files.length) {
     const largest = [...files].sort((a, b) => b.size - a.size)[0]?.path;
     workId = await identify(db, tmdb, root, dir, largest);
   }
-  if (!workId) return result;
+  if (!workId || isWorkExcludedFromScan(workId)) return result;
   result.workId = workId;
   await resolve(db, `unmatched:${dir}`);
 
@@ -281,6 +299,7 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
   // Folders that disappeared: forget their files (the work stays, now wanted again).
   const gone = await db.query<{ id: string; path: string }>(`select id, path from work where root_folder_id = $1 and path is not null`, [root.id]);
   for (const w of gone.rows) {
+    if (isWorkExcludedFromScan(w.id)) continue;
     if (!(await stat(w.path).catch(() => undefined))) {
       removed += (await db.query(`delete from file where work_id = $1`, [w.id])).rowCount ?? 0;
     }

@@ -21,6 +21,24 @@ import { allowedRatings } from './routes-people.ts';
 const execFileP = promisify(execFile);
 const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
 const SUB_EXT = /\.(srt|ass|ssa|vtt|sub)$/i;
+const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text', 'tx3g']);
+
+const ISO2_TO_3: Record<string, string> = {
+  en: 'eng', es: 'spa', fr: 'fra', de: 'deu', ja: 'jpn', it: 'ita', pt: 'por',
+  ko: 'kor', zh: 'zho', ru: 'rus', nl: 'nld', sv: 'swe', pl: 'pol', ar: 'ara',
+  tr: 'tur', da: 'dan', fi: 'fin', no: 'nor', nb: 'nob', cs: 'ces', hu: 'hun',
+  el: 'ell', he: 'heb', hi: 'hin', id: 'ind', ro: 'ron', th: 'tha', uk: 'ukr', vi: 'vie',
+};
+const ISO3_BIB_TO_TERM: Record<string, string> = {
+  fre: 'fra', ger: 'deu', chi: 'zho', dut: 'nld', cze: 'ces', gre: 'ell', rum: 'ron',
+};
+
+function canonicalLang(code: string | undefined): string {
+  const clean = (code ?? '').trim().toLowerCase().split(/[-_]/)[0] ?? '';
+  if (!clean) return '';
+  if (clean.length === 2) return ISO2_TO_3[clean] ?? clean;
+  return ISO3_BIB_TO_TERM[clean] ?? clean;
+}
 
 export type SubtitlePolicy = {
   enabled: boolean;
@@ -141,12 +159,15 @@ export function cleanSubtitleContent(raw: string): { content: string; removedCue
   return { content: kept.length ? `${kept.join('\n\n')}\n` : '', removedCues, cleanedLines };
 }
 
-const formatSrtTs = (ms: number, sep: ',' | '.'): string => {
+const formatSrtTs = (ms: number, sep: ',' | '.', omitHoursWhenZero = false): string => {
   const clamped = Math.max(0, Math.round(ms));
   const h = Math.floor(clamped / 3_600_000);
   const m = Math.floor((clamped % 3_600_000) / 60_000);
   const s = Math.floor((clamped % 60_000) / 1000);
   const rem = clamped % 1000;
+  if (omitHoursWhenZero && h === 0) {
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(rem).padStart(3, '0')}`;
+  }
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(rem).padStart(3, '0')}`;
 };
 
@@ -154,12 +175,12 @@ const formatSrtTs = (ms: number, sep: ',' | '.'): string => {
 export function shiftSubtitleContent(raw: string, offsetMs: number): { content: string; shiftedCues: number } {
   let shiftedCues = 0;
   const content = raw.replace(
-    /(\d{2}):(\d{2}):(\d{2})([,.])(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})([,.])(\d{3})/g,
-    (_, h1: string, m1: string, s1: string, sep1: ',' | '.', ms1: string, h2: string, m2: string, s2: string, sep2: ',' | '.', ms2: string) => {
+    /(?:(\d{2}):)?(\d{2}):(\d{2})([,.])(\d{3})\s*-->\s*(?:(\d{2}):)?(\d{2}):(\d{2})([,.])(\d{3})/g,
+    (_, h1: string | undefined, m1: string, s1: string, sep1: ',' | '.', ms1: string, h2: string | undefined, m2: string, s2: string, sep2: ',' | '.', ms2: string) => {
       shiftedCues++;
-      const t1 = Number(h1) * 3_600_000 + Number(m1) * 60_000 + Number(s1) * 1000 + Number(ms1) + offsetMs;
-      const t2 = Number(h2) * 3_600_000 + Number(m2) * 60_000 + Number(s2) * 1000 + Number(ms2) + offsetMs;
-      return `${formatSrtTs(t1, sep1)} --> ${formatSrtTs(t2, sep2)}`;
+      const t1 = Number(h1 ?? 0) * 3_600_000 + Number(m1) * 60_000 + Number(s1) * 1000 + Number(ms1) + offsetMs;
+      const t2 = Number(h2 ?? 0) * 3_600_000 + Number(m2) * 60_000 + Number(s2) * 1000 + Number(ms2) + offsetMs;
+      return `${formatSrtTs(t1, sep1, !h1)} --> ${formatSrtTs(t2, sep2, !h2)}`;
     },
   );
   return { content, shiftedCues };
@@ -296,7 +317,7 @@ export async function downloadSubtitleCandidate(
   // 2. Fallback to direct OpenSubtitles when candidate is an OpenSubtitles numeric ID and local key is configured.
   const osMatch = /^opensubtitles:(\d+)$/.exec(candidateId);
   if (osMatch) {
-    return downloadOpenSubtitle(db, workId, videoPath, Number(osMatch[1]), language, fetchImpl);
+    return downloadOpenSubtitle(db, workId, videoPath, Number(osMatch[1]), language, fetchImpl, preferredFmt === 'vtt' ? 'vtt' : 'srt');
   }
   return { ok: false, status: 502, error: 'Could not download subtitle from the MUSE Aggregator' };
 }
@@ -308,6 +329,7 @@ export async function downloadOpenSubtitle(
   fileId: number,
   language: string,
   fetchImpl: Fetch = fetch,
+  format: 'srt' | 'vtt' = 'srt',
 ): Promise<{ ok: true; path: string; provider: 'opensubtitles' } | { ok: false; status: number; error: string }> {
   const apiKey = await openSubtitlesKey(db);
   if (!apiKey) return { ok: false, status: 400, error: 'OpenSubtitles API key not configured.' };
@@ -315,7 +337,7 @@ export async function downloadOpenSubtitle(
   const dlRes = await fetchImpl(`${OPENSUBTITLES}/download`, {
     method: 'POST',
     headers: { 'Api-Key': apiKey, 'User-Agent': 'Muse360 v1.0', 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ file_id: fileId, sub_format: 'srt' }),
+    body: JSON.stringify({ file_id: fileId, sub_format: format === 'vtt' ? 'webvtt' : 'srt' }),
   });
   if (!dlRes.ok) return { ok: false, status: 502, error: `OpenSubtitles download failed (HTTP ${dlRes.status})` };
   const { link } = (await dlRes.json()) as { link?: string };
@@ -325,15 +347,15 @@ export async function downloadOpenSubtitle(
   if (!srtRes.ok) return { ok: false, status: 502, error: `Couldn’t fetch subtitle file (HTTP ${srtRes.status})` };
   const rawText = await srtRes.text();
   const policy = await getSubtitlePolicy(db);
-  const srtText = policy.autoClean ? cleanSubtitleContent(rawText).content : rawText;
+  const subText = policy.autoClean && format === 'srt' ? cleanSubtitleContent(rawText).content : rawText;
 
-  const outPath = subtitlePathFor(videoPath, language);
-  await writeAtomicText(outPath, srtText);
+  const outPath = subtitlePathFor(videoPath, language, format);
+  await writeAtomicText(outPath, subText);
   await refreshMediaServers(db, [dirname(outPath)], fetchImpl).catch(() => {});
   await logActivity(db, {
     kind: 'subtitle-downloaded',
     workId,
-    message: `Saved ${language.toUpperCase()} SRT subtitle next to ${videoPath.split('/').pop()}`,
+    message: `Saved ${language.toUpperCase()} ${format.toUpperCase()} subtitle next to ${videoPath.split('/').pop()}`,
   });
   return { ok: true, path: outPath, provider: 'opensubtitles' };
 }
@@ -398,9 +420,10 @@ export async function fetchMissingSubtitles(
       continue;
     }
     for (const lang of policy.languages) {
-      const target = subtitlePathFor(file.path, lang);
-      const exists = await access(target).then(() => true, () => false);
-      if (exists) {
+      const existingChecks = await Promise.all(
+        (['srt', 'ass', 'vtt'] as const).map((ext) => access(subtitlePathFor(file.path, lang, ext)).then(() => true, () => false)),
+      );
+      if (existingChecks.some(Boolean)) {
         skipped++;
         continue;
       }
@@ -423,7 +446,7 @@ export async function fetchMissingSubtitles(
         skipped++;
         continue;
       }
-      const dl = await downloadSubtitleCandidate(db, file.workId, file.path, best.id, lang, fetchImpl, { agg: opts.agg, format: best.format })
+      const dl = await downloadSubtitleCandidate(db, file.workId, file.path, best.id, lang, fetchImpl, { agg: opts.agg, format: 'srt' })
         .catch(() => ({ ok: false as const, status: 502, error: 'download failed' }));
       if (dl.ok) downloaded++;
       else errors++;
@@ -676,6 +699,9 @@ export function subtitleRoutes(
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can clean subtitles' });
     const target = await assertSidecarOwnedByWork(db, req.params.id, req.body.path);
+    if (extname(target).toLowerCase() !== '.srt') {
+      return reply.code(400).send({ error: 'Only .srt subtitle sidecars can be cleaned for HI/ad cues' });
+    }
     const raw = await readFile(target, 'utf8').catch(() => { throw Object.assign(new Error('Subtitle file not found'), { statusCode: 404 }); });
     const cleaned = cleanSubtitleContent(raw);
     await writeAtomicText(target, cleaned.content);
@@ -703,15 +729,31 @@ export function subtitleRoutes(
     const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
     if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
     const lang = (req.body.language ?? 'en').toLowerCase();
-    const streamIdx = req.body.streamIndex ?? 0;
+    let streamIdx = req.body.streamIndex;
+    if (streamIdx === undefined) {
+      let probed: { streams?: { codec_name?: string; tags?: { language?: string } }[] };
+      try {
+        const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 's', file.path], 15_000);
+        probed = JSON.parse(stdout || '{}') as { streams?: { codec_name?: string; tags?: { language?: string } }[] };
+      } catch (err) {
+        return reply.code(502).send({ error: `Could not inspect embedded subtitle tracks with ffprobe: ${(err as Error).message}` });
+      }
+      const streams = probed.streams ?? [];
+      const wanted = canonicalLang(lang);
+      const matched = streams.findIndex((s) => TEXT_SUB_CODECS.has((s.codec_name ?? '').toLowerCase()) && canonicalLang(s.tags?.language) === wanted);
+      if (matched < 0) {
+        return reply.code(404).send({ error: `No embedded ${lang.toUpperCase()} text subtitle track found in ${basename(file.path)}` });
+      }
+      streamIdx = matched;
+    }
     const outPath = subtitlePathFor(file.path, lang, 'srt');
     const tmpPath = join(dirname(outPath), `.sub-ext-${randomUUID()}.srt`);
     try {
       await runner('ffmpeg', ['-y', '-v', 'error', '-i', file.path, '-map', `0:s:${streamIdx}`, '-c:s', 'srt', tmpPath], 60_000);
       await rename(tmpPath, outPath);
       await refreshMediaServers(db, [dirname(outPath)], f).catch(() => {});
-      await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Extracted embedded ${lang.toUpperCase()} SRT from ${basename(file.path)}` });
-      return { ok: true, path: outPath, language: lang };
+      await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Extracted embedded ${lang.toUpperCase()} SRT (track #${streamIdx}) from ${basename(file.path)}` });
+      return { ok: true, path: outPath, language: lang, streamIndex: streamIdx };
     } catch (err) {
       await unlink(tmpPath).catch(() => undefined);
       return reply.code(502).send({ error: `Could not extract embedded text subtitle (ffmpeg required, text sub track #${streamIdx}): ${(err as Error).message}` });

@@ -9,6 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { notifyHook, recycle, type NotifyPayload } from './acquire.ts';
 import { can, USER_COLS, type User } from './auth.ts';
+import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
 import { sealFields } from './secrets.ts';
@@ -232,6 +233,7 @@ export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetc
   if (auto) await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
   await logActivity(db, { kind: 'request', workId, message: `${u?.username ?? 'Someone'} asked for ${d.title ?? d.name}${auto ? ' (approved automatically)' : ''}` });
   await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId, userId: u?.id }, f);
+  void dispatchAutomationHooks(db, { event: 'request', workId, title: d.title ?? d.name ?? 'Untitled', message: `${u?.username ?? 'Someone'} requested ${d.title ?? d.name}` }, { fetch: f }).catch(() => undefined);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
@@ -358,6 +360,7 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   }
   await logActivity(db, { kind: 'request', workId: finalWorkId, message: `${u?.username ?? 'Someone'} asked for ${title}${artistName ? ` by ${artistName}` : ''}${auto ? ' (approved automatically)' : ''}` });
   await sendNotification(db, { type: auto ? 'request.approved' : 'request.created', workId: finalWorkId, userId: u?.id }, f);
+  void dispatchAutomationHooks(db, { event: 'request', workId: finalWorkId, title: title || 'Untitled', message: `${u?.username ?? 'Someone'} requested ${title}${artistName ? ` by ${artistName}` : ''}` }, { fetch: f }).catch(() => undefined);
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 

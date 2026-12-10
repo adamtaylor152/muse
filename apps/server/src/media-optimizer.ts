@@ -3,7 +3,7 @@
 // image-only PGS/VobSub subs, unwanted foreign streams) and applies zero-reencode ffmpeg stream-copy fixes atomically.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { rename, stat, unlink } from 'node:fs/promises';
+import { link, lstat, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
@@ -45,6 +45,33 @@ const defaultRunner: OptimizerRunner = async (bin, args, timeoutMs) =>
 const LEGACY_CONTAINERS = new Set(['.avi', '.wmv', '.ts', '.m2ts', '.flv', '.mov']);
 const LOSSLESS_ONLY_AUDIO = new Set(['TrueHD', 'DTS-HD MA', 'DTS-HD', 'DTS', 'FLAC', 'PCM']);
 const COMPAT_AUDIO = new Set(['AAC', 'AC3', 'EAC3', 'MP3', 'Opus']);
+
+const ISO2_TO_3: Record<string, string> = {
+  en: 'eng', es: 'spa', fr: 'fra', de: 'deu', ja: 'jpn', it: 'ita', pt: 'por',
+  ko: 'kor', zh: 'zho', ru: 'rus', nl: 'nld', sv: 'swe', pl: 'pol', ar: 'ara',
+  tr: 'tur', da: 'dan', fi: 'fin', no: 'nor', nb: 'nob', cs: 'ces', hu: 'hun',
+  el: 'ell', he: 'heb', hi: 'hin', id: 'ind', ro: 'ron', th: 'tha', uk: 'ukr', vi: 'vie',
+};
+const ISO3_BIB_TO_TERM: Record<string, string> = {
+  fre: 'fra', ger: 'deu', chi: 'zho', dut: 'nld', cze: 'ces', gre: 'ell', rum: 'ron',
+};
+const ISO3_TERM_TO_BIB: Record<string, string> = Object.fromEntries(
+  Object.entries(ISO3_BIB_TO_TERM).map(([bib, term]) => [term, bib]),
+);
+
+function canonicalLang(code: string): string {
+  const clean = code.trim().toLowerCase().split(/[-_]/)[0] ?? '';
+  if (clean.length === 2) return ISO2_TO_3[clean] ?? clean;
+  return ISO3_BIB_TO_TERM[clean] ?? clean;
+}
+
+/** Expand a configured language code into all ISO 639-2 container tags ffmpeg may encounter (terminology + bibliographic). */
+function ffmpegLangTags(code: string): string[] {
+  const canon = canonicalLang(code);
+  const tags = new Set<string>([canon]);
+  if (ISO3_TERM_TO_BIB[canon]) tags.add(ISO3_TERM_TO_BIB[canon]!);
+  return [...tags];
+}
 
 export async function getOptimizerPolicy(db: pg.Pool): Promise<OptimizerPolicy> {
   const raw = (await getSetting<Partial<OptimizerPolicy>>(db, 'media.optimizer')) ?? {};
@@ -105,12 +132,12 @@ export async function auditDirectPlayHealth(db: pg.Pool, limit = 150): Promise<{
     `select f.id, f.work_id as "workId", w.title, w.kind, f.path, f.size, f.facts
      from file f join work w on w.id = f.work_id
      where w.kind in ('movie', 'series') and w.added_at is not null and w.status = 'active'
-     order by f.size desc
-     limit 1000`,
+     order by f.size desc`,
   );
 
   const summary = { legacyContainers: 0, losslessAudioOnly: 0, imageSubsOnly: 0, unwantedLanguages: 0 };
   const items: DirectPlayIssue[] = [];
+  let issueFiles = 0;
 
   for (const r of rows) {
     const ext = extname(r.path).toLowerCase();
@@ -139,7 +166,7 @@ export async function auditDirectPlayHealth(db: pg.Pool, limit = 150): Promise<{
         code: 'lossless-audio-only',
         severity: 'warning',
         label: `${codecs.join(' / ')} without an AAC/AC3 compatibility track`,
-        recommendedAction: 'add-compat-audio',
+        ...(policy.addCompatAudio !== 'off' ? { recommendedAction: 'add-compat-audio' as const } : {}),
       });
     }
 
@@ -153,8 +180,8 @@ export async function auditDirectPlayHealth(db: pg.Pool, limit = 150): Promise<{
     }
 
     if (policy.keepSubtitleLanguages.length && mi?.subtitleLanguages?.length) {
-      const keep = new Set(policy.keepSubtitleLanguages);
-      const extras = mi.subtitleLanguages.filter((l) => !keep.has(l.toLowerCase()));
+      const keep = new Set(policy.keepSubtitleLanguages.map(canonicalLang));
+      const extras = mi.subtitleLanguages.filter((l) => !keep.has(canonicalLang(l)));
       if (extras.length > 0) {
         summary.unwantedLanguages++;
         issues.push({
@@ -175,12 +202,15 @@ export async function auditDirectPlayHealth(db: pg.Pool, limit = 150): Promise<{
       });
     }
 
-    if (issues.length && items.length < limit) {
-      items.push({ fileId: r.id, workId: r.workId, title: r.title, kind: r.kind, path: r.path, size: Number(r.size), issues });
+    if (issues.length) {
+      issueFiles++;
+      if (items.length < limit) {
+        items.push({ fileId: r.id, workId: r.workId, title: r.title, kind: r.kind, path: r.path, size: Number(r.size), issues });
+      }
     }
   }
 
-  return { totalScanned: rows.length, issueFiles: items.length, summary, items };
+  return { totalScanned: rows.length, issueFiles, summary, items };
 }
 
 /** Runs a quick decode/container integrity verification using ffmpeg + ffprobe without modifying the file. */
@@ -257,6 +287,22 @@ export async function optimizeMediaFile(
   const finalPath = join(dir, `${stem}${targetExt}`);
   const tmpPath = join(dir, `.muse-opt-${randomUUID()}${targetExt}`);
 
+  if (action === 'add-compat-audio' && policy.addCompatAudio === 'off') {
+    throw Object.assign(new Error('Compatibility audio generation is disabled in optimizer settings (addCompatAudio is "off")'), { statusCode: 400 });
+  }
+
+  // Prevent clobbering another library file or an existing file on disk when changing container extension.
+  if (finalPath !== f.path) {
+    const { rows: dup } = await db.query(`select 1 from file where path = $1 and id <> $2`, [finalPath, f.id]);
+    if (dup.length > 0) {
+      throw Object.assign(new Error(`Target file already tracked in library: ${basename(finalPath)}`), { statusCode: 409 });
+    }
+    const existing = await lstat(finalPath).then(() => true, (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? false : (() => { throw e; })()));
+    if (existing) {
+      throw Object.assign(new Error(`Target file already exists on disk: ${basename(finalPath)}`), { statusCode: 409 });
+    }
+  }
+
   const args: string[] = ['-y', '-v', 'error', '-i', f.path];
   let detail = '';
 
@@ -264,12 +310,22 @@ export async function optimizeMediaFile(
     args.push('-map', '0', '-c', 'copy', tmpPath);
     detail = `Remuxed ${oldExt || 'file'} to MKV via lossless stream copy`;
   } else if (action === 'remux-mp4-faststart') {
-    args.push('-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-movflags', '+faststart', tmpPath);
+    args.push('-map', '0', '-c', 'copy', '-movflags', '+faststart', tmpPath);
     detail = 'Remuxed MP4 with +faststart moov atom at front';
   } else if (action === 'add-compat-audio') {
     const codec = policy.addCompatAudio === 'ac3' ? 'ac3' : 'aac';
     const bitrate = codec === 'ac3' ? '384k' : '192k';
     const channels = codec === 'ac3' ? '6' : '2';
+    // Determine existing audio stream count so we target the appended output track by numeric index (ffmpeg has no `:last` specifier).
+    let audioCount = ((f.facts?.mediaInfo as MediaInfo | undefined)?.audioCodecs?.length) || 1;
+    try {
+      const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 'a', f.path], 15_000);
+      const parsed = JSON.parse(stdout || '{}') as { streams?: unknown[] };
+      if (Array.isArray(parsed.streams) && parsed.streams.length > 0) audioCount = parsed.streams.length;
+    } catch {
+      // Fall back to MediaInfo audio count / 1 when ffprobe is unavailable in tests.
+    }
+    const newIdx = Math.max(1, audioCount);
     // Keep all original video, audio, and subtitle streams untouched; append a Direct-Play compatible audio track from a:0.
     args.push(
       '-map', '0:v?',
@@ -277,11 +333,10 @@ export async function optimizeMediaFile(
       '-map', '0:a:0',
       '-map', '0:s?',
       '-c', 'copy',
-      '-c:a:0', 'copy',
-      '-c:a:last', codec,
-      '-b:a:last', bitrate,
-      '-ac:a:last', channels,
-      `-metadata:s:a:last`, `title=Compatibility ${codec.toUpperCase()}`,
+      `-c:a:${newIdx}`, codec,
+      `-b:a:${newIdx}`, bitrate,
+      `-ac:a:${newIdx}`, channels,
+      `-metadata:s:a:${newIdx}`, `title=Compatibility ${codec.toUpperCase()}`,
       tmpPath,
     );
     detail = `Added ${codec.toUpperCase()} compatibility audio track alongside original lossless audio`;
@@ -289,13 +344,15 @@ export async function optimizeMediaFile(
     // strip-streams: keep video + preferred audio/subtitle languages (falling back to all streams of that type if no policy set)
     args.push('-map', '0:v?');
     if (policy.keepAudioLanguages.length) {
-      for (const lang of policy.keepAudioLanguages) args.push('-map', `0:a:m:language:${lang}?`);
+      const tags = new Set(policy.keepAudioLanguages.flatMap(ffmpegLangTags));
+      for (const tag of tags) args.push('-map', `0:a:m:language:${tag}?`);
       args.push('-map', '0:a:0?');
     } else {
       args.push('-map', '0:a?');
     }
     if (policy.keepSubtitleLanguages.length) {
-      for (const lang of policy.keepSubtitleLanguages) args.push('-map', `0:s:m:language:${lang}?`);
+      const tags = new Set(policy.keepSubtitleLanguages.flatMap(ffmpegLangTags));
+      for (const tag of tags) args.push('-map', `0:s:m:language:${tag}?`);
     } else {
       args.push('-map', '0:s?');
     }
@@ -309,14 +366,30 @@ export async function optimizeMediaFile(
     [f.work_id, f.id, f.path, action, beforeBytes, detail],
   );
 
+  let backupPath: string | null = null;
+  let installedNew = false;
+  let outSize = 0;
+
   try {
     await runner('ffmpeg', args, 10 * 60_000);
     const outStat = await stat(tmpPath).catch(() => null);
     if (!outStat || !outStat.isFile() || outStat.size < 16) {
       throw new Error('Optimizer produced an empty or missing output file');
     }
-    await rename(tmpPath, finalPath);
-    if (finalPath !== f.path) await unlink(f.path).catch(() => undefined);
+    outSize = outStat.size;
+
+    if (finalPath === f.path) {
+      // Keep a recoverable backup of the original until DB persistence commits.
+      backupPath = join(dir, `.muse-opt-bak-${randomUUID()}${oldExt}`);
+      await rename(f.path, backupPath);
+      await rename(tmpPath, finalPath);
+      installedNew = true;
+    } else {
+      // Atomic no-clobber install; original f.path remains untouched on disk until DB commits.
+      await link(tmpPath, finalPath);
+      await unlink(tmpPath).catch(() => undefined);
+      installedNew = true;
+    }
 
     // Refresh ffprobe facts best-effort and mark optimizer flags.
     const probed = await probeFile(finalPath).catch(() => null);
@@ -325,23 +398,39 @@ export async function optimizeMediaFile(
       ...(action === 'remux-mp4-faststart' ? { optimizedFaststart: true } : {}),
       ...(action === 'add-compat-audio' ? { compatAudioAdded: true } : {}),
     };
-    await db.query(`update file set path = $2, size = $3, facts = $4 where id = $1`, [f.id, finalPath, outStat.size, JSON.stringify(nextFacts)]);
+    await db.query(`update file set path = $2, size = $3, facts = $4 where id = $1`, [f.id, finalPath, outSize, JSON.stringify(nextFacts)]);
     await db.query(
       `update media_optimize_job set status = 'completed', file_path = $2, after_bytes = $3, completed_at = now() where id = $1`,
-      [job!.id, finalPath, outStat.size],
+      [job!.id, finalPath, outSize],
     );
-    await logActivity(db, { kind: 'optimized', workId: f.work_id, message: `${detail} (${basename(finalPath)})` });
-    await refreshMediaServers(db, [dir], opts.fetch).catch(() => undefined);
-    return { jobId: job!.id, fileId: f.id, path: finalPath, beforeBytes, afterBytes: outStat.size, detail };
   } catch (err) {
+    // Roll back filesystem state so DB and disk stay consistent.
+    if (installedNew) {
+      if (backupPath) {
+        await unlink(finalPath).catch(() => undefined);
+        await rename(backupPath, f.path).catch(() => undefined);
+      } else if (finalPath !== f.path) {
+        await unlink(finalPath).catch(() => undefined);
+      }
+    } else if (backupPath) {
+      await rename(backupPath, f.path).catch(() => undefined);
+    }
     await unlink(tmpPath).catch(() => undefined);
     const msg = (err as Error).message || 'Optimization failed';
+    const statusCode = (err as NodeJS.ErrnoException).code === 'EEXIST' ? 409 : ((err as { statusCode?: number }).statusCode ?? 500);
     await db.query(
       `update media_optimize_job set status = 'failed', error = $2, completed_at = now() where id = $1`,
       [job!.id, msg.slice(0, 500)],
-    );
-    throw Object.assign(new Error(msg), { statusCode: 500 });
+    ).catch(() => undefined);
+    throw Object.assign(new Error(msg), { statusCode });
   }
+
+  // DB committed: now safe to remove the superseded original / backup file and notify side effects.
+  if (backupPath) await unlink(backupPath).catch(() => undefined);
+  else if (finalPath !== f.path) await unlink(f.path).catch(() => undefined);
+  await logActivity(db, { kind: 'optimized', workId: f.work_id, message: `${detail} (${basename(finalPath)})` }).catch(() => undefined);
+  await refreshMediaServers(db, [dir], opts.fetch).catch(() => undefined);
+  return { jobId: job!.id, fileId: f.id, path: finalPath, beforeBytes, afterBytes: outSize, detail };
 }
 
 export function optimizerRoutes(
