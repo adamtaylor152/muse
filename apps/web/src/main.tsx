@@ -12,6 +12,7 @@ import { Requests } from './requests.tsx';
 import { Settings } from './settings.tsx';
 import { SeasonPage, WorkPage } from './work.tsx';
 import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
+import { LibraryImportPage } from './library-import.tsx';
 import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
@@ -47,6 +48,7 @@ const routeTree = root.addChildren([
     hubPage('/wanted', Wanted),
     hubPage('/attention', Attention),
     hubPage('/blocklist', Blocklist),
+    hubPage('/library-import', LibraryImportPage),
     hubPage('/import-files', ImportFiles),
     hubPage('/activity', Activity),
   ]),

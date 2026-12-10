@@ -178,6 +178,16 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/import-files/scan` | `{ path }`: what's in a folder (video and audio files) and what it matches, including `downgradeWarning` if a video file is lower resolution than the existing library file. |
 | POST | `/api/import-files` | `{ mode: keep\|move, items }`: import video or audio files by hand. |
 
+### Library Import (from disk, `routes-library-import.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/library-import/browse` | Admin. `?path`: list subdirectories on disk (plus configured root folders and detected mounts) for picking an existing library folder. |
+| POST | `/api/library-import/scan` | Admin. `{ path, kind: movie\|series\|music }`: start an async discover + multi-signal match scan (IDs, `.nfo` files, nested grouping folders, loose files). Streams live progress via SSE event `library-import`. |
+| GET | `/api/library-import/:id` | Admin. `?filter=all\|ready\|review\|unmatched\|existing&q&offset&limit`: scan progress, match breakdown counts, and proposed matches with ranked alternatives. |
+| DELETE | `/api/library-import/:id` | Admin. Cancel a running Library Import scan. |
+| GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. |
+| POST | `/api/library-import/apply` | Admin. `{ sessionId?, rootPath, kind, addRootFolder?, organizeLooseFiles?, monitored?, targetId?, async?, items }`: bulk-import confirmed titles, index files, optionally organize loose movie files (with sidecars) into `Title (Year)/` folders, and queue metadata refreshes. |
+
 ### Calendar
 | Method | Path | What it does |
 |---|---|---|

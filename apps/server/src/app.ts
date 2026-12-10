@@ -6,6 +6,7 @@ import { gzip } from 'node:zlib';
 import { addToLibrary, libraryIndex, libraryLookup, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
+import { libraryImportRoutes } from './routes-library-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
 import { authRoutes } from './auth.ts';
@@ -120,6 +121,7 @@ export function buildApp({ db, tmdb, fetch: fetchImpl, images = imageDir(), aggr
   playsRoutes(app, { db, fetch: fetchImpl });
   statsRoutes(app, { db });
   importRoutes(app, { db, fetch: fetchImpl });
+  libraryImportRoutes(app, { db, tmdb, fetch: fetchImpl });
   acquireRoutes(app, { db, fetch: fetchImpl });
   wantedRoutes(app, { db });
   peopleRoutes(app, { db, tmdb, fetch: fetchImpl });
