@@ -2320,19 +2320,89 @@ span.row-poster { display: block; }
 .preview-btn:hover, .preview-btn[aria-pressed='true'] {
   background: var(--brand-violet); border-color: var(--brand-violet); color: #fff;
 }
+.preview-btn-full {
+  border-color: rgb(167 139 250 / 0.55); background: rgb(139 92 246 / 0.16); color: #fff;
+}
 .preview-btn svg { width: 12px; height: 12px; }
 
-.preview-bar {
+.preview-dock {
   position: fixed; right: 20px; bottom: 20px; z-index: 60;
-  display: flex; align-items: center; gap: 12px; max-width: 380px;
-  padding: 10px 14px; border-radius: 16px;
-  background: rgb(20 20 26 / 0.94); border: 1px solid var(--hairline);
-  backdrop-filter: blur(18px); box-shadow: 0 18px 40px rgb(0 0 0 / 0.55);
+  display: grid; gap: 10px; width: min(520px, calc(100vw - 24px));
 }
-.preview-art { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; flex: 0 0 42px; }
-.preview-meta { flex: 1 1 auto; min-width: 0; display: grid; gap: 3px; }
+.preview-bar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 14px; border-radius: 16px;
+  background: rgb(20 20 26 / 0.95); border: 1px solid var(--hairline);
+  backdrop-filter: blur(20px); box-shadow: 0 18px 40px rgb(0 0 0 / 0.55);
+}
+.preview-art { width: 46px; height: 46px; border-radius: 8px; object-fit: cover; flex: 0 0 46px; }
+.preview-meta { flex: 1 1 190px; min-width: 0; display: grid; gap: 3px; }
+.preview-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .preview-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-controls { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.preview-scrub { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.preview-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.preview-range { flex: 1 1 auto; accent-color: var(--brand-violet); height: 4px; cursor: pointer; }
 .preview-meter { height: 4px; margin-top: 2px; }
+
+.lyrics-drawer {
+  padding: 14px 16px; border-radius: 16px;
+  background: rgb(18 18 24 / 0.96); border: 1px solid var(--hairline);
+  backdrop-filter: blur(22px); box-shadow: 0 20px 44px rgb(0 0 0 / 0.6);
+  max-height: min(380px, 50vh); display: flex; flex-direction: column;
+}
+.lyrics-drawer-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+}
+.karaoke-list {
+  overflow-y: auto; display: grid; gap: 4px; padding: 6px 2px;
+  scroll-behavior: smooth;
+}
+.karaoke-list-inline { max-height: 360px; margin-top: 0.35rem; }
+.karaoke-line {
+  display: flex; align-items: baseline; gap: 10px; width: 100%;
+  text-align: left; background: transparent; border: 0; border-radius: 8px;
+  padding: 6px 10px; font: inherit; font-size: 15px; line-height: 1.45;
+  color: rgb(245 245 247 / 0.72); cursor: pointer;
+  transition: color 180ms var(--ease), background 180ms var(--ease), transform 180ms var(--ease);
+}
+.karaoke-line:hover { background: rgb(255 255 255 / 0.06); color: #fff; }
+.karaoke-line.past { color: rgb(245 245 247 / 0.42); }
+.karaoke-line.active {
+  color: #fff; font-weight: 600; font-size: 16px;
+  background: rgb(139 92 246 / 0.22);
+}
+.karaoke-ts {
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+  flex: 0 0 36px;
+}
+
+.mix-grid {
+  display: grid; gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+}
+.mix-card {
+  display: flex; gap: 14px; padding: 14px; align-items: stretch;
+}
+.mix-mosaic {
+  width: 88px; height: 88px; flex: 0 0 88px; border-radius: 10px; overflow: hidden;
+  background: linear-gradient(135deg, rgb(139 92 246 / 0.35), rgb(59 130 246 / 0.2));
+  display: grid;
+}
+.mix-mosaic-4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 1px; }
+.mix-mosaic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mix-mosaic-empty { display: grid; place-items: center; color: rgb(255 255 255 / 0.6); }
+.mix-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.mix-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.mix-head h3 { margin: 0; font-size: 15px; }
+.mix-desc { margin: 0; font-size: 12px; line-height: 1.4; }
+
+.edition-cover-thumb {
+  width: 48px; height: 48px; border-radius: 6px; object-fit: cover; flex: 0 0 48px;
+  background: var(--surface-2); border: 1px solid var(--hairline);
+}
 
 .song-extras-grid {
   display: grid; gap: 18px;

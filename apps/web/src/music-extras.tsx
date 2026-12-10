@@ -1,7 +1,8 @@
-// Music Power Suite UI components: 30s Audio Preview Player, Release Radar, Complete-the-Album Folding,
-// Playlist Import (M3U / Text / URL), Music Health Audit, Song Lyrics & Credits, and Music Stats.
+// Music Power Suite UI components: Full-Track / 30s Audio Player with Synced Karaoke Lyrics,
+// Smart Music Auto-Mixes, Release Radar, Complete-the-Album Folding, Playlist Import,
+// Music Health Audit, Song Lyrics & Credits, and Music Stats.
 import { Link } from '@tanstack/react-router';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img, type Status } from './data.ts';
@@ -10,24 +11,167 @@ import { LogoMark } from './logo.tsx';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
-// ---------- 1. Global 30-second Audio Preview Player ----------
-type PreviewState = {
+// ---------- 1. Global Music Player (Full-Track Streaming + 30s Preview + Queue + Synced Karaoke Lyrics) ----------
+export type PlayableTrack = {
   key: string;
   title: string;
   artist: string;
+  album?: string | null;
   coverUrl?: string | null;
+  fileId?: string | null;
+  durationMs?: number | null;
+};
+
+type PlayerState = {
+  key: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  coverUrl?: string | null;
+  fileId?: string | null;
+  durationMs?: number | null;
+  isFullTrack: boolean;
   url?: string;
   loading: boolean;
   playing: boolean;
   progress: number;
+  currentTimeSec: number;
+  durationSec: number;
+  queue: PlayableTrack[];
+  queueIndex: number;
+  lyricsOpen: boolean;
 };
 
-let previewState: PreviewState | null = null;
+export type LrcLine = { timeSec: number; text: string };
+
+/** Parses synced LRC timestamps (`[mm:ss.xx]`) into a sorted list of timed lyric lines. */
+export function parseLrc(raw: string | null | undefined): LrcLine[] {
+  if (!raw) return [];
+  const out: LrcLine[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const times: number[] = [];
+    const rest = line.replace(/\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g, (_, m: string, s: string, frac?: string) => {
+      const ms = frac ? Number(frac.padEnd(3, '0')) : 0;
+      times.push(Number(m) * 60 + Number(s) + ms / 1000);
+      return '';
+    }).trim();
+    for (const t of times) {
+      if (rest) out.push({ timeSec: t, text: rest });
+    }
+  }
+  return out.sort((a, b) => a.timeSec - b.timeSec);
+}
+
+function fmtClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+let previewState: PlayerState | null = null;
 let audioEl: HTMLAudioElement | null = null;
 let previewSeq = 0;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
-const setPreview = (next: PreviewState | null) => { previewState = next; emitPreview(); };
+const setPreview = (next: PlayerState | null) => { previewState = next; emitPreview(); };
+
+function ensureAudioEl(): HTMLAudioElement {
+  if (audioEl) return audioEl;
+  audioEl = new Audio();
+  audioEl.addEventListener('loadedmetadata', () => {
+    if (!previewState || !audioEl) return;
+    const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : previewState.durationSec;
+    setPreview({ ...previewState, durationSec: dur });
+  });
+  audioEl.addEventListener('timeupdate', () => {
+    if (!previewState || !audioEl) return;
+    const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
+    const cur = audioEl.currentTime;
+    setPreview({
+      ...previewState,
+      currentTimeSec: cur,
+      durationSec: dur,
+      progress: dur > 0 ? Math.min(1, cur / dur) : 0,
+    });
+  });
+  audioEl.addEventListener('ended', () => {
+    if (!previewState) return;
+    if (previewState.queueIndex + 1 < previewState.queue.length) {
+      void startQueueIndex(previewState.queue, previewState.queueIndex + 1, previewState.lyricsOpen);
+    } else {
+      setPreview({ ...previewState, playing: false, progress: 1 });
+    }
+  });
+  audioEl.addEventListener('error', () => {
+    if (!previewState || !audioEl?.getAttribute('src')) return;
+    previewSeq += 1;
+    const wasFull = previewState.isFullTrack;
+    setPreview(null);
+    toast(wasFull ? 'Couldn’t stream this audio file.' : 'Couldn’t play audio preview.');
+  });
+  return audioEl;
+}
+
+async function startQueueIndex(queue: PlayableTrack[], index: number, keepLyricsOpen = false) {
+  const track = queue[index];
+  if (!track) return;
+  const seq = ++previewSeq;
+  if (audioEl) audioEl.pause();
+  const isFullTrack = Boolean(track.fileId);
+  const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
+  setPreview({
+    ...track,
+    isFullTrack,
+    loading: true,
+    playing: false,
+    progress: 0,
+    currentTimeSec: 0,
+    durationSec: estDur,
+    queue,
+    queueIndex: index,
+    lyricsOpen: keepLyricsOpen,
+  });
+
+  try {
+    let streamUrl: string | null = null;
+    if (track.fileId) {
+      streamUrl = `api/music/stream/${encodeURIComponent(track.fileId)}`;
+    } else {
+      const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`);
+      if (seq !== previewSeq) return;
+      streamUrl = res.previewUrl ?? null;
+    }
+    if (!streamUrl) {
+      setPreview(null);
+      toast(`No 30-second preview available for “${track.title}”.`);
+      return;
+    }
+    const el = ensureAudioEl();
+    el.src = streamUrl;
+    await el.play();
+    if (seq !== previewSeq) {
+      if (el.getAttribute('src') === streamUrl) el.pause();
+      return;
+    }
+    setPreview({
+      ...track,
+      isFullTrack,
+      url: streamUrl,
+      loading: false,
+      playing: true,
+      progress: 0,
+      currentTimeSec: 0,
+      durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : estDur,
+      queue,
+      queueIndex: index,
+      lyricsOpen: keepLyricsOpen,
+    });
+  } catch {
+    if (seq !== previewSeq) return;
+    setPreview(null);
+    toast(isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`);
+  }
+}
 
 export function stopMusicPreview() {
   previewSeq += 1;
@@ -39,7 +183,42 @@ export function stopMusicPreview() {
   }
 }
 
-export async function toggleMusicPreview(opts: { key: string; title: string; artist: string; coverUrl?: string | null }) {
+export function seekMusicPlayer(sec: number) {
+  if (!audioEl || !previewState) return;
+  const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
+  const clamped = Math.max(0, Math.min(dur || sec, sec));
+  audioEl.currentTime = clamped;
+  setPreview({ ...previewState, currentTimeSec: clamped, progress: dur > 0 ? clamped / dur : 0 });
+}
+
+export function nextMusicTrack() {
+  if (!previewState || previewState.queueIndex + 1 >= previewState.queue.length) return;
+  void startQueueIndex(previewState.queue, previewState.queueIndex + 1, previewState.lyricsOpen);
+}
+
+export function prevMusicTrack() {
+  if (!previewState) return;
+  if (audioEl && audioEl.currentTime > 3) {
+    seekMusicPlayer(0);
+    return;
+  }
+  if (previewState.queueIndex > 0) {
+    void startQueueIndex(previewState.queue, previewState.queueIndex - 1, previewState.lyricsOpen);
+  }
+}
+
+export function togglePlayerLyrics() {
+  if (!previewState) return;
+  setPreview({ ...previewState, lyricsOpen: !previewState.lyricsOpen });
+}
+
+export async function playMusicQueue(tracks: PlayableTrack[], startIndex = 0) {
+  if (!tracks.length) return;
+  const idx = Math.max(0, Math.min(tracks.length - 1, startIndex));
+  await startQueueIndex(tracks, idx, previewState?.lyricsOpen ?? false);
+}
+
+export async function toggleMusicPreview(opts: PlayableTrack, queue?: PlayableTrack[]) {
   if (previewState?.key === opts.key) {
     if (audioEl && !previewState.loading) {
       if (audioEl.paused) {
@@ -52,7 +231,7 @@ export async function toggleMusicPreview(opts: { key: string; title: string; art
         } catch {
           if (seq === previewSeq && previewState?.key === opts.key) {
             setPreview({ ...previewState, playing: false });
-            toast(`Couldn’t resume preview for “${opts.title}”.`);
+            toast(`Couldn’t resume “${opts.title}”.`);
           }
         }
       } else {
@@ -62,91 +241,286 @@ export async function toggleMusicPreview(opts: { key: string; title: string; art
     }
     return;
   }
-  const seq = ++previewSeq;
-  if (audioEl) audioEl.pause();
-  setPreview({ key: opts.key, title: opts.title, artist: opts.artist, coverUrl: opts.coverUrl, loading: true, playing: false, progress: 0 });
-  try {
-    const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(opts.artist)}&title=${encodeURIComponent(opts.title)}`);
-    if (seq !== previewSeq) return;
-    if (!res.previewUrl) {
-      setPreview(null);
-      toast(`No 30-second preview available for “${opts.title}”.`);
-      return;
-    }
-    if (!audioEl) {
-      audioEl = new Audio();
-      audioEl.addEventListener('timeupdate', () => {
-        if (!previewState || !audioEl || !audioEl.duration) return;
-        setPreview({ ...previewState, progress: Math.min(1, audioEl.currentTime / audioEl.duration) });
-      });
-      audioEl.addEventListener('ended', () => {
-        if (!previewState) return;
-        setPreview(null);
-      });
-      audioEl.addEventListener('error', () => {
-        if (!previewState || !audioEl?.getAttribute('src')) return;
-        previewSeq += 1;
-        setPreview(null);
-        toast('Couldn’t play audio preview.');
-      });
-    }
-    audioEl.src = res.previewUrl;
-    await audioEl.play();
-    if (seq !== previewSeq) {
-      if (audioEl.getAttribute('src') === res.previewUrl) audioEl.pause();
-      return;
-    }
-    setPreview({ key: opts.key, title: opts.title, artist: opts.artist, coverUrl: opts.coverUrl, url: res.previewUrl, loading: false, playing: true, progress: 0 });
-  } catch {
-    if (seq !== previewSeq) return;
-    setPreview(null);
-    toast(`Couldn’t load preview for “${opts.title}”.`);
-  }
+  const list = queue && queue.length ? queue : [opts];
+  const idx = Math.max(0, list.findIndex((t) => t.key === opts.key));
+  await startQueueIndex(list, idx, previewState?.lyricsOpen ?? false);
 }
 
 export function useMusicPreview() {
   return useSyncExternalStore((l) => (previewSubs.add(l), () => previewSubs.delete(l)), () => previewState);
 }
 
-export function PreviewButton({ trackKey, title, artist, coverUrl, label }: {
-  trackKey: string; title: string; artist: string; coverUrl?: string | null; label?: string;
+export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId, durationMs, queue, label }: {
+  trackKey: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  coverUrl?: string | null;
+  fileId?: string | null;
+  durationMs?: number | null;
+  queue?: PlayableTrack[];
+  label?: string;
 }) {
   const cur = useMusicPreview();
   const active = cur?.key === trackKey;
   const playing = active && cur.playing;
   const loading = active && cur.loading;
+  const isFull = Boolean(fileId);
   return (
     <button
       type="button"
-      className={label ? 'pill pill-glass pill-lg' : 'preview-btn'}
-      aria-label={playing ? `Pause preview of ${title}` : `Preview ${title}`}
+      className={label ? `pill ${isFull ? 'pill-white' : 'pill-glass'} pill-lg` : `preview-btn${isFull ? ' preview-btn-full' : ''}`}
+      aria-label={playing ? `Pause ${title}` : isFull ? `Play ${title}` : `Preview ${title}`}
       aria-pressed={playing}
       disabled={loading}
-      onClick={(e) => { e.stopPropagation(); void toggleMusicPreview({ key: trackKey, title, artist, coverUrl }); }}
-      title={playing ? 'Pause 30s preview' : 'Play 30s preview'}
+      onClick={(e) => {
+        e.stopPropagation();
+        void toggleMusicPreview({ key: trackKey, title, artist, album, coverUrl, fileId, durationMs }, queue);
+      }}
+      title={playing ? 'Pause' : isFull ? 'Play full track' : 'Play 30s preview'}
     >
       {loading ? '…' : playing ? '❚❚' : <Icon.play />}
-      {label && <span>{loading ? 'Loading…' : playing ? 'Pause preview' : label}</span>}
+      {label && <span>{loading ? 'Loading…' : playing ? 'Pause' : label}</span>}
     </button>
+  );
+}
+
+function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean }) {
+  const qs = new URLSearchParams({
+    artist: track.artist,
+    title: track.title,
+    ...(track.album ? { album: track.album } : {}),
+    ...(track.durationMs ? { duration: String(Math.round(track.durationMs / 1000)) } : {}),
+  }).toString();
+  const { data: lyrics, error, reload } = useApi<LyricsRes>(track.artist && track.title ? `/music/lyrics?${qs}` : null);
+  const parsed = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
+  const activeIdx = useMemo(() => {
+    if (!parsed.length) return -1;
+    let idx = -1;
+    for (let i = 0; i < parsed.length; i++) {
+      if (parsed[i]!.timeSec <= currentTimeSec + 0.25) idx = i;
+      else break;
+    }
+    return idx;
+  }, [parsed, currentTimeSec]);
+  const activeRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [activeIdx, track.key]);
+
+  return (
+    <div className="lyrics-drawer" role="region" aria-label={`Lyrics for ${track.title}`}>
+      <div className="lyrics-drawer-head">
+        <div>
+          <strong>{track.title}</strong>
+          <small className="muted"> · {track.artist}{parsed.length > 0 ? ' · Synced lyrics' : ''}</small>
+        </div>
+        <button type="button" className="link-btn" onClick={togglePlayerLyrics}>Hide</button>
+      </div>
+      {error ? (
+        <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+          <span className="s-problem">{error}</span>
+          <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+        </div>
+      ) : !lyrics ? (
+        <p className="muted" style={{ margin: '0.5rem 0' }}>Loading lyrics from LRCLIB…</p>
+      ) : lyrics.instrumental ? (
+        <p className="muted" style={{ margin: '0.5rem 0' }}>Instrumental track.</p>
+      ) : parsed.length > 0 ? (
+        <div className="karaoke-list">
+          {!isFullTrack && <p className="muted" style={{ fontSize: 12, margin: '0 0 0.5rem' }}>Playing 30s preview — own the track for full-song karaoke sync.</p>}
+          {parsed.map((line, i) => (
+            <button
+              key={`${line.timeSec}-${i}`}
+              ref={i === activeIdx ? activeRef : undefined}
+              type="button"
+              className={`karaoke-line${i === activeIdx ? ' active' : i < activeIdx ? ' past' : ''}`}
+              onClick={() => isFullTrack && seekMusicPlayer(line.timeSec)}
+              title={isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
+            >
+              {line.text}
+            </button>
+          ))}
+        </div>
+      ) : lyrics.plainLyrics ? (
+        <pre className="lyrics-box" style={{ maxHeight: 240 }}>{lyrics.plainLyrics}</pre>
+      ) : (
+        <p className="muted" style={{ margin: '0.5rem 0' }}>No lyrics found on LRCLIB for this track.</p>
+      )}
+    </div>
   );
 }
 
 export function MusicPreviewBar() {
   const cur = useMusicPreview();
   if (!cur) return null;
+  const hasQueue = cur.queue.length > 1;
+  const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
+  const hasNext = hasQueue && cur.queueIndex + 1 < cur.queue.length;
   return (
-    <div className="preview-bar" role="region" aria-label="Audio preview player">
-      {cur.coverUrl && <img className="preview-art" src={img(cur.coverUrl)} alt="" />}
-      <div className="preview-meta">
-        <strong className="preview-title">{cur.title}</strong>
-        <small className="muted">{cur.artist} · 30s preview</small>
-        <div className="meter preview-meter"><span style={{ width: `${Math.round(cur.progress * 100)}%` }} /></div>
+    <div className="preview-dock">
+      {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
+      <div className="preview-bar" role="region" aria-label="Music player">
+        {cur.coverUrl && <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />}
+        <div className="preview-meta">
+          <div className="preview-title-row">
+            <strong className="preview-title">{cur.title}</strong>
+            <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`} style={{ fontSize: 10 }}>
+              {cur.isFullTrack ? 'Full track' : '30s preview'}
+            </span>
+          </div>
+          <small className="muted">
+            {cur.artist}{hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}
+          </small>
+          <div className="preview-scrub">
+            <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
+            <input
+              type="range"
+              aria-label="Seek track position"
+              className="preview-range"
+              min={0}
+              max={Math.max(1, cur.durationSec || 1)}
+              step={0.25}
+              value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
+              onChange={(e) => seekMusicPlayer(Number(e.target.value))}
+            />
+            <span className="preview-time">{fmtClock(cur.durationSec)}</span>
+          </div>
+        </div>
+        <div className="preview-controls">
+          {hasQueue && (
+            <button type="button" className="pill pill-glass pill-sm" aria-label="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>
+              ‹‹
+            </button>
+          )}
+          <button
+            type="button"
+            className="pill pill-white pill-sm"
+            onClick={() => void toggleMusicPreview({ key: cur.key, title: cur.title, artist: cur.artist, album: cur.album, coverUrl: cur.coverUrl, fileId: cur.fileId, durationMs: cur.durationMs }, cur.queue)}
+          >
+            {cur.loading ? '…' : cur.playing ? 'Pause' : 'Play'}
+          </button>
+          {hasQueue && (
+            <button type="button" className="pill pill-glass pill-sm" aria-label="Next track" disabled={!hasNext} onClick={nextMusicTrack}>
+              ››
+            </button>
+          )}
+          <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
+            Lyrics
+          </button>
+          <button type="button" className="pill pill-glass pill-sm" aria-label="Close player" onClick={stopMusicPreview}>×</button>
+        </div>
       </div>
-      <button type="button" className="pill pill-glass pill-sm" onClick={() => void toggleMusicPreview({ key: cur.key, title: cur.title, artist: cur.artist, coverUrl: cur.coverUrl })}>
-        {cur.loading ? '…' : cur.playing ? 'Pause' : 'Play'}
-      </button>
-      <button type="button" className="pill pill-glass pill-sm" aria-label="Close preview" onClick={stopMusicPreview}>×</button>
     </div>
+  );
+}
+
+// ---------- 1B. Smart Music Auto-Mixes Shelf (Play in-app & sync to Plex / Jellyfin / Navidrome) ----------
+type SmartMixTrack = {
+  workId: string;
+  unitId: string | null;
+  fileId: string;
+  mbid: string | null;
+  albumMbid: string | null;
+  title: string;
+  artistName: string;
+  albumTitle: string | null;
+  coverUrl: string | null;
+  lengthMs: number | null;
+  audioFormat: string | null;
+};
+
+type SmartMusicMix = {
+  slug: 'forgotten-favorites' | 'unplayed-albums' | 'new-arrivals' | 'lossless-showcase';
+  title: string;
+  description: string;
+  trackCount: number;
+  artwork: string[];
+  tracks: SmartMixTrack[];
+};
+
+export function MusicMixesShelf() {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
+  const { data } = useApi<{ mixes: SmartMusicMix[]; hasMediaServers: boolean }>('/music/mixes', ['activity']);
+  const [syncing, setSyncing] = useState<string>();
+  if (!data?.mixes.length) return null;
+
+  const playMix = (mix: SmartMusicMix) => {
+    const queue: PlayableTrack[] = mix.tracks.map((t) => ({
+      key: `mix-${mix.slug}-${t.fileId}`,
+      title: t.title,
+      artist: t.artistName,
+      album: t.albumTitle,
+      coverUrl: t.coverUrl,
+      fileId: t.fileId,
+      durationMs: t.lengthMs,
+    }));
+    void playMusicQueue(queue, 0);
+  };
+
+  const syncMix = async (mix: SmartMusicMix) => {
+    setSyncing(mix.slug);
+    try {
+      const r = await api<{ synced: number; servers: string[]; error?: string }>(`/music/mixes/${mix.slug}/sync`, { method: 'POST' });
+      if (r.synced > 0) {
+        toast(`Synced “Muse Mix: ${mix.title}” to ${r.servers.join(', ')}.`);
+      } else if (r.error) {
+        toast(`Couldn’t sync mix: ${r.error}`);
+      } else {
+        toast('No matching tracks found on connected Plex, Jellyfin, or Navidrome servers yet.');
+      }
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSyncing(undefined);
+    }
+  };
+
+  return (
+    <section className="shelf" aria-label="Smart mixes">
+      <div className="shelf-head">
+        <h2>Smart mixes</h2>
+        <span className="muted" style={{ fontSize: 13 }}>Built from your library &amp; listening history</span>
+      </div>
+      <div className="mix-grid">
+        {data.mixes.map((mix) => (
+          <article key={mix.slug} className="panel mix-card">
+            <div className={`mix-mosaic${mix.artwork.length >= 4 ? ' mix-mosaic-4' : ''}`} aria-hidden="true">
+              {mix.artwork.length >= 4 ? (
+                mix.artwork.slice(0, 4).map((u, i) => <img key={i} src={img(u, { w: 200 })} alt="" loading="lazy" />)
+              ) : mix.artwork[0] ? (
+                <img src={img(mix.artwork[0], { w: 300 })} alt="" loading="lazy" />
+              ) : (
+                <div className="mix-mosaic-empty"><Icon.disc /></div>
+              )}
+            </div>
+            <div className="mix-body">
+              <div className="mix-head">
+                <h3>{mix.title}</h3>
+                <span className="muted" style={{ fontSize: 12 }}>{mix.trackCount} {mix.trackCount === 1 ? 'track' : 'tracks'}</span>
+              </div>
+              <p className="muted mix-desc">{mix.description}</p>
+              <div className="row-actions" style={{ marginTop: 'auto' }}>
+                <button type="button" className="pill pill-white pill-sm" onClick={() => playMix(mix)}>
+                  <Icon.play /> Play mix
+                </button>
+                {admin && data.hasMediaServers && (
+                  <button
+                    type="button"
+                    className="pill pill-glass pill-sm"
+                    disabled={syncing === mix.slug}
+                    onClick={() => void syncMix(mix)}
+                  >
+                    {syncing === mix.slug ? 'Syncing…' : 'Sync to servers'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -254,7 +628,11 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
   artistName: string; title: string; albumTitle?: string | null; lengthMs?: number | null; credits: SongCredit[];
 }) {
   const [open, setOpen] = useState(false);
-  const [syncedView, setSyncedView] = useState(false);
+  const [syncedView, setSyncedView] = useState(true);
+  const player = useMusicPreview();
+  const isPlayingThis = Boolean(
+    player && player.title.toLowerCase() === title.toLowerCase() && player.artist.toLowerCase() === artistName.toLowerCase(),
+  );
   const qs = new URLSearchParams({
     artist: artistName,
     title,
@@ -264,7 +642,23 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
   const { data: lyrics, error: lyricsError, reload: reloadLyrics } = useApi<LyricsRes>(open ? `/music/lyrics?${qs}` : null);
   useEffect(() => { setOpen(false); }, [artistName, title]);
 
-  const text = syncedView && lyrics?.syncedLyrics ? lyrics.syncedLyrics : (lyrics?.plainLyrics ?? lyrics?.syncedLyrics ?? null);
+  const parsedLrc = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
+  const activeIdx = useMemo(() => {
+    if (!isPlayingThis || !player || !parsedLrc.length) return -1;
+    let idx = -1;
+    for (let i = 0; i < parsedLrc.length; i++) {
+      if (parsedLrc[i]!.timeSec <= player.currentTimeSec + 0.25) idx = i;
+      else break;
+    }
+    return idx;
+  }, [isPlayingThis, player?.currentTimeSec, parsedLrc]);
+  const activeRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (isPlayingThis && activeIdx >= 0) activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [isPlayingThis, activeIdx]);
+
+  const showKaraoke = syncedView && parsedLrc.length > 0;
+  const plainText = lyrics?.plainLyrics ?? lyrics?.syncedLyrics ?? null;
 
   return (
     <section className="title-band" aria-label="Lyrics and credits">
@@ -276,9 +670,9 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
               <h3 style={{ margin: '0.15rem 0 0' }}>Lyrics</h3>
             </div>
             <div className="row-actions">
-              {open && lyrics?.syncedLyrics && lyrics?.plainLyrics && (
+              {open && parsedLrc.length > 0 && lyrics?.plainLyrics && (
                 <button className="pill pill-glass pill-sm" aria-pressed={syncedView} onClick={() => setSyncedView((v) => !v)}>
-                  {syncedView ? 'Plain text' : 'Synced LRC'}
+                  {syncedView ? 'Plain text' : 'Synced karaoke'}
                 </button>
               )}
               <button className="pill pill-glass pill-sm" onClick={() => setOpen((v) => !v)}>
@@ -287,7 +681,7 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
             </div>
           </div>
           {!open ? (
-            <p className="muted" style={{ margin: 0, fontSize: 13 }}>Fetch synced or plain-text lyrics from LRCLIB (keyless).</p>
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>Fetch live synced karaoke or plain-text lyrics from LRCLIB (keyless).</p>
           ) : lyricsError ? (
             <div className="toolbar" style={{ justifyContent: 'space-between', gap: '0.75rem' }}>
               <p className="s-problem" style={{ margin: 0 }}>{lyricsError}</p>
@@ -297,10 +691,26 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
             <p className="muted" style={{ margin: 0 }}>Searching LRCLIB…</p>
           ) : lyrics.instrumental ? (
             <p className="muted" style={{ margin: 0 }}>Instrumental track.</p>
-          ) : !text ? (
+          ) : showKaraoke ? (
+            <div className="karaoke-list karaoke-list-inline">
+              {parsedLrc.map((line, i) => (
+                <button
+                  key={`${line.timeSec}-${i}`}
+                  ref={i === activeIdx ? activeRef : undefined}
+                  type="button"
+                  className={`karaoke-line${i === activeIdx ? ' active' : i < activeIdx && activeIdx >= 0 ? ' past' : ''}`}
+                  onClick={() => isPlayingThis && player?.isFullTrack && seekMusicPlayer(line.timeSec)}
+                  title={isPlayingThis && player?.isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : fmtClock(line.timeSec)}
+                >
+                  <span className="karaoke-ts">{fmtClock(line.timeSec)}</span>
+                  <span>{line.text}</span>
+                </button>
+              ))}
+            </div>
+          ) : !plainText ? (
             <p className="muted" style={{ margin: 0 }}>No lyrics found on LRCLIB for this recording.</p>
           ) : (
-            <pre className="lyrics-box">{text}</pre>
+            <pre className="lyrics-box">{plainText}</pre>
           )}
         </div>
 
