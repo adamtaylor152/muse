@@ -292,7 +292,7 @@ function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange
  * A form from a field list. Values are strings (checkbox: 'true'/''), shaped by onSubmit.
  * With `submit` it is an action with its own button. Without, it is a settings form: it saves from the page's "Unsaved changes" bar.
  */
-export function Form({ fields, submit, onCancel, onSubmit, initial = {} }: { fields: Field[]; submit?: string; onCancel?: () => void; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string> }) {
+export function Form({ fields, submit, onCancel, onSubmit, initial = {}, patch }: { fields: Field[]; submit?: string; onCancel?: () => void; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string>; patch?: { seq: number; values: Record<string, string> } }) {
   const fill = () => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? (f.type === 'select' ? f.options![0]![0] : '')]));
   const [v, setV] = useState<Record<string, string>>(fill);
   const [saved, setSaved] = useState(v);
@@ -304,6 +304,10 @@ export function Form({ fields, submit, onCancel, onSubmit, initial = {} }: { fie
   const initialKey = JSON.stringify(initial);
   const mounted = useRef(false);
   useEffect(() => { if (!mounted.current) { mounted.current = true; return; } const next = fill(); setV(next); setSaved(next); }, [initialKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!patch) return;
+    setV((old) => ({ ...old, ...patch.values }));
+  }, [patch?.seq]); // eslint-disable-line react-hooks/exhaustive-deps
   const send = async (e?: FormEvent) => {
     e?.preventDefault();
     setBusy(true);
@@ -383,7 +387,7 @@ const clean = (v: Record<string, string | undefined>) => Object.fromEntries(Obje
 function Folders() {
   const { data, reload } = useApi<{ id: string; path: string; kind: string; works: number }[]>('/root-folders', ['activity']);
   const [adding, setAdding] = useState(false);
-  const [pickedPath, setPickedPath] = useState('');
+  const [pathPatch, setPathPatch] = useState<{ seq: number; values: Record<string, string> }>();
   const desktop = desktopBridge();
   return (
     <Panel
@@ -392,7 +396,7 @@ function Folders() {
       actions={
         <>
           <a className="pill pill-brand" href="#/library-import">Import existing library</a>
-          {!adding && <button className="pill pill-glass" onClick={() => { setPickedPath(''); setAdding(true); }}>Add a folder</button>}
+          {!adding && <button className="pill pill-glass" onClick={() => { setPathPatch(undefined); setAdding(true); }}>Add a folder</button>}
         </>
       }
     >
@@ -430,8 +434,8 @@ function Folders() {
                 type="button"
                 className="pill pill-glass pill-sm"
                 onClick={async () => {
-                  const chosen = await desktop.pickFolder(pickedPath || undefined);
-                  if (chosen) setPickedPath(chosen);
+                  const chosen = await desktop.pickFolder(pathPatch?.values.path || undefined);
+                  if (chosen) setPathPatch((prev) => ({ seq: (prev?.seq ?? 0) + 1, values: { path: chosen } }));
                 }}
               >
                 Choose folder…
@@ -439,15 +443,14 @@ function Folders() {
             )}
           </div>
           <Form
-            key={pickedPath}
             submit="Add folder"
-            onCancel={() => { setAdding(false); setPickedPath(''); }}
-            initial={pickedPath ? { path: pickedPath } : undefined}
+            onCancel={() => { setAdding(false); setPathPatch(undefined); }}
+            patch={pathPatch}
             fields={[
               { name: 'path', label: 'Folder', placeholder: desktop ? 'Click “Choose folder…” or enter a full path' : '/media/movies', required: true, mono: true },
               { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] },
             ]}
-            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); setPickedPath(''); reload(); void reloadLibrary(); }}
+            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); setPathPatch(undefined); reload(); void reloadLibrary(); }}
           />
         </div>
       )}
