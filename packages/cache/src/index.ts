@@ -54,7 +54,16 @@ export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, s
 }
 
 /** Only the art hosts MUSE links to; anything else would turn the endpoint into an open proxy. */
-const IMAGE_HOSTS = new Set(['image.tmdb.org', 'artworks.thetvdb.com', 'coverartarchive.org', 'upload.wikimedia.org', 'thumb.wikimedia.org', 'plex.tv']); // plex.tv: people's avatars
+const IMAGE_HOSTS = new Set([
+  'image.tmdb.org',
+  'artworks.thetvdb.com',
+  'coverartarchive.org',
+  'upload.wikimedia.org',
+  'thumb.wikimedia.org',
+  'assets.fanart.tv',
+  's4.anilist.co',
+  'plex.tv', // plex.tv: people's avatars
+]);
 export const imageDir = () => join(process.env.MUSE_CACHE_DIR ?? join(homedir(), '.cache', 'muse'), 'images');
 
 const sniff = (b: Buffer) =>
@@ -195,7 +204,88 @@ const hasAuthHeader = (headers?: HeadersInit) => {
   return Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
 };
 
-/** Detects an unimplemented `/v1/music/*` or `/v1/subtitles/*` route on an older aggregator (Fastify's 404 route message or 501) vs a real upstream 404. */
+export type AggregatorArtwork = {
+  kind: 'movie' | 'tv' | 'artist' | 'album';
+  id: string;
+  source: 'fanart' | 'tmdb' | 'caa' | 'none';
+  clearLogo: string | null;
+  clearArt: string | null;
+  banner: string | null;
+  thumb: string | null;
+  backdrop: string | null;
+  discArt: string | null;
+  posters: string[];
+};
+
+export type AnimeRelationEntry = {
+  relationType: string;
+  anilistId: number;
+  malId: number | null;
+  title: string;
+  format: string | null;
+  status: string | null;
+  year: number | null;
+  episodes: number | null;
+  coverImage: string | null;
+};
+
+export type AnimeRelations = {
+  anilistId: number;
+  malId: number | null;
+  title: string;
+  nativeTitle: string | null;
+  format: string | null;
+  status: string | null;
+  episodes: number | null;
+  durationMin: number | null;
+  season: string | null;
+  seasonYear: number | null;
+  score: number | null;
+  popularity: number | null;
+  studios: string[];
+  bannerImage: string | null;
+  coverImage: string | null;
+  nextAiringEpisode: { episode: number; airingAt: number; timeUntilAiring: number } | null;
+  watchOrder: AnimeRelationEntry[];
+};
+
+export type MovieReleaseDates = {
+  tmdbId: number;
+  region: string;
+  premiere: string | null;
+  theatrical: string | null;
+  digital: string | null;
+  physical: string | null;
+  tv: string | null;
+  bestAvailableDate: string | null;
+  releasedDigitally: boolean;
+  certification: string | null;
+  streamingProviders: { id: number; name: string; logoPath: string | null }[];
+};
+
+export type ArtistEvent = {
+  mbid: string;
+  name: string;
+  type: string | null;
+  date: string | null;
+  endDate: string | null;
+  time: string | null;
+  cancelled: boolean;
+  venue: string | null;
+  address: string | null;
+  city: string | null;
+  coordinates: { lat: number; lon: number } | null;
+  upcoming: boolean;
+};
+
+export type ArtistEvents = {
+  artistMbid: string;
+  upcomingCount: number;
+  upcoming: ArtistEvent[];
+  past: ArtistEvent[];
+};
+
+/** Detects an unimplemented `/v1/*` route on an older aggregator (Fastify's 404 route message or 501) vs a real upstream 404. */
 async function isRouteMissing(res: Response): Promise<boolean> {
   if (res.status === 501) return true;
   if (res.status !== 404) return false;
@@ -203,7 +293,7 @@ async function isRouteMissing(res: Response): Promise<boolean> {
   if (!ct.includes('application/json')) return false;
   try {
     const body = (await res.clone().json()) as { message?: string };
-    return typeof body?.message === 'string' && /^Route [A-Z]+:\/v1\/(music|subtitles)\//.test(body.message);
+    return typeof body?.message === 'string' && /^Route [A-Z]+:\/v1\//.test(body.message);
   } catch {
     return false;
   }
@@ -337,6 +427,90 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const res = await ask(`${root}/v1/anime/map/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`);
       if (!res || !res.ok) return undefined;
       return (await res.json()) as { matches: Record<string, unknown>[] };
+    },
+    /** Fetches transparent ClearLogos, Fanart.tv backdrops/banners, and HD artist portraits. */
+    async artwork(kind: 'movie' | 'tv' | 'artist' | 'album', id: string | number, tmdbId?: number): Promise<AggregatorArtwork | undefined> {
+      const key = '/v1/artwork';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = tmdbId ? `?tmdb=${encodeURIComponent(String(tmdbId))}` : '';
+      const res = await ask(`${root}/v1/artwork/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}${qs}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as AggregatorArtwork;
+    },
+    /** Fetches AniList community score, studios, next airing episode, and Prequel/Sequel/Movie/OVA watch order. */
+    async animeRelations(provider: string, id: string | number): Promise<AnimeRelations | undefined> {
+      const key = '/v1/anime/relations';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}/v1/anime/relations/${encodeURIComponent(provider)}/${encodeURIComponent(String(id))}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as AnimeRelations;
+    },
+    /** Fetches normalized Theatrical, Digital, and Physical (Blu-ray) street dates + streaming providers for a movie. */
+    async releaseDates(tmdbId: number, region = 'US'): Promise<MovieReleaseDates | undefined> {
+      const key = '/v1/releases/dates';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}/v1/releases/dates/${encodeURIComponent(String(tmdbId))}?region=${encodeURIComponent(region)}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as MovieReleaseDates;
+    },
+    /** Fetches upcoming and recent live concerts & tours for an artist by MusicBrainz ID. */
+    async artistEvents(mbid: string): Promise<ArtistEvents | undefined> {
+      const key = '/v1/music/artist/events';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}/v1/music/artist/${encodeURIComponent(mbid)}/events`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as ArtistEvents;
+    },
+    /** 1-call batch hydration for up to 50 movie/TV titles from the aggregator. */
+    async titlesBatch<T = Record<string, unknown>>(
+      items: { kind: 'movie' | 'tv'; id: number }[],
+      batchOpts: { cacheOnly?: boolean; language?: string } = {},
+    ): Promise<{ requested: number; hydrated: number; cacheHits: number; items: Record<string, T | null> } | undefined> {
+      const key = '/v1/titles/batch';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}`, { items: items.slice(0, 50), ...batchOpts }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000) });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { requested: number; hydrated: number; cacheHits: number; items: Record<string, T | null> };
+    },
+    /** 1-call batch hydration for up to 50 music artists/albums from the aggregator. */
+    async musicBatch<T = Record<string, unknown>>(
+      items: { kind: 'artist' | 'album'; mbid: string }[],
+    ): Promise<{ requested: number; items: Record<string, T | null> } | undefined> {
+      const key = '/v1/music/batch';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}`, { items: items.slice(0, 50) }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000) });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { requested: number; items: Record<string, T | null> };
     },
     /** Lists available subtitle providers from the aggregator; returns undefined if unavailable or not deployed yet. */
     async subtitlesProviders(): Promise<{ providers: { name: string; configured: boolean; available: boolean; cooldownRemainingSec: number }[] } | undefined> {
@@ -517,6 +691,8 @@ export const PROVIDER_RATES: Record<string, number> = {
   'api.subdl.com': 4,
   'www.podnapisi.net': 2,
   'feed.animetosho.org': 2,
+  'assets.fanart.tv': 10,
+  's4.anilist.co': 10,
 };
 
 export { assembleTitle, normTitle, sameTitle, type ImdbTitle, type Match, type Resolve, type Sources } from './title.ts';

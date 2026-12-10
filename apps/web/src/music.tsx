@@ -8,9 +8,9 @@ import { hue, img, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { Watchers } from './history.tsx';
 import { entryToItem, reloadLibrary, remember, toast, type Entry } from './library.ts';
 import { LogoMark } from './logo.tsx';
-import { Art, Badge, Icon, Shelf } from './ui.tsx';
+import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
-import { CompleteAlbumBanner, FoldSuggestionsBanner, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, type PlayableTrack } from './music-extras.tsx';
+import { ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, type PlayableTrack } from './music-extras.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -621,6 +621,7 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
     <div className="shelves music-shelves">
       <FoldSuggestionsBanner />
       <MusicRadarShelf />
+      <MusicConcertsShelf />
       <MusicMixesShelf />
       <MusicSubscriptionShelves />
 
@@ -1264,7 +1265,7 @@ type ArtistAlbumRow = {
 type ArtistDetail = {
   mbid: string; name: string; sortName: string; type: string | null; country: string | null; area: string | null;
   disambiguation: string; begin: string | null; end: string | null; genres: string[]; rating: number | null; ratingVotes: number;
-  overview: string | null; image: string | null; backdrop: string | null; links: { label: string; url: string }[];
+  overview: string | null; image: string | null; clearLogo?: string | null; backdrop: string | null; links: { label: string; url: string }[];
   library: {
     workId: string; status: Status; monitored: boolean; monitorAlbums: 'all' | 'future' | 'latest' | 'missing' | 'none';
     sizeOnDisk: number; albums: { have: number; total: number } | null; tags: string[];
@@ -1384,7 +1385,7 @@ export function MusicArtistPage() {
         <div className="title-poster title-poster-square"><Art item={heroItem} kind="poster" /></div>
         <div className="title-info">
           <Badge status={lib?.status ?? 'none'} />
-          <h1>{data.name}</h1>
+          <HeroTitleLogo title={data.name} clearLogo={data.clearLogo} />
           <ul className="meta">{metaParts.map((p) => <li key={p}>{p}</li>)}</ul>
           {lib && <Watchers workId={lib.workId} movie={false} rate />}
           {bio && (
@@ -1416,6 +1417,8 @@ export function MusicArtistPage() {
           </div>
         </div>
       </div>
+
+      <ArtistConcertsBand mbid={data.mbid} artistName={data.name} />
 
       {data.topTracks && data.topTracks.length > 0 && (
         <section className="title-band" aria-labelledby="top-songs-heading">
