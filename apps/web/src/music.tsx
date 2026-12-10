@@ -590,6 +590,8 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
   const { data: recentAlbums } = useApi<LibPage>('/library/page?type=music&kind=album&limit=16', ['activity']);
   const [genreData, setGenreData] = useState<{ genre: string; artists: MusicCardData[]; albums: MusicCardData[] }>();
   const [decadeData, setDecadeData] = useState<{ decade: string; albums: MusicCardData[] }>();
+  const [decadeError, setDecadeError] = useState<string>();
+  const [decadeRetry, setDecadeRetry] = useState(0);
   useEffect(() => {
     setGenreData(undefined);
     if (!exploreGenre) return;
@@ -601,13 +603,17 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
   }, [exploreGenre]);
   useEffect(() => {
     setDecadeData(undefined);
+    setDecadeError(undefined);
     if (!exploreDecade) return;
     let live = true;
     const requested = exploreDecade;
     void api<{ decade: string; albums: MusicCardData[] }>(`/music/decades/${encodeURIComponent(requested)}`)
-      .then((d) => { if (live) setDecadeData({ ...d, decade: requested }); }, () => undefined);
+      .then(
+        (d) => { if (live) { setDecadeData({ ...d, decade: requested }); setDecadeError(undefined); } },
+        (e: Error) => { if (live) setDecadeError(e.message || `Couldn’t load ${requested} albums`); },
+      );
     return () => { live = false; };
-  }, [exploreDecade]);
+  }, [exploreDecade, decadeRetry]);
   const activeGenreData = exploreGenre && genreData?.genre === exploreGenre ? genreData : undefined;
   const activeDecadeData = exploreDecade && decadeData?.decade === exploreDecade ? decadeData : undefined;
 
@@ -732,7 +738,12 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
         {exploreDecade && (
           <div className="panel music-genre-drawer" style={{ marginTop: '1rem' }}>
             <h3 style={{ margin: '0 0 0.75rem' }}>Iconic albums of the {exploreDecade}</h3>
-            {!activeDecadeData ? <p className="muted">Loading {exploreDecade} albums…</p> : activeDecadeData.albums.length === 0 ? (
+            {decadeError ? (
+              <div className="toolbar">
+                <p className="s-problem" style={{ margin: 0 }}>{decadeError}</p>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setDecadeRetry((n) => n + 1)}>Try again</button>
+              </div>
+            ) : !activeDecadeData ? <p className="muted">Loading {exploreDecade} albums…</p> : activeDecadeData.albums.length === 0 ? (
               <p className="muted">No albums returned for the {exploreDecade} yet.</p>
             ) : (
               <div className="grid grid-square">{activeDecadeData.albums.slice(0, 12).map((a) => <MusicCardTile key={a.mbid} item={a} />)}</div>
