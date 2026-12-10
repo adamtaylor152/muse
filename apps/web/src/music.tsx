@@ -10,7 +10,7 @@ import { entryToItem, reloadLibrary, remember, toast, type Entry } from './libra
 import { LogoMark } from './logo.tsx';
 import { Art, Badge, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
-import { CompleteAlbumBanner, FoldSuggestionsBanner, MusicHealthTab, MusicRadarShelf, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits } from './music-extras.tsx';
+import { CompleteAlbumBanner, FoldSuggestionsBanner, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, type PlayableTrack } from './music-extras.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -621,6 +621,7 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
     <div className="shelves music-shelves">
       <FoldSuggestionsBanner />
       <MusicRadarShelf />
+      <MusicMixesShelf />
       <MusicSubscriptionShelves />
 
       {popularAlbums?.items && popularAlbums.items.length > 0 && (
@@ -1580,13 +1581,13 @@ export function MusicArtistPage() {
 // ---------- Rich Album Hero Page (/music/album/$mbid) ----------
 type AlbumTrack = {
   id?: string; mbid?: string; disc: number; track: number; title: string; lengthMs: number | null;
-  monitored: boolean; hasFile: boolean; recordingMbid: string | null;
+  monitored: boolean; hasFile: boolean; fileId?: string | null; recordingMbid: string | null;
   trackWorkId?: string | null; trackStatus?: Status;
 };
 type AlbumDetail = {
   mbid: string; title: string; artistName: string; artistMbid: string | null; year: number | null; releaseDate: string | null;
   primaryType: string | null; secondaryTypes: string[]; disambiguation: string; genres: string[]; rating: number | null; ratingVotes: number;
-  coverUrl: string; overview: string | null; links: { label: string; url: string }[];
+  coverUrl: string; customCover?: boolean; overview: string | null; links: { label: string; url: string }[];
   edition: { mbid: string; title: string; date: string | null; country: string | null; format?: string | null; pinned?: boolean } | null;
   tracks: AlbumTrack[];
   library: {
@@ -1692,6 +1693,17 @@ export function MusicAlbumPage() {
   };
 
   const discs = [...Map.groupBy(data.tracks, (t) => t.disc || 1).entries()].sort((a, b) => a[0] - b[0]);
+  const albumPlayQueue: PlayableTrack[] = data.tracks
+    .filter((t) => Boolean(t.fileId))
+    .map((t) => ({
+      key: `alb-${data.mbid}-${t.disc || 1}-${t.track}`,
+      title: t.title,
+      artist: data.artistName,
+      album: data.title,
+      coverUrl: data.coverUrl,
+      fileId: t.fileId,
+      durationMs: t.lengthMs,
+    }));
   const totalLen = fmtTotalDuration(data.tracks.map((t) => t.lengthMs));
   const metaParts = [
     data.primaryType ?? 'Album',
@@ -1720,8 +1732,13 @@ export function MusicAlbumPage() {
           {lib && <Watchers workId={lib.workId} movie={false} rate />}
           {data.overview && <p className="overview">{data.overview}</p>}
           <div className="hero-actions">
+            {albumPlayQueue.length > 0 && (
+              <button className="pill pill-white pill-lg" onClick={() => void playMusicQueue(albumPlayQueue, 0)}>
+                <Icon.play /> Play album
+              </button>
+            )}
             {lib?.play.map((l) => (
-              <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer">
+              <a key={l.url} className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer">
                 <Icon.play /> Play on {lib.play.length > 1 ? l.server : serverName(l.kind)}
               </a>
             ))}
@@ -1733,9 +1750,9 @@ export function MusicAlbumPage() {
               )
             ) : admin && (
               <>
-                <button className="pill pill-white pill-lg" onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
+                <button className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
-                <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Edition</button>
+                <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions &amp; cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
             )}
@@ -1786,7 +1803,16 @@ export function MusicAlbumPage() {
                   {discTracks.map((t) => (
                     <li key={t.id ?? t.mbid ?? `${discNum}-${t.track}`} className="track-row">
                       <span className="track-num">{String(t.track).padStart(2, '0')}</span>
-                      <PreviewButton trackKey={`alb-${data.mbid}-${discNum}-${t.track}`} title={t.title} artist={data.artistName} coverUrl={data.coverUrl} />
+                      <PreviewButton
+                        trackKey={`alb-${data.mbid}-${discNum}-${t.track}`}
+                        title={t.title}
+                        artist={data.artistName}
+                        album={data.title}
+                        coverUrl={data.coverUrl}
+                        fileId={t.fileId}
+                        durationMs={t.lengthMs}
+                        queue={t.fileId && albumPlayQueue.length > 1 ? albumPlayQueue : undefined}
+                      />
                       <span className="track-title">
                         {t.recordingMbid ? <Link to="/music/song/$mbid" params={{ mbid: t.recordingMbid }}>{t.title}</Link> : t.title}
                       </span>
@@ -1885,6 +1911,7 @@ type SongDetail = {
   rating: number | null;
   ratingVotes: number;
   coverUrl: string | null;
+  streamFileId?: string | null;
   links: { label: string; url: string }[];
   credits?: { role: string; artistName: string; artistMbid: string }[];
   appearsOn: { mbid: string; title: string; date: string | null; primaryType: string | null; coverUrl: string }[];
@@ -2043,7 +2070,16 @@ export function MusicSongPage() {
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeSong()}>Remove</button>
               </>
             ) : null}
-            <PreviewButton trackKey={`song-${data.mbid}`} title={data.title} artist={data.artistName} coverUrl={data.coverUrl} label="Preview 30s" />
+            <PreviewButton
+              trackKey={`song-${data.mbid}`}
+              title={data.title}
+              artist={data.artistName}
+              album={data.albumTitle}
+              coverUrl={data.coverUrl}
+              fileId={data.streamFileId}
+              durationMs={data.lengthMs}
+              label={data.streamFileId ? 'Play track' : 'Preview 30s'}
+            />
             {data.albumMbid && (
               <Link to="/music/album/$mbid" params={{ mbid: data.albumMbid }} className="pill pill-glass pill-lg">Open album</Link>
             )}
