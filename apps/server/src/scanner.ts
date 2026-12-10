@@ -19,6 +19,7 @@ import {
 } from './library-import.ts';
 import { mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
+import { getSceneMappings, sceneToCanonical } from './xem.ts';
 
 export type RootFolder = { id: string; path: string; kind: 'movie' | 'series' | 'music' };
 
@@ -151,9 +152,54 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
 
 /**
  * Points each episode file at its episode units using the facts stored at import time, in the show's
- * chosen episode order (aired, DVD, or absolute for anime). Files matched by hand are left alone.
+ * chosen episode order (aired, DVD, or absolute for anime). Applies XEM/custom scene mappings when present.
+ * Files matched by hand are left alone.
  */
 export async function mapFileUnits(db: pg.Pool | pg.ClientBase, workId: string) {
+  const mappings = await getSceneMappings(db, workId).catch(() => []);
+  if (mappings.length > 0) {
+    const [filesRes, unitsRes, workRes] = await Promise.all([
+      db.query<{ id: string; facts: { season?: number; episodes?: number[]; absoluteEpisodes?: number[]; manual?: boolean } }>(
+        `select id, facts from file where work_id = $1 and (facts ? 'episodes' or facts ? 'absoluteEpisodes') and not coalesce((facts->>'manual')::boolean, false)`,
+        [workId],
+      ),
+      db.query<{ id: string; season: number | null; episode: number | null; abs: number | null }>(
+        `select id, (numbering->'aired'->>'season')::int as season, (numbering->'aired'->>'episode')::int as episode, (numbering->>'absolute')::int as abs
+         from unit where work_id = $1 and kind = 'episode'`,
+        [workId],
+      ),
+      db.query<{ ordering: string }>(`select coalesce(metadata->>'ordering', 'aired') as ordering from work where id = $1`, [workId]),
+    ]);
+    const ordering = workRes.rows[0]?.ordering ?? 'aired';
+    const bySE = new Map<string, string>();
+    const byAbs = new Map<number, string>();
+    for (const u of unitsRes.rows) {
+      if (u.season !== null && u.episode !== null) bySE.set(`${u.season}:${u.episode}`, u.id);
+      if (u.abs !== null) byAbs.set(u.abs, u.id);
+    }
+    for (const f of filesRes.rows) {
+      const matched = new Set<string>();
+      const absEps = f.facts?.absoluteEpisodes ?? [];
+      const eps = f.facts?.episodes ?? [];
+      const season = f.facts?.season;
+      if (absEps.length && (!eps.length || ordering === 'absolute')) {
+        for (const a of absEps) {
+          const translated = sceneToCanonical(mappings, { absolute: a });
+          const uid = translated ? bySE.get(`${translated.season}:${translated.episode}`) : byAbs.get(a);
+          if (uid) matched.add(uid);
+        }
+      } else if (season !== undefined && eps.length) {
+        for (const ep of eps) {
+          const translated = sceneToCanonical(mappings, { season, episode: ep });
+          const uid = translated ? bySE.get(`${translated.season}:${translated.episode}`) : bySE.get(`${season}:${ep}`);
+          if (uid) matched.add(uid);
+        }
+      }
+      await db.query(`update file set unit_ids = $2 where id = $1`, [f.id, [...matched]]);
+    }
+    return;
+  }
+
   await db.query(
     `update file f set unit_ids = coalesce((
        select array_agg(u.id) from unit u

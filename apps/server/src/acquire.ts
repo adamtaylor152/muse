@@ -12,6 +12,7 @@ import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
 import { unpackDownloadArchives } from './unpack.ts';
+import { getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
 
 type Fetch = typeof fetch;
 export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
@@ -287,13 +288,29 @@ function matchesTrackFile(filePath: string, w: Pick<WorkInfo, 'title' | 'artist'
   return false;
 }
 
-/** Only releases that are really this title (and this season/episode). */
-function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string): boolean {
+/** Only releases that are really this title (and this season/episode, translating XEM scene numbering when configured). */
+function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string, sceneRules: SceneMappingRule[] = []): boolean {
   // Music releases are "Artist - Album/Song (Year) [Format]": compare title after stripping release decorations.
   if (isMusicKind(w.kind)) return matchesMusicRelease(raw, w.title, w.artist, w.kind as 'album' | 'track');
   if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
   if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
   if (want.season !== undefined) {
+    // Translate scene season/episode or absolute numbers to canonical numbering when XEM/manual mappings exist.
+    if (sceneRules.length) {
+      if (rel.season !== undefined && rel.episodes?.length) {
+        const mapped = rel.episodes.map((ep) => sceneToCanonical(sceneRules, { season: rel.season, episode: ep })).filter((x): x is NonNullable<typeof x> => Boolean(x));
+        if (mapped.length === rel.episodes.length && mapped.every((m) => m.season === want.season)) {
+          if (want.episodes) return want.episodes.every((e) => mapped.some((m) => m.episode === e));
+          return true;
+        }
+      } else if (rel.absoluteEpisodes?.length) {
+        const mapped = rel.absoluteEpisodes.map((a) => sceneToCanonical(sceneRules, { absolute: a })).filter((x): x is NonNullable<typeof x> => Boolean(x));
+        if (mapped.length === rel.absoluteEpisodes.length && mapped.every((m) => m.season === want.season)) {
+          if (want.episodes) return want.episodes.every((e) => mapped.some((m) => m.episode === e));
+          return true;
+        }
+      }
+    }
     const seasons = rel.seasons ?? (rel.season !== undefined ? [rel.season] : []);
     if (!seasons.includes(want.season)) return false;
     if (want.episodes) return rel.seasonPack || want.episodes.every((e) => rel.episodes?.includes(e));
@@ -316,6 +333,7 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   const target = await targetFor(db, workId, version);
   const wnt = ws[0] ?? { unitIds: [], label: w.title };
   const raw = opts.raw ?? await searchIndexers(db, w, wnt, mode, f, opts.text);
+  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, workId).catch(() => []) : [];
   const blocked = new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [workId])).rows.map((r) => r.title));
   const seen = new Set<string>();
   const candidates: (Candidate & { r: IndexerRelease })[] = [];
@@ -325,7 +343,7 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
     seen.add(key);
     const release = parse(r.title);
     // A search in your own words shows everything it finds; you pick which episodes a release covers.
-    if (!opts.anyTitle && !matches(w, wnt, release, r.title)) continue;
+    if (!opts.anyTitle && !matches(w, wnt, release, r.title, sceneRules)) continue;
     candidates.push({ ...candidateOf(r), r });
   }
   const episodes = wnt.unitIds.length || 1;
