@@ -1,6 +1,7 @@
 // Subscribing to lists (preview, adding or asking under each person's own rules, exclusions, titles leaving) and Trakt
 // for each person (sign-in through the aggregator, refreshing tokens, their own lists, the watchlist kept in step).
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { aggregator, AGGREGATOR_HEADER } from '@muse/cache';
 import { Tmdb } from '@muse/metadata';
@@ -264,4 +265,170 @@ test('Trakt history: opted in, finished plays go to Trakt once each; from now on
   await sendAllTraktHistory(db, t);
   assert.equal(historyPosts.length, 2, 'off: nothing more is sent');
   await app.close();
+});
+
+test('Trakt PKCE: browser sign-in via callback relay, direct token exchange/refresh/revoke, and fallback', { skip }, async () => {
+  const CALLBACK = 'https://api.ajtaylor.net/trakt/callback';
+  let pkceState = '';
+  let relayStatus: { state: string; code?: string } = { state: 'pending' };
+  let capturedChallenge = '';
+  let pkceAccess = 'pkce-acc-1';
+  let pkceRefresh = 'pkce-ref-1';
+  let refreshMode: 'ok' | 'transient' | 'invalid' = 'ok';
+  const tokenPosts: Record<string, unknown>[] = [];
+  const revokePosts: Record<string, unknown>[] = [];
+  let aggTokenCalls = 0;
+
+  const pkceFetch = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const json = (b: unknown, status = 200, headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json', ...headers } });
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (u.host === 'agg.pkce.test') {
+      const a = (b: unknown) => json(b, 200, { [AGGREGATOR_HEADER]: '1' });
+      if (u.pathname === '/v1/trakt/client') return a({ clientId: 'cid-pkce', redirectUri: CALLBACK, pkce: true });
+      if (u.pathname === '/v1/trakt/pkce/start') {
+        pkceState = `st-${Math.random().toString(36).slice(2, 10)}`;
+        relayStatus = { state: 'pending' };
+        return a({ state: pkceState, redirectUri: CALLBACK, expiresIn: 600, interval: 2 });
+      }
+      if (u.pathname === '/v1/trakt/pkce/poll') {
+        assert.equal(body.state, pkceState);
+        return a(relayStatus);
+      }
+      if (u.pathname === '/v1/trakt/token' || u.pathname === '/v1/trakt/revoke') {
+        aggTokenCalls++;
+        return a({ state: 'failed' });
+      }
+      return json({ error: 'nope' }, 404, { [AGGREGATOR_HEADER]: '1' });
+    }
+    if (u.host === 'auth.trakt.tv') {
+      const h = new Headers(init?.headers);
+      assert.ok(h.get('user-agent')?.startsWith('MUSE'), 'Trakt requires a custom User-Agent');
+      if (u.pathname === '/oauth/token') {
+        tokenPosts.push(body);
+        assert.equal(body.client_secret, undefined, 'PKCE must never send a client_secret');
+        assert.equal(body.client_id, 'cid-pkce');
+        assert.equal(body.redirect_uri, CALLBACK);
+        if (body.grant_type === 'authorization_code') {
+          assert.equal(body.code, 'auth-code-42');
+          const verifier = String(body.code_verifier ?? '');
+          assert.ok(verifier.length >= 43 && verifier.length <= 128);
+          assert.equal(createHash('sha256').update(verifier).digest('base64url'), capturedChallenge, 'code_verifier matches S256 code_challenge');
+          return json({ access_token: pkceAccess, refresh_token: pkceRefresh, expires_in: 86400, created_at: Math.floor(Date.now() / 1000) });
+        }
+        if (body.grant_type === 'refresh_token') {
+          if (refreshMode === 'transient') return json({ error: 'temporarily_unavailable' }, 503);
+          if (refreshMode === 'invalid') return json({ error: 'invalid_grant' }, 400);
+          assert.equal(body.refresh_token, pkceRefresh);
+          pkceAccess = 'pkce-acc-2';
+          pkceRefresh = 'pkce-ref-2';
+          return json({ access_token: pkceAccess, refresh_token: pkceRefresh, expires_in: 86400, created_at: Math.floor(Date.now() / 1000) });
+        }
+      }
+      if (u.pathname === '/oauth/revoke') {
+        revokePosts.push(body);
+        assert.equal(body.client_id, 'cid-pkce');
+        return json({});
+      }
+      return json({}, 404);
+    }
+    if (u.host === 'api.trakt.tv') {
+      const h = new Headers(init?.headers);
+      assert.equal(h.get('trakt-api-key'), 'cid-pkce');
+      if (h.get('authorization') !== `Bearer ${pkceAccess}`) return json({}, 401);
+      if (u.pathname === '/users/settings') return json({ user: { username: 'PkceUser', ids: { slug: 'pkce-user' } } });
+      if (u.pathname === '/sync/watchlist/movies,shows') return json([]);
+      if (u.pathname === '/users/me/lists') return json([]);
+      if (u.pathname === '/users/likes/lists') return json([]);
+      return json({}, 404);
+    }
+    return json({}, 404);
+  }) as typeof fetch;
+
+  await db.query(`delete from identity where provider = 'trakt'`);
+  await db.query(`delete from attention where kind = 'trakt'`);
+  const app = buildApp({ db, tmdb, fetch: pkceFetch, aggregator: 'http://agg.pkce.test', aggregatorToken: 't' });
+  const login = async (username: string, password: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username, password } })).headers['set-cookie']).split(';')[0]! });
+  const kid = await login('kid', 'kid password');
+  const { rows: [{ id: kidId }] } = await db.query(`select id from app_user where username = 'kid'`);
+  const as = (method: string, u: string, payload?: object) => app.inject({ method: method as 'GET', url: u, headers: kid, ...(payload ? { payload } : {}) });
+
+  // 1. Start PKCE sign-in and verify authorize URL parameters.
+  const started = (await as('POST', '/api/me/trakt/auth')).json() as { mode: string; authUrl: string; expiresIn: number; interval: number };
+  assert.equal(started.mode, 'pkce');
+  assert.equal(started.interval, 2);
+  const auth = new URL(started.authUrl);
+  assert.equal(`${auth.origin}${auth.pathname}`, 'https://auth.trakt.tv/oauth/authorize');
+  assert.equal(auth.searchParams.get('response_type'), 'code');
+  assert.equal(auth.searchParams.get('client_id'), 'cid-pkce');
+  assert.equal(auth.searchParams.get('redirect_uri'), CALLBACK);
+  assert.equal(auth.searchParams.get('state'), pkceState);
+  assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
+  capturedChallenge = auth.searchParams.get('code_challenge') ?? '';
+  assert.ok(capturedChallenge.length >= 43);
+
+  // 2. Poll before callback -> pending; after callback -> direct code exchange -> connected.
+  assert.deepEqual((await as('POST', '/api/me/trakt/auth/poll')).json(), { state: 'pending' });
+  relayStatus = { state: 'ok', code: 'auth-code-42' };
+  assert.deepEqual((await as('POST', '/api/me/trakt/auth/poll')).json(), { state: 'connected', username: 'PkceUser' });
+  assert.equal(tokenPosts.length, 1);
+  assert.equal(aggTokenCalls, 0, 'tokens never pass through the aggregator in PKCE mode');
+
+  const { rows: [idn] } = await db.query(`select token, refresh_token, username from identity where user_id = $1 and provider = 'trakt'`, [kidId]);
+  assert.equal(idn.username, 'PkceUser');
+  assert.equal(unseal(idn.token), 'pkce-acc-1');
+  assert.equal(unseal(idn.refresh_token), 'pkce-ref-1');
+
+  // 3. Token refresh goes directly to auth.trakt.tv/oauth/token; transient 503 preserves stored tokens.
+  await db.query(`update identity set expires_at = now() + interval '5 minutes' where user_id = $1 and provider = 'trakt'`, [kidId]);
+  refreshMode = 'transient';
+  assert.deepEqual((await as('GET', '/api/me/trakt/lists')).json(), { lists: [] });
+  assert.equal((await as('GET', '/api/me/trakt')).json().connected, true, 'transient 503 does not wipe refresh token');
+
+  refreshMode = 'ok';
+  assert.ok(Array.isArray((await as('GET', '/api/me/trakt/lists')).json().lists));
+  const { rows: [refreshed] } = await db.query(`select token, refresh_token from identity where user_id = $1 and provider = 'trakt'`, [kidId]);
+  assert.deepEqual([unseal(refreshed.token), unseal(refreshed.refresh_token)], ['pkce-acc-2', 'pkce-ref-2']);
+  assert.equal(aggTokenCalls, 0);
+
+  // 4. Invalid/revoked refresh token (400 invalid_grant) clears stored tokens and raises attention.
+  refreshMode = 'invalid';
+  await db.query(`update identity set expires_at = now() where user_id = $1 and provider = 'trakt'`, [kidId]);
+  assert.deepEqual((await as('GET', '/api/me/trakt/lists')).json(), { lists: [] });
+  assert.equal((await as('GET', '/api/me/trakt')).json().expired, true);
+  assert.equal((await db.query(`select count(*)::int as n from attention where dedupe_key = $1 and resolved_at is null`, [`trakt:${kidId}`])).rows[0].n, 1);
+
+  // 5. Reconnect and verify direct revoke on disconnect.
+  refreshMode = 'ok';
+  pkceAccess = 'pkce-acc-3';
+  pkceRefresh = 'pkce-ref-3';
+  const started2 = (await as('POST', '/api/me/trakt/auth')).json() as { mode: string; authUrl: string };
+  capturedChallenge = new URL(started2.authUrl).searchParams.get('code_challenge') ?? '';
+  relayStatus = { state: 'ok', code: 'auth-code-42' };
+  assert.deepEqual((await as('POST', '/api/me/trakt/auth/poll')).json(), { state: 'connected', username: 'PkceUser' });
+  assert.equal((await db.query(`select count(*)::int as n from attention where dedupe_key = $1 and resolved_at is null`, [`trakt:${kidId}`])).rows[0].n, 0, 'reconnecting resolves expiry attention');
+  assert.equal((await as('DELETE', '/api/me/trakt')).statusCode, 204);
+  assert.equal(revokePosts.length, 1);
+  assert.equal(revokePosts[0]!.token, 'pkce-acc-3');
+  assert.equal(aggTokenCalls, 0);
+
+  // 6. Denied and cancel flows clean up pending state.
+  await as('POST', '/api/me/trakt/auth');
+  relayStatus = { state: 'denied' };
+  assert.deepEqual((await as('POST', '/api/me/trakt/auth/poll')).json(), { state: 'denied' });
+  assert.deepEqual((await as('POST', '/api/me/trakt/auth/poll')).json(), { state: 'expired' });
+
+  await as('POST', '/api/me/trakt/auth');
+  assert.equal((await as('DELETE', '/api/me/trakt/auth')).statusCode, 204);
+  assert.deepEqual((await as('POST', '/api/me/trakt/auth/poll')).json(), { state: 'expired' });
+  await app.close();
+
+  // 6. Legacy aggregator without PKCE falls back automatically to device-code flow via /api/me/trakt/auth.
+  const legacyApp = buildApp({ db, tmdb, fetch: f, aggregator: 'http://agg.test', aggregatorToken: 't' });
+  const legacyKid = await (async () => ({ cookie: String((await legacyApp.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'kid', password: 'kid password' } })).headers['set-cookie']).split(';')[0]! }))();
+  const fallback = (await legacyApp.inject({ method: 'POST', url: '/api/me/trakt/auth', headers: legacyKid })).json() as { mode: string; userCode: string };
+  assert.equal(fallback.mode, 'device');
+  assert.equal(fallback.userCode, 'ABCD1234');
+  await legacyApp.close();
 });
