@@ -70,6 +70,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const [edition, setEdition] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [hubTab, setHubTab] = useState<'file' | 'watch' | 'log' | 'plex'>();
+  const [tagDraft, setTagDraft] = useState('');
   if (!data) return <>{between}</>;
   const e = data.entry;
 
@@ -425,6 +426,37 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     </select>
                   </label></li>
                 )}
+                <li>
+                  <div className="setting" role="group" aria-label="Tags">
+                    <span>Tags</span>
+                    <div className="versions" style={{ flexWrap: 'wrap', gap: '0.35rem' }}>
+                      {(e.tags ?? []).map((t) => (
+                        <span key={t} className="chip">
+                          #{t}
+                          <button type="button" aria-label={`Remove tag ${t}`} onClick={() => patch({ tags: (e.tags ?? []).filter((x) => x !== t) })}>×</button>
+                        </span>
+                      ))}
+                      <form
+                        style={{ display: 'inline-flex', gap: '0.25rem' }}
+                        onSubmit={(ev) => {
+                          ev.preventDefault();
+                          const clean = tagDraft.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
+                          if (!clean) return;
+                          setTagDraft('');
+                          void patch({ tags: [...new Set([...(e.tags ?? []), clean])] });
+                        }}
+                      >
+                        <input
+                          aria-label="Add tag"
+                          placeholder="Add tag…"
+                          value={tagDraft}
+                          onChange={(ev) => setTagDraft(ev.target.value)}
+                          style={{ width: '7.5rem', fontSize: '0.82rem', padding: '0.25rem 0.45rem' }}
+                        />
+                      </form>
+                    </div>
+                  </div>
+                </li>
               </ul>
               {e.path && (
                 <div className="hub-path" title={e.path}>
