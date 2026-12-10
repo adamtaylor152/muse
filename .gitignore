@@ -10,5 +10,7 @@ e2e/test-results/
 .preview/
 .tour-demo/
 .cache/
+.pnpm-store/
+scripts/tour-demo/assets/generated/
 apps/desktop/resources/
 apps/desktop/release/

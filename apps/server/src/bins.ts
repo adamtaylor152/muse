@@ -1,7 +1,7 @@
 // Unified resolver for external CLI tools (ffmpeg, ffprobe, fpcalc, 7z/unrar/bsdtar, pg_dump/pg_restore).
 // Order: explicit env var -> bundled MUSE_BIN_DIR / PG_BIN -> system PATH (handling Windows .exe and 7zz/tar.exe).
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { posix, win32 } from 'node:path';
 
 export type ManagedTool =
   | 'ffmpeg'
@@ -45,6 +45,7 @@ export function resolveBin(
 ): string {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
+  const p = platform === 'win32' ? win32 : posix;
   const exists = opts.exists ?? existsSync;
 
   const envKey = EXPLICIT_ENV[tool];
@@ -58,18 +59,18 @@ export function resolveBin(
     const dirs = [
       env.PG_BIN,
       env.MUSE_PG_BIN,
-      env.MUSE_BIN_DIR ? join(env.MUSE_BIN_DIR, '..', 'postgres', 'bin') : undefined,
+      env.MUSE_BIN_DIR ? p.join(env.MUSE_BIN_DIR, '..', 'postgres', 'bin') : undefined,
       env.MUSE_BIN_DIR,
     ].filter((d): d is string => Boolean(d && d.trim()));
 
     const names = candidateFileNames(tool, platform);
     for (const dir of dirs) {
       for (const name of names) {
-        const full = join(dir, name);
+        const full = p.join(dir, name);
         if (exists(full)) return full;
       }
     }
-    if (env.PG_BIN) return join(env.PG_BIN, platform === 'win32' ? `${tool}.exe` : tool);
+    if (env.PG_BIN) return p.join(env.PG_BIN, platform === 'win32' ? `${tool}.exe` : tool);
     return platform === 'win32' ? `${tool}.exe` : tool;
   }
 
@@ -77,7 +78,7 @@ export function resolveBin(
   const binDir = env.MUSE_BIN_DIR?.trim();
   if (binDir) {
     for (const name of candidateFileNames(tool, platform)) {
-      const full = join(binDir, name);
+      const full = p.join(binDir, name);
       if (exists(full)) return full;
     }
   }

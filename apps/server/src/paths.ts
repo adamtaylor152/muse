@@ -1,10 +1,12 @@
 // Cross-platform OS-standard directory resolution, asset lookup, and path helpers for macOS, Windows, and Linux.
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type PathEnv = Record<string, string | undefined>;
+
+const pathFor = (platform: NodeJS.Platform) => (platform === 'win32' ? win32 : posix);
 
 /** Config directory (secret.key, desktop settings). Honors MUSE_CONFIG_DIR, then MUSE_DATA_DIR, then OS standard. */
 export function configDir(
@@ -14,9 +16,10 @@ export function configDir(
 ): string {
   if (env.MUSE_CONFIG_DIR) return env.MUSE_CONFIG_DIR;
   if (env.MUSE_DATA_DIR) return env.MUSE_DATA_DIR;
-  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'Muse 360');
-  if (platform === 'win32') return join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Muse360');
-  return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'muse');
+  const p = pathFor(platform);
+  if (platform === 'darwin') return p.join(home, 'Library', 'Application Support', 'Muse 360');
+  if (platform === 'win32') return p.join(env.APPDATA || p.join(home, 'AppData', 'Roaming'), 'Muse360');
+  return p.join(env.XDG_CONFIG_HOME || p.join(home, '.config'), 'muse');
 }
 
 /** Persistent data directory (embedded Postgres cluster, desktop metadata). */
@@ -26,9 +29,10 @@ export function dataDir(
   home: string = homedir(),
 ): string {
   if (env.MUSE_DATA_DIR) return env.MUSE_DATA_DIR;
-  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'Muse 360');
-  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Muse360');
-  return join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'muse');
+  const p = pathFor(platform);
+  if (platform === 'darwin') return p.join(home, 'Library', 'Application Support', 'Muse 360');
+  if (platform === 'win32') return p.join(env.LOCALAPPDATA || p.join(home, 'AppData', 'Local'), 'Muse360');
+  return p.join(env.XDG_DATA_HOME || p.join(home, '.local', 'share'), 'muse');
 }
 
 /** Cache directory (artwork & image thumbnails). Honors MUSE_CACHE_DIR, then OS standard. */
@@ -38,9 +42,10 @@ export function cacheDir(
   home: string = homedir(),
 ): string {
   if (env.MUSE_CACHE_DIR) return env.MUSE_CACHE_DIR;
-  if (platform === 'darwin') return join(home, 'Library', 'Caches', 'Muse 360');
-  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Muse360', 'cache');
-  return join(env.XDG_CACHE_HOME || join(home, '.cache'), 'muse');
+  const p = pathFor(platform);
+  if (platform === 'darwin') return p.join(home, 'Library', 'Caches', 'Muse 360');
+  if (platform === 'win32') return p.join(env.LOCALAPPDATA || p.join(home, 'AppData', 'Local'), 'Muse360', 'cache');
+  return p.join(env.XDG_CACHE_HOME || p.join(home, '.cache'), 'muse');
 }
 
 /** Log directory for desktop & embedded database logs. */
@@ -50,9 +55,10 @@ export function logDir(
   home: string = homedir(),
 ): string {
   if (env.MUSE_LOG_DIR) return env.MUSE_LOG_DIR;
-  if (platform === 'darwin') return join(home, 'Library', 'Logs', 'Muse 360');
-  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Muse360', 'logs');
-  return join(env.XDG_STATE_HOME || join(home, '.local', 'state'), 'muse', 'logs');
+  const p = pathFor(platform);
+  if (platform === 'darwin') return p.join(home, 'Library', 'Logs', 'Muse 360');
+  if (platform === 'win32') return p.join(env.LOCALAPPDATA || p.join(home, 'AppData', 'Local'), 'Muse360', 'logs');
+  return p.join(env.XDG_STATE_HOME || p.join(home, '.local', 'state'), 'muse', 'logs');
 }
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));

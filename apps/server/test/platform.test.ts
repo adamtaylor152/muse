@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { resolve7zCandidates, resolveBin } from '../src/bins.ts';
 import {
@@ -22,15 +21,15 @@ describe('cross-platform paths', () => {
 
     assert.equal(
       configDir({ APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' }, 'win32', 'C:\\Users\\alice'),
-      join('C:\\Users\\alice\\AppData\\Roaming', 'Muse360'),
+      'C:\\Users\\alice\\AppData\\Roaming\\Muse360',
     );
     assert.equal(
       dataDir({ LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' }, 'win32', 'C:\\Users\\alice'),
-      join('C:\\Users\\alice\\AppData\\Local', 'Muse360'),
+      'C:\\Users\\alice\\AppData\\Local\\Muse360',
     );
     assert.equal(
       cacheDir({ LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' }, 'win32', 'C:\\Users\\alice'),
-      join('C:\\Users\\alice\\AppData\\Local', 'Muse360', 'cache'),
+      'C:\\Users\\alice\\AppData\\Local\\Muse360\\cache',
     );
 
     assert.equal(configDir({}, 'linux', '/home/alice'), '/home/alice/.config/muse');
@@ -98,7 +97,7 @@ describe('cross-platform binary resolver', () => {
     );
     assert.equal(
       resolveBin('ffprobe', { env: { MUSE_BIN_DIR: 'C:\\App\\bin' }, platform: 'win32', exists: (p) => p.endsWith('ffprobe.exe') }),
-      join('C:\\App\\bin', 'ffprobe.exe'),
+      'C:\\App\\bin\\ffprobe.exe',
     );
     assert.equal(
       resolveBin('fpcalc', { env: {}, platform: 'linux', exists: () => false }),
@@ -123,17 +122,17 @@ describe('cross-platform binary resolver', () => {
       resolveBin('pg_dump', {
         env: { MUSE_BIN_DIR: '/app/resources/bin' },
         platform: 'darwin',
-        exists: (p) => p === join('/app/resources/bin', '..', 'postgres', 'bin', 'pg_dump'),
+        exists: (p) => p === '/app/resources/postgres/bin/pg_dump',
       }),
-      join('/app/resources/bin', '..', 'postgres', 'bin', 'pg_dump'),
+      '/app/resources/postgres/bin/pg_dump',
     );
     assert.equal(
       resolveBin('pg_restore', {
         env: { PG_BIN: 'C:\\Muse\\postgres\\bin' },
         platform: 'win32',
-        exists: (p) => p === join('C:\\Muse\\postgres\\bin', 'pg_restore.exe'),
+        exists: (p) => p === 'C:\\Muse\\postgres\\bin\\pg_restore.exe',
       }),
-      join('C:\\Muse\\postgres\\bin', 'pg_restore.exe'),
+      'C:\\Muse\\postgres\\bin\\pg_restore.exe',
     );
   });
 });
