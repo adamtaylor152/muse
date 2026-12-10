@@ -94,3 +94,9 @@ linux:
     - deb
     - rpm
   artifactName: Muse360-${version}-linux-${arch}.${ext}
+
+deb:
+  packageName: muse-360
+
+rpm:
+  packageName: muse-360

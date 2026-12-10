@@ -3,6 +3,8 @@
   "version": "0.1.254",
   "private": true,
   "description": "Muse 360 — Native desktop application for macOS, Windows, and Linux",
+  "homepage": "https://github.com/adamtaylor152/muse",
+  "desktopName": "muse-360",
   "author": "Adam Taylor",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
