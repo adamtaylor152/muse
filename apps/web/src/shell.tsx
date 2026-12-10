@@ -30,6 +30,7 @@ const ACTIVITY = [
   { path: '/wanted', label: 'Wanted' },
   { path: '/attention', label: 'Needs attention' },
   { path: '/blocklist', label: 'Blocklist' },
+  { path: '/library-import', label: 'Import library' },
   { path: '/import-files', label: 'Import files' },
   { path: '/activity', label: 'Log' },
 ];
