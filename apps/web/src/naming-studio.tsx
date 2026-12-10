@@ -1,8 +1,9 @@
 // Naming Format Studio 2.0 (presets, rich Plex/Jellyfin/MediaInfo tokens, live preview, bulk library rename)
 // and Release Push (autobrr / cross-seed) setup & dry-run tester.
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
+import { CopyBox, KindTag, Panel, StatusPill, useRegisterSave } from './settings.tsx';
 
 type NamingFormat = {
   movieFolder: string;
@@ -20,24 +21,76 @@ type PresetsRes = { presets: Preset[]; tokens: { movie: string[]; series: string
 type PreviewRes = { movie: string; episode: string; album: string };
 type BulkRenamePlan = { totalFiles: number; totalWorks: number; items: { workId: string; title: string; kind: string; fileId: string; from: string; to: string }[] };
 
+type MediaGroup = 'movie' | 'series' | 'music';
+type NamingKey = keyof NamingFormat;
+
+const GROUP_FIELDS: { group: MediaGroup; title: string; defaultField: NamingKey; fields: { key: NamingKey; label: string; fallback?: string }[] }[] = [
+  {
+    group: 'movie',
+    title: 'Movies',
+    defaultField: 'movieFile',
+    fields: [
+      { key: 'movieFolder', label: 'Movie folder' },
+      { key: 'movieFile', label: 'Movie file' },
+    ],
+  },
+  {
+    group: 'series',
+    title: 'TV shows',
+    defaultField: 'episodeFile',
+    fields: [
+      { key: 'seriesFolder', label: 'Show folder' },
+      { key: 'seasonFolder', label: 'Season folder' },
+      { key: 'episodeFile', label: 'Episode file' },
+    ],
+  },
+  {
+    group: 'music',
+    title: 'Music',
+    defaultField: 'trackFile',
+    fields: [
+      { key: 'artistFolder', label: 'Artist folder', fallback: '{artist}' },
+      { key: 'albumFolder', label: 'Album folder', fallback: '{album} ({year})' },
+      { key: 'trackFile', label: 'Track file', fallback: '{track:00} - {trackTitle}' },
+    ],
+  },
+];
+
+const normalizeNaming = (n: NamingFormat): Required<NamingFormat> => ({
+  movieFolder: n.movieFolder,
+  movieFile: n.movieFile,
+  seriesFolder: n.seriesFolder,
+  seasonFolder: n.seasonFolder,
+  episodeFile: n.episodeFile,
+  artistFolder: n.artistFolder ?? '{artist}',
+  albumFolder: n.albumFolder ?? '{album} ({year})',
+  trackFile: n.trackFile ?? '{track:00} - {trackTitle}',
+});
+
+const sameNaming = (a: NamingFormat, b: NamingFormat) =>
+  JSON.stringify(normalizeNaming(a)) === JSON.stringify(normalizeNaming(b));
+
 export function NamingStudio() {
   const { data, reload } = useApi<{ naming: NamingFormat; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
   const { data: meta } = useApi<PresetsRes>('/naming/presets');
-  const [naming, setNaming] = useState<NamingFormat | null>(null);
+  const [naming, setNaming] = useState<Required<NamingFormat> | null>(null);
   const [hardlinkOnly, setHardlinkOnly] = useState(false);
   const [shareRuleTags, setShareRuleTags] = useState(false);
   const [preview, setPreview] = useState<PreviewRes | null>(null);
   const [saving, setSaving] = useState(false);
   const [renamePlan, setRenamePlan] = useState<BulkRenamePlan | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [focusedField, setFocusedField] = useState<Partial<Record<MediaGroup, NamingKey>>>({});
+  const [activeGroup, setActiveGroup] = useState<MediaGroup>('movie');
+  const inputRefs = useRef<Partial<Record<NamingKey, HTMLInputElement | null>>>({});
 
+  const serverKey = data ? JSON.stringify({ naming: normalizeNaming(data.naming), hardlinkOnly: data.hardlinkOnly, shareRuleTags: data.shareRuleTags }) : '';
   useEffect(() => {
-    if (data && !naming) {
-      setNaming(data.naming);
-      setHardlinkOnly(data.hardlinkOnly);
-      setShareRuleTags(data.shareRuleTags);
-    }
-  }, [data, naming]);
+    if (!data) return;
+    setNaming(normalizeNaming(data.naming));
+    setHardlinkOnly(data.hardlinkOnly);
+    setShareRuleTags(data.shareRuleTags);
+  }, [serverKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!naming) return;
@@ -47,27 +100,76 @@ export function NamingStudio() {
     return () => clearTimeout(t);
   }, [naming]);
 
-  if (!data || !naming) return null;
+  const dirty = Boolean(
+    data && naming && (
+      !sameNaming(naming, data.naming) ||
+      hardlinkOnly !== data.hardlinkOnly ||
+      shareRuleTags !== data.shareRuleTags
+    ),
+  );
 
-  const setField = (k: keyof NamingFormat, v: string) => setNaming({ ...naming, [k]: v });
-
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
+  const persist = async (): Promise<string | undefined> => {
+    if (!naming) return undefined;
     setSaving(true);
     try {
       await api('/settings/media', { method: 'PUT', json: { naming, hardlinkOnly, shareRuleTags } });
       toast('Saved naming format.');
       reload();
+      return undefined;
     } catch (err) {
-      toast((err as Error).message);
+      return (err as Error).message;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const reset = () => {
+    if (!data) return;
+    setNaming(normalizeNaming(data.naming));
+    setHardlinkOnly(data.hardlinkOnly);
+    setShareRuleTags(data.shareRuleTags);
+  };
+
+  const hasSaveBar = useRegisterSave(dirty, persist, reset);
+
+  if (!data || !naming) return null;
+
+  const setField = (k: NamingKey, v: string) => setNaming({ ...naming, [k]: v });
+
+  const insertToken = (group: MediaGroup, defaultField: NamingKey, token: string) => {
+    const key = focusedField[group] ?? defaultField;
+    const input = inputRefs.current[key];
+    const current = naming[key] ?? '';
+    if (input && typeof input.selectionStart === 'number' && typeof input.selectionEnd === 'number') {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      const before = current.slice(0, start);
+      const after = current.slice(end);
+      const needsSpace = before.length > 0 && !/[\s([{/_-]$/.test(before);
+      const inserted = (needsSpace ? ' ' : '') + token;
+      const next = before + inserted + after;
+      setField(key, next);
+      requestAnimationFrame(() => {
+        input.focus();
+        const pos = start + inserted.length;
+        input.setSelectionRange(pos, pos);
+      });
+    } else {
+      const sep = current.length > 0 && !/\s$/.test(current) ? ' ' : '';
+      setField(key, `${current}${sep}${token}`);
     }
   };
 
   const loadLibraryPlan = async () => {
     setRenaming(true);
     try {
+      if (dirty) {
+        const err = await persist();
+        if (err) {
+          toast(err);
+          return;
+        }
+      }
       const plan = await api<BulkRenamePlan>('/rename/library?limit=200');
       setRenamePlan(plan);
       if (!plan.totalFiles) toast('Every file in your library already matches this naming format.');
@@ -93,84 +195,166 @@ export function NamingStudio() {
     }
   };
 
+  const activePresetId = meta?.presets.find((p) => sameNaming(naming, p.format))?.id;
+
   return (
-    <section className="panel" id="naming">
-      <h2>Naming</h2>
-      <p className="muted">Pick a Plex, Jellyfin, or MediaInfo preset or customize any pattern. Embed <code>{'{tmdb-{tmdbId}}'}</code> or <code>{'[tmdbid-{tmdbId}]'}</code> for zero-ambiguity matching.</p>
-
+    <Panel
+      title="Naming"
+      lede="Pick a Plex, Jellyfin, or MediaInfo preset or customize any pattern. Embed {tmdb-{tmdbId}} or [tmdbid-{tmdbId}] for zero-ambiguity matching."
+      badge={dirty ? <StatusPill tone="warn">Unsaved</StatusPill> : activePresetId ? <StatusPill tone="info">{meta?.presets.find((p) => p.id === activePresetId)?.label.split(' (')[0]}</StatusPill> : <StatusPill tone="muted">Custom</StatusPill>}
+      actions={
+        <button type="button" className="pill pill-glass" disabled={renaming || saving} onClick={() => void loadLibraryPlan()}>
+          {renaming ? 'Checking…' : dirty ? 'Save & preview rename' : 'Preview library rename'}
+        </button>
+      }
+    >
       {meta?.presets && (
-        <div className="chips" role="group" aria-label="Naming presets" style={{ marginBottom: '0.85rem' }}>
-          {meta.presets.map((p) => (
-            <button key={p.id} type="button" title={p.description} onClick={() => setNaming({ ...p.format })}>
-              {p.label}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {preview && (
-        <div className="callout" style={{ marginBottom: '1rem' }}>
-          <strong>Live preview</strong>
-          <div style={{ display: 'grid', gap: '0.25rem', marginTop: '0.35rem', fontFamily: 'monospace', fontSize: '0.82rem', wordBreak: 'break-all' }}>
-            <div><span className="muted">Movie:</span> {preview.movie}</div>
-            <div><span className="muted">TV:</span> {preview.episode}</div>
-            <div><span className="muted">Music:</span> {preview.album}</div>
+        <div className="settings-stack">
+          <h3 className="sub-label">Preset templates</h3>
+          <div className="preset-grid" role="group" aria-label="Naming presets">
+            {meta.presets.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="preset-card"
+                aria-pressed={activePresetId === p.id}
+                onClick={() => setNaming(normalizeNaming(p.format))}
+              >
+                <strong>{p.label}</strong>
+                <small>{p.description}</small>
+              </button>
+            ))}
           </div>
         </div>
       )}
 
-      <form className="form" onSubmit={(e) => void save(e)}>
-        <label>Movie folder<input value={naming.movieFolder} onChange={(e) => setField('movieFolder', e.target.value)} /></label>
-        <label>Movie file<input value={naming.movieFile} onChange={(e) => setField('movieFile', e.target.value)} /></label>
-        <label>Show folder<input value={naming.seriesFolder} onChange={(e) => setField('seriesFolder', e.target.value)} /></label>
-        <label>Season folder<input value={naming.seasonFolder} onChange={(e) => setField('seasonFolder', e.target.value)} /></label>
-        <label>Episode file<input value={naming.episodeFile} onChange={(e) => setField('episodeFile', e.target.value)} /></label>
-        <div className="inline-form">
-          <label className="field grow">Artist folder<input value={naming.artistFolder ?? '{artist}'} onChange={(e) => setField('artistFolder', e.target.value)} /></label>
-          <label className="field grow">Album folder<input value={naming.albumFolder ?? '{album} ({year})'} onChange={(e) => setField('albumFolder', e.target.value)} /></label>
+      {preview && (
+        <div className="naming-preview" aria-live="polite">
+          <div className="naming-preview-head">
+            <span className="sub-label">Live preview</span>
+            <small className="muted">Updates as you type</small>
+          </div>
+          <div className="naming-preview-rows">
+            <div className="naming-preview-row">
+              <KindTag kind="movie" />
+              <code>{preview.movie}</code>
+            </div>
+            <div className="naming-preview-row">
+              <KindTag kind="series" />
+              <code>{preview.episode}</code>
+            </div>
+            <div className="naming-preview-row">
+              <KindTag kind="music" />
+              <code>{preview.album}</code>
+            </div>
+          </div>
         </div>
+      )}
 
-        {meta?.tokens && (
-          <small className="muted block">
-            Tokens: <code>{meta.tokens.movie.join(' ')}</code> · TV adds <code>{'{season:00} {episode:00} {episodeTitle} {tvdbId}'}</code> · Music adds <code>{'{artist} {album} {audioFormat}'}</code>.
-          </small>
-        )}
+      <div className="naming-groups">
+        {GROUP_FIELDS.map(({ group, title, defaultField, fields }) => {
+          const tokens = meta?.tokens[group] ?? [];
+          const targetKey = focusedField[group] ?? defaultField;
+          const targetLabel = fields.find((f) => f.key === targetKey)?.label ?? fields[0]!.label;
+          return (
+            <div key={group} className={`naming-group${activeGroup === group ? ' is-focused' : ''}`}>
+              <div className="naming-group-head">
+                <span className="row-title">
+                  <KindTag kind={group} />
+                  <span>{title}</span>
+                </span>
+              </div>
+              <div className="naming-fields">
+                {fields.map((f) => (
+                  <label key={f.key} data-setting={f.key} className="naming-field-row">
+                    <span>{f.label}</span>
+                    <input
+                      ref={(el) => { inputRefs.current[f.key] = el; }}
+                      className="input-mono"
+                      value={naming[f.key] ?? f.fallback ?? ''}
+                      onFocus={() => {
+                        setActiveGroup(group);
+                        setFocusedField((prev) => ({ ...prev, [group]: f.key }));
+                      }}
+                      onChange={(e) => setField(f.key, e.target.value)}
+                    />
+                  </label>
+                ))}
+              </div>
+              {tokens.length > 0 && (
+                <div className="token-bar" role="group" aria-label={`Insert token into ${targetLabel}`}>
+                  <span className="token-bar-label">Insert into {targetLabel}:</span>
+                  {tokens.map((tok) => (
+                    <button
+                      key={tok}
+                      type="button"
+                      className="token-chip"
+                      onClick={() => insertToken(group, defaultField, tok)}
+                    >
+                      {tok}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
 
-        <label className="switch"><input type="checkbox" checked={hardlinkOnly} onChange={(e) => setHardlinkOnly(e.target.checked)} /> <span>Only hardlink, never copy <small className="muted">(keeps seeding without using extra space)</small></span></label>
-        <label className="switch"><input type="checkbox" checked={shareRuleTags} onChange={(e) => setShareRuleTags(e.target.checked)} /> <span>Share custom rule patterns <small className="muted">(helps Muse 360 learn new release tags)</small></span></label>
+      <div className="settings-list">
+        <label data-setting="hardlinkOnly" className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Only hardlink, never copy</span>
+            <small className="muted">Keeps torrents seeding without using extra disk space. Fails instead of falling back to a full copy.</small>
+          </span>
+          <input type="checkbox" checked={hardlinkOnly} onChange={(e) => setHardlinkOnly(e.target.checked)} />
+        </label>
+        <label data-setting="shareRuleTags" className="setting-row is-switch switch">
+          <span className="setting-row-main">
+            <span className="setting-row-title">Share custom rule patterns</span>
+            <small className="muted">Helps Muse 360 learn new release tags over time.</small>
+          </span>
+          <input type="checkbox" checked={shareRuleTags} onChange={(e) => setShareRuleTags(e.target.checked)} />
+        </label>
+      </div>
 
+      {!hasSaveBar && (
         <div className="toolbar">
-          <button type="submit" className="pill pill-white" disabled={saving}>{saving ? 'Saving…' : 'Save naming'}</button>
-          <button type="button" className="pill pill-glass" disabled={renaming} onClick={() => void loadLibraryPlan()}>
-            {renaming ? 'Checking…' : 'Preview library rename'}
+          <button type="button" className="pill pill-white" disabled={saving || !dirty} onClick={() => void persist()}>
+            {saving ? 'Saving…' : 'Save naming'}
           </button>
         </div>
-      </form>
+      )}
 
       {renamePlan && renamePlan.totalFiles > 0 && (
-        <div className="callout" style={{ marginTop: '1rem' }}>
-          <div className="toolbar" style={{ marginBottom: '0.5rem' }}>
-            <strong>{renamePlan.totalFiles} files across {renamePlan.totalWorks} titles ready to rename</strong>
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>{renamePlan.totalFiles} {renamePlan.totalFiles === 1 ? 'file' : 'files'} across {renamePlan.totalWorks} {renamePlan.totalWorks === 1 ? 'title' : 'titles'} ready to rename</strong>
             <div className="toolbar">
               <button type="button" className="pill pill-white pill-sm" disabled={renaming} onClick={() => void applyLibraryRenames()}>Rename all</button>
               <button type="button" className="pill pill-glass pill-sm" onClick={() => setRenamePlan(null)}>Dismiss</button>
             </div>
           </div>
-          <ul className="rows" style={{ maxHeight: '16rem', overflowY: 'auto' }}>
+          <ul className="rows rename-diff-list">
             {renamePlan.items.slice(0, 40).map((it) => (
               <li key={it.fileId} className="row">
-                <div className="row-main" style={{ fontSize: '0.82rem' }}>
-                  <span className="muted">{it.from.split('/').slice(-2).join('/')}</span>
-                  <span>→ <code>{it.to.split('/').slice(-2).join('/')}</code></span>
+                <div className="row-main">
+                  <code className="rename-diff-from">{it.from.split('/').slice(-2).join('/')}</code>
+                  <code className="rename-diff-to">→ {it.to.split('/').slice(-2).join('/')}</code>
                 </div>
               </li>
             ))}
           </ul>
+          {renamePlan.items.length > 40 && (
+            <small className="muted">Showing first 40 of {renamePlan.totalFiles} files.</small>
+          )}
         </div>
       )}
-    </section>
+    </Panel>
   );
 }
+
+const PUSH_SAMPLE_BODY = '{"title":"...","downloadUrl":"...","protocol":"torrent","indexer":"...","sizeBytes":0,"seeders":10}';
 
 export function ReleasePushPanel() {
   const [title, setTitle] = useState('');
@@ -204,33 +388,50 @@ export function ReleasePushPanel() {
   };
 
   return (
-    <section className="panel" id="release-push-autobrr-cross-seed">
-      <h2>Release push (autobrr &amp; cross-seed)</h2>
-      <p className="muted">Push newly announced releases directly into Muse 360’s Quality Target engine in milliseconds — no waiting for RSS polling. Authenticate with your API key in the <code>X-Api-Key</code> header.</p>
-      <div className="callout" style={{ marginBottom: '0.85rem' }}>
-        <small className="muted block">POST endpoint</small>
-        <code className="copy">{endpoint}</code>
-        <small className="muted block" style={{ marginTop: '0.4rem' }}>
-          Body: <code>{'{"title":"...","downloadUrl":"...","protocol":"torrent","indexer":"...","sizeBytes":0,"seeders":10}'}</code>
-        </small>
+    <Panel
+      title="Release push"
+      lede="Push newly announced releases directly into Muse 360’s Quality Target engine in milliseconds — no waiting for RSS polling. Authenticate with your API key in the X-Api-Key header."
+      badge={<StatusPill tone="info">autobrr · cross-seed</StatusPill>}
+    >
+      <div className="settings-subcard">
+        <div className="settings-stack">
+          <div className="setting-row-main">
+            <span className="sub-label">POST endpoint</span>
+            <CopyBox value={endpoint} label="endpoint URL" />
+          </div>
+          <div className="setting-row-main">
+            <span className="sub-label">JSON payload</span>
+            <CopyBox value={PUSH_SAMPLE_BODY} label="JSON payload" />
+          </div>
+        </div>
       </div>
-      <form className="inline-form" onSubmit={(e) => void runDryPush(e)}>
-        <label className="field grow">Test a release name (dry run)
-          <input placeholder="Dune.Part.Two.2024.2160p.WEB-DL.DV.H.265-FLUX" value={title} onChange={(e) => setTitle(e.target.value)} />
-        </label>
-        <label className="select-label">Protocol
-          <select value={protocol} onChange={(e) => setProtocol(e.target.value as 'torrent' | 'usenet')}>
-            <option value="torrent">Torrent</option>
-            <option value="usenet">Usenet</option>
-          </select>
-        </label>
-        <button type="submit" className="pill pill-glass" disabled={testing || !title.trim()}>{testing ? 'Testing…' : 'Dry-run push'}</button>
+
+      <form className="panel-sub" onSubmit={(e) => void runDryPush(e)}>
+        <h3 className="sub-label">Test a release name (dry run)</h3>
+        <div className="inline-form">
+          <label className="stacked-field grow">Release title
+            <input className="input-mono" placeholder="Dune.Part.Two.2024.2160p.WEB-DL.DV.H.265-FLUX" value={title} onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label className="stacked-field">Protocol
+            <select value={protocol} onChange={(e) => setProtocol(e.target.value as 'torrent' | 'usenet')}>
+              <option value="torrent">Torrent</option>
+              <option value="usenet">Usenet</option>
+            </select>
+          </label>
+          <button type="submit" className="pill pill-white" disabled={testing || !title.trim()}>{testing ? 'Testing…' : 'Dry-run push'}</button>
+        </div>
+        {result && (
+          <div className={`callout${result.decision === 'would-grab' || result.decision === 'grabbed' ? ' callout-ok' : result.decision === 'delayed' ? ' callout-warn' : ''}`}>
+            <span className="row-title">
+              <StatusPill tone={result.decision === 'would-grab' || result.decision === 'grabbed' ? 'ok' : result.decision === 'delayed' ? 'warn' : 'muted'}>
+                {result.decision.toUpperCase()}
+              </StatusPill>
+              {result.workTitle && <strong>{result.workTitle}</strong>}
+            </span>
+            <p className="muted">{result.verdict}</p>
+          </div>
+        )}
       </form>
-      {result && (
-        <p className={result.decision === 'would-grab' || result.decision === 'grabbed' ? 's-available' : result.decision === 'delayed' ? 's-wanted' : 'muted'} style={{ marginTop: '0.5rem' }}>
-          <strong>{result.decision.toUpperCase()}</strong>{result.workTitle ? ` (${result.workTitle})` : ''}: {result.verdict}
-        </p>
-      )}
-    </section>
+    </Panel>
   );
 }
