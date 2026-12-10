@@ -193,18 +193,35 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
   const mb = musicBrainz(f);
   const lb = listenBrainz(f);
 
-  /** Batch-fills missing artist portraits from the aggregator's shared artist_art cache (one POST per shelf/page). */
-  async function fillArtistArt<T extends { kind: 'artist' | 'album' | 'track'; mbid: string; coverUrl?: string | null }>(cards: T[]): Promise<T[]> {
-    if (!agg) return cards;
-    const missing = [...new Set(cards.filter((c) => c.kind === 'artist' && !c.coverUrl && /^[0-9a-f-]{36}$/i.test(c.mbid)).map((c) => c.mbid.toLowerCase()))];
-    if (!missing.length) return cards;
-    const res = await agg.musicPost<{ art?: Record<string, string | null> }>('/v1/music/artist-art', { mbids: missing.slice(0, 50) }).catch(() => undefined);
-    if (!res?.art) return cards;
+  const ARTIST_ART_BATCH_SIZE = 50;
+
+  async function fetchArtistArtMap(mbids: string[]): Promise<Record<string, string | null>> {
+    if (!agg || !mbids.length) return {};
+    const unique = [...new Set(mbids.filter((id) => /^[0-9a-f-]{36}$/i.test(id)).map((id) => id.toLowerCase()))];
+    if (!unique.length) return {};
+    const merged: Record<string, string | null> = {};
+    for (let i = 0; i < unique.length; i += ARTIST_ART_BATCH_SIZE) {
+      const batch = unique.slice(i, i + ARTIST_ART_BATCH_SIZE);
+      const res = await agg.musicPost<{ art?: Record<string, string | null> }>('/v1/music/artist-art', { mbids: batch }).catch(() => undefined);
+      if (res?.art) Object.assign(merged, res.art);
+    }
+    return merged;
+  }
+
+  function applyArtistArt<T extends { kind: 'artist' | 'album' | 'track'; mbid: string; coverUrl?: string | null }>(cards: T[], art: Record<string, string | null>): T[] {
+    if (!Object.keys(art).length) return cards;
     return cards.map((c) => {
       if (c.kind !== 'artist' || c.coverUrl) return c;
-      const hit = res.art![c.mbid.toLowerCase()];
+      const hit = art[c.mbid.toLowerCase()];
       return hit ? { ...c, coverUrl: hit } : c;
     });
+  }
+
+  /** Batch-fills missing artist portraits from the aggregator's shared artist_art cache. */
+  async function fillArtistArt<T extends { kind: 'artist' | 'album' | 'track'; mbid: string; coverUrl?: string | null }>(cards: T[]): Promise<T[]> {
+    const missing = cards.filter((c) => c.kind === 'artist' && !c.coverUrl).map((c) => c.mbid);
+    if (!missing.length) return cards;
+    return applyArtistArt(cards, await fetchArtistArtMap(missing));
   }
 
   /** Cross-install popular albums, artists, or tracks on Muse 360 this week (from the shared aggregator). */
@@ -498,8 +515,14 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       status: 'available',
     }));
 
-    const allForYou = await fillArtistArt([...forYouMap.values()].slice(0, 20));
-    const enrichedGroups = await Promise.all(similarGroups.map(async (g) => ({ seed: g.seed, artists: await fillArtistArt(g.artists) })));
+    const cappedForYou = [...forYouMap.values()].slice(0, 20);
+    const missingArtistMbids = [
+      ...cappedForYou,
+      ...similarGroups.flatMap((g) => g.artists),
+    ].filter((c) => c.kind === 'artist' && !c.coverUrl).map((c) => c.mbid);
+    const artMap = await fetchArtistArtMap(missingArtistMbids);
+    const allForYou = applyArtistArt(cappedForYou, artMap);
+    const enrichedGroups = similarGroups.map((g) => ({ seed: g.seed, artists: applyArtistArt(g.artists, artMap) }));
 
     return {
       forYou: allForYou,

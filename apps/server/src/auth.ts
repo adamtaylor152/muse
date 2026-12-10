@@ -79,16 +79,29 @@ async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { em
   const c = await db.connect();
   try {
     await c.query('begin');
-    const { rows: [inv] } = await c.query<{ id: string; email: string | null; roles: string[]; accessDays: number | null; note: string | null }>(
-      `select id, email, roles, access_days as "accessDays", note from invite where token_hash = $1 and used_at is null and expires_at > now() for update`, [hashToken(token)]);
+    const { rows: [inv] } = await c.query<{
+      id: string; email: string | null; roles: string[]; accessDays: number | null;
+      plexLibraries: string[]; plexAccessExpiresAt: Date | null; plexAccessRevokedAt: Date | null; note: string | null;
+    }>(
+      `select id, email, roles, access_days as "accessDays", plex_libraries as "plexLibraries",
+              plex_access_expires_at as "plexAccessExpiresAt", plex_access_revoked_at as "plexAccessRevokedAt", note
+       from invite where token_hash = $1 and used_at is null and expires_at > now() for update`,
+      [hashToken(token)],
+    );
     if (!inv) { await c.query('rollback'); return undefined; }
     const id = await create(c, inv);
     await c.query(`update invite set used_at = now(), used_by = $2 where id = $1`, [inv.id, id]);
-    if (inv.accessDays && inv.accessDays > 0) {
+    if ((inv.accessDays && inv.accessDays > 0) || inv.plexAccessExpiresAt) {
+      const targetEmail = inv.plexLibraries.length > 0 ? inv.email : null;
       await c.query(
-        `insert into plex_share_expiry (user_id, expires_at, note) values ($1, now() + make_interval(days => $2), $3)
-         on conflict (user_id) do update set expires_at = excluded.expires_at, note = excluded.note, revoked_at = null`,
-        [id, inv.accessDays, inv.note ?? `${inv.accessDays}-day guest access`],
+        `insert into plex_share_expiry (user_id, expires_at, note, target_email, revoked_at)
+         values ($1, coalesce($2::timestamptz, now() + make_interval(days => $3)), $4, $5, $6::timestamptz)
+         on conflict (user_id) do update
+           set expires_at = excluded.expires_at,
+               note = excluded.note,
+               target_email = excluded.target_email,
+               revoked_at = excluded.revoked_at`,
+        [id, inv.plexAccessExpiresAt, inv.accessDays ?? 0, inv.note ?? `${inv.accessDays ?? 0}-day guest access`, targetEmail, inv.plexAccessRevokedAt],
       );
     }
     await c.query('commit');
@@ -281,9 +294,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx }: { db: pg.Poo
     const plexLibraries = [...new Set(req.body.plexLibraries ?? [])];
     if (plexLibraries.length && !req.body.email) return reply.code(400).send({ error: 'Add their email address: Plex sends its invite there.' });
     const token = randomBytes(24).toString('base64url');
+    const accessDays = req.body.accessDays ?? null;
+    const grantExpiryDays = plexLibraries.length > 0 && accessDays && accessDays > 0 ? accessDays : null;
     const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
-      `insert into invite (token_hash, email, note, roles, plex_libraries, access_days, created_by, expires_at) values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(days => $8)) returning id, expires_at as "expiresAt"`,
-      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, req.body.accessDays ?? null, req.user?.id ?? null, req.body.days ?? 7],
+      `insert into invite (token_hash, email, note, roles, plex_libraries, access_days, plex_access_expires_at, created_by, expires_at)
+       values ($1, $2, $3, $4, $5, $6, case when $9::int is not null then now() + make_interval(days => $9) else null end, $7, now() + make_interval(days => $8))
+       returning id, expires_at as "expiresAt"`,
+      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, accessDays, req.user?.id ?? null, req.body.days ?? 7, grantExpiryDays],
     );
     // Plex access with the invite: plex.tv emails them its own invite to the server, for these libraries.
     if (plexLibraries.length) {

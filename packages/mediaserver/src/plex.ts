@@ -351,6 +351,8 @@ export interface PlexMediaInfo {
   art?: string;
   librarySectionID?: string;
   unavailable: boolean;
+  /** True when at least one part is missing or inaccessible (even if another version remains playable). */
+  hasMissingParts?: boolean;
   analyzed: boolean;
   media: PlexMediaPart[];
 }
@@ -843,12 +845,18 @@ export class PlexServer {
 
   /** Full analyzed media/part/stream breakdown for a single item (video HDR, audio, subtitles, accessibility). */
   async mediaInfo(ratingKey: string): Promise<PlexMediaInfo | null> {
-    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeGuids=1`);
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeGuids=1&checkFiles=1`);
     const m = (mc.Metadata ?? [])[0] as Record<string, any> | undefined;
     if (!m) return null;
+    const isPresent = (v: unknown) => v === true || v === 1 || v === '1';
+    let mediaSources = (m.Media ?? []) as Record<string, any>[];
+    if (!mediaSources.length && (m.type === 'show' || m.type === 'season' || m.type === 'album')) {
+      const leaves = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}/allLeaves?includeGuids=1&checkFiles=1`).catch((): Record<string, any> => ({}));
+      mediaSources = ((leaves.Metadata ?? []) as Record<string, any>[]).flatMap((child) => (child.Media ?? []) as Record<string, any>[]);
+    }
     const BURN_CODECS = new Set(['pgs', 'hdmv_pgs_subtitle', 'vobsub', 'dvd_subtitle', 'dvb_subtitle', 'ass', 'ssa']);
     const media: PlexMediaPart[] = [];
-    for (const med of (m.Media ?? []) as Record<string, any>[]) {
+    for (const med of mediaSources) {
       for (const part of (med.Part ?? []) as Record<string, any>[]) {
         const streams: PlexTrackStream[] = ((part.Stream ?? []) as Record<string, any>[])
           .filter((st) => st.streamType === 1 || st.streamType === 2 || st.streamType === 3)
@@ -884,13 +892,15 @@ export class PlexServer {
           audioCodec: med.audioCodec ? String(med.audioCodec) : undefined,
           audioChannels: med.audioChannels !== undefined ? Number(med.audioChannels) : undefined,
           bitrate: med.bitrate !== undefined ? Number(med.bitrate) : undefined,
-          accessible: part.accessible === undefined ? true : Boolean(part.accessible),
-          exists: part.exists === undefined ? true : Boolean(part.exists),
+          accessible: isPresent(part.accessible),
+          exists: isPresent(part.exists),
           streams,
         });
       }
     }
-    const unavailable = media.length > 0 && media.every((p) => !p.accessible || !p.exists);
+    const missingParts = media.filter((p) => !p.accessible || !p.exists);
+    const unavailable = media.length > 0 && missingParts.length === media.length;
+    const hasMissingParts = missingParts.length > 0;
     const analyzed = media.some((p) => p.streams.length > 0);
     return {
       ratingKey: String(m.ratingKey),
@@ -903,6 +913,7 @@ export class PlexServer {
       art: m.art ? String(m.art) : undefined,
       librarySectionID: m.librarySectionID !== undefined ? String(m.librarySectionID) : undefined,
       unavailable,
+      hasMissingParts,
       analyzed,
       media,
     };
@@ -919,12 +930,14 @@ export class PlexServer {
   }
 
   /** Items in a library section whose files Plex reports as unavailable/missing on disk. */
-  async unavailableItems(sectionKey: string): Promise<PlexItem[]> {
-    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/all`);
+  async unavailableItems(sectionKey: string, sectionType?: string): Promise<PlexItem[]> {
+    const endpoint = sectionType === 'show' ? 'allLeaves' : 'all';
+    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/${endpoint}?checkFiles=1`);
     const rows = (mc.Metadata ?? []) as Record<string, any>[];
+    const isPresent = (v: unknown) => v === true || v === 1 || v === '1';
     return rows
       .filter((m) => ((m.Media ?? []) as Record<string, any>[]).some((med) =>
-        ((med.Part ?? []) as Record<string, any>[]).some((p) => p.accessible === false || p.exists === false)))
+        ((med.Part ?? []) as Record<string, any>[]).some((p) => !isPresent(p.accessible) || !isPresent(p.exists))))
       .map(toPlexItem);
   }
 
@@ -1007,15 +1020,17 @@ export class PlexServer {
     }));
   }
 
-  /** LAN vs WAN bandwidth samples from Plex (/statistics/bandwidth; timespan 4 = last 24h by hour, 3 = 7d, 2 = 30d). */
-  async bandwidth(timespan = 4): Promise<PlexBandwidthSample[]> {
-    const mc = await this.#get(`/statistics/bandwidth${query({ timespan })}`);
-    return ((mc.StatisticsBandwidth ?? []) as Record<string, any>[]).map((b) => ({
+  /** LAN vs WAN bandwidth samples from Plex (/statistics/bandwidth). `timespan` sets bucket width (4 = hours, 3 = days, 2 = weeks); optional `since` applies a Unix seconds cutoff. */
+  async bandwidth(timespan = 4, opts: { since?: number } = {}): Promise<PlexBandwidthSample[]> {
+    const qs = `${query({ timespan })}${opts.since !== undefined ? `&at>=${Math.floor(opts.since)}` : ''}`;
+    const mc = await this.#get(`/statistics/bandwidth${qs}`);
+    const samples = ((mc.StatisticsBandwidth ?? []) as Record<string, any>[]).map((b) => ({
       at: Number(b.at ?? 0),
       accountId: String(b.accountID ?? '0'),
       lan: Boolean(b.lan),
       bytes: Number(b.bytes ?? 0),
     }));
+    return opts.since !== undefined ? samples.filter((s) => s.at >= opts.since!) : samples;
   }
 
   /** Whether Plex Media Server has an update available. */

@@ -97,6 +97,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const [showHistory, setShowHistory] = useState(false);
   const [hubTab, setHubTab] = useState<'file' | 'subtitles' | 'watch' | 'log' | 'plex'>();
   const [tagDraft, setTagDraft] = useState('');
+  const [probing, setProbing] = useState(false);
   if (!data) return <>{between}</>;
   const e = data.entry;
 
@@ -158,6 +159,18 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const searchNow = async () => {
     await api(`/works/${workId}/search`, { method: 'POST' });
     toast(`Searching for ${e.title}. Results show up in Activity.`);
+  };
+  const inspectFiles = async () => {
+    setProbing(true);
+    try {
+      const r = await api<{ total: number; probed: number }>(`/works/${workId}/probe`, { method: 'POST' });
+      toast(`Inspected ${r.probed} of ${r.total} ${r.total === 1 ? 'file' : 'files'} with ffprobe.`);
+      reload();
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setProbing(false);
+    }
   };
 
   const defaultName = targets?.find((t) => t.isDefault)?.name ?? 'Balanced 1080p';
@@ -225,6 +238,11 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     } catch (err) { toast((err as Error).message); }
                   }}>Search season now</button>
                   <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
+                  {data.files.length > 0 && (
+                    <button type="button" className="pill pill-glass pill-sm" disabled={probing} onClick={() => void inspectFiles()}>
+                      {probing ? 'Inspecting…' : 'Inspect files'}
+                    </button>
+                  )}
                 </>}
                 {me && s.episodes.length > 0 && (s.episodes.every((ep) => mine.has(ep.id))
                   ? <button className="link-btn" onClick={() => mark({ watched: false, season: s.number })}>Mark season unwatched</button>
@@ -327,6 +345,11 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
             {admin && standalone && <button className="pill pill-glass hub-btn" onClick={searchNow}>Search now</button>}
             {admin && standalone && <button className="pill pill-glass hub-btn" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
             {admin && data.files.length > 0 && <button className="pill pill-glass hub-btn" onClick={() => setRename(true)}>Rename files</button>}
+            {admin && data.files.length > 0 && (
+              <button type="button" className="pill pill-glass hub-btn" disabled={probing} onClick={() => void inspectFiles()}>
+                {probing ? 'Inspecting…' : 'Inspect files'}
+              </button>
+            )}
             {admin && e.kind === 'album' && <button className="pill pill-glass hub-btn" onClick={() => setEdition(true)}>Choose an edition</button>}
             <ReportProblem workId={workId} title={e.title} defaultKind={e.type === 'music' ? 'audio' : 'video'} />
           </div>
@@ -365,33 +388,11 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
 
             <div className="hub-card-body">
               {activeTab === 'subtitles' && admin && <SubtitlesTab key={workId} workId={workId} />}
-              {activeTab === 'plex' && admin && <PlexWorkTab workId={workId} files={data.files} />}
+              {activeTab === 'plex' && admin && <PlexWorkTab key={workId} workId={workId} files={data.files} />}
               {activeTab === 'file' && !series && (
                 data.files.length > 0 ? (
                   <ul className="hub-files">
-                    {admin && (
-                      <li className="hub-file" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', padding: '0.5rem 0.75rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
-                        <span className={data.upgradeStatus ? (data.upgradeStatus.wanted ? 's-wanted' : 's-available') : 'muted'}>
-                          {data.upgradeStatus
-                            ? (data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`)
-                            : 'Inspect files on disk with ffprobe for exact codecs, HDR, bitrate, and embedded subtitles.'}
-                        </span>
-                        <button
-                          type="button"
-                          className="pill pill-glass pill-sm"
-                          onClick={async () => {
-                            try {
-                              const r = await api<{ total: number; probed: number }>(`/works/${workId}/probe`, { method: 'POST' });
-                              toast(`Inspected ${r.probed} of ${r.total} ${r.total === 1 ? 'file' : 'files'} with ffprobe.`);
-                              reload();
-                            } catch (err) { toast((err as Error).message); }
-                          }}
-                        >
-                          Inspect files
-                        </button>
-                      </li>
-                    )}
-                    {!admin && data.upgradeStatus && (
+                    {data.upgradeStatus && (
                       <li className="hub-file" style={{ padding: '0.6rem 0.85rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
                         <span className={data.upgradeStatus.wanted ? 's-wanted' : 's-available'}>
                           {data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`}

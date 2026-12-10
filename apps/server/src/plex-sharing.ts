@@ -51,13 +51,31 @@ export async function setPlexLibraries(db: pg.Pool, f: Fetch | undefined, p: Per
   }
 }
 
-/** Take away their access to the owner's server, if they have any. */
-export async function unsharePlex(db: pg.Pool, f: Fetch | undefined, p: Person) {
+const expiryLocks = new Map<string, Promise<unknown>>();
+/** Serializes expiry edits and enforcement for a given user or invite key within this process. */
+async function withExpiryLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = expiryLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => { release = r; });
+  const tail = prev.then(() => next);
+  expiryLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (expiryLocks.get(key) === tail) expiryLocks.delete(key);
+  }
+}
+
+/** Take away their access to the owner's server, if they have any. Returns false if no owner Plex server is configured. */
+export async function unsharePlex(db: pg.Pool, f: Fetch | undefined, p: Person): Promise<boolean> {
   const srv = await ownerServer(db, f);
-  if (!srv) return;
+  if (!srv) return false;
   try {
     const share = shareOf(await plexShares(srv.token, srv.machineId, srv.o), p);
     if (share) await plexUnshare(srv.token, srv.machineId, share.id, srv.o);
+    return true;
   } catch (e) {
     throw plexSaidNo(e);
   }
@@ -138,16 +156,20 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change this' });
     if (!req.body.expiresAt) {
-      await db.query(`delete from plex_share_expiry where user_id = $1`, [req.params.id]);
+      await withExpiryLock(req.params.id, async () => {
+        await db.query(`delete from plex_share_expiry where user_id = $1`, [req.params.id]);
+      });
       return { expiresAt: null };
     }
     const when = new Date(req.body.expiresAt);
     if (Number.isNaN(when.getTime())) return reply.code(400).send({ error: 'Invalid expiration date' });
-    await db.query(
-      `insert into plex_share_expiry (user_id, expires_at, note, revoked_at) values ($1, $2, $3, null)
-       on conflict (user_id) do update set expires_at = excluded.expires_at, note = coalesce(excluded.note, plex_share_expiry.note), revoked_at = null`,
-      [req.params.id, when, req.body.note ?? null],
-    );
+    await withExpiryLock(req.params.id, async () => {
+      await db.query(
+        `insert into plex_share_expiry (user_id, expires_at, note, revoked_at) values ($1, $2, $3, null)
+         on conflict (user_id) do update set expires_at = excluded.expires_at, note = coalesce(excluded.note, plex_share_expiry.note), revoked_at = null`,
+        [req.params.id, when, req.body.note ?? null],
+      );
+    });
     return { expiresAt: when.toISOString() };
   });
 
@@ -181,28 +203,88 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
 
 /** Daily job: revokes Plex shares whose trial/guest expiration date has passed. */
 export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
-  const { rows } = await db.query<{ userId: string; username: string; plexId: string | null; email: string | null }>(
-    `select e.user_id as "userId", u.username, u.plex_id as "plexId", u.email
-     from plex_share_expiry e join app_user u on u.id = e.user_id
+  const { rows: userCandidates } = await db.query<{ userId: string }>(
+    `select e.user_id as "userId"
+     from plex_share_expiry e
      where e.revoked_at is null and e.expires_at <= now()`,
   );
+  const { rows: inviteCandidates } = await db.query<{ id: string }>(
+    `select id from invite
+     where used_at is null
+       and plex_access_expires_at is not null
+       and plex_access_expires_at <= now()
+       and plex_access_revoked_at is null
+       and email is not null`,
+  );
+
+  let checked = 0;
   let revoked = 0;
-  for (const r of rows) {
-    try {
-      await unsharePlex(db, f, { plexId: r.plexId, email: r.email });
-      await db.query(`update plex_share_expiry set revoked_at = now() where user_id = $1`, [r.userId]);
-      await logActivity(db, { kind: 'plex-share-expired', message: `Ended expired Plex access for ${r.username}` });
-      revoked++;
-    } catch (e) {
-      await raise(db, {
-        kind: 'plex-expiry-failed',
-        tone: 'info',
-        title: `Couldn’t end expired Plex access for ${r.username}`,
-        detail: (e as Error).message,
-        actions: [{ label: 'Dismiss', action: 'dismiss' }],
-        dedupeKey: `plex-expiry:${r.userId}`,
-      });
-    }
+
+  for (const { userId } of userCandidates) {
+    await withExpiryLock(userId, async () => {
+      const { rows: [r] } = await db.query<{
+        userId: string; username: string; plexId: string | null; email: string | null; targetEmail: string | null;
+      }>(
+        `select e.user_id as "userId", u.username, u.plex_id as "plexId", u.email, e.target_email as "targetEmail"
+         from plex_share_expiry e join app_user u on u.id = e.user_id
+         where e.user_id = $1 and e.revoked_at is null and e.expires_at <= now()`,
+        [userId],
+      );
+      if (!r) return;
+      checked++;
+      const person: Person = r.targetEmail && (!r.email || r.targetEmail.toLowerCase() !== r.email.toLowerCase())
+        ? { plexId: null, email: r.targetEmail }
+        : { plexId: r.plexId, email: r.email ?? r.targetEmail };
+      try {
+        const ok = await unsharePlex(db, f, person);
+        if (!ok) return;
+        await db.query(`update plex_share_expiry set revoked_at = now() where user_id = $1`, [r.userId]);
+        await logActivity(db, { kind: 'plex-share-expired', message: `Ended expired Plex access for ${r.username}` });
+        revoked++;
+      } catch (e) {
+        await raise(db, {
+          kind: 'plex-expiry-failed',
+          tone: 'info',
+          title: `Couldn’t end expired Plex access for ${r.username}`,
+          detail: (e as Error).message,
+          actions: [{ label: 'Dismiss', action: 'dismiss' }],
+          dedupeKey: `plex-expiry:${r.userId}`,
+        });
+      }
+    });
   }
-  return { checked: rows.length, revoked };
+
+  for (const { id } of inviteCandidates) {
+    await withExpiryLock(`invite:${id}`, async () => {
+      const { rows: [inv] } = await db.query<{ id: string; email: string }>(
+        `select id, email from invite
+         where id = $1 and used_at is null
+           and plex_access_expires_at is not null
+           and plex_access_expires_at <= now()
+           and plex_access_revoked_at is null
+           and email is not null`,
+        [id],
+      );
+      if (!inv) return;
+      checked++;
+      try {
+        const ok = await unsharePlex(db, f, { plexId: null, email: inv.email });
+        if (!ok) return;
+        await db.query(`update invite set plex_access_revoked_at = now() where id = $1`, [inv.id]);
+        await logActivity(db, { kind: 'plex-share-expired', message: `Ended expired Plex invite access for ${inv.email}` });
+        revoked++;
+      } catch (e) {
+        await raise(db, {
+          kind: 'plex-expiry-failed',
+          tone: 'info',
+          title: `Couldn’t end expired Plex invite access for ${inv.email}`,
+          detail: (e as Error).message,
+          actions: [{ label: 'Dismiss', action: 'dismiss' }],
+          dedupeKey: `plex-invite-expiry:${inv.id}`,
+        });
+      }
+    });
+  }
+
+  return { checked, revoked };
 }

@@ -4,7 +4,7 @@
 // embedded MKV/MP4 SRT extraction, and ffsubsync/alass audio timing alignment.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, copyFile, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { Aggregator } from '@muse/cache';
@@ -105,6 +105,32 @@ async function writeAtomicText(destPath: string, content: string): Promise<void>
     await unlink(tmp).catch(() => undefined);
     throw err;
   }
+}
+
+async function writeSubtitleSafely(
+  destPath: string,
+  content: string,
+  force: boolean,
+): Promise<{ ok: true; backupPath?: string } | { ok: false; exists: true }> {
+  if (!force) {
+    try {
+      await writeFile(destPath, content, { encoding: 'utf8', flag: 'wx' });
+      return { ok: true };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return { ok: false, exists: true };
+      throw err;
+    }
+  }
+  let backupPath: string | undefined;
+  const bak = `${destPath}.bak`;
+  try {
+    await copyFile(destPath, bak);
+    backupPath = bak;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  await writeAtomicText(destPath, content);
+  return { ok: true, backupPath };
 }
 
 // ---------- Subtitle Cleaning & Timestamp Shifting Utilities ----------
@@ -292,10 +318,11 @@ export async function downloadSubtitleCandidate(
   candidateId: string,
   language: string,
   fetchImpl: Fetch = fetch,
-  opts: { agg?: Aggregator; format?: 'srt' | 'ass' | 'vtt' } = {},
-): Promise<{ ok: true; path: string; provider: string; cached?: boolean } | { ok: false; status: number; error: string }> {
+  opts: { agg?: Aggregator; format?: 'srt' | 'ass' | 'vtt'; force?: boolean } = {},
+): Promise<{ ok: true; path: string; provider: string; cached?: boolean; backupPath?: string } | { ok: false; status: number; error: string; exists?: true; path?: string }> {
   const policy = await getSubtitlePolicy(db);
   const preferredFmt = opts.format ?? 'srt';
+  const force = Boolean(opts.force);
 
   // 1. Try MUSE Aggregator download first (serves cached subtitle payload across all installs).
   if (opts.agg) {
@@ -303,21 +330,24 @@ export async function downloadSubtitleCandidate(
     if (dl?.content) {
       const finalContent = policy.autoClean && dl.format === 'srt' ? cleanSubtitleContent(dl.content).content : dl.content;
       const outPath = subtitlePathFor(videoPath, language, dl.format);
-      await writeAtomicText(outPath, finalContent);
+      const written = await writeSubtitleSafely(outPath, finalContent, force);
+      if (!written.ok) {
+        return { ok: false, status: 409, exists: true, path: outPath, error: 'Subtitle file already exists. Confirm to replace it.' };
+      }
       await refreshMediaServers(db, [dirname(outPath)], fetchImpl).catch(() => {});
       await logActivity(db, {
         kind: 'subtitle-downloaded',
         workId,
         message: `Saved ${language.toUpperCase()} ${dl.format.toUpperCase()} subtitle from ${dl.provider} next to ${basename(videoPath)}`,
       });
-      return { ok: true, path: outPath, provider: dl.provider, cached: dl.cached };
+      return { ok: true, path: outPath, provider: dl.provider, cached: dl.cached, ...(written.backupPath ? { backupPath: written.backupPath } : {}) };
     }
   }
 
   // 2. Fallback to direct OpenSubtitles when candidate is an OpenSubtitles numeric ID and local key is configured.
   const osMatch = /^opensubtitles:(\d+)$/.exec(candidateId);
   if (osMatch) {
-    return downloadOpenSubtitle(db, workId, videoPath, Number(osMatch[1]), language, fetchImpl, preferredFmt === 'vtt' ? 'vtt' : 'srt');
+    return downloadOpenSubtitle(db, workId, videoPath, Number(osMatch[1]), language, fetchImpl, preferredFmt === 'vtt' ? 'vtt' : 'srt', { force });
   }
   return { ok: false, status: 502, error: 'Could not download subtitle from the MUSE Aggregator' };
 }
@@ -330,9 +360,19 @@ export async function downloadOpenSubtitle(
   language: string,
   fetchImpl: Fetch = fetch,
   format: 'srt' | 'vtt' = 'srt',
-): Promise<{ ok: true; path: string; provider: 'opensubtitles' } | { ok: false; status: number; error: string }> {
+  opts: { force?: boolean } = {},
+): Promise<{ ok: true; path: string; provider: 'opensubtitles'; backupPath?: string } | { ok: false; status: number; error: string; exists?: true; path?: string }> {
   const apiKey = await openSubtitlesKey(db);
   if (!apiKey) return { ok: false, status: 400, error: 'OpenSubtitles API key not configured.' };
+
+  const force = Boolean(opts.force);
+  const outPath = subtitlePathFor(videoPath, language, format);
+  if (!force) {
+    const alreadyThere = await access(outPath).then(() => true, () => false);
+    if (alreadyThere) {
+      return { ok: false, status: 409, exists: true, path: outPath, error: 'Subtitle file already exists. Confirm to replace it.' };
+    }
+  }
 
   const dlRes = await fetchImpl(`${OPENSUBTITLES}/download`, {
     method: 'POST',
@@ -349,15 +389,17 @@ export async function downloadOpenSubtitle(
   const policy = await getSubtitlePolicy(db);
   const subText = policy.autoClean && format === 'srt' ? cleanSubtitleContent(rawText).content : rawText;
 
-  const outPath = subtitlePathFor(videoPath, language, format);
-  await writeAtomicText(outPath, subText);
+  const written = await writeSubtitleSafely(outPath, subText, force);
+  if (!written.ok) {
+    return { ok: false, status: 409, exists: true, path: outPath, error: 'Subtitle file already exists. Confirm to replace it.' };
+  }
   await refreshMediaServers(db, [dirname(outPath)], fetchImpl).catch(() => {});
   await logActivity(db, {
     kind: 'subtitle-downloaded',
     workId,
     message: `Saved ${language.toUpperCase()} ${format.toUpperCase()} subtitle next to ${videoPath.split('/').pop()}`,
   });
-  return { ok: true, path: outPath, provider: 'opensubtitles' };
+  return { ok: true, path: outPath, provider: 'opensubtitles', ...(written.backupPath ? { backupPath: written.backupPath } : {}) };
 }
 
 function pickBestCandidate(candidates: SubtitleCandidate[], preferHi: boolean): SubtitleCandidate | undefined {
@@ -638,7 +680,7 @@ export function subtitleRoutes(
   /** Download a subtitle candidate (supports both aggregator candidateId and legacy numeric OpenSubtitles fileId). */
   app.post<{
     Params: { id: string };
-    Body: { candidateId?: string; fileId?: number; targetFileId: string; language?: string; format?: 'srt' | 'ass' | 'vtt' };
+    Body: { candidateId?: string; fileId?: number; targetFileId: string; language?: string; format?: 'srt' | 'ass' | 'vtt'; force?: boolean };
   }>('/api/works/:id/subtitles/download', {
     schema: {
       params: uuidParam,
@@ -652,6 +694,7 @@ export function subtitleRoutes(
           targetFileId: { type: 'string', format: 'uuid' },
           language: { type: 'string', pattern: '^[a-z]{2,3}$' },
           format: { enum: ['srt', 'ass', 'vtt'] },
+          force: { type: 'boolean' },
         },
       },
     },
@@ -661,8 +704,8 @@ export function subtitleRoutes(
     if (!candidateId) return reply.code(400).send({ error: 'Provide candidateId or fileId' });
     const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
     if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
-    const dl = await downloadSubtitleCandidate(db, req.params.id, file.path, candidateId, req.body.language ?? 'en', f, { agg, format: req.body.format });
-    if (!dl.ok) return reply.code(dl.status).send({ error: dl.error });
+    const dl = await downloadSubtitleCandidate(db, req.params.id, file.path, candidateId, req.body.language ?? 'en', f, { agg, format: req.body.format, force: req.body.force });
+    if (!dl.ok) return reply.code(dl.status).send({ error: dl.error, ...(dl.exists ? { exists: true, path: dl.path } : {}) });
     return dl;
   });
 

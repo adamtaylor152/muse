@@ -3,7 +3,7 @@
 // 2. Kometa-Grade Visual Poster Overlays (zero YAML, live preview, one-click backup & restore)
 // 3. Seeding, Ratio & Cross-Seed Manager (orphan/tracker-error audit, seed goal enforcement, cross-seed search)
 // 4. Household Request Voting Auto-Approve threshold
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { absolute, api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { toast } from './library.ts';
@@ -11,18 +11,41 @@ import { Panel, StatusPill } from './settings.tsx';
 
 function CopyField({ label, value, hint }: { label: string; value: string; hint?: string }) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
+  const codeRef = useRef<HTMLElement>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
   const copy = async () => {
-    await navigator.clipboard.writeText(value).catch(() => undefined);
-    setCopied(true);
-    toast(`Copied ${label}.`);
-    setTimeout(() => setCopied(false), 1800);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    setCopyError(false);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      toast(`Copied ${label}.`);
+      timerRef.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+      setCopyError(true);
+      if (codeRef.current && window.getSelection) {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(codeRef.current);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      toast(`Couldn’t copy ${label} automatically — the text is selected so you can copy it manually.`);
+    }
   };
   return (
     <div className="copy-field">
       <div className="copy-field-main">
         <span className="row-title">{label}</span>
         {hint && <small className="muted">{hint}</small>}
-        <code className="copy-field-code">{value}</code>
+        <code ref={codeRef} className="copy-field-code">{value}</code>
+        {copyError && <small className="s-problem">Clipboard write failed — copy the highlighted value manually.</small>}
       </div>
       <button type="button" className="pill pill-glass pill-sm" onClick={() => void copy()}>
         {copied ? 'Copied' : 'Copy'}
@@ -99,29 +122,37 @@ export function PosterOverlaysPanel() {
   const { data: previewRes, reload: reloadPreview } = useApi<{ config: OverlayConfig; items: OverlayPreviewItem[] }>('/overlays/preview');
   const [draft, setDraft] = useState<OverlayConfig | null>(null);
   const [busy, setBusy] = useState<'save' | 'apply' | 'restore' | null>(null);
+  const [restoreIssue, setRestoreIssue] = useState<{ failed: number; errors: string[] } | null>(null);
+  const savingRef = useRef(false);
 
   useEffect(() => {
     if (cfgRes?.config) setDraft(cfgRes.config);
   }, [cfgRes?.config]);
 
   const update = async (patch: Partial<OverlayConfig>) => {
-    if (!draft) return;
+    if (!draft || savingRef.current || busy !== null) return;
+    const prev = cfgRes?.config ?? draft;
     const next = { ...draft, ...patch };
+    savingRef.current = true;
     setDraft(next);
     setBusy('save');
     try {
       await api('/overlays/config', { method: 'PUT', json: next });
-      reloadCfg();
-      reloadPreview();
+      await Promise.all([reloadCfg(), reloadPreview()]);
     } catch (e) {
+      setDraft(prev);
       toast((e as Error).message);
+      await reloadCfg();
     } finally {
+      savingRef.current = false;
       setBusy(null);
     }
   };
 
   const applyAll = async () => {
+    if (savingRef.current || busy !== null) return;
     setBusy('apply');
+    setRestoreIssue(null);
     try {
       const r = await api<{ applied: number; skipped: number; failed: number; errors: string[] }>('/overlays/apply', { method: 'POST', json: {} });
       if (r.failed > 0 && r.applied === 0) {
@@ -129,8 +160,7 @@ export function PosterOverlaysPanel() {
       } else {
         toast(`Applied overlays to ${r.applied} ${r.applied === 1 ? 'poster' : 'posters'} (${r.skipped} already up to date${r.failed ? `, ${r.failed} failed` : ''}).`);
       }
-      reloadCfg();
-      reloadPreview();
+      await Promise.all([reloadCfg(), reloadPreview()]);
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -139,13 +169,23 @@ export function PosterOverlaysPanel() {
   };
 
   const restoreAll = async () => {
+    if (savingRef.current || busy !== null) return;
     if (!confirm('Restore all clean original posters back to Plex?')) return;
     setBusy('restore');
+    setRestoreIssue(null);
     try {
-      const r = await api<{ restored: number; failed: number }>('/overlays/restore', { method: 'POST', json: {} });
-      toast(`Restored ${r.restored} original ${r.restored === 1 ? 'poster' : 'posters'}.`);
-      reloadCfg();
-      reloadPreview();
+      const r = await api<{ restored: number; failed: number; errors?: string[] }>('/overlays/restore', { method: 'POST', json: {} });
+      const errs = r.errors ?? [];
+      if (r.failed > 0 && r.restored === 0) {
+        setRestoreIssue({ failed: r.failed, errors: errs });
+        toast(`Failed to restore ${r.failed} original ${r.failed === 1 ? 'poster' : 'posters'}${errs[0] ? `: ${errs[0]}` : '.'}`);
+      } else if (r.failed > 0) {
+        setRestoreIssue({ failed: r.failed, errors: errs });
+        toast(`Restored ${r.restored} original ${r.restored === 1 ? 'poster' : 'posters'}, but ${r.failed} failed${errs[0] ? `: ${errs[0]}` : '.'}`);
+      } else {
+        toast(`Restored ${r.restored} original ${r.restored === 1 ? 'poster' : 'posters'}.`);
+      }
+      await Promise.all([reloadCfg(), reloadPreview()]);
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -175,21 +215,30 @@ export function PosterOverlaysPanel() {
         </>
       )}
     >
+      {restoreIssue && (
+        <div className="callout callout-bad" role="alert">
+          <span className="s-problem">
+            {restoreIssue.failed} {restoreIssue.failed === 1 ? 'poster' : 'posters'} failed to restore
+            {restoreIssue.errors[0] ? `: ${restoreIssue.errors[0]}` : '.'}
+            {' '}Backups were kept so you can retry.
+          </span>
+        </div>
+      )}
       {cfgErr ? <p className="s-problem">{cfgErr}</p> : !draft ? <p className="muted">Loading overlay settings…</p> : (
         <div className="settings-stack">
           <div className="overlay-toggles">
-            <label className="switch small"><input type="checkbox" checked={draft.enabled} onChange={(e) => void update({ enabled: e.target.checked })} /> <span>Enable poster overlays</span></label>
-            <label className="switch small"><input type="checkbox" checked={draft.autoSync} onChange={(e) => void update({ autoSync: e.target.checked })} /> <span>Auto-sync daily</span></label>
-            <label className="switch small"><input type="checkbox" checked={draft.show4k} onChange={(e) => void update({ show4k: e.target.checked })} /> <span>4K UHD badge</span></label>
-            <label className="switch small"><input type="checkbox" checked={draft.showHdr} onChange={(e) => void update({ showHdr: e.target.checked })} /> <span>Dolby Vision / HDR</span></label>
-            <label className="switch small"><input type="checkbox" checked={draft.showAtmos} onChange={(e) => void update({ showAtmos: e.target.checked })} /> <span>Dolby Atmos</span></label>
-            <label className="switch small"><input type="checkbox" checked={draft.showRating} onChange={(e) => void update({ showRating: e.target.checked })} /> <span>Rating score</span></label>
-            <label className="switch small"><input type="checkbox" checked={draft.showLeavingSoon} onChange={(e) => void update({ showLeavingSoon: e.target.checked })} /> <span>Leaving Soon ribbon</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.enabled} onChange={(e) => void update({ enabled: e.target.checked })} /> <span>Enable poster overlays</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.autoSync} onChange={(e) => void update({ autoSync: e.target.checked })} /> <span>Auto-sync daily</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.show4k} onChange={(e) => void update({ show4k: e.target.checked })} /> <span>4K UHD badge</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.showHdr} onChange={(e) => void update({ showHdr: e.target.checked })} /> <span>Dolby Vision / HDR</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.showAtmos} onChange={(e) => void update({ showAtmos: e.target.checked })} /> <span>Dolby Atmos</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.showRating} onChange={(e) => void update({ showRating: e.target.checked })} /> <span>Rating score</span></label>
+            <label className="switch small"><input type="checkbox" disabled={busy !== null} checked={draft.showLeavingSoon} onChange={(e) => void update({ showLeavingSoon: e.target.checked })} /> <span>Leaving Soon ribbon</span></label>
           </div>
           <div className="member-fields">
             <label className="select-label">
               Badge corner
-              <select value={draft.corner} onChange={(e) => void update({ corner: e.target.value as OverlayCorner })}>
+              <select disabled={busy !== null} value={draft.corner} onChange={(e) => void update({ corner: e.target.value as OverlayCorner })}>
                 <option value="top-left">Top left</option>
                 <option value="top-right">Top right</option>
                 <option value="bottom-left">Bottom left</option>
@@ -198,7 +247,7 @@ export function PosterOverlaysPanel() {
             </label>
             <label className="select-label">
               Badge style
-              <select value={draft.style} onChange={(e) => void update({ style: e.target.value as OverlayStyle })}>
+              <select disabled={busy !== null} value={draft.style} onChange={(e) => void update({ style: e.target.value as OverlayStyle })}>
                 <option value="pill">Pill badges</option>
                 <option value="ribbon">Compact ribbons</option>
               </select>
@@ -293,6 +342,7 @@ const seedDuration = (mins: number) => (mins >= 1440 ? `${(mins / 1440).toFixed(
 export function SeedingManagerPanel() {
   const { data: audit, error: auditErr, reload } = useApi<AuditRes>('/seeding/audit');
   const [filter, setFilter] = useState<'issues' | 'all'>('issues');
+  const [visibleTorrents, setVisibleTorrents] = useState(50);
   const [busy, setBusy] = useState(false);
 
   // Cross-seed finder state
@@ -301,6 +351,7 @@ export function SeedingManagerPanel() {
     searchQ.trim().length >= 2 ? `/library/search?q=${encodeURIComponent(searchQ.trim())}&limit=8` : null,
   );
   const [crossResult, setCrossResult] = useState<CrossSeedRes | null>(null);
+  const [crossClientId, setCrossClientId] = useState('');
   const [crossBusy, setCrossBusy] = useState(false);
 
   const enforce = async () => {
@@ -349,7 +400,12 @@ export function SeedingManagerPanel() {
     try {
       const r = await api<{ clientName: string; savePath?: string | null }>('/seeding/cross-seed/add', {
         method: 'POST',
-        json: { downloadUrl, title, ...(workId ? { workId } : {}) },
+        json: {
+          downloadUrl,
+          title,
+          ...(workId ? { workId } : {}),
+          ...(crossClientId ? { clientId: crossClientId } : {}),
+        },
       });
       toast(`Added "${title}" paused to ${r.clientName}${r.savePath ? ` (${r.savePath})` : ''} for data verification.`);
     } catch (e) {
@@ -391,10 +447,10 @@ export function SeedingManagerPanel() {
           )}
 
           <div className="chips" role="group" aria-label="Filter torrents">
-            <button type="button" aria-pressed={filter === 'issues'} onClick={() => setFilter('issues')}>
+            <button type="button" aria-pressed={filter === 'issues'} onClick={() => { setFilter('issues'); setVisibleTorrents(50); }}>
               Issues ({audit.summary.orphaned + audit.summary.trackerErrors})
             </button>
-            <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>
+            <button type="button" aria-pressed={filter === 'all'} onClick={() => { setFilter('all'); setVisibleTorrents(50); }}>
               All torrents ({audit.summary.total})
             </button>
           </div>
@@ -404,45 +460,71 @@ export function SeedingManagerPanel() {
               <p>{filter === 'issues' ? 'No orphaned or unregistered torrents found.' : 'No active torrents across your connected torrent clients.'}</p>
             </div>
           ) : (
-            <ul className="rows">
-              {shown.slice(0, 50).map((t) => (
-                <li key={`${t.clientId}:${t.hash}`} className="row">
-                  <div className="row-main">
-                    <span className="row-title">
-                      {t.name}
-                      {t.issue === 'tracker-error' && <StatusPill tone="bad">Tracker error</StatusPill>}
-                      {t.issue === 'orphaned' && <StatusPill tone="warn">Orphaned</StatusPill>}
-                      {!t.issue && <StatusPill tone="ok">{t.state}</StatusPill>}
-                      {t.hnrProtected && (
-                        <StatusPill tone="info">
-                          H&amp;R protected{t.hnrRemainingMinutes ? ` · ${seedDuration(t.hnrRemainingMinutes)} left` : t.hnrRemainingRatio ? ` · +${t.hnrRemainingRatio.toFixed(2)} ratio` : ''}
-                        </StatusPill>
-                      )}
-                    </span>
-                    <small className="muted row-sub">
-                      {[t.clientName, bytes(t.sizeBytes), t.ratio !== null ? `Ratio ${t.ratio.toFixed(2)}` : null, t.seedingMinutes > 0 ? `Seeded ${seedDuration(t.seedingMinutes)}` : null, t.indexer].filter(Boolean).join(' · ')}
-                    </small>
-                    {t.issueDetail && <small className={t.issue === 'tracker-error' ? 's-problem' : 's-wanted'}>{t.issueDetail}</small>}
-                  </div>
-                  <div className="row-actions">
-                    <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void removeTorrent(t, false)}>Remove</button>
-                    <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy} onClick={() => void removeTorrent(t, true)}>Remove + data</button>
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul className="rows">
+                {shown.slice(0, visibleTorrents).map((t) => (
+                  <li key={`${t.clientId}:${t.hash}`} className="row">
+                    <div className="row-main">
+                      <span className="row-title">
+                        {t.name}
+                        {t.issue === 'tracker-error' && <StatusPill tone="bad">Tracker error</StatusPill>}
+                        {t.issue === 'orphaned' && <StatusPill tone="warn">Orphaned</StatusPill>}
+                        {!t.issue && <StatusPill tone="ok">{t.state}</StatusPill>}
+                        {t.hnrProtected && (
+                          <StatusPill tone="info">
+                            H&amp;R protected{t.hnrRemainingMinutes ? ` · ${seedDuration(t.hnrRemainingMinutes)} left` : t.hnrRemainingRatio ? ` · +${t.hnrRemainingRatio.toFixed(2)} ratio` : ''}
+                          </StatusPill>
+                        )}
+                      </span>
+                      <small className="muted row-sub">
+                        {[t.clientName, bytes(t.sizeBytes), t.ratio !== null ? `Ratio ${t.ratio.toFixed(2)}` : null, t.seedingMinutes > 0 ? `Seeded ${seedDuration(t.seedingMinutes)}` : null, t.indexer].filter(Boolean).join(' · ')}
+                      </small>
+                      {t.issueDetail && <small className={t.issue === 'tracker-error' ? 's-problem' : 's-wanted'}>{t.issueDetail}</small>}
+                    </div>
+                    <div className="row-actions">
+                      <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void removeTorrent(t, false)}>Remove</button>
+                      <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy} onClick={() => void removeTorrent(t, true)}>Remove + data</button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              {shown.length > visibleTorrents && (
+                <div className="toolbar" style={{ marginTop: '0.5rem' }}>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => setVisibleTorrents((n) => n + 50)}>
+                    Show more ({shown.length - visibleTorrents} remaining)
+                  </button>
+                  <button type="button" className="link-btn" onClick={() => setVisibleTorrents(shown.length)}>
+                    Show all ({shown.length})
+                  </button>
+                </div>
+              )}
+            </>
           )}
 
           <div className="panel-sub">
             <h3 className="sub-label">Cross-seed matcher</h3>
             <p className="muted">Pick a title already in your library to search your other Torznab indexers for matching file sizes and add them paused for verification.</p>
-            <input
-              type="search"
-              placeholder="Search your library for a title to cross-seed…"
-              aria-label="Search library for cross-seed"
-              value={searchQ}
-              onChange={(e) => setSearchQ(e.target.value)}
-            />
+            <div className="inline-form">
+              <input
+                type="search"
+                className="grow"
+                placeholder="Search your library for a title to cross-seed…"
+                aria-label="Search library for cross-seed"
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+              />
+              {audit.clients.length > 0 && (
+                <label className="select-label">
+                  Target torrent client
+                  <select aria-label="Target torrent client for cross-seed" value={crossClientId} onChange={(e) => setCrossClientId(e.target.value)}>
+                    <option value="">Auto (original client)</option>
+                    {audit.clients.map((c) => (
+                      <option key={c.id} value={c.id}>{c.name}{!c.ok ? ' (unreachable)' : ''}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
             {libHits && libHits.length > 0 && (
               <div className="toolbar">
                 {libHits.map((h) => (

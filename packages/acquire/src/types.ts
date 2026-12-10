@@ -16,6 +16,7 @@ export interface IndexerRelease {
   infoHash?: string;
   categories: number[];
   indexer: string;
+  indexerId?: string | null;
   imdbId?: string;
   tvdbId?: number;
   /** Tracker flags: freeleech, halfleech, doubleupload, internal, scene, ... */
