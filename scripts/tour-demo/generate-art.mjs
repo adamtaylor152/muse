@@ -475,21 +475,20 @@ function personHtml(person) {
 const jobs = [];
 
 for (const m of MOVIES) {
-  if (!m.posterArt) {
+  const bespokePoster = m.posterArt ? path.join(ARTWORK_DIR, m.posterArt) : path.join(ARTWORK_DIR, `movie-${m.id}.jpg`);
+  const hasBespokePoster = fs.existsSync(bespokePoster);
+  if (!hasBespokePoster) {
     const out = path.join(GENERATED_DIR, `movie-${m.id}.jpg`);
     if (force || !fs.existsSync(out)) {
       jobs.push({ out, w: 600, h: 900, html: () => posterHtml(m, false) });
     }
   }
-  if (!m.backdropArt) {
+  if (!m.backdropArt && !fs.existsSync(path.join(ARTWORK_DIR, `bg-${m.id}.jpg`))) {
     const out = path.join(GENERATED_DIR, `bg-${m.id}.jpg`);
     if (force || !fs.existsSync(out)) {
       let dataUri = null;
-      if (m.posterArt) {
-        const p = path.join(ARTWORK_DIR, m.posterArt);
-        if (fs.existsSync(p)) {
-          dataUri = `data:image/jpeg;base64,${fs.readFileSync(p).toString('base64')}`;
-        }
+      if (hasBespokePoster) {
+        dataUri = `data:image/jpeg;base64,${fs.readFileSync(bespokePoster).toString('base64')}`;
       }
       jobs.push({ out, w: 1280, h: 720, html: () => backdropHtml(m, false, dataUri) });
     }
@@ -497,21 +496,20 @@ for (const m of MOVIES) {
 }
 
 for (const s of SHOWS) {
-  if (!s.posterArt) {
+  const bespokePoster = s.posterArt ? path.join(ARTWORK_DIR, s.posterArt) : path.join(ARTWORK_DIR, `tv-${s.id}.jpg`);
+  const hasBespokePoster = fs.existsSync(bespokePoster);
+  if (!hasBespokePoster) {
     const out = path.join(GENERATED_DIR, `tv-${s.id}.jpg`);
     if (force || !fs.existsSync(out)) {
       jobs.push({ out, w: 600, h: 900, html: () => posterHtml(s, true) });
     }
   }
-  if (!s.backdropArt) {
+  if (!s.backdropArt && !fs.existsSync(path.join(ARTWORK_DIR, `bg-${s.id}.jpg`))) {
     const out = path.join(GENERATED_DIR, `bg-${s.id}.jpg`);
     if (force || !fs.existsSync(out)) {
       let dataUri = null;
-      if (s.posterArt) {
-        const p = path.join(ARTWORK_DIR, s.posterArt);
-        if (fs.existsSync(p)) {
-          dataUri = `data:image/jpeg;base64,${fs.readFileSync(p).toString('base64')}`;
-        }
+      if (hasBespokePoster) {
+        dataUri = `data:image/jpeg;base64,${fs.readFileSync(bespokePoster).toString('base64')}`;
       }
       jobs.push({ out, w: 1280, h: 720, html: () => backdropHtml(s, true, dataUri) });
     }
@@ -519,7 +517,8 @@ for (const s of SHOWS) {
 }
 
 for (const a of ALBUMS) {
-  if (!a.coverArt) {
+  const bespokeCover = a.coverArt ? path.join(ARTWORK_DIR, a.coverArt) : path.join(ARTWORK_DIR, `album-${a.mbid}.jpg`);
+  if (!fs.existsSync(bespokeCover)) {
     const out = path.join(GENERATED_DIR, `album-${a.mbid}.jpg`);
     if (force || !fs.existsSync(out)) {
       jobs.push({ out, w: 600, h: 600, html: () => albumHtml(a) });
@@ -528,9 +527,11 @@ for (const a of ALBUMS) {
 }
 
 for (const p of PEOPLE) {
-  const out = path.join(GENERATED_DIR, `person-${p.id}.jpg`);
-  if (force || !fs.existsSync(out)) {
-    jobs.push({ out, w: 400, h: 600, html: () => personHtml(p) });
+  if (!fs.existsSync(path.join(ARTWORK_DIR, `person-${p.id}.jpg`))) {
+    const out = path.join(GENERATED_DIR, `person-${p.id}.jpg`);
+    if (force || !fs.existsSync(out)) {
+      jobs.push({ out, w: 400, h: 600, html: () => personHtml(p) });
+    }
   }
 }
 
