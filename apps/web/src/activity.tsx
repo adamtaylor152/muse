@@ -7,7 +7,7 @@ import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Identify } from './work.tsx';
-import { tmdbImg } from './data.ts';
+import { img, tmdbImg } from './data.ts';
 
 
 // ---------- Activity ----------
@@ -444,7 +444,7 @@ export function Queue() {
 }
 
 // ---------- Calendar ----------
-type CalRow = { id: string; workId: string; seriesTitle: string; title: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; monitored: boolean; hasFile: boolean; downloadedAt: string | null; downloading: boolean; posterPath: string | null };
+type CalRow = { id: string; workId: string; kind?: 'episode' | 'movie' | 'album'; seriesTitle: string; title: string | null; artistName?: string | null; mbid?: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; monitored: boolean; hasFile: boolean; downloadedAt: string | null; downloading: boolean; posterPath: string | null };
 type CalStatus = 'have' | 'downloading' | 'missing' | 'upcoming' | 'unmonitored';
 const CAL_STATUS: Record<CalStatus, string> = { have: 'Downloaded', downloading: 'Downloading', missing: 'Missing', upcoming: 'Upcoming', unmonitored: 'Not monitored' };
 // Missing only once the day is over: something airing today hasn't had a chance yet.
@@ -453,11 +453,16 @@ const shortDate = (d: string | Date, opts: Intl.DateTimeFormatOptions = { month:
 
 function CalItem({ r, today, wide }: { r: CalRow; today: string; wide?: boolean }) {
   const s = calStatus(r, today);
-  const ep = r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release';
+  const isAlbum = r.kind === 'album';
+  const ep = isAlbum ? `Album · ${r.title ?? ''}` : r.numbering.aired ? `S${r.numbering.aired.season} E${r.numbering.aired.episode}${r.title ? `, ${r.title}` : ''}` : 'Film release';
   const label = s === 'have' && r.downloadedAt ? `Downloaded ${shortDate(r.downloadedAt)}` : CAL_STATUS[s];
+  const poster = r.posterPath ? (r.posterPath.startsWith('http') ? img(r.posterPath) : tmdbImg('w92', r.posterPath)) : null;
+  const linkProps = isAlbum && r.mbid
+    ? { to: '/music/album/$mbid' as const, params: { mbid: r.mbid } }
+    : { to: '/work/$id' as const, params: { id: r.workId } };
   return (
-    <Link to="/work/$id" params={{ id: r.workId }} className={`cal-item ${s}`} title={`${r.seriesTitle}, ${ep}: ${label}`}>
-      {r.posterPath && <img src={tmdbImg('w92', r.posterPath)} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
+    <Link {...linkProps} className={`cal-item ${s}`} title={`${r.seriesTitle}, ${ep}: ${label}`}>
+      {poster && <img src={poster} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
       <span>
         <strong>{r.seriesTitle}</strong>
         <small>{ep}</small>
@@ -500,7 +505,7 @@ export function Calendar() {
   const shift = (n: number) => setMonth(localDay(new Date(y, m - 1 + n, 1)).slice(0, 7));
   const { data } = useApi<CalRow[]>(view === 'radar' ? null : `/calendar?from=${days[0]}&to=${days.at(-1)}${mine ? '&mine=true' : ''}`, ['activity']);
   const { data: radar } = useApi<RadarItem[]>(view === 'radar' ? `/release-radar${mine ? '?mine=true' : ''}` : null, ['activity']);
-  const rows = (data ?? []).filter((r) => !type || (type === 'tv') === Boolean(r.numbering.aired));
+  const rows = (data ?? []).filter((r) => !type || (type === 'tv' ? Boolean(r.numbering.aired) : type === 'music' ? r.kind === 'album' : r.kind !== 'album' && !r.numbering.aired));
   const byDay = Map.groupBy(rows, (r) => r.airDate.slice(0, 10));
   const inMonth = rows.filter((r) => r.airDate.startsWith(month));
   const counts = Map.groupBy(inMonth, (r) => calStatus(r, today));
@@ -528,7 +533,7 @@ export function Calendar() {
           <div className="toolbar">
             <label className="select-label">Show
               <select value={feedFilter.type} onChange={(e) => setFeedFilter({ ...feedFilter, type: e.target.value })}>
-                <option value="">Movies and TV</option><option value="tv">TV only</option><option value="movie">Movies only</option>
+                <option value="">All media</option><option value="tv">TV only</option><option value="movie">Movies only</option><option value="music">Music only</option>
               </select>
             </label>
             <label className="switch"><input type="checkbox" checked={feedFilter.monitored} onChange={(e) => setFeedFilter({ ...feedFilter, monitored: e.target.checked })} /> <span>Only what Muse 360 will download</span></label>
@@ -556,7 +561,7 @@ export function Calendar() {
           <input type="month" aria-label="Go to month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} onClick={(e) => { try { e.currentTarget.showPicker?.(); } catch {} }} />
         </div>
         <select aria-label="Show" value={type} onChange={(e) => setType(e.target.value)}>
-          <option value="">Movies and TV</option><option value="tv">TV</option><option value="movie">Movies</option>
+          <option value="">All media</option><option value="tv">TV</option><option value="movie">Movies</option><option value="music">Music</option>
         </select>
         <ul className="cal-legend" aria-label={`${monthName} at a glance`}>
           {(Object.keys(CAL_STATUS) as CalStatus[]).filter((k) => counts.has(k)).map((k) => <li key={k} className={k}>{counts.get(k)!.length} {CAL_STATUS[k].toLowerCase()}</li>)}

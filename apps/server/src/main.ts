@@ -37,32 +37,38 @@ await loadAttributePack(db);
 const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
 if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb || process.env.TMDB_API_KEY || undefined; // an empty TMDB_API_KEY= (as in .env.example) means none
-// MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
+// MUSE's shared cloud cache, asked before TMDB, OMDb, music providers and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
 const aggUrl = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
+const paced = throttle(fetch, PROVIDER_RATES);
 // Each install registers once for its own token (kept in settings) so the aggregator can limit it on its own.
 const agg = aggUrl === 'off' ? undefined : aggregator(aggUrl, {
   token: process.env.MUSE_AGGREGATOR_TOKEN,
   store: { get: () => getSetting<string>(db, 'aggregator.token'), set: (t) => setSetting(db, 'aggregator.token', t) },
+  fallbackFetch: paced,
 });
 // The aggregator also publishes the change stream (edits, merged IDs, deletions): every install follows it unless
 // FEED_URL points somewhere else.
 if (agg && !process.env.FEED_URL) process.env.FEED_URL = `${aggUrl.replace(/\/+$/, '')}/v1`;
-// Every TMDB read (title pages, adding to the library, refreshes, matching scanned files) goes to the aggregator first;
-// TMDB itself only when it's away, paced because the licence asks us not to hammer the API. With the aggregator,
-// MUSE works without a TMDB key of its own.
-const paced = throttle(fetch, PROVIDER_RATES);
+// Every TMDB and music read (title/artist/album pages, charts, adding to the library, refreshes, matching scanned files)
+// goes to the aggregator first; providers themselves only when it's away, paced because licences ask us not to hammer APIs.
+// With the aggregator, MUSE works without a TMDB key of its own.
 const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmdbFetch(paced) : paced }) : undefined;
-// Demo only (docs/DEMO.md): plex.tv calls go to the stand-in in scripts/preview/fakes.ts.
+// Demo only (docs/DEMO.md): plex.tv calls go to the stand-in in scripts/preview/fakes.ts; other outbound calls stay paced.
 const plexTv = process.env.MUSE_PLEX_TV_URL;
-const standIn = plexTv ? (((input: string | URL | Request, init?: RequestInit) =>
-  fetch(input instanceof Request ? input : String(input).replace(/^https:\/\/plex\.tv(?=\/)/, plexTv), init)) as typeof fetch) : undefined;
-const app = buildApp({ db, tmdb, aggregator: agg, fetch: standIn });
+const outbound: typeof fetch = plexTv
+  ? (((input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith('https://plex.tv/')) return fetch(url.replace(/^https:\/\/plex\.tv(?=\/)/, plexTv), init);
+      return paced(input, init);
+    }) as typeof fetch)
+  : paced;
+const app = buildApp({ db, tmdb, aggregator: agg, fetch: outbound });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
-if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
+if (workerOn) startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'check-pending', everyMs: 60_000 },
@@ -85,6 +91,8 @@ if (workerOn) startWorker(db, coreHandlers(db, tmdb, undefined, agg), [
   { kind: 'sync-plex-watched', everyMs: HOUR / 2 },
   { kind: 'sync-lists', everyMs: 3 * HOUR },
   { kind: 'trakt-history', everyMs: HOUR / 4 },
+  { kind: 'listenbrainz-scrobble', everyMs: HOUR / 4 },
+  { kind: 'music-radar', everyMs: 24 * HOUR },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },

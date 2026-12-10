@@ -11,4 +11,5 @@ export { DelugeClient } from './clients/deluge.ts';
 export { RTorrentClient } from './clients/rtorrent.ts';
 export { SabnzbdClient } from './clients/sabnzbd.ts';
 export { NzbgetClient } from './clients/nzbget.ts';
+export { SlskdClient, SlskdIndexer, encodeSlskdUrl, decodeSlskdUrl, type SlskdOptions } from './slskd.ts';
 export * from './factory.ts';

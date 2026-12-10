@@ -9,7 +9,13 @@ export type IndexEntry = {
   type: 'movie' | 'tv' | 'music';
   kind: string;
   tmdbId: number | null;
+  mbid?: string | null;
   title: string;
+  artistName?: string | null;
+  albumTitle?: string | null;
+  albumMbid?: string | null;
+  lengthMs?: number | null;
+  parentWorkId?: string | null;
   year: number | null;
   monitored: boolean;
   status: 'wanted' | 'available' | 'skipped';
@@ -25,10 +31,13 @@ export type Entry = IndexEntry & {
   versions?: string[];
   sizeOnDisk: number;
   episodes: { have: number; total: number } | null;
+  tracks?: { have: number; total: number } | null;
+  albums?: { have: number; total: number } | null;
   overview: string | null;
   backdropPath: string | null;
   /** What most of its files are, e.g. 1080p. */
   resolution: string | null;
+  audioFormat?: string | null;
   tags?: string[];
 };
 
@@ -116,6 +125,7 @@ export function remember(list: Entry[]) {
   for (const e of list) {
     entries.set(e.id, e);
     if (e.tmdbId) entries.set(key(e.type, e.tmdbId), e);
+    if (e.mbid && (e.kind === 'artist' || e.kind === 'album')) entries.set(`${e.kind}-${e.mbid.toLowerCase()}`, e);
   }
   set({ entries });
 }
@@ -127,15 +137,28 @@ export function entryOf(id: string, s: State): Entry | null | undefined {
   return e;
 }
 
-/** Real library status for TMDB titles; sample items (music) keep their own. */
+/** Real library status for TMDB and MusicBrainz titles; sample items keep their own. */
 export function statusOf(item: Item, s: State): Status {
-  if (!item.tmdbId || item.type === 'music') return item.status;
+  if (item.type === 'music') {
+    if (item.mbid && (item.kind === 'artist' || item.kind === 'album')) {
+      const k = `${item.kind}-${item.mbid.toLowerCase()}`;
+      const hit = s.entries.get(k);
+      if (hit !== undefined) return hit?.status ?? 'none';
+    }
+    return item.status;
+  }
+  if (!item.tmdbId) return item.status;
   return entryOf(item.id, s)?.status ?? 'none';
 }
 
-/** The resolution of what's on disk, for titles in the library that have files. */
+/** The resolution or audio format of what's on disk, for titles in the library that have files. */
 export function resolutionOf(item: Item, s: State): string | null {
-  if (!item.tmdbId || item.type === 'music') return null;
+  if (item.type === 'music') {
+    if (item.audioFormat) return item.audioFormat;
+    const hit = item.workId ? s.entries.get(item.workId) : item.mbid && item.kind ? s.entries.get(`${item.kind}-${item.mbid.toLowerCase()}`) : undefined;
+    return hit && hit.status === 'available' ? hit.audioFormat ?? null : null;
+  }
+  if (!item.tmdbId) return null;
   const e = s.entries.get(item.id);
   return e && e.status === 'available' ? e.resolution ?? null : null;
 }
@@ -161,14 +184,20 @@ export const reloadLibrary = load;
 /** TVDB serves full-size art (680px, ~100KB) at the plain URL and a 340px thumbnail with _t, plenty for a poster card. */
 const tvdbThumb = (url: string) => url.replace(/^(https:\/\/artworks\.thetvdb\.com\/banners\/.+?)(\.(?:jpe?g|png))$/i, '$1_t$2');
 export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
-  id: e.tmdbId ? key(e.type, e.tmdbId) : e.id,
+  id: e.tmdbId ? key(e.type, e.tmdbId) : e.mbid && (e.kind === 'artist' || e.kind === 'album' || e.kind === 'track') ? `${e.kind}-${e.mbid.toLowerCase()}` : e.id,
   workId: e.id,
   kind: e.kind,
   tmdbId: e.tmdbId ?? undefined,
+  mbid: e.mbid ?? undefined,
   type: e.type,
   title: e.title,
+  artistName: e.artistName ?? undefined,
+  albumTitle: e.albumTitle ?? undefined,
+  albumMbid: e.albumMbid ?? undefined,
+  lengthMs: e.lengthMs ?? undefined,
   year: e.year ?? undefined,
   overview: e.overview ?? '',
+  audioFormat: e.audioFormat ?? undefined,
   poster: e.posterPath ? (e.posterPath.startsWith('http') ? img(tvdbThumb(e.posterPath)) : tmdbImg('w500', e.posterPath)) : undefined,
   backdrop: e.backdropPath ? tmdbImg('w1280', e.backdropPath) : undefined,
   status: e.status,

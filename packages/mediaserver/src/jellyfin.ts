@@ -343,6 +343,20 @@ export class JellyfinServer {
     await this.#req(`/Items/${encodeURIComponent(collectionId)}`, { method: 'DELETE' });
   }
 
+  /** Creates an audio playlist in Jellyfin / Emby; returns its playlist ID. */
+  async createAudioPlaylist(name: string, itemIds: string[], userId?: string): Promise<string> {
+    const res = await this.#req<{ Id: string }>('/Playlists', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ Name: name, Ids: itemIds, MediaType: 'Audio', ...(userId ? { UserId: userId } : {}) }),
+    });
+    return String(res.Id);
+  }
+
+  async deletePlaylist(playlistId: string): Promise<void> {
+    await this.#req(`/Items/${encodeURIComponent(playlistId)}`, { method: 'DELETE' });
+  }
+
   // ---------- Real stream inspection, item refresh & server health ----------
 
   /** Reads analyzed MediaSources and MediaStreams for an item, mapped to the shared PlexMediaInfo shape. */

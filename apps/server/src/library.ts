@@ -11,7 +11,13 @@ export type LibraryEntry = {
   type: TmdbType | 'music';
   kind: string;
   tmdbId: number | null;
+  mbid?: string | null;
   title: string;
+  artistName?: string | null;
+  albumTitle?: string | null;
+  albumMbid?: string | null;
+  lengthMs?: number | null;
+  parentWorkId?: string | null;
   year: number | null;
   monitored: boolean;
   addedAt: string;
@@ -26,13 +32,51 @@ export type LibraryEntry = {
   versions: string[];
   sizeOnDisk: number;
   episodes: { have: number; total: number } | null;
+  tracks?: { have: number; total: number } | null;
+  albums?: { have: number; total: number } | null;
   /** The resolution most of its files have (best wins a tie), for the badge beside "In library". */
   resolution: string | null;
+  /** Dominant audio format for music albums (e.g. "FLAC 24-bit", "FLAC", "MP3 320"). */
+  audioFormat?: string | null;
   tags: string[];
 };
 
 const KIND = { movie: 'movie', tv: 'series' } as const;
-const TYPE: Record<string, LibraryEntry['type']> = { movie: 'movie', series: 'tv', artist: 'music', album: 'music' };
+const TYPE: Record<string, LibraryEntry['type']> = { movie: 'movie', series: 'tv', artist: 'music', album: 'music', track: 'music' };
+
+const AUDIO_FORMAT_SQL = `(
+  select coalesce(
+    nullif(f.facts->'mediaInfo'->>'musicFormat', ''),
+    case
+      when lower(f.path) like '%.flac' then 'flac'
+      when lower(f.path) like '%.alac' then 'alac'
+      when lower(f.path) like '%.wav' then 'wav'
+      when lower(f.path) like '%.opus' then 'opus'
+      when lower(f.path) like '%.ogg' then 'ogg'
+      when lower(f.path) like '%.m4a' then 'aac'
+      when lower(f.path) like '%.mp3' then 'mp3'
+    end
+  )
+  from file f where f.work_id = w.id
+  group by 1 order by count(*) desc limit 1
+)`;
+
+const FORMAT_LABELS: Record<string, string> = {
+  'flac-24bit': '24-bit FLAC',
+  flac: 'FLAC',
+  alac: 'ALAC',
+  wav: 'WAV',
+  'mp3-320': 'MP3 320',
+  'mp3-v0': 'MP3 V0',
+  'mp3-256': 'MP3 256',
+  'mp3-v2': 'MP3 V2',
+  'mp3-192': 'MP3 192',
+  'mp3-128': 'MP3 128',
+  mp3: 'MP3',
+  aac: 'AAC',
+  opus: 'Opus',
+  ogg: 'OGG',
+};
 
 // Aired, monitored episodes of a series and how many have a file. Unnesting the work's files once beats testing
 // every episode against every file's unit_ids; `w.kind = 'series'` is a one-time filter, so movies skip it.
@@ -40,6 +84,20 @@ const EPISODES = `
     select count(*)::int as total, count(h.id)::int as have
     from unit u left join (select distinct unnest(f.unit_ids) as id from file f where f.work_id = w.id) h on h.id = u.id
     where w.kind = 'series' and u.work_id = w.id and u.kind = 'episode' and u.monitored and u.air_date <= current_date`;
+
+const TRACKS = `
+    select count(*)::int as total, count(h.id)::int as have
+    from unit u left join (select distinct unnest(f.unit_ids) as id from file f where f.work_id = w.id) h on h.id = u.id
+    where w.kind = 'album' and u.work_id = w.id and u.kind = 'track'`;
+
+const ARTIST_ALBUMS = `
+    select count(*)::int as total,
+           count(*) filter (where exists (select 1 from file f where f.work_id = a.id))::int as have,
+           coalesce(sum((select sum(f.size) from file f where f.work_id = a.id)), 0)::float8 as size,
+           coalesce(sum((select count(*) from file f where f.work_id = a.id)), 0)::int as files,
+           (select a2.metadata->>'poster_path' from work a2 where a2.kind = 'album' and a2.status = 'active' and a2.metadata->>'parentWorkId' = w.id::text and a2.metadata->>'poster_path' is not null order by exists (select 1 from file f where f.work_id = a2.id) desc, a2.year desc nulls last limit 1) as fallback_cover
+    from work a
+    where w.kind = 'artist' and a.kind = 'album' and a.status = 'active' and a.metadata->>'parentWorkId' = w.id::text`;
 
 // The same, for every series at once: one pass over units joined to the set of every file's units. Joined on work_id and
 // grouped by it, so Postgres drops the join entirely when a query doesn't read these columns.
@@ -52,26 +110,47 @@ export const ALL_EPISODES = `
       and u.work_id in (select work_id from file) -- a series with no files is wanted whatever its episodes say
     group by u.work_id`;
 export const ALL_FILES = `select work_id, sum(size)::float8 as size, count(*)::int as files from file group by work_id`;
+const ARTIST_ALL_FILES = `
+    select a.metadata->>'parentWorkId' as artist_id, coalesce(sum(fs.size), 0)::float8 as size, coalesce(sum(fs.files), 0)::int as files
+    from work a join (${ALL_FILES}) fs on fs.work_id = a.id
+    where a.kind = 'album' and a.status = 'active' and a.metadata ? 'parentWorkId'
+    group by 1`;
 
 const SELECT = `
-  select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, coalesce(w.tags, '{}') as tags, e.value as tmdb_id,
+  select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, coalesce(w.tags, '{}') as tags,
+         e.value as tmdb_id,
+         mb.value as mbid,
+         w.metadata->>'artistName' as artist_name,
+         w.metadata->>'albumTitle' as album_title,
+         w.metadata->>'albumMbid' as album_mbid,
+         (w.metadata->>'lengthMs')::int as length_ms,
+         w.metadata->>'parentWorkId' as parent_work_id,
          coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
-         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path', aa.fallback_cover) as poster_path,
          coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
-         coalesce((select sum(f.size) from file f where f.work_id = w.id), 0)::float8 as size,
-         (select count(*) from file f where f.work_id = w.id)::int as files,
+         (coalesce((select sum(f.size) from file f where f.work_id = w.id), 0) + coalesce(aa.size, 0))::float8 as size,
+         ((select count(*) from file f where f.work_id = w.id)::int + coalesce(aa.files, 0))::int as files,
          ep.total, ep.have,
+         tr.total as track_total, tr.have as track_have,
+         aa.total as album_total, aa.have as album_have,
          (select f.facts->>'resolution' from file f where f.work_id = w.id and f.facts ? 'resolution'
-          group by 1 order by count(*) desc, array_position(array['2160p','1080p','720p','576p','480p'], f.facts->>'resolution') limit 1) as resolution
+          group by 1 order by count(*) desc, array_position(array['2160p','1080p','720p','576p','480p'], f.facts->>'resolution') limit 1) as resolution,
+         case when w.kind in ('album', 'track') then ${AUDIO_FORMAT_SQL} end as audio_format
   from work w
   left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+  left join external_id mb on mb.work_id = w.id and mb.provider = 'musicbrainz' and mb.namespace in ('artist', 'release_group', 'recording') and mb.status = 'current'
   left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
   left join lateral (${EPISODES}) ep on true
+  left join lateral (${TRACKS}) tr on true
+  left join lateral (${ARTIST_ALBUMS}) aa on true
   where w.added_at is not null and w.status = 'active'`;
 
 type Row = {
-  id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null;
-  overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null; resolution: string | null;
+  id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null; mbid: string | null;
+  artist_name: string | null; album_title: string | null; album_mbid: string | null; length_ms: number | null; parent_work_id: string | null;
+  overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null;
+  track_total: number | null; track_have: number | null; album_total: number | null; album_have: number | null;
+  resolution: string | null; audio_format: string | null;
 };
 
 const toEntry = (r: Row): LibraryEntry => ({
@@ -83,7 +162,7 @@ const toEntry = (r: Row): LibraryEntry => ({
   year: r.year,
   monitored: r.monitored,
   addedAt: r.added_at.toISOString(),
-  // A series is available once every aired, monitored episode has a file.
+  // A series is available once every aired, monitored episode has a file; artists, albums, and tracks are available when files exist.
   status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : r.monitored ? 'wanted' : 'skipped',
   overview: r.overview,
   posterPath: r.poster_path,
@@ -96,6 +175,15 @@ const toEntry = (r: Row): LibraryEntry => ({
   episodes: r.kind === 'series' ? { have: r.have ?? 0, total: r.total ?? 0 } : null,
   resolution: r.resolution,
   tags: r.tags ?? [],
+  ...(r.kind === 'artist' || r.kind === 'album' || r.kind === 'track' ? {
+    mbid: r.mbid ?? null,
+    artistName: r.artist_name ?? null,
+    ...(r.kind === 'track' ? { albumTitle: r.album_title ?? null, albumMbid: r.album_mbid ?? null, lengthMs: r.length_ms ?? null } : {}),
+    parentWorkId: r.parent_work_id ?? null,
+    tracks: r.kind === 'album' ? { have: r.track_have ?? 0, total: r.track_total ?? 0 } : null,
+    albums: r.kind === 'artist' ? { have: r.album_have ?? 0, total: r.album_total ?? 0 } : null,
+    audioFormat: r.audio_format ? (FORMAT_LABELS[r.audio_format.toLowerCase()] ?? r.audio_format.toUpperCase()) : null,
+  } : {}),
 });
 
 /**
@@ -118,7 +206,7 @@ export async function listLibrary(db: Db, allowed: Allowed = null): Promise<Libr
 }
 
 export type LibraryQuery = {
-  type: 'movie' | 'tv' | 'music'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; tag?: string; monitored?: boolean;
+  type: 'movie' | 'tv' | 'music'; kind?: 'artist' | 'album' | 'track'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; tag?: string; monitored?: boolean;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
 };
 
@@ -127,12 +215,17 @@ const AVAILABLE = `(files > 0 and coalesce(total, 0) = coalesce(have, 0))`;
 
 /** One page of a library tab, filtered and sorted in Postgres, with the total and the decades and genres present. */
 export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = null) {
-  const kinds = q.type === 'music' ? ['artist'] : [q.type === 'movie' ? 'movie' : 'series'];
+  const kinds = q.type === 'music' ? [q.kind === 'album' ? 'album' : q.kind === 'track' ? 'track' : 'artist'] : [q.type === 'movie' ? 'movie' : 'series'];
   const args: unknown[] = [kinds];
   const arg = (v: unknown) => `$${args.push(v)}`;
   const where = ['w.added_at is not null', `w.status = 'active'`, 'w.kind = any ($1)'];
   const text = q.q?.trim();
-  if (text) where.push(`strpos(lower(w.title), lower(${arg(text)})) > 0`);
+  if (text) {
+    const p = arg(text);
+    where.push(q.type === 'music' && (q.kind === 'album' || q.kind === 'track')
+      ? `(strpos(lower(w.title), lower(${p})) > 0 or strpos(lower(coalesce(w.metadata->>'artistName', '')), lower(${p})) > 0 or strpos(lower(coalesce(w.metadata->>'albumTitle', '')), lower(${p})) > 0)`
+      : `strpos(lower(w.title), lower(${p})) > 0`);
+  }
   if (q.decade) where.push(`w.year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
   if (q.genre) where.push(`w.genres @> array[${arg(q.genre)}::text]`); // @>, not = any: only @> uses the GIN index
   if (q.tag) where.push(`w.tags @> array[${arg(q.tag.trim().toLowerCase())}::text]`);
@@ -142,13 +235,18 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
   const limit = Math.min(q.limit ?? 60, 200);
   const offset = Math.max(0, q.offset ?? 0);
+  const isArtist = q.type === 'music' && q.kind !== 'album' && q.kind !== 'track';
   // First rank the matching works on cheap columns only (the window count gives the total without a second scan),
   // then load artwork and overviews for just the page.
   const { rows: ids } = await db.query<{ id: string; n: number }>(
     `select id, count(*) over ()::int as n from (
-       select w.id, w.title, w.year, w.added_at, w.monitored, coalesce(fs.size, 0) as size, coalesce(fs.files, 0) as files, ep.total, ep.have
+       select w.id, w.title, w.year, w.added_at, w.monitored,
+              (coalesce(fs.size, 0) ${isArtist ? '+ coalesce(af.size, 0)' : ''}) as size,
+              (coalesce(fs.files, 0) ${isArtist ? '+ coalesce(af.files, 0)' : ''}) as files,
+              ep.total, ep.have
        from work w
        left join (${ALL_FILES}) fs on fs.work_id = w.id
+       ${isArtist ? `left join (${ARTIST_ALL_FILES}) af on af.artist_id = w.id::text` : ''}
        left join (${ALL_EPISODES}) ep on ep.work_id = w.id
        where ${where.join(' and ')}
      ) x ${q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE} and ${q.status === 'wanted' ? '' : 'not '}monitored`}` : ''}
@@ -175,17 +273,26 @@ const entriesFor = async (db: Db, ids: string[], allowed: Allowed = null) =>
   new Map((await db.query<Row>(`${SELECT} and w.id = any ($1::uuid[]) and ${withinAllowed('$2')}`, [ids, allowed])).rows.map((r) => [r.id, toEntry(r)]));
 
 /**
- * Library entries for the titles a screen shows, by the keys the web app uses: "movie-<tmdb id>", "tv-<tmdb id>", or a
- * work id. Keys not in the library are left out. Older TMDB IDs of merged titles still find the surviving title.
+ * Library entries for the titles a screen shows, by the keys the web app uses: "movie-<tmdb id>", "tv-<tmdb id>",
+ * "artist-<mbid>", "album-<mbid>", or a work id. Keys not in the library are left out. Older IDs of merged titles still find the surviving title.
  */
 export async function libraryLookup(db: Db, keys: string[], allowed: Allowed = null): Promise<Record<string, LibraryEntry>> {
   const tmdb = keys.map((k) => /^(movie|tv)-(\d+)$/.exec(k)).filter((m): m is RegExpExecArray => Boolean(m));
+  const mb = keys.map((k) => /^(artist|album|track)-([0-9a-f-]{36})$/i.exec(k)).filter((m): m is RegExpExecArray => Boolean(m));
   const byKey = new Map<string, string>(keys.filter((k) => UUID.test(k)).map((k) => [k, k]));
   if (tmdb.length) {
     const { rows } = await db.query<{ k: string; work_id: string }>(
       `select x.k, e.work_id from unnest($1::text[], $2::text[], $3::text[]) as x(k, ns, v)
        join external_id e on e.provider = 'tmdb' and e.namespace = x.ns and e.value = x.v and e.work_id is not null`,
       [tmdb.map((m) => m[0]), tmdb.map((m) => m[1]), tmdb.map((m) => m[2])],
+    );
+    for (const r of rows) byKey.set(r.k, r.work_id);
+  }
+  if (mb.length) {
+    const { rows } = await db.query<{ k: string; work_id: string }>(
+      `select x.k, e.work_id from unnest($1::text[], $2::text[], $3::text[]) as x(k, ns, v)
+       join external_id e on e.provider = 'musicbrainz' and e.namespace = x.ns and lower(e.value) = lower(x.v) and e.work_id is not null`,
+      [mb.map((m) => m[0]), mb.map((m) => (m[1] === 'album' ? 'release_group' : m[1] === 'track' ? 'recording' : 'artist')), mb.map((m) => m[2])],
     );
     for (const r of rows) byKey.set(r.k, r.work_id);
   }
@@ -358,6 +465,13 @@ export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolea
      where e.work_id = $1 and e.provider = 'tmdb' and e.status = 'current'
        and exists (select 1 from list_subscription_item i where i.type = e.namespace and i.tmdb_id::text = e.value and i.acted in ('added', 'requested'))
      on conflict do nothing`, [id, r.rows[0]!.title]);
+  await db.query(
+    `insert into music_list_exclusion (kind, mbid, title, artist_name, reason)
+     select case when e.namespace = 'release_group' then 'album' else 'artist' end, e.value, w.title, w.metadata->>'artistName', 'Removed from the library after a list added it'
+     from external_id e join work w on w.id = e.work_id
+     where e.work_id = $1 and e.provider = 'musicbrainz' and e.namespace in ('artist', 'release_group') and e.status = 'current'
+       and exists (select 1 from music_list_subscription_item i where i.kind = case when e.namespace = 'release_group' then 'album' else 'artist' end and i.mbid = e.value and i.acted in ('added', 'requested'))
+     on conflict do nothing`, [id]);
   await logActivity(db, { kind: 'removed', workId: id, message: `Removed ${r.rows[0]!.title} from the library`, undo: { action: 'readd', workId: id } });
   return true;
 }
@@ -392,6 +506,29 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
 
 type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };
 
+export type MonitorPreset = 'all' | 'future' | 'missing' | 'first-season' | 'latest-season' | 'none';
+
+/** Applies a Sonarr-style monitoring preset across a series' seasons and episodes. */
+export async function applyMonitorPreset(db: Db, workId: string, preset: MonitorPreset) {
+  if (preset === 'all') {
+    await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int > 0) where work_id = $1 and kind in ('season', 'episode')`, [workId]);
+  } else if (preset === 'none') {
+    await db.query(`update unit set monitored = false where work_id = $1 and kind in ('season', 'episode')`, [workId]);
+  } else if (preset === 'future') {
+    await db.query(`update unit set monitored = (air_date is null or air_date > current_date) where work_id = $1 and kind = 'episode'`, [workId]);
+    await db.query(`update unit s set monitored = exists (select 1 from unit e where e.parent_id = s.id and e.monitored) where s.work_id = $1 and s.kind = 'season'`, [workId]);
+  } else if (preset === 'missing') {
+    await db.query(`update unit u set monitored = ((u.numbering->'aired'->>'season')::int > 0 and not exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids))) where u.work_id = $1 and u.kind = 'episode'`, [workId]);
+    await db.query(`update unit s set monitored = exists (select 1 from unit e where e.parent_id = s.id and e.monitored) where s.work_id = $1 and s.kind = 'season'`, [workId]);
+  } else if (preset === 'first-season' || preset === 'latest-season') {
+    const agg = preset === 'first-season' ? 'min' : 'max';
+    const { rows: [sn] } = await db.query<{ s: number | null }>(`select ${agg}((numbering->'aired'->>'season')::int) as s from unit where work_id = $1 and kind = 'season' and (numbering->'aired'->>'season')::int > 0`, [workId]);
+    const targetSeason = sn?.s ?? 1;
+    await db.query(`update unit set monitored = ((numbering->'aired'->>'season')::int = $2) where work_id = $1 and kind in ('season', 'episode')`, [workId, targetSeason]);
+  }
+  await db.query(`update work set monitored = $2, updated_at = now() where id = $1`, [workId, preset !== 'none']);
+}
+
 /** Creates/updates season and episode units from TMDB. Episodes gone upstream are marked orphaned, never deleted. */
 export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   const { rows: [t] } = await db.query<{ value: string }>(
@@ -401,7 +538,9 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   if (!t) return;
   const show = await tmdb.get<{ seasons: TmdbSeason[] }>(`/tv/${t.value}`);
   // Season monitoring carried over from an import applies when the units are first created.
-  const { rows: [w] } = await db.query<{ m: Record<string, boolean> | null }>(`select metadata->'importedMonitoring' as m from work where id = $1`, [workId]);
+  const { rows: [w] } = await db.query<{ m: Record<string, boolean> | null; preset: MonitorPreset | null }>(
+    `select metadata->'importedMonitoring' as m, metadata->>'importedMonitorPreset' as preset from work where id = $1`, [workId],
+  );
   const monitoredSeason = (n: number) => w?.m?.[n] ?? n > 0;
   const seen = new Set<string>();
   for (const s of show.seasons) {
@@ -417,6 +556,14 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
   }
   await db.query(`update unit set status = 'orphaned' where work_id = $1 and status = 'active' and not (id = any ($2::uuid[]))`, [workId, [...seen]]);
   await computeAbsolute(db, workId);
+  if (w?.preset) {
+    if (w.preset === 'missing') {
+      const { mapFileUnits } = await import('./scanner.ts');
+      await mapFileUnits(db, workId);
+    }
+    await applyMonitorPreset(db, workId, w.preset);
+    await db.query(`update work set metadata = metadata - 'importedMonitorPreset' where id = $1`, [workId]);
+  }
 }
 
 /** Absolute numbers (anime) from aired order: specials excluded, counting across seasons. TVDB's own numbers replace these when available. */

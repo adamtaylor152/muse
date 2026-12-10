@@ -7,6 +7,7 @@ import { canDo, useMe } from './auth.tsx';
 import { fromTmdb, hue, tmdbImg, type Item, type TmdbResult } from './data.ts';
 import { statusOf, toast, useLibrary } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { MusicListCard, type MusicListSummary } from './music.tsx';
 import { SmartCollectionsPanel } from './smart-collections.tsx';
 import { Icon, PosterCard, Shelf } from './ui.tsx';
 
@@ -112,25 +113,45 @@ export function ListsPage() {
   const featured = useFeaturedLists();
   const me = useMe();
   const mine = useApi<{ lists: ListSummary[] }>(me ? '/me/trakt/lists' : null).data?.lists ?? [];
+  const musicFeatured = useApi<{ lists: MusicListSummary[] }>('/music/lists').data?.lists;
+  const musicMine = useApi<{ lists: MusicListSummary[] }>(me ? '/me/listenbrainz/lists' : null).data?.lists ?? [];
   const navigate = useNavigate();
-  const [tab, setTab] = useState<'lists' | 'smart'>('lists');
+  const [tab, setTab] = useState<'lists' | 'music' | 'smart'>('lists');
   const [q, setQ] = useState('');
   const [found, setFound] = useState<ListSummary[]>();
+  const [foundMusic, setFoundMusic] = useState<MusicListSummary[]>();
   const [error, setError] = useState<string>();
   const link = /^https?:\/\//i.test(q.trim());
 
-  // Typing searches (after a pause); a pasted link opens that list.
+  // Typing searches (after a pause); a pasted link opens that list (Trakt, TMDB, MusicBrainz, or ListenBrainz).
   useEffect(() => {
     setError(undefined);
-    if (link || q.trim().length < 2) return setFound(undefined);
-    const t = setTimeout(() => void api<{ lists: ListSummary[] }>(`/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => setFound(r.lists), () => setFound([])), 350);
+    if (link || q.trim().length < 2) { setFound(undefined); setFoundMusic(undefined); return; }
+    const t = setTimeout(() => {
+      if (tab === 'music') {
+        void api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => setFoundMusic(r.lists), () => setFoundMusic([]));
+      } else {
+        void Promise.all([
+          api<{ lists: ListSummary[] }>(`/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.lists, () => [] as ListSummary[]),
+          api<{ lists: MusicListSummary[] }>(`/music/lists/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.lists, () => [] as MusicListSummary[]),
+        ]).then(([v, m]) => { setFound(v); setFoundMusic(m); });
+      }
+    }, 350);
     return () => clearTimeout(t);
-  }, [q, link]);
+  }, [q, link, tab]);
   const open = async (e: FormEvent) => {
     e.preventDefault();
     if (!link) return;
+    const raw = q.trim();
+    if (/musicbrainz\.org|listenbrainz\.org/i.test(raw)) {
+      try {
+        const { id } = await api<{ id: string }>(`/music/lists/resolve?url=${encodeURIComponent(raw)}`);
+        void navigate({ to: '/lists/music/$id', params: { id } });
+      } catch (err) { setError((err as Error).message); }
+      return;
+    }
     try {
-      const { id } = await api<{ id: string }>(`/lists/resolve?url=${encodeURIComponent(q.trim())}`);
+      const { id } = await api<{ id: string }>(`/lists/resolve?url=${encodeURIComponent(raw)}`);
       void navigate({ to: '/lists/$id', params: { id } });
     } catch (err) {
       setError((err as Error).message);
@@ -141,41 +162,92 @@ export function ListsPage() {
   const spotlight = charts.slice(0, 4);
   const moreCharts = charts.slice(4);
   const others = featured?.filter((l) => l.source !== 'muse') ?? [];
+  const musicCharts = musicFeatured?.filter((l) => l.source === 'listenbrainz') ?? [];
+  const musicSeries = musicFeatured?.filter((l) => l.source === 'musicbrainz') ?? [];
   return (
     <div className="page">
       <div className="page-head lists-head">
         <div>
           <div className="page-title-block">
-            <span className="page-kicker">Discover · Curated</span>
-            <h1 className="page-title">{tab === 'smart' ? 'Smart collections' : 'Lists'}</h1>
+            <span className={`page-kicker${tab === 'music' ? ' kicker-music' : ''}`}>{tab === 'music' ? 'Music · Charts & Series' : 'Discover · Curated'}</span>
+            <h1 className="page-title">{tab === 'smart' ? 'Smart collections' : tab === 'music' ? 'Music lists' : 'Lists'}</h1>
           </div>
           <p className="lede">
             {tab === 'smart'
               ? 'Rule-based collections with optional seasonal windows that sync automatically to Plex Collections and Jellyfin/Emby BoxSets.'
-              : 'Charts Muse 360 updates every few hours, plus curated Trakt and TMDB lists.'}
+              : tab === 'music'
+                ? 'ListenBrainz charts, fresh album drops, MusicBrainz Series, and your personal ListenBrainz playlists.'
+                : 'Charts Muse 360 updates every few hours, curated Trakt, TMDB & MusicBrainz lists, and ListenBrainz charts.'}
           </p>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', alignItems: 'flex-end' }}>
           <div className="chips" role="tablist" aria-label="Collections view">
-            <button role="tab" aria-selected={tab === 'lists'} aria-pressed={tab === 'lists'} onClick={() => setTab('lists')}>Charts &amp; lists</button>
+            <button role="tab" aria-selected={tab === 'lists'} aria-pressed={tab === 'lists'} onClick={() => setTab('lists')}>Movies &amp; TV</button>
+            <button role="tab" aria-selected={tab === 'music'} aria-pressed={tab === 'music'} onClick={() => setTab('music')}>Music</button>
             <button role="tab" aria-selected={tab === 'smart'} aria-pressed={tab === 'smart'} onClick={() => setTab('smart')}>Smart collections</button>
           </div>
-          {tab === 'lists' && (
-            <form className="lists-search" onSubmit={open}>
+          {tab !== 'smart' && (
+            <form className="lists-search" onSubmit={(e) => void open(e)}>
               <div className="lists-search-wrap">
                 <Icon.search />
-                <input type="search" aria-label="Search lists or paste a link" placeholder="Search lists, or paste a Trakt or TMDB link" value={q} onChange={(e) => setQ(e.target.value)} />
+                <input
+                  type="search"
+                  aria-label="Search lists or paste a link"
+                  placeholder={tab === 'music' ? 'Search MusicBrainz series, or paste a link' : 'Search lists, or paste a Trakt, TMDB, or MusicBrainz link'}
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                />
               </div>
               {link && <button className="pill pill-white">Open list</button>}
             </form>
           )}
         </div>
       </div>
-      {tab === 'smart' ? <SmartCollectionsPanel /> : (
+      {tab === 'smart' ? <SmartCollectionsPanel /> : tab === 'music' ? (
+        <>
+          {error && <p className="empty" role="alert">{error}</p>}
+          {foundMusic ? (
+            foundMusic.length ? <div className="grid list-grid">{foundMusic.map((l) => <MusicListCard key={l.id} list={l} />)}</div> : (
+              <div className="empty-card"><LogoMark size={28} /><p className="empty">No music lists match “{q.trim()}”.</p></div>
+            )
+          ) : !musicFeatured ? <p className="empty">Loading…</p> : (
+            <>
+              {musicMine.length > 0 && (
+                <section className="list-section" aria-label="Your ListenBrainz">
+                  <div className="list-section-head"><h2>Your ListenBrainz</h2><span className="muted">{musicMine.length} lists</span></div>
+                  <div className="grid list-grid">{musicMine.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
+                </section>
+              )}
+              {musicCharts.length > 0 && (
+                <section className="list-section" aria-label="ListenBrainz charts">
+                  <div className="list-section-head"><h2>Charts &amp; fresh releases</h2><span className="muted">{musicCharts.length} lists</span></div>
+                  <div className="grid list-grid list-grid-featured">{musicCharts.map((l) => <MusicListCard key={l.id} list={l} featured />)}</div>
+                </section>
+              )}
+              {musicSeries.length > 0 && (
+                <section className="list-section" aria-label="MusicBrainz series">
+                  <div className="list-section-head"><h2>Essential collections &amp; awards</h2><span className="muted">{musicSeries.length} lists</span></div>
+                  <div className="grid list-grid">{musicSeries.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
+                </section>
+              )}
+            </>
+          )}
+        </>
+      ) : (
         <>
       {error && <p className="empty" role="alert">{error}</p>}
       {found ? (
-        found.length ? <div className="grid list-grid">{found.map((l) => <ListCard key={l.id} list={l} />)}</div> : (
+        (found.length || foundMusic?.length) ? (
+          <>
+            {found.length > 0 && <div className="grid list-grid">{found.map((l) => <ListCard key={l.id} list={l} />)}</div>}
+            {foundMusic && foundMusic.length > 0 && (
+              <section className="list-section" aria-label="Matching music lists">
+                <div className="list-section-head"><h2>Music lists</h2><span className="muted">{foundMusic.length} lists</span></div>
+                <div className="grid list-grid">{foundMusic.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
+              </section>
+            )}
+          </>
+        ) : (
           <div className="empty-card">
             <LogoMark size={28} />
             <p className="empty">No lists match “{q.trim()}”.</p>
@@ -183,10 +255,18 @@ export function ListsPage() {
         )
       ) : !featured ? <p className="empty">Loading…</p>
         : !featured.length ? (
-          <div className="empty-card">
-            <LogoMark size={28} />
-            <p className="empty">No lists yet. Lists come from the Muse 360 aggregator; they show up once this install can reach it.</p>
-          </div>
+          <>
+            <div className="empty-card">
+              <LogoMark size={28} />
+              <p className="empty">No movie or TV lists yet. They come from the Muse 360 aggregator; music charts are always available under the Music tab.</p>
+            </div>
+            {musicCharts.length > 0 && (
+              <section className="list-section" aria-label="Music charts">
+                <div className="list-section-head"><h2>Music charts</h2><span className="muted">{musicCharts.length} lists</span></div>
+                <div className="grid list-grid">{musicCharts.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
+              </section>
+            )}
+          </>
         )
         : (
           <>
@@ -194,6 +274,12 @@ export function ListsPage() {
             <ListSection title="Muse 360 charts" lists={spotlight} featured />
             <ListSection title="More charts" lists={moreCharts} />
             <ListSection title="Popular on Trakt" lists={others} />
+            {musicCharts.length > 0 && (
+              <section className="list-section" aria-label="Music charts">
+                <div className="list-section-head"><h2>Music charts &amp; releases</h2><button className="link-btn" onClick={() => setTab('music')}>All music lists</button></div>
+                <div className="grid list-grid">{musicCharts.slice(0, 4).map((l) => <MusicListCard key={l.id} list={l} />)}</div>
+              </section>
+            )}
           </>
         )}
         </>

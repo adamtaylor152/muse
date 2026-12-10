@@ -1,6 +1,6 @@
 import type { FetchFn } from './http.ts';
 
-export type Protocol = 'torrent' | 'usenet';
+export type Protocol = 'torrent' | 'usenet' | 'soulseek';
 
 export interface IndexerRelease {
   guid: string;

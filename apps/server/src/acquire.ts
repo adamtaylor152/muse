@@ -34,19 +34,21 @@ const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and
 export type Version = string | null;
 const sameVersion = (col: string, n: number) => `coalesce(${col}->>'version', '') = coalesce($${n}::text, '')`;
 
+const isMusicKind = (kind: string) => kind === 'album' || kind === 'track';
+
 export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, version: Version = null): Promise<QualityTarget> {
   const { rows: [t] } = await db.query<{ kind: string; config: QualityTarget | null }>(
     `select w.kind,
             coalesce(
               (select config from quality_target where id = coalesce($2::uuid, w.target_id)),
-              case when w.kind = 'album' then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1) end,
+              case when w.kind in ('album', 'track') then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1) end,
               (select config from quality_target where is_default)
             ) as config
      from work w where w.id = $1`,
     [workId, version],
   );
   if (t?.config) return t.config;
-  return t?.kind === 'album' ? preset('losslessMusic') : preset('balanced1080p');
+  return t && isMusicKind(t.kind) ? preset('losslessMusic') : preset('balanced1080p');
 }
 
 export type WorkInfo = {
@@ -89,7 +91,7 @@ const sxe = (season: number, episode: number) => `S${String(season).padStart(2, 
 export async function wants(db: pg.Pool, w: WorkInfo, version: Version = null, target?: QualityTarget): Promise<Want[]> {
   target ??= await targetFor(db, w.id, version);
   const ctx = { originalLanguage: w.original_language ?? undefined };
-  if (w.kind === 'album') {
+  if (isMusicKind(w.kind)) {
     const cur = await currentFile(db, w.id, [], version);
     const lbl = w.artist ? `${w.artist} – ${w.title}` : w.title;
     if (!cur) return [{ unitIds: [], label: lbl }];
@@ -157,6 +159,8 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
       const q = text ? { type: 'search' as const, q: text }
         : w.kind === 'album'
         ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, album: w.title }
+        : w.kind === 'track'
+        ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined }
         : w.kind === 'movie'
         ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined }
         : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, imdbId: alias('imdb'), season: want.season, episode: want.episodes?.[0] };
@@ -178,8 +182,8 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
 
 /** Only releases that are really this title (and this season/episode). */
 function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string): boolean {
-  // Music releases are "Artist - Album (Year) [Format]": both names must appear.
-  if (w.kind === 'album') return norm(raw).includes(norm(w.title)) && (!w.artist || norm(raw).includes(norm(w.artist)));
+  // Music releases are "Artist - Album/Song (Year) [Format]": both names must appear.
+  if (isMusicKind(w.kind)) return norm(raw).includes(norm(w.title)) && (!w.artist || norm(raw).includes(norm(w.artist)));
   if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
   if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
   if (want.season !== undefined) {
@@ -274,7 +278,7 @@ export async function searchWork(db: pg.Pool, workId: string, f?: Fetch) {
   const w = await workInfo(db, workId);
   if (!w || !(await searchable(db, w))) return;
   await db.query(`update work set last_search_at = now() where id = $1`, [workId]);
-  for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, workId)]) await searchVersion(db, w, version, f);
+  for (const version of isMusicKind(w.kind) ? [null] : [null, ...await versionsOf(db, workId)]) await searchVersion(db, w, version, f);
 }
 
 /** Extra versions kept for a work, as quality target ids. */
@@ -425,7 +429,7 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
   if (!w || !(await searchable(db, w))) return false;
   if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [workId, r.title])).rowCount) return false;
   const parsed = parse(r.title);
-  for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, workId)]) {
+  for (const version of isMusicKind(w.kind) ? [null] : [null, ...await versionsOf(db, workId)]) {
     const target = await targetFor(db, workId, version);
     const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, r.title));
     if (!want || await activeGrab(db, workId, want.unitIds, version)) continue;
@@ -480,7 +484,8 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
   const usable = rows.filter((r) => clientFor(r, f).protocol === d.release.protocol).sort((a, b) => clientOptions(a).priority - clientOptions(b).priority);
   const row = usable.find((r) => r.id === preferred) ?? usable[0];
   if (!row) {
-    await raise(db, { kind: 'no-client', title: `No ${d.release.protocol === 'torrent' ? 'torrent' : 'Usenet'} download client`, detail: `MUSE found ${d.release.title} but has nowhere to send it. Add a download client in Settings.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-client:${d.release.protocol}` });
+    const protoLabel = d.release.protocol === 'torrent' ? 'torrent' : d.release.protocol === 'soulseek' ? 'Soulseek (slskd)' : 'Usenet';
+    await raise(db, { kind: 'no-client', title: `No ${protoLabel} download client`, detail: `MUSE found ${d.release.title} but has nowhere to send it. Add a download client in Settings.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-client:${d.release.protocol}` });
     return undefined;
   }
   const { id } = await clientFor(row, f).add({ url: d.release.downloadUrl, category: row.category, ...(clientOptions(row).addPaused ? { paused: true } : {}) });
@@ -781,16 +786,19 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
   };
 
   let folder = w.path;
-  if (!folder && w.kind === 'album') {
-    const { rows: [m] } = await db.query<{ id: string; path: string; artist: string | null }>(
-      `select r.id, r.path, (select metadata->>'artistName' from work where id = $1) as artist from root_folder r where r.kind = 'music' order by created_at limit 1`, [w.id]);
+  if (!folder && isMusicKind(w.kind)) {
+    const { rows: [m] } = await db.query<{ id: string; path: string; artist: string | null; album: string | null }>(
+      `select r.id, r.path, (select metadata->>'artistName' from work where id = $1) as artist, (select metadata->>'albumTitle' from work where id = $1) as album from root_folder r where r.kind = 'music' order by created_at limit 1`, [w.id]);
     if (!m) return undefined;
     const artist = m.artist ?? 'Unknown artist';
     const audioFormat = facts.mediaInfo?.musicFormat ? label(facts.mediaInfo.musicFormat) : undefined;
+    const sub = w.kind === 'track'
+      ? (m.album ? name(naming.albumFolder ?? '{album} ({year})', { album: m.album, title: m.album, year: w.year ?? undefined, artist, audioFormat }) : 'Singles')
+      : name(naming.albumFolder ?? '{album} ({year})', { album: w.title, title: w.title, year: w.year ?? undefined, artist, audioFormat });
     folder = join(
       m.path,
       name(naming.artistFolder ?? '{artist}', { artist, title: artist }),
-      name(naming.albumFolder ?? '{album} ({year})', { album: w.title, title: w.title, year: w.year ?? undefined, artist, audioFormat }),
+      sub,
     );
     await db.query(`update work set path = $2, root_folder_id = $3 where id = $1`, [w.id, folder, m.id]);
   }
@@ -803,6 +811,10 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
   }
   if (w.kind === 'album') {
     const stem = basename(String(facts.file ?? 'track'));
+    return join(folder, stem + ext);
+  }
+  if (w.kind === 'track') {
+    const stem = name('{title}', { title: w.title }) || basename(String(facts.file ?? 'track'));
     return join(folder, stem + ext);
   }
   if (w.kind === 'movie') return join(folder, name(naming.movieFile, commonVars) + ext);
@@ -918,9 +930,9 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
   const hardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
   const extras = sideFiles(media);
   const planned = await plannedPath(db, w, facts, extname(file));
-  // Rename off: same folder layout, original file name (albums are always named by track).
-  const to = planned && !media.renameOnImport && w.kind !== 'album' ? join(dirname(planned), basename(file)) : planned;
-  if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : w.kind === 'album' ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
+  // Rename off: same folder layout, original file name (albums and tracks are named by track).
+  const to = planned && !media.renameOnImport && !isMusicKind(w.kind) ? join(dirname(planned), basename(file)) : planned;
+  if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
   const subs = extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : [];
   await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
   for (const sub of subs) {
@@ -934,7 +946,7 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
      on conflict (path) do update set size = excluded.size, mtime = excluded.mtime, release_title = excluded.release_title, facts = excluded.facts returning id`,
     [w.id, to, s.size, s.mtime, releaseTitle, enrichedFacts],
   );
-  if (w.kind !== 'album') {
+  if (!isMusicKind(w.kind)) {
     await mapFileUnits(db, w.id);
     await replaceOlder(db, w, nf!.id, to);
   }
@@ -949,13 +961,14 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   const w = await workInfo(db, g.work_id);
   if (!w || !path) return;
   if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
-  const files = await mediaFiles(path, w.kind === 'album' ? AUDIO : VIDEO);
+  const files = await mediaFiles(path, isMusicKind(w.kind) ? AUDIO : VIDEO);
   if (!files.length) {
-    await db.query(`update grab set status = 'failed', error = 'No video files in the download' where id = $1`, [grabId]);
-    await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: `No video files found in ${path}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+    const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
+    await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, `No ${kindWord} files in the download`]);
+    await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: `No ${kindWord} files found in ${path}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
     return;
   }
-  const priorAlbumFiles = w.kind === 'album'
+  const priorAlbumFiles = isMusicKind(w.kind)
     ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
     : [];
   const releaseFacts = parse(g.release.title);
@@ -963,12 +976,12 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   for (const file of files) {
     // Facts come from the release name (richest), with the file name filling episode numbers for season packs.
     const own = parse(basename(file, extname(file)));
-    const facts = { ...releaseFacts, ...(own.episodes ? { season: own.season, episodes: own.episodes } : {}), ...(w.kind === 'album' ? { file: basename(file, extname(file)) } : {}), ...(g.release.version ? { version: g.release.version } : {}) };
+    const facts = { ...releaseFacts, ...(own.episodes ? { season: own.season, episodes: own.episodes } : {}), ...(isMusicKind(w.kind) ? { file: basename(file, extname(file)) } : {}), ...(g.release.version ? { version: g.release.version } : {}) };
     try {
       imported.push(await importFile(db, w, file, g.release.title, facts));
     } catch (err) {
       if ((err as { code?: string }).code === 'no-root') {
-        await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : w.kind === 'album' ? 'music' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : w.kind === 'album' ? 'music' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
+        await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
         return;
       }
       await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, (err as Error).message]);
@@ -976,8 +989,8 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       return;
     }
   }
-  if (w.kind === 'album') {
-    // Recycle replaced lower-quality tracks when an album upgrade imports a new set of files.
+  if (isMusicKind(w.kind)) {
+    // Recycle replaced lower-quality tracks when an album/song upgrade imports a new set of files.
     const importedSet = new Set(imported);
     const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
     for (const old of priorAlbumFiles) {
@@ -986,7 +999,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       await db.query(`delete from file where id = $1`, [old.id]);
       await logActivity(db, { kind: 'upgraded', workId: w.id, message: `Replaced ${basename(old.path)} with a better file`, undo: { action: 'restore-file', from: bin, to: old.path } });
     }
-    await mapMusicFiles(db, w.id);
+    if (w.kind === 'album') await mapMusicFiles(db, w.id);
+    const { postProcessMusicImport } = await import('./music-power.ts');
+    await postProcessMusicImport(db, w.id, imported).catch(() => undefined);
   }
   await db.query(`update grab set status = 'imported', updated_at = now() where id = $1`, [grabId]);
   await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}`, data: { files: imported } });
@@ -1164,13 +1179,13 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album')`,
+     where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album', 'track')`,
   );
 
   const parsedNorm = norm(parsed.title);
   const rawNorm = norm(input.title);
   const candidates = works.filter((w) => {
-    if (w.kind === 'album') {
+    if (isMusicKind(w.kind)) {
       const alb = norm(w.title);
       const art = norm(w.artist ?? '');
       return Boolean(alb && rawNorm.includes(alb) && (!art || rawNorm.includes(art)));
@@ -1190,7 +1205,7 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
       bestRejection = { matched: true, workId: w.id, workTitle: w.title, decision: 'rejected', verdict: 'Rejected: this release is blocklisted.', rejections: ['Blocklisted'] };
       continue;
     }
-    for (const version of w.kind === 'album' ? [null] : [null, ...await versionsOf(db, w.id)]) {
+    for (const version of isMusicKind(w.kind) ? [null] : [null, ...await versionsOf(db, w.id)]) {
       const target = await targetFor(db, w.id, version);
       const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, release.title));
       if (!want) {

@@ -11,6 +11,8 @@ export type SmartCollectionRules = {
   tags?: string[];
   resolution?: string;
   hdr?: string;
+  lossless?: boolean;
+  audioFormat?: string;
   minRating?: number;
   yearMin?: number;
   yearMax?: number;
@@ -23,7 +25,7 @@ export type SmartCollection = {
   id: string;
   name: string;
   description: string | null;
-  mediaType: 'movie' | 'series';
+  mediaType: 'movie' | 'series' | 'album';
   rules: SmartCollectionRules;
   seasonStart: string | null;
   seasonEnd: string | null;
@@ -74,7 +76,8 @@ export async function evaluateSmartCollection(
   if (r.genres?.length) {
     const lower = r.genres.map((g) => g.trim().toLowerCase()).filter(Boolean);
     if (lower.length) {
-      ruleConds.push(`exists (select 1 from jsonb_array_elements(coalesce(s.payload->'genres', '[]'::jsonb)) g where lower(g->>'name') = any (${p(lower)}::text[]))`);
+      const gp = p(lower);
+      ruleConds.push(`(exists (select 1 from jsonb_array_elements(coalesce(s.payload->'genres', '[]'::jsonb)) g where lower(g->>'name') = any (${gp}::text[])) or exists (select 1 from unnest(w.genres) g where lower(g) = any (${gp}::text[])))`);
     }
   }
   if (r.tags?.length) {
@@ -85,6 +88,13 @@ export async function evaluateSmartCollection(
   }
   if (r.resolution) {
     ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and lower(coalesce(f.facts->>'resolution', '')) = lower(${p(r.resolution)}))`);
+  }
+  if (r.lossless) {
+    ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) in ('flac', 'flac-24bit', 'alac', 'wav') or lower(f.path) ~ '\\.(flac|alac|wav|aiff)$'))`);
+  }
+  if (r.audioFormat) {
+    const fp = p(r.audioFormat.toLowerCase());
+    ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and (lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) = ${fp} or lower(f.path) like '%.' || replace(${fp}, '-24bit', '')))`);
   }
   if (r.hdr) {
     if (r.hdr.toLowerCase() === 'any') {
@@ -191,13 +201,14 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
     const workIds = items.map((i) => i.id);
     const saved = (await getSetting<Record<string, Record<string, string>>>(db, `smart_collection.keys:${col.id}`)) ?? {};
     const nextSaved: Record<string, Record<string, string>> = { ...saved };
-    const mediaType = col.mediaType === 'series' ? 'show' : 'movie';
+    const mediaType = col.mediaType === 'series' ? 'show' : col.mediaType === 'album' ? 'album' : 'movie';
+    const sectionType = mediaType === 'album' ? 'artist' : mediaType;
 
     for (const row of servers) {
       try {
         const srvMap: Record<string, string> = { ...(saved[row.id] ?? {}) };
         const { rows: mediaRows } = workIds.length
-          ? await db.query<{ key: string; section_key: string; type: 'movie' | 'show' }>(
+          ? await db.query<{ key: string; section_key: string; type: 'movie' | 'show' | 'album' }>(
             `select key, section_key, type from media_item where server_id = $1 and work_id = any ($2::uuid[]) and type = $3`,
             [row.id, workIds, mediaType],
           )
@@ -244,7 +255,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
 
         await withPlex(db, row, fetchImpl, async (plex) => {
           const machineId = row.settings.machineId ?? (await plex.identity()).machineIdentifier;
-          const sections = (await plex.sections()).filter((s) => s.type === mediaType);
+          const sections = (await plex.sections()).filter((s) => s.type === sectionType);
           for (const section of sections) {
             const wantKeys = [...new Set(bySection.get(section.key) ?? [])];
             let colKey = srvMap[section.key];
@@ -259,6 +270,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
             }
             const existing = colKey ? await plex.collectionItems(colKey).catch(() => null) : null;
             if (!colKey || existing === null) {
+              if (mediaType === 'album') continue; // Plex collection API takes movie/show section types
               colKey = await plex.createCollection({ machineId, sectionKey: section.key, type: mediaType, title: col.name, keys: wantKeys });
               srvMap[section.key] = colKey;
               if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});
@@ -297,6 +309,8 @@ const rulesSchema = {
     tags: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 40 } },
     resolution: { type: 'string', maxLength: 20 },
     hdr: { type: 'string', maxLength: 20 },
+    lossless: { type: 'boolean' },
+    audioFormat: { type: 'string', maxLength: 24 },
     minRating: { type: 'number', minimum: 0, maximum: 10 },
     yearMin: { type: 'integer', minimum: 1880, maximum: 2100 },
     yearMax: { type: 'integer', minimum: 1880, maximum: 2100 },
@@ -312,7 +326,7 @@ const colBodySchema = {
   properties: {
     name: { type: 'string', minLength: 1, maxLength: 120 },
     description: { type: ['string', 'null'], maxLength: 400 },
-    mediaType: { enum: ['movie', 'series'] },
+    mediaType: { enum: ['movie', 'series', 'album'] },
     rules: rulesSchema,
     seasonStart: { type: ['string', 'null'], pattern: '^\\d{2}-\\d{2}$' },
     seasonEnd: { type: ['string', 'null'], pattern: '^\\d{2}-\\d{2}$' },
@@ -414,13 +428,13 @@ export function collectionRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
     return { collection: c, items: await evaluateSmartCollection(db, c) };
   });
 
-  app.post<{ Body: { mediaType?: 'movie' | 'series'; rules?: SmartCollectionRules; sortBy?: SmartCollection['sortBy']; limitCount?: number } }>('/api/smart-collections/preview', {
+  app.post<{ Body: { mediaType?: 'movie' | 'series' | 'album'; rules?: SmartCollectionRules; sortBy?: SmartCollection['sortBy']; limitCount?: number } }>('/api/smart-collections/preview', {
     schema: {
       body: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          mediaType: { enum: ['movie', 'series'] },
+          mediaType: { enum: ['movie', 'series', 'album'] },
           rules: rulesSchema,
           sortBy: { enum: ['added', 'rating', 'year', 'title'] },
           limitCount: { type: 'integer', minimum: 1, maximum: 500 },

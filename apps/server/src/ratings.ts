@@ -42,7 +42,7 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
     const { rows: items } = await db.query<{ serverId: string; key: string }>(
       `select mi.server_id as "serverId", mi.key from media_item mi join media_server s on s.id = mi.server_id and s.kind = 'plex'
-       where mi.work_id = $1 and mi.type in ('movie', 'show')`, [req.params.id]);
+       where mi.work_id = $1 and mi.type in ('movie', 'show', 'artist', 'album')`, [req.params.id]);
     if (!items.length) return { rating, onPlex: false };
     const token = await userPlexToken(db, me.id);
     if (!token) return { rating, onPlex: false, note: 'Sign in with Plex once so MUSE can rate it on your Plex account too.' };
@@ -80,7 +80,7 @@ export async function applyPlexRatings(db: pg.Pool, userId: string, seen: { serv
     `with copies as (
        select mi.work_id, x.rating
        from unnest($2::uuid[], $3::text[], $4::float8[]) as x(server_id, key, rating)
-         join media_item mi on mi.server_id = x.server_id and mi.key = x.key and mi.type in ('movie', 'show') and mi.work_id is not null
+         join media_item mi on mi.server_id = x.server_id and mi.key = x.key and mi.type in ('movie', 'show', 'artist', 'album') and mi.work_id is not null
      ), opted as (select 1 from app_user where id = $1 and plex_ratings_in
      ), plex as (select work_id, max(rating)::smallint as rating from copies where rating >= 1 and rating = round(rating) group by 1
      ), held as (select work_id from copies where rating is not null and rating <> round(rating)
