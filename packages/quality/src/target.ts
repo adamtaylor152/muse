@@ -20,11 +20,11 @@ export const DEFAULT_ORDER: CriterionKey[] = [
   'releaseGroup', 'streamingService', 'edition', 'customRules', 'indexer', 'size',
 ];
 
-export type DelayProtocol = 'usenet' | 'torrent';
-export type ReleaseProtocol = DelayProtocol | 'soulseek';
+export type DelayProtocol = 'usenet' | 'torrent' | 'soulseek';
+export type ReleaseProtocol = DelayProtocol;
 
-/** Protocols whose releases carry publication timestamps and natively support quality delays. */
-export const DELAY_SUPPORTED_PROTOCOLS: readonly DelayProtocol[] = ['usenet', 'torrent'];
+/** Protocols that support quality delays (usenet/torrent via publishedAt; Soulseek via persisted first-seen timestamp). */
+export const DELAY_SUPPORTED_PROTOCOLS: readonly DelayProtocol[] = ['usenet', 'torrent', 'soulseek'];
 
 /** "Keep upgrading until 1080p WEB-DL from a trusted group." Every field given must be reached. */
 export type UpgradeUntil = {
@@ -61,9 +61,8 @@ export type QualityTarget = {
   upgrade?: { until?: UpgradeUntil; stopAfterDays?: number };
   /**
    * Wait this long after a release appears for something better (only this protocol, if set).
-   * Release delays require a publication or persisted first-seen timestamp (`ageMinutes`);
-   * Soulseek peer results carry no publication date and do not support delays unless a caller
-   * supplies a persisted first-seen age.
+   * Release delays use `ageMinutes` from publication time or a persisted first-seen timestamp for
+   * timestamp-less protocols like Soulseek.
    */
   delay?: { minutes: number; protocol?: DelayProtocol };
   /** Ranking priority, most important first. Criteria left out still enforce Must/Never. */
@@ -92,6 +91,8 @@ export type CurrentFile = {
   sizeBytes?: number;
   /** Days since the first file for this item was imported (for upgrade.stopAfterDays). */
   firstImportedDaysAgo?: number;
+  /** Authoritative probed music format (e.g. 'flac-24bit', 'mp3-128'), replacing filename-parsed music formats. */
+  musicFormat?: MusicFormat;
 };
 
 export type Context = {

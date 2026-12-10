@@ -278,7 +278,17 @@ export function Queue() {
   const admin = canDo(useMe(), 'admin');
   const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
   const { data: pending, reload: reloadPending } = useApi<PendingReleaseRow[]>('/queue/pending', ['queue', 'activity']);
-  const { data: throttle, reload: reloadThrottle } = useApi<{ enabled: boolean; remoteOnly: boolean; limitKbps: number; limited: boolean; activeStreams: number }>('/downloads/throttle', ['queue', 'activity']);
+  const { data: throttle, reload: reloadThrottle } = useApi<{
+    enabled: boolean;
+    remoteOnly: boolean;
+    limitKbps: number;
+    limited: boolean;
+    desiredLimited?: boolean;
+    activeStreams: number;
+    clientsUpdated?: number;
+    pendingClients?: string[] | number;
+  }>('/downloads/throttle', ['queue', 'activity']);
+  const pendingCount = (p?: string[] | number) => (Array.isArray(p) ? p.length : (p ?? 0));
   const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
   const [clientFilter, setClientFilter] = useState('');
   const [busy, setBusy] = useState(false);
@@ -359,22 +369,45 @@ export function Queue() {
         </div>
         {admin && (
           <div className="toolbar">
-            {throttle && (
-              <button
-                className={throttle.limited ? 'pill pill-white pill-sm' : 'pill pill-glass pill-sm'}
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const r = await api<{ limited: boolean; limitKbps: number }>('/downloads/throttle', { method: 'POST', json: { limited: !throttle.limited } });
-                    toast(r.limited ? (r.limitKbps > 0 ? `Slowed downloads to ${r.limitKbps} KB/s.` : 'Slowed downloads.') : 'Restored full download speed.');
-                    reloadThrottle();
-                  } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-                }}
-              >
-                {throttle.limited ? `Throttled${throttle.limitKbps ? ` (${throttle.limitKbps} KB/s)` : ''} · Resume full speed` : 'Slow down downloads'}
-              </button>
-            )}
+            {throttle && (() => {
+              const throttlePending = pendingCount(throttle.pendingClients);
+              const effectiveLimited = throttle.desiredLimited ?? throttle.limited;
+              return (
+                <button
+                  className={effectiveLimited ? 'pill pill-white pill-sm' : 'pill pill-glass pill-sm'}
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const r = await api<{
+                        limited: boolean;
+                        desiredLimited?: boolean;
+                        clientsUpdated?: number;
+                        pendingClients?: string[] | number;
+                        limitKbps: number;
+                      }>('/downloads/throttle', { method: 'POST', json: { limited: !effectiveLimited } });
+                      const pending = pendingCount(r.pendingClients);
+                      const updated = r.clientsUpdated ?? 0;
+                      const wantLimited = r.desiredLimited ?? r.limited;
+                      if (pending > 0 && updated === 0) {
+                        toast(`Could not update ${pending} download ${pending === 1 ? 'client' : 'clients'} — will retry automatically.`);
+                      } else if (pending > 0 && updated > 0) {
+                        toast(`${wantLimited ? 'Slowed' : 'Restored speed on'} ${updated} ${updated === 1 ? 'client' : 'clients'}; ${pending} remaining ${pending === 1 ? 'client' : 'clients'} will retry automatically.`);
+                      } else {
+                        toast(r.limited ? (r.limitKbps > 0 ? `Slowed downloads to ${r.limitKbps} KB/s.` : 'Slowed downloads.') : 'Restored full download speed.');
+                      }
+                      reloadThrottle();
+                    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+                  }}
+                >
+                  {throttlePending > 0
+                    ? `${effectiveLimited ? 'Throttling' : 'Restoring speed'} (${throttlePending} pending retry) · ${effectiveLimited ? 'Resume full speed' : 'Slow down downloads'}`
+                    : throttle.limited
+                      ? `Throttled${throttle.limitKbps ? ` (${throttle.limitKbps} KB/s)` : ''} · Resume full speed`
+                      : 'Slow down downloads'}
+                </button>
+              );
+            })()}
             {failedCount > 0 && (
               <>
                 <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void retryAllFailed()}>Retry all failed ({failedCount})</button>

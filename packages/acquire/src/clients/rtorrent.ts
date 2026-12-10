@@ -3,7 +3,7 @@ import { resolveTorrent } from '../torrent.ts';
 import { clamp01, runTest, type AddRequest, type ClientSettings, type DownloadClient, type QueueItem, type QueueState, type TestResult } from '../types.ts';
 import { decodeResponse, encodeCall, type XmlRpcValue } from '../xmlrpc.ts';
 
-const FIELDS = ['d.hash=', 'd.name=', 'd.size_bytes=', 'd.completed_bytes=', 'd.down.rate=', 'd.is_open=', 'd.is_active=', 'd.complete=', 'd.directory=', 'd.custom1=', 'd.ratio=', 'd.message=', 'd.peers_accounted=', 'd.hashing='];
+const FIELDS = ['d.hash=', 'd.name=', 'd.size_bytes=', 'd.completed_bytes=', 'd.down.rate=', 'd.is_open=', 'd.is_active=', 'd.complete=', 'd.directory=', 'd.custom1=', 'd.ratio=', 'd.message=', 'd.peers_accounted=', 'd.hashing=', 'd.timestamp.finished='];
 
 function safeDecode(s: string): string {
   try {
@@ -55,7 +55,8 @@ export class RTorrentClient implements DownloadClient {
 
   async list(category?: string): Promise<QueueItem[]> {
     const rows = (await this.call('d.multicall2', '', 'main', ...FIELDS)) as XmlRpcValue[][];
-    const items = rows.map(([hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing]) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const items = rows.map(([hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing, finishedAt]) => {
       const sizeBytes = Number(size);
       const downloaded = Number(done);
       const downRate = Number(rate);
@@ -77,6 +78,10 @@ export class RTorrentClient implements DownloadClient {
       if (dir) item.savePath = String(dir);
       if (label) item.category = safeDecode(String(label));
       if (message) item.errorMessage = String(message);
+      const finishedSec = finishedAt !== undefined ? Number(finishedAt) : 0;
+      if (Number(complete) === 1 && Number.isFinite(finishedSec) && finishedSec > 0) {
+        item.seedingSeconds = Math.max(0, nowSec - finishedSec);
+      }
       return item;
     });
     return category ? items.filter((i) => i.category === category) : items;

@@ -2,16 +2,15 @@ import { constants as fsConstants } from 'node:fs';
 import { copyFile, link, lstat, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import type { Tmdb } from '@muse/metadata';
-import { parse } from '@muse/parser';
 import { upgradesWanted, whatWouldBeatThis } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyLibraryRename, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
+import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
 import { can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
-import { ffprobeAvailable, mergeMediaInfo, probeFile } from './mediainfo.ts';
+import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
@@ -166,21 +165,14 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     if (mainFile && (entry.kind === 'movie' || entry.kind === 'album' || entry.kind === 'track')) {
       const target = await targetFor(db, id).catch(() => undefined);
       if (target) {
-        const title = mainFile.releaseTitle ?? basename(mainFile.path);
-        const parsed = parse(title);
-        const facts = (mainFile.facts ?? {}) as Partial<ReturnType<typeof parse>>;
-        const current = {
-          release: {
-            ...parsed,
-            ...facts,
-            hdr: facts.hdr ?? parsed.hdr,
-            audioCodecs: facts.audioCodecs ?? parsed.audioCodecs,
-            languages: facts.languages ?? parsed.languages,
-          },
-          title,
-          sizeBytes: Number(mainFile.size) || undefined,
-          firstImportedDaysAgo: mainFile.importedAt ? (Date.now() - new Date(mainFile.importedAt).getTime()) / 86_400_000 : undefined,
-        };
+        const current = currentFileFromRow({
+          path: mainFile.path,
+          releaseTitle: mainFile.releaseTitle,
+          facts: mainFile.facts,
+          size: mainFile.size,
+          firstImportedAt: mainFile.importedAt,
+          isMusic: entry.kind === 'album' || entry.kind === 'track',
+        });
         const ctx = { originalLanguage: origLang.rows[0]?.lang ?? undefined };
         const wanted = upgradesWanted(current, target, ctx);
         upgradeStatus = { wanted, summary: whatWouldBeatThis(current, target, ctx) };
@@ -299,13 +291,16 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect media files' });
     const available = await ffprobeAvailable();
     if (!available) return reply.code(503).send({ error: 'ffprobe is not installed on this server' });
-    const { rows } = await db.query<{ id: string; path: string; facts: Record<string, unknown> }>(`select id, path, facts from file where work_id = $1 order by path`, [req.params.id]);
+    const { rows } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1 order by path`, [req.params.id]);
     let probed = 0;
     for (const f of rows) {
       const info = await probeFile(f.path);
       if (!info) continue;
-      const merged = mergeMediaInfo(f.facts ?? {}, info);
-      await db.query(`update file set facts = $2 where id = $1`, [f.id, JSON.stringify(merged)]);
+      // Atomic JSONB merge preserves any concurrent admin edits (e.g. manual episode match) made while ffprobe ran.
+      await db.query(
+        `update file set facts = coalesce(facts, '{}'::jsonb) || $2::jsonb where id = $1`,
+        [f.id, JSON.stringify(mediaInfoPatch(info))],
+      );
       probed++;
     }
     forgetWanted();

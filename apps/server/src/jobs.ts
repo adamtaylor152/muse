@@ -20,11 +20,11 @@ const PRIORITY: Record<string, number> = {
 };
 
 export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {
-  // Already queued: keep it, but a more urgent request (a click after a background search was queued) moves it up.
+  // Already queued: keep existing payload keys, move up priority, and merge in new flags (e.g. searchAfter, manual).
   await db.query(
     `insert into job (kind, payload, run_after, dedupe_key, priority) values ($1, $2, coalesce($3, now()), $4, $5)
      on conflict (dedupe_key) where dedupe_key is not null and status in ('queued', 'running')
-     do update set priority = greatest(job.priority, excluded.priority)`,
+     do update set priority = greatest(job.priority, excluded.priority), payload = excluded.payload || job.payload`,
     [kind, payload, opts.runAfter ?? null, opts.dedupeKey ?? null, opts.priority ?? PRIORITY[kind] ?? 0],
   );
 }
