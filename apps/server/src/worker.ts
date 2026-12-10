@@ -11,7 +11,11 @@ import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
-import { importPlexHistory, refreshPlays, sendWeeklyDigest } from './plays.ts';
+import { importPlexHistory, refreshPlays } from './plays.ts';
+import { runHunterCycle } from './backlog-hunter.ts';
+import { syncCompanion4k } from './companion-4k.ts';
+import { sendNewsletterDigest } from './newsletter.ts';
+import { syncProwlarrIndexers } from './indexer-ops.ts';
 import { enforceShareExpiries } from './plex-sharing.ts';
 import { fetchMissingSubtitles } from './subtitles.ts';
 import { syncSmartCollections } from './smart-collections.ts';
@@ -136,7 +140,10 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     // Files picked on the Import files page, linked, copied or moved into the library.
     'import-files': async ({ items, mode }) => { await importFiles(db, items as ImportItem[], mode === 'move' ? 'move' : 'keep'); },
     retention: async () => retentionJob(db, f),
-    'media-digest': async () => { await sendWeeklyDigest(db); },
+    'media-digest': async () => { await sendNewsletterDigest(db, { fetch: f }); },
+    'backlog-hunter': async () => { await runHunterCycle(db, { mode: 'scheduled' }); },
+    'sync-companion-4k': async () => { await syncCompanion4k(db, { fetch: f }); },
+    'sync-prowlarr': async () => { await syncProwlarrIndexers(db, { fetch: f }); },
     'plex-share-expiry': async () => { await enforceShareExpiries(db, f); },
     'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined, agg }); },
     'sync-smart-collections': async () => { await syncSmartCollections(db, f); },

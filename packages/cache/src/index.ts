@@ -581,6 +581,24 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as T;
     },
+    /** Fetches curated Torznab/Newznab indexer presets from the aggregator. */
+    async indexerPresets<T = { version: string; count: number; presets: Record<string, unknown>[] }>(
+      filters: { protocol?: string; privacy?: string; category?: string } = {},
+    ): Promise<T | undefined> {
+      const key = '/v1/indexer-presets';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams(
+        Object.entries(filters).filter((e): e is [string, string] => Boolean(e[1])),
+      ).toString();
+      const res = await ask(`${root}${key}${qs ? `?${qs}` : ''}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
     /** Reads public non-secret upstream quota telemetry from GET /v1/quotas without tripping the metadata breaker. */
     async quotas<T = { day: string; buckets: Record<string, unknown>[] }>(): Promise<T | undefined> {
       const res = await ask(`${root}/v1/quotas`, undefined, { allow501: true, tripBreaker: false });
