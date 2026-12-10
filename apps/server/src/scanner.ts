@@ -7,10 +7,13 @@ import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
 import { upsertWork, type Alias } from './library.ts';
 import {
+  compileIgnorePatterns,
   extractEmbeddedIds,
   extractFolderMeta,
   getIgnoredPaths,
+  getIgnorePatterns,
   isSystemJunkDir,
+  matchesIgnorePattern,
   matchVideoItem,
   parseNfoContent,
 } from './library-import.ts';
@@ -238,12 +241,13 @@ const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([
 export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder) {
   const entries = await readdir(root.path, { withFileTypes: true });
   const ignored = new Set(await getIgnoredPaths(db));
+  const ignorePatterns = compileIgnorePatterns(await getIgnorePatterns(db));
   let added = 0, removed = 0, folders = 0;
   const looseVideos: string[] = [];
   for (const e of entries) {
     if (isSystemJunkDir(e.name)) continue;
     const full = join(root.path, e.name);
-    if (ignored.has(full)) continue;
+    if (ignored.has(full) || matchesIgnorePattern(e.name, ignorePatterns)) continue;
     if (e.isDirectory()) {
       const r = await scanFolder(db, tmdb, root, full);
       folders++;

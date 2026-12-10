@@ -13,10 +13,14 @@ import {
   browseDirectories,
   cancelLibraryScan,
   detectMediaSubfolders,
+  exportSessionReport,
   getEnrichmentStatus,
   getIgnoredPaths,
+  getIgnorePatterns,
   getLibraryScan,
   getSessionPage,
+  getSessionUnmappedFiles,
+  inspectScanItem,
   listRecentLibraryScans,
   previewLibraryOrganize,
   removeIgnoredPath,
@@ -24,6 +28,7 @@ import {
   searchCandidates,
   selectedItemsFromSession,
   sessionSummary,
+  setIgnorePatterns,
   startLibraryScan,
   type ApplyItemInput,
   type ApplyLibraryInput,
@@ -47,6 +52,7 @@ const ITEM_SCHEMA = {
     path: { type: 'string', minLength: 1 },
     isLooseFile: { type: 'boolean' },
     loosePaths: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 5000 },
+    flatAlbumDirs: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 500 },
     discRip: { enum: ['bluray', 'dvd', null] },
     monitored: { type: 'boolean' },
     monitorPreset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] },
@@ -166,6 +172,27 @@ export function libraryImportRoutes(
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     return { ignored: await removeIgnoredPath(db, req.query.path) };
+  });
+
+  /** Lists custom glob ignore patterns (e.g. `*_sample.*`, `Trailers`, `Unsorted*`) skipped by import & root scans. */
+  app.get('/api/library-import/ignore-patterns', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return getIgnorePatterns(db);
+  });
+
+  /** Replaces custom glob ignore patterns. */
+  app.put<{ Body: { patterns: string[] } }>('/api/library-import/ignore-patterns', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['patterns'],
+        additionalProperties: false,
+        properties: { patterns: { type: 'array', items: { type: 'string', maxLength: 160 }, maxItems: 100 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return { patterns: await setIgnorePatterns(db, req.body.patterns) };
   });
 
   /** Dry-run Naming Studio rename preview before importing (explicit item list). */
@@ -309,6 +336,60 @@ export function libraryImportRoutes(
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     return getEnrichmentStatus(db, req.params.id);
+  });
+
+  /** On-demand rich file & MediaInfo/NFO/tag inspector for a single scanned item inside the confirmation popup. */
+  app.get<{ Params: { id: string; itemId: string } }>('/api/library-import/:id/inspect/:itemId', {
+    schema: {
+      params: {
+        type: 'object',
+        properties: { id: { type: 'string', format: 'uuid' }, itemId: { type: 'string', minLength: 1, maxLength: 100 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const info = await inspectScanItem(db, req.params.id, req.params.itemId);
+    if (!info) return reply.code(404).send({ error: 'Item not found in scan session' });
+    return info;
+  });
+
+  /** Returns imported TV files that still have no mapped episode, plus candidate episodes per show for inline mapping. */
+  app.get<{ Params: { id: string } }>('/api/library-import/:id/unmapped', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return getSessionUnmappedFiles(db, req.params.id);
+  });
+
+  /** Exports filtered scan items as CSV or JSON for offline audit / cleanup. */
+  app.get<{
+    Params: { id: string };
+    Querystring: { format?: 'csv' | 'json'; filter?: 'all' | 'ready' | 'review' | 'unmatched' | 'duplicates' | 'existing'; q?: string };
+  }>('/api/library-import/:id/export', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          format: { enum: ['csv', 'json'] },
+          filter: { enum: ['all', 'ready', 'review', 'unmatched', 'duplicates', 'existing'] },
+          q: { type: 'string', maxLength: 200 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const report = await exportSessionReport(db, req.params.id, {
+      format: req.query.format ?? 'csv',
+      filter: req.query.filter ?? 'all',
+      q: req.query.q,
+    });
+    if (!report) return reply.code(404).send({ error: 'Scan session not found' });
+    return reply
+      .header('content-type', report.contentType)
+      .header('content-disposition', `attachment; filename="${report.filename}"`)
+      .send(report.body);
   });
 
   /** Returns scan progress, live stats, and server-side paginated/filtered items for a Library Import session. */
