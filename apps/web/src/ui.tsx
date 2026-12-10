@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { hue, STATUS_LABEL, type Item, type Status } from './data.ts';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { hue, img, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { api, useApi } from './api.ts';
 import type { QueueRow } from './activity.tsx';
 import { canDo, useMe } from './auth.tsx';
@@ -36,6 +36,25 @@ export function Art({ item, kind, className = '' }: { item: Item; kind: 'poster'
   return (
     <div className={`art art-fallback art-${kind} ${className}`} style={{ '--h': hue(item.title) } as CSSProperties} aria-hidden="true">
       <span>{item.title}</span>
+    </div>
+  );
+}
+
+/** Transparent ClearLogo for Movie, TV, and Artist hero headers, with clean H1 fallback on missing or broken art. */
+export function HeroTitleLogo({ title, clearLogo }: { title: string; clearLogo?: string | null }) {
+  const [broken, setBroken] = useState(false);
+  useEffect(() => { setBroken(false); }, [clearLogo]);
+  if (!clearLogo || broken) return <h1>{title}</h1>;
+  return (
+    <div className="hero-logo-wrap">
+      <h1 className="sr-only">{title}</h1>
+      <img
+        className="hero-clearlogo"
+        src={img(clearLogo, { w: 500 })}
+        alt={title}
+        decoding="async"
+        onError={() => setBroken(true)}
+      />
     </div>
   );
 }

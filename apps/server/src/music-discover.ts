@@ -1,6 +1,6 @@
 // Music discovery, personalized suggestions, genre browsing, and rich artist/album detail endpoints
 // backed by MusicBrainz, ListenBrainz, Cover Art Archive, and Wikipedia (all keyless & clean-room).
-import { cachedJson, type Aggregator } from '@muse/cache';
+import { cachedJson, type Aggregator, type AggregatorArtwork, type ArtistEvents } from '@muse/cache';
 import { HttpError, LrcLib, lookupTrackPreview, type Fetch, type MbAlbum, type MbArtist } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -227,14 +227,31 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     if (!agg) return { kind, days, items: [] as MusicCard[] };
     type PopRow = { kind: 'album' | 'artist' | 'track'; mbid: string; installs: number; title?: string | null; artistName?: string | null; coverUrl?: string | null };
     const data = await agg.json<{ items?: PopRow[] }>(`/v1/popular?kind=${kind}&days=${days}&limit=${limit}`).catch(() => ({ items: [] as PopRow[] }));
-    const raw = (data.items ?? []).filter((i) => i.mbid && i.title).map((i) => ({
-      kind: i.kind,
-      mbid: i.mbid,
-      title: i.title!,
-      artistName: i.artistName ?? null,
-      coverUrl: i.coverUrl ?? (i.kind === 'album' ? COVER(i.mbid) : null),
-      listenCount: i.installs,
-    }));
+    const popItems = data.items ?? [];
+    // Hydrate any popular album/artist entries missing title or cover in 1 batch call.
+    const needsBatch = popItems.filter((i) => (i.kind === 'album' || i.kind === 'artist') && i.mbid && (!i.title || !i.coverUrl));
+    let batchMap: Record<string, { title?: string; name?: string; artistName?: string | null; coverUrl?: string | null; image?: string | null } | null> = {};
+    if (needsBatch.length) {
+      const batch = await agg.musicBatch<{ title?: string; name?: string; artistName?: string | null; coverUrl?: string | null; image?: string | null }>(
+        needsBatch.map((i) => ({ kind: i.kind as 'album' | 'artist', mbid: i.mbid })),
+      ).catch(() => undefined);
+      batchMap = batch?.items ?? {};
+    }
+    const raw = popItems
+      .map((i) => {
+        const hydrated = batchMap[`${i.kind}:${i.mbid.toLowerCase()}`] ?? batchMap[`${i.kind}:${i.mbid}`];
+        const title = i.title ?? hydrated?.title ?? hydrated?.name ?? null;
+        if (!i.mbid || !title) return null;
+        return {
+          kind: i.kind,
+          mbid: i.mbid,
+          title,
+          artistName: i.artistName ?? hydrated?.artistName ?? null,
+          coverUrl: i.coverUrl ?? hydrated?.coverUrl ?? hydrated?.image ?? (i.kind === 'album' ? COVER(i.mbid) : null),
+          listenCount: i.installs,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
     const annotated = await annotateMusicCards(db, raw);
     return { kind, days, items: await fillArtistArt(annotated) };
   });
@@ -596,6 +613,16 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       similar?: { mbid: string; title: string; coverUrl?: string | null }[];
     };
 
+    const artistArtPromise: Promise<AggregatorArtwork | null> = agg
+      ? cachedJson<AggregatorArtwork | null>(
+          db,
+          `/artwork/artist/${mbid}`,
+          {},
+          async () => (await agg.artwork('artist', mbid).catch(() => undefined)) ?? null,
+          'artwork',
+        ).catch(() => null)
+      : Promise.resolve(null);
+
     let aggArtist: AggArtist | undefined;
     if (agg) {
       try {
@@ -725,7 +752,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
 
     const cats = categorizeDiscography(rgs);
     const flagshipMbid = topRgs[0]?.releaseGroupMbid ?? cats.albums[0]?.mbid ?? cats.eps[0]?.mbid ?? rgs[0]?.mbid ?? null;
-    const image = wiki.image ?? (localArtist?.metadata?.poster_path as string | undefined) ?? (flagshipMbid ? COVER(flagshipMbid) : null);
+    const artistArt = await artistArtPromise;
+    const image = wiki.image ?? artistArt?.thumb ?? (localArtist?.metadata?.poster_path as string | undefined) ?? (flagshipMbid ? COVER(flagshipMbid) : null);
     const [similarRaw, topTracks] = await Promise.all([
       annotateMusicCards(db, rawSimilar.map((s) => ({
         kind: 'artist' as const,
@@ -768,7 +796,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       ratingVotes: artist.rating?.votesCount ?? 0,
       overview: wiki.summary ?? (localArtist?.metadata?.overview as string | undefined) ?? null,
       image,
-      backdrop: aggArtist?.backdrop ?? (flagshipMbid ? COVER(flagshipMbid) : image),
+      clearLogo: artistArt?.clearLogo ?? null,
+      backdrop: artistArt?.backdrop ?? aggArtist?.backdrop ?? (flagshipMbid ? COVER(flagshipMbid) : image),
       links: extractMusicLinks(artist.relations, 'artist', artist.mbid),
       library: libEntry ? {
         workId: libEntry.id,
@@ -1290,5 +1319,69 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       'preview',
     );
     return hit;
+  });
+
+  /** Upcoming and recent concerts & tours for an artist (from the shared aggregator). */
+  app.get<{ Params: { mbid: string } }>('/api/music/artist/:mbid/events', {
+    schema: { params: { type: 'object', properties: { mbid: { type: 'string', pattern: MBID_RE } } } },
+  }, async (req) => {
+    const mbid = req.params.mbid.toLowerCase();
+    const empty: ArtistEvents = { artistMbid: mbid, upcomingCount: 0, upcoming: [], past: [] };
+    if (!agg) return empty;
+    const hit = await cachedJson<ArtistEvents | null>(
+      db,
+      `/music/artist/${mbid}/events`,
+      {},
+      async () => (await agg.artistEvents(mbid).catch(() => undefined)) ?? null,
+      'events',
+    ).catch(() => null);
+    return hit ?? empty;
+  });
+
+  /** Live shows from artists in the local music library, sorted soonest first. */
+  app.get<{ Querystring: { limit?: number } }>('/api/music/concerts', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { limit: { type: 'integer', minimum: 1, maximum: 40 } },
+      },
+    },
+  }, async (req) => {
+    const limit = req.query.limit ?? 20;
+    if (!agg) return { shows: [], artistsChecked: 0 };
+    const { rows: artists } = await db.query<{ mbid: string; name: string; work_id: string; image: string | null }>(
+      `select lower(e.value) as mbid, w.title as name, w.id as work_id,
+              coalesce(w.metadata->>'poster_path', (select a.metadata->>'poster_path' from work a where a.kind = 'album' and a.metadata->>'parentWorkId' = w.id::text and a.metadata->>'poster_path' is not null limit 1)) as image
+       from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current'
+       where w.kind = 'artist' and w.added_at is not null and w.status = 'active'
+       order by w.added_at desc
+       limit 15`,
+    );
+    if (!artists.length) return { shows: [], artistsChecked: 0 };
+    const results = await Promise.all(
+      artists.map(async (a) => {
+        const ev = await cachedJson<ArtistEvents | null>(
+          db,
+          `/music/artist/${a.mbid}/events`,
+          {},
+          async () => (await agg.artistEvents(a.mbid).catch(() => undefined)) ?? null,
+          'events',
+        ).catch(() => null);
+        return (ev?.upcoming ?? []).map((s) => ({
+          artistMbid: a.mbid,
+          artistName: a.name,
+          artistWorkId: a.work_id,
+          artistImage: a.image,
+          ...s,
+        }));
+      }),
+    );
+    const shows = results
+      .flat()
+      .filter((s) => !s.cancelled)
+      .sort((a, b) => (a.date ?? '9999-99-99').localeCompare(b.date ?? '9999-99-99'))
+      .slice(0, limit);
+    return { shows, artistsChecked: artists.length };
   });
 }
