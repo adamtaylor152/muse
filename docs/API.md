@@ -149,8 +149,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/music/lyrics` | `?artist&title&album?&duration?`: keyless synced LRC & plain-text lyrics via LRCLIB (cached). |
 | GET | `/api/music/preview` | `?artist?&title`: keyless 30-second audio preview URL (cached). |
 | GET | `/api/music/stream/:fileId` | Stream an owned music audio file directly with full HTTP `Range` (`206 Partial Content`) support for in-app playback. |
+| POST | `/api/music/scrobble-play` | `{ fileId, listenedMs, durationMs?, title?, artistName?, albumTitle? }`: records a completed full-track in-app playback into local `play_event`/`play_history`, feeding Music Stats, Smart Mixes, and ListenBrainz scrobbling. |
 | GET | `/api/music/mixes` | Dynamic Smart Music Auto-Mixes (`forgotten-favorites`, `unplayed-albums`, `new-arrivals`, `lossless-showcase`) built from owned files and listening history. |
 | POST | `/api/music/mixes/:slug/sync` | Admin. Sync a Smart Music Auto-Mix as a playable audio playlist on all connected Plex, Jellyfin, Emby, and Navidrome/Subsonic servers. |
+| POST | `/api/music/mixes/sync-all` | Admin. Sync all configured Smart Mixes to connected media servers immediately. |
+| GET, PUT | `/api/settings/music-mixes` | Admin (PUT). Configure auto-scheduled Smart Mix playlist sync (`{ enabled, slugs, everyHours }`) for the background `sync-smart-mixes` job. |
 | GET | `/api/music/radar` | New Release Radar: recent and upcoming releases from artists followed in the library. |
 | GET | `/api/music/fold-suggestions` | Albums where standalone songs exist in the library that can be upgraded and folded into the full album. |
 | POST | `/api/music/albums/:mbid/complete` | Admin. Add the full album, sync tracks, and fold any standalone song files into it without duplicates. |
