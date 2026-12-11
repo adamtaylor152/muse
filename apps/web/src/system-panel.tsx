@@ -45,6 +45,39 @@ type HardlinkReport = {
 type RecycledItem = { path: string; relativePath: string; name: string; originalPath: string | null; size: number; deletedAt: string; binDir: string; rootPath: string | null };
 type RecycleBinData = { retentionDays: number; customPath: string; totalBytes: number; count: number; items: RecycledItem[] };
 
+type IntegrationDiag = { code: string; severity: 'error' | 'warning' | 'info'; title: string; detail: string; suggestion?: string };
+type IntegrationDirCheck = {
+  remotePath: string;
+  localPath: string;
+  mapped: boolean;
+  status: 'readable' | 'unreadable' | 'permission-denied' | 'not-a-directory';
+  hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
+  insideLibraryRoot?: string;
+  suggestedMapping?: { remote: string; local: string };
+};
+type IntegrationHealthReport = {
+  checkedAt: string;
+  summary: { status: 'healthy' | 'warning' | 'error'; errors: number; warnings: number; infos: number; clientsReachable: number; clientsTotal: number; indexersHealthy: number; indexersTotal: number };
+  clients: {
+    id: string;
+    name: string;
+    implementation: string;
+    protocol: string;
+    enabled: boolean;
+    category: string | null;
+    reachable: boolean;
+    version: string | null;
+    latencyMs: number;
+    error: string | null;
+    paused: boolean;
+    freeSpaceBytes: number | null;
+    directories: IntegrationDirCheck[];
+    diagnostics: IntegrationDiag[];
+  }[];
+  prowlarr: { configured: boolean; reachable?: boolean; version?: string | null; failingCount?: number; diagnostics: IntegrationDiag[] };
+  globalDiagnostics: IntegrationDiag[];
+};
+
 const uptimeLabel = (sec: number) => {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
@@ -55,9 +88,11 @@ const uptimeLabel = (sec: number) => {
 export function SystemHealthPanel() {
   const admin = canDo(useMe(), 'admin');
   const { data: status, error: statusError, reload: reloadStatus } = useApi<SystemStatus>('/system/status', ['activity', 'queue']);
+  const { data: integHealth, error: integError, reload: reloadInteg } = useApi<IntegrationHealthReport>('/system/integrations/health', ['activity']);
   const { data: hardlinks, error: hardlinksError, reload: reloadHardlinks } = useApi<HardlinkReport>('/system/hardlinks');
   const { data: bin, error: binError, reload: reloadBin } = useApi<RecycleBinData>('/system/recycle-bin', ['activity']);
   const { data: updateInfo, reload: reloadUpdate } = useApi<UpdateStatus>('/system/update');
+  const [checkingInteg, setCheckingInteg] = useState(false);
   const [logLevel, setLogLevel] = useState<'all' | 'info' | 'warn' | 'error'>('all');
   const [logQ, setLogQ] = useState('');
   const logUrl = `/system/logs?limit=150${logLevel !== 'all' ? `&level=${logLevel}` : ''}${logQ.trim() ? `&q=${encodeURIComponent(logQ.trim())}` : ''}`;
@@ -216,7 +251,7 @@ export function SystemHealthPanel() {
             <button type="button" className="pill pill-glass" disabled={downloadingDiag} onClick={() => void downloadDiagnostics()}>
               {downloadingDiag ? 'Preparing…' : 'Download diagnostics'}
             </button>
-            <button type="button" className="pill pill-glass" onClick={() => { reloadStatus(); reloadHardlinks(); reloadBin(); reloadLogs(); }}>Refresh</button>
+            <button type="button" className="pill pill-glass" onClick={() => { reloadStatus(); reloadInteg(); reloadHardlinks(); reloadBin(); reloadLogs(); }}>Refresh</button>
           </>
         }
       >
@@ -262,7 +297,11 @@ export function SystemHealthPanel() {
               </div>
               <div className="kpi-card">
                 <dt>Download clients</dt>
-                <dd>{status.clients.filter((c) => c.enabled).length} enabled</dd>
+                <dd className={integHealth && (integHealth.summary.clientsReachable < integHealth.summary.clientsTotal || integHealth.summary.errors > 0) ? 's-problem' : integHealth && integHealth.summary.warnings > 0 ? 's-wanted' : 's-available'}>
+                  {integHealth
+                    ? `${integHealth.summary.clientsReachable} / ${integHealth.summary.clientsTotal} reachable`
+                    : `${status.clients.filter((c) => c.enabled).length} enabled`}
+                </dd>
               </div>
             </dl>
 
@@ -295,6 +334,159 @@ export function SystemHealthPanel() {
                   ))}
                 </ul>
               </div>
+            )}
+          </>
+        )}
+      </Panel>
+
+      <Panel
+        title="Download client & integration health"
+        lede="Live configuration audit for every download client: auto-remove hazards, category mismatches, download folder visibility, and protocol coverage."
+        badge={integHealth ? (
+          <StatusPill tone={integHealth.summary.status === 'error' ? 'bad' : integHealth.summary.status === 'warning' ? 'warn' : 'ok'}>
+            {integHealth.summary.status === 'error'
+              ? `${integHealth.summary.errors} ${integHealth.summary.errors === 1 ? 'error' : 'errors'}`
+              : integHealth.summary.status === 'warning'
+                ? `${integHealth.summary.warnings} ${integHealth.summary.warnings === 1 ? 'warning' : 'warnings'}`
+                : 'All clear'}
+          </StatusPill>
+        ) : undefined}
+        actions={
+          <button
+            type="button"
+            className="pill pill-glass"
+            disabled={checkingInteg}
+            onClick={async () => {
+              setCheckingInteg(true);
+              try {
+                await api('/system/integrations/health/run', { method: 'POST' });
+                reloadInteg();
+                reloadHardlinks();
+                toast('Integration health check complete.');
+              } catch (e) {
+                toast((e as Error).message);
+              } finally {
+                setCheckingInteg(false);
+              }
+            }}
+          >
+            {checkingInteg ? 'Auditing…' : 'Run full audit'}
+          </button>
+        }
+      >
+        {integError && !integHealth ? (
+          <div className="callout callout-bad">
+            <span className="s-problem">Couldn’t audit integrations: {integError}</span>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadInteg()}>Retry</button>
+          </div>
+        ) : !integHealth ? (
+          <p className="muted">Auditing download clients, download folders, and indexers…</p>
+        ) : (
+          <>
+            {integHealth.globalDiagnostics.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.45rem', marginBottom: '0.75rem' }}>
+                {integHealth.globalDiagnostics.map((d, i) => (
+                  <div key={`${d.code}-${i}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
+                    <strong>{d.title}</strong> — <small className="muted">{d.detail}</small>
+                    {d.suggestion && <div><small>{d.suggestion}</small></div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {integHealth.prowlarr.diagnostics.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.45rem', marginBottom: '0.75rem' }}>
+                {integHealth.prowlarr.diagnostics.map((d, i) => (
+                  <div key={`prowlarr-${d.code}-${i}`} className={`callout${d.severity === 'error' ? ' callout-bad' : ' callout-warn'}`}>
+                    <strong>{d.title}</strong> — <small className="muted">{d.detail}</small>
+                    {d.suggestion && <div><small>{d.suggestion}</small></div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {integHealth.clients.length === 0 ? (
+              <div className="settings-empty">
+                <p>No download clients connected yet. Add one under <a href="#/settings?s=clients" className="link-btn">Settings → Download clients</a>.</p>
+              </div>
+            ) : (
+              <ul className="rows">
+                {integHealth.clients.map((c) => {
+                  const errCount = c.diagnostics.filter((d) => d.severity === 'error').length;
+                  const warnCount = c.diagnostics.filter((d) => d.severity === 'warning').length;
+                  return (
+                    <li key={c.id} className="row">
+                      <div className="row-main" style={{ width: '100%' }}>
+                        <span className="row-title">
+                          {c.name}
+                          {!c.enabled ? <StatusPill tone="muted">Paused</StatusPill>
+                            : !c.reachable ? <StatusPill tone="bad">Unreachable</StatusPill>
+                            : errCount > 0 ? <StatusPill tone="bad">{errCount} {errCount === 1 ? 'error' : 'errors'}</StatusPill>
+                            : warnCount > 0 ? <StatusPill tone="warn">{warnCount} {warnCount === 1 ? 'warning' : 'warnings'}</StatusPill>
+                            : <StatusPill tone="ok">Healthy</StatusPill>}
+                        </span>
+                        <small className="muted">
+                          {c.implementation}
+                          {c.version ? ` · ${c.version}` : ''}
+                          {c.category ? ` · category: ${c.category}` : ''}
+                          {c.reachable && c.latencyMs ? ` · ${c.latencyMs} ms` : ''}
+                          {c.freeSpaceBytes != null ? ` · ${bytes(c.freeSpaceBytes)} free` : ''}
+                        </small>
+                        {c.directories.length > 0 && (
+                          <div style={{ display: 'grid', gap: '0.3rem', marginTop: '0.45rem' }}>
+                            {c.directories.map((dir) => (
+                              <div key={dir.remotePath} style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                                <StatusPill tone={dir.status === 'readable' && !dir.insideLibraryRoot ? (dir.hardlinkStatus === 'different-filesystem' ? 'warn' : 'ok') : 'bad'}>
+                                  {dir.status === 'readable'
+                                    ? dir.insideLibraryRoot
+                                      ? 'Overlaps library'
+                                      : dir.hardlinkStatus === 'same-filesystem'
+                                        ? 'Readable · Hardlink ready'
+                                        : dir.hardlinkStatus === 'different-filesystem'
+                                          ? 'Readable · Copy mode'
+                                          : 'Readable'
+                                    : dir.status === 'permission-denied'
+                                      ? 'Permission denied'
+                                      : 'Unreadable'}
+                                </StatusPill>
+                                <code>{dir.remotePath}</code>
+                                {dir.mapped && <><span className="muted">→</span><code>{dir.localPath}</code></>}
+                                {dir.suggestedMapping && (
+                                  <button
+                                    type="button"
+                                    className="pill pill-white pill-sm"
+                                    onClick={async () => {
+                                      try {
+                                        await api('/path-mappings', { json: { clientId: c.id, ...dir.suggestedMapping } });
+                                        toast(`Mapped ${dir.suggestedMapping!.remote} → ${dir.suggestedMapping!.local}.`);
+                                        reloadInteg();
+                                        reloadHardlinks();
+                                      } catch (e) {
+                                        toast((e as Error).message);
+                                      }
+                                    }}
+                                  >
+                                    Use {dir.suggestedMapping.local}
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {c.diagnostics.length > 0 && (
+                          <div style={{ display: 'grid', gap: '0.35rem', marginTop: '0.45rem' }}>
+                            {c.diagnostics.map((d, idx) => (
+                              <div key={`${d.code}-${idx}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
+                                <strong>{d.title}</strong>
+                                <div><small className="muted">{d.detail}</small></div>
+                                {d.suggestion && <div><small>{d.suggestion}</small></div>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
           </>
         )}

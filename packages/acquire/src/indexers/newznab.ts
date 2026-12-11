@@ -1,10 +1,25 @@
 import { send, type FetchFn } from '../http.ts';
-import type { IndexerRelease, Protocol } from '../types.ts';
+import type { ClientDiagnostic, IndexerRelease, Protocol, TestResult } from '../types.ts';
 import { child, children, parseXml, textOf, type XmlElement } from '../xml.ts';
+import { isJackettAllUrl } from './jackett.ts';
 
 export type IndexerKind = 'torznab' | 'newznab';
 export type SearchType = 'search' | 'tvsearch' | 'movie' | 'music';
 export type SearchParam = 'q' | 'tvdbid' | 'tmdbid' | 'imdbid' | 'season' | 'ep' | 'artist' | 'album' | (string & {});
+
+export type IndexerErrorKind = 'auth' | 'rate-limit' | 'grab-limit' | 'param' | 'disabled' | 'html' | 'server' | 'unknown';
+
+export class IndexerError extends Error {
+  readonly code?: string;
+  readonly kind: IndexerErrorKind;
+
+  constructor(message: string, kind: IndexerErrorKind, code?: string) {
+    super(message);
+    this.name = 'IndexerError';
+    this.kind = kind;
+    this.code = code;
+  }
+}
 
 export interface SearchMode {
   available: boolean;
@@ -18,6 +33,7 @@ export interface IndexerCategory {
 }
 
 export interface IndexerCaps {
+  server?: { title?: string; version?: string };
   modes: Record<SearchType, SearchMode>;
   categories: IndexerCategory[];
   limits?: { max?: number; default?: number };
@@ -55,6 +71,11 @@ const CAPS_TAGS: Record<SearchType, string[]> = {
 };
 
 const AUTH_ERROR_CODES = new Set(['100', '101', '102']);
+const RATE_LIMIT_CODES = new Set(['429', '500']);
+const GRAB_LIMIT_CODES = new Set(['501']);
+const PARAM_ERROR_CODES = new Set(['200', '201', '202', '203']);
+const DISABLED_ERROR_CODES = new Set(['910']);
+const AVAILABLE_TRUTHY = /^(yes|true|1)$/i;
 
 function num(v: string | undefined): number | undefined {
   if (v === undefined || v.trim() === '') return undefined;
@@ -67,13 +88,30 @@ function normalizeImdb(v: string | undefined): string | undefined {
   return digits && /^\d+$/.test(digits) && Number(digits) > 0 ? `tt${digits.padStart(7, '0')}` : undefined;
 }
 
+function looksLikeHtml(body: string, contentType: string): boolean {
+  if (/text\/html|application\/xhtml/i.test(contentType)) return true;
+  const head = body.trimStart().slice(0, 200).toLowerCase();
+  return head.startsWith('<!doctype html') || head.startsWith('<html');
+}
+
+function looksLikeCloudflare(body: string): boolean {
+  return /just a moment|cf-challenge|challenge-platform|cf-browser-verification|cloudflare/i.test(body.slice(0, 4000));
+}
+
 export function parseCaps(xml: string): IndexerCaps {
   const root = parseXml(xml);
   throwIfError(root);
+  if (root.name === 'html') {
+    throw new IndexerError('Received an HTML page instead of indexer XML', 'html');
+  }
+  const serverEl = child(root, 'server');
+  const server = serverEl && (serverEl.attrs.title || serverEl.attrs.version)
+    ? { ...(serverEl.attrs.title ? { title: serverEl.attrs.title } : {}), ...(serverEl.attrs.version ? { version: serverEl.attrs.version } : {}) }
+    : undefined;
   const searching = child(root, 'searching');
   const modes = {} as Record<SearchType, SearchMode>;
   for (const [type, tags] of Object.entries(CAPS_TAGS) as [SearchType, string[]][]) {
-    const el = tags.map((t) => child(searching, t)).find((e) => e && e.attrs.available === 'yes');
+    const el = tags.map((t) => child(searching, t)).find((e) => e && AVAILABLE_TRUTHY.test((e.attrs.available ?? '').trim()));
     const params = (el?.attrs.supportedParams ?? '').split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
     modes[type] = { available: Boolean(el), supportedParams: el && params.length === 0 ? ['q'] : params };
   }
@@ -84,19 +122,47 @@ export function parseCaps(xml: string): IndexerCaps {
   }));
   const limitsEl = child(root, 'limits');
   const limits = limitsEl ? { max: num(limitsEl.attrs.max), default: num(limitsEl.attrs.default) } : undefined;
-  return limits ? { modes, categories, limits } : { modes, categories };
+  return {
+    ...(server ? { server } : {}),
+    modes,
+    categories,
+    ...(limits ? { limits } : {}),
+  };
 }
 
 function throwIfError(root: XmlElement): void {
   if (root.name !== 'error') return;
-  const code = root.attrs.code ?? '';
-  if (AUTH_ERROR_CODES.has(code)) throw new Error('API key rejected');
-  throw new Error(root.attrs.description || `Indexer error ${code}`.trim());
+  const code = (root.attrs.code ?? '').trim();
+  const desc = (root.attrs.description ?? '').trim();
+  if (AUTH_ERROR_CODES.has(code)) {
+    const msg = code === '101'
+      ? (desc || 'Indexer account suspended')
+      : code === '102' && desc && !/credentials|api key/i.test(desc)
+        ? `API key rejected (${desc})`
+        : 'API key rejected';
+    throw new IndexerError(msg, 'auth', code);
+  }
+  if (RATE_LIMIT_CODES.has(code)) {
+    throw new IndexerError(desc || 'Daily API request limit reached', 'rate-limit', code);
+  }
+  if (GRAB_LIMIT_CODES.has(code)) {
+    throw new IndexerError(desc || 'Daily download/grab limit reached', 'grab-limit', code);
+  }
+  if (DISABLED_ERROR_CODES.has(code)) {
+    throw new IndexerError(desc || 'Indexer API is currently disabled', 'disabled', code);
+  }
+  if (PARAM_ERROR_CODES.has(code)) {
+    throw new IndexerError(desc || `Invalid search parameter (error ${code})`, 'param', code);
+  }
+  throw new IndexerError(desc || `Indexer error ${code}`.trim(), 'unknown', code || undefined);
 }
 
 export function parseReleases(xml: string, protocol: Protocol, indexer: string): IndexerRelease[] {
   const root = parseXml(xml);
   throwIfError(root);
+  if (root.name !== 'rss') {
+    throw new IndexerError(`Expected <rss> XML from indexer, got <${root.name}>`, 'server');
+  }
   return children(child(root, 'channel'), 'item').flatMap((item) => {
     const r = parseItem(item, protocol, indexer);
     return r ? [r] : [];
@@ -121,10 +187,20 @@ function parseItem(item: XmlElement, protocol: Protocol, indexer: string): Index
   const guidText = textOf(guidEl);
   const comments = textOf(item, 'comments');
   const infoUrl = comments || (guidEl?.attrs.isPermaLink !== 'false' && /^https?:/.test(guidText) ? guidText : undefined);
-  const pub = textOf(item, 'pubDate');
-  const published = pub ? new Date(pub) : undefined;
+  const usenetDateRaw = attr('usenetdate');
+  const pubRaw = textOf(item, 'pubDate');
+  const usenetDate = usenetDateRaw ? new Date(usenetDateRaw) : undefined;
+  const pubDate = pubRaw ? new Date(pubRaw) : undefined;
+  const published = usenetDate && !Number.isNaN(usenetDate.getTime())
+    ? usenetDate
+    : pubDate && !Number.isNaN(pubDate.getTime())
+      ? pubDate
+      : undefined;
   const cats = (attrs.get('category') ?? children(item, 'category').map((c) => c.text)).map(Number).filter(Number.isFinite);
   const hash = attr('infohash')?.toLowerCase();
+  const minRatio = num(attr('minimumratio'));
+  const minSeedSec = num(attr('minimumseedtime'));
+  const pwVal = attr('password')?.trim();
 
   const release: IndexerRelease = {
     guid: guidText || downloadUrl,
@@ -137,13 +213,20 @@ function parseItem(item: XmlElement, protocol: Protocol, indexer: string): Index
   const optional: Partial<IndexerRelease> = {
     infoUrl: infoUrl || undefined,
     sizeBytes: num(attr('size')) ?? num(enclosure?.attrs.length) ?? num(textOf(item, 'size')),
-    publishedAt: published && !Number.isNaN(published.getTime()) ? published : undefined,
+    publishedAt: published,
     seeders: num(attr('seeders')),
+    leechers: num(attr('leechers')),
     peers: num(attr('peers')),
     grabs: num(attr('grabs')),
+    filesCount: num(attr('files')),
     infoHash: hash || undefined,
     imdbId: normalizeImdb(attr('imdbid') ?? attr('imdb')),
     tvdbId: num(attr('tvdbid')) || undefined,
+    tmdbId: num(attr('tmdbid')) || undefined,
+    tvmazeId: num(attr('tvmazeid')) || undefined,
+    minimumRatio: minRatio !== undefined && minRatio > 0 ? minRatio : undefined,
+    minimumSeedTimeMinutes: minSeedSec !== undefined && minSeedSec > 0 ? Math.ceil(minSeedSec / 60) : undefined,
+    passwordProtected: pwVal === '1' || pwVal?.toLowerCase() === 'true' ? true : undefined,
     flags: flagsOf(attrs),
   };
   for (const [k, v] of Object.entries(optional)) if (v !== undefined) (release as unknown as Record<string, unknown>)[k] = v;
@@ -173,13 +256,26 @@ function episodeSuffix(season?: number, episode?: number): string {
   return episode === undefined ? s : `${s}E${String(episode).padStart(2, '0')}`;
 }
 
+/** Normalizes a Torznab/Newznab URL, preserving path prefixes and extracting any embedded apikey without breaking query params. */
+function normalizeIndexerEndpoint(rawUrl: string, apiKey: string): { endpointUrl: URL; apiKey: string } {
+  const trimmed = rawUrl.trim();
+  const parsed = new URL(trimmed);
+  const embeddedKey = parsed.searchParams.get('apikey')?.trim() || '';
+  parsed.searchParams.delete('apikey');
+  parsed.searchParams.delete('t');
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  parsed.pathname = /\/api$/i.test(cleanPath) ? cleanPath : `${cleanPath}/api`;
+  return { endpointUrl: parsed, apiKey: apiKey.trim() || embeddedKey };
+}
+
 /** Torznab/Newznab indexer client. */
 export class NewznabIndexer {
   readonly kind: IndexerKind;
   readonly protocol: Protocol;
   readonly name: string;
+  readonly rawUrl: string;
   lastLatencyMs?: number;
-  private readonly endpoint: string;
+  private readonly endpointUrl: URL;
   private readonly apiKey: string;
   private readonly fetchFn: FetchFn;
   private capsCache?: IndexerCaps;
@@ -187,24 +283,46 @@ export class NewznabIndexer {
   constructor(opts: NewznabOptions) {
     this.kind = opts.kind;
     this.protocol = opts.kind === 'torznab' ? 'torrent' : 'usenet';
-    const base = opts.url.replace(/\/+$/, '');
-    this.endpoint = /\/api$/.test(base) ? base : `${base}/api`;
-    this.apiKey = opts.apiKey;
+    this.rawUrl = opts.url;
+    const norm = normalizeIndexerEndpoint(opts.url, opts.apiKey ?? '');
+    this.endpointUrl = norm.endpointUrl;
+    this.apiKey = norm.apiKey;
     this.fetchFn = opts.fetch ?? fetch;
-    this.name = opts.name ?? (URL.canParse(base) ? new URL(base).hostname : base);
+    this.name = opts.name ?? this.endpointUrl.hostname;
   }
 
   private async get(params: Record<string, string>): Promise<string> {
-    const qs = new URLSearchParams({ ...params, apikey: this.apiKey });
+    const reqUrl = new URL(this.endpointUrl.toString());
+    for (const [k, v] of Object.entries(params)) reqUrl.searchParams.set(k, v);
+    if (this.apiKey) reqUrl.searchParams.set('apikey', this.apiKey);
     const started = performance.now();
     try {
-      const res = await send(this.fetchFn, `${this.endpoint}?${qs}`, { headers: { accept: 'application/rss+xml, application/xml, text/xml' } });
+      const res = await send(this.fetchFn, reqUrl.toString(), { headers: { accept: 'application/rss+xml, application/xml, text/xml' } });
+      const contentType = res.headers.get('content-type') ?? '';
       const body = await res.text();
-      if (res.status === 401 || res.status === 403) throw new Error('API key rejected');
+      if (res.status === 401 || res.status === 403) {
+        if (looksLikeCloudflare(body)) {
+          throw new IndexerError('Blocked by a Cloudflare challenge — configure FlareSolverr for this indexer', 'html', String(res.status));
+        }
+        if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) throwIfError(parseXml(body));
+        throw new IndexerError('API key rejected', 'auth', String(res.status));
+      }
+      if (res.status === 429) {
+        throw new IndexerError('Rate limit reached (HTTP 429)', 'rate-limit', '429');
+      }
       if (!res.ok) {
         // Many indexers still return a Newznab <error> body with a non-2xx status.
-        if (body.trimStart().startsWith('<')) throwIfError(parseXml(body));
-        throw new Error(`Indexer returned HTTP ${res.status}`);
+        if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) throwIfError(parseXml(body));
+        if (looksLikeCloudflare(body)) {
+          throw new IndexerError('Blocked by a Cloudflare challenge — configure FlareSolverr for this indexer', 'html', String(res.status));
+        }
+        throw new IndexerError(`Indexer returned HTTP ${res.status}`, 'server', String(res.status));
+      }
+      if (looksLikeHtml(body, contentType)) {
+        if (looksLikeCloudflare(body)) {
+          throw new IndexerError('Received a Cloudflare challenge page instead of XML — configure FlareSolverr for this indexer', 'html');
+        }
+        throw new IndexerError('Received an HTML page instead of XML — check the indexer URL, reverse-proxy auth, or API path', 'html');
       }
       return body;
     } finally {
@@ -217,6 +335,84 @@ export class NewznabIndexer {
     return this.capsCache;
   }
 
+  /**
+   * 2-step indexer test: validates `<caps>` AND performs a lightweight authenticated search probe
+   * (because many Torznab/Newznab servers return `<caps>` publicly without validating the API key).
+   */
+  async test(): Promise<TestResult> {
+    try {
+      const caps = await this.caps(true);
+      const warnings: ClientDiagnostic[] = [];
+
+      if (isJackettAllUrl(this.rawUrl)) {
+        warnings.push({
+          code: 'jackett-all-endpoint',
+          severity: 'warning',
+          title: 'Using Jackett’s /all aggregate endpoint is not recommended',
+          detail: 'The Jackett /all feed combines every tracker into one endpoint, so one slow or failing tracker stalls all searches and prevents per-indexer Hit-and-Run rules, categories, and failure cooldowns.',
+          suggestion: 'Use “Bring them in from Jackett” to import each configured Jackett tracker individually.',
+        });
+      }
+
+      const availableModes = (['search', 'tvsearch', 'movie', 'music'] as const).filter((m) => caps.modes[m].available);
+      if (availableModes.length === 0) {
+        return { ok: false, error: 'Indexer capabilities report no supported search modes' };
+      }
+      if (caps.categories.length === 0) {
+        warnings.push({
+          code: 'indexer-no-categories',
+          severity: 'warning',
+          title: 'Indexer reported no categories',
+          detail: 'This indexer returned an empty category list in its capabilities, which may limit movie/TV/music filtering.',
+        });
+      }
+
+      // Step 2: Authenticated lightweight probe so invalid API keys are caught even when `t=caps` is public.
+      const probeMode = availableModes[0]!;
+      const probe = async (extra: Record<string, string> = {}) => {
+        const xml = await this.get({ t: probeMode, limit: '1', ...extra });
+        parseReleases(xml, this.protocol, this.name);
+      };
+      try {
+        await probe();
+      } catch (err) {
+        if (err instanceof IndexerError && err.kind === 'param') {
+          // Strict indexers require a query parameter (`q`) on search probes.
+          await probe({ q: 'test' }).catch((retryErr) => {
+            if (retryErr instanceof IndexerError && (retryErr.kind === 'rate-limit' || retryErr.kind === 'grab-limit')) {
+              warnings.push({
+                code: 'indexer-rate-limited',
+                severity: 'warning',
+                title: 'Indexer is currently rate-limited',
+                detail: retryErr.message,
+              });
+              return;
+            }
+            throw retryErr;
+          });
+        } else if (err instanceof IndexerError && (err.kind === 'rate-limit' || err.kind === 'grab-limit')) {
+          warnings.push({
+            code: 'indexer-rate-limited',
+            severity: 'warning',
+            title: 'Indexer is currently rate-limited',
+            detail: err.message,
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      const version = [caps.server?.title, caps.server?.version].filter(Boolean).join(' ') || undefined;
+      return {
+        ok: true,
+        ...(version ? { version } : {}),
+        ...(warnings.length ? { warnings } : {}),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   /** Builds request params, sending only ID params the caps support and falling back to a text query. */
   buildSearchParams(query: SearchQuery, caps: IndexerCaps): Record<string, string> {
     let mode = caps.modes[query.type];
@@ -227,10 +423,15 @@ export class NewznabIndexer {
     }
     const supports = (p: string): boolean => mode.supportedParams.includes(p);
     const params: Record<string, string> = { t, extended: '1' };
+    // Newznab expects bare digits for imdbid (`0133093`); Torznab convention includes `tt` (`tt0133093`).
+    const imdbDigits = query.imdbId?.replace(/^tt/i, '').trim();
+    const formattedImdb = imdbDigits
+      ? (this.kind === 'torznab' ? `tt${imdbDigits.padStart(7, '0')}` : imdbDigits)
+      : undefined;
     const ids: [string, string | number | undefined][] = [
       ['tvdbid', query.tvdbId],
       ['tmdbid', query.tmdbId],
-      ['imdbid', query.imdbId?.replace(/^tt/i, '')],
+      ['imdbid', formattedImdb],
     ];
     let usedId = false;
     for (const [key, value] of ids) {
@@ -257,7 +458,10 @@ export class NewznabIndexer {
       throw new Error("This indexer can't search by ID; a title is needed");
     }
     if (query.categories?.length) params.cat = query.categories.join(',');
-    if (query.limit !== undefined) params.limit = String(query.limit);
+    if (query.limit !== undefined) {
+      const capped = caps.limits?.max && caps.limits.max > 0 ? Math.min(query.limit, caps.limits.max) : query.limit;
+      params.limit = String(capped);
+    }
     if (query.offset !== undefined) params.offset = String(query.offset);
     return params;
   }

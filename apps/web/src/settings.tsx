@@ -828,7 +828,138 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
 }
 
 // ---------- Indexers and download clients ----------
-type Integration = { id: string; name: string; implementation: string; settings: { url: string }; enabled: boolean; lastError?: string | null; latencyMs?: number | null; failures?: number; disabledUntil?: string | null; category?: string; options?: Record<string, unknown> };
+export type ClientDiagnostic = {
+  code: string;
+  severity: 'error' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  suggestion?: string;
+};
+
+type DirectoryCheck = {
+  remotePath: string;
+  localPath: string;
+  mapped: boolean;
+  status: 'readable' | 'unreadable' | 'permission-denied' | 'not-a-directory';
+  errorCode?: string;
+  hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
+  insideLibraryRoot?: string;
+  suggestedMapping?: { remote: string; local: string };
+};
+
+type IntegrationTestRes = {
+  ok: boolean;
+  error?: string;
+  version?: string;
+  warnings?: ClientDiagnostic[];
+  info?: {
+    version?: string;
+    apiVersion?: string;
+    defaultDownloadDir?: string;
+    categoryDownloadDir?: string;
+    freeSpaceBytes?: number;
+    paused?: boolean;
+    directories?: DirectoryCheck[];
+  };
+};
+
+type IntegrationHealthItem = {
+  id: string;
+  reachable?: boolean;
+  version?: string | null;
+  freeSpaceBytes?: number | null;
+  paused?: boolean;
+  directories?: DirectoryCheck[];
+  diagnostics: ClientDiagnostic[];
+};
+
+type IntegrationHealthRes = {
+  checkedAt: string;
+  summary: { status: 'healthy' | 'warning' | 'error'; errors: number; warnings: number; infos: number; clientsReachable: number; clientsTotal: number; indexersHealthy: number; indexersTotal: number };
+  clients: IntegrationHealthItem[];
+  indexers: IntegrationHealthItem[];
+  globalDiagnostics: ClientDiagnostic[];
+};
+
+type Integration = {
+  id: string;
+  name: string;
+  implementation: string;
+  settings: { url: string; username?: string };
+  enabled: boolean;
+  priority?: number;
+  lastError?: string | null;
+  latencyMs?: number | null;
+  failures?: number;
+  disabledUntil?: string | null;
+  category?: string;
+  options?: Record<string, unknown>;
+};
+
+const safeHost = (url?: string): string => {
+  if (!url) return 'not configured';
+  try { return new URL(url).host || url; } catch { return url; }
+};
+
+function DiagnosticCallouts({
+  diagnostics,
+  directories,
+  clientId,
+  onMapped,
+}: {
+  diagnostics: ClientDiagnostic[];
+  directories?: DirectoryCheck[];
+  clientId?: string;
+  onMapped?: () => void;
+}) {
+  const [mappingBusy, setMappingBusy] = useState<string | null>(null);
+  if (!diagnostics.length) return null;
+  const suggestedDir = directories?.find((d) => d.suggestedMapping);
+  const applySuggested = async (suggested: { remote: string; local: string }) => {
+    setMappingBusy(suggested.remote);
+    try {
+      await api('/path-mappings', { json: { clientId: clientId ?? null, remote: suggested.remote, local: suggested.local } });
+      toast(`Mapped ${suggested.remote} → ${suggested.local}.`);
+      onMapped?.();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setMappingBusy(null);
+    }
+  };
+  return (
+    <div style={{ display: 'grid', gap: '0.45rem', marginTop: '0.55rem' }}>
+      {diagnostics.map((d, idx) => (
+        <div
+          key={`${d.code}-${idx}`}
+          className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}
+          style={{ display: 'grid', gap: '0.25rem' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            <StatusPill tone={d.severity === 'error' ? 'bad' : d.severity === 'warning' ? 'warn' : 'info'}>
+              {d.severity === 'error' ? 'Error' : d.severity === 'warning' ? 'Warning' : 'Note'}
+            </StatusPill>
+            <strong>{d.title}</strong>
+          </div>
+          <small className="muted">{d.detail}</small>
+          {d.suggestion && <small>{d.suggestion}</small>}
+          {d.code === 'download-dir-unreadable' && suggestedDir?.suggestedMapping && (
+            <div style={{ marginTop: '0.2rem' }}>
+              <button
+                type="button"
+                className="pill pill-white pill-sm"
+                disabled={mappingBusy === suggestedDir.suggestedMapping.remote}
+                onClick={() => void applySuggested(suggestedDir.suggestedMapping!)}
+              >
+                Use {suggestedDir.suggestedMapping.local} for {suggestedDir.suggestedMapping.remote}
+              </button>
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 /** Form strings ⇄ typed values for checkbox / number / select fields ('' in a select means none). */
 const toForm = (fields: Field[], values: Record<string, unknown>) =>
@@ -836,12 +967,46 @@ const toForm = (fields: Field[], values: Record<string, unknown>) =>
 const fromForm = (fields: Field[], v: Record<string, string>) =>
   Object.fromEntries(fields.map((f) => [f.name, f.type === 'checkbox' ? v[f.name] === 'true' : f.type === 'number' || f.type === 'size' ? Number(v[f.name] || 0) : v[f.name] === '' && f.type === 'select' ? null : v[f.name] ?? '']));
 
-function IntegrationList({ base, rows, reload, label, options, emptyText }: { base: string; rows?: Integration[]; reload: () => void; label: (r: Integration) => string; options?: Field[] | ((r: Integration) => Field[]); emptyText?: string }) {
-  const [editing, setEditing] = useState<string>();
+function IntegrationList({
+  base,
+  rows,
+  reload,
+  label,
+  options,
+  editFields,
+  healthById,
+  onMapped,
+  emptyText,
+}: {
+  base: string;
+  rows?: Integration[];
+  reload: () => void;
+  label: (r: Integration) => string;
+  options?: Field[] | ((r: Integration) => Field[]);
+  editFields?: (r: Integration) => { fields: Field[]; initial: Record<string, string>; buildPatch: (v: Record<string, string>) => Record<string, unknown> };
+  healthById?: Map<string, IntegrationHealthItem>;
+  onMapped?: () => void;
+  emptyText?: string;
+}) {
+  const [editing, setEditing] = useState<{ id: string; tab: 'options' | 'connection' } | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, IntegrationTestRes>>({});
+
   const test = async (r: Integration) => {
-    const res = await api<{ ok: boolean; error?: string }>(`${base}/${r.id}/test`, { method: 'POST' });
-    toast(res.ok ? `${r.name} is working.` : `${r.name}: ${res.error}`);
-    reload();
+    setTestingId(r.id);
+    try {
+      const res = await api<IntegrationTestRes>(`${base}/${r.id}/test`, { method: 'POST' });
+      setTestResults((prev) => ({ ...prev, [r.id]: res }));
+      const warnCount = res.warnings?.filter((w) => w.severity !== 'info').length ?? 0;
+      if (!res.ok) toast(`${r.name}: ${res.error}`);
+      else if (warnCount > 0) toast(`${r.name} connected${res.version ? ` (${res.version})` : ''} with ${warnCount} warning${warnCount === 1 ? '' : 's'}.`);
+      else toast(`${r.name} is working${res.version ? ` (${res.version})` : ''}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setTestingId(null);
+    }
   };
   const toggle = async (r: Integration) => {
     await api(`${base}/${r.id}`, { method: 'PATCH', json: { enabled: !r.enabled } }).catch((e: Error) => toast(e.message));
@@ -855,32 +1020,97 @@ function IntegrationList({ base, rows, reload, label, options, emptyText }: { ba
       {rows?.map((r) => {
         const failing = Boolean(r.disabledUntil && new Date(r.disabledUntil) > new Date());
         const rowOptions = typeof options === 'function' ? options(r) : options;
+        const connEdit = editFields?.(r);
+        const liveHealth = healthById?.get(r.id);
+        const testRes = testResults[r.id];
+        const diags = testRes?.warnings ?? liveHealth?.diagnostics ?? [];
+        const dirs = testRes?.info?.directories ?? liveHealth?.directories;
+        const errCount = diags.filter((d) => d.severity === 'error').length;
+        const warnCount = diags.filter((d) => d.severity === 'warning').length;
+        const isOpen = editing?.id === r.id;
         return (
-          <li key={r.id} className={`row${editing === r.id ? ' row-open' : ''}`}>
+          <li key={r.id} className={`row${isOpen ? ' row-open' : ''}`}>
             <div className="row-main">
               <span className="row-title">
                 {r.name}
                 {!r.enabled ? <StatusPill tone="muted">Paused</StatusPill>
-                  : failing ? <StatusPill tone="bad">Failing</StatusPill>
+                  : failing || (liveHealth && liveHealth.reachable === false) ? <StatusPill tone="bad">Unreachable</StatusPill>
+                  : errCount > 0 ? <StatusPill tone="bad">{errCount} {errCount === 1 ? 'issue' : 'issues'}</StatusPill>
+                  : warnCount > 0 ? <StatusPill tone="warn">{warnCount} {warnCount === 1 ? 'warning' : 'warnings'}</StatusPill>
+                  : (testRes?.version || liveHealth?.version) ? <StatusPill tone="ok">{testRes?.version || liveHealth?.version}</StatusPill>
                   : r.latencyMs ? <StatusPill tone="ok">{r.latencyMs} ms</StatusPill> : null}
               </span>
-              <small className="muted">{label(r)}</small>
+              <small className="muted">
+                {label(r)}
+                {r.category ? ` · category: ${r.category}` : ''}
+                {liveHealth?.freeSpaceBytes != null ? ` · ${bytes(liveHealth.freeSpaceBytes)} free` : ''}
+              </small>
               {failing && (
                 <small className="s-problem">
                   Not responding, retrying {new Date(r.disabledUntil!).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}{r.lastError ? `: ${r.lastError}` : ''}
                 </small>
               )}
+              {testRes && !testRes.ok && (
+                <div className="callout callout-bad" style={{ marginTop: '0.45rem' }}>
+                  <span className="s-problem">{testRes.error}</span>
+                </div>
+              )}
+              {diags.length > 0 && (
+                <DiagnosticCallouts
+                  diagnostics={diags}
+                  directories={dirs}
+                  clientId={base === '/download-clients' ? r.id : undefined}
+                  onMapped={() => { onMapped?.(); reload(); }}
+                />
+              )}
             </div>
             <div className="row-actions">
-              {rowOptions && rowOptions.length > 0 && <button className="pill pill-glass" aria-expanded={editing === r.id} onClick={() => setEditing(editing === r.id ? undefined : r.id)}>Options</button>}
-              <button className="pill pill-glass" onClick={() => test(r)}>Test</button>
-              <button className="pill pill-glass" onClick={() => toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
+              {connEdit && (
+                <button
+                  className="pill pill-glass"
+                  aria-expanded={editing?.id === r.id && editing.tab === 'connection'}
+                  onClick={() => setEditing(editing?.id === r.id && editing.tab === 'connection' ? null : { id: r.id, tab: 'connection' })}
+                >
+                  Edit
+                </button>
+              )}
+              {rowOptions && rowOptions.length > 0 && (
+                <button
+                  className="pill pill-glass"
+                  aria-expanded={editing?.id === r.id && editing.tab === 'options'}
+                  onClick={() => setEditing(editing?.id === r.id && editing.tab === 'options' ? null : { id: r.id, tab: 'options' })}
+                >
+                  Options
+                </button>
+              )}
+              <button className="pill pill-glass" disabled={testingId === r.id} onClick={() => void test(r)}>
+                {testingId === r.id ? 'Testing…' : 'Test'}
+              </button>
+              <button className="pill pill-glass" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
               <button className="pill pill-glass pill-danger" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
             </div>
-            {rowOptions && rowOptions.length > 0 && editing === r.id && (
+            {connEdit && editing?.id === r.id && editing.tab === 'connection' && (
               <div className="row-detail">
-                <Form submit="Save options" onCancel={() => setEditing(undefined)} fields={rowOptions} initial={toForm(rowOptions, r.options ?? {})}
-                  onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(rowOptions, v) } }); toast(`Saved ${r.name}.`); setEditing(undefined); reload(); }} />
+                <Form
+                  submit="Test and save"
+                  onCancel={() => setEditing(null)}
+                  fields={connEdit.fields}
+                  initial={connEdit.initial}
+                  onSubmit={async (v) => {
+                    const res = await api<IntegrationTestRes>(`${base}/${r.id}`, { method: 'PATCH', json: connEdit.buildPatch(v) });
+                    if (res.warnings?.length || res.info) setTestResults((prev) => ({ ...prev, [r.id]: { ...res, ok: true } }));
+                    toast(`Saved ${v.name || r.name}.`);
+                    setEditing(null);
+                    onMapped?.();
+                    reload();
+                  }}
+                />
+              </div>
+            )}
+            {rowOptions && rowOptions.length > 0 && editing?.id === r.id && editing.tab === 'options' && (
+              <div className="row-detail">
+                <Form submit="Save options" onCancel={() => setEditing(null)} fields={rowOptions} initial={toForm(rowOptions, r.options ?? {})}
+                  onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(rowOptions, v) } }); toast(`Saved ${r.name}.`); setEditing(null); reload(); }} />
               </div>
             )}
           </li>
@@ -893,6 +1123,8 @@ function IntegrationList({ base, rows, reload, label, options, emptyText }: { ba
 function Indexers() {
   const { data, reload } = useApi<Integration[]>('/indexers');
   const { data: clients } = useApi<Integration[]>('/download-clients');
+  const { data: health, reload: reloadHealth } = useApi<IntegrationHealthRes>('/system/integrations/health');
+  const [recentWarnings, setRecentWarnings] = useState<ClientDiagnostic[]>([]);
   const options: Field[] = [
     { name: 'enableRss', label: 'Watch its feed for new releases', type: 'checkbox' },
     { name: 'enableAutomaticSearch', label: 'Use it in automatic searches', type: 'checkbox' },
@@ -908,7 +1140,8 @@ function Indexers() {
     { name: 'proxyUrl', label: 'Proxy URL', type: 'url', placeholder: 'http://proxy:8080', hint: 'Optional HTTP proxy passed to FlareSolverr for this indexer.' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
   ];
-  const [mode, setMode] = useState<'prowlarr' | 'manual'>();
+  const [mode, setMode] = useState<'prowlarr' | 'jackett' | 'manual'>();
+  const healthById = new Map((health?.indexers ?? []).map((i) => [i.id, i]));
   return (
     <>
     <Panel
@@ -917,25 +1150,68 @@ function Indexers() {
       actions={
         <>
           <button className="pill pill-white" onClick={() => setMode(mode === 'prowlarr' ? undefined : 'prowlarr')}>Bring them in from Prowlarr</button>
+          <button className="pill pill-glass" onClick={() => setMode(mode === 'jackett' ? undefined : 'jackett')}>Bring them in from Jackett</button>
           <button className="pill pill-glass" onClick={() => setMode(mode === 'manual' ? undefined : 'manual')}>Add one by hand</button>
         </>
       }
     >
+      {recentWarnings.length > 0 && <DiagnosticCallouts diagnostics={recentWarnings} />}
       <IntegrationList
         base="/indexers"
         rows={data}
-        reload={reload}
+        reload={() => { reload(); reloadHealth(); }}
         options={options}
-        emptyText="No indexers configured yet. Import them in one step from Prowlarr or add a Torznab / Newznab indexer by hand."
-        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : r.implementation === 'slskd' ? 'Soulseek' : 'Torrent'}, ${new URL(r.settings.url).host}`}
+        healthById={healthById}
+        onMapped={reloadHealth}
+        editFields={(r) => ({
+          fields: [
+            { name: 'name', label: 'Name', required: true },
+            { name: 'url', label: 'Address', type: 'url', required: true },
+            { name: 'apiKey', label: 'API key', type: 'password', placeholder: 'Leave blank to keep saved key' },
+            { name: 'priority', label: 'Priority', type: 'number', hint: 'Lower numbers are preferred (default 25).' },
+          ],
+          initial: { name: r.name, url: r.settings.url ?? '', apiKey: '', priority: String(r.priority ?? 25) },
+          buildPatch: (v) => ({
+            name: v.name,
+            priority: Number(v.priority || 25),
+            settings: clean({ url: v.url, ...(v.apiKey ? { apiKey: v.apiKey } : {}) }),
+          }),
+        })}
+        emptyText="No indexers configured yet. Import them in one step from Prowlarr or Jackett, or add a Torznab / Newznab indexer by hand."
+        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : r.implementation === 'slskd' ? 'Soulseek' : 'Torrent'}, ${safeHost(r.settings.url)}`}
       />
       {mode === 'prowlarr' && (
         <div className="settings-subcard">
           <div className="subcard-head">
             <strong>Import from Prowlarr</strong>
           </div>
-          <Form submit="Bring in indexers" onCancel={() => setMode(undefined)} fields={[{ name: 'url', label: 'Prowlarr address', type: 'url', placeholder: 'http://192.168.1.10:9696', required: true }, { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Settings → General in Prowlarr.' }]}
-            onSubmit={async (v) => { const r = await api<{ added: number; total: number }>('/indexers/prowlarr', { json: v }); toast(`Added ${r.added} of ${r.total} indexers.`); setMode(undefined); reload(); }} />
+          <Form submit="Bring in indexers" onCancel={() => setMode(undefined)} fields={[{ name: 'url', label: 'Prowlarr address', type: 'url', placeholder: 'http://192.168.1.10:9696', required: true }, { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Settings → General in Prowlarr. Imports H&R ratios, seed times, and daily limits automatically.' }]}
+            onSubmit={async (v) => {
+              const r = await api<{ added: number; total: number; failingCount?: number; healthWarnings?: ClientDiagnostic[] }>('/indexers/prowlarr', { json: v });
+              setRecentWarnings(r.healthWarnings ?? []);
+              toast(`Added ${r.added} of ${r.total} indexers from Prowlarr.${r.failingCount ? ` (${r.failingCount} currently failing in Prowlarr)` : ''}`);
+              setMode(undefined);
+              reload();
+              reloadHealth();
+            }} />
+        </div>
+      )}
+      {mode === 'jackett' && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Import individual trackers from Jackett</strong>
+          </div>
+          <Form submit="Bring in trackers" onCancel={() => setMode(undefined)} fields={[
+            { name: 'url', label: 'Jackett address', type: 'url', placeholder: 'http://192.168.1.10:9117', required: true, hint: 'Imports each configured Jackett tracker separately instead of the slow /all aggregate feed.' },
+            { name: 'apiKey', label: 'Jackett API key', type: 'password', required: true, hint: 'Top-right corner of the Jackett dashboard.' },
+          ]}
+            onSubmit={async (v) => {
+              const r = await api<{ added: number; total: number }>('/indexers/jackett', { json: v });
+              toast(`Added ${r.added} of ${r.total} Jackett trackers.`);
+              setMode(undefined);
+              reload();
+              reloadHealth();
+            }} />
         </div>
       )}
       {mode === 'manual' && (
@@ -948,12 +1224,18 @@ function Indexers() {
             { name: 'name', label: 'Name', required: true },
             { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'https://indexer.example/api' },
             { name: 'apiKey', label: 'API key', type: 'password' },
-          ]} onSubmit={async (v) => { await api('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } }); setMode(undefined); reload(); }} />
+          ]} onSubmit={async (v) => {
+            const res = await api<IntegrationTestRes>('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } });
+            setRecentWarnings(res.warnings ?? []);
+            setMode(undefined);
+            reload();
+            reloadHealth();
+          }} />
         </div>
       )}
     </Panel>
     <IndexerHealthPanel />
-    <IndexerOpsPanel onIndexersChanged={reload} />
+    <IndexerOpsPanel onIndexersChanged={() => { reload(); reloadHealth(); }} />
     <BacklogHunterPanel />
     <ReleasePushPanel />
     <ExternalAppsBridgePanel />
@@ -974,18 +1256,67 @@ const CLIENTS: [string, string, 'user' | 'key' | 'password'][] = [
 ];
 function Clients() {
   const { data, reload } = useApi<Integration[]>('/download-clients');
+  const { data: health, reload: reloadHealth } = useApi<IntegrationHealthRes>('/system/integrations/health');
   const [impl, setImpl] = useState<string>();
+  const [recentWarnings, setRecentWarnings] = useState<{ clientId?: string; warnings: ClientDiagnostic[]; directories?: DirectoryCheck[] } | null>(null);
   const auth = CLIENTS.find((c) => c[0] === impl)?.[2];
+  const healthById = new Map((health?.clients ?? []).map((c) => [c.id, c]));
   return (
     <>
-    <Panel title="Download clients" lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client and imports them when they finish.">
+    <Panel
+      title="Download clients"
+      lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client, checks for auto-remove and download folder visibility issues, and imports them when they finish."
+      actions={
+        <button className="pill pill-glass" onClick={() => void api('/system/integrations/health/run', { method: 'POST' }).then(() => { reloadHealth(); toast('Checked download clients and folders.'); }).catch((e: Error) => toast(e.message))}>
+          Check client health
+        </button>
+      }
+    >
+      {health?.globalDiagnostics && health.globalDiagnostics.length > 0 && (
+        <DiagnosticCallouts diagnostics={health.globalDiagnostics} />
+      )}
+      {recentWarnings && recentWarnings.warnings.length > 0 && (
+        <DiagnosticCallouts
+          diagnostics={recentWarnings.warnings}
+          directories={recentWarnings.directories}
+          clientId={recentWarnings.clientId}
+          onMapped={() => { setRecentWarnings(null); reloadHealth(); reload(); }}
+        />
+      )}
       <IntegrationList
         base="/download-clients"
         rows={data}
-        reload={reload}
+        reload={() => { reload(); reloadHealth(); }}
+        healthById={healthById}
+        onMapped={reloadHealth}
         options={(r) => (r.implementation === 'slskd' ? CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused') : CLIENT_OPTION_FIELDS)}
+        editFields={(r) => {
+          const mode = CLIENTS.find((c) => c[0] === r.implementation)?.[2] ?? 'user';
+          return {
+            fields: [
+              { name: 'name', label: 'Name', required: true },
+              { name: 'url', label: 'Address', type: 'url', required: true },
+              ...(mode === 'user' ? [{ name: 'username', label: 'Username' }] : []),
+              ...(mode === 'key'
+                ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, placeholder: 'Leave blank to keep saved key' }]
+                : [{ name: 'password', label: 'Password', type: 'password' as const, placeholder: 'Leave blank to keep saved password' }]),
+              { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Must match the category configured in your client.' },
+            ],
+            initial: { name: r.name, url: r.settings.url ?? '', username: r.settings.username ?? '', password: '', apiKey: '', category: r.category ?? '' },
+            buildPatch: (v) => ({
+              name: v.name,
+              category: v.category ?? '',
+              settings: clean({
+                url: v.url,
+                ...(mode === 'user' ? { username: v.username ?? '' } : {}),
+                ...(v.password ? { password: v.password } : {}),
+                ...(v.apiKey ? { apiKey: v.apiKey } : {}),
+              }),
+            }),
+          };
+        }}
         emptyText="No download clients connected yet. Pick a torrent or Usenet client below to add one."
-        label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${new URL(r.settings.url).host}`}
+        label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${safeHost(r.settings.url)}`}
       />
       <div className="panel-sub">
         <h3 className="sub-label">Add a download client</h3>
@@ -1003,7 +1334,26 @@ function Clients() {
               ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
               ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
               { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps Muse 360’s downloads apart from everything else.' },
-            ]} onSubmit={async (v) => { await api('/download-clients', { json: { name: v.name, implementation: impl, category: v.category || undefined, settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '', category: v.category }) } }); setImpl(undefined); reload(); }} />
+            ]} onSubmit={async (v) => {
+              const res = await api<IntegrationTestRes & { id?: string }>('/download-clients', {
+                json: {
+                  name: v.name,
+                  implementation: impl,
+                  category: v.category || undefined,
+                  settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
+                },
+              });
+              if (res.warnings?.length) {
+                setRecentWarnings({ clientId: res.id, warnings: res.warnings, directories: res.info?.directories });
+                toast(`Connected ${v.name} with ${res.warnings.length} configuration note${res.warnings.length === 1 ? '' : 's'}.`);
+              } else {
+                setRecentWarnings(null);
+                toast(`Connected ${v.name}${res.version ? ` (${res.version})` : ''}.`);
+              }
+              setImpl(undefined);
+              reload();
+              reloadHealth();
+            }} />
           </div>
         )}
       </div>

@@ -164,13 +164,14 @@ export async function readCommon(api: ArrClient, app: SourceApp, url: string, ex
   if (status.appName && status.appName.toLowerCase() !== app) {
     throw new Error(`Expected ${app} at this address but found ${status.appName}.`);
   }
-  const [tags, rootFolders, qualityProfiles, customFormats, indexers, downloadClients, metadataProfiles] = await Promise.all([
+  const [tags, rootFolders, qualityProfiles, customFormats, indexers, downloadClients, remotePathMappings, metadataProfiles] = await Promise.all([
     api.get<ArrTag[]>('tag'),
     api.get<ArrRootFolder[]>('rootfolder'),
     api.get<ArrProfile[]>('qualityprofile'),
     api.optional<ArrProfile[]>('customformat', []),
     api.get<ArrProvider[]>('indexer'),
     api.get<ArrProvider[]>('downloadclient'),
+    api.optional<{ host?: string; remotePath?: string; localPath?: string }[]>('remotepathmapping', []),
     extraProfiles.metadata ? api.get<ArrProfile[]>('metadataprofile') : Promise.resolve(undefined),
   ]);
   const tagLabels = new Map(tags.map((t) => [t.id, t.label]));
@@ -183,6 +184,10 @@ export async function readCommon(api: ArrClient, app: SourceApp, url: string, ex
   if (metadataProfiles) plan.metadataProfiles = metadataProfiles.map(profile);
   plan.indexers = indexers.map((p) => mapProvider(p, tagLabels));
   plan.downloadClients = downloadClients.map((p) => mapProvider(p, tagLabels));
+  const mappings = remotePathMappings
+    .filter((m): m is { host: string; remotePath: string; localPath: string } => Boolean(m.remotePath && m.localPath))
+    .map((m) => ({ host: m.host ?? '', remotePath: m.remotePath, localPath: m.localPath }));
+  if (mappings.length) plan.remotePathMappings = mappings;
   plan.warnings.push(...maskedWarnings(plan));
   return { plan, tagLabels };
 }

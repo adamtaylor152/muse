@@ -1,5 +1,16 @@
-import { basicAuth, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
-import { clamp01, runTest, type AddRequest, type ClientSettings, type DownloadClient, type QueueItem, type QueueState, type TestResult } from '../types.ts';
+import { basicAuth, joinRemotePath, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
+import {
+  clamp01,
+  runTest,
+  type AddRequest,
+  type ClientDiagnostic,
+  type ClientInfo,
+  type ClientSettings,
+  type DownloadClient,
+  type QueueItem,
+  type QueueState,
+  type TestResult,
+} from '../types.ts';
 
 interface NgGroup {
   NZBID: number;
@@ -13,6 +24,7 @@ interface NgGroup {
   PausedSizeHi?: number;
   Status: string;
   DestDir?: string;
+  FinalDir?: string;
 }
 
 interface NgHistory {
@@ -23,15 +35,47 @@ interface NgHistory {
   FileSizeHi: number;
   Status: string;
   DestDir?: string;
+  FinalDir?: string;
   Kind?: string;
 }
 
+interface NgStatus {
+  DownloadPaused?: boolean;
+  PostPaused?: boolean;
+  ScanPaused?: boolean;
+  FreeDiskSpaceLo?: number;
+  FreeDiskSpaceHi?: number;
+  FreeDiskSpaceMB?: number;
+  NewsServers?: { ID: number; Active: boolean }[];
+}
+
+interface NgConfigEntry {
+  Name: string;
+  Value: string;
+}
+
 const big = (lo: number, hi: number): number => hi * 2 ** 32 + (lo >>> 0);
+const LOW_SPACE_BYTES = 1024 * 1024 * 1024;
 
 function groupState(g: NgGroup): QueueState {
   if (g.Status === 'PAUSED') return 'paused';
   if (g.Status === 'QUEUED') return 'queued';
   return 'downloading'; // DOWNLOADING, FETCHING and post-processing (PP_*, UNPACKING, MOVING, ...)
+}
+
+const FATAL_WARNINGS = new Set(['WARNING/PASSWORD', 'WARNING/DAMAGED', 'WARNING/SPACE', 'WARNING/HEALTH', 'WARNING/REPAIRABLE']);
+
+function historyErrorMessage(status: string): string | undefined {
+  if (status.startsWith('SUCCESS')) return undefined;
+  switch (status) {
+    case 'WARNING/PASSWORD': return 'NZBGet: archive is password-protected';
+    case 'WARNING/SPACE': return 'NZBGet: out of disk space during unpack';
+    case 'WARNING/DAMAGED': return 'NZBGet: download is damaged and PAR check is set to manual';
+    case 'WARNING/REPAIRABLE': return 'NZBGet: download needs PAR repair but ParRepair is disabled';
+    case 'WARNING/HEALTH': return 'NZBGet: download health dropped below critical threshold';
+    case 'FAILURE/FETCH': return 'NZBGet failed to fetch the NZB URL';
+    default: return `NZBGet reported ${status}`;
+  }
 }
 
 /** NZBGet JSON-RPC client (basic auth). */
@@ -55,8 +99,14 @@ export class NzbgetClient implements DownloadClient {
     });
     if (res.status === 401 || res.status === 403) throw new Error('Wrong username or password');
     if (!res.ok) throw new Error(`NZBGet returned HTTP ${res.status}`);
-    const body = (await res.json()) as { result: T; error?: { message?: string } | null };
-    if (body.error) throw new Error(body.error.message ?? 'NZBGet rejected the request');
+    const body = (await res.json()) as { result: T; error?: { code?: number; message?: string } | null };
+    if (body.error) {
+      const msg = body.error.message ?? 'NZBGet rejected the request';
+      if (body.error.code === 401 || /access denied/i.test(msg)) {
+        throw new Error('Access denied — use NZBGet’s ControlUsername or RestrictedUsername instead of the add-only AddUsername');
+      }
+      throw new Error(msg);
+    }
     return body.result;
   }
 
@@ -64,12 +114,158 @@ export class NzbgetClient implements DownloadClient {
     return runTest(() => this.rpc<string>('version'));
   }
 
+  async inspect(category?: string): Promise<ClientInfo> {
+    const version = await this.rpc<string>('version');
+    // Calling `status` also verifies the account isn't NZBGet's add-only `AddUsername` (which allows `version` but denies `status`).
+    const [status, configList] = await Promise.all([
+      this.rpc<NgStatus>('status'),
+      this.rpc<NgConfigEntry[]>('config').catch(() => null),
+    ]);
+
+    const diagnostics: ClientDiagnostic[] = [];
+    const cfg = new Map<string, string>((configList ?? []).map((e) => [e.Name, e.Value]));
+
+    const defaultDownloadDir = cfg.get('DestDir')?.trim() || undefined;
+    const appendCat = (cfg.get('AppendCategoryDir') ?? 'yes').toLowerCase() !== 'no';
+
+    // Parse Category1..N definitions.
+    const catDefs = new Map<string, { name: string; destDir: string; unpack: string }>();
+    for (const [key, val] of cfg) {
+      const m = /^Category(\d+)\.Name$/i.exec(key);
+      if (!m || !val.trim()) continue;
+      const idx = m[1]!;
+      catDefs.set(val.trim().toLowerCase(), {
+        name: val.trim(),
+        destDir: (cfg.get(`Category${idx}.DestDir`) ?? '').trim(),
+        unpack: (cfg.get(`Category${idx}.Unpack`) ?? '').trim().toLowerCase(),
+      });
+    }
+    const categoryNames = [...catDefs.values()].map((c) => c.name);
+
+    const keepHistory = cfg.get('KeepHistory');
+    if (keepHistory !== undefined && Number(keepHistory) === 0) {
+      diagnostics.push({
+        code: 'nzbget-keep-history-zero',
+        severity: 'error',
+        title: 'NZBGet has KeepHistory disabled (0 days)',
+        detail: 'With KeepHistory set to 0, NZBGet immediately removes completed downloads from history before Muse can import them.',
+        suggestion: 'In NZBGet → Settings → Download Queue, set KeepHistory to at least 7 days (30 recommended).',
+      });
+    }
+
+    const catName = category?.trim();
+    const matchedCat = catName ? catDefs.get(catName.toLowerCase()) : undefined;
+    let categoryDownloadDir: string | undefined;
+    if (catName) {
+      if (configList && !matchedCat) {
+        diagnostics.push({
+          code: 'nzbget-category-missing',
+          severity: 'warning',
+          title: `Category “${catName}” is not defined in NZBGet`,
+          detail: `NZBGet doesn’t have a “${catName}” category configured. Downloads may land in the default folder or lose their category.`,
+          suggestion: `Create category “${catName}” in NZBGet → Settings → Categories.`,
+        });
+      }
+      if (matchedCat?.destDir) {
+        categoryDownloadDir = matchedCat.destDir;
+      } else if (defaultDownloadDir) {
+        categoryDownloadDir = appendCat ? joinRemotePath(defaultDownloadDir, matchedCat?.name ?? catName) : defaultDownloadDir;
+      }
+    }
+
+    const globalUnpack = (cfg.get('Unpack') ?? 'yes').toLowerCase();
+    const effectiveUnpack = matchedCat?.unpack || globalUnpack;
+    if (effectiveUnpack === 'no') {
+      diagnostics.push({
+        code: 'nzbget-unpack-disabled',
+        severity: 'warning',
+        title: 'NZBGet automatic unpacking is disabled',
+        detail: 'NZBGet is configured with Unpack=no. Completed Usenet downloads may stay packed in RAR/7z archives.',
+        suggestion: 'Enable Unpack in NZBGet → Settings → Unpack (or rely on Muse’s auto-unpack).',
+      });
+    }
+
+    const healthCheck = (cfg.get('HealthCheck') ?? '').toLowerCase();
+    if (healthCheck === 'pause') {
+      diagnostics.push({
+        code: 'nzbget-health-pause',
+        severity: 'warning',
+        title: 'NZBGet pauses unhealthy downloads instead of deleting them',
+        detail: 'HealthCheck is set to “Pause”, which leaves broken Usenet releases stuck in the queue instead of failing them so Muse can grab a working replacement.',
+        suggestion: 'Set HealthCheck to “Delete” in NZBGet → Settings → Check and Repair.',
+      });
+    }
+
+    const parCheck = (cfg.get('ParCheck') ?? '').toLowerCase();
+    const parRepair = (cfg.get('ParRepair') ?? '').toLowerCase();
+    if (parCheck === 'manual' || parRepair === 'no') {
+      diagnostics.push({
+        code: 'nzbget-par-disabled',
+        severity: 'warning',
+        title: 'NZBGet automatic PAR repair is disabled',
+        detail: `ParCheck is “${parCheck || 'auto'}” and ParRepair is “${parRepair || 'yes'}”. Damaged Usenet articles won’t be repaired automatically.`,
+        suggestion: 'Set ParCheck=Auto and ParRepair=Yes in NZBGet → Settings → Check and Repair.',
+      });
+    }
+
+    if (Array.isArray(status.NewsServers) && !status.NewsServers.some((s) => s.Active)) {
+      diagnostics.push({
+        code: 'nzbget-no-servers',
+        severity: 'error',
+        title: 'NZBGet has no active news servers',
+        detail: 'No enabled Usenet server is configured in NZBGet, so downloads cannot start.',
+        suggestion: 'Enable at least one Usenet server in NZBGet → Settings → News-Servers.',
+      });
+    }
+
+    const paused = Boolean(status.DownloadPaused || status.PostPaused);
+    if (paused) {
+      diagnostics.push({
+        code: 'nzbget-paused',
+        severity: 'warning',
+        title: status.DownloadPaused ? 'NZBGet downloads are paused' : 'NZBGet post-processing is paused',
+        detail: status.DownloadPaused
+          ? 'NZBGet’s download queue is paused, so new grabs will wait until resumed.'
+          : 'NZBGet’s post-processor is paused, so finished downloads won’t unpack or complete for import.',
+        suggestion: 'Resume NZBGet from its web interface.',
+      });
+    }
+
+    const freeSpaceBytes = typeof status.FreeDiskSpaceLo === 'number' && typeof status.FreeDiskSpaceHi === 'number'
+      ? big(status.FreeDiskSpaceLo, status.FreeDiskSpaceHi)
+      : typeof status.FreeDiskSpaceMB === 'number' && status.FreeDiskSpaceMB >= 0
+        ? status.FreeDiskSpaceMB * 1024 * 1024
+        : undefined;
+    if (freeSpaceBytes !== undefined && freeSpaceBytes < LOW_SPACE_BYTES) {
+      diagnostics.push({
+        code: 'nzbget-low-space',
+        severity: 'warning',
+        title: 'NZBGet destination drive is nearly full',
+        detail: `Only ${Math.round(freeSpaceBytes / (1024 * 1024))} MB free on NZBGet’s DestDir disk.`,
+        suggestion: 'Free up space so unpacking and post-processing don’t fail.',
+      });
+    }
+
+    const downloadDirs = [...new Set([categoryDownloadDir, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
+    return {
+      version,
+      downloadDirs,
+      ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
+      ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
+      ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
+      paused,
+      ...(categoryNames.length ? { categories: categoryNames } : {}),
+      diagnostics,
+    };
+  }
+
   async add(req: AddRequest): Promise<{ id: string }> {
     const content = req.nzbFile ? toBase64(req.nzbFile) : req.url;
     if (!content) throw new Error('An NZB URL or file is required');
     const filename = req.name ?? (req.nzbFile ? 'release.nzb' : '');
+    const priority = req.priority === -1 ? -50 : req.priority === 1 ? 50 : 0;
     // append(NZBFilename, Content, Category, Priority, AddToTop, AddPaused, DupeKey, DupeScore, DupeMode, PPParameters)
-    const id = await this.rpc<number>('append', [filename, content, req.category ?? '', 0, false, Boolean(req.paused), '', 0, 'SCORE', []]);
+    const id = await this.rpc<number>('append', [filename, content, req.category ?? '', priority, false, Boolean(req.paused), '', 0, 'SCORE', []]);
     if (!(id > 0)) throw new Error('NZBGet did not accept the NZB');
     return { id: String(id) };
   }
@@ -88,14 +284,21 @@ export class NzbgetClient implements DownloadClient {
         state: groupState(g),
       };
       if (g.Category) item.category = g.Category;
-      if (g.DestDir) item.savePath = g.DestDir;
+      const dir = g.FinalDir?.trim() || g.DestDir?.trim();
+      if (dir) item.savePath = dir;
       return item;
     });
     const done = history
-      .filter((h) => (h.Kind ?? 'NZB') === 'NZB' && !h.Status.startsWith('DELETED'))
+      .filter((h) => {
+        const kind = h.Kind ?? 'NZB';
+        if (h.Status.startsWith('DELETED')) return false;
+        if (kind === 'NZB') return true;
+        // Surface failed URL fetches (e.g. broken indexer download link) so Muse can blocklist and retry!
+        return kind === 'URL' && h.Status.startsWith('FAILURE');
+      })
       .map((h): QueueItem => {
         const size = big(h.FileSizeLo, h.FileSizeHi);
-        const failed = h.Status.startsWith('FAILURE');
+        const failed = h.Status.startsWith('FAILURE') || FATAL_WARNINGS.has(h.Status);
         const item: QueueItem = {
           id: String(h.NZBID),
           name: h.Name,
@@ -105,12 +308,18 @@ export class NzbgetClient implements DownloadClient {
           state: failed ? 'failed' : 'completed',
         };
         if (h.Category) item.category = h.Category;
-        if (h.DestDir) item.savePath = h.DestDir;
-        if (!h.Status.startsWith('SUCCESS')) item.errorMessage = `NZBGet reported ${h.Status}`;
+        const dir = h.FinalDir?.trim() || h.DestDir?.trim();
+        if (dir) {
+          item.savePath = dir;
+          // NZBGet's FinalDir / DestDir already includes the NZB job subfolder — never append `Name`.
+          item.contentPath = dir;
+        }
+        const err = historyErrorMessage(h.Status);
+        if (err) item.errorMessage = err;
         return item;
       });
     const all = [...queued, ...done];
-    return category ? all.filter((i) => i.category === category) : all;
+    return category ? all.filter((i) => i.category?.toLowerCase() === category.toLowerCase()) : all;
   }
 
   async remove(id: string, deleteData: boolean): Promise<void> {

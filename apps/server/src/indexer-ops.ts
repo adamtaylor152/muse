@@ -1,5 +1,5 @@
-// Prowlarr Live Auto-Sync, Proxy/FlareSolverr Bridge, Aggregator Indexer Presets & Multi-Indexer Diagnostic Search.
-import { prowlarrIndexers } from '@muse/acquire';
+// Prowlarr & Jackett Live Auto-Sync, Proxy/FlareSolverr Bridge, Aggregator Indexer Presets & Multi-Indexer Diagnostic Search.
+import { jackettIndexers, prowlarrInspect, type ClientDiagnostic } from '@muse/acquire';
 import type { Aggregator } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, type QualityTarget } from '@muse/quality';
@@ -120,6 +120,25 @@ export type ProwlarrSyncConfig = {
   intervalHours: number;
   removeMissing: boolean;
   lastSyncAt?: string | null;
+  lastResult?: {
+    added: number;
+    updated: number;
+    disabled: number;
+    total: number;
+    version?: string;
+    failingCount?: number;
+    healthWarnings?: ClientDiagnostic[];
+    error?: string;
+  } | null;
+};
+
+export type JackettSyncConfig = {
+  enabled: boolean;
+  url: string;
+  apiKey?: string;
+  intervalHours: number;
+  removeMissing: boolean;
+  lastSyncAt?: string | null;
   lastResult?: { added: number; updated: number; disabled: number; total: number; error?: string } | null;
 };
 
@@ -152,11 +171,21 @@ export async function getProwlarrSyncConfig(db: pg.Pool): Promise<ProwlarrSyncCo
   };
 }
 
-/** Runs a live sync against the configured Prowlarr instance: adds new indexers, updates changed keys/names, and optionally disables removed ones. */
+/** Runs a live sync against the configured Prowlarr instance: adds new indexers (with H&R/limits), updates changed keys/names, and optionally disables removed ones. */
 export async function syncProwlarrIndexers(
   db: pg.Pool,
   opts: { force?: boolean; fetch?: typeof fetch } = {},
-): Promise<{ ran: boolean; added: number; updated: number; disabled: number; total: number; skippedReason?: string }> {
+): Promise<{
+  ran: boolean;
+  added: number;
+  updated: number;
+  disabled: number;
+  total: number;
+  version?: string;
+  failingCount?: number;
+  healthWarnings?: ClientDiagnostic[];
+  skippedReason?: string;
+}> {
   const cfg = await getProwlarrSyncConfig(db);
   if (!cfg.url || !cfg.apiKey) {
     return { ran: false, added: 0, updated: 0, disabled: 0, total: 0, skippedReason: 'Prowlarr sync URL/API key not configured' };
@@ -171,12 +200,119 @@ export async function syncProwlarrIndexers(
     }
   }
 
-  let list;
+  let insp;
   try {
-    list = await prowlarrIndexers({ url: cfg.url, apiKey: cfg.apiKey, fetch: opts.fetch });
+    insp = await prowlarrInspect({ url: cfg.url, apiKey: cfg.apiKey, fetch: opts.fetch });
   } catch (err) {
     const msg = (err as Error).message;
     await setSetting(db, 'prowlarr.sync', sealFields({
+      ...cfg,
+      lastSyncAt: new Date().toISOString(),
+      lastResult: { added: 0, updated: 0, disabled: 0, total: 0, error: msg },
+    }));
+    throw err;
+  }
+
+  const list = insp.indexers;
+  const { rows: existing } = await db.query<{
+    id: string; name: string; implementation: string; settings: { url?: string; apiKey?: string }; options: Record<string, unknown>; enabled: boolean; priority: number;
+  }>(`select id, name, implementation, settings, options, enabled, priority from indexer`);
+  const byUrl = new Map(existing.map((e) => [e.settings?.url ?? '', e]));
+  const seenUrls = new Set<string>();
+
+  let added = 0;
+  let updated = 0;
+  let disabled = 0;
+
+  for (const item of list) {
+    seenUrls.add(item.url);
+    const cur = byUrl.get(item.url);
+    if (!cur) {
+      await db.query(
+        `insert into indexer (name, implementation, settings, options, priority) values ($1, $2, $3, $4, $5)`,
+        [item.name, item.kind, sealFields({ url: item.url, apiKey: item.apiKey }), { ...(item.options ?? {}), managedBy: 'prowlarr' }, item.priority ?? 25],
+      );
+      added++;
+    } else if (cur.name !== item.name || cur.settings?.apiKey !== item.apiKey || cur.implementation !== item.kind || !cur.enabled || (item.priority !== undefined && cur.priority !== item.priority)) {
+      await db.query(
+        `update indexer set name = $2, implementation = $3, settings = $4, enabled = true, priority = coalesce($5, priority), options = options || '{"managedBy":"prowlarr"}'::jsonb where id = $1`,
+        [cur.id, item.name, item.kind, sealFields({ url: item.url, apiKey: item.apiKey }), item.priority ?? null],
+      );
+      updated++;
+    }
+  }
+
+  if (cfg.removeMissing) {
+    for (const cur of existing) {
+      if (cur.options?.managedBy === 'prowlarr' && cur.enabled && !seenUrls.has(cur.settings?.url ?? '')) {
+        await db.query(`update indexer set enabled = false where id = $1`, [cur.id]);
+        disabled++;
+      }
+    }
+  }
+
+  const lastResult = {
+    added,
+    updated,
+    disabled,
+    total: list.length,
+    ...(insp.version ? { version: insp.version } : {}),
+    failingCount: insp.failingCount,
+    ...(insp.healthWarnings.length ? { healthWarnings: insp.healthWarnings } : {}),
+  };
+  await setSetting(db, 'prowlarr.sync', sealFields({
+    ...cfg,
+    lastSyncAt: new Date().toISOString(),
+    lastResult,
+  }));
+  if (added || updated || disabled) {
+    await logActivity(db, {
+      kind: 'prowlarr-sync',
+      message: `Prowlarr sync: ${added} added, ${updated} updated, ${disabled} disabled (${list.length} total)`,
+    });
+    publish('activity', { kind: 'prowlarr-sync', ...lastResult });
+  }
+  return { ran: true, ...lastResult };
+}
+
+export async function getJackettSyncConfig(db: pg.Pool): Promise<JackettSyncConfig> {
+  const saved = (await getSetting<Partial<JackettSyncConfig>>(db, 'jackett.sync')) ?? {};
+  return {
+    enabled: Boolean(saved.enabled),
+    url: saved.url ?? '',
+    apiKey: saved.apiKey,
+    intervalHours: Math.max(1, Number(saved.intervalHours) || 6),
+    removeMissing: Boolean(saved.removeMissing),
+    lastSyncAt: saved.lastSyncAt ?? null,
+    lastResult: saved.lastResult ?? null,
+  };
+}
+
+/** Runs a live sync against the configured Jackett instance, importing each tracker individually via `t=indexers&configured=true`. */
+export async function syncJackettIndexers(
+  db: pg.Pool,
+  opts: { force?: boolean; fetch?: typeof fetch } = {},
+): Promise<{ ran: boolean; added: number; updated: number; disabled: number; total: number; skippedReason?: string }> {
+  const cfg = await getJackettSyncConfig(db);
+  if (!cfg.url || !cfg.apiKey) {
+    return { ran: false, added: 0, updated: 0, disabled: 0, total: 0, skippedReason: 'Jackett sync URL/API key not configured' };
+  }
+  if (!opts.force && !cfg.enabled) {
+    return { ran: false, added: 0, updated: 0, disabled: 0, total: 0, skippedReason: 'Jackett auto-sync is disabled' };
+  }
+  if (!opts.force && cfg.lastSyncAt) {
+    const elapsedMs = Date.now() - new Date(cfg.lastSyncAt).getTime();
+    if (elapsedMs < cfg.intervalHours * 3_600_000 - 60_000) {
+      return { ran: false, added: 0, updated: 0, disabled: 0, total: 0, skippedReason: 'Sync interval not elapsed yet' };
+    }
+  }
+
+  let list;
+  try {
+    list = await jackettIndexers({ url: cfg.url, apiKey: cfg.apiKey, fetch: opts.fetch });
+  } catch (err) {
+    const msg = (err as Error).message;
+    await setSetting(db, 'jackett.sync', sealFields({
       ...cfg,
       lastSyncAt: new Date().toISOString(),
       lastResult: { added: 0, updated: 0, disabled: 0, total: 0, error: msg },
@@ -200,12 +336,12 @@ export async function syncProwlarrIndexers(
     if (!cur) {
       await db.query(
         `insert into indexer (name, implementation, settings, options) values ($1, $2, $3, $4)`,
-        [item.name, item.kind, sealFields({ url: item.url, apiKey: item.apiKey }), { managedBy: 'prowlarr' }],
+        [item.name, item.kind, sealFields({ url: item.url, apiKey: item.apiKey }), { managedBy: 'jackett', minimumSeeders: item.privacy === 'private' ? 1 : 2 }],
       );
       added++;
     } else if (cur.name !== item.name || cur.settings?.apiKey !== item.apiKey || cur.implementation !== item.kind || !cur.enabled) {
       await db.query(
-        `update indexer set name = $2, implementation = $3, settings = $4, enabled = true, options = options || '{"managedBy":"prowlarr"}'::jsonb where id = $1`,
+        `update indexer set name = $2, implementation = $3, settings = $4, enabled = true, options = options || '{"managedBy":"jackett"}'::jsonb where id = $1`,
         [cur.id, item.name, item.kind, sealFields({ url: item.url, apiKey: item.apiKey })],
       );
       updated++;
@@ -214,7 +350,7 @@ export async function syncProwlarrIndexers(
 
   if (cfg.removeMissing) {
     for (const cur of existing) {
-      if (cur.options?.managedBy === 'prowlarr' && cur.enabled && !seenUrls.has(cur.settings?.url ?? '')) {
+      if (cur.options?.managedBy === 'jackett' && cur.enabled && !seenUrls.has(cur.settings?.url ?? '')) {
         await db.query(`update indexer set enabled = false where id = $1`, [cur.id]);
         disabled++;
       }
@@ -222,17 +358,17 @@ export async function syncProwlarrIndexers(
   }
 
   const lastResult = { added, updated, disabled, total: list.length };
-  await setSetting(db, 'prowlarr.sync', sealFields({
+  await setSetting(db, 'jackett.sync', sealFields({
     ...cfg,
     lastSyncAt: new Date().toISOString(),
     lastResult,
   }));
   if (added || updated || disabled) {
     await logActivity(db, {
-      kind: 'prowlarr-sync',
-      message: `Prowlarr sync: ${added} added, ${updated} updated, ${disabled} disabled (${list.length} total)`,
+      kind: 'jackett-sync',
+      message: `Jackett sync: ${added} added, ${updated} updated, ${disabled} disabled (${list.length} total)`,
     });
-    publish('activity', { kind: 'prowlarr-sync', ...lastResult });
+    publish('activity', { kind: 'jackett-sync', ...lastResult });
   }
   return { ran: true, ...lastResult };
 }
@@ -418,6 +554,71 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run Prowlarr sync' });
     try {
       return await syncProwlarrIndexers(db, { force: true, fetch: f });
+    } catch (err) {
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
+  /** Read Jackett live auto-sync configuration (API key redacted). */
+  app.get('/api/indexers/jackett/sync', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view Jackett sync' });
+    const cfg = await getJackettSyncConfig(db);
+    return {
+      enabled: cfg.enabled,
+      url: cfg.url,
+      hasApiKey: Boolean(cfg.apiKey),
+      intervalHours: cfg.intervalHours,
+      removeMissing: cfg.removeMissing,
+      lastSyncAt: cfg.lastSyncAt,
+      lastResult: cfg.lastResult,
+    };
+  });
+
+  /** Save Jackett live auto-sync configuration (preserves stored sealed API key if omitted). */
+  app.put<{ Body: { enabled?: boolean; url?: string; apiKey?: string; intervalHours?: number; removeMissing?: boolean } }>('/api/indexers/jackett/sync', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          enabled: { type: 'boolean' },
+          url: { type: 'string', maxLength: 500 },
+          apiKey: { type: 'string', maxLength: 300 },
+          intervalHours: { type: 'integer', minimum: 1, maximum: 168 },
+          removeMissing: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can configure Jackett sync' });
+    const cur = await getJackettSyncConfig(db);
+    const nextUrl = req.body.url !== undefined ? validateHttpEndpoint(req.body.url) : cur.url;
+    const nextKey = req.body.apiKey !== undefined ? req.body.apiKey.trim() : cur.apiKey;
+    const next: JackettSyncConfig = {
+      ...cur,
+      ...(req.body.enabled !== undefined ? { enabled: req.body.enabled } : {}),
+      ...(req.body.intervalHours !== undefined ? { intervalHours: req.body.intervalHours } : {}),
+      ...(req.body.removeMissing !== undefined ? { removeMissing: req.body.removeMissing } : {}),
+      url: nextUrl,
+      apiKey: nextKey,
+    };
+    await setSetting(db, 'jackett.sync', sealFields(next));
+    return {
+      enabled: next.enabled,
+      url: next.url,
+      hasApiKey: Boolean(next.apiKey),
+      intervalHours: next.intervalHours,
+      removeMissing: next.removeMissing,
+      lastSyncAt: next.lastSyncAt,
+      lastResult: next.lastResult,
+    };
+  });
+
+  /** Trigger a Jackett live sync right now. */
+  app.post('/api/indexers/jackett/sync/run', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run Jackett sync' });
+    try {
+      return await syncJackettIndexers(db, { force: true, fetch: f });
     } catch (err) {
       return reply.code(502).send({ error: (err as Error).message });
     }

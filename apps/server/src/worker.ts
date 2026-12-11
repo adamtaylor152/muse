@@ -15,7 +15,8 @@ import { importPlexHistory, refreshPlays } from './plays.ts';
 import { runHunterCycle } from './backlog-hunter.ts';
 import { syncCompanion4k } from './companion-4k.ts';
 import { sendNewsletterDigest } from './newsletter.ts';
-import { syncProwlarrIndexers } from './indexer-ops.ts';
+import { syncJackettIndexers, syncProwlarrIndexers } from './indexer-ops.ts';
+import { auditIntegrations } from './integration-health.ts';
 import { enforceShareExpiries } from './plex-sharing.ts';
 import { fetchMissingSubtitles } from './subtitles.ts';
 import { syncSmartCollections } from './smart-collections.ts';
@@ -144,6 +145,8 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'backlog-hunter': async () => { await runHunterCycle(db, { mode: 'scheduled' }); },
     'sync-companion-4k': async () => { await syncCompanion4k(db, { fetch: f }); },
     'sync-prowlarr': async () => { await syncProwlarrIndexers(db, { fetch: f }); },
+    'sync-jackett': async () => { await syncJackettIndexers(db, { fetch: f }); },
+    'check-integrations': async () => { await auditIntegrations(db, { fetch: f, updateAttention: true }); },
     'plex-share-expiry': async () => { await enforceShareExpiries(db, f); },
     'fetch-subtitles': async ({ workId }) => { await fetchMissingSubtitles(db, f, { workId: workId ? String(workId) : undefined, agg }); },
     'sync-smart-collections': async () => { await syncSmartCollections(db, f); },

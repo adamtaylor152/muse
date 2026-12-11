@@ -145,7 +145,7 @@ export async function recordIndexerOutcome(
     return;
   }
 
-  const isRateOrServer = /429|rate|50[0-4]|timeout|abort|ECONN|ENOTFOUND|failed/i.test(result.error ?? '');
+  const isRateOrServer = /429|rate|limit reached|quota|50[0-4]|timeout|abort|ECONN|ENOTFOUND|failed|cloudflare|disabled/i.test(result.error ?? '');
   const errText = (result.error ?? 'Indexer request failed').slice(0, 400);
   await db.query(
     `insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, updated_at)

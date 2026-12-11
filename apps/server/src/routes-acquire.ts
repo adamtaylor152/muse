@@ -1,13 +1,13 @@
-import { join } from 'node:path';
 import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
-import { prowlarrIndexers, type IndexerRelease } from '@muse/acquire';
+import { jackettIndexers, prowlarrInspect, type IndexerRelease } from '@muse/acquire';
 import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
-import { resetIndexerHealth } from './indexer-health.ts';
+import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
+import { auditDownloadClient } from './integration-health.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
@@ -40,19 +40,50 @@ importHooks.qualityProfiles = async (db, plan) => {
 
 function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' | 'download_client', f?: Fetch) {
   const base = table === 'indexer' ? '/api/indexers' : '/api/download-clients';
-  const make = (r: IntegrationRow) => (table === 'indexer' ? indexerFor(r, f) : clientFor(r, f));
+  const stripClientCategory = (settings: Record<string, unknown>) => {
+    if (table !== 'download_client') return settings;
+    const { category: _ignored, ...rest } = settings;
+    return rest;
+  };
   const test = async (r: IntegrationRow) => {
     try {
       if (table === 'indexer') {
-        await (make(r) as ReturnType<typeof indexerFor>).caps(true);
-        return { ok: true as const };
+        const idx = indexerFor(r, f);
+        const res = await idx.test();
+        if (res.ok && r.id) {
+          const lat = idx.lastLatencyMs ?? 1;
+          await db.query(
+            `update indexer set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, latency_ms = $2 where id = $1`,
+            [r.id, lat],
+          ).catch(() => undefined);
+          await recordIndexerOutcome(db, r.id, { ok: true, latencyMs: lat }).catch(() => undefined);
+        }
+        return res;
       }
-      return await (make(r) as ReturnType<typeof clientFor>).test();
+      const report = await auditDownloadClient(db, { ...r, enabled: true }, f);
+      if (!report.reachable) {
+        return { ok: false as const, error: report.error ?? `Can’t reach ${r.name}` };
+      }
+      return {
+        ok: true as const,
+        ...(report.version ? { version: report.version } : {}),
+        ...(report.diagnostics.length ? { warnings: report.diagnostics } : {}),
+        info: {
+          version: report.version ?? undefined,
+          apiVersion: report.apiVersion ?? undefined,
+          defaultDownloadDir: report.defaultDownloadDir ?? undefined,
+          categoryDownloadDir: report.categoryDownloadDir ?? undefined,
+          freeSpaceBytes: report.freeSpaceBytes ?? undefined,
+          paused: report.paused,
+          directories: report.directories,
+        },
+      };
     } catch (err) {
       return { ok: false as const, error: (err as Error).message };
     }
   };
   const cols = table === 'indexer' ? 'id, name, implementation, settings, options, enabled, priority, last_ok_at as "lastOkAt", last_error as "lastError", latency_ms as "latencyMs", failures, disabled_until as "disabledUntil"' : 'id, name, implementation, settings, options, enabled, category';
+  const selectRowCols = table === 'indexer' ? 'id, name, implementation, settings, options, enabled, priority' : 'id, name, implementation, settings, options, enabled, category';
   const defaults = table === 'indexer' ? INDEXER_OPTIONS : CLIENT_OPTIONS;
 
   app.get(base, async () => (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings), options: { ...defaults, ...r.options } })));
@@ -63,7 +94,11 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     if (table === 'download_client' && req.body.implementation.toLowerCase() === 'slskd' && req.body.options?.addPaused === true) {
       return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
     }
-    const r = { id: '', enabled: true, ...req.body } as IntegrationRow;
+    const cleanSettings = stripClientCategory(req.body.settings);
+    const category = table === 'download_client'
+      ? (req.body.category?.trim() || (typeof req.body.settings.category === 'string' && req.body.settings.category.trim()) || 'muse')
+      : undefined;
+    const r = { id: '', enabled: true, ...req.body, settings: cleanSettings, ...(category !== undefined ? { category } : {}) } as IntegrationRow;
     let result;
     try {
       result = await test(r);
@@ -72,31 +107,62 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     }
     if (!result.ok) return reply.code(400).send({ error: result.error });
     const { rows: [row] } = table === 'indexer'
-      ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), req.body.options ?? {}, r.enabled, req.body.priority ?? 25])
-      : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(r.settings), req.body.options ?? {}, r.enabled, req.body.category ?? 'muse']);
+      ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), req.body.options ?? {}, r.enabled, req.body.priority ?? 25])
+      : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), req.body.options ?? {}, r.enabled, category]);
     return reply.code(201).send({ id: row.id, ...result });
   });
 
   /** Secrets left out of the body keep their stored value. */
   app.patch<{ Params: { id: string }; Body: { name?: string; settings?: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(`${base}/:id`, {
-    schema: { params: uuidParam, body: { type: 'object', properties: { options: optionsSchema(table) } } },
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string', minLength: 1, maxLength: 120 },
+          settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' } } },
+          options: optionsSchema(table),
+          enabled: { type: 'boolean' },
+          priority: { type: 'integer' },
+          category: { type: 'string', maxLength: 120 },
+        },
+      },
+    },
   }, async (req, reply) => {
-    const { rows: [cur] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from ${table} where id = $1`, [req.params.id]);
+    const { rows: [cur] } = await db.query<IntegrationRow>(`select ${selectRowCols} from ${table} where id = $1`, [req.params.id]);
     if (!cur) return reply.code(404).send({ error: 'Not found' });
     if (table === 'download_client' && cur.implementation.toLowerCase() === 'slskd' && req.body.options?.addPaused === true) {
       return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
     }
-    const incoming = Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null)))));
-    const next = { ...cur, ...req.body, settings: { ...cur.settings, ...incoming } };
-    if (req.body.settings || req.body.enabled) {
-      const result = await test(next);
-      if (!result.ok) return reply.code(400).send({ error: result.error });
+    const incoming = stripClientCategory(
+      Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null))))),
+    );
+    const nextOptions = { ...(cur.options ?? {}), ...(req.body.options ?? {}) };
+    const nextCategory = req.body.category !== undefined ? req.body.category.trim() : cur.category;
+    const next: IntegrationRow = {
+      ...cur,
+      ...req.body,
+      settings: stripClientCategory({ ...cur.settings, ...incoming }),
+      options: nextOptions,
+      ...(table === 'download_client' ? { category: nextCategory } : {}),
+    };
+    let testResult: Awaited<ReturnType<typeof test>> | undefined;
+    const needsTest = Boolean(
+      req.body.settings
+      || req.body.enabled === true
+      || (table === 'download_client' && req.body.category !== undefined && next.enabled)
+      || (table === 'indexer' && req.body.options?.flaresolverrUrl !== undefined && next.enabled),
+    );
+    if (needsTest) {
+      testResult = await test(next);
+      if (!testResult.ok) return reply.code(400).send({ error: testResult.error });
     }
     await db.query(
       table === 'indexer'
         ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), options = options || $6, failures = 0, disabled_until = null where id = $1`
         : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category), options = options || $6 where id = $1`,
-      [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : req.body.category ?? null, req.body.options ?? {}],
+      [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : (req.body.category !== undefined ? nextCategory : null), req.body.options ?? {}],
     );
     if (table === 'indexer' && next.name !== cur.name) {
       await db.query(
@@ -106,7 +172,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
         [cur.name, next.name, cur.id],
       );
     }
-    return { ok: true };
+    return { ok: true, ...(testResult?.ok ? testResult : {}) };
   });
 
   app.delete<{ Params: { id: string } }>(`${base}/:id`, { schema: { params: uuidParam } }, async (req, reply) => {
@@ -115,7 +181,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
   });
 
   app.post<{ Params: { id: string } }>(`${base}/:id/test`, { schema: { params: uuidParam } }, async (req, reply) => {
-    const { rows: [r] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from ${table} where id = $1`, [req.params.id]);
+    const { rows: [r] } = await db.query<IntegrationRow>(`select ${selectRowCols} from ${table} where id = $1`, [req.params.id]);
     return r ? test(r) : reply.code(404).send({ error: 'Not found' });
   });
 }
@@ -129,13 +195,42 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return 'MUSE will use it on the next search.';
   };
 
-  /** Adds every indexer Prowlarr manages (as Torznab/Newznab endpoints through Prowlarr). */
+  /** Adds every indexer Prowlarr manages (as Torznab/Newznab endpoints through Prowlarr), importing priority and H&R/limit rules. */
   app.post<{ Body: { url: string; apiKey: string } }>('/api/indexers/prowlarr', {
+    schema: { body: { type: 'object', required: ['url', 'apiKey'], properties: { url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string', minLength: 1 } } } },
+  }, async (req, reply) => {
+    let insp;
+    try {
+      insp = await prowlarrInspect({ ...req.body, fetch: f });
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    let added = 0;
+    for (const i of insp.indexers) {
+      const exists = await db.query(`select 1 from indexer where settings->>'url' = $1`, [i.url]);
+      if (exists.rowCount) continue;
+      await db.query(
+        `insert into indexer (name, implementation, settings, options, priority) values ($1, $2, $3, $4, $5)`,
+        [i.name, i.kind, sealFields({ url: i.url, apiKey: i.apiKey }), { ...(i.options ?? {}), managedBy: 'prowlarr' }, i.priority ?? 25],
+      );
+      added++;
+    }
+    return {
+      added,
+      total: insp.indexers.length,
+      ...(insp.version ? { version: insp.version } : {}),
+      failingCount: insp.failingCount,
+      ...(insp.healthWarnings.length ? { healthWarnings: insp.healthWarnings } : {}),
+    };
+  });
+
+  /** Discovers and adds every configured Jackett tracker individually (avoiding Jackett's slow /all aggregate endpoint). */
+  app.post<{ Body: { url: string; apiKey: string } }>('/api/indexers/jackett', {
     schema: { body: { type: 'object', required: ['url', 'apiKey'], properties: { url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string', minLength: 1 } } } },
   }, async (req, reply) => {
     let list;
     try {
-      list = await prowlarrIndexers({ ...req.body, fetch: f });
+      list = await jackettIndexers({ ...req.body, fetch: f });
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
@@ -143,7 +238,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     for (const i of list) {
       const exists = await db.query(`select 1 from indexer where settings->>'url' = $1`, [i.url]);
       if (exists.rowCount) continue;
-      await db.query(`insert into indexer (name, implementation, settings) values ($1, $2, $3)`, [i.name, i.kind, sealFields({ url: i.url, apiKey: i.apiKey })]);
+      await db.query(
+        `insert into indexer (name, implementation, settings, options) values ($1, $2, $3, $4)`,
+        [i.name, i.kind, sealFields({ url: i.url, apiKey: i.apiKey }), { managedBy: 'jackett', minimumSeeders: i.privacy === 'private' ? 1 : 2 }],
+      );
       added++;
     }
     return { added, total: list.length };
@@ -359,7 +457,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (!item || !['completed', 'seeding'].includes(item.state)) return reply.code(409).send({ error: 'That download hasn’t finished yet' });
     await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [req.params.id]);
     const { rows: [g] } = await db.query<{ client_id: string }>(`select client_id from grab where id = $1`, [req.params.id]);
-    const remote = item.savePath ? join(item.savePath, item.name) : null;
+    const remote = downloadRemotePath(item);
     await enqueue(db, 'import-download', { grabId: req.params.id, path: remote && g ? await localPath(db, g.client_id, remote) : remote, remote }, { dedupeKey: `import-download:${req.params.id}` });
     return reply.code(202).send({ queued: true });
   });
