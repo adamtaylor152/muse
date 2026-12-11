@@ -19,7 +19,14 @@ export type PlayableTrack = {
   album?: string | null;
   coverUrl?: string | null;
   fileId?: string | null;
+  workId?: string | null;
+  mbid?: string | null;
+  albumMbid?: string | null;
   durationMs?: number | null;
+  audioFormat?: string | null;
+  bitDepth?: number | null;
+  sampleRateKhz?: number | null;
+  bitrateKbps?: number | null;
 };
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -210,7 +217,14 @@ type PlayerState = {
   album?: string | null;
   coverUrl?: string | null;
   fileId?: string | null;
+  workId?: string | null;
+  mbid?: string | null;
+  albumMbid?: string | null;
   durationMs?: number | null;
+  audioFormat?: string | null;
+  bitDepth?: number | null;
+  sampleRateKhz?: number | null;
+  bitrateKbps?: number | null;
   isFullTrack: boolean;
   url?: string;
   loading: boolean;
@@ -224,6 +238,7 @@ type PlayerState = {
   lyricsOpen: boolean;
   queueOpen: boolean;
   eqOpen?: boolean;
+  stageOpen?: boolean;
   eq?: EqConfig;
   crossfadeSec: PlayerPrefs['crossfadeSec'];
   repeat: RepeatMode;
@@ -337,7 +352,7 @@ function fallbackAccentRgb(seed: string): string {
 }
 
 /** Extracts a vibrant album-art accent RGB triplet via a tiny offscreen canvas, with deterministic fallback. */
-function useArtAccent(coverUrl: string | null | undefined, seed: string): string {
+export function useArtAccent(coverUrl: string | null | undefined, seed: string): string {
   const [accent, setAccent] = useState<string>(() => (coverUrl && accentCache.get(coverUrl)) || fallbackAccentRgb(seed));
   useEffect(() => {
     const fallback = fallbackAccentRgb(seed);
@@ -917,6 +932,137 @@ export function togglePlayerEq() {
   setPreview({ ...previewState, eqOpen: next, eq: eqConfig, lyricsOpen: next ? false : previewState.lyricsOpen, queueOpen: next ? false : previewState.queueOpen });
 }
 
+export function togglePlayerStage(force?: boolean) {
+  if (!previewState) return;
+  const next = force ?? !previewState.stageOpen;
+  setPreview({ ...previewState, stageOpen: next });
+}
+
+// ---------- Reactive Music Likes Store (Synced with /api/music/likes) ----------
+type LikesSnapshot = { keys: Set<string>; trackCount: number; loaded: boolean };
+let likesSnap: LikesSnapshot = { keys: new Set(), trackCount: 0, loaded: false };
+let likesFetchInFlight: Promise<void> | null = null;
+const likesSubs = new Set<() => void>();
+const emitLikes = () => likesSubs.forEach((l) => l());
+
+export function refreshMusicLikes() {
+  if (likesFetchInFlight) return likesFetchInFlight;
+  likesFetchInFlight = api<{ keys: string[]; trackCount: number }>('/music/likes/keys')
+    .then((d) => {
+      likesSnap = { keys: new Set(d.keys), trackCount: d.trackCount, loaded: true };
+      emitLikes();
+    })
+    .catch(() => {
+      likesSnap = { ...likesSnap, loaded: true };
+      emitLikes();
+    })
+    .finally(() => {
+      likesFetchInFlight = null;
+    });
+  return likesFetchInFlight;
+}
+
+export function useMusicLikes() {
+  const snap = useSyncExternalStore((l) => (likesSubs.add(l), () => likesSubs.delete(l)), () => likesSnap);
+  useEffect(() => {
+    if (!likesSnap.loaded && !likesFetchInFlight) void refreshMusicLikes();
+  }, []);
+  return snap;
+}
+
+export function trackLikeTargetId(track: { key?: string; fileId?: string | null; mbid?: string | null }): string {
+  if (track.fileId) return `file:${track.fileId}`;
+  if (track.mbid) return `mbid:${track.mbid}`;
+  return track.key || '';
+}
+
+export function isTrackLiked(snap: LikesSnapshot, track: { key?: string; fileId?: string | null; mbid?: string | null }): boolean {
+  if (track.fileId && (snap.keys.has(`track:file:${track.fileId}`) || snap.keys.has(`track:${track.fileId}`))) return true;
+  const tid = trackLikeTargetId(track);
+  return Boolean(tid && snap.keys.has(`track:${tid}`));
+}
+
+export async function toggleTrackLike(track: {
+  key?: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  coverUrl?: string | null;
+  fileId?: string | null;
+  workId?: string | null;
+  mbid?: string | null;
+  albumMbid?: string | null;
+  durationMs?: number | null;
+}) {
+  const targetId = trackLikeTargetId(track);
+  if (!targetId) return;
+  const currentlyLiked = isTrackLiked(likesSnap, track);
+  const nextKeys = new Set(likesSnap.keys);
+  if (currentlyLiked) {
+    nextKeys.delete(`track:${targetId}`);
+    if (track.fileId) {
+      nextKeys.delete(`track:file:${track.fileId}`);
+      nextKeys.delete(`track:${track.fileId}`);
+    }
+    likesSnap = { keys: nextKeys, trackCount: Math.max(0, likesSnap.trackCount - 1), loaded: true };
+    emitLikes();
+    try {
+      await api(`/music/likes/track/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
+      toast(`Removed “${track.title}” from Liked Songs.`);
+    } catch (e) {
+      void refreshMusicLikes();
+      toast((e as Error).message);
+    }
+  } else {
+    nextKeys.add(`track:${targetId}`);
+    if (track.fileId) {
+      nextKeys.add(`track:file:${track.fileId}`);
+      nextKeys.add(`track:${track.fileId}`);
+    }
+    likesSnap = { keys: nextKeys, trackCount: likesSnap.trackCount + 1, loaded: true };
+    emitLikes();
+    try {
+      await api('/music/likes', {
+        method: 'PUT',
+        json: {
+          kind: 'track',
+          targetId,
+          title: track.title,
+          artistName: track.artist,
+          albumTitle: track.album ?? null,
+          coverUrl: track.coverUrl ?? null,
+          fileId: track.fileId ?? null,
+          workId: track.workId ?? null,
+          mbid: track.mbid ?? null,
+          albumMbid: track.albumMbid ?? null,
+          durationMs: track.durationMs ?? null,
+        },
+      });
+      toast(`Saved “${track.title}” to Liked Songs.`);
+    } catch (e) {
+      void refreshMusicLikes();
+      toast((e as Error).message);
+    }
+  }
+}
+
+export function formatQualityLabel(track: {
+  isFullTrack?: boolean;
+  fileId?: string | null;
+  audioFormat?: string | null;
+  bitDepth?: number | null;
+  sampleRateKhz?: number | null;
+}): string {
+  if (!track.fileId && track.isFullTrack === false) return '30s preview';
+  const fmt = (track.audioFormat ?? '').toUpperCase();
+  if (track.bitDepth && track.sampleRateKhz) {
+    const codec = fmt.includes('FLAC') ? 'FLAC' : fmt.includes('ALAC') ? 'ALAC' : fmt.includes('WAV') ? 'WAV' : fmt || 'FLAC';
+    return `${track.bitDepth}/${track.sampleRateKhz} ${codec}`;
+  }
+  if (fmt) return fmt.replace('FLAC-24BIT', '24-bit FLAC').replace('MP3-', 'MP3 ');
+  return track.fileId ? 'Full track' : '30s preview';
+}
+
 export async function toggleCurrentPlayback() {
   if (!previewState) return;
   await toggleMusicPreview(
@@ -1076,7 +1222,7 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
   );
 }
 
-function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean }) {
+export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline = false }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean; inline?: boolean }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const qs = useMemo(() => new URLSearchParams({
@@ -1171,7 +1317,7 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
   }, [isFullTrack, activeIdx, track.key]);
 
   return (
-    <div className="lyrics-drawer" role="region" aria-label={`Lyrics for ${track.title}`}>
+    <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer'} role="region" aria-label={`Lyrics for ${track.title}`}>
       <div className="lyrics-drawer-head">
         <div>
           <strong>{track.title}</strong>
@@ -1186,9 +1332,9 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
             <button type="button" className="link-btn" onClick={downloadLrc}>Export .lrc</button>
           )}
           {admin && track.fileId && (
-            <button type="button" className="link-btn" onClick={openEditor}>{editing ? 'Cancel edit' : 'Edit / Upload .lrc'}</button>
+            <button type="button" className="link-btn" onClick={openEditor}>{editing ? 'Cancel edit' : 'Edit .lrc'}</button>
           )}
-          <button type="button" className="link-btn" onClick={togglePlayerLyrics}>Hide</button>
+          {!inline && <button type="button" className="link-btn" onClick={togglePlayerLyrics}>Hide</button>}
         </div>
       </div>
       {editing && track.fileId ? (
@@ -1246,7 +1392,7 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
   );
 }
 
-function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; currentIndex: number }) {
+export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { queue: PlayableTrack[]; currentIndex: number; inline?: boolean }) {
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
   const [savingPl, setSavingPl] = useState(false);
   const saveQueueAsPlaylist = async () => {
@@ -1278,7 +1424,7 @@ function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; cu
     }
   };
   return (
-    <div className="lyrics-drawer queue-drawer" role="region" aria-label="Play queue">
+    <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer queue-drawer'} role="region" aria-label="Play queue">
       <div className="lyrics-drawer-head">
         <div>
           <strong>Up next</strong>
@@ -1293,7 +1439,7 @@ function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; cu
           {upNextCount > 0 && (
             <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
           )}
-          <button type="button" className="link-btn" onClick={togglePlayerQueue}>Hide</button>
+          {!inline && <button type="button" className="link-btn" onClick={togglePlayerQueue}>Hide</button>}
         </div>
       </div>
       <ol className="queue-list">
@@ -1381,8 +1527,105 @@ function PlayerEqDrawer({ eq }: { eq: EqConfig }) {
   );
 }
 
+function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; accentRgb: string; liked: boolean }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') togglePlayerStage(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const hasQueue = cur.queue.length > 1;
+  const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
+  const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
+  return (
+    <div
+      className="music-stage-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Now playing ${cur.title}`}
+      style={{ ['--player-accent' as string]: accentRgb }}
+    >
+      {cur.coverUrl && <img className="music-stage-bg" src={img(cur.coverUrl, { w: 500 })} alt="" aria-hidden="true" />}
+      <div className="music-stage-scrim" aria-hidden="true" />
+      <div className="music-stage-top">
+        <div className="toolbar" style={{ gap: 8 }}>
+          <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
+          {cur.eq?.normalize && <span className="tag">Normalized</span>}
+          {cur.crossfadeSec > 0 && <span className="tag">Crossfade {cur.crossfadeSec}s</span>}
+        </div>
+        <button type="button" className="pill pill-glass pill-sm" onClick={() => togglePlayerStage(false)}>
+          Exit Stage (Esc)
+        </button>
+      </div>
+      <div className="music-stage-body">
+        <div className="music-stage-left">
+          <div className="music-stage-art-wrap">
+            {cur.coverUrl ? (
+              <img className="music-stage-art" src={img(cur.coverUrl, { w: 600 })} alt="" />
+            ) : (
+              <div className="music-stage-art music-stage-art-ph" aria-hidden="true">♪</div>
+            )}
+          </div>
+          <div className="music-stage-meta">
+            <div className="toolbar" style={{ justifyContent: 'center', gap: 10 }}>
+              <h2 className="music-stage-title">{cur.title}</h2>
+              <button
+                type="button"
+                className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+                aria-pressed={liked}
+                aria-label={liked ? `Unlike ${cur.title}` : `Like ${cur.title}`}
+                onClick={() => void toggleTrackLike(cur)}
+              >
+                {liked ? '♥' : '♡'}
+              </button>
+            </div>
+            <p className="muted" style={{ marginTop: 4 }}>{cur.artist}{cur.album ? ` · ${cur.album}` : ''}</p>
+          </div>
+          <div className="music-stage-scrub">
+            <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
+            <input
+              type="range"
+              aria-label="Seek track position"
+              className="preview-range"
+              min={0}
+              max={Math.max(1, cur.durationSec || 1)}
+              step={0.25}
+              value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
+              disabled={Boolean(cur.error)}
+              onChange={(e) => seekMusicPlayer(Number(e.target.value))}
+            />
+            <span className="preview-time">{fmtClock(cur.durationSec)}</span>
+          </div>
+          <div className="music-stage-transport">
+            {hasQueue && (
+              <button type="button" className={`pill ${cur.shuffle ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={cur.shuffle} onClick={togglePlayerShuffle}>⇄</button>
+            )}
+            {hasQueue && (
+              <button type="button" className="pill pill-glass pill-sm" disabled={!hasPrev} onClick={prevMusicTrack}>‹‹</button>
+            )}
+            <button type="button" className="pill pill-white" onClick={() => void toggleCurrentPlayback()}>
+              {cur.loading ? '…' : cur.playing ? '❚❚ Pause' : '▶ Play'}
+            </button>
+            {hasQueue && (
+              <button type="button" className="pill pill-glass pill-sm" disabled={!hasNext} onClick={nextMusicTrack}>››</button>
+            )}
+            <button type="button" className={`pill ${cur.repeat !== 'off' ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={cur.repeat !== 'off'} onClick={cyclePlayerRepeat}>
+              {cur.repeat === 'one' ? '↻1' : '↻'}
+            </button>
+          </div>
+        </div>
+        <div className="music-stage-right">
+          <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function MusicPreviewBar() {
   const cur = useMusicPreview();
+  const likes = useMusicLikes();
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
   const isOpen = Boolean(cur);
   useEffect(() => {
@@ -1403,6 +1646,9 @@ export function MusicPreviewBar() {
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
         togglePlayerMute();
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        togglePlayerStage();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1410,130 +1656,153 @@ export function MusicPreviewBar() {
   }, [isOpen]);
 
   if (!cur) return null;
+  const liked = isTrackLiked(likes, cur);
   const hasQueue = cur.queue.length > 1;
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   return (
-    <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
-      {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
-      {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
-      {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} />}
-      <div className="preview-bar" role="region" aria-label="Music player">
-        {cur.coverUrl && <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />}
-        <div className="preview-meta">
-          <div className="preview-title-row">
-            <strong className="preview-title">{cur.title}</strong>
-            <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`} style={{ fontSize: 10 }}>
-              {cur.isFullTrack ? 'Full track' : '30s preview'}
+    <>
+      {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
+      <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
+        {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
+        {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
+        {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} />}
+        <div className="preview-bar" role="region" aria-label="Music player">
+          {cur.coverUrl ? (
+            <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
+              <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />
+            </button>
+          ) : (
+            <button type="button" className="preview-art-btn preview-art preview-art-ph" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">♪</button>
+          )}
+          <div className="preview-meta">
+            <div className="preview-title-row">
+              <strong className="preview-title">{cur.title}</strong>
+              <button
+                type="button"
+                className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+                aria-pressed={liked}
+                aria-label={liked ? `Remove ${cur.title} from Liked Songs` : `Save ${cur.title} to Liked Songs`}
+                title={liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
+                onClick={() => void toggleTrackLike(cur)}
+              >
+                {liked ? '♥' : '♡'}
+              </button>
+              <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`} style={{ fontSize: 10 }}>
+                {formatQualityLabel(cur)}
+              </span>
+            </div>
+            <small className={cur.error ? 's-problem' : 'muted'}>
+              {cur.error ?? `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`}
+            </small>
+            <div className="preview-scrub">
+              <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
+              <input
+                type="range"
+                aria-label="Seek track position"
+                className="preview-range"
+                min={0}
+                max={Math.max(1, cur.durationSec || 1)}
+                step={0.25}
+                value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
+                disabled={Boolean(cur.error)}
+                onChange={(e) => seekMusicPlayer(Number(e.target.value))}
+              />
+              <span className="preview-time">{fmtClock(cur.durationSec)}</span>
+            </div>
+          </div>
+          <div className="preview-controls">
+            {hasQueue && (
+              <button
+                type="button"
+                className={`pill ${cur.shuffle ? 'pill-white' : 'pill-glass'} pill-sm`}
+                aria-pressed={cur.shuffle}
+                title={cur.shuffle ? 'Shuffle on' : 'Shuffle off'}
+                onClick={togglePlayerShuffle}
+              >
+                ⇄
+              </button>
+            )}
+            {hasQueue && (
+              <button type="button" className="pill pill-glass pill-sm" aria-label="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>
+                ‹‹
+              </button>
+            )}
+            <button
+              type="button"
+              className="pill pill-white pill-sm"
+              onClick={() => void toggleCurrentPlayback()}
+              title="Play or pause (Space)"
+            >
+              {cur.loading ? '…' : cur.playing ? 'Pause' : cur.error ? 'Retry' : 'Play'}
+            </button>
+            {hasQueue && (
+              <button type="button" className="pill pill-glass pill-sm" aria-label="Next track" disabled={!hasNext} onClick={nextMusicTrack}>
+                ››
+              </button>
+            )}
+            <button
+              type="button"
+              className={`pill ${cur.repeat !== 'off' ? 'pill-white' : 'pill-glass'} pill-sm`}
+              aria-pressed={cur.repeat !== 'off'}
+              title={`Repeat: ${cur.repeat}`}
+              onClick={cyclePlayerRepeat}
+            >
+              {cur.repeat === 'one' ? '↻1' : '↻'}
+            </button>
+            {cur.isFullTrack && (
+              <select
+                className="player-xfade-select"
+                aria-label="Track transition crossfade"
+                title="Gapless preload or smooth crossfade duration"
+                value={cur.crossfadeSec}
+                onChange={(e) => setPlayerCrossfade(Number(e.target.value) as PlayerPrefs['crossfadeSec'])}
+              >
+                <option value={0}>Gapless</option>
+                <option value={2}>Fade 2s</option>
+                <option value={4}>Fade 4s</option>
+                <option value={6}>Fade 6s</option>
+                <option value={8}>Fade 8s</option>
+              </select>
+            )}
+            <span className="player-volume-wrap">
+              <button
+                type="button"
+                className="queue-icon-btn"
+                aria-label={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+                title={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+                onClick={togglePlayerMute}
+              >
+                {cur.muted || cur.volume === 0 ? '🔇' : cur.volume < 0.5 ? '🔉' : '🔊'}
+              </button>
+              <input
+                type="range"
+                aria-label="Player volume"
+                className="player-volume-range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={cur.muted ? 0 : cur.volume}
+                onChange={(e) => setPlayerVolume(Number(e.target.value))}
+              />
             </span>
+            <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
+              Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
+            </button>
+            <button type="button" className={`pill ${(cur.eqOpen || isEqActive(cur.eq ?? eqConfig)) ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
+              EQ
+            </button>
+            <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
+              Lyrics
+            </button>
+            <button type="button" className="pill pill-glass pill-sm" aria-label="Full-Screen Stage (F)" title="Full-Screen Stage (F)" onClick={() => togglePlayerStage(true)}>
+              ⤢
+            </button>
+            <button type="button" className="pill pill-glass pill-sm" aria-label="Close player" onClick={stopMusicPreview}>×</button>
           </div>
-          <small className={cur.error ? 's-problem' : 'muted'}>
-            {cur.error ?? `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`}
-          </small>
-          <div className="preview-scrub">
-            <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
-            <input
-              type="range"
-              aria-label="Seek track position"
-              className="preview-range"
-              min={0}
-              max={Math.max(1, cur.durationSec || 1)}
-              step={0.25}
-              value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
-              disabled={Boolean(cur.error)}
-              onChange={(e) => seekMusicPlayer(Number(e.target.value))}
-            />
-            <span className="preview-time">{fmtClock(cur.durationSec)}</span>
-          </div>
-        </div>
-        <div className="preview-controls">
-          {hasQueue && (
-            <button
-              type="button"
-              className={`pill ${cur.shuffle ? 'pill-white' : 'pill-glass'} pill-sm`}
-              aria-pressed={cur.shuffle}
-              title={cur.shuffle ? 'Shuffle on' : 'Shuffle off'}
-              onClick={togglePlayerShuffle}
-            >
-              ⇄
-            </button>
-          )}
-          {hasQueue && (
-            <button type="button" className="pill pill-glass pill-sm" aria-label="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>
-              ‹‹
-            </button>
-          )}
-          <button
-            type="button"
-            className="pill pill-white pill-sm"
-            onClick={() => void toggleCurrentPlayback()}
-            title="Play or pause (Space)"
-          >
-            {cur.loading ? '…' : cur.playing ? 'Pause' : cur.error ? 'Retry' : 'Play'}
-          </button>
-          {hasQueue && (
-            <button type="button" className="pill pill-glass pill-sm" aria-label="Next track" disabled={!hasNext} onClick={nextMusicTrack}>
-              ››
-            </button>
-          )}
-          <button
-            type="button"
-            className={`pill ${cur.repeat !== 'off' ? 'pill-white' : 'pill-glass'} pill-sm`}
-            aria-pressed={cur.repeat !== 'off'}
-            title={`Repeat: ${cur.repeat}`}
-            onClick={cyclePlayerRepeat}
-          >
-            {cur.repeat === 'one' ? '↻1' : '↻'}
-          </button>
-          {cur.isFullTrack && (
-            <select
-              className="player-xfade-select"
-              aria-label="Track transition crossfade"
-              title="Gapless preload or smooth crossfade duration"
-              value={cur.crossfadeSec}
-              onChange={(e) => setPlayerCrossfade(Number(e.target.value) as PlayerPrefs['crossfadeSec'])}
-            >
-              <option value={0}>Gapless</option>
-              <option value={2}>Fade 2s</option>
-              <option value={4}>Fade 4s</option>
-              <option value={6}>Fade 6s</option>
-              <option value={8}>Fade 8s</option>
-            </select>
-          )}
-          <span className="player-volume-wrap">
-            <button
-              type="button"
-              className="queue-icon-btn"
-              aria-label={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
-              title={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
-              onClick={togglePlayerMute}
-            >
-              {cur.muted || cur.volume === 0 ? '🔇' : cur.volume < 0.5 ? '🔉' : '🔊'}
-            </button>
-            <input
-              type="range"
-              aria-label="Player volume"
-              className="player-volume-range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={cur.muted ? 0 : cur.volume}
-              onChange={(e) => setPlayerVolume(Number(e.target.value))}
-            />
-          </span>
-          <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
-            Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
-          </button>
-          <button type="button" className={`pill ${(cur.eqOpen || isEqActive(cur.eq ?? eqConfig)) ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
-            EQ
-          </button>
-          <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
-            Lyrics
-          </button>
-          <button type="button" className="pill pill-glass pill-sm" aria-label="Close player" onClick={stopMusicPreview}>×</button>
         </div>
       </div>
-    </div>
+    </>
   );
 }
 

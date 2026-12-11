@@ -1,0 +1,71 @@
+# Muse Music — Product & Engineering Plan (First-Class Local Music Service)
+
+_Vision: Transform Muse 360’s music stack into a first-class, Spotify-rivaling local music service and full Music Assistant replacement — starting on Web / Desktop / PWA (Phase 1) and designed cleanly for a Native iOS / Android / CarPlay / Android Auto app (Phase 2)._
+
+---
+
+## 1. Existing v0.2.1 Baseline
+
+Muse 360 already ships a substantial music foundation that Phase 1 builds directly upon:
+
+- **Library & Acquisition**: Unified Postgres model (`work`, `unit`, `file`, `external_id`, `play_history`), MusicBrainz/ListenBrainz/Cover Art Archive/Wikipedia/AcoustID/Concerts metadata, `slskd` (Soulseek) + indexers, single→album folding, Quality Targets, and bundled `ffmpeg`/`ffprobe` auto-tagging & cover art post-processing.
+- **Playlists, Discovery & Scrobbling**: Shared & collaborative playlists (`music_playlist`, `music_playlist_member`, `music_playlist_track`), live household `ListeningNowStrip`, Smart Mixes, Daily Mixes, Release Radar, Music Health Audit & Duplicate Deduplicator, ListenBrainz & Last.fm two-way scrobbling.
+- **OpenSubsonic Server (`/rest/*.view`)**: Already implemented for Day-1 third-party mobile apps (Symfonium, Amperfy, Arpeggi, Substreamer, CarPlay, Android Auto) — expandable with ReplayGain & adaptive transcode offset.
+- **Initial Web Audio Engine**: HTTP Range streaming (`/api/music/stream/:fileId`), 5-band Web Audio EQ + loudness normalization, gapless preload & crossfade, color-adaptive player glow, resumable queue session, MediaSession API, and local `.lrc` sidecar reading/editing + LRCLIB karaoke sync.
+
+---
+
+## 2. Confirmed Architectural Decisions
+
+1. **Spotify-Style 3-Column Layout (Option B Default + Standalone PWA Option A):**
+   - Inside Muse 360, `/music` keeps the consistent Muse 360 top navigation bar above a full-width 3-column Studio (`Left Library Rail | Center Stage | Right Contextual Panel for Lyrics / Queue / Signal Path`) + persistent Spotify-grade bottom player bar.
+   - Launching Muse Music via its standalone installable PWA manifest (`music.webmanifest`, `?standalone=1`) or toggling Studio Focus Mode automatically hides the Movies/TV top nav for a pure, distraction-free music app.
+2. **Maximum Multi-Room Speaker Protocol Breadth (Replacing Music Assistant):**
+   - Server-orchestrated queues & continuous `ffmpeg` audio pipelines (applying ReplayGain, Sweet Fades, and EQ centrally), with **automatic physical device merging** across protocols so duplicate speakers never clutter the UI.
+   - Full protocol matrix: **Muse Connect (Web/Desktop/Mobile)**, **Google Cast**, **Sonos S1/S2 (+ native grouping)**, **AirPlay 1 & 2**, **Sendspin (Open Home Foundation / ESPHome)**, **DLNA / UPnP AVTransport**, **Snapcast**, **Squeezelite / Slimproto**, **WiiM / HEOS / BluOS / MusicCast / MPD**, **Local Server DAC (Jukebox)**, **Home Assistant `media_player` + TTS Ducking/Resume**, and **Live Internet Radio (Radio Browser)**.
+3. **OpenSubsonic + Native Mobile Ready:**
+   - Enhance the existing OpenSubsonic server with ReplayGain tags, transcoding profiles, and starred/likes sync, while building a clean `/api/v1/music/*` delta-sync and offline-manifest contract for Phase 2 Native Mobile.
+
+---
+
+## 3. Phased Delivery Roadmap
+
+### Milestone 1: Muse Music 3-Column Studio, Liked Songs, Focus Library & Playlist Superpowers *(Current)*
+- **Database (`0039_music_studio_core.sql`)**:
+  - `music_like`: per-user Hearts + optional 1–5 star ratings for tracks, albums, artists, and playlists (works in both multi-user and auth-off setups).
+  - `music_playlist` Studio fields: `pinned`, `folder_name`, `smart_rules`.
+- **Backend (`apps/server/src/music-studio.ts`)**:
+  - Likes CRUD & fast lookup keys (`GET/PUT /api/music/likes`, `DELETE /api/music/likes/:kind/:targetId`, `GET /api/music/likes/keys`).
+  - Focus Track Browser (`GET /api/music/tracks`) with server-side search, quality (`hires`, `lossless`, `lossy`), liked, unplayed, genre, decade, sorting, and live facet counts.
+  - Studio Home Summary (`GET /api/music/studio/home`) for the 6-tile Quick-Access Grid and fidelity overview.
+  - Playlist upgrades: pin/folder/smart-rules (`PATCH /api/music/playlists/:id/studio`), one-click **Acquire Missing FLACs** (`POST /api/music/playlists/:id/acquire-missing`), and Extended M3U8 export (`GET /api/music/playlists/:id/export.m3u8`).
+- **Frontend (`apps/web/src/music-studio.tsx` + `music-extras.tsx` + `music.webmanifest`)**:
+  - 3-column Spotify-style Muse Music Studio (Option B integrated nav + standalone PWA Option A / Studio Focus toggle).
+  - Left Library Rail (navigation, pinned Liked Songs, folder-grouped/pinned playlists with hover-play, Smart/Daily Mixes, quick playlist creator).
+  - Center Stage: Quick-Access Home, Focus Track Table with composable filter chips, Liked Songs view, inline Playlist Detail view (with Acquire Missing & M3U8 export), and seamless hosting of Discover, Artists, Albums, Lists, and Health.
+  - Right Contextual Panel (`Lyrics | Queue | Info & Signal Path`) + upgraded Player Bar (Heart button, Quality/Signal Path trigger, Full-Screen Immersive Stage `⤢` with dynamic cover-art ambient wash and giant click-to-seek synced lyrics).
+
+### Milestone 2: Audiophile Analysis Worker, Sweet Fades, Waveform Scrubber & Adaptive Transcoding
+- Background FFmpeg `ebur128` + PCM envelope worker (`audio_analysis` table): Track/Album LUFS, True Peak, intro/outro Sweet Fade cues, 200-bar waveform peaks.
+- Adaptive streaming & cached transcoding (`/api/music/stream/:fileId?profile=original|high|medium|low&format=opus|aac|mp3&offset=sec`) + OpenSubsonic `ReplayGain` & `transcodeOffset` integration.
+- Tactile Canvas Waveform Scrubber in the player bar + 10-band Graphic/Parametric EQ + Sweet Fades transition scheduler.
+
+### Milestone 3: Offline PWA Audio Caching, Mobile Touch Sheet & Enhanced Lyrics
+- Cache Storage / OPFS offline pinning for playlists & albums (audio + cover + `.lrc` + waveform) with offline scrobble flush.
+- Mobile-first swipeable mini-player & full Now Playing / Lyrics / Queue touch sheet.
+- Enhanced word-by-word LRC (`ELRC`) support + saved per-track lyric timing offsets (`±ms`).
+
+### Milestone 4: Muse Connect, Household Jam & Full Multi-Room Hardware Players (`packages/players`)
+- WebSocket Connect hub (`/api/music/connect`) for session handoff, remote control, and LAN QR **Muse Jam** collaborative live queues.
+- Modular `PlayerProvider` architecture + server-side continuous `ffmpeg` audio pipeline + automatic physical device merging:
+  - **Wave 4A:** Web/Desktop Connect, Google Cast, Sonos S1/S2 (+ grouping), DLNA/UPnP, Local DAC / Jukebox.
+  - **Wave 4B:** AirPlay 1 & 2, Sendspin (Open Home / ESPHome), Snapcast, Squeezelite/Slimproto, WiiM/HEOS/BluOS/MusicCast/MPD.
+  - **Wave 4C:** Home Assistant `media_player` bridge + TTS Announcement ducking/resume + Live Internet Radio (Radio Browser).
+
+### Milestone 5: "Own Your Algorithm" — Guest DJs, Sonic Embeddings & Muse Wrapped
+- Infinite Autoplay + Smart Shuffle (with optional acquirable discovery injections) + Guest DJs (DJ Stretch, DJ Deep Cuts, DJ Time Machine, DJ Twofer, DJ Contiguous).
+- Optional local Sonic AI sidecar (ONNX/CLAP/Essentia or AudioMuse-AI) powering Sonic Similarity, Sonic Adventures (Track A → Track B pathing), and natural-language vibe search.
+- Interactive Monthly & Annual **Muse Wrapped** story cards.
+
+### Milestone 6: Phase 2 Native Mobile Launchpad
+- Cursor-based Delta Sync (`GET /api/v1/music/sync`), batch Offline Manifests, `packages/music-protocol` shared schemas, and CarPlay / Android Auto browse tree endpoints ready for the native iOS/Android client.

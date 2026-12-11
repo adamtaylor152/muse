@@ -30,6 +30,9 @@ type PlaylistRow = {
   is_shared: boolean;
   share_token: string | null;
   cover_url: string | null;
+  pinned?: boolean;
+  folder_name?: string | null;
+  smart_rules?: Record<string, unknown> | null;
   created_at: string;
   updated_at: string;
 };
@@ -119,6 +122,9 @@ async function fetchPlaylistDetail(db: pg.Pool, playlist: PlaylistRow, user: Use
     isShared: playlist.is_shared,
     shareToken: playlist.share_token,
     coverUrl: playlist.cover_url,
+    pinned: Boolean(playlist.pinned),
+    folderName: playlist.folder_name ?? null,
+    smartRules: playlist.smart_rules ?? null,
     artwork,
     trackCount: tracksRes.rows.length,
     createdAt: playlist.created_at,
@@ -177,7 +183,7 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
       PlaylistRow & { track_count: number; covers: string[] | null; member_role: string | null; collab_count: number }
     >(
       `select p.id, p.owner_id, u.username as owner_name, p.title, p.description,
-              p.collaborative, p.is_shared, p.share_token, p.cover_url, p.created_at, p.updated_at,
+              p.collaborative, p.is_shared, p.share_token, p.cover_url, p.pinned, p.folder_name, p.smart_rules, p.created_at, p.updated_at,
               (select count(*)::int from music_playlist_track t where t.playlist_id = p.id) as track_count,
               (select array_agg(c) from (
                  select distinct t.cover_url as c
@@ -193,7 +199,7 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
            or p.is_shared = true
            or p.owner_id = $1::uuid
            or exists (select 1 from music_playlist_member m where m.playlist_id = p.id and m.user_id = $1::uuid)
-        order by p.updated_at desc, p.created_at desc`,
+        order by p.pinned desc, p.updated_at desc, p.created_at desc`,
       [userId, admin],
     );
     return {
@@ -212,6 +218,9 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
           isShared: p.is_shared,
           shareToken: p.share_token,
           coverUrl: p.cover_url,
+          pinned: Boolean(p.pinned),
+          folderName: p.folder_name ?? null,
+          smartRules: p.smart_rules ?? null,
           artwork,
           trackCount: p.track_count,
           collaboratorCount: p.collab_count,
@@ -363,7 +372,7 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
   }, async (req, reply) => {
     const { rows: [p] } = await db.query<PlaylistRow>(
       `select p.id, p.owner_id, u.username as owner_name, p.title, p.description,
-              p.collaborative, p.is_shared, p.share_token, p.cover_url, p.created_at, p.updated_at
+              p.collaborative, p.is_shared, p.share_token, p.cover_url, p.pinned, p.folder_name, p.smart_rules, p.created_at, p.updated_at
          from music_playlist p
          left join app_user u on u.id = p.owner_id
         where p.id = $1`,
@@ -398,7 +407,7 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
   }, async (req, reply) => {
     const { rows: [p] } = await db.query<PlaylistRow>(
       `select p.id, p.owner_id, u.username as owner_name, p.title, p.description,
-              p.collaborative, p.is_shared, p.share_token, p.cover_url, p.created_at, p.updated_at
+              p.collaborative, p.is_shared, p.share_token, p.cover_url, p.pinned, p.folder_name, p.smart_rules, p.created_at, p.updated_at
          from music_playlist p
          left join app_user u on u.id = p.owner_id
         where p.id = $1`,

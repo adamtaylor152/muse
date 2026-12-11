@@ -13,6 +13,7 @@ import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 import { MusicDailyMixesShelf, MusicMobileAndScrobblePanel } from './music-mobile-mixes.tsx';
+import { MusicStudio, type StudioSection } from './music-studio.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -526,8 +527,8 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
   );
 }
 
-// ---------- Music Hub (/music): Discover, Artists, Albums, Songs, Lists, Health ----------
-type MusicTab = 'discover' | 'artists' | 'albums' | 'songs' | 'lists' | 'health';
+// ---------- Music Hub (/music): Spotify-style 3-column Muse Music Studio ----------
+const STUDIO_TABS = new Set<StudioSection>(['home', 'focus', 'liked', 'discover', 'artists', 'albums', 'songs', 'lists', 'health']);
 type Sort = 'added' | 'title' | 'year' | 'size';
 type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; tag?: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
@@ -536,51 +537,66 @@ type SavedView = { name: string; type: string; filters: Filters };
 const PAGE = 60;
 
 export function MusicHub() {
-  const me = useMe();
-  const search = useSearch({ strict: false }) as { tab?: string; genre?: string };
-  const [tab, setTab] = useState<MusicTab>(() => {
-    if (search.tab === 'artists' || search.tab === 'albums' || search.tab === 'songs' || search.tab === 'lists' || search.tab === 'health' || search.tab === 'discover') return search.tab;
+  const search = useSearch({ strict: false }) as { tab?: string; genre?: string; playlist?: string };
+  const [section, setSection] = useState<StudioSection>(() => {
+    if (search.tab && STUDIO_TABS.has(search.tab as StudioSection)) return search.tab as StudioSection;
     if (search.genre) return 'artists';
-    return 'discover';
+    return 'home';
   });
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [exploreGenre, setExploreGenre] = useState<string | null>(null);
+
   useEffect(() => {
-    if (search.tab === 'artists' || search.tab === 'albums' || search.tab === 'songs' || search.tab === 'lists' || search.tab === 'health' || search.tab === 'discover') setTab(search.tab);
-    else if (search.genre) setTab('artists');
+    if (search.tab && STUDIO_TABS.has(search.tab as StudioSection)) setSection(search.tab as StudioSection);
+    else if (search.genre) setSection('artists');
   }, [search.tab, search.genre]);
-  const defaultSearchKind = tab === 'albums' ? 'album' : tab === 'artists' ? 'artist' : 'track';
+
+  const defaultSearchKind = section === 'albums' ? 'album' : section === 'artists' ? 'artist' : 'track';
 
   return (
-    <div className="page">
-      <div className="page-head">
-        <div className="page-title-block">
-          <span className="page-kicker kicker-music">Library · Audio</span>
-          <h1 className="page-title">Music</h1>
-        </div>
-        <div className="chips chips-scroll" role="tablist" aria-label="Music view">
-          <button role="tab" aria-selected={tab === 'discover'} aria-pressed={tab === 'discover'} onClick={() => setTab('discover')}>Discover</button>
-          <button role="tab" aria-selected={tab === 'artists'} aria-pressed={tab === 'artists'} onClick={() => setTab('artists')}>Artists</button>
-          <button role="tab" aria-selected={tab === 'albums'} aria-pressed={tab === 'albums'} onClick={() => setTab('albums')}>Albums</button>
-          <button role="tab" aria-selected={tab === 'songs'} aria-pressed={tab === 'songs'} onClick={() => setTab('songs')}>Songs</button>
-          <button role="tab" aria-selected={tab === 'lists'} aria-pressed={tab === 'lists'} onClick={() => setTab('lists')}>Lists &amp; charts</button>
-          <button role="tab" aria-selected={tab === 'health'} aria-pressed={tab === 'health'} onClick={() => setTab('health')}>Health</button>
-        </div>
-      </div>
-
-      {tab !== 'health' && (canDo(me, 'admin') || canDo(me, 'request')) && <AddArtist key={defaultSearchKind} defaultKind={defaultSearchKind} />}
-
-      {tab === 'discover' && <MusicDiscoverTab exploreGenre={exploreGenre} onPickGenre={setExploreGenre} onJumpLibrary={(g) => { setTab('artists'); setExploreGenre(null); window.location.hash = `#/music?tab=artists&genre=${encodeURIComponent(g)}`; }} />}
-      {tab === 'artists' && <MusicLibraryGrid kind="artist" initialGenre={search.genre ? String(search.genre) : undefined} />}
-      {tab === 'albums' && <MusicLibraryGrid kind="album" initialGenre={search.genre ? String(search.genre) : undefined} />}
-      {tab === 'songs' && <MusicLibraryGrid kind="track" initialGenre={search.genre ? String(search.genre) : undefined} />}
-      {tab === 'lists' && <MusicListsTab />}
-      {tab === 'health' && (
+    <MusicStudio
+      section={section}
+      onSelectSection={(s) => {
+        setSection(s);
+        if (s !== 'playlist') setSelectedPlaylistId(null);
+      }}
+      selectedPlaylistId={selectedPlaylistId}
+      onSelectPlaylist={(id) => {
+        setSelectedPlaylistId(id);
+        setSection('playlist');
+      }}
+      addMusicNode={<AddArtist key={defaultSearchKind} defaultKind={defaultSearchKind} />}
+      homeExtraShelves={(
+        <>
+          <FoldSuggestionsBanner />
+          <MusicRadarShelf />
+          <MusicConcertsShelf />
+          <MusicMixesShelf />
+          <MusicSubscriptionShelves />
+        </>
+      )}
+      discoverNode={(
+        <MusicDiscoverTab
+          exploreGenre={exploreGenre}
+          onPickGenre={setExploreGenre}
+          onJumpLibrary={(g) => {
+            setSection('artists');
+            setExploreGenre(null);
+            window.location.hash = `#/music?tab=artists&genre=${encodeURIComponent(g)}`;
+          }}
+        />
+      )}
+      artistsNode={<MusicLibraryGrid kind="artist" initialGenre={search.genre ? String(search.genre) : undefined} />}
+      albumsNode={<MusicLibraryGrid kind="album" initialGenre={search.genre ? String(search.genre) : undefined} />}
+      songsNode={<MusicLibraryGrid kind="track" initialGenre={search.genre ? String(search.genre) : undefined} />}
+      listsNode={<MusicListsTab />}
+      healthNode={(
         <>
           <MusicHealthTab />
           <MusicMobileAndScrobblePanel />
         </>
       )}
-    </div>
+    />
   );
 }
 
