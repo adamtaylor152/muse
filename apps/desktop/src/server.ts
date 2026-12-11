@@ -13,6 +13,7 @@ export type ServerSupervisorOpts = {
   settings: DesktopSettings;
   databaseUrl: string;
   pgBinDir?: string;
+  signal?: AbortSignal;
   onStatus?: (message: string) => void;
   onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
 };
@@ -37,6 +38,7 @@ export function buildServerEnv(opts: {
   baseEnv?: NodeJS.ProcessEnv;
 }): NodeJS.ProcessEnv {
   const base = opts.baseEnv ?? process.env;
+  const implicitConfigDir = !base.MUSE_CONFIG_DIR && !base.MUSE_DATA_DIR;
   return {
     ...base,
     NODE_ENV: 'production',
@@ -44,6 +46,7 @@ export function buildServerEnv(opts: {
     MUSE_APP_DIR: opts.resources.serverDir,
     MUSE_BIN_DIR: opts.resources.binDir,
     MUSE_CONFIG_DIR: opts.dirs.configDir,
+    ...(implicitConfigDir ? { MUSE_CONFIG_DIR_IMPLICIT: '1' } : {}),
     MUSE_DATA_DIR: opts.dirs.dataDir,
     MUSE_CACHE_DIR: opts.dirs.cacheDir,
     MUSE_LOG_DIR: opts.dirs.logDir,
@@ -59,12 +62,13 @@ async function waitForHealth(
   url: string,
   child: ChildProcess,
   getSpawnError: () => Error | null,
+  signal?: AbortSignal,
   timeoutMs = 30_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let exitReason: string | null = null;
-  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-    exitReason = `Muse 360 server exited prematurely (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+  const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
+    exitReason = `Muse 360 server exited prematurely (code=${code ?? 'null'}, signal=${sig ?? 'null'})`;
   };
   const onError = (err: Error) => {
     exitReason = `Failed to launch Muse 360 server: ${err.message}`;
@@ -74,16 +78,32 @@ async function waitForHealth(
 
   try {
     while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error('Muse 360 server startup aborted');
       const spawnErr = getSpawnError();
       if (spawnErr) throw new Error(`Failed to launch Muse 360 server: ${spawnErr.message}`);
       if (exitReason) throw new Error(exitReason);
       try {
-        const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500) });
+        const fetchSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(1500)])
+          : AbortSignal.timeout(1500);
+        const res = await fetch(`${url}/api/health`, { signal: fetchSignal });
         if (res.ok) return;
       } catch {
+        if (signal?.aborted) throw new Error('Muse 360 server startup aborted');
         // Server still running migrations or binding port
       }
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) return resolve();
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, 250);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
     }
     throw new Error(`Muse 360 server did not respond on ${url}/api/health within ${timeoutMs / 1000}s`);
   } finally {
@@ -196,7 +216,7 @@ export async function startServer(opts: ServerSupervisorOpts): Promise<StartedSe
   };
 
   try {
-    await waitForHealth(url, child, () => spawnError, 90_000);
+    await waitForHealth(url, child, () => spawnError, opts.signal, 90_000);
   } catch (err) {
     await stop().catch(() => false);
     closeLogStream();

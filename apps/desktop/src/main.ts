@@ -3,9 +3,9 @@
 // splash screen, native window, close-to-tray daemon mode, isolated OIDC / browser OAuth,
 // origin-checked IPC, serialized lifecycle transitions, and guaranteed clean shutdown.
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveDesktopDirs, resolveResources } from './paths.ts';
@@ -17,7 +17,25 @@ import { DesktopTray } from './tray.ts';
 import { checkForUpdatesInteractive, setupAutoUpdater } from './updater.ts';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
-const dirs = resolveDesktopDirs();
+// Isolate local --smoke-test runs into a fresh temp directory by default so they never touch a live user database.
+const isolatedSmokeRoot =
+  isSmokeTest && !process.env.MUSE_DATA_DIR && !process.env.MUSE_CONFIG_DIR
+    ? mkdtempSync(join(tmpdir(), 'muse-smoke-'))
+    : null;
+const dirs = isolatedSmokeRoot
+  ? resolveDesktopDirs({
+      ...process.env,
+      MUSE_DATA_DIR: isolatedSmokeRoot,
+      MUSE_CONFIG_DIR: isolatedSmokeRoot,
+      MUSE_CACHE_DIR: join(isolatedSmokeRoot, 'cache'),
+      MUSE_LOG_DIR: join(isolatedSmokeRoot, 'logs'),
+    })
+  : resolveDesktopDirs();
+const cleanupIsolatedSmoke = () => {
+  if (isolatedSmokeRoot) {
+    try { rmSync(isolatedSmokeRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+};
 const resources = resolveResources({ packaged: app.isPackaged, resourcesPath: process.resourcesPath });
 const preloadPath = join(dirname(fileURLToPath(import.meta.url)), 'preload.cjs');
 
@@ -32,6 +50,7 @@ let isQuitting = false;
 let shutdownDone = false;
 let currentStatus: 'starting' | 'running' | 'error' = 'starting';
 let lifecycleChain: Promise<void> = Promise.resolve();
+let bootAbortController: AbortController | null = null;
 
 // Ensure only a single Muse 360 instance runs per user session.
 if (!isSmokeTest && !app.requestSingleInstanceLock()) {
@@ -177,9 +196,22 @@ function openUnprivilegedOidcWindow(authUrl: string) {
   };
 
   authWindow.webContents.on('did-navigate', (_e, url) => finishIfLocal(url));
-  authWindow.webContents.on('did-redirect-navigation', (_e, url) => finishIfLocal(url));
+  authWindow.webContents.on('did-redirect-navigation', (details) => {
+    if (details.isMainFrame) finishIfLocal(details.url);
+  });
   authWindow.on('closed', () => { authWindow = null; });
   void authWindow.loadURL(authUrl);
+}
+
+/** True when an OIDC authorization redirect declares a callback on a non-loopback public origin. */
+function oidcUsesExternalCallback(authUrl: string): boolean {
+  try {
+    const redirectUri = new URL(authUrl).searchParams.get('redirect_uri');
+    if (!redirectUri) return false;
+    return !isLocalAppUrl(redirectUri);
+  } catch {
+    return false;
+  }
 }
 
 function openOrFocusMainWindow() {
@@ -223,23 +255,36 @@ function openOrFocusMainWindow() {
   });
 
   // Never allow the privileged preload-equipped mainWindow to navigate or redirect off-origin.
+  let pendingOidcStart = false;
+
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!isLocalAppUrl(url) && /^https?:\/\//i.test(url)) {
-      event.preventDefault();
-      void shell.openExternal(url);
+    if (isLocalAppUrl(url)) {
+      try {
+        pendingOidcStart = new URL(url).pathname.startsWith('/api/auth/oidc/');
+      } catch {
+        pendingOidcStart = false;
+      }
+      return;
     }
+    pendingOidcStart = false;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
   });
 
-  mainWindow.webContents.on('will-redirect', (event, url) => {
-    if (!isLocalAppUrl(url) && /^https?:\/\//i.test(url)) {
-      event.preventDefault();
-      // Local /api/auth/oidc/start redirects to external IdP: complete in an unprivileged auth window (no preload).
-      const currentUrl = mainWindow?.webContents.getURL() ?? '';
-      if (isLocalAppUrl(currentUrl) || /oidc|authorize|oauth/i.test(url)) {
-        openUnprivilegedOidcWindow(url);
-      } else {
-        void shell.openExternal(url);
-      }
+  mainWindow.webContents.on('will-redirect', (details) => {
+    const { url, isMainFrame } = details;
+    if (isLocalAppUrl(url)) return;
+    details.preventDefault();
+    if (!isMainFrame) return;
+    const fromOidc = pendingOidcStart;
+    pendingOidcStart = false;
+    if (!/^https?:\/\//i.test(url)) return;
+    // Loopback OIDC callbacks share Electron's session cookies via an unprivileged auth window (no preload).
+    // Public-origin OIDC callbacks complete in the user's system browser so cookies stay on that origin.
+    if (fromOidc && !oidcUsesExternalCallback(url)) {
+      openUnprivilegedOidcWindow(url);
+    } else {
+      void shell.openExternal(url);
     }
   });
 
@@ -291,6 +336,8 @@ async function stopBackendUnlocked(): Promise<boolean> {
 
 async function bootBackendUnlocked() {
   if (isQuitting) return;
+  const ac = new AbortController();
+  bootAbortController = ac;
   currentStatus = 'starting';
   updateTray();
   try {
@@ -299,11 +346,12 @@ async function bootBackendUnlocked() {
       pgDataDir: dirs.pgDataDir,
       logDir: dirs.logDir,
       externalDatabaseUrl: settings.externalDatabaseUrl,
+      signal: ac.signal,
       onStatus: setSplashStatus,
     });
     pgHandle = startedPg;
 
-    if (isQuitting) {
+    if (isQuitting || ac.signal.aborted) {
       await stopBackendUnlocked();
       return;
     }
@@ -314,6 +362,7 @@ async function bootBackendUnlocked() {
       settings,
       databaseUrl: startedPg.databaseUrl,
       pgBinDir: startedPg.pgBinDir,
+      signal: ac.signal,
       onStatus: setSplashStatus,
       onUnexpectedExit: (code, signal) => {
         if (isQuitting) return;
@@ -324,7 +373,7 @@ async function bootBackendUnlocked() {
     });
     serverHandle = startedServer;
 
-    if (isQuitting) {
+    if (isQuitting || ac.signal.aborted) {
       await stopBackendUnlocked();
       return;
     }
@@ -338,6 +387,7 @@ async function bootBackendUnlocked() {
       console.log(`SMOKE_OK ${startedServer.url} managedPostgres=${startedPg.managed}`);
       isQuitting = true;
       const clean = await stopBackendUnlocked();
+      cleanupIsolatedSmoke();
       shutdownDone = true;
       if (!clean) {
         console.error('Muse 360 smoke test shutdown did not complete cleanly.');
@@ -357,9 +407,10 @@ async function bootBackendUnlocked() {
   } catch (err) {
     await stopBackendUnlocked();
     const msg = (err as Error).message || String(err);
-    console.error('Muse 360 startup failed:', msg);
+    if (!isQuitting) console.error('Muse 360 startup failed:', msg);
     if (isSmokeTest) {
       isQuitting = true;
+      cleanupIsolatedSmoke();
       shutdownDone = true;
       app.exit(1);
       return;
@@ -368,6 +419,8 @@ async function bootBackendUnlocked() {
       createSplashWindow();
       setSplashError(msg);
     }
+  } finally {
+    if (bootAbortController === ac) bootAbortController = null;
   }
 }
 
@@ -389,11 +442,14 @@ function restartBackend(): Promise<void> {
 
 async function shutdownAll(): Promise<void> {
   isQuitting = true;
+  // Cancel any in-flight readiness polling immediately before awaiting serialized cleanup.
+  bootAbortController?.abort();
   if (authWindow && !authWindow.isDestroyed()) authWindow.close();
   tray?.destroy();
   tray = null;
   // Wait for any in-flight boot/restart to settle before stopping owned handles.
   await runSerialized(async () => { await stopBackendUnlocked(); });
+  cleanupIsolatedSmoke();
   shutdownDone = true;
 }
 

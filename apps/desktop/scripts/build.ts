@@ -78,16 +78,24 @@ async function stageAppAssets() {
 
   if (existsSync(join(serverDist, 'main.mjs'))) {
     const target = join(RESOURCES_DIR, 'server');
-    await rm(target, { recursive: true, force: true });
-    await cp(serverDist, target, { recursive: true });
-    console.log(`Staged server bundle -> ${target}`);
+    if (resolve(serverDist) === resolve(target)) {
+      console.log(`Server bundle already in staging dir -> ${target}`);
+    } else {
+      await rm(target, { recursive: true, force: true });
+      await cp(serverDist, target, { recursive: true });
+      console.log(`Staged server bundle -> ${target}`);
+    }
   }
 
   if (existsSync(join(webDist, 'index.html'))) {
     const target = join(RESOURCES_DIR, 'web');
-    await rm(target, { recursive: true, force: true });
-    await cp(webDist, target, { recursive: true });
-    console.log(`Staged web bundle -> ${target}`);
+    if (resolve(webDist) === resolve(target)) {
+      console.log(`Web bundle already in staging dir -> ${target}`);
+    } else {
+      await rm(target, { recursive: true, force: true });
+      await cp(webDist, target, { recursive: true });
+      console.log(`Staged web bundle -> ${target}`);
+    }
   }
 }
 

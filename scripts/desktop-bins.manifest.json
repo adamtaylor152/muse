@@ -5,7 +5,7 @@
     "postgres": "17.4.0",
     "chromaprint": "1.6.2",
     "sevenZip": "26.06",
-    "ffmpeg": "8.1.3"
+    "ffmpeg": "9.1"
   },
   "targets": {
     "darwin-arm64": {
@@ -98,8 +98,8 @@
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-8.1.zip",
-        "sha256": "a38f0e8a61686838186ac51e7b81afe3e23a5950b5e9346b38114689da8e02bc",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip",
+        "sha256": "b6542fbb6d391bab3c52f77210e2403b3804b90241c3099f8497d8f4ca772536",
         "archive": "zip",
         "findBinaries": ["ffmpeg.exe", "ffprobe.exe"]
       },
@@ -130,8 +130,8 @@
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-8.1.tar.xz",
-        "sha256": "254dbd9798cfd2248168239121a3385f06c6d41919051ebe11a5317c2ac2af5e",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1.tar.xz",
+        "sha256": "bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6",
         "archive": "tar.xz",
         "findBinaries": ["ffmpeg", "ffprobe"]
       },
@@ -162,8 +162,8 @@
         "toDir": "postgres"
       },
       "ffmpeg": {
-        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linuxarm64-lgpl-8.1.tar.xz",
-        "sha256": "7bb6b61d7b6883f65ad77a674872e2884cbac6de4537bea9d7c99c99642c207c",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linuxarm64-lgpl-9.1.tar.xz",
+        "sha256": "73e935cda863b75a3b6d7ff9e4ce69c6a07620de345f6bca4d4a1052ae011f34",
         "archive": "tar.xz",
         "findBinaries": ["ffmpeg", "ffprobe"]
       },

@@ -17,6 +17,7 @@ export type PostgresManagerOpts = {
   preferredPort?: number;
   externalDatabaseUrl?: string;
   platform?: NodeJS.Platform;
+  signal?: AbortSignal;
   onStatus?: (message: string) => void;
 };
 
@@ -211,7 +212,11 @@ function pgWireExec(
         } else if (type === 'E') {
           const errInfo = parsePgErrorFields(payload);
           if (!querySent) {
-            finish(new Error(`PostgreSQL startup rejected (${errInfo.code || 'error'}): ${errInfo.message || 'unknown'}`));
+            const err = Object.assign(
+              new Error(`PostgreSQL startup rejected (${errInfo.code || 'error'}): ${errInfo.message || 'unknown'}`),
+              { code: errInfo.code },
+            );
+            finish(err);
             return;
           }
           queryError = errInfo;
@@ -304,25 +309,34 @@ export async function startPostgres(opts: PostgresManagerOpts): Promise<StartedP
     return stopPromise;
   };
 
-  // 4. Start PostgreSQL 17, verify wire readiness, and ensure the `muse` database exists
+  // 4. Start PostgreSQL 17. Only bind cleanup to a postmaster actually launched by this startup attempt,
+  // so a failed `pg_ctl start` against an already-running cluster never stops someone else's database.
+  if (opts.signal?.aborted) throw new Error('PostgreSQL startup aborted');
   opts.onStatus?.('Starting PostgreSQL 17…');
   const pgBootLog = join(opts.logDir, 'pg_ctl.log');
-  try {
-    await execFileP(
-      pgCtl,
-      ['-D', opts.pgDataDir, '-l', pgBootLog, '-w', '-t', '30', 'start'],
-      { env, timeout: 45_000 },
-    );
+  await execFileP(
+    pgCtl,
+    ['-D', opts.pgDataDir, '-l', pgBootLog, '-w', '-t', '30', 'start'],
+    { env, timeout: 45_000 },
+  );
 
-    // 5. Verify PostgreSQL accepts loopback connections over the PG v3 wire protocol
+  try {
+    // 5. Verify PostgreSQL accepts loopback connections over the PG v3 wire protocol.
+    // Fall back to `template1` if the `postgres` maintenance database was removed (SQLSTATE 3D000).
+    let maintenanceDb = 'postgres';
     const deadline = Date.now() + 15_000;
     let ready = false;
     while (Date.now() < deadline) {
+      if (opts.signal?.aborted) throw new Error('PostgreSQL startup aborted');
       try {
-        await pgWireExec(port, PG_USER, 'postgres', undefined, 3000);
+        await pgWireExec(port, PG_USER, maintenanceDb, undefined, 3000);
         ready = true;
         break;
-      } catch {
+      } catch (err) {
+        if ((err as { code?: string }).code === '3D000' && maintenanceDb === 'postgres') {
+          maintenanceDb = 'template1';
+          continue;
+        }
         await new Promise((r) => setTimeout(r, 250));
       }
     }
@@ -330,8 +344,20 @@ export async function startPostgres(opts: PostgresManagerOpts): Promise<StartedP
       throw new Error(`PostgreSQL 17 did not become ready on 127.0.0.1:${port}. Check ${pgBootLog}.`);
     }
 
+    if (opts.signal?.aborted) throw new Error('PostgreSQL startup aborted');
+
     // 6. Ensure the `muse` database exists (idempotent; SQLSTATE 42P04 = duplicate_database)
-    const createRes = await pgWireExec(port, PG_USER, 'postgres', `CREATE DATABASE "${PG_DB}"`, 15_000);
+    let createRes: { errorCode?: string; errorMessage?: string };
+    try {
+      createRes = await pgWireExec(port, PG_USER, maintenanceDb, `CREATE DATABASE "${PG_DB}"`, 15_000);
+    } catch (err) {
+      if ((err as { code?: string }).code === '3D000' && maintenanceDb === 'postgres') {
+        maintenanceDb = 'template1';
+        createRes = await pgWireExec(port, PG_USER, maintenanceDb, `CREATE DATABASE "${PG_DB}"`, 15_000);
+      } else {
+        throw err;
+      }
+    }
     if (createRes.errorCode && createRes.errorCode !== '42P04') {
       throw new Error(`Failed creating "${PG_DB}" database (${createRes.errorCode}): ${createRes.errorMessage ?? 'unknown error'}`);
     }
