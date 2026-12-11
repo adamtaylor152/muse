@@ -3541,3 +3541,29 @@ span.row-poster { display: block; }
   .tile { padding: 12px 13px; }
   .tile-value { font-size: 1.65rem; }
 }
+
+/* Color-adaptive album-art glow for the floating music player & mobile PWA safe-area polish */
+.preview-dock-adaptive .preview-bar {
+  background:
+    linear-gradient(135deg, rgb(var(--player-accent, 139 92 246) / 0.24), rgb(18 18 22 / 0.92) 55%),
+    var(--surface-1, #121216);
+  border-color: rgb(var(--player-accent, 139 92 246) / 0.42);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 0.55), 0 0 28px rgb(var(--player-accent, 139 92 246) / 0.16);
+  transition: background 420ms ease, border-color 420ms ease, box-shadow 420ms ease;
+}
+.preview-dock-adaptive .lyrics-drawer {
+  border-color: rgb(var(--player-accent, 139 92 246) / 0.34);
+  background:
+    linear-gradient(180deg, rgb(var(--player-accent, 139 92 246) / 0.14), rgb(16 16 20 / 0.96) 45%),
+    var(--surface-1, #121216);
+}
+.preview-dock-adaptive .preview-range,
+.preview-dock-adaptive .player-volume-range {
+  accent-color: rgb(var(--player-accent, 139 92 246));
+}
+@media (max-width: 720px) {
+  .preview-dock {
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+  .player-volume-wrap { display: none; }
+}

@@ -145,9 +145,21 @@ export function ListeningNowStrip() {
   );
 }
 
+const PLAYLISTS_CACHE_KEY = 'muse.music.playlists.cache';
+
 /** Shared & collaborative music playlists shelf + inline creator and detail modal. */
 export function MusicPlaylistsShelf() {
-  const { data, reload } = useApi<{ playlists: SharedPlaylistSummary[] }>('/music/playlists', ['activity']);
+  const { data: liveData, error: liveErr, reload } = useApi<{ playlists: SharedPlaylistSummary[] }>('/music/playlists', ['activity']);
+  const [cached, setCached] = useState<SharedPlaylistSummary[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try { return JSON.parse(window.localStorage.getItem(PLAYLISTS_CACHE_KEY) || '[]'); } catch { return []; }
+  });
+  useEffect(() => {
+    if (!liveData || typeof window === 'undefined') return;
+    setCached(liveData.playlists);
+    try { window.localStorage.setItem(PLAYLISTS_CACHE_KEY, JSON.stringify(liveData.playlists)); } catch { /* quota */ }
+  }, [liveData]);
+  const offlineMode = Boolean(!liveData && liveErr && cached.length > 0);
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -162,7 +174,7 @@ export function MusicPlaylistsShelf() {
     return q?.get('playlist') || null;
   });
 
-  const playlists = data?.playlists ?? [];
+  const playlists = liveData?.playlists ?? (offlineMode ? cached : []);
 
   const createPlaylist = async (e: FormEvent) => {
     e.preventDefault();
@@ -206,8 +218,11 @@ export function MusicPlaylistsShelf() {
   return (
     <section className="music-playlists-section" aria-label="Shared and collaborative playlists">
       <div className="band-head" style={{ paddingInline: 'var(--gutter, 24px)', marginBottom: '0.5rem' }}>
-        <h2 style={{ margin: 0 }}>Shared &amp; collaborative playlists</h2>
-        <button type="button" className="pill pill-glass pill-sm" onClick={() => setCreating((v) => !v)}>
+        <div className="toolbar" style={{ gap: 8 }}>
+          <h2 style={{ margin: 0 }}>Shared &amp; collaborative playlists</h2>
+          {offlineMode && <span className="tag">Offline snapshot</span>}
+        </div>
+        <button type="button" className="pill pill-glass pill-sm" disabled={offlineMode} onClick={() => setCreating((v) => !v)}>
           {creating ? 'Cancel' : '+ New playlist'}
         </button>
       </div>
