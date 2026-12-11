@@ -542,7 +542,8 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
             if (e.key === 'Enter') go(rows[active]);
           }}
         />
-        <kbd className="kbd" aria-hidden="true">ESC</kbd>
+        <kbd className="kbd spotlight-esc" aria-hidden="true">ESC</kbd>
+        <button type="button" className="spotlight-close" onClick={onClose} aria-label="Close search">×</button>
       </div>
       <ul id="spotlight-results" role="listbox">
         {!needle ? (

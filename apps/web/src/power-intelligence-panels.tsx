@@ -817,14 +817,12 @@ export function ForYouShelf() {
           more={{ to: '/movie-night', label: 'Movie Night' }}
         >
           {data.unwatchedForYou.map((u) => (
-            <Link key={u.workId} to="/work/$id" params={{ id: u.workId }} className="card">
-              <div className="art">
-                {u.posterPath ? <img src={tmdbImg('w342', u.posterPath)} alt="" loading="lazy" /> : <div className="art-fallback"><span>{u.title}</span></div>}
+            <Link key={u.workId} to="/work/$id" params={{ id: u.workId }} className="card poster-card">
+              <div className="card-frame">
+                {u.posterPath ? <img className="art" src={tmdbImg('w342', u.posterPath)} alt="" loading="lazy" decoding="async" /> : <div className="art art-fallback art-poster"><span>{u.title}</span></div>}
               </div>
-              <div className="card-meta">
-                <strong className="card-title">{u.title}</strong>
-                <small className="muted">{[u.year, u.rating && `★ ${u.rating}`].filter(Boolean).join(' · ')}</small>
-              </div>
+              <span className="card-title">{u.title}</span>
+              <span className="card-sub">{[u.year, u.rating && `★ ${u.rating}`].filter(Boolean).join(' · ')}</span>
             </Link>
           ))}
         </Shelf>
@@ -832,15 +830,13 @@ export function ForYouShelf() {
       {data.seedTitle && data.becauseYouWatched.length > 0 && (
         <Shelf title={`Because you watched ${data.seedTitle.title}`}>
           {data.becauseYouWatched.map((b) => (
-            <Link key={`${b.type}-${b.tmdbId}`} to="/title/$id" params={{ id: `${b.type}-${b.tmdbId}` }} className="card">
-              <div className="art">
-                {b.posterPath ? <img src={tmdbImg('w342', b.posterPath)} alt="" loading="lazy" /> : <div className="art-fallback"><span>{b.title}</span></div>}
-                {b.inLibrary && <span className="badge badge-available">In library</span>}
+            <Link key={`${b.type}-${b.tmdbId}`} to="/title/$id" params={{ id: `${b.type}-${b.tmdbId}` }} className="card poster-card">
+              <div className="card-frame">
+                {b.posterPath ? <img className="art" src={tmdbImg('w342', b.posterPath)} alt="" loading="lazy" decoding="async" /> : <div className="art art-fallback art-poster"><span>{b.title}</span></div>}
+                {b.inLibrary && <div className="poster-marks"><span className="badge badge-available">In library</span></div>}
               </div>
-              <div className="card-meta">
-                <strong className="card-title">{b.title}</strong>
-                <small className="muted">{[b.year, b.rating && `★ ${b.rating}`].filter(Boolean).join(' · ')}</small>
-              </div>
+              <span className="card-title">{b.title}</span>
+              <span className="card-sub">{[b.year, b.rating && `★ ${b.rating}`].filter(Boolean).join(' · ')}</span>
             </Link>
           ))}
         </Shelf>
@@ -1009,7 +1005,7 @@ export function MovieNightPage() {
                 {result.tonightsPick.posterPath && (
                   <img src={tmdbImg('w185', result.tonightsPick.posterPath)} alt="" style={{ width: 84, borderRadius: 8 }} />
                 )}
-                <div style={{ flex: 1, minWidth: 220 }}>
+                <div style={{ flex: '1 1 200px', minWidth: 0 }}>
                   <span className="tag" style={{ fontSize: 10 }}>Tonight’s Pick</span>
                   <h2 style={{ margin: '0.2rem 0' }}>{result.tonightsPick.title} {result.tonightsPick.year ? `(${result.tonightsPick.year})` : ''}</h2>
                   <small className="muted">

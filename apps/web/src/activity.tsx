@@ -453,8 +453,8 @@ export function Queue() {
         </section>
       )}
       {rows.length > 0 && (
-        <div className="toolbar" style={{ marginBottom: '0.85rem' }}>
-          <div className="chips" role="group" aria-label="Filter downloads">
+        <div className="toolbar dl-toolbar" style={{ marginBottom: '0.85rem' }}>
+          <div className="chips chips-scroll" role="group" aria-label="Filter downloads">
             <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All ({rows.length})</button>
             <button aria-pressed={filter === 'active'} onClick={() => setFilter('active')}>Active ({activeCount})</button>
             {stalledCount > 0 && <button aria-pressed={filter === 'stalled'} onClick={() => setFilter('stalled')}>Stalled ({stalledCount})</button>}
@@ -462,7 +462,7 @@ export function Queue() {
             <button aria-pressed={filter === 'completed'} onClick={() => setFilter('completed')}>Completed</button>
           </div>
           {clients.length > 1 && (
-            <select aria-label="Download client" value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
+            <select className="select-pill" aria-label="Download client" value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
               <option value="">All clients</option>
               {clients.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
@@ -583,7 +583,7 @@ export function Calendar() {
           <span className="page-kicker">Schedule · Upcoming</span>
           <h1 className="page-title">{view === 'radar' ? 'Release radar' : 'Calendar'}</h1>
         </div>
-        <div className="chips">
+        <div className="chips chips-scroll cal-head-chips">
           <div className="chips" role="group" aria-label="View">
             <button aria-pressed={view === 'month'} onClick={() => pickView('month')}>Month</button>
             <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
