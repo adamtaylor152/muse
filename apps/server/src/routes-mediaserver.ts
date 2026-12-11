@@ -563,6 +563,28 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return { done: true, user: { username: user.username, email: user.email, thumb: user.thumb }, servers: servers.map((s) => ({ name: s.name, machineId: s.clientIdentifier, owned: s.owned, connections: s.connections.map((c) => ({ uri: c.uri, local: c.local, relay: c.relay })) })) };
   });
 
+  /** Admin: lists Plex servers using the already-saved owner Plex token (avoids a redundant second OAuth login). */
+  app.get('/api/plex/servers', async (req, reply) => {
+    if (req.user && !req.user.roles.includes('admin')) return reply.code(403).send({ error: 'Only admins can list Plex servers' });
+    const token = await accountToken(db);
+    if (!token) return { connected: false, user: null, servers: [] };
+    try {
+      const [user, servers] = await Promise.all([plexUser(token, { fetch: fetchImpl }), plexResources(token, { fetch: fetchImpl })]);
+      return {
+        connected: true,
+        user: { username: user.username, email: user.email, thumb: user.thumb },
+        servers: servers.map((s) => ({
+          name: s.name,
+          machineId: s.clientIdentifier,
+          owned: s.owned,
+          connections: s.connections.map((c) => ({ uri: c.uri, local: c.local, relay: c.relay })),
+        })),
+      };
+    } catch (err) {
+      return { connected: false, user: null, servers: [], error: (err as Error).message };
+    }
+  });
+
   // "Play on Plex" / "Play on Jellyfin": a link into each server's own app for a title it has.
   const machineIds = new Map<string, string>();
   app.get<{ Params: { id: string } }>('/api/works/:id/play', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => {

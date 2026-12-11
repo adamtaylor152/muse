@@ -20,6 +20,7 @@ export type MuseDesktopBridge = {
   openDataFolder: () => Promise<void>;
   openLogs: () => Promise<void>;
   getInfo: () => Promise<MuseDesktopInfo>;
+  updateSettings?: (patch: { lanAccess?: boolean; startAtLogin?: boolean; applyRestart?: boolean }) => Promise<{ info: MuseDesktopInfo; restartRequired: boolean; restarting: boolean }>;
   restartServer: () => Promise<void>;
   checkForUpdates: () => Promise<void>;
 };

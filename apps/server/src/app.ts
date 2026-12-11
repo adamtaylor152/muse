@@ -186,7 +186,7 @@ export function buildApp({
   musicListRoutes(app, { db, fetch: musicFetch, agg });
   musicPowerRoutes(app, { db, fetch: musicFetch, agg });
   musicSocialRoutes(app, { db });
-  systemRoutes(app, { db, fetch: fetchImpl });
+  systemRoutes(app, { db, fetch: fetchImpl, hasTmdb: Boolean(tmdb), hasAggregator: Boolean(agg) });
   franchiseRoutes(app, { db, tmdb });
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
   overlayRoutes(app, { db, fetch: fetchImpl, runner: overlayRenderer });

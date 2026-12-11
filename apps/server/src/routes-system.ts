@@ -8,9 +8,209 @@ import { pathMappings, removeEmptyFolders } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { buildRedactedDiagnostics, checkReleaseUpdate, getLogs, museVersion } from './diagnostics.ts';
+import { accountToken } from './identity.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
 import { isRunningInContainer } from './paths.ts';
+
+export type WizardStatus = 'in_progress' | 'completed' | 'skipped';
+export type WizardPath = 'fresh' | 'migrate';
+export type WizardMedia = 'movie' | 'tv' | 'music';
+export type WizardState = {
+  status: WizardStatus;
+  path: WizardPath | null;
+  step: string;
+  media: WizardMedia[];
+  updatedAt: string;
+};
+
+export type DetectedLocalService = {
+  id: string;
+  kind: string;
+  category: 'server' | 'indexer' | 'client' | 'import';
+  name: string;
+  url: string;
+  detail?: string;
+};
+
+type ProbeSpec = {
+  id: string;
+  kind: string;
+  category: DetectedLocalService['category'];
+  name: string;
+  baseUrl: string;
+  probeUrl: string;
+  match: (res: Response, body: string) => { ok: boolean; kind?: string; name?: string; detail?: string };
+};
+
+/** Strictly hardcoded loopback probes (never user-supplied URLs) for first-run local app auto-detection. */
+const LOCAL_PROBES: ProbeSpec[] = [
+  {
+    id: 'plex', kind: 'plex', category: 'server', name: 'Plex Media Server',
+    baseUrl: 'http://127.0.0.1:32400', probeUrl: 'http://127.0.0.1:32400/identity',
+    match: (res, body) => ({ ok: (res.ok || res.status === 401) && (body.includes('machineIdentifier') || body.includes('MediaContainer') || Boolean(res.headers.get('x-plex-protocol'))), detail: 'Detected on port 32400' }),
+  },
+  {
+    id: 'jellyfin', kind: 'jellyfin', category: 'server', name: 'Jellyfin / Emby',
+    baseUrl: 'http://127.0.0.1:8096', probeUrl: 'http://127.0.0.1:8096/System/Info/Public',
+    match: (res, body) => {
+      if (!res.ok) return { ok: false };
+      try {
+        const j = JSON.parse(body) as { ProductName?: string; ServerName?: string; Version?: string };
+        if (!j.ServerName && !j.ProductName) return { ok: false };
+        const isEmby = /emby/i.test(j.ProductName ?? '');
+        return { ok: true, kind: isEmby ? 'emby' : 'jellyfin', name: j.ServerName || (isEmby ? 'Emby' : 'Jellyfin'), detail: j.Version ? `${isEmby ? 'Emby' : 'Jellyfin'} ${j.Version}` : undefined };
+      } catch { return { ok: false }; }
+    },
+  },
+  {
+    id: 'navidrome', kind: 'subsonic', category: 'server', name: 'Navidrome',
+    baseUrl: 'http://127.0.0.1:4533', probeUrl: 'http://127.0.0.1:4533/ping',
+    match: (res, body) => ({ ok: res.ok && /ok|pong|navidrome/i.test(body), detail: 'Detected on port 4533' }),
+  },
+  {
+    id: 'prowlarr', kind: 'prowlarr', category: 'indexer', name: 'Prowlarr',
+    baseUrl: 'http://127.0.0.1:9696', probeUrl: 'http://127.0.0.1:9696/ping',
+    match: (res, body) => ({ ok: res.ok && body.includes('OK'), detail: 'Detected on port 9696' }),
+  },
+  {
+    id: 'qbittorrent', kind: 'qbittorrent', category: 'client', name: 'qBittorrent',
+    baseUrl: 'http://127.0.0.1:8080', probeUrl: 'http://127.0.0.1:8080/api/v2/app/version',
+    match: (res, body) => ({
+      ok: (res.ok && /^v?\d+\.\d+/.test(body.trim())) || (res.status === 403 && /forbidden/i.test(body)),
+      detail: res.ok && /^v?\d+\.\d+/.test(body.trim()) ? `qBittorrent ${body.trim()}` : 'Web UI detected on port 8080',
+    }),
+  },
+  {
+    id: 'sabnzbd-8080', kind: 'sabnzbd', category: 'client', name: 'SABnzbd',
+    baseUrl: 'http://127.0.0.1:8080', probeUrl: 'http://127.0.0.1:8080/api?mode=version&output=json',
+    match: (res, body) => {
+      if (!res.ok) return { ok: false };
+      try {
+        const j = JSON.parse(body) as { version?: string };
+        return j.version ? { ok: true, detail: `SABnzbd ${j.version}` } : { ok: false };
+      } catch { return { ok: false }; }
+    },
+  },
+  {
+    id: 'sabnzbd-8085', kind: 'sabnzbd', category: 'client', name: 'SABnzbd',
+    baseUrl: 'http://127.0.0.1:8085', probeUrl: 'http://127.0.0.1:8085/api?mode=version&output=json',
+    match: (res, body) => {
+      if (!res.ok) return { ok: false };
+      try {
+        const j = JSON.parse(body) as { version?: string };
+        return j.version ? { ok: true, detail: `SABnzbd ${j.version}` } : { ok: false };
+      } catch { return { ok: false }; }
+    },
+  },
+  {
+    id: 'transmission', kind: 'transmission', category: 'client', name: 'Transmission',
+    baseUrl: 'http://127.0.0.1:9091', probeUrl: 'http://127.0.0.1:9091/transmission/rpc',
+    match: (res) => ({ ok: res.status === 409 || res.status === 401 || res.ok, detail: 'Detected on port 9091' }),
+  },
+  {
+    id: 'deluge', kind: 'deluge', category: 'client', name: 'Deluge',
+    baseUrl: 'http://127.0.0.1:8112', probeUrl: 'http://127.0.0.1:8112/',
+    match: (res, body) => ({ ok: res.ok && /deluge/i.test(body), detail: 'Detected on port 8112' }),
+  },
+  {
+    id: 'nzbget', kind: 'nzbget', category: 'client', name: 'NZBGet',
+    baseUrl: 'http://127.0.0.1:6789', probeUrl: 'http://127.0.0.1:6789/',
+    match: (res, body) => ({
+      ok: (res.status === 401 && /nzbget/i.test(res.headers.get('www-authenticate') ?? '')) || (res.ok && /nzbget/i.test(body)),
+      detail: 'Detected on port 6789',
+    }),
+  },
+  {
+    id: 'slskd', kind: 'slskd', category: 'client', name: 'Soulseek (slskd)',
+    baseUrl: 'http://127.0.0.1:5030', probeUrl: 'http://127.0.0.1:5030/api/v0/application',
+    match: (res, body) => ({ ok: res.status === 401 || (res.ok && body.includes('version')), detail: 'Detected on port 5030' }),
+  },
+  {
+    id: 'sonarr', kind: 'sonarr', category: 'import', name: 'Sonarr',
+    baseUrl: 'http://127.0.0.1:8989', probeUrl: 'http://127.0.0.1:8989/ping',
+    match: (res, body) => ({ ok: res.ok && body.includes('OK'), detail: 'Detected on port 8989' }),
+  },
+  {
+    id: 'radarr', kind: 'radarr', category: 'import', name: 'Radarr',
+    baseUrl: 'http://127.0.0.1:7878', probeUrl: 'http://127.0.0.1:7878/ping',
+    match: (res, body) => ({ ok: res.ok && body.includes('OK'), detail: 'Detected on port 7878' }),
+  },
+  {
+    id: 'lidarr', kind: 'lidarr', category: 'import', name: 'Lidarr',
+    baseUrl: 'http://127.0.0.1:8686', probeUrl: 'http://127.0.0.1:8686/ping',
+    match: (res, body) => ({ ok: res.ok && body.includes('OK'), detail: 'Detected on port 8686' }),
+  },
+  {
+    id: 'seerr', kind: 'seerr', category: 'import', name: 'Seerr / Overseerr',
+    baseUrl: 'http://127.0.0.1:5055', probeUrl: 'http://127.0.0.1:5055/api/v1/status',
+    match: (res, body) => {
+      if (!res.ok) return { ok: false };
+      try {
+        const j = JSON.parse(body) as { version?: string };
+        return j.version ? { ok: true, detail: `v${j.version} on port 5055` } : { ok: false };
+      } catch { return { ok: false }; }
+    },
+  },
+  {
+    id: 'tautulli', kind: 'tautulli', category: 'import', name: 'Tautulli',
+    baseUrl: 'http://127.0.0.1:8181', probeUrl: 'http://127.0.0.1:8181/status',
+    match: (res, body) => ({ ok: res.ok && /tautulli|plexpy|ok/i.test(body), detail: 'Detected on port 8181' }),
+  },
+];
+
+/** Safely probes common loopback ports (127.0.0.1 only, 450ms timeout) to assist first-run setup. */
+export async function probeLocalServices(fetchImpl: typeof fetch = fetch, timeoutMs = 450): Promise<DetectedLocalService[]> {
+  const results = await Promise.allSettled(
+    LOCAL_PROBES.map(async (spec): Promise<DetectedLocalService | null> => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(spec.probeUrl, { method: 'GET', signal: ctrl.signal, redirect: 'manual' });
+        const body = await res.text().catch(() => '');
+        const hit = spec.match(res, body.slice(0, 4096));
+        if (!hit.ok) return null;
+        return {
+          id: spec.id,
+          kind: hit.kind ?? spec.kind,
+          category: spec.category,
+          name: hit.name ?? spec.name,
+          url: spec.baseUrl,
+          ...(hit.detail ? { detail: hit.detail } : {}),
+        };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+
+  const seen = new Set<string>();
+  const out: DetectedLocalService[] = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled' && r.value) {
+      const key = `${r.value.kind}:${r.value.url}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(r.value);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeWizardState(raw: unknown): WizardState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const status: WizardStatus = o.status === 'completed' || o.status === 'skipped' ? o.status : 'in_progress';
+  const path: WizardPath | null = o.path === 'fresh' || o.path === 'migrate' ? o.path : null;
+  const step = typeof o.step === 'string' && o.step.trim() ? o.step.trim() : 'start';
+  const mediaRaw = Array.isArray(o.media) ? o.media.filter((m): m is WizardMedia => m === 'movie' || m === 'tv' || m === 'music') : [];
+  const media: WizardMedia[] = mediaRaw.length ? [...new Set(mediaRaw)] : ['movie', 'tv', 'music'];
+  const updatedAt = typeof o.updatedAt === 'string' ? o.updatedAt : new Date().toISOString();
+  return { status, path, step, media, updatedAt };
+}
 
 export const SYSTEM_TASKS = [
   { kind: 'rss-sync', label: 'RSS feed sync', description: 'Check enabled indexers for newly posted releases', interval: 'Every 15 min' },
@@ -152,7 +352,10 @@ async function listRecycledItems(bins: BinSpec[]): Promise<RecycledItem[]> {
   return items;
 }
 
-export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: typeof fetch }) {
+export function systemRoutes(
+  app: FastifyInstance,
+  { db, fetch: f, hasTmdb = false, hasAggregator = false }: { db: pg.Pool; fetch?: typeof fetch; hasTmdb?: boolean; hasAggregator?: boolean },
+) {
   const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
     if (req.user && !can(req.user, 'admin')) {
       reply.code(403).send({ error: 'Only admins can access system diagnostics' });
@@ -488,18 +691,35 @@ export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
     return { removed, freedBytes };
   });
 
-  /** Admin: live first-run setup checklist showing which core integrations are ready. */
+  /** Admin: live first-run setup checklist + full guided wizard state & environment context. */
   app.get('/api/system/onboarding', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    const [dismissed, counts] = await Promise.all([
+    const [dismissed, rawWizard, plexTok, counts, foldersRes, serversRes, targetsRes, indexersRes, clientsRes] = await Promise.all([
       getSetting<boolean>(db, 'onboarding.dismissed'),
-      db.query<{ folders: number; servers: number; indexers: number; clients: number; works: number }>(
+      getSetting<unknown>(db, 'onboarding.wizard'),
+      accountToken(db),
+      db.query<{ folders: number; servers: number; indexers: number; clients: number; works: number; targets: number; users: number }>(
         `select
            (select count(*)::int from root_folder) as folders,
            (select count(*)::int from media_server) as servers,
            (select count(*)::int from indexer where enabled) as indexers,
            (select count(*)::int from download_client where enabled) as clients,
-           (select count(*)::int from work where added_at is not null and status = 'active') as works`,
+           (select count(*)::int from work where added_at is not null and status = 'active') as works,
+           (select count(*)::int from quality_target) as targets,
+           (select count(*)::int from app_user) as users`,
+      ),
+      db.query<{ id: string; path: string; kind: string; works: number }>(
+        `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
+      ),
+      db.query<{ id: string; kind: string; name: string }>(`select id, kind, name from media_server order by name`),
+      db.query<{ id: string; name: string; isDefault: boolean; kind: string | null }>(
+        `select id, name, is_default as "isDefault", config->>'kind' as kind from quality_target order by is_default desc, name`,
+      ),
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean }>(
+        `select id, name, implementation, enabled from indexer order by priority, name`,
+      ),
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean }>(
+        `select id, name, implementation, enabled from download_client order by name`,
       ),
     ]);
     const c = counts.rows[0]!;
@@ -518,7 +738,64 @@ export function systemRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
       doneCount,
       totalRequired: required.length,
       steps,
+      wizard: normalizeWizardState(rawWizard),
+      environment: {
+        inContainer: isRunningInContainer(),
+        isDesktop: process.env.MUSE_DESKTOP === '1',
+        platform: process.platform,
+        hasTmdb: Boolean(hasTmdb),
+        hasAggregator: Boolean(hasAggregator),
+        hasPlexToken: Boolean(plexTok),
+      },
+      counts: c,
+      summary: {
+        folders: foldersRes.rows,
+        servers: serversRes.rows,
+        targets: targetsRes.rows,
+        indexers: indexersRes.rows,
+        clients: clientsRes.rows,
+      },
     };
+  });
+
+  /** Admin: update persisted first-run setup wizard progress, path, media focus, or completion status. */
+  app.put<{ Body: { status?: WizardStatus; path?: WizardPath | null; step?: string; media?: WizardMedia[] } }>('/api/system/onboarding/wizard', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { enum: ['in_progress', 'completed', 'skipped'] },
+          path: { anyOf: [{ enum: ['fresh', 'migrate'] }, { type: 'null' }] },
+          step: { type: 'string', minLength: 1, maxLength: 40 },
+          media: { type: 'array', minItems: 1, maxItems: 3, items: { enum: ['movie', 'tv', 'music'] } },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const prev = normalizeWizardState(await getSetting<unknown>(db, 'onboarding.wizard')) ?? {
+      status: 'in_progress' as WizardStatus,
+      path: null as WizardPath | null,
+      step: 'start',
+      media: ['movie', 'tv', 'music'] as WizardMedia[],
+      updatedAt: new Date().toISOString(),
+    };
+    const next: WizardState = {
+      status: req.body.status ?? prev.status,
+      path: req.body.path !== undefined ? req.body.path : prev.path,
+      step: req.body.step ?? prev.step,
+      media: req.body.media ? [...new Set(req.body.media)] : prev.media,
+      updatedAt: new Date().toISOString(),
+    };
+    await setSetting(db, 'onboarding.wizard', next);
+    return next;
+  });
+
+  /** Admin: safely probes common localhost ports (127.0.0.1 only) to auto-detect locally running media & *arr apps. */
+  app.get('/api/system/probe-local', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return { services: await probeLocalServices(f ?? fetch) };
   });
 
   app.post<{ Body: { dismissed: boolean } }>('/api/system/onboarding/dismiss', {

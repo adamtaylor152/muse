@@ -1,5 +1,5 @@
 // Sign-in gate: first run creates the admin; afterwards local, Plex, Jellyfin or single sign-on.
-import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { api } from './api.ts';
 import { configureImageCdn } from './data.ts';
 import { Logo } from './logo.tsx';
@@ -26,17 +26,33 @@ export const useMe = () => useStatus()?.user ?? undefined;
 export const canDo = (me: Me | undefined, role: string) => !me || me.roles.includes('admin') || me.roles.includes(role);
 export const signOut = async () => { await api('/auth/logout', { method: 'POST' }); await refresh(); };
 
-/** Opens Plex sign-in in a popup and polls until it's approved. Returns the last check response. */
-export async function plexPopup<T extends { done: boolean }>(start: string, check: (id: number) => string): Promise<T> {
-  const pin = await api<{ id: number; authUrl: string }>(start, { method: 'POST' });
+const sleepAbortable = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(new DOMException('Cancelled', 'AbortError')); return; }
+    const onAbort = () => { clearTimeout(t); reject(new DOMException('Cancelled', 'AbortError')); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+/** Opens Plex sign-in in a popup (or system browser on Desktop) and polls until approved or cancelled. */
+export async function plexPopup<T extends { done: boolean }>(
+  start: string,
+  check: (id: number) => string,
+  opts?: { signal?: AbortSignal; onOpen?: (authUrl: string) => void },
+): Promise<T> {
+  const pin = await api<{ id: number; authUrl: string }>(start, { method: 'POST', signal: opts?.signal });
+  opts?.onOpen?.(pin.authUrl);
   const w = window.open(pin.authUrl, 'plex', 'width=600,height=700');
-  for (let i = 0; i < 120; i++) {
-    await new Promise((r) => setTimeout(r, 2000));
-    const r = await api<T>(check(pin.id));
-    if (r.done) { w?.close(); return r; }
+  try {
+    for (let i = 0; i < 120; i++) {
+      await sleepAbortable(2000, opts?.signal);
+      const r = await api<T>(check(pin.id), { signal: opts?.signal });
+      if (r.done) return r;
+    }
+    throw new Error('Plex sign-in timed out. Try again.');
+  } finally {
+    w?.close();
   }
-  w?.close();
-  throw new Error('Plex sign-in timed out. Try again.');
 }
 
 const inviteToken = () => /^#\/invite\/([\w-]+)/.exec(location.hash)?.[1];
@@ -65,29 +81,50 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
   const [via, setVia] = useState<'local' | 'jellyfin'>('local');
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [plexUrl, setPlexUrl] = useState<string | null>(null);
+  const plexAbort = useRef<AbortController | null>(null);
   const [inv, setInv] = useState<{ email: string | null } | { gone: string }>();
   useEffect(() => {
     if (invite) api<{ email: string | null }>(`/auth/invite/${invite}`).then(setInv, (e: Error) => setInv({ gone: e.message }));
   }, [invite]);
+  useEffect(() => () => { plexAbort.current?.abort(); }, []);
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setError(undefined);
     try {
       await fn();
-      if (invite) location.hash = '#/';
+      if (setup) location.hash = '#/setup';
+      else if (invite) location.hash = '#/';
       await refresh();
     } catch (e) {
-      setError((e as Error).message);
+      if ((e as Error).name !== 'AbortError') setError((e as Error).message);
     } finally {
       setBusy(false);
+      setPlexUrl(null);
+      plexAbort.current = null;
     }
   };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     void run(() => api(setup ? '/auth/setup' : invite ? `/auth/invite/${invite}` : via === 'jellyfin' ? '/auth/jellyfin' : '/auth/login', { json: { username, password } }));
   };
-  const plex = () => run(() => plexPopup('/auth/plex', (id) => `/auth/plex/${id}${invite ? `?invite=${invite}` : ''}`));
+  const plex = () => {
+    plexAbort.current?.abort();
+    const ctrl = new AbortController();
+    plexAbort.current = ctrl;
+    void run(() => plexPopup(
+      '/auth/plex',
+      (id) => `/auth/plex/${id}${invite ? `?invite=${invite}` : ''}`,
+      { signal: ctrl.signal, onOpen: (url) => setPlexUrl(url) },
+    ));
+  };
+  const cancelPlex = () => {
+    plexAbort.current?.abort();
+    plexAbort.current = null;
+    setPlexUrl(null);
+    setBusy(false);
+  };
 
   if (invite) {
     if (!inv) return null;
@@ -107,8 +144,9 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
     <div className="signin">
       <form className="signin-card" onSubmit={submit}>
         <span className="wordmark"><Logo height={30} label="Muse 360" /></span>
+        {setup && <span className="page-kicker">First-time setup · Owner account</span>}
         <h1>{setup ? 'Welcome to Muse 360' : invite ? 'You’re invited' : 'Sign in'}</h1>
-        <p className="muted">{setup ? 'Create the owner account. You can invite your household and connect Plex afterwards.' : invite ? 'Pick a username and password, or continue with Plex if you have an account.' : 'Use your Muse 360 account, or the one you already use for Plex.'}</p>
+        <p className="muted">{setup ? 'Create the owner account to begin. Next, we’ll help you connect your media in about two minutes — or skip straight in.' : invite ? 'Pick a username and password, or continue with Plex if you have an account.' : 'Use your Muse 360 account, or the one you already use for Plex.'}</p>
         {!setup && !invite && methods.jellyfin && (
           <div className="chips" role="group" aria-label="Account type">
             <button type="button" aria-pressed={via === 'local'} onClick={() => setVia('local')}>Muse 360</button>
@@ -120,7 +158,20 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
         {error && <p className="form-error" role="alert">{error}</p>}
         <button className="pill pill-white pill-lg" disabled={busy}>{setup || invite ? 'Create account' : 'Sign in'}</button>
         {(methods.plex || (methods.oidc && !invite)) && <p className="or muted">or</p>}
-        {methods.plex && <button type="button" className="pill pill-glass pill-lg" onClick={plex} disabled={busy}>Continue with Plex</button>}
+        {methods.plex && (
+          plexUrl ? (
+            <div className="callout">
+              <strong>Waiting for Plex approval…</strong>
+              <small className="muted">Approve Muse 360 in the Plex window that opened, then return here.</small>
+              <div className="toolbar">
+                <a className="pill pill-glass pill-sm" href={plexUrl} target="_blank" rel="noreferrer">Open Plex again</a>
+                <button type="button" className="pill pill-glass pill-sm" onClick={cancelPlex}>Cancel</button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" className="pill pill-glass pill-lg" onClick={plex} disabled={busy}>Continue with Plex</button>
+          )
+        )}
         {!setup && !invite && methods.oidc && <a className="pill pill-glass pill-lg" href="api/auth/oidc/start">Continue with single sign-on</a>}
       </form>
     </div>

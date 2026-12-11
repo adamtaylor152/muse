@@ -1,6 +1,6 @@
 // Movie Franchises / TMDB Collections ("Complete the Series") and First-Run Guided Setup Checklist.
-import { Link } from '@tanstack/react-router';
-import { useState } from 'react';
+import { Link, useNavigate } from '@tanstack/react-router';
+import { useEffect, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { tmdbImg } from './data.ts';
@@ -146,12 +146,27 @@ export function FranchisesView() {
 }
 
 type OnboardingStep = { id: string; title: string; detail: string; done: boolean; to: string; optional?: boolean };
-type OnboardingState = { dismissed: boolean; complete: boolean; doneCount: number; totalRequired: number; steps: OnboardingStep[] };
+type OnboardingState = {
+  dismissed: boolean;
+  complete: boolean;
+  doneCount: number;
+  totalRequired: number;
+  steps: OnboardingStep[];
+  wizard?: { status: 'in_progress' | 'completed' | 'skipped'; step?: string } | null;
+};
 
 export function SetupChecklist() {
   const admin = canDo(useMe(), 'admin');
+  const navigate = useNavigate();
   const { data, reload } = useApi<OnboardingState>(admin ? '/system/onboarding' : null);
   const [hiding, setHiding] = useState(false);
+
+  // First-time owners who haven't skipped or finished the wizard yet are guided straight into #/setup.
+  useEffect(() => {
+    if (admin && data?.wizard?.status === 'in_progress') {
+      void navigate({ to: '/setup', replace: true });
+    }
+  }, [admin, data?.wizard?.status, navigate]);
 
   if (!admin || !data || data.dismissed || data.complete) return null;
 
@@ -176,7 +191,12 @@ export function SetupChecklist() {
           <span className="section-kicker">Getting started</span>
           <h2 id="setup-checklist-title" style={{ margin: '0.15rem 0 0' }}>Set up Muse 360 ({data.doneCount} of {data.totalRequired} ready)</h2>
         </div>
-        <button className="pill pill-glass pill-sm" disabled={hiding} onClick={() => void dismiss()}>Dismiss</button>
+        <div className="toolbar">
+          <Link className="pill pill-brand pill-sm" to="/setup">
+            {data.wizard?.status === 'skipped' ? 'Resume setup wizard' : 'Open setup wizard'}
+          </Link>
+          <button className="pill pill-glass pill-sm" disabled={hiding} onClick={() => void dismiss()}>Dismiss</button>
+        </div>
       </div>
       <div className="meter" style={{ marginBottom: '0.85rem' }} role="progressbar" aria-label="Setup progress" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
         <span style={{ width: `${pct}%` }} />

@@ -207,6 +207,7 @@ export function SystemHealthPanel() {
             {updateInfo?.updateAvailable && updateInfo.releaseUrl && (
               <a className="pill pill-brand" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">View v{updateInfo.latestVersion}</a>
             )}
+            <a className="pill pill-glass" href="#/setup">Setup wizard</a>
             <button type="button" className="pill pill-glass" disabled={checkingUpdate} onClick={() => void checkUpdatesNow()}>
               {checkingUpdate ? 'Checking…' : 'Check updates'}
             </button>

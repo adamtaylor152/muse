@@ -128,6 +128,17 @@ export function Shell() {
     };
   }, []);
 
+  if (path === '/setup') {
+    return (
+      <>
+        <main id="main" data-section="setup">
+          <Outlet />
+        </main>
+        <Toaster />
+      </>
+    );
+  }
+
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
@@ -311,6 +322,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const discoverMusic = needle && !needle.startsWith('#') ? remoteMusic.filter((r) => !local.some((l) => l.id === r.id)).slice(0, 5) : [];
 
   const settingsDeepLinks: PaletteEntry[] = admin ? [
+    { kind: 'page', id: 's-setup', label: 'First-time setup wizard', sub: 'Guided onboarding', path: '/setup' },
     { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
     { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=quality' },
     { kind: 'page', id: 's-files', label: 'Naming studio & subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },

@@ -52,6 +52,10 @@ if (isSplash) {
     getInfo: (): Promise<DesktopInfo> =>
       ipcRenderer.invoke('muse:get-info'),
 
+    /** Updates safe desktop settings (LAN Mobile PWA sharing, start at login) from the UI / Setup Wizard. */
+    updateSettings: (patch: { lanAccess?: boolean; startAtLogin?: boolean; applyRestart?: boolean }): Promise<{ info: DesktopInfo; restartRequired: boolean; restarting: boolean }> =>
+      ipcRenderer.invoke('muse:update-settings', patch),
+
     /** Restarts the local Muse 360 server (e.g. after toggling LAN access or retrying a boot error). */
     restartServer: (): Promise<void> =>
       ipcRenderer.invoke('muse:restart-server'),

@@ -486,20 +486,44 @@ function wireIpc() {
     await shell.openPath(existsSync(file) ? file : dirs.logDir);
   });
 
+  const buildDesktopInfo = () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    url: serverHandle?.url ?? null,
+    lanUrl: serverHandle ? lanUrlFor(serverHandle.port, settings.lanAccess) : null,
+    lanAccess: settings.lanAccess,
+    startAtLogin: settings.startAtLogin,
+    managedPostgres: Boolean(pgHandle?.managed),
+    dataDir: dirs.dataDir,
+    logFile: serverHandle?.logFile ?? join(dirs.logDir, 'server.log'),
+  });
+
   ipcMain.handle('muse:get-info', (event) => {
     assertTrustedSender(event);
-    return {
-      version: app.getVersion(),
-      platform: process.platform,
-      arch: process.arch,
-      url: serverHandle?.url ?? null,
-      lanUrl: serverHandle ? lanUrlFor(serverHandle.port, settings.lanAccess) : null,
-      lanAccess: settings.lanAccess,
-      startAtLogin: settings.startAtLogin,
-      managedPostgres: Boolean(pgHandle?.managed),
-      dataDir: dirs.dataDir,
-      logFile: serverHandle?.logFile ?? join(dirs.logDir, 'server.log'),
+    return buildDesktopInfo();
+  });
+
+  ipcMain.handle('muse:update-settings', async (event, patch?: { lanAccess?: boolean; startAtLogin?: boolean; applyRestart?: boolean }) => {
+    assertTrustedSender(event);
+    const p = patch && typeof patch === 'object' ? patch : {};
+    const prevLan = settings.lanAccess;
+    const next = {
+      ...settings,
+      ...(typeof p.lanAccess === 'boolean' ? { lanAccess: p.lanAccess } : {}),
+      ...(typeof p.startAtLogin === 'boolean' ? { startAtLogin: p.startAtLogin } : {}),
     };
+    const startChanged = next.startAtLogin !== settings.startAtLogin;
+    const lanChanged = next.lanAccess !== prevLan;
+    settings = next;
+    await saveSettings(dirs.settingsFile, settings);
+    if (startChanged) await applyLoginItem(settings.startAtLogin);
+    updateTray();
+    if (lanChanged && p.applyRestart) {
+      void restartBackend();
+      return { info: buildDesktopInfo(), restartRequired: false, restarting: true };
+    }
+    return { info: buildDesktopInfo(), restartRequired: lanChanged, restarting: false };
   });
 
   ipcMain.handle('muse:restart-server', (event) => {
