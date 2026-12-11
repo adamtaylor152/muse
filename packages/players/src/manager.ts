@@ -14,6 +14,21 @@ import type {
   QueueTrack,
 } from './types.ts';
 
+const DEFAULT_PORTS: Partial<Record<PlayerProtocol, number>> = {
+  sonos: 1400,
+  dlna: 1400,
+  cast: 8009,
+  airplay: 7000,
+  sendspin: 8927,
+  snapcast: 1705,
+  squeezelite: 9000,
+  wiim: 80,
+  heos: 1255,
+  bluos: 11000,
+  musiccast: 80,
+  mpd: 6600,
+};
+
 export class PlayerManager {
   private readonly providers = new Map<PlayerProtocol, PlayerProvider>();
   private readonly discovered = new Map<string, DiscoveredEndpoint>();
@@ -172,7 +187,7 @@ export class PlayerManager {
       endpointId: `static:${protocol}:${host}:${port ?? 0}`,
       name: name?.trim() || `${protocol.toUpperCase()} (${host})`,
       host,
-      port: port ?? (protocol === 'cast' ? 8009 : protocol === 'sonos' ? 1400 : 80),
+      port: port ?? DEFAULT_PORTS[protocol] ?? 80,
       capabilities: ['play', 'pause', 'stop', 'volume'],
       staticConfigId: staticConfigId ?? null,
       lastSeenAt: new Date().toISOString(),
