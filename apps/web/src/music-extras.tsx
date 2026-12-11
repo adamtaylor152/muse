@@ -413,6 +413,7 @@ function reportListeningPresence(state: PlayerState | null, force = false) {
   const sig = `${state.key}|${state.playing ? 1 : 0}`;
   const now = Date.now();
   if (!force && sig === lastPresenceSig && now - lastPresenceAt < 25_000) return;
+  const isNewTrackStart = sig !== lastPresenceSig && state.playing;
   lastPresenceSig = sig;
   lastPresenceAt = now;
   void api('/music/listening', {
@@ -428,6 +429,16 @@ function reportListeningPresence(state: PlayerState | null, force = false) {
       isPlaying: state.playing,
     },
   }).catch(() => undefined);
+  if (isNewTrackStart && state.fileId) {
+    void api('/music/scrobble/now-playing', {
+      json: {
+        artist: state.artist,
+        title: state.title,
+        album: state.album ?? null,
+        durationSec: state.durationSec > 0 ? Math.round(state.durationSec) : null,
+      },
+    }).catch(() => undefined);
+  }
 }
 
 function syncMediaSession(state: PlayerState | null) {

@@ -30,6 +30,7 @@ import { musicPowerRoutes } from './music-power.ts';
 import { musicSocialRoutes } from './music-social.ts';
 import { musicAutomationRoutes } from './music-automation.ts';
 import { moviesTvPowerRoutes } from './movies-tv-power.ts';
+import { openSubsonicAndScrobbleRoutes } from './opensubsonic.ts';
 import { householdNotifyAndAutopilotRoutes } from './household-notify.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
@@ -191,6 +192,7 @@ export function buildApp({
   musicPowerRoutes(app, { db, fetch: musicFetch, agg });
   musicSocialRoutes(app, { db });
   musicAutomationRoutes(app, { db, agg, fetch: musicFetch });
+  openSubsonicAndScrobbleRoutes(app, { db, fetch: fetchImpl });
   moviesTvPowerRoutes(app, { db });
   householdNotifyAndAutopilotRoutes(app, { db, tmdb, fetch: fetchImpl });
   systemRoutes(app, { db, fetch: fetchImpl, probeFetch: probeFetch ?? fetchImpl, hasTmdb: Boolean(tmdb), hasAggregator: Boolean(agg) });
