@@ -1,6 +1,17 @@
 import { basicAuth, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
 import { resolveTorrent } from '../torrent.ts';
-import { clamp01, runTest, type AddRequest, type ClientSettings, type DownloadClient, type QueueItem, type QueueState, type TestResult } from '../types.ts';
+import {
+  clamp01,
+  runTest,
+  type AddRequest,
+  type ClientDiagnostic,
+  type ClientInfo,
+  type ClientSettings,
+  type DownloadClient,
+  type QueueItem,
+  type QueueState,
+  type TestResult,
+} from '../types.ts';
 
 interface TrTorrent {
   hashString: string;
@@ -18,16 +29,42 @@ interface TrTorrent {
   errorString?: string;
   peersSendingToUs?: number;
   rateDownload?: number;
+  trackerStats?: {
+    announce: string;
+    hasAnnounced?: boolean;
+    lastAnnounceSucceeded?: boolean;
+    lastAnnounceResult?: string;
+    lastAnnounceTimedOut?: boolean;
+  }[];
+}
+
+interface TrSession {
+  version?: string;
+  'rpc-version'?: number;
+  'rpc-version-semver'?: string;
+  'download-dir'?: string;
+  'download-dir-free-space'?: number;
+  'incomplete-dir-enabled'?: boolean;
+  'incomplete-dir'?: string;
+  seedRatioLimited?: boolean;
+  seedRatioLimit?: number;
+  'idle-seeding-limit-enabled'?: boolean;
+  'idle-seeding-limit'?: number;
+  'rename-partial-files'?: boolean;
 }
 
 const FIELDS = ['hashString', 'name', 'sizeWhenDone', 'leftUntilDone', 'percentDone', 'eta', 'status', 'downloadDir', 'labels', 'uploadRatio', 'secondsSeeding', 'error', 'errorString', 'peersSendingToUs', 'rateDownload'];
+const LOW_SPACE_BYTES = 1024 * 1024 * 1024;
 
 function state(t: TrTorrent): QueueState {
   if (t.error === 3) return 'failed'; // 1-2 are tracker warnings/errors, 3 is a local error
   switch (t.status) {
-    case 0: return t.percentDone >= 1 ? 'completed' : 'paused';
+    case 0: return t.percentDone >= 1 && t.leftUntilDone === 0 ? 'completed' : 'paused';
+    case 1:
+    case 2: return 'queued'; // verifying local data — never import while checking
     case 4: return !t.peersSendingToUs && !t.rateDownload ? 'stalled' : 'downloading';
-    case 5: case 6: return 'seeding';
+    case 5:
+    case 6: return 'seeding';
     default: return 'queued';
   }
 }
@@ -39,6 +76,7 @@ export class TransmissionClient implements DownloadClient {
   private readonly settings: ClientSettings;
   private readonly fetchFn: FetchFn;
   private sessionId = '';
+  private rpcVersion?: number;
 
   constructor(settings: ClientSettings) {
     this.settings = settings;
@@ -75,21 +113,105 @@ export class TransmissionClient implements DownloadClient {
     return runTest(async () => (await this.rpc<{ version?: string }>('session-get', { fields: ['version'] })).version);
   }
 
+  async inspect(category?: string): Promise<ClientInfo> {
+    const session = await this.rpc<TrSession>('session-get', {
+      fields: [
+        'version',
+        'rpc-version',
+        'rpc-version-semver',
+        'download-dir',
+        'download-dir-free-space',
+        'incomplete-dir-enabled',
+        'incomplete-dir',
+        'seedRatioLimited',
+        'seedRatioLimit',
+        'idle-seeding-limit-enabled',
+        'idle-seeding-limit',
+        'rename-partial-files',
+      ],
+    });
+    if (typeof session['rpc-version'] === 'number') this.rpcVersion = session['rpc-version'];
+
+    const defaultDownloadDir = session['download-dir']?.trim() || undefined;
+    let freeSpaceBytes = typeof session['download-dir-free-space'] === 'number' && session['download-dir-free-space'] >= 0
+      ? session['download-dir-free-space']
+      : undefined;
+    if (defaultDownloadDir && (this.rpcVersion === undefined || this.rpcVersion >= 15)) {
+      const fs = await this.rpc<{ 'size-bytes'?: number }>('free-space', { path: defaultDownloadDir }).catch(() => null);
+      if (typeof fs?.['size-bytes'] === 'number' && fs['size-bytes'] >= 0) freeSpaceBytes = fs['size-bytes'];
+    }
+
+    const diagnostics: ClientDiagnostic[] = [];
+    if (category?.trim() && this.rpcVersion !== undefined && this.rpcVersion < 16) {
+      diagnostics.push({
+        code: 'transmission-no-labels',
+        severity: 'warning',
+        title: `Transmission RPC v${this.rpcVersion} doesn’t support labels`,
+        detail: `Transmission added torrent labels in 3.0 (RPC v16). Category filtering (“${category}”) won’t work on older Transmission versions.`,
+        suggestion: 'Upgrade Transmission to 3.0+ or leave the category blank so Muse can track downloads cleanly.',
+      });
+    }
+    if (session['incomplete-dir-enabled'] && session['incomplete-dir']?.trim()) {
+      diagnostics.push({
+        code: 'transmission-incomplete-dir',
+        severity: 'info',
+        title: 'Separate incomplete downloads directory enabled',
+        detail: `Transmission writes in-progress downloads to ${session['incomplete-dir'].trim()} and moves finished torrents to ${defaultDownloadDir ?? 'the download directory'}. Keep both on the same filesystem for instant moves.`,
+      });
+    }
+    if (freeSpaceBytes !== undefined && freeSpaceBytes < LOW_SPACE_BYTES) {
+      diagnostics.push({
+        code: 'transmission-low-space',
+        severity: 'warning',
+        title: 'Transmission download drive is nearly full',
+        detail: `Only ${Math.round(freeSpaceBytes / (1024 * 1024))} MB free in ${defaultDownloadDir ?? 'Transmission’s download folder'}.`,
+        suggestion: 'Free up space or clean up old seeds.',
+      });
+    }
+
+    return {
+      ...(session.version ? { version: session.version } : {}),
+      ...(session['rpc-version-semver'] ? { apiVersion: session['rpc-version-semver'] } : session['rpc-version'] ? { apiVersion: String(session['rpc-version']) } : {}),
+      downloadDirs: defaultDownloadDir ? [defaultDownloadDir] : [],
+      ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
+      ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
+      diagnostics,
+    };
+  }
+
   async add(req: AddRequest): Promise<{ id: string }> {
     const src = await resolveTorrent(req, this.fetchFn);
     const args: Record<string, unknown> = src.kind === 'magnet' ? { filename: src.uri } : { metainfo: toBase64(src.data) };
     if (req.savePath) args['download-dir'] = req.savePath;
     if (req.paused) args.paused = true;
-    if (req.category) args.labels = [req.category];
-    const out = await this.rpc<Record<string, { hashString?: string } | undefined>>('torrent-add', args);
+    if (req.category && (this.rpcVersion === undefined || this.rpcVersion >= 16)) args.labels = [req.category];
+    if (req.priority !== undefined) args.bandwidthPriority = req.priority;
+    const out = await this.rpc<Record<string, { hashString?: string; id?: number } | undefined>>('torrent-add', args);
     const added = out['torrent-added'] ?? out['torrent-duplicate'];
-    return { id: (added?.hashString ?? src.hash).toLowerCase() };
+    const hash = (added?.hashString ?? src.hash).toLowerCase();
+    const setArgs: Record<string, unknown> = {};
+    if (req.seedRatioLimit !== undefined && req.seedRatioLimit > 0) {
+      setArgs.seedRatioMode = 1;
+      setArgs.seedRatioLimit = req.seedRatioLimit;
+    }
+    if (req.seedTimeMinutes !== undefined && req.seedTimeMinutes > 0) {
+      setArgs.seedIdleMode = 1;
+      setArgs.seedIdleLimit = Math.round(req.seedTimeMinutes);
+    }
+    if (Object.keys(setArgs).length) {
+      await this.rpc('torrent-set', { ids: [hash], ...setArgs }).catch(() => undefined);
+    }
+    return { id: hash };
   }
 
   async list(category?: string): Promise<QueueItem[]> {
-    const { torrents } = await this.rpc<{ torrents: TrTorrent[] }>('torrent-get', { fields: FIELDS });
+    const fields = this.rpcVersion !== undefined && this.rpcVersion < 16
+      ? FIELDS.filter((f) => f !== 'labels')
+      : FIELDS;
+    const { torrents } = await this.rpc<{ torrents: TrTorrent[] }>('torrent-get', { fields });
+    const canFilterLabels = this.rpcVersion === undefined || this.rpcVersion >= 16;
     return torrents
-      .filter((t) => !category || t.labels?.includes(category))
+      .filter((t) => !category || !canFilterLabels || t.labels?.includes(category))
       .map((t) => {
         const item: QueueItem = {
           id: t.hashString.toLowerCase(),
@@ -109,6 +231,21 @@ export class TransmissionClient implements DownloadClient {
         if (t.error && t.errorString) item.errorMessage = t.errorString;
         return item;
       });
+  }
+
+  async trackers(id: string): Promise<{ url: string; working: boolean; message?: string }[]> {
+    const { torrents } = await this.rpc<{ torrents: TrTorrent[] }>('torrent-get', {
+      ids: [id],
+      fields: ['trackerStats'],
+    });
+    const stats = torrents[0]?.trackerStats ?? [];
+    return stats
+      .filter((s) => /^https?:|^udp:/i.test(s.announce))
+      .map((s) => ({
+        url: s.announce,
+        working: !s.hasAnnounced || Boolean(s.lastAnnounceSucceeded),
+        message: s.lastAnnounceResult && s.lastAnnounceResult !== 'Success' ? s.lastAnnounceResult : undefined,
+      }));
   }
 
   async remove(id: string, deleteData: boolean): Promise<void> {

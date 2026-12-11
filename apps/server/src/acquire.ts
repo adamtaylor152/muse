@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
-import { createDownloadClient, createIndexer, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
+import { createDownloadClient, createIndexer, joinRemotePath, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
@@ -534,7 +534,19 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   }
   const episodes = wnt.unitIds.length || 1;
   const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, episodes, originalLanguage: w.original_language ?? undefined, current: await currentFile(db, workId, wnt.unitIds, version), ...(await engineOptions(db)) };
-  const decisions = rank(candidates, target, ctx).map((d) => ({ ...d, release: (d.candidate as (typeof candidates)[number]).r }));
+  const decisions = rank(candidates, target, ctx).map((d) => {
+    const release = (d.candidate as (typeof candidates)[number]).r;
+    if (release.passwordProtected) {
+      return {
+        ...d,
+        accepted: false,
+        verdict: 'Rejected: password-protected archive',
+        rejections: ['Password-protected Usenet archive', ...d.rejections],
+        release,
+      };
+    }
+    return { ...d, release };
+  });
   return { work: w, want: wnt, decisions, target };
 }
 
@@ -945,6 +957,7 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
   const w = await workInfo(db, workId);
   if (!w || !(await searchable(db, w))) return false;
   if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [workId, r.title])).rowCount) return false;
+  if (r.passwordProtected) return false;
   const parsed = parse(r.title);
   const opts = await engineOptions(db);
   const sceneRules = w.kind === 'series' ? await getSceneMappings(db, workId).catch(() => []) : [];
@@ -1080,15 +1093,55 @@ export const notifyHook: { send?: (db: pg.Pool, e: NotifyPayload) => Promise<voi
 let lastQueue: (QueueItem & { grabId: string; workId: string; title: string; client: string })[] = [];
 export const queueSnapshot = () => lastQueue;
 
-/** Polls download clients: updates progress, imports finished downloads, retries failed or stalled ones with another release. */
+/** Resolves the exact remote path of a download item without doubling folder names for SABnzbd, NZBGet, rTorrent, qBittorrent, or slskd. */
+export function downloadRemotePath(item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>): string | null {
+  if (item.contentPath?.trim()) return item.contentPath.trim();
+  if (item.savePath?.trim()) return joinRemotePath(item.savePath.trim(), item.name);
+  return null;
+}
+
+/**
+ * Returns true ONLY when a download's mapped path is confirmed to be distinct from every library file path
+ * for this work (so deleting client data cannot delete an in-place imported library file).
+ */
+export function canSafelyDeleteDownloadData(
+  mappings: PathMapping[],
+  clientId: string,
+  item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
+  libraryFilePaths: string[],
+): boolean {
+  const remote = downloadRemotePath(item);
+  if (!remote) return false;
+  const mappedRoot = resolvePath(mapPath(mappings, clientId, remote));
+  const mappedSaveDir = item.savePath ? resolvePath(mapPath(mappings, clientId, item.savePath)) : dirname(mappedRoot);
+  for (const libPath of libraryFilePaths) {
+    const resolvedLib = resolvePath(libPath);
+    if (
+      resolvedLib === mappedRoot
+      || resolvedLib.startsWith(mappedRoot + sep)
+      || mappedRoot.startsWith(resolvedLib + sep)
+      || resolvePath(dirname(resolvedLib)) === mappedSaveDir
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const MISSING_GRACE_MS = 2 * 60_000;
+
+/** Polls download clients: updates progress, imports finished downloads, catches auto-removed/mismatched items, retries failed or stalled ones. */
 export async function checkQueue(db: pg.Pool, f?: Fetch) {
-  const { rows: grabs } = await db.query<{ id: string; work_id: string; title: string; client_id: string; client_item_id: string; status: string; release: IndexerRelease; updated_at: Date }>(
-    `select g.id, g.work_id, w.title, g.client_id, g.client_item_id, g.status, g.release, g.updated_at from grab g join work w on w.id = g.work_id join download_client c on c.id = g.client_id
+  const { rows: grabs } = await db.query<{ id: string; work_id: string; title: string; client_id: string; client_item_id: string; status: string; release: IndexerRelease; grabbed_at: Date; updated_at: Date }>(
+    `select g.id, g.work_id, w.title, g.client_id, g.client_item_id, g.status, g.release, g.grabbed_at, g.updated_at from grab g join work w on w.id = g.work_id join download_client c on c.id = g.client_id
      where g.status in ('grabbed', 'downloading')
         or (g.status = 'imported' and (c.options->>'removeCompleted')::boolean and g.updated_at > now() - interval '30 days')`,
   );
   const handling = await getConfig(db, 'downloads');
-  const { rows: idxRows } = await db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`);
+  const [{ rows: idxRows }, mappings] = await Promise.all([
+    db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
+    pathMappings(db),
+  ]);
   const idxOptsById = new Map(idxRows.map((i) => [i.id, { ...INDEXER_OPTIONS, ...(i.options ?? {}) }]));
   const idxOptsByName = new Map(idxRows.map((i) => [i.name, { ...INDEXER_OPTIONS, ...(i.options ?? {}) }]));
   const byClient = Map.groupBy(grabs, (g) => g.client_id);
@@ -1096,32 +1149,90 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
   for (const [clientId, gs] of byClient) {
     const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where id = $1`, [clientId]);
     if (!row) continue;
+    const cli = clientFor(row, f);
     let items: QueueItem[];
     try {
-      items = await clientFor(row, f).list(row.category);
+      items = await cli.list(row.category);
       await resolve(db, `client:${row.id}`);
     } catch (err) {
       await raise(db, { kind: 'client-down', title: `Can’t reach ${row.name}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `client:${row.id}` });
       continue;
     }
+    let unfilteredItems: QueueItem[] | null = null;
+    const loadUnfiltered = async (): Promise<QueueItem[]> => {
+      if (unfilteredItems !== null) return unfilteredItems;
+      if (!row.category) {
+        unfilteredItems = items;
+        return unfilteredItems;
+      }
+      unfilteredItems = await cli.list().catch(() => items);
+      return unfilteredItems;
+    };
+
     for (const g of gs) {
-      const item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
-      if (!item) continue;
+      let item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
+      if (!item) {
+        if (g.status === 'imported') continue;
+        // Check unfiltered list to detect category mismatches (e.g. missing SABnzbd/NZBGet category or manually moved torrent).
+        const allItems = await loadUnfiltered();
+        const moved = allItems.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
+        if (moved) {
+          item = moved;
+          if (row.category && moved.category?.toLowerCase() !== row.category.toLowerCase()) {
+            await raise(db, {
+              kind: 'category-mismatch',
+              tone: 'info',
+              title: `${row.name} put a download in the wrong category`,
+              detail: `Expected category “${row.category}” for ${g.release.title}, but ${row.name} reported “${moved.category || 'Default'}”. Make sure category “${row.category}” exists in ${row.name}.`,
+              actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=clients' } }, { label: 'Dismiss', action: 'dismiss' }],
+              dedupeKey: `category-mismatch:${row.id}`,
+            });
+          }
+        } else {
+          // Download vanished completely before Muse could import it (e.g., auto-remove or history purge enabled in client).
+          const ageMs = Date.now() - Math.max(g.grabbed_at.getTime(), g.updated_at.getTime());
+          if (ageMs >= MISSING_GRACE_MS) {
+            const reason = `Disappeared from ${row.name} before import — check if ${row.name} is set to auto-remove completed downloads or clear history`;
+            await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, reason]);
+            await raise(db, {
+              kind: 'client-auto-removed',
+              title: `A download disappeared from ${row.name} before Muse could import it`,
+              detail: `${g.release.title} is no longer in ${row.name}. This usually happens when the download client is configured to auto-remove completed downloads or purge history immediately (e.g. qBittorrent share limit remove, Deluge remove at ratio, SABnzbd history retention, or NZBGet KeepHistory=0).`,
+              actions: [{ label: 'Check client settings', action: 'open', payload: { to: '/settings?s=clients' } }, { label: 'Dismiss', action: 'dismiss' }],
+              dedupeKey: `client-auto-removed:${row.id}`,
+            });
+            await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} disappeared from ${row.name} before import.` });
+            if (handling.redownloadFailed) {
+              await enqueue(db, 'search-work', { workId: g.work_id }, { dedupeKey: `search-work:${g.work_id}` });
+            }
+          }
+          continue;
+        }
+      }
       if (g.status === 'imported') {
         // Already in the library; the client's "remove when done" option clears it once seeding & H&R obligations are met.
         if (item.state === 'completed') {
           const ixOpts = (g.release?.indexerId ? idxOptsById.get(g.release.indexerId) : undefined)
             ?? idxOptsByName.get(g.release?.indexer ?? '')
             ?? INDEXER_OPTIONS;
-          const hnr = evaluateHitAndRun(item.ratio, Math.floor((item.seedingSeconds ?? 0) / 60), ixOpts);
-          if (!hnr.protected) await clientFor(row, f).remove(item.id, true).catch(() => undefined);
+          const mergedOpts = {
+            ...ixOpts,
+            minSeedRatio: Math.max(Number(ixOpts.minSeedRatio ?? 0), Number(g.release?.minimumRatio ?? 0)),
+            minSeedTimeMinutes: Math.max(Number(ixOpts.minSeedTimeMinutes ?? 0), Number(g.release?.minimumSeedTimeMinutes ?? 0)),
+          };
+          const hnr = evaluateHitAndRun(item.ratio, Math.floor((item.seedingSeconds ?? 0) / 60), mergedOpts);
+          if (!hnr.protected) {
+            const { rows: workFiles } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]);
+            const deleteData = canSafelyDeleteDownloadData(mappings, row.id, item, workFiles.map((wf) => wf.path));
+            await cli.remove(item.id, deleteData).catch(() => undefined);
+          }
         }
         continue;
       }
       snapshot.push({ ...item, grabId: g.id, workId: g.work_id, title: g.title, client: row.name });
       if ((item.state === 'completed' || item.state === 'seeding') && handling.completedHandling) {
         await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [g.id]);
-        const remote = item.savePath ? join(item.savePath, item.name) : null;
+        const remote = downloadRemotePath(item);
         await enqueue(db, 'import-download', { grabId: g.id, path: remote && await localPath(db, row.id, remote), remote }, { dedupeKey: `import-download:${g.id}` });
       } else if (item.state === 'completed' || item.state === 'seeding') {
         // Automatic import is off: leave it for an import by hand (Activity → Downloads).
@@ -1155,11 +1266,22 @@ export const pathMappings = async (db: pg.Pool) => (await getSetting<PathMapping
 const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
 /** The client's path as MUSE sees it: the longest matching mapping wins. Windows clients' backslashes become slashes. */
 export function mapPath(mappings: PathMapping[], clientId: string, remote: string) {
+  const normRemote = remote.replace(/\\/g, '/');
+  const normRemoteLower = normRemote.toLowerCase();
+  const isWinRemote = remote.includes('\\') || /^[a-zA-Z]:/.test(remote);
   const m = mappings.filter((x) => (!x.clientId || x.clientId === clientId))
-    .filter((x) => remote === trimSlash(x.remote) || remote.startsWith(trimSlash(x.remote) + (x.remote.includes('\\') ? '\\' : '/')))
+    .filter((x) => {
+      const base = trimSlash(x.remote).replace(/\\/g, '/');
+      if (isWinRemote || x.remote.includes('\\') || /^[a-zA-Z]:/.test(x.remote)) {
+        const baseLower = base.toLowerCase();
+        return normRemoteLower === baseLower || normRemoteLower.startsWith(baseLower + '/');
+      }
+      return normRemote === base || normRemote.startsWith(base + '/');
+    })
     .sort((a, b) => b.remote.length - a.remote.length)[0];
   if (!m) return remote;
-  return join(m.local, remote.slice(trimSlash(m.remote).length).replace(/\\/g, '/'));
+  const tail = normRemote.slice(trimSlash(m.remote).replace(/\\/g, '/').length).replace(/^\/+/, '');
+  return tail ? join(m.local, tail) : m.local;
 }
 
 export const localPath = async (db: pg.Pool, clientId: string, remote: string) => mapPath(await pathMappings(db), clientId, remote);

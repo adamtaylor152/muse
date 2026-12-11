@@ -1,6 +1,17 @@
-import { joinUrl, send, type FetchFn } from '../http.ts';
+import { joinRemotePath, joinUrl, send, type FetchFn } from '../http.ts';
 import { resolveTorrent } from '../torrent.ts';
-import { clamp01, runTest, type AddRequest, type ClientSettings, type DownloadClient, type QueueItem, type QueueState, type TestResult } from '../types.ts';
+import {
+  clamp01,
+  runTest,
+  type AddRequest,
+  type ClientDiagnostic,
+  type ClientInfo,
+  type ClientSettings,
+  type DownloadClient,
+  type QueueItem,
+  type QueueState,
+  type TestResult,
+} from '../types.ts';
 
 interface QbTorrent {
   hash: string;
@@ -11,27 +22,85 @@ interface QbTorrent {
   eta: number;
   state: string;
   save_path?: string;
+  content_path?: string;
   category?: string;
   ratio?: number;
   seeding_time?: number;
   num_seeds?: number;
 }
 
+interface QbPreferences {
+  save_path?: string;
+  temp_path_enabled?: boolean;
+  temp_path?: string;
+  auto_tmm_enabled?: boolean;
+  torrent_content_layout?: string;
+  max_ratio_enabled?: boolean;
+  max_ratio?: number;
+  max_seeding_time_enabled?: boolean;
+  max_seeding_time?: number;
+  max_inactive_seeding_time_enabled?: boolean;
+  max_inactive_seeding_time?: number;
+  max_ratio_act?: number;
+}
+
+interface QbCategory {
+  name: string;
+  savePath?: string;
+}
+
+interface QbTransferInfo {
+  connection_status?: string;
+  dl_rate_limit?: number;
+  up_rate_limit?: number;
+}
+
 const STATES: Record<string, QueueState> = {
-  error: 'failed', missingFiles: 'failed',
-  uploading: 'seeding', stalledUP: 'seeding', forcedUP: 'seeding',
-  pausedUP: 'completed', stoppedUP: 'completed', queuedUP: 'completed',
-  downloading: 'downloading', forcedDL: 'downloading', metaDL: 'downloading', forcedMetaDL: 'downloading',
-  pausedDL: 'paused', stoppedDL: 'paused',
+  error: 'failed',
+  missingFiles: 'failed',
+  uploading: 'seeding',
+  stalledUP: 'seeding',
+  forcedUP: 'seeding',
+  pausedUP: 'completed',
+  stoppedUP: 'completed',
+  queuedUP: 'completed',
+  downloading: 'downloading',
+  forcedDL: 'downloading',
+  metaDL: 'downloading',
+  forcedMetaDL: 'downloading',
+  allocating: 'downloading',
+  moving: 'downloading',
+  pausedDL: 'paused',
+  stoppedDL: 'paused',
   stalledDL: 'stalled',
+  queuedDL: 'queued',
+  checkingDL: 'queued',
+  checkingUP: 'queued',
+  checkingResumeData: 'queued',
 };
 
-/** qBittorrent WebUI API v2 client (cookie session, re-login on 403). */
+const LOW_SPACE_BYTES = 1024 * 1024 * 1024; // 1 GiB
+
+function parseSemverTuple(v?: string): [number, number, number] {
+  const parts = (v ?? '').trim().replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+}
+
+function gteVersion(a: string | undefined, b: [number, number, number]): boolean {
+  const pa = parseSemverTuple(a);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i]! !== b[i]!) return pa[i]! > b[i]!;
+  }
+  return true;
+}
+
+/** qBittorrent WebUI API v2 client (v4.x & v5.x, cookie session, re-login on 403). */
 export class QBittorrentClient implements DownloadClient {
   readonly protocol = 'torrent';
   private readonly settings: ClientSettings;
   private readonly fetchFn: FetchFn;
   private cookie?: string;
+  private webApiVersion?: string;
 
   constructor(settings: ClientSettings) {
     this.settings = settings;
@@ -43,17 +112,27 @@ export class QBittorrentClient implements DownloadClient {
   }
 
   private async login(): Promise<void> {
+    const origin = new URL(this.settings.url).origin;
     const body = new URLSearchParams({ username: this.settings.username ?? '', password: this.settings.password ?? '' });
     const res = await send(this.fetchFn, this.url('auth/login'), {
       method: 'POST',
-      headers: { referer: new URL(this.settings.url).origin },
+      headers: { referer: origin, origin },
       body,
     });
     const text = (await res.text()).trim();
-    if (res.status === 403) throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
+    if (res.status === 403) {
+      if (/ban|too many/i.test(text)) {
+        throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
+      }
+      if (/host|csrf|unauthorized/i.test(text)) {
+        throw new Error('qBittorrent rejected the request due to Host Header or CSRF protection — disable Host Header Validation or check your reverse proxy headers');
+      }
+      throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
+    }
     if (!res.ok) throw new Error(`qBittorrent returned HTTP ${res.status}`);
     if (text === 'Fails.') throw new Error('Wrong username or password');
-    const sid = res.headers.getSetCookie().map((c) => c.split(';')[0]!).find((c) => /^(SID|QBT_SID_\d+)=/.test(c));
+    const cookies = res.headers.getSetCookie().map((c) => c.split(';')[0]!).filter(Boolean);
+    const sid = cookies.find((c) => /^(SID|QBT_SID_\d+)=/.test(c)) ?? cookies[0];
     // No cookie with "Ok." means auth is bypassed for this address (localhost/whitelist).
     this.cookie = sid ?? '';
   }
@@ -71,8 +150,123 @@ export class QBittorrentClient implements DownloadClient {
     return res;
   }
 
+  private async getWebApiVersion(): Promise<string | undefined> {
+    if (this.webApiVersion !== undefined) return this.webApiVersion || undefined;
+    try {
+      const v = (await (await this.call('app/webapiVersion')).text()).trim();
+      this.webApiVersion = v;
+      return v || undefined;
+    } catch {
+      this.webApiVersion = '';
+      return undefined;
+    }
+  }
+
   test(): Promise<TestResult> {
     return runTest(async () => (await (await this.call('app/version')).text()).trim());
+  }
+
+  async inspect(category?: string): Promise<ClientInfo> {
+    const version = (await (await this.call('app/version')).text()).trim();
+    const [apiVersion, prefs, categoriesMap, transferInfo, maindata] = await Promise.all([
+      this.getWebApiVersion(),
+      this.call('app/preferences').then((r) => r.json() as Promise<QbPreferences>).catch(() => null),
+      this.call('torrents/categories').then((r) => r.json() as Promise<Record<string, QbCategory>>).catch(() => null),
+      this.call('transfer/info').then((r) => r.json() as Promise<QbTransferInfo>).catch(() => null),
+      this.call('sync/maindata?rid=0').then((r) => r.json() as Promise<{ server_state?: { free_space_on_disk?: number } }>).catch(() => null),
+    ]);
+
+    const diagnostics: ClientDiagnostic[] = [];
+    const defaultDownloadDir = prefs?.save_path?.trim() || undefined;
+    const categoryNames = categoriesMap ? Object.keys(categoriesMap) : undefined;
+    const catName = category?.trim() || undefined;
+
+    let categoryDownloadDir: string | undefined;
+    if (catName && categoriesMap) {
+      const cat = categoriesMap[catName];
+      if (!cat) {
+        diagnostics.push({
+          code: 'qbt-category-missing',
+          severity: 'info',
+          title: `Category “${catName}” does not exist yet in qBittorrent`,
+          detail: `qBittorrent doesn’t have a “${catName}” category yet. Muse will create it automatically on the next grab, or you can create it in qBittorrent with a dedicated save path.`,
+          suggestion: 'Create the category in qBittorrent if you want downloads saved in a custom folder.',
+        });
+        if (defaultDownloadDir && prefs?.auto_tmm_enabled) {
+          categoryDownloadDir = joinRemotePath(defaultDownloadDir, catName);
+        }
+      } else if (cat.savePath?.trim()) {
+        categoryDownloadDir = cat.savePath.trim();
+      } else if (defaultDownloadDir && prefs?.auto_tmm_enabled) {
+        categoryDownloadDir = joinRemotePath(defaultDownloadDir, catName);
+      } else if (defaultDownloadDir) {
+        categoryDownloadDir = defaultDownloadDir;
+      }
+    }
+
+    // Check auto-remove share limits (max_ratio_act: 0 = pause/stop, 1 = remove torrent, 2 = super-seed, 3 = remove + delete files).
+    if (prefs) {
+      const hasShareLimit = Boolean(
+        prefs.max_ratio_enabled
+        || prefs.max_seeding_time_enabled
+        || prefs.max_inactive_seeding_time_enabled,
+      );
+      if (hasShareLimit && (prefs.max_ratio_act === 1 || prefs.max_ratio_act === 3)) {
+        const deletesFiles = prefs.max_ratio_act === 3;
+        diagnostics.push({
+          code: 'qbt-auto-remove',
+          severity: 'error',
+          title: 'qBittorrent is set to auto-remove completed torrents',
+          detail: deletesFiles
+            ? 'qBittorrent’s share limit action is set to “Remove torrent and its files”. Completed downloads can be deleted before Muse imports them.'
+            : 'qBittorrent’s share limit action is set to “Remove torrent”. Completed downloads can vanish from qBittorrent before Muse imports them.',
+          suggestion: 'In qBittorrent → Options → BitTorrent → Seeding Limits, change “Then” to “Stop torrent” (or “Pause torrent”) and let Muse remove completed downloads after import.',
+        });
+      }
+      if (prefs.temp_path_enabled && prefs.temp_path?.trim()) {
+        diagnostics.push({
+          code: 'qbt-temp-path',
+          severity: 'info',
+          title: 'Separate incomplete downloads folder enabled',
+          detail: `qBittorrent downloads into ${prefs.temp_path.trim()} first and moves completed files to ${categoryDownloadDir ?? defaultDownloadDir ?? 'the save path'}. Make sure both folders are on the same drive for instant moves.`,
+        });
+      }
+    }
+
+    if (transferInfo?.connection_status === 'disconnected') {
+      diagnostics.push({
+        code: 'qbt-disconnected',
+        severity: 'warning',
+        title: 'qBittorrent reports no network connection',
+        detail: 'qBittorrent’s connection status is “disconnected”. Torrents may stall with zero peers.',
+        suggestion: 'Check qBittorrent’s network interface binding and VPN status.',
+      });
+    }
+
+    const freeSpaceBytes = typeof maindata?.server_state?.free_space_on_disk === 'number' && maindata.server_state.free_space_on_disk >= 0
+      ? maindata.server_state.free_space_on_disk
+      : undefined;
+    if (freeSpaceBytes !== undefined && freeSpaceBytes < LOW_SPACE_BYTES) {
+      diagnostics.push({
+        code: 'qbt-low-space',
+        severity: 'warning',
+        title: 'qBittorrent download drive is nearly full',
+        detail: `Only ${Math.round(freeSpaceBytes / (1024 * 1024))} MB free on qBittorrent’s download disk.`,
+        suggestion: 'Free up space or clean up old seeds so new downloads don’t stall.',
+      });
+    }
+
+    const downloadDirs = [...new Set([categoryDownloadDir, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
+    return {
+      version,
+      ...(apiVersion ? { apiVersion } : {}),
+      downloadDirs,
+      ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
+      ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
+      ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
+      ...(categoryNames ? { categories: categoryNames } : {}),
+      diagnostics,
+    };
   }
 
   async add(req: AddRequest): Promise<{ id: string }> {
@@ -81,10 +275,19 @@ export class QBittorrentClient implements DownloadClient {
     if (src.kind === 'magnet') form.append('urls', src.uri);
     else form.append('torrents', new Blob([new Uint8Array(src.data)], { type: 'application/x-bittorrent' }), `${src.hash}.torrent`);
     if (req.category) form.append('category', req.category);
-    if (req.savePath) form.append('savepath', req.savePath);
+    if (req.savePath) {
+      form.append('savepath', req.savePath);
+      form.append('autoTMM', 'false');
+    }
     if (req.paused) {
       form.append('paused', 'true');
       form.append('stopped', 'true');
+    }
+    if (req.seedRatioLimit !== undefined && req.seedRatioLimit > 0) {
+      form.append('ratioLimit', String(req.seedRatioLimit));
+    }
+    if (req.seedTimeMinutes !== undefined && req.seedTimeMinutes > 0) {
+      form.append('seedingTimeLimit', String(Math.round(req.seedTimeMinutes)));
     }
     const text = (await (await this.call('torrents/add', { method: 'POST', body: form })).text()).trim();
     if (text === 'Fails.') throw new Error('qBittorrent rejected the torrent');
@@ -105,6 +308,7 @@ export class QBittorrentClient implements DownloadClient {
       };
       if (t.eta >= 0 && t.eta < 8640000) item.etaSeconds = t.eta;
       if (t.save_path) item.savePath = t.save_path;
+      if (t.content_path) item.contentPath = t.content_path;
       if (t.category) item.category = t.category;
       if (t.ratio !== undefined) item.ratio = t.ratio;
       if (t.seeding_time !== undefined && t.seeding_time >= 0) item.seedingSeconds = t.seeding_time;
@@ -138,5 +342,13 @@ export class QBittorrentClient implements DownloadClient {
     if ((mode === 1) !== limited) {
       await this.call('transfer/toggleSpeedLimitsMode', { method: 'POST' });
     }
+  }
+
+  /** Pauses/stops or resumes/starts torrents using the right endpoint for qBittorrent v4 (<2.11) vs v5 (>=2.11). */
+  async setPaused(id: string, paused: boolean): Promise<void> {
+    const apiVer = await this.getWebApiVersion();
+    const isV5 = Boolean(apiVer && gteVersion(apiVer, [2, 11, 0]));
+    const endpoint = paused ? (isV5 ? 'torrents/stop' : 'torrents/pause') : (isV5 ? 'torrents/start' : 'torrents/resume');
+    await this.call(endpoint, { method: 'POST', body: new URLSearchParams({ hashes: id }) });
   }
 }

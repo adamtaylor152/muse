@@ -58,24 +58,27 @@ Users' own keys are set at `PUT /api/settings/metadata-keys` and override the en
 
 | Kind | Notes |
 |---|---|
-| Newznab | Usenet indexers. `settings: { url, apiKey, ... }`. Searches by words, season and episode. |
-| Torznab | Torrent indexers, same protocol. Seeders, peers and freeleech flags are read. |
-| Prowlarr | Not an indexer itself: `POST /api/indexers/prowlarr` lists its enabled indexers and adds each as Torznab/Newznab (`{base}/{id}/api`). |
+| Newznab | Usenet indexers. `settings: { url, apiKey, ... }`. 2-step auth test (`t=caps` + lightweight search probe), HTML/Cloudflare challenge detection, typed XML error codes (`100`–`102`, `429`, `500`, `501`, `910`), `usenetdate`, and automatic rejection of password-protected archives (`password=1`). |
+| Torznab | Torrent indexers, same protocol. Parses seeders, leechers, peers, freeleech/halfleech/doubleupload flags, and per-release Hit-and-Run rules (`minimumratio`, `minimumseedtime`). |
+| Prowlarr | `POST /api/indexers/prowlarr` and scheduled `sync-prowlarr` (`/api/indexers/prowlarr/sync`) inspect `/api/v1/indexer`, `/api/v1/appprofile`, `/api/v1/indexerstatus`, `/api/v1/health`, and `/api/v1/system/status` to import per-indexer endpoints (`{base}/{id}/api`), priorities, H&R seed ratios/times, daily API/grab limits, and Prowlarr health warnings. |
+| Jackett | `POST /api/indexers/jackett` and scheduled `sync-jackett` (`/api/indexers/jackett/sync`) discover all configured trackers using Jackett's API-key-only Torznab endpoint (`t=indexers&configured=true`, no cookie login needed) and import each tracker individually (`{base}/api/v2.0/indexers/{id}/results/torznab/api`). Pasting Jackett's slow `/all/` aggregate URL triggers a clear configuration warning. |
+| `slskd` | Soulseek music indexer & peer transfer client (`/api/v0/*`). |
 
 Built by `factory()` in `packages/acquire/src/factory.ts` (`indexerImplementations`).
 
 ## Download clients (`packages/acquire/src/clients`)
 
-| Implementation | Protocol |
-|---|---|
-| `qbittorrent` | Torrent (Web API v2) |
-| `transmission` | Torrent (RPC) |
-| `deluge` | Torrent (JSON-RPC) |
-| `rtorrent` | Torrent (XML-RPC) |
-| `sabnzbd` | Usenet |
-| `nzbget` | Usenet (JSON-RPC) |
+| Implementation | Protocol | Deep support & configuration checks |
+|---|---|---|
+| `qbittorrent` | Torrent (Web API v2, v4.x & v5.x) | `content_path` resolution, v4/v5 `paused`/`stopped` compatibility, tracker inspection, speed throttling, `QBT_SID_*` cookie & Host/CSRF/IP-ban diagnostics, auto-remove share-limit (`max_ratio_act` 1/3) hazard detection, category & free-space checks. |
+| `transmission` | Torrent (RPC v15–17+) | RPC version-gated `labels`, `trackerStats` inspection, `free-space` check, speed throttling, per-grab share limits, and `torrent-duplicate` handling. |
+| `deluge` | Torrent (JSON-RPC) | Auto-connects online daemon, Deluge 1.x/2.x `download_location`/`save_path`, Label plugin & label-character validation, `remove_seed_at_ratio` hazard detection, speed throttling, and tracker status inspection. |
+| `rtorrent` | Torrent (XML-RPC) | HTTP Basic & Digest auth, `d.base_path`/`d.is_multi_file` path resolution (no multi-file folder doubling), `t.multicall` tracker inspection, `throttle.global_down.max_rate.set_kb`, and `/plugins/httprpc/action.php` warning. |
+| `sabnzbd` | Usenet | `storage` path resolution (no folder doubling), `nzb_key` vs `api_key` detection (`mode=auth`), `history_retention` auto-delete/archive hazard detection, category/trailing-`*`/server/paused/warning/diskspace checks, and safe absolute speed-limit release (`value=0`). |
+| `nzbget` | Usenet (JSON-RPC) | `FinalDir`/`DestDir` path resolution (no folder doubling), `AddUsername` access-denied diagnostics, `KeepHistory=0` hazard detection, category/unpack/PAR/HealthCheck/server/paused/diskspace checks, and password/fetch failure mapping. |
+| `slskd` | Soulseek (REST v0) | Derives local completed paths from `/api/v0/options` (`directories.downloads` + `subdirectory` template), bitmask `Succeeded` vs failed transfer states, and Soulseek network login/connection checks. |
 
-Each takes `{ url, apiKey? / username? / password?, ... }` and a `category`. When a client sees paths differently from MUSE (Docker), add a path mapping (`/api/path-mappings`). Imports hardlink when they can, otherwise copy, and rename to the naming format.
+Each takes `{ url, apiKey? / username? / password?, ... }` and a `category`. When a client sees paths differently from MUSE (Docker or remote host), add a path mapping (`/api/path-mappings`). `GET /api/system/integrations/health`, `POST /api/system/integrations/health/run`, and the 30-minute `check-integrations` task proactively verify every client's configuration, download directory readability/permissions, library-folder overlap, and hardlink readiness, raising and auto-resolving Needs Attention alerts (with one-click suggested path mappings when MUSE finds the matching local folder). `checkQueue` also detects downloads that disappear before import or land in the wrong category. Imports hardlink when they can, otherwise copy, and rename to the naming format.
 
 ## Media servers (`packages/mediaserver`)
 

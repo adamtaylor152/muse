@@ -75,6 +75,14 @@ const LOCAL_PROBES: ProbeSpec[] = [
     match: (res, body) => ({ ok: res.ok && body.includes('OK'), detail: 'Detected on port 9696' }),
   },
   {
+    id: 'jackett', kind: 'jackett', category: 'indexer', name: 'Jackett',
+    baseUrl: 'http://127.0.0.1:9117', probeUrl: 'http://127.0.0.1:9117/UI/Login',
+    match: (res, body) => ({
+      ok: (res.ok && /jackett/i.test(body)) || (res.status >= 300 && res.status < 400 && /\/UI\//i.test(res.headers.get('location') ?? '')),
+      detail: 'Detected on port 9117',
+    }),
+  },
+  {
     id: 'qbittorrent', kind: 'qbittorrent', category: 'client', name: 'qBittorrent',
     baseUrl: 'http://127.0.0.1:8080', probeUrl: 'http://127.0.0.1:8080/api/v2/app/version',
     match: (res, body) => ({
@@ -223,6 +231,8 @@ export const SYSTEM_TASKS = [
   { kind: 'backlog-hunter', label: 'Smart Backlog Hunter', description: 'Budget-safe, stream-aware paced search for missing items and quality upgrades', interval: 'Configurable' },
   { kind: 'sync-companion-4k', label: '4K + 1080p companion sync', description: 'Maintain 1080p Direct-Play copies for 4K transcode hotspots and prune idle companions', interval: 'Every 6 hours' },
   { kind: 'sync-prowlarr', label: 'Prowlarr live sync', description: 'Keep Torznab/Newznab indexers, keys, and enabled state synced with Prowlarr', interval: 'Every 6 hours' },
+  { kind: 'sync-jackett', label: 'Jackett live sync', description: 'Keep individual Jackett Torznab trackers synced automatically', interval: 'Every 6 hours' },
+  { kind: 'check-integrations', label: 'Integration & path health check', description: 'Audit download client settings, download folder visibility, and indexer health', interval: 'Every 30 min' },
   { kind: 'media-digest', label: 'Household newsletter digest', description: 'Send rich HTML & chat weekly summaries of new arrivals and Leaving Soon titles', interval: 'Weekly' },
   { kind: 'scan-all', label: 'Library folder scan', description: 'Scan all root folders for new, changed, or removed files', interval: 'Every 12 hours' },
   { kind: 'media-sync', label: 'Media server sync', description: 'Sync library state and availability with Plex, Jellyfin, and Emby', interval: 'Every 6 hours' },
@@ -374,8 +384,12 @@ export function systemRoutes(
       db.query<{ id: string; path: string; kind: string; works: number }>(
         `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
       ),
-      db.query<{ id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null }>(
-        `select id, name, implementation, enabled, disabled_until as "disabledUntil" from indexer order by priority, name`,
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null; cooldownUntil: string | null }>(
+        `select i.id, i.name, i.implementation, i.enabled,
+                i.disabled_until as "disabledUntil",
+                h.cooldown_until as "cooldownUntil"
+         from indexer i left join indexer_health h on h.indexer_id = i.id
+         order by i.priority, i.name`,
       ),
       db.query<{ id: string; name: string; implementation: string; enabled: boolean; category: string | null }>(
         `select id, name, implementation, enabled, category from download_client order by name`,
@@ -415,9 +429,12 @@ export function systemRoutes(
     }));
 
     const now = Date.now();
-    const indexers = idxRes.rows.map((i) => ({
+    const indexers = idxRes.rows.map(({ cooldownUntil, ...i }) => ({
       ...i,
-      failing: Boolean(i.enabled && i.disabledUntil && Date.parse(i.disabledUntil) > now),
+      failing: Boolean(
+        i.enabled
+        && ((i.disabledUntil && Date.parse(i.disabledUntil) > now) || (cooldownUntil && Date.parse(cooldownUntil) > now)),
+      ),
     }));
 
     const byKind = new Map(jobsRes.rows.map((j) => [j.kind, j]));

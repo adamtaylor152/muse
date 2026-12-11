@@ -12,6 +12,8 @@ import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases } from './library.ts';
 import { isPathInside, normalizeRootPath } from './paths.ts';
 import { refreshPlays } from './plays.ts';
+import { sealFields } from './secrets.ts';
+import { pathMappings, type PathMapping } from './acquire.ts';
 
 /** Hook for turning imported quality profiles into Quality Targets (set by the quality module). */
 export const importHooks: { qualityProfiles?: (db: pg.Pool, plan: ImportPlan) => Promise<Map<number, string>> } = {};
@@ -113,6 +115,7 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
     await raise(db, { kind: 'shared-folder', tone: 'info', title: `${sharedFolders.length} title${sharedFolders.length === 1 ? '' : 's'} from ${plan.source.app} shared a folder with another title`, detail: `They were added without a folder; set one, or remove the duplicate. ${sharedFolders.slice(0, 20).join('; ')}${sharedFolders.length > 20 ? '; …' : ''}`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `shared-folder:${plan.source.app}` });
   }
 
+  const clientHostToId = new Map<string, string>();
   for (const [table, items] of [['indexer', plan.indexers], ['download_client', plan.downloadClients]] as const) {
     for (const p of items) {
       const implementation = IMPL[p.implementation];
@@ -120,15 +123,49 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
         plan.warnings.push(`${p.name} uses ${p.implementation}, which MUSE doesn’t support yet. Add it by hand or through Prowlarr.`);
         continue;
       }
-      const exists = await db.query(`select 1 from ${table} where name = $1`, [p.name]);
-      if (exists.rowCount) continue;
+      const existing = await db.query<{ id: string }>(`select id from ${table} where name = $1`, [p.name]);
       const settings = integrationSettings(p);
+      if (existing.rowCount) {
+        if (table === 'download_client' && typeof settings.url === 'string') {
+          try { clientHostToId.set(new URL(settings.url).hostname.toLowerCase(), existing.rows[0]!.id); } catch { /* ignore */ }
+        }
+        continue;
+      }
       const masked = Object.values(p.settings).some((v) => v && typeof v === 'object' && 'masked' in v);
-      await db.query(`insert into ${table} (name, implementation, settings, enabled${table === 'indexer' ? ', priority' : ''}) values ($1, $2, $3, $4${table === 'indexer' ? ', $5' : ''})`,
-        table === 'indexer' ? [p.name, implementation, settings, p.enabled && !masked, p.priority ?? 25] : [p.name, implementation, settings, p.enabled && !masked]);
+      if (table === 'indexer') {
+        await db.query(
+          `insert into indexer (name, implementation, settings, enabled, priority) values ($1, $2, $3, $4, $5)`,
+          [p.name, implementation, sealFields(settings), p.enabled && !masked, p.priority ?? 25],
+        );
+      } else {
+        const { category, ...cleanClientSettings } = settings;
+        const catStr = typeof category === 'string' && category.trim() ? category.trim() : 'muse';
+        const { rows: [inserted] } = await db.query<{ id: string }>(
+          `insert into download_client (name, implementation, settings, enabled, category) values ($1, $2, $3, $4, $5) returning id`,
+          [p.name, implementation, sealFields(cleanClientSettings), p.enabled && !masked, catStr],
+        );
+        if (inserted && typeof cleanClientSettings.url === 'string') {
+          try { clientHostToId.set(new URL(cleanClientSettings.url).hostname.toLowerCase(), inserted.id); } catch { /* ignore */ }
+        }
+      }
       if (masked) await raise(db, { kind: 'masked-secret', title: `Re-enter the password or API key for ${p.name}`, detail: `${plan.source.app} doesn’t share secrets over its API, so ${p.name} was imported switched off.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }, { label: 'Dismiss', action: 'dismiss' }], dedupeKey: `masked:${table}:${p.name}` });
       result[table === 'indexer' ? 'indexers' : 'downloadClients']++;
     }
+  }
+
+  if (plan.remotePathMappings?.length) {
+    const existingMappings = await pathMappings(db);
+    const nextMappings: PathMapping[] = [...existingMappings];
+    let addedMapping = false;
+    for (const m of plan.remotePathMappings) {
+      const clientId = m.host ? (clientHostToId.get(m.host.toLowerCase()) ?? null) : null;
+      const dup = nextMappings.some((x) => x.clientId === clientId && x.remote === m.remotePath && x.local === m.localPath);
+      if (!dup) {
+        nextMappings.push({ id: randomUUID(), clientId, remote: m.remotePath, local: m.localPath });
+        addedMapping = true;
+      }
+    }
+    if (addedMapping) await setSetting(db, 'pathMappings', nextMappings);
   }
 
   const users = new Map<number, string>();

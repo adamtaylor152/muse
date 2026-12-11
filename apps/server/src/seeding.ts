@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { IndexerRelease, QueueItem } from '@muse/acquire';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { activeIndexers, clientFor, indexerFor, indexerOptions, mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
+import { activeIndexers, canSafelyDeleteDownloadData, clientFor, indexerFor, indexerOptions, mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
 import { can } from './auth.ts';
 import { INDEXER_OPTIONS, type IndexerOptions } from './config.ts';
 import { evaluateHitAndRun, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
@@ -46,21 +46,7 @@ function canSafelyDeleteTorrentData(
   item: QueueItem,
   libraryFilePaths: string[],
 ): boolean {
-  if (!item.savePath) return false;
-  const mappedRoot = resolve(mapPath(mappings, clientId, join(item.savePath, item.name)));
-  const mappedSaveDir = resolve(mapPath(mappings, clientId, item.savePath));
-  for (const libPath of libraryFilePaths) {
-    const resolvedLib = resolve(libPath);
-    if (
-      resolvedLib === mappedRoot
-      || resolvedLib.startsWith(mappedRoot + sep)
-      || mappedRoot.startsWith(resolvedLib + sep)
-      || resolve(dirname(resolvedLib)) === mappedSaveDir
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return canSafelyDeleteDownloadData(mappings, clientId, item, libraryFilePaths);
 }
 
 const UNREGISTERED_PATTERN = /unregistered|not found|not registered|deleted|dead torrent|invalid passkey|banned|truncated/i;
@@ -90,10 +76,17 @@ function lookupIndexerOpts(
   release?: (Partial<IndexerRelease> & { indexerId?: string | null }) | null,
 ): IndexerOptions {
   const id = release?.indexerId;
-  if (id && lookup.byId.has(id)) return lookup.byId.get(id)!.opts;
-  const name = release?.indexer ?? '';
-  if (name && lookup.byName.has(name)) return lookup.byName.get(name)!;
-  return INDEXER_OPTIONS;
+  const base = (id && lookup.byId.has(id) ? lookup.byId.get(id)!.opts : undefined)
+    ?? (release?.indexer && lookup.byName.has(release.indexer) ? lookup.byName.get(release.indexer)! : undefined)
+    ?? INDEXER_OPTIONS;
+  const relRatio = Number(release?.minimumRatio ?? 0);
+  const relTime = Number(release?.minimumSeedTimeMinutes ?? 0);
+  if (relRatio <= 0 && relTime <= 0) return base;
+  return {
+    ...base,
+    minSeedRatio: Math.max(Number(base.minSeedRatio ?? 0), relRatio),
+    minSeedTimeMinutes: Math.max(Number(base.minSeedTimeMinutes ?? 0), relTime),
+  };
 }
 
 /** Returns the set of workIds that currently have an actively seeding torrent protected by Hit-and-Run rules. */

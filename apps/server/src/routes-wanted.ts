@@ -350,11 +350,36 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return row;
   };
   app.post<{ Body: { clientId?: string | null; remote: string; local: string } }>('/api/path-mappings', {
-    schema: { body: { type: 'object', required: ['remote', 'local'], additionalProperties: false, properties: { clientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] }, remote: { type: 'string', minLength: 1, maxLength: 1000 }, local: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^/' } } } },
+    schema: {
+      body: {
+        type: 'object',
+        required: ['remote', 'local'],
+        additionalProperties: false,
+        properties: {
+          clientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] },
+          remote: { type: 'string', minLength: 1, maxLength: 1000 },
+          local: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^(/|[a-zA-Z]:[\\\\/]|\\\\\\\\)' },
+        },
+      },
+    },
   }, async (req, reply) => {
-    const { access } = await import('node:fs/promises');
-    if (!(await access(req.body.local).then(() => true, () => false))) return reply.code(400).send({ error: `MUSE can’t see a folder at ${req.body.local}.` });
-    return reply.code(201).send(await addMapping({ clientId: req.body.clientId ?? null, remote: req.body.remote, local: req.body.local }));
+    const { access, constants } = await import('node:fs/promises');
+    const local = req.body.local.trim();
+    try {
+      await access(local, constants.R_OK);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EPERM') {
+        return reply.code(400).send({ error: `MUSE can see ${local}, but doesn’t have permission to read it (${code}). Check folder ownership or PUID/PGID.` });
+      }
+      return reply.code(400).send({ error: `MUSE can’t see a folder at ${local}.` });
+    }
+    const saved = await addMapping({ clientId: req.body.clientId ?? null, remote: req.body.remote, local });
+    if (req.body.clientId) {
+      await resolve(db, `path-mismatch:${req.body.clientId}`).catch(() => undefined);
+      await resolve(db, `client-dir:${req.body.clientId}`).catch(() => undefined);
+    }
+    return reply.code(201).send(saved);
   });
   app.delete<{ Params: { id: string } }>('/api/path-mappings/:id', async (req, reply) => {
     const list = await pathMappings(db);
@@ -362,17 +387,37 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return reply.code(204).send();
   });
 
-  /** From Needs attention: save the mapping MUSE found, then import the download that tripped over it. */
+  /** From Needs attention: save the mapping MUSE found, then retry imports for grabs that tripped over it. */
   attentionActions['path-mapping-add'] = async (d, p) => {
     const clientId = (p.clientId as string | null) ?? null;
     const saved = await addMapping({ clientId, remote: String(p.remote), local: String(p.local) });
     await resolve(d, `path-mismatch:${clientId ?? 'none'}`);
+    if (clientId) await resolve(d, `client-dir:${clientId}`);
+    let retried = 0;
     if (p.grabId && p.remotePath) {
       const path = mapPath([saved], clientId ?? '', String(p.remotePath));
       await d.query(`update grab set status = 'importing', error = null, updated_at = now() where id = $1`, [p.grabId]);
       await enqueue(d, 'import-download', { grabId: p.grabId, path, remote: p.remotePath }, { dedupeKey: `import-download:${p.grabId}` });
+      retried++;
     }
-    return `Saved. MUSE now reads ${saved.remote} as ${saved.local}${p.grabId ? ' and is importing the download' : ''}.`;
+    // Also retry any other recently failed path-mismatch grabs for this client.
+    if (clientId) {
+      const { rows: stuck } = await d.query<{ id: string; remote: string | null }>(
+        `select g.id,
+                (select j.payload->>'remote' from job j where j.kind = 'import-download' and j.payload->>'grabId' = g.id::text order by j.created_at desc limit 1) as remote
+         from grab g
+         where g.client_id = $1 and g.status = 'failed' and g.error like 'MUSE can’t see %' and g.updated_at > now() - interval '7 days'`,
+        [clientId],
+      );
+      for (const s of stuck) {
+        if (s.id === p.grabId || !s.remote) continue;
+        const mapped = mapPath([saved], clientId, s.remote);
+        await d.query(`update grab set status = 'importing', error = null, updated_at = now() where id = $1`, [s.id]);
+        await enqueue(d, 'import-download', { grabId: s.id, path: mapped, remote: s.remote }, { dedupeKey: `import-download:${s.id}` });
+        retried++;
+      }
+    }
+    return `Saved. MUSE now reads ${saved.remote} as ${saved.local}${retried ? ` and is importing ${retried === 1 ? 'the download' : `${retried} downloads`}` : ''}.`;
   };
 
   // ---------- Import files from a folder ----------
