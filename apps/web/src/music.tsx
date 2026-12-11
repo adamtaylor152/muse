@@ -12,6 +12,7 @@ import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
+import { MusicDailyMixesShelf, MusicMobileAndScrobblePanel } from './music-mobile-mixes.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -573,7 +574,12 @@ export function MusicHub() {
       {tab === 'albums' && <MusicLibraryGrid kind="album" initialGenre={search.genre ? String(search.genre) : undefined} />}
       {tab === 'songs' && <MusicLibraryGrid kind="track" initialGenre={search.genre ? String(search.genre) : undefined} />}
       {tab === 'lists' && <MusicListsTab />}
-      {tab === 'health' && <MusicHealthTab />}
+      {tab === 'health' && (
+        <>
+          <MusicHealthTab />
+          <MusicMobileAndScrobblePanel />
+        </>
+      )}
     </div>
   );
 }
@@ -622,6 +628,7 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
     <div className="shelves music-shelves">
       <ListeningNowStrip />
       <FoldSuggestionsBanner />
+      <MusicDailyMixesShelf />
       <MusicPlaylistsShelf />
       <MusicRadarShelf />
       <MusicConcertsShelf />
