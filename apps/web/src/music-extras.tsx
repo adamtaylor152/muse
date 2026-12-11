@@ -31,6 +31,148 @@ export type PlayerPrefs = {
   muted: boolean;
 };
 
+export type EqPresetName = 'flat' | 'bass' | 'vocal' | 'acoustic' | 'latenight' | 'custom';
+export type EqConfig = {
+  preset: EqPresetName;
+  gains: [number, number, number, number, number]; // dB (-12..+12) at 60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz
+  normalize: boolean;
+};
+
+export const EQ_FREQS = [60, 230, 910, 3600, 14000] as const;
+export const EQ_LABELS = ['60Hz', '230Hz', '910Hz', '3.6k', '14k'] as const;
+export const EQ_PRESETS: Record<Exclude<EqPresetName, 'custom'>, [number, number, number, number, number]> = {
+  flat: [0, 0, 0, 0, 0],
+  bass: [5, 3, 0, -1, 1],
+  vocal: [-2, 0, 4, 3, 0],
+  acoustic: [2, 1, 1, 2, 3],
+  latenight: [3, 1, -1, -2, -3],
+};
+
+const EQ_KEY = 'muse.music.eq';
+function loadEq(): EqConfig {
+  const def: EqConfig = { preset: 'flat', gains: [0, 0, 0, 0, 0], normalize: false };
+  if (typeof window === 'undefined') return def;
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(EQ_KEY) || '{}') as Partial<EqConfig>;
+    const gains = Array.isArray(raw.gains) && raw.gains.length === 5
+      ? raw.gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0))) as EqConfig['gains']
+      : def.gains;
+    const preset: EqPresetName = raw.preset && ['flat', 'bass', 'vocal', 'acoustic', 'latenight', 'custom'].includes(raw.preset)
+      ? raw.preset
+      : 'flat';
+    return { preset, gains, normalize: Boolean(raw.normalize) };
+  } catch {
+    return def;
+  }
+}
+
+let eqConfig: EqConfig = loadEq();
+let audioCtx: AudioContext | null = null;
+let eqFilters: BiquadFilterNode[] = [];
+let eqCompressor: DynamicsCompressorNode | null = null;
+let eqMasterGain: GainNode | null = null;
+const connectedDecks = new WeakSet<HTMLAudioElement>();
+
+function isEqActive(cfg: EqConfig): boolean {
+  return cfg.normalize || cfg.gains.some((g) => Math.abs(g) > 0.05);
+}
+
+function applyEqNodes() {
+  if (!audioCtx || !eqFilters.length) return;
+  const now = audioCtx.currentTime;
+  for (let i = 0; i < eqFilters.length; i++) {
+    eqFilters[i]!.gain.setTargetAtTime(eqConfig.gains[i] ?? 0, now, 0.03);
+  }
+  if (eqCompressor) {
+    eqCompressor.threshold.setTargetAtTime(eqConfig.normalize ? -18 : 0, now, 0.05);
+    eqCompressor.ratio.setTargetAtTime(eqConfig.normalize ? 4 : 1, now, 0.05);
+  }
+  if (eqMasterGain) {
+    eqMasterGain.gain.setTargetAtTime(eqConfig.normalize ? 1.15 : 1, now, 0.05);
+  }
+}
+
+function connectAudioEq(el: HTMLAudioElement) {
+  if (typeof window === 'undefined' || !isEqActive(eqConfig)) return;
+  if (connectedDecks.has(el)) {
+    if (audioCtx?.state === 'suspended') void audioCtx.resume().catch(() => undefined);
+    applyEqNodes();
+    return;
+  }
+  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) return;
+  try {
+    if (!audioCtx) {
+      audioCtx = new Ctx();
+      eqFilters = EQ_FREQS.map((freq, idx) => {
+        const f = audioCtx!.createBiquadFilter();
+        f.type = idx === 0 ? 'lowshelf' : idx === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
+        f.frequency.value = freq;
+        f.Q.value = 1.1;
+        f.gain.value = eqConfig.gains[idx] ?? 0;
+        return f;
+      });
+      eqCompressor = audioCtx.createDynamicsCompressor();
+      eqCompressor.knee.value = 18;
+      eqCompressor.attack.value = 0.01;
+      eqCompressor.release.value = 0.2;
+      eqMasterGain = audioCtx.createGain();
+      for (let i = 0; i < eqFilters.length - 1; i++) eqFilters[i]!.connect(eqFilters[i + 1]!);
+      eqFilters[eqFilters.length - 1]!.connect(eqCompressor);
+      eqCompressor.connect(eqMasterGain);
+      eqMasterGain.connect(audioCtx.destination);
+    }
+    el.crossOrigin = 'anonymous';
+    const src = audioCtx.createMediaElementSource(el);
+    src.connect(eqFilters[0]!);
+    connectedDecks.add(el);
+    if (audioCtx.state === 'suspended') void audioCtx.resume().catch(() => undefined);
+    applyEqNodes();
+  } catch {
+    // Graceful bypass when browser blocks Web Audio graph
+  }
+}
+
+function saveEq(next: EqConfig) {
+  eqConfig = next;
+  try { window.localStorage.setItem(EQ_KEY, JSON.stringify(eqConfig)); } catch { /* quota */ }
+  if (audioEl && isEqActive(eqConfig)) connectAudioEq(audioEl);
+  else applyEqNodes();
+  if (previewState) setPreview({ ...previewState, eq: eqConfig });
+}
+
+export function setEqPreset(preset: Exclude<EqPresetName, 'custom'>) {
+  saveEq({ ...eqConfig, preset, gains: [...EQ_PRESETS[preset]] as EqConfig['gains'] });
+}
+
+export function setEqBand(bandIndex: number, db: number) {
+  const next = [...eqConfig.gains] as EqConfig['gains'];
+  next[bandIndex] = Math.max(-12, Math.min(12, Math.round(db * 2) / 2));
+  saveEq({ ...eqConfig, preset: 'custom', gains: next });
+}
+
+export function toggleEqNormalize() {
+  saveEq({ ...eqConfig, normalize: !eqConfig.normalize });
+}
+
+export async function startMusicRadio(opts: { artistMbid?: string | null; artist?: string | null; title?: string | null }) {
+  const params = new URLSearchParams();
+  if (opts.artistMbid) params.set('artistMbid', opts.artistMbid);
+  if (opts.artist) params.set('artist', opts.artist);
+  if (opts.title) params.set('title', opts.title);
+  try {
+    const res = await api<{ seedLabel: string; totalTracks: number; ownedCount: number; tracks: PlayableTrack[] }>(`/music/radio?${params}`);
+    if (!res.tracks.length) {
+      toast('Couldn’t find enough tracks to start radio yet.');
+      return;
+    }
+    toast(`Started ${res.seedLabel} (${res.totalTracks} tracks${res.ownedCount > 0 ? ` · ${res.ownedCount} from your library` : ''}).`);
+    await playMusicQueue(res.tracks, 0);
+  } catch (e) {
+    toast((e as Error).message);
+  }
+}
+
 const PREFS_KEY = 'muse.music.prefs';
 function loadPrefs(): PlayerPrefs {
   const def: PlayerPrefs = { crossfadeSec: 0, repeat: 'off', shuffle: false, volume: 1, muted: false };
@@ -81,6 +223,8 @@ type PlayerState = {
   queueIndex: number;
   lyricsOpen: boolean;
   queueOpen: boolean;
+  eqOpen?: boolean;
+  eq?: EqConfig;
   crossfadeSec: PlayerPrefs['crossfadeSec'];
   repeat: RepeatMode;
   shuffle: boolean;
@@ -672,6 +816,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       el.src = streamUrl;
     }
     el.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
+    connectAudioEq(el);
     await el.play();
     if (seq !== previewSeq) {
       if (el.getAttribute('src') === streamUrl) el.pause();
@@ -746,13 +891,19 @@ export function prevMusicTrack() {
 export function togglePlayerLyrics() {
   if (!previewState) return;
   const next = !previewState.lyricsOpen;
-  setPreview({ ...previewState, lyricsOpen: next, queueOpen: next ? false : previewState.queueOpen });
+  setPreview({ ...previewState, lyricsOpen: next, queueOpen: next ? false : previewState.queueOpen, eqOpen: next ? false : previewState.eqOpen });
 }
 
 export function togglePlayerQueue() {
   if (!previewState) return;
   const next = !previewState.queueOpen;
-  setPreview({ ...previewState, queueOpen: next, lyricsOpen: next ? false : previewState.lyricsOpen });
+  setPreview({ ...previewState, queueOpen: next, lyricsOpen: next ? false : previewState.lyricsOpen, eqOpen: next ? false : previewState.eqOpen });
+}
+
+export function togglePlayerEq() {
+  if (!previewState) return;
+  const next = !previewState.eqOpen;
+  setPreview({ ...previewState, eqOpen: next, eq: eqConfig, lyricsOpen: next ? false : previewState.lyricsOpen, queueOpen: next ? false : previewState.queueOpen });
 }
 
 export async function toggleCurrentPlayback() {
@@ -915,22 +1066,29 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
 }
 
 function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean }) {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
   const qs = useMemo(() => new URLSearchParams({
     artist: track.artist,
     title: track.title,
     ...(track.album ? { album: track.album } : {}),
     ...(track.durationMs ? { duration: String(Math.round(track.durationMs / 1000)) } : {}),
-  }).toString(), [track.artist, track.title, track.album, track.durationMs]);
+    ...(track.fileId ? { fileId: track.fileId } : {}),
+  }).toString(), [track.artist, track.title, track.album, track.durationMs, track.fileId]);
   const [retryToken, setRetryToken] = useState(0);
-  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes; error?: string }>({ trackKey: track.key });
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [savingLrc, setSavingLrc] = useState(false);
+  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes & { source?: string }; error?: string }>({ trackKey: track.key });
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
+    setEditing(false);
     const reqSeq = ++reqSeqRef.current;
     setState({ trackKey: track.key });
     if (!track.artist || !track.title) return;
     let cancelled = false;
-    api<LyricsRes>(`/music/lyrics?${qs}`).then(
+    api<LyricsRes & { source?: string }>(`/music/lyrics?${qs}`).then(
       (d) => {
         if (!cancelled && reqSeq === reqSeqRef.current) setState({ trackKey: track.key, lyrics: d });
       },
@@ -944,6 +1102,47 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
   const lyrics = state.trackKey === track.key ? state.lyrics : undefined;
   const error = state.trackKey === track.key ? state.error : undefined;
   const reload = () => setRetryToken((n) => n + 1);
+
+  const openEditor = () => {
+    setDraft(lyrics?.syncedLyrics || lyrics?.plainLyrics || '');
+    setEditing((v) => !v);
+  };
+
+  const saveLocalLrc = async () => {
+    if (!track.fileId || !draft.trim()) return;
+    setSavingLrc(true);
+    try {
+      const r = await api<{ ok: boolean; isSynced: boolean }>(`/music/lyrics/local/${encodeURIComponent(track.fileId)}`, {
+        method: 'PUT',
+        json: { text: draft },
+      });
+      toast(r.isSynced ? 'Saved synced .lrc sidecar beside audio file.' : 'Saved lyrics sidecar beside audio file.');
+      setEditing(false);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSavingLrc(false);
+    }
+  };
+
+  const downloadLrc = () => {
+    const body = lyrics?.syncedLyrics || lyrics?.plainLyrics;
+    if (!body) return;
+    const blob = new Blob([`${body}\n`], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${track.artist} - ${track.title}.lrc`.replace(/[/\\:*?"<>|]/g, '_');
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const onUploadFile = async (file: File | undefined) => {
+    if (!file) return;
+    const text = await file.text();
+    setDraft(text);
+  };
 
   const parsed = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
   const activeIdx = useMemo(() => {
@@ -965,11 +1164,44 @@ function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack }: { track: Pla
       <div className="lyrics-drawer-head">
         <div>
           <strong>{track.title}</strong>
-          <small className="muted"> · {track.artist}{parsed.length > 0 ? ' · Synced lyrics' : ''}</small>
+          <small className="muted">
+            {' · '}{track.artist}
+            {parsed.length > 0 ? ' · Synced lyrics' : ''}
+            {lyrics?.source === 'local' ? ' · Local .lrc' : ''}
+          </small>
         </div>
-        <button type="button" className="link-btn" onClick={togglePlayerLyrics}>Hide</button>
+        <div className="toolbar" style={{ gap: 10 }}>
+          {(lyrics?.syncedLyrics || lyrics?.plainLyrics) && (
+            <button type="button" className="link-btn" onClick={downloadLrc}>Export .lrc</button>
+          )}
+          {admin && track.fileId && (
+            <button type="button" className="link-btn" onClick={openEditor}>{editing ? 'Cancel edit' : 'Edit / Upload .lrc'}</button>
+          )}
+          <button type="button" className="link-btn" onClick={togglePlayerLyrics}>Hide</button>
+        </div>
       </div>
-      {error ? (
+      {editing && track.fileId ? (
+        <div className="lyrics-editor">
+          <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+            <small className="muted">Paste plain text or synced <code>[mm:ss.xx]</code> LRC timestamps:</small>
+            <label className="link-btn" style={{ cursor: 'pointer' }}>
+              Load .lrc file
+              <input type="file" accept=".lrc,.txt" style={{ display: 'none' }} onChange={(e) => void onUploadFile(e.target.files?.[0])} />
+            </label>
+          </div>
+          <textarea
+            rows={8}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="[00:12.40] First line of lyrics..."
+          />
+          <div className="toolbar" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
+            <button type="button" className="pill pill-white pill-sm" disabled={savingLrc || !draft.trim()} onClick={() => void saveLocalLrc()}>
+              {savingLrc ? 'Saving…' : 'Save .lrc sidecar'}
+            </button>
+          </div>
+        </div>
+      ) : error ? (
         <div className="toolbar" style={{ justifyContent: 'space-between' }}>
           <span className="s-problem">{error}</span>
           <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
@@ -1083,6 +1315,61 @@ function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; cu
   );
 }
 
+function PlayerEqDrawer({ eq }: { eq: EqConfig }) {
+  return (
+    <div className="lyrics-drawer eq-drawer" role="region" aria-label="Equalizer and loudness">
+      <div className="lyrics-drawer-head">
+        <div>
+          <strong>Equalizer &amp; loudness</strong>
+          <small className="muted"> · 5-band Web Audio EQ{eq.normalize ? ' · Loudness normalized' : ''}</small>
+        </div>
+        <div className="toolbar" style={{ gap: 10 }}>
+          <button type="button" className="link-btn" onClick={() => setEqPreset('flat')}>Reset</button>
+          <button type="button" className="link-btn" onClick={togglePlayerEq}>Hide</button>
+        </div>
+      </div>
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, marginBottom: '0.75rem' }}>
+        {(['flat', 'bass', 'vocal', 'acoustic', 'latenight'] as const).map((p) => (
+          <button
+            key={p}
+            type="button"
+            className={`pill ${eq.preset === p ? 'pill-white' : 'pill-glass'} pill-sm`}
+            onClick={() => setEqPreset(p)}
+          >
+            {p === 'flat' ? 'Flat' : p === 'bass' ? 'Bass Boost' : p === 'vocal' ? 'Vocal' : p === 'acoustic' ? 'Acoustic' : 'Late Night'}
+          </button>
+        ))}
+        <button
+          type="button"
+          className={`pill ${eq.normalize ? 'pill-white' : 'pill-glass'} pill-sm`}
+          aria-pressed={eq.normalize}
+          onClick={toggleEqNormalize}
+          title="Gentle dynamic loudness normalization across tracks"
+        >
+          {eq.normalize ? 'Normalize: On' : 'Normalize: Off'}
+        </button>
+      </div>
+      <div className="eq-bands">
+        {EQ_LABELS.map((lbl, idx) => (
+          <label key={lbl} className="eq-band">
+            <span className="muted" style={{ fontSize: 11 }}>{eq.gains[idx]! > 0 ? `+${eq.gains[idx]}` : eq.gains[idx]} dB</span>
+            <input
+              type="range"
+              min={-12}
+              max={12}
+              step={0.5}
+              value={eq.gains[idx]}
+              aria-label={`${lbl} gain`}
+              onChange={(e) => setEqBand(idx, Number(e.target.value))}
+            />
+            <span className="muted" style={{ fontSize: 11 }}>{lbl}</span>
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function MusicPreviewBar() {
   const cur = useMusicPreview();
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
@@ -1119,6 +1406,7 @@ export function MusicPreviewBar() {
     <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
       {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
       {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
+      {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} />}
       <div className="preview-bar" role="region" aria-label="Music player">
         {cur.coverUrl && <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />}
         <div className="preview-meta">
@@ -1224,6 +1512,9 @@ export function MusicPreviewBar() {
           </span>
           <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
             Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
+          </button>
+          <button type="button" className={`pill ${(cur.eqOpen || isEqActive(cur.eq ?? eqConfig)) ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
+            EQ
           </button>
           <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
             Lyrics

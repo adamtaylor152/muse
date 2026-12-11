@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { createReadStream } from 'node:fs';
-import { access, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
@@ -41,6 +41,72 @@ export type AudioQualitySummary = {
   sampleRateKhz: number | null;
   bitrateKbps: number | null;
 };
+
+/** Resolves the `.lrc` sidecar path beside an owned audio file on disk. */
+export function sidecarLrcPath(audioPath: string): string {
+  return `${audioPath.replace(/\.[^.\\/]+$/, '')}.lrc`;
+}
+
+/** Reads an existing local `.lrc` sidecar for an owned file ID, classifying synced `[mm:ss]` vs plain lyrics. */
+export async function readLocalLrcForFile(
+  db: pg.Pool,
+  fileId: string,
+): Promise<{ found: true; source: 'local'; syncedLyrics: string | null; plainLyrics: string | null; raw: string; instrumental: false } | null> {
+  const { rows: [fRow] } = await db.query<{ path: string }>(
+    `select f.path from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
+    [fileId],
+  );
+  if (!fRow?.path) return null;
+  const lrcPath = sidecarLrcPath(fRow.path);
+  try {
+    const raw = (await readFile(lrcPath, 'utf8')).replace(/\r\n/g, '\n').trim();
+    if (!raw) return null;
+    const hasTimestamps = /\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/.test(raw);
+    const plain = raw.replace(/^\s*(?:\[\d{1,3}:\d{2}(?:\.\d{1,3})?\])+\s*/gm, '').trim();
+    return {
+      found: true,
+      source: 'local',
+      syncedLyrics: hasTimestamps ? raw : null,
+      plainLyrics: plain || raw,
+      raw,
+      instrumental: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Interleaves tracks from multiple artists so the same artist never repeats back-to-back when alternatives exist. */
+export function interleaveRadioTracks<T extends { artist: string }>(tracks: T[], limit: number): T[] {
+  const byArtist = new Map<string, T[]>();
+  for (const t of tracks) {
+    const k = t.artist.trim().toLowerCase() || 'unknown';
+    const arr = byArtist.get(k) ?? [];
+    arr.push(t);
+    byArtist.set(k, arr);
+  }
+  const out: T[] = [];
+  let lastArtist = '';
+  while (out.length < limit && byArtist.size > 0) {
+    let pickedKey: string | null = null;
+    for (const k of byArtist.keys()) {
+      if (k !== lastArtist) { pickedKey = k; break; }
+    }
+    if (!pickedKey) pickedKey = byArtist.keys().next().value ?? null;
+    if (!pickedKey) break;
+    const bucket = byArtist.get(pickedKey)!;
+    const item = bucket.shift()!;
+    out.push(item);
+    lastArtist = pickedKey;
+    if (bucket.length === 0) byArtist.delete(pickedKey);
+    else {
+      // Rotate picked artist to the back of the map for balanced variety.
+      byArtist.delete(pickedKey);
+      byArtist.set(pickedKey, bucket);
+    }
+  }
+  return out;
+}
 
 const LOSSLESS_FORMATS = new Set(['flac', 'alac', 'wav', 'aiff', 'aif', 'ape', 'wv', 'dsd', 'dsf', 'dff', 'pcm']);
 const LOSSY_FORMATS = new Set(['mp3', 'aac', 'm4a', 'ogg', 'opus', 'wma']);
@@ -1837,6 +1903,182 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     await syncAlbumTracks(db, mb, albumId).catch(() => undefined);
     const folded = await foldStandaloneSongsIntoAlbum(db, albumId, req.params.mbid);
     return { albumId, ...folded };
+  });
+
+  /** Local `.lrc` sidecar read/write for owned audio files (used by the Lyrics drawer editor & export). */
+  app.get<{ Params: { fileId: string } }>('/api/music/lyrics/local/:fileId', {
+    schema: { params: { type: 'object', properties: { fileId: { type: 'string', pattern: UUID_RE } } } },
+  }, async (req) => {
+    const local = await readLocalLrcForFile(db, req.params.fileId);
+    return local ?? { found: false, source: 'local', syncedLyrics: null, plainLyrics: null, raw: null, instrumental: false };
+  });
+
+  app.put<{ Params: { fileId: string }; Body: { text: string } }>('/api/music/lyrics/local/:fileId', {
+    schema: {
+      params: { type: 'object', properties: { fileId: { type: 'string', pattern: UUID_RE } } },
+      body: { type: 'object', required: ['text'], additionalProperties: false, properties: { text: { type: 'string', minLength: 1, maxLength: 65_536 } } },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can edit local .lrc sidecar files' });
+    const { rows: [fRow] } = await db.query<{ path: string; work_id: string }>(
+      `select f.path, f.work_id from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
+      [req.params.fileId],
+    );
+    if (!fRow?.path) return reply.code(404).send({ error: 'Audio file not found in library' });
+    const text = req.body.text.replace(/\r\n/g, '\n').trim();
+    if (!text) return reply.code(400).send({ error: 'Lyrics text cannot be empty' });
+    const dest = sidecarLrcPath(fRow.path);
+    const tmp = `${dest}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, `${text}\n`, 'utf8');
+      await rename(tmp, dest);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      return reply.code(500).send({ error: `Could not write .lrc file: ${(err as Error).message}` });
+    }
+    const isSynced = /\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/.test(text);
+    return { ok: true, path: dest, isSynced };
+  });
+
+  /** Smart Artist / Album / Song Radio: builds an interleaved 25-track queue from library full tracks + ListenBrainz similar artists. */
+  app.get<{ Querystring: { artistMbid?: string; artist?: string; title?: string; limit?: number } }>('/api/music/radio', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          artistMbid: { type: 'string', pattern: MBID_RE },
+          artist: { type: 'string', maxLength: 200 },
+          title: { type: 'string', maxLength: 200 },
+          limit: { type: 'integer', minimum: 5, maximum: 50 },
+        },
+      },
+    },
+  }, async (req) => {
+    const limit = req.query.limit ?? 25;
+    const seedArtistMbid = req.query.artistMbid?.toLowerCase() ?? null;
+    const seedArtistName = req.query.artist?.trim() ?? '';
+    const lb = listenBrainz(f);
+
+    const similarArtists: { mbid: string; name: string }[] = [];
+    if (seedArtistMbid) {
+      const sim = await cachedJson(
+        db,
+        `/radio/similar/${seedArtistMbid}`,
+        {},
+        () => lb.similarArtists(seedArtistMbid, 12),
+        'listenbrainz',
+      ).catch(() => []);
+      for (const a of sim) {
+        if (a.artistMbid && a.name) similarArtists.push({ mbid: a.artistMbid.toLowerCase(), name: a.name });
+      }
+    }
+
+    const candidateArtistNames = [
+      ...(seedArtistName ? [seedArtistName] : []),
+      ...similarArtists.map((a) => a.name),
+    ].filter(Boolean);
+    const lowerNames = [...new Set(candidateArtistNames.map((n) => n.toLowerCase()))];
+
+    type RadioTrack = {
+      key: string;
+      title: string;
+      artist: string;
+      album: string | null;
+      coverUrl: string | null;
+      fileId: string | null;
+      durationMs: number | null;
+      source: 'library' | 'discovery';
+    };
+
+    const pool: RadioTrack[] = [];
+    const seenTitleArtist = new Set<string>();
+
+    // 1. Owned full-track library files matching seed artist & similar artists
+    if (lowerNames.length > 0) {
+      const { rows } = await db.query<{
+        file_id: string;
+        title: string;
+        artist_name: string;
+        album_title: string | null;
+        cover_url: string | null;
+        duration_ms: number | null;
+      }>(
+        `select f.id as file_id,
+                coalesce(u.title, w.title) as title,
+                coalesce(w.metadata->>'artistName', 'Unknown artist') as artist_name,
+                case when w.kind = 'album' then w.title else w.metadata->>'album' end as album_title,
+                coalesce(w.metadata->>'poster_path', case when e.value is not null then 'https://coverartarchive.org/release-group/' || e.value || '/front-500' end) as cover_url,
+                case when (f.facts->'mediaInfo'->>'durationSec') ~ '^[0-9]+$' then (f.facts->'mediaInfo'->>'durationSec')::int * 1000 else null end as duration_ms
+           from file f
+           join work w on w.id = f.work_id
+           left join unit u on u.id = f.unit_ids[1]
+           left join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
+          where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+            and lower(coalesce(w.metadata->>'artistName', '')) = any ($1::text[])
+            and ${streamableAudioSql('f')}
+          order by random()
+          limit 80`,
+        [lowerNames],
+      );
+      for (const r of rows) {
+        const sig = `${r.artist_name.toLowerCase()}|${r.title.toLowerCase()}`;
+        if (seenTitleArtist.has(sig)) continue;
+        seenTitleArtist.add(sig);
+        pool.push({
+          key: `radio-file-${r.file_id}`,
+          title: r.title,
+          artist: r.artist_name,
+          album: r.album_title,
+          coverUrl: r.cover_url,
+          fileId: r.file_id,
+          durationMs: r.duration_ms,
+          source: 'library',
+        });
+      }
+    }
+
+    // 2. Discovery top-up via ListenBrainz top recordings for seed + top similar artists
+    if (pool.length < limit) {
+      const lookupMbids = [
+        ...(seedArtistMbid ? [{ mbid: seedArtistMbid, name: seedArtistName || 'Artist' }] : []),
+        ...similarArtists.slice(0, 6),
+      ];
+      const topGroups = await Promise.all(
+        lookupMbids.map(async (a) => ({
+          artist: a,
+          recs: await cachedJson(db, `/radio/top/${a.mbid}`, {}, () => lb.artistTopRecordings(a.mbid, 6), 'listenbrainz').catch(() => []),
+        })),
+      );
+      for (const g of topGroups) {
+        for (const rec of g.recs) {
+          const title = rec.title?.trim();
+          const artist = rec.artistName?.trim() || g.artist.name;
+          if (!title || !artist) continue;
+          const sig = `${artist.toLowerCase()}|${title.toLowerCase()}`;
+          if (seenTitleArtist.has(sig)) continue;
+          seenTitleArtist.add(sig);
+          pool.push({
+            key: `radio-lb-${rec.recordingMbid || sig}`,
+            title,
+            artist,
+            album: rec.releaseName ?? null,
+            coverUrl: rec.caaReleaseMbid ? CAA_RELEASE_COVER(rec.caaReleaseMbid) : null,
+            fileId: null,
+            durationMs: rec.lengthMs ?? null,
+            source: 'discovery',
+          });
+        }
+      }
+    }
+
+    const interleaved = interleaveRadioTracks(pool, limit);
+    return {
+      seedLabel: req.query.title ? `${req.query.title} Radio` : seedArtistName ? `${seedArtistName} Radio` : 'Muse Radio',
+      totalTracks: interleaved.length,
+      ownedCount: interleaved.filter((t) => t.source === 'library').length,
+      tracks: interleaved,
+    };
   });
 
   /** One-click Lossless (FLAC) upgrade: admins/auto-approve switch target to lossless & search now; requesters open a lossless upgrade request. */
