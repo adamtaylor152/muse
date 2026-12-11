@@ -15,7 +15,7 @@ import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, In
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
 import { BacklogHunterPanel, Companion4kPanel, IndexerOpsPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
-import { RequestRulesAndSeasonPackPanel } from './movies-tv-power.tsx';
+import { RequestRulesAndSeasonPackPanel, StorageAutopilotAndAlertsPanel } from './movies-tv-power.tsx';
 
 function QualitySection() {
   return (
@@ -1239,6 +1239,7 @@ function Indexers() {
     <IndexerOpsPanel onIndexersChanged={() => { reload(); reloadHealth(); }} />
     <BacklogHunterPanel />
     <RequestRulesAndSeasonPackPanel />
+    <StorageAutopilotAndAlertsPanel />
     <ReleasePushPanel />
     <ExternalAppsBridgePanel />
     <ConfigPanel section="indexing" />
