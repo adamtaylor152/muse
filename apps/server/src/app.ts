@@ -31,6 +31,7 @@ import { musicSocialRoutes } from './music-social.ts';
 import { musicAutomationRoutes } from './music-automation.ts';
 import { moviesTvPowerRoutes } from './movies-tv-power.ts';
 import { openSubsonicAndScrobbleRoutes } from './opensubsonic.ts';
+import { householdNotifyAndAutopilotRoutes } from './household-notify.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
 import { franchiseRoutes } from './franchises.ts';
@@ -193,6 +194,7 @@ export function buildApp({
   musicAutomationRoutes(app, { db, agg, fetch: musicFetch });
   openSubsonicAndScrobbleRoutes(app, { db, fetch: fetchImpl });
   moviesTvPowerRoutes(app, { db });
+  householdNotifyAndAutopilotRoutes(app, { db, tmdb, fetch: fetchImpl });
   systemRoutes(app, { db, fetch: fetchImpl, probeFetch: probeFetch ?? fetchImpl, hasTmdb: Boolean(tmdb), hasAggregator: Boolean(agg) });
   franchiseRoutes(app, { db, tmdb });
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
@@ -512,8 +514,8 @@ export function buildApp({
     return { ok: true, directImages: req.body.directImages, aggregatorUrl: agg.url };
   });
 
-  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' } }>('/api/system/aggregator/refresh', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb', 'packs', 'hygiene', 'r2'] } } } },
+  app.post<{ Body?: { target?: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' | 'art' | 'evict' | 'digest' } }>('/api/system/aggregator/refresh', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { target: { enum: ['all', 'music', 'lists', 'anime', 'imdb', 'packs', 'hygiene', 'r2', 'art', 'evict', 'digest'] } } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh the aggregator' });
     if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
@@ -521,6 +523,55 @@ export function buildApp({
     if (!tok) return reply.code(400).send({ error: 'Set MUSE_AGGREGATOR_ADMIN_TOKEN to run aggregator admin actions' });
     try {
       return await agg.adminRefresh(tok, req.body?.target ?? 'all');
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/system/aggregator/installs', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view aggregator installs' });
+    if (!agg) return { flagged: [], revoked: [] };
+    const tok = await aggAdminToken();
+    if (!tok) return reply.code(400).send({ error: 'Set MUSE_AGGREGATOR_ADMIN_TOKEN to manage aggregator installs' });
+    try {
+      return await agg.adminInstalls(tok);
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/system/aggregator/installs/:id/unflag', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can unflag installs' });
+    if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
+    const tok = await aggAdminToken();
+    if (!tok) return reply.code(400).send({ error: 'Set MUSE_AGGREGATOR_ADMIN_TOKEN to manage aggregator installs' });
+    try {
+      return await agg.adminUnflagInstall(tok, req.params.id);
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post<{ Params: { id: string }; Body?: { reason?: string } }>('/api/system/aggregator/installs/:id/revoke', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can revoke installs' });
+    if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
+    const tok = await aggAdminToken();
+    if (!tok) return reply.code(400).send({ error: 'Set MUSE_AGGREGATOR_ADMIN_TOKEN to manage aggregator installs' });
+    try {
+      return await agg.adminRevokeInstall(tok, req.params.id, req.body?.reason);
+    } catch (err) {
+      return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post<{ Querystring: { dryRun?: string } }>('/api/system/aggregator/digest', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can send aggregator digests' });
+    if (!agg) return reply.code(400).send({ error: 'The shared metadata cache is off' });
+    const tok = await aggAdminToken();
+    if (!tok) return reply.code(400).send({ error: 'Set MUSE_AGGREGATOR_ADMIN_TOKEN to send aggregator digests' });
+    try {
+      const dryRun = req.query.dryRun === '1' || req.query.dryRun === 'true';
+      return await agg.adminDigest(tok, dryRun);
     } catch (err) {
       return reply.code((err as { statusCode?: number }).statusCode ?? 502).send({ error: (err as Error).message });
     }

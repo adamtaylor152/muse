@@ -32,6 +32,7 @@ import { syncMusicLists, syncMusicSubscription } from './music-lists.ts';
 import { checkMusicRadar, runScheduledSmartMixSync, syncListenBrainzScrobbles } from './music-power.ts';
 import { runConcertAlertsCheck, runListenBrainzPlaylistAutoSync } from './music-automation.ts';
 import { runScheduledSeasonPackUpgrades } from './movies-tv-power.ts';
+import { getStorageAutopilotConfig, runStorageAutopilot } from './household-notify.ts';
 import { sendAllTraktHistory, trakt as traktClient } from './trakt.ts';
 import type { Aggregator } from '@muse/cache';
 import { librarySnapshot } from './stats.ts';
@@ -178,6 +179,10 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
     'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
     'season-pack-upgrades': async () => { await runScheduledSeasonPackUpgrades(db); },
+    'storage-autopilot': async () => {
+      const cfg = await getStorageAutopilotConfig(db);
+      if (cfg.enabled) await runStorageAutopilot(db, { fetch: f });
+    },
     'sync-list': async ({ id }) => { await syncSubscription(lists, String(id)); },
     'sync-music-list': async ({ id }) => { await syncMusicSubscription(db, musicF, String(id), agg); },
     backup: async () => backupJob(db),
