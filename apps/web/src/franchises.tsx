@@ -33,10 +33,28 @@ type FranchiseSummary = {
 };
 
 export function FranchisesView() {
-  const admin = canDo(useMe(), 'admin');
+  const me = useMe();
+  const admin = canDo(me, 'admin');
+  const canRequest = admin || canDo(me, 'request');
   const { data, reload } = useApi<FranchiseSummary[]>('/franchises', ['activity']);
   const [filter, setFilter] = useState<'all' | 'incomplete' | 'complete'>('all');
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  const requestMissing = async (f: FranchiseSummary) => {
+    setBusyId(f.id);
+    try {
+      const r = await api<{ requested: number; skipped: number }>(`/franchises/${f.id}/request-missing`, {
+        method: 'POST',
+        json: { parts: f.parts.filter((p) => !p.inLibrary).map((p) => ({ tmdbId: p.tmdbId, title: p.title, year: p.year, posterPath: p.posterPath })) },
+      });
+      toast(r.requested ? `Requested ${r.requested} missing ${r.requested === 1 ? 'movie' : 'movies'} from ${f.name}.` : `All missing movies from ${f.name} are already requested.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const toggleMonitor = async (f: FranchiseSummary, addMissing: boolean) => {
     setBusyId(f.id);
@@ -116,24 +134,26 @@ export function FranchisesView() {
                     ))}
                   </div>
                 </div>
-                {admin && (
+                {canRequest && (
                   <div className="row-actions" style={{ flexDirection: 'column', alignItems: 'flex-end', gap: '0.35rem' }}>
                     {f.missingCount > 0 && (
                       <button
                         className="pill pill-white pill-sm"
                         disabled={busyId === f.id}
-                        onClick={() => void toggleMonitor(f, true)}
+                        onClick={() => void (admin ? toggleMonitor(f, true) : requestMissing(f))}
                       >
-                        {busyId === f.id ? 'Adding…' : `Add ${f.missingCount} missing`}
+                        {busyId === f.id ? 'Working…' : admin ? `Add ${f.missingCount} missing` : `Request ${f.missingCount} missing`}
                       </button>
                     )}
-                    <button
-                      className="pill pill-glass pill-sm"
-                      disabled={busyId === f.id}
-                      onClick={() => void toggleMonitor(f, false)}
-                    >
-                      {f.monitored ? 'Monitoring ✓' : 'Monitor franchise'}
-                    </button>
+                    {admin && (
+                      <button
+                        className="pill pill-glass pill-sm"
+                        disabled={busyId === f.id}
+                        onClick={() => void toggleMonitor(f, false)}
+                      >
+                        {f.monitored ? 'Monitoring ✓' : 'Monitor franchise'}
+                      </button>
+                    )}
                   </div>
                 )}
               </li>
