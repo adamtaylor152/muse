@@ -1,7 +1,7 @@
 // Persistent desktop application settings (port, LAN sharing, launch at login, external PostgreSQL override, window bounds).
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 export type WindowBounds = { x?: number; y?: number; width: number; height: number; maximized?: boolean };
 
@@ -60,11 +60,29 @@ export async function loadSettings(filePath: string): Promise<DesktopSettings> {
   }
 }
 
-export async function saveSettings(filePath: string, settings: DesktopSettings): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  await writeFile(tmp, JSON.stringify(sanitizeSettings(settings), null, 2) + '\n', 'utf8');
-  await rename(tmp, filePath);
+const saveQueues = new Map<string, Promise<void>>();
+let tmpSeq = 0;
+
+export function saveSettings(filePath: string, settings: DesktopSettings): Promise<void> {
+  const key = resolve(filePath);
+  const prev = saveQueues.get(key) ?? Promise.resolve();
+  const payload = JSON.stringify(sanitizeSettings(settings), null, 2) + '\n';
+  const run = prev.catch(() => undefined).then(async () => {
+    await mkdir(dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    try {
+      await writeFile(tmp, payload, 'utf8');
+      await rename(tmp, filePath);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  });
+  const tracked = run.finally(() => {
+    if (saveQueues.get(key) === tracked) saveQueues.delete(key);
+  });
+  saveQueues.set(key, tracked);
+  return tracked;
 }
 
 /** Finds the primary non-internal IPv4 address for LAN / Mobile PWA sharing. */

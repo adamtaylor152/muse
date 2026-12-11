@@ -11,6 +11,7 @@ import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
+import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
@@ -71,6 +72,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
     schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
   }, async (req, reply) => {
+    if (!req.body.path.trim()) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
     const path = normalizeRootPath(req.body.path);
     if (!isAbsoluteCrossPlatform(path)) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
     const s = await stat(path).catch(() => undefined);
@@ -733,20 +735,43 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   });
 
   // Server-sent events: activity, attention, queue progress. No refresh buttons.
+  let sseClosing = false;
+  const activeSse = new Set<() => void>();
+  app.addHook('preClose', (done) => {
+    sseClosing = true;
+    for (const closeStream of [...activeSse]) closeStream();
+    activeSse.clear();
+    done();
+  });
+
   app.get('/api/events', (req, reply) => {
+    if (sseClosing) return reply.code(503).send({ error: 'Server is shutting down' });
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     reply.raw.write(': connected\n\n');
     const isAdmin = !req.user || can(req.user, 'admin');
     const send = (e: { type: string; data: unknown }) => {
       if (e.type === 'log' && !isAdmin) return;
-      reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
+      if (!reply.raw.writableEnded) reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
     };
-    const ping = setInterval(() => reply.raw.write(': ping\n\n'), 25_000);
-    events.on('event', send);
-    req.raw.on('close', () => {
+    const ping = setInterval(() => {
+      if (!reply.raw.writableEnded) reply.raw.write(': ping\n\n');
+    }, 25_000);
+    ping.unref();
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(ping);
       events.off('event', send);
-    });
+      activeSse.delete(closeStream);
+    };
+    const closeStream = () => {
+      cleanup();
+      if (!reply.raw.writableEnded) reply.raw.end();
+    };
+    activeSse.add(closeStream);
+    events.on('event', send);
+    req.raw.on('close', cleanup);
   });
 }
 

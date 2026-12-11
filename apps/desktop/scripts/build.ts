@@ -65,24 +65,37 @@ async function bundleDesktop() {
     await preloadBuild.write({ file: join(DIST_DIR, 'preload.cjs'), format: 'cjs', codeSplitting: false });
     await preloadBuild.close();
   }
+  // Copy raster PNG tray icons alongside dist/main.mjs so nativeImage.createFromPath finds 1x + @2x variants.
+  for (const name of ['tray.png', 'tray@2x.png', 'trayTemplate.png', 'trayTemplate@2x.png']) {
+    const src = join(DESKTOP_DIR, 'build', name);
+    if (existsSync(src)) await cp(src, join(DIST_DIR, name));
+  }
 }
 
 async function stageAppAssets() {
-  const serverDist = join(REPO_ROOT, 'apps', 'server', 'dist');
+  const serverDist = process.env.MUSE_SERVER_OUT ? resolve(process.env.MUSE_SERVER_OUT) : join(REPO_ROOT, 'apps', 'server', 'dist');
   const webDist = join(REPO_ROOT, 'apps', 'web', 'dist');
 
   if (existsSync(join(serverDist, 'main.mjs'))) {
     const target = join(RESOURCES_DIR, 'server');
-    await rm(target, { recursive: true, force: true });
-    await cp(serverDist, target, { recursive: true });
-    console.log(`Staged server bundle -> ${target}`);
+    if (resolve(serverDist) === resolve(target)) {
+      console.log(`Server bundle already in staging dir -> ${target}`);
+    } else {
+      await rm(target, { recursive: true, force: true });
+      await cp(serverDist, target, { recursive: true });
+      console.log(`Staged server bundle -> ${target}`);
+    }
   }
 
   if (existsSync(join(webDist, 'index.html'))) {
     const target = join(RESOURCES_DIR, 'web');
-    await rm(target, { recursive: true, force: true });
-    await cp(webDist, target, { recursive: true });
-    console.log(`Staged web bundle -> ${target}`);
+    if (resolve(webDist) === resolve(target)) {
+      console.log(`Web bundle already in staging dir -> ${target}`);
+    } else {
+      await rm(target, { recursive: true, force: true });
+      await cp(webDist, target, { recursive: true });
+      console.log(`Staged web bundle -> ${target}`);
+    }
   }
 }
 

@@ -109,8 +109,8 @@ export function isPathInside(
 ): boolean {
   const win = platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(root) || root.startsWith('\\\\');
   const norm = (p: string) => {
-    const cleaned = normalizeRootPath(p, win ? 'win32' : 'linux').replace(/\\/g, '/');
-    return win ? cleaned.toLowerCase() : cleaned;
+    const cleaned = normalizeRootPath(p, win ? 'win32' : 'linux');
+    return win ? cleaned.replace(/\\/g, '/').toLowerCase() : cleaned;
   };
   const r = norm(root);
   const t = norm(target);
@@ -138,6 +138,9 @@ export function sanitizeFilenameSegment(input: string): string {
     .replace(/[. ]+$/, '')
     .trim();
   if (!clean) return '';
-  if (WIN_RESERVED_NAME.test(clean)) clean = `${clean}_`;
+  if (WIN_RESERVED_NAME.test(clean)) {
+    const dot = clean.indexOf('.');
+    clean = dot >= 0 ? `${clean.slice(0, dot)}_${clean.slice(dot)}` : `${clean}_`;
+  }
   return clean;
 }

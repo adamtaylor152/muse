@@ -10,14 +10,14 @@ export function splashDataUrl(initialStatus = 'Starting Muse 360…'): string {
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    height: 100%; width: 100%; overflow: hidden;
+    height: 100%; width: 100%; overflow-x: hidden; overflow-y: auto;
     background: radial-gradient(circle at 50% 25%, #161826 0%, #0b0b12 70%);
     color: #f4f5f8;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex; align-items: center; justify-content: center;
+    display: flex; align-items: safe center; justify-content: center;
     user-select: none; -webkit-app-region: drag;
   }
-  .card { text-align: center; width: 380px; padding: 28px; }
+  .card { text-align: center; width: 380px; padding: 20px 24px; margin: auto; }
   .logo {
     width: 56px; height: 56px; margin: 0 auto 18px; border-radius: 16px;
     background: linear-gradient(135deg, #64d2ff, #7d7aff 55%, #bf5af2);
@@ -41,7 +41,7 @@ export function splashDataUrl(initialStatus = 'Starting Muse 360…'): string {
     display: none; margin-top: 18px; padding: 12px 14px; border-radius: 10px;
     background: rgba(255, 69, 58, 0.12); border: 1px solid rgba(255, 69, 58, 0.35);
     color: #ffb4ae; font-size: 12px; text-align: left; line-height: 1.45;
-    max-height: 130px; overflow: auto; user-select: text; -webkit-app-region: no-drag;
+    max-height: 110px; overflow: auto; user-select: text; -webkit-app-region: no-drag;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   .actions {

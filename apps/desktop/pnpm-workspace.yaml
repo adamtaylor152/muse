@@ -1,0 +1,6 @@
+# Standalone pnpm 11 workspace config for apps/desktop (excluded from root workspace).
+# Explicitly approves postinstall build scripts required by Electron and esbuild.
+allowBuilds:
+  electron: true
+  esbuild: true
+  electron-winstaller: false

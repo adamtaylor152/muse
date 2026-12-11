@@ -2,13 +2,32 @@
 // The key lives outside the database: MUSE_SECRET_KEY, or a key file MUSE makes on first use.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, posix, win32 } from 'node:path';
 import { configDir } from './paths.ts';
 
 const PREFIX = 'v1:';
 let key: Buffer | undefined;
 
-export const keyFile = () => join(configDir(), 'secret.key');
+/**
+ * Resolves secret.key path. Explicit MUSE_CONFIG_DIR / MUSE_DATA_DIR overrides are always authoritative.
+ * Otherwise, if a legacy `~/.config/muse/secret.key` exists and no key exists yet at the OS-standard
+ * default path, reuse the legacy key so existing installs never lose decryption on upgrade.
+ */
+export const keyFile = (
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+  exists: (p: string) => boolean = existsSync,
+) => {
+  const p = platform === 'win32' ? win32 : posix;
+  const primary = p.join(configDir(env, platform, home), 'secret.key');
+  const explicitOverride = Boolean((env.MUSE_CONFIG_DIR || env.MUSE_DATA_DIR) && env.MUSE_CONFIG_DIR_IMPLICIT !== '1');
+  if (explicitOverride || exists(primary)) return primary;
+  const legacy = p.join(home, '.config', 'muse', 'secret.key');
+  if (legacy !== primary && exists(legacy)) return legacy;
+  return primary;
+};
 
 function secretKey() {
   if (key) return key;

@@ -41,9 +41,6 @@ async function main() {
       'pg-native',
       'pg-cloudflare',
     ],
-    resolve: {
-      conditionNames: ['node', 'import', 'default'],
-    },
   });
 
   await build.write({

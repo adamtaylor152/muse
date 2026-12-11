@@ -57,15 +57,51 @@ export type ScriptRunner = (
   timeoutMs: number,
 ) => Promise<{ stdout: string; stderr: string }>;
 
+function quoteCmdToken(token: string): string {
+  const safe = token.replace(/[\r\n\0]/g, ' ');
+  return `"${safe.replace(/"/g, '""').replace(/%/g, '%%')}"`;
+}
+
+/**
+ * Resolves how a local hook script should be executed on the current OS without enabling `shell: true`.
+ * On Windows, `.cmd`/`.bat` files are dispatched via `cmd.exe /d /s /c` with quoted arguments and
+ * `.ps1` scripts via `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`.
+ */
+export function buildScriptInvocation(
+  scriptPath: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): { file: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (platform === 'win32') {
+    if (/\.(cmd|bat)$/i.test(scriptPath)) {
+      const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+      const cmdLine = [quoteCmdToken(scriptPath), ...args.map(quoteCmdToken)].join(' ');
+      return { file: comspec, args: ['/d', '/s', '/c', `"${cmdLine}"`], windowsVerbatimArguments: true };
+    }
+    if (/\.ps1$/i.test(scriptPath)) {
+      return { file: 'powershell.exe', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args] };
+    }
+  }
+  return { file: scriptPath, args };
+}
+
 const defaultScriptRunner: ScriptRunner = (scriptPath, args, env, timeoutMs) =>
   new Promise((resolve, reject) => {
     let settled = false;
     let timedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
+    const mergedEnv = { ...process.env, ...env };
+    const inv = buildScriptInvocation(scriptPath, args, process.platform, mergedEnv);
     const child = execFile(
-      scriptPath,
-      args,
-      { env: { ...process.env, ...env }, maxBuffer: 512 * 1024, shell: false },
+      inv.file,
+      inv.args,
+      {
+        env: mergedEnv,
+        maxBuffer: 512 * 1024,
+        shell: false,
+        ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      },
       (err, stdout, stderr) => {
         clearTimeout(termTimer);
         if (killTimer) clearTimeout(killTimer);
@@ -80,10 +116,19 @@ const defaultScriptRunner: ScriptRunner = (scriptPath, args, env, timeoutMs) =>
         }
       },
     );
+    const killWindowsTree = () => {
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, () => undefined);
+        } catch { /* ignore */ }
+      }
+    };
     const termTimer = setTimeout(() => {
       timedOut = true;
+      killWindowsTree();
       try { child.kill(process.platform === 'win32' ? undefined : 'SIGTERM'); } catch { /* already exited */ }
       killTimer = setTimeout(() => {
+        killWindowsTree();
         try { child.kill(process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* already exited */ }
         if (!settled) {
           settled = true;

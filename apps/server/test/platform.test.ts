@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { resolve7zCandidates, resolveBin } from '../src/bins.ts';
+import { buildScriptInvocation } from '../src/hooks.ts';
+import { keyFile } from '../src/secrets.ts';
 import {
   cacheDir,
   configDir,
@@ -50,6 +52,45 @@ describe('cross-platform paths', () => {
     assert.equal(isRunningInContainer({}, 'win32'), false);
   });
 
+  it('preserves legacy ~/.config/muse/secret.key when upgrading implicit defaults', () => {
+    const legacyMac = '/Users/alice/.config/muse/secret.key';
+    const newMac = '/Users/alice/Library/Application Support/Muse 360/secret.key';
+
+    // Existing legacy key without new key -> reuse legacy key
+    assert.equal(keyFile({}, 'darwin', '/Users/alice', (p) => p === legacyMac), legacyMac);
+    // Fresh install -> use OS-standard default
+    assert.equal(keyFile({}, 'darwin', '/Users/alice', () => false), newMac);
+    // New key already present -> prefer new key
+    assert.equal(keyFile({}, 'darwin', '/Users/alice', (p) => p === legacyMac || p === newMac), newMac);
+    // Explicit MUSE_CONFIG_DIR override -> always authoritative
+    assert.equal(
+      keyFile({ MUSE_CONFIG_DIR: '/config' }, 'darwin', '/Users/alice', (p) => p === legacyMac),
+      '/config/secret.key',
+    );
+    // Desktop-generated implicit default dirs still preserve legacy key when no primary key exists
+    assert.equal(
+      keyFile(
+        { MUSE_CONFIG_DIR: '/Users/alice/Library/Application Support/Muse 360', MUSE_CONFIG_DIR_IMPLICIT: '1' },
+        'darwin',
+        '/Users/alice',
+        (p) => p === legacyMac,
+      ),
+      legacyMac,
+    );
+    // Linux with XDG_CONFIG_HOME preserves legacy ~/.config/muse/secret.key
+    const legacyLinux = '/home/alice/.config/muse/secret.key';
+    assert.equal(
+      keyFile({ XDG_CONFIG_HOME: '/srv/xdg' }, 'linux', '/home/alice', (p) => p === legacyLinux),
+      legacyLinux,
+    );
+    // Windows preserves legacy home/.config/muse/secret.key
+    const legacyWin = 'C:\\Users\\alice\\.config\\muse\\secret.key';
+    assert.equal(
+      keyFile({ APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' }, 'win32', 'C:\\Users\\alice', (p) => p === legacyWin),
+      legacyWin,
+    );
+  });
+
   it('normalizes POSIX, Windows drive, and UNC root paths safely', () => {
     assert.equal(normalizeRootPath('/media/movies///', 'linux'), '/media/movies');
     assert.equal(normalizeRootPath('/', 'linux'), '/');
@@ -61,6 +102,7 @@ describe('cross-platform paths', () => {
   it('checks path containment across separators and Windows drive casing', () => {
     assert.equal(isPathInside('/media/movies', '/media/movies/Dune (2021)', 'linux'), true);
     assert.equal(isPathInside('/media/movies', '/media/movies2/Dune (2021)', 'linux'), false);
+    assert.equal(isPathInside('/media/movies', '/media/movies\\Dune/x', 'linux'), false);
     assert.equal(isPathInside('D:\\Movies', 'd:\\movies\\Dune (2021)\\Dune.mkv', 'win32'), true);
     assert.equal(isPathInside('D:\\', 'D:\\Movies', 'win32'), true);
     assert.equal(isPathInside('D:\\Movies', 'D:\\MoviesExtra\\Film', 'win32'), false);
@@ -78,10 +120,32 @@ describe('cross-platform paths', () => {
     assert.equal(sanitizeFilenameSegment('Dune: Part Two? '), 'Dune Part Two');
     assert.equal(sanitizeFilenameSegment('Trailing dots...'), 'Trailing dots');
     assert.equal(sanitizeFilenameSegment('CON'), 'CON_');
-    assert.equal(sanitizeFilenameSegment('aux.mkv'), 'aux.mkv_');
+    assert.equal(sanitizeFilenameSegment('aux.mkv'), 'aux_.mkv');
+    assert.equal(sanitizeFilenameSegment('aux.tar.gz'), 'aux_.tar.gz');
     assert.equal(sanitizeFilenameSegment('NUL'), 'NUL_');
     assert.equal(sanitizeFilenameSegment('COM1'), 'COM1_');
     assert.equal(sanitizeFilenameSegment('Normal Title (2024)'), 'Normal Title (2024)');
+  });
+
+  it('dispatches Windows script hooks via explicit interpreters and POSIX/native binaries directly', () => {
+    const cmd = buildScriptInvocation('C:\\Hooks\\import.cmd', ['Dune', '100%'], 'win32', { ComSpec: 'C:\\Windows\\System32\\cmd.exe' });
+    assert.equal(cmd.file, 'C:\\Windows\\System32\\cmd.exe');
+    assert.equal(cmd.windowsVerbatimArguments, true);
+    assert.deepEqual(cmd.args.slice(0, 3), ['/d', '/s', '/c']);
+    assert.match(cmd.args[3]!, /import\.cmd/);
+    assert.match(cmd.args[3]!, /100%%/);
+
+    const ps1 = buildScriptInvocation('C:\\Hooks\\import.ps1', ['arg1'], 'win32', {});
+    assert.equal(ps1.file, 'powershell.exe');
+    assert.deepEqual(ps1.args, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\Hooks\\import.ps1', 'arg1']);
+
+    const exe = buildScriptInvocation('C:\\Hooks\\import.exe', ['arg1'], 'win32', {});
+    assert.equal(exe.file, 'C:\\Hooks\\import.exe');
+    assert.deepEqual(exe.args, ['arg1']);
+
+    const sh = buildScriptInvocation('/usr/local/bin/import.sh', ['arg1'], 'linux', {});
+    assert.equal(sh.file, '/usr/local/bin/import.sh');
+    assert.deepEqual(sh.args, ['arg1']);
   });
 });
 

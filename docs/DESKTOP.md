@@ -37,16 +37,26 @@ pnpm --dir apps/desktop dev
 
 ### Building Native Installers
 
+Stage sidecar binaries separately for **each** target architecture before running `electron-builder` so every installer bundles matching CPU-architecture binaries (Node 24, PostgreSQL 17, `ffmpeg`, `fpcalc`, `7z`):
+
 ```bash
 pnpm desktop:build
-pnpm --dir apps/desktop dist:mac     # .dmg + .zip (arm64 / x64)
-pnpm --dir apps/desktop dist:win     # NSIS .exe + portable .zip (x64)
-pnpm --dir apps/desktop dist:linux   # .AppImage + .deb + .rpm (x64 / arm64)
+
+# macOS (Apple Silicon, then Intel)
+node scripts/fetch-bins.ts --target darwin-arm64 && pnpm --dir apps/desktop dist:mac:arm64
+node scripts/fetch-bins.ts --target darwin-x64   && pnpm --dir apps/desktop dist:mac:x64
+
+# Windows (x64)
+node scripts/fetch-bins.ts --target win32-x64    && pnpm --dir apps/desktop dist:win:x64
+
+# Linux (x64, then arm64)
+node scripts/fetch-bins.ts --target linux-x64    && pnpm --dir apps/desktop dist:linux:x64
+node scripts/fetch-bins.ts --target linux-arm64  && pnpm --dir apps/desktop dist:linux:arm64
 ```
 
 ## Release Signing & Auto-Updates
 
-Tagging a release (`vX.Y.Z`) triggers `.github/workflows/desktop.yml`, which builds installers across macOS, Windows, and Linux, runs the automated `--smoke-test` (embedded Postgres 17 init → 36 migrations → `/api/health` → clean shutdown), and publishes artifacts to GitHub Releases.
+Tagging a release (`vX.Y.Z`) triggers `.github/workflows/desktop.yml`, which builds installers across macOS, Windows, and Linux, runs the automated `--smoke-test` (embedded Postgres 17 init → SQL migrations → `/api/health` → verified clean server and PostgreSQL fast shutdown, failing if shutdown is forced or errors), and publishes artifacts to GitHub Releases.
 
 Optional signing repository secrets:
 - **macOS:** `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`
