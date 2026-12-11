@@ -255,6 +255,31 @@ export function SystemHealthPanel() {
           </>
         }
       >
+        {updateInfo?.updateAvailable && (
+          <div className="callout callout-warn" style={{ marginBottom: '0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <div>
+              <strong>{updateInfo.releaseName || `Muse 360 v${updateInfo.latestVersion}`} is available</strong>
+              <small className="muted" style={{ display: 'block' }}>
+                Running v{updateInfo.currentVersion}{updateInfo.publishedAt ? ` · published ${ago(updateInfo.publishedAt)}` : ''}
+              </small>
+            </div>
+            <div className="toolbar">
+              <button
+                type="button"
+                className="pill pill-glass pill-sm"
+                onClick={() => {
+                  const cmd = `docker compose pull && docker compose up -d`;
+                  void navigator.clipboard?.writeText(cmd).then(() => toast('Copied Docker update command.'));
+                }}
+              >
+                Copy Docker update
+              </button>
+              {updateInfo.releaseUrl && (
+                <a className="pill pill-brand pill-sm" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">Release notes</a>
+              )}
+            </div>
+          </div>
+        )}
         {statusError && !status ? (
           <div className="callout callout-bad">
             <span className="s-problem">Couldn’t load system status: {statusError}</span>
@@ -820,6 +845,10 @@ type AggStatsPayload = {
 
 function AggregatorOpsPanel() {
   const { data, error, reload } = useApi<AggStatsPayload>('/system/aggregator');
+  const { data: installsData, reload: reloadInstalls } = useApi<{
+    flagged: { id: string; reason: string; revoked: boolean; flaggedAt: string }[];
+    revoked: { id: string; reason: string; revokedAt: string }[];
+  }>('/system/aggregator/installs');
   const [busy, setBusy] = useState<string>();
   const [showAllQuotas, setShowAllQuotas] = useState(false);
   if (error) {
@@ -844,12 +873,38 @@ function AggregatorOpsPanel() {
   const totalCacheBytes = s ? s.apiCache.reduce((n, r) => n + r.bytes, 0) : 0;
   const portraits = s ? (s.artistArt.wikimedia ?? 0) + (s.artistArt.caa ?? 0) : 0;
 
-  const trigger = async (target: 'all' | 'music' | 'lists' | 'anime' | 'packs' | 'hygiene' | 'r2') => {
+  const trigger = async (target: 'all' | 'music' | 'lists' | 'anime' | 'packs' | 'hygiene' | 'r2' | 'art' | 'evict') => {
     setBusy(target);
     try {
       await api('/system/aggregator/refresh', { json: { target } });
       toast(`Triggered ${target} refresh on the cloud metadata cache.`);
       reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const sendDigest = async () => {
+    setBusy('digest');
+    try {
+      const res = await api<{ sent: boolean }>('/system/aggregator/digest', { method: 'POST' });
+      toast(res.sent ? 'Sent Discord ops digest.' : 'Digest preview generated (no Discord webhook configured on aggregator).');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const manageInstall = async (id: string, action: 'unflag' | 'revoke') => {
+    setBusy(`${action}:${id}`);
+    try {
+      await api(`/system/aggregator/installs/${encodeURIComponent(id)}/${action}`, { method: 'POST', json: action === 'revoke' ? { reason: 'revoked from MUSE System UI' } : undefined });
+      toast(action === 'unflag' ? `Unflagged install ${id.slice(0, 8)}…` : `Revoked install ${id.slice(0, 8)}…`);
+      reload();
+      reloadInstalls();
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -894,6 +949,9 @@ function AggregatorOpsPanel() {
           <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('packs')}>{busy === 'packs' ? 'Syncing…' : 'Sync TRaSH packs'}</button>
           <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('hygiene')}>{busy === 'hygiene' ? 'Pruning…' : 'Prune cold cache'}</button>
           {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('r2')}>{busy === 'r2' ? 'Mirroring…' : 'Backfill R2'}</button>}
+          {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('art')}>{busy === 'art' ? 'Warming…' : 'Warm R2 art'}</button>}
+          {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('evict')}>{busy === 'evict' ? 'Evicting…' : 'Evict mirrored PVC'}</button>}
+          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void sendDigest()}>{busy === 'digest' ? 'Sending…' : 'Send Discord digest'}</button>
         </div>
       ) : (
         <button type="button" className="pill pill-glass" onClick={reload}>Refresh</button>
@@ -1057,6 +1115,52 @@ function AggregatorOpsPanel() {
                 {ep.errors5xx > 0 && <StatusPill tone="bad">{ep.errors5xx} 5xx</StatusPill>}
               </li>
             ))}
+          </ul>
+        </div>
+      )}
+
+      {installsData && (installsData.flagged.length > 0 || installsData.revoked.length > 0) && (
+        <div className="panel-sub" style={{ marginTop: '0.9rem' }}>
+          <h3 className="sub-label">Flagged &amp; revoked installs</h3>
+          <ul className="rows">
+            {installsData.flagged.map((inst) => (
+              <li key={`flag-${inst.id}`} className="row">
+                <div className="row-main">
+                  <span className="row-title">
+                    <code>{inst.id.slice(0, 12)}…</code>{' '}
+                    <StatusPill tone={inst.revoked ? 'bad' : 'warn'}>{inst.revoked ? 'Revoked' : 'Flagged'}</StatusPill>
+                  </span>
+                  <small className="muted row-sub">{inst.reason} · {ago(inst.flaggedAt)}</small>
+                </div>
+                <div className="row-actions">
+                  <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void manageInstall(inst.id, 'unflag')}>
+                    {busy === `unflag:${inst.id}` ? 'Unflagging…' : 'Unflag'}
+                  </button>
+                  {!inst.revoked && (
+                    <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void manageInstall(inst.id, 'revoke')}>
+                      {busy === `revoke:${inst.id}` ? 'Revoking…' : 'Revoke'}
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+            {installsData.revoked
+              .filter((rev) => !installsData.flagged.some((f) => f.id === rev.id))
+              .map((rev) => (
+                <li key={`rev-${rev.id}`} className="row">
+                  <div className="row-main">
+                    <span className="row-title">
+                      <code>{rev.id.slice(0, 12)}…</code> <StatusPill tone="bad">Revoked</StatusPill>
+                    </span>
+                    <small className="muted row-sub">{rev.reason} · {ago(rev.revokedAt)}</small>
+                  </div>
+                  <div className="row-actions">
+                    <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void manageInstall(rev.id, 'unflag')}>
+                      {busy === `unflag:${rev.id}` ? 'Restoring…' : 'Restore'}
+                    </button>
+                  </div>
+                </li>
+              ))}
           </ul>
         </div>
       )}
