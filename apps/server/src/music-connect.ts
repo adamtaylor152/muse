@@ -8,12 +8,21 @@ import { extname } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import {
+  AirPlayPlayerProvider,
   assertSafeSpeakerUrl,
+  BluOsPlayerProvider,
   CastPlayerProvider,
   DlnaPlayerProvider,
+  HeosPlayerProvider,
   JukeboxPlayerProvider,
+  MpdPlayerProvider,
+  MusicCastPlayerProvider,
   PlayerManager,
+  SendspinPlayerProvider,
+  SnapcastPlayerProvider,
   SonosPlayerProvider,
+  SqueezelitePlayerProvider,
+  WiiMPlayerProvider,
   type PlayerProtocol,
   type QueueTrack,
 } from '@muse/players';
@@ -215,8 +224,20 @@ export function musicConnectRoutes(
   });
 
   manager.registerProvider(new SonosPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
-  manager.registerProvider(new CastPlayerProvider());
+  manager.registerProvider(new SendspinPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new AirPlayPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new CastPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new SqueezelitePlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new SnapcastPlayerProvider({
+    allowLoopback: allowLoopbackSpeakers,
+    resolveFfmpeg: () => resolveBin('ffmpeg'),
+  }));
+  manager.registerProvider(new WiiMPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new HeosPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new BluOsPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new MusicCastPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new DlnaPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(new MpdPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new JukeboxPlayerProvider({
     resolveFfplay: detectFfplayBinaryAsync,
     onTrackEnded: (endpointId) => {
@@ -297,8 +318,9 @@ export function musicConnectRoutes(
     pruneExpiredTokens();
     const rawExt = extname(opts.filePath).toLowerCase();
     const rawMime = AUDIO_MIME[rawExt] ?? 'audio/mpeg';
-    // Transcode uncommon formats (e.g. opus/ogg) to MP3 for Sonos/DLNA compatibility; pass FLAC/MP3/AAC directly!
-    const needsCompatMp3 = (opts.protocol === 'sonos' || opts.protocol === 'dlna')
+    // Transcode uncommon formats (e.g. opus/ogg) to MP3 for Sonos/DLNA/AirPlay/HEOS/WiiM/MusicCast compatibility;
+    // pass FLAC/MP3/AAC/WAV directly for lossless hi-res playback!
+    const needsCompatMp3 = ['sonos', 'dlna', 'airplay', 'heos', 'wiim', 'musiccast'].includes(opts.protocol)
       && !['.flac', '.mp3', '.m4a', '.aac', '.wav'].includes(rawExt);
     const token = randomBytes(32).toString('hex');
     streamTokens.set(token, {
@@ -504,8 +526,24 @@ export function musicConnectRoutes(
     };
   });
 
+  const STATIC_PROTOCOLS = ['sonos', 'cast', 'dlna', 'airplay', 'sendspin', 'snapcast', 'squeezelite', 'wiim', 'heos', 'bluos', 'musiccast', 'mpd'] as const;
+  const STATIC_DEFAULT_PORTS: Record<(typeof STATIC_PROTOCOLS)[number], number> = {
+    sonos: 1400,
+    cast: 8009,
+    dlna: 1400,
+    airplay: 7000,
+    sendspin: 8927,
+    snapcast: 1705,
+    squeezelite: 9000,
+    wiim: 80,
+    heos: 1255,
+    bluos: 11000,
+    musiccast: 80,
+    mpd: 6600,
+  };
+
   app.post<{
-    Body: { protocol: 'sonos' | 'cast' | 'dlna'; name: string; host: string; port?: number };
+    Body: { protocol: (typeof STATIC_PROTOCOLS)[number]; name: string; host: string; port?: number };
   }>('/api/music/players/static', {
     schema: {
       body: {
@@ -513,7 +551,7 @@ export function musicConnectRoutes(
         required: ['protocol', 'name', 'host'],
         additionalProperties: false,
         properties: {
-          protocol: { enum: ['sonos', 'cast', 'dlna'] },
+          protocol: { enum: [...STATIC_PROTOCOLS] },
           name: { type: 'string', minLength: 1, maxLength: 120 },
           host: { type: 'string', minLength: 1, maxLength: 253 },
           port: { type: 'integer', minimum: 1, maximum: 65535 },
@@ -529,7 +567,7 @@ export function musicConnectRoutes(
     if (!HOST_RE.test(host)) {
       return reply.code(400).send({ error: 'Invalid host or IP address' });
     }
-    const defaultPort = req.body.protocol === 'cast' ? 8009 : 1400;
+    const defaultPort = STATIC_DEFAULT_PORTS[req.body.protocol];
     const port = req.body.port ?? defaultPort;
     const hostUrl = host.includes(':') && !host.startsWith('[') ? `http://[${host}]:${port}/` : `http://${host}:${port}/`;
     try {
