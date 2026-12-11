@@ -1,7 +1,7 @@
 // Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
 import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { api, useApi } from './api.ts';
+import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
 import { toast } from './library.ts';
@@ -24,6 +24,14 @@ import {
   useMusicPreview,
   type PlayableTrack,
 } from './music-extras.tsx';
+import {
+  flushOfflineScrobbles,
+  pinOfflineBundle,
+  setOfflineProfile,
+  unpinOfflineBundle,
+  useMusicOffline,
+  type OfflineProfile,
+} from './music-offline.ts';
 import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
@@ -32,6 +40,7 @@ export type StudioSection =
   | 'home'
   | 'focus'
   | 'liked'
+  | 'offline'
   | 'playlist'
   | 'discover'
   | 'artists'
@@ -480,6 +489,218 @@ function FocusTracksView() {
   );
 }
 
+export function OfflinePinButton({
+  kind,
+  id,
+  mbid,
+  bundleKey,
+  size = 'sm',
+  disabled = false,
+}: {
+  kind: 'playlist' | 'album' | 'liked';
+  id?: string;
+  mbid?: string;
+  bundleKey: string;
+  size?: 'sm' | 'lg';
+  disabled?: boolean;
+}) {
+  const off = useMusicOffline();
+  const pinned = Boolean(off.bundles[bundleKey]);
+  const active = off.activeJob?.bundleKey === bundleKey ? off.activeJob : null;
+  const busyOther = Boolean(off.activeJob && off.activeJob.bundleKey !== bundleKey);
+  if (!off.supported) return null;
+
+  return (
+    <button
+      type="button"
+      className={`pill ${pinned ? 'pill-white' : 'pill-glass'} pill-${size}`}
+      disabled={disabled || Boolean(active) || busyOther || (!pinned && !off.isOnline)}
+      aria-pressed={pinned}
+      title={pinned ? 'Click to remove offline download' : `Download for offline playback (${STREAM_PROFILE_LABELS[off.profile]})`}
+      onClick={() => {
+        if (pinned) void unpinOfflineBundle(bundleKey);
+        else void pinOfflineBundle({ kind, id, mbid });
+      }}
+    >
+      {active
+        ? `↓ ${active.done}/${active.total}`
+        : pinned
+          ? '↓ Downloaded'
+          : '↓ Offline'}
+    </button>
+  );
+}
+
+function OfflineDownloadsView() {
+  const off = useMusicOffline();
+  const [quota, setQuota] = useState<{ usage: number; quota: number } | null>(null);
+  const bundles = useMemo(
+    () => Object.values(off.bundles).sort((a, b) => Date.parse(b.pinnedAt) - Date.parse(a.pinnedAt)),
+    [off.bundles],
+  );
+  const totalBytes = useMemo(() => bundles.reduce((s, b) => s + (b.bytesCached || 0), 0), [bundles]);
+  const totalTracks = Object.keys(off.cachedFileUrls).length;
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return;
+    let alive = true;
+    void navigator.storage.estimate().then((est) => {
+      if (alive && typeof est.usage === 'number' && typeof est.quota === 'number') {
+        setQuota({ usage: est.usage, quota: est.quota });
+      }
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [bundles.length, totalBytes]);
+
+  return (
+    <div className="studio-section">
+      <div className="studio-section-head">
+        <div>
+          <span className="page-kicker kicker-music">PWA Cache Storage · Offline Playback</span>
+          <h1 className="studio-h1">Offline Downloads</h1>
+          <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+            Pin playlists, albums, or Liked Songs to this device — audio, waveforms, EBU R128 loudness, cover art, and synced lyrics all work offline.
+          </p>
+        </div>
+        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <span className={`studio-q-pill ${off.isOnline ? 'is-lossless' : 'is-preview'}`}>
+            {off.isOnline ? '● Online' : '○ Offline Mode'}
+          </span>
+          <label className="eq-inline-select">
+            <span className="muted">Download quality</span>
+            <select
+              className="player-xfade-select"
+              aria-label="Offline download audio quality"
+              value={off.profile}
+              onChange={(e) => setOfflineProfile(e.target.value as OfflineProfile)}
+            >
+              <option value="high">{STREAM_PROFILE_LABELS.high}</option>
+              <option value="medium">{STREAM_PROFILE_LABELS.medium}</option>
+              <option value="low">{STREAM_PROFILE_LABELS.low}</option>
+              <option value="original">{STREAM_PROFILE_LABELS.original}</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {!off.supported && (
+        <div className="panel" style={{ padding: '1rem 1.25rem', marginBottom: '1rem' }}>
+          <p className="s-problem" style={{ margin: 0 }}>
+            Offline caching requires a secure HTTPS (or localhost) context with browser Cache Storage enabled.
+          </p>
+        </div>
+      )}
+
+      <div className="stat-strip" style={{ marginBottom: '1.25rem' }}>
+        <div className="stat-tile"><strong>{bundles.length}</strong><small>Downloaded collections</small></div>
+        <div className="stat-tile"><strong>{totalTracks}</strong><small>Offline tracks ready</small></div>
+        <div className="stat-tile"><strong>{bytes(totalBytes)}</strong><small>Audio cache size</small></div>
+        <div className="stat-tile">
+          <strong>{quota ? bytes(quota.usage) : '—'}</strong>
+          <small>{quota ? `Browser storage (${bytes(quota.quota)} max)` : 'Browser storage'}</small>
+        </div>
+      </div>
+
+      {off.outbox.length > 0 && (
+        <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+          <div>
+            <strong>{off.outbox.length} queued offline {off.outbox.length === 1 ? 'play' : 'plays'}</strong>
+            <p className="muted" style={{ margin: '2px 0 0', fontSize: 12.5 }}>
+              {off.isOnline
+                ? 'Ready to sync into your listening history and ListenBrainz.'
+                : 'Will automatically sync once this device reconnects.'}
+            </p>
+          </div>
+          {off.isOnline && (
+            <button type="button" className="pill pill-white pill-sm" disabled={off.flushingOutbox} onClick={() => void flushOfflineScrobbles(false)}>
+              {off.flushingOutbox ? 'Syncing…' : 'Sync plays now'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {off.activeJob && (
+        <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1.25rem' }}>
+          <div className="toolbar" style={{ justifyContent: 'space-between' }}>
+            <strong>Downloading “{off.activeJob.title}”…</strong>
+            <span className="muted tabular-nums">{off.activeJob.done} / {off.activeJob.total} tracks</span>
+          </div>
+          <div className="audio-analysis-bar">
+            <div
+              className="audio-analysis-bar-fill"
+              style={{ width: `${Math.round((off.activeJob.done / Math.max(1, off.activeJob.total)) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {bundles.length === 0 ? (
+        <div className="panel" style={{ padding: '1.75rem', textAlign: 'center' }}>
+          <p className="muted" style={{ marginBottom: '0.9rem' }}>
+            Nothing downloaded yet. Open Liked Songs, any Playlist, or any Album and tap <strong>↓ Offline</strong> — or pin your Liked Songs right now.
+          </p>
+          {off.supported && off.isOnline && (
+            <button type="button" className="pill pill-brand pill-sm" onClick={() => void pinOfflineBundle({ kind: 'liked' })}>
+              ↓ Download Liked Songs
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="offline-bundle-grid">
+          {bundles.map((b) => {
+            const queue: PlayableTrack[] = b.tracks.map((t) => ({
+              key: t.key,
+              title: t.title,
+              artist: t.artist,
+              album: t.album ?? null,
+              coverUrl: t.coverUrl ?? null,
+              fileId: t.fileId,
+              workId: t.workId ?? null,
+              mbid: t.mbid ?? null,
+              albumMbid: t.albumMbid ?? null,
+              durationMs: t.durationMs ?? null,
+              audioFormat: t.audioFormat ?? null,
+              bitDepth: t.bitDepth ?? null,
+              sampleRateKhz: t.sampleRateKhz ?? null,
+              bitrateKbps: t.bitrateKbps ?? null,
+            }));
+            return (
+              <div key={b.bundleKey} className="offline-bundle-card panel">
+                <div className="offline-bundle-top">
+                  {b.kind === 'liked' ? (
+                    <span className="studio-pl-thumb studio-liked-art" aria-hidden="true">♥</span>
+                  ) : b.coverUrl ? (
+                    <img className="studio-pl-thumb" src={img(b.coverUrl, { w: 120 })} alt="" />
+                  ) : (
+                    <span className="studio-pl-thumb studio-track-art-ph" aria-hidden="true">♪</span>
+                  )}
+                  <div className="offline-bundle-meta">
+                    <strong>{b.title}</strong>
+                    <small className="muted">
+                      {b.tracks.length} {b.tracks.length === 1 ? 'track' : 'tracks'} · {bytes(b.bytesCached)} · {STREAM_PROFILE_LABELS[b.profile]}
+                    </small>
+                  </div>
+                </div>
+                <div className="toolbar" style={{ gap: 8, marginTop: '0.75rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="pill pill-brand pill-sm" onClick={() => void playMusicQueue(queue, 0)}>
+                    <Icon.play /> Play offline
+                  </button>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => void playMusicQueue(shuffleCopy(queue), 0)}>
+                    ⇄ Shuffle
+                  </button>
+                  <button type="button" className="link-btn s-problem" style={{ marginLeft: 'auto' }} onClick={() => void unpinOfflineBundle(b.bundleKey)}>
+                    Remove
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function LikedSongsView() {
   const cur = useMusicPreview();
   const { data, error, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
@@ -502,13 +723,14 @@ function LikedSongsView() {
           <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
             {all.length} {all.length === 1 ? 'song' : 'songs'} · Synced to your Muse profile
           </p>
-          <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem' }}>
+          <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem', flexWrap: 'wrap' }}>
             <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(queue, 0)}>
               <Icon.play /> Play
             </button>
             <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(shuffleCopy(queue), 0)}>
               ⇄ Shuffle
             </button>
+            <OfflinePinButton kind="liked" bundleKey="liked" disabled={!all.some((x) => Boolean(x.fileId))} />
           </div>
         </div>
       </div>
@@ -740,6 +962,12 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
             <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(shuffleCopy(queue), 0)}>
               ⇄ Shuffle
             </button>
+            <OfflinePinButton
+              kind="playlist"
+              id={pl.id}
+              bundleKey={`playlist:${pl.id}`}
+              disabled={!pl.tracks.some((t) => Boolean(t.fileId))}
+            />
             {canAcquire && missingCount > 0 && (
               <button type="button" className="pill pill-white pill-sm" disabled={acquiring} onClick={() => void acquireMissing()}>
                 {acquiring ? 'Acquiring…' : `+ Acquire missing (${missingCount})`}
@@ -1079,6 +1307,8 @@ export function MusicStudio({
   const me = useMe();
   const cur = useMusicPreview();
   const likes = useMusicLikes();
+  const offline = useMusicOffline();
+  const offlineBundleCount = Object.keys(offline.bundles).length;
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
 
   const [rightOpen, setRightOpen] = useState(true);
@@ -1208,6 +1438,7 @@ export function MusicStudio({
             [
               ['home', '⌂', 'Home'],
               ['focus', '⊞', 'Focus Library'],
+              ['offline', '↓', offlineBundleCount > 0 ? `Offline (${offlineBundleCount})` : 'Offline'],
               ['discover', '✦', 'Discover'],
               ['artists', '🎤', 'Artists'],
               ['albums', '◉', 'Albums'],
@@ -1340,6 +1571,9 @@ export function MusicStudio({
             <button type="button" aria-pressed={section === 'home'} onClick={() => onSelectSection('home')}>Home</button>
             <button type="button" aria-pressed={section === 'focus'} onClick={() => onSelectSection('focus')}>Focus</button>
             <button type="button" aria-pressed={section === 'liked'} onClick={() => onSelectSection('liked')}>♥ Liked</button>
+            <button type="button" aria-pressed={section === 'offline'} onClick={() => onSelectSection('offline')}>
+              ↓ Offline{offlineBundleCount > 0 ? ` (${offlineBundleCount})` : ''}
+            </button>
             <button type="button" aria-pressed={section === 'discover'} onClick={() => onSelectSection('discover')}>Discover</button>
             <button type="button" aria-pressed={section === 'artists'} onClick={() => onSelectSection('artists')}>Artists</button>
             <button type="button" aria-pressed={section === 'albums'} onClick={() => onSelectSection('albums')}>Albums</button>
@@ -1365,6 +1599,16 @@ export function MusicStudio({
         </div>
 
         <div className="studio-main-scroll">
+          {!offline.isOnline && (
+            <div className="studio-offline-banner" role="status">
+              <span>○ Offline Mode — playing downloaded music from this device.</span>
+              {section !== 'offline' && (
+                <button type="button" className="pill pill-white pill-sm" onClick={() => onSelectSection('offline')}>
+                  Open Offline ({offlineBundleCount})
+                </button>
+              )}
+            </div>
+          )}
           {showAdd && <div style={{ marginBottom: '1rem' }}>{addMusicNode}</div>}
 
           {section === 'home' && (
@@ -1441,6 +1685,7 @@ export function MusicStudio({
 
           {section === 'focus' && <FocusTracksView />}
           {section === 'liked' && <LikedSongsView />}
+          {section === 'offline' && <OfflineDownloadsView />}
           {section === 'playlist' && selectedPlaylistId && (
             <InlinePlaylistView
               key={selectedPlaylistId}
@@ -1460,6 +1705,30 @@ export function MusicStudio({
 
       {/* COLUMN 3: RIGHT CONTEXTUAL PANEL */}
       {rightOpen && <StudioRightPanel onClose={() => setRightOpen(false)} />}
+
+      {/* MOBILE BOTTOM TAB BAR */}
+      <nav className="studio-mobile-nav" aria-label="Music mobile navigation">
+        {(
+          [
+            ['home', '⌂', 'Home'],
+            ['focus', '⊞', 'Library'],
+            ['liked', '♥', 'Liked'],
+            ['offline', '↓', 'Offline'],
+            ['discover', '✦', 'Discover'],
+          ] as const
+        ).map(([id, icon, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={`studio-mobile-nav-btn${section === id ? ' is-active' : ''}`}
+            aria-current={section === id ? 'page' : undefined}
+            onClick={() => onSelectSection(id)}
+          >
+            <span aria-hidden="true">{icon}</span>
+            <small>{label}</small>
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }

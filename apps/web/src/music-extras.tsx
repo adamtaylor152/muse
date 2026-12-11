@@ -8,6 +8,7 @@ import { canDo, useMe } from './auth.tsx';
 import { hue, img, type Status } from './data.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
@@ -351,6 +352,8 @@ export const setPlayerVolume = (volume: number) => savePrefs({ volume: Math.max(
 export const togglePlayerMute = () => savePrefs({ muted: !playerPrefs.muted });
 
 export function musicStreamUrl(fileId: string, profile: StreamProfile = playerPrefs.streamProfile): string {
+  const cached = getOfflineStreamUrl(fileId);
+  if (cached && !isBrowserOnline()) return cached;
   const base = `api/music/stream/${encodeURIComponent(fileId)}`;
   return profile === 'original' ? base : `${base}?profile=${encodeURIComponent(profile)}`;
 }
@@ -366,12 +369,13 @@ function cacheAudioMeta(meta: AudioMetaRes) {
 }
 
 export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } = {}): Promise<AudioMetaRes | null> {
+  const wantAnalyze = Boolean(opts.analyze && isBrowserOnline());
   const cached = audioMetaCache.get(fileId);
-  if (cached && (cached.analyzed || !opts.analyze)) return Promise.resolve(cached);
-  const inflightKey = `${fileId}:${opts.analyze ? '1' : '0'}`;
+  if (cached && (cached.analyzed || !wantAnalyze)) return Promise.resolve(cached);
+  const inflightKey = `${fileId}:${wantAnalyze ? '1' : '0'}`;
   const existing = audioMetaInFlight.get(inflightKey);
   if (existing) return existing;
-  const p = api<AudioMetaRes>(`/music/tracks/${encodeURIComponent(fileId)}/audio-meta${opts.analyze ? '?analyze=1' : ''}`)
+  const p = api<AudioMetaRes>(`/music/tracks/${encodeURIComponent(fileId)}/audio-meta${wantAnalyze ? '?analyze=1' : ''}`)
     .then((meta) => {
       cacheAudioMeta(meta);
       if (previewState?.fileId === fileId) {
@@ -425,6 +429,7 @@ type PlayerState = {
   queueOpen: boolean;
   eqOpen?: boolean;
   stageOpen?: boolean;
+  sheetOpen?: boolean;
   eq?: EqConfig;
   crossfadeSec: CrossfadeMode;
   streamProfile: StreamProfile;
@@ -434,9 +439,50 @@ type PlayerState = {
   muted: boolean;
 };
 
-export type LrcLine = { timeSec: number; text: string };
+export type LrcWord = { timeSec: number; endSec?: number; text: string };
+export type LrcLine = { timeSec: number; endSec?: number; text: string; words?: LrcWord[] };
 
-/** Parses synced LRC timestamps (`[mm:ss.xx]`) into a sorted list of timed lyric lines. */
+/** Extracts an optional `[offset:±ms]` header tag from an LRC/ELRC document. */
+export function parseLrcOffsetMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const m = /\[offset:\s*([+-]?\d+)\s*\]/i.exec(raw);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? Math.max(-15_000, Math.min(15_000, Math.round(n))) : 0;
+}
+
+function parseElrcWords(lineText: string, lineTimeSec: number): { plainText: string; words?: LrcWord[] } {
+  const wordRe = /<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>/g;
+  if (!wordRe.test(lineText)) return { plainText: lineText.trim() };
+  wordRe.lastIndex = 0;
+  const words: LrcWord[] = [];
+  let match: RegExpExecArray | null;
+  let lastIdx = 0;
+  let curTime = lineTimeSec;
+  let firstTag = true;
+  while ((match = wordRe.exec(lineText)) !== null) {
+    const chunk = lineText.slice(lastIdx, match.index);
+    if (chunk.length > 0 && (!firstTag || chunk.trim().length > 0)) {
+      words.push({ timeSec: curTime, text: chunk });
+    }
+    const ms = match[3] ? Number(match[3].padEnd(3, '0')) : 0;
+    curTime = Number(match[1]) * 60 + Number(match[2]) + ms / 1000;
+    lastIdx = wordRe.lastIndex;
+    firstTag = false;
+  }
+  const tail = lineText.slice(lastIdx);
+  if (tail.trim().length > 0) {
+    words.push({ timeSec: curTime, text: tail });
+  }
+  if (!words.length) return { plainText: lineText.replace(wordRe, '').trim() };
+  for (let i = 0; i < words.length - 1; i++) {
+    words[i]!.endSec = words[i + 1]!.timeSec;
+  }
+  const plainText = words.map((w) => w.text).join('').replace(/\s+/g, ' ').trim();
+  return { plainText, words };
+}
+
+/** Parses standard LRC (`[mm:ss.xx]`) and Enhanced word-by-word ELRC (`<mm:ss.xx>`) into sorted timed lines. */
 export function parseLrc(raw: string | null | undefined): LrcLine[] {
   if (!raw) return [];
   const out: LrcLine[] = [];
@@ -448,10 +494,20 @@ export function parseLrc(raw: string | null | undefined): LrcLine[] {
       return '';
     }).trim();
     for (const t of times) {
-      if (rest) out.push({ timeSec: t, text: rest });
+      if (!rest) continue;
+      const { plainText, words } = parseElrcWords(rest, t);
+      if (plainText) out.push({ timeSec: t, text: plainText, ...(words ? { words } : {}) });
     }
   }
-  return out.sort((a, b) => a.timeSec - b.timeSec);
+  out.sort((a, b) => a.timeSec - b.timeSec);
+  for (let i = 0; i < out.length - 1; i++) {
+    out[i]!.endSec = out[i + 1]!.timeSec;
+    const words = out[i]!.words;
+    if (words && words.length > 0 && words[words.length - 1]!.endSec == null) {
+      words[words.length - 1]!.endSec = out[i + 1]!.timeSec;
+    }
+  }
+  return out;
 }
 
 function fmtClock(sec: number): string {
@@ -707,16 +763,21 @@ function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) 
   if (forceEnd && curSec < 5) return;
   scrobbledSeq = previewSeq;
   const { fileId, title, artist, album } = previewState;
-  void api('/music/scrobble-play', {
-    json: {
-      fileId,
-      listenedMs: Math.round(curSec * 1000),
-      durationMs: durSec > 0 ? Math.round(durSec * 1000) : null,
-      title,
-      artistName: artist,
-      albumTitle: album ?? null,
-    },
-  }).catch(() => undefined);
+  const payload = {
+    fileId,
+    listenedMs: Math.round(curSec * 1000),
+    durationMs: durSec > 0 ? Math.round(durSec * 1000) : null,
+    title,
+    artistName: artist,
+    albumTitle: album ?? null,
+  };
+  if (!isBrowserOnline()) {
+    queueOfflineScrobble(payload);
+    return;
+  }
+  void api('/music/scrobble-play', { json: payload }).catch(() => {
+    queueOfflineScrobble(payload);
+  });
 }
 
 const setPreview = (next: PlayerState | null) => {
@@ -963,6 +1024,7 @@ async function crossfadeToIndex(
     queueOpen: previewState?.queueOpen ?? Boolean(drawers.queueOpen),
     eqOpen: previewState?.eqOpen,
     stageOpen: previewState?.stageOpen,
+    sheetOpen: previewState?.sheetOpen,
   });
   applyEqNodes();
   void fetchTrackAudioMeta(track.fileId, { analyze: true });
@@ -993,6 +1055,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   const lyricsOpen = Boolean(drawers.lyricsOpen);
   const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
   const stageOpen = Boolean(previewState?.stageOpen);
+  const sheetOpen = Boolean(previewState?.sheetOpen);
   const eqOpen = Boolean(previewState?.eqOpen);
   const cachedMeta = track.fileId ? (audioMetaCache.get(track.fileId) ?? null) : null;
   setPreview({
@@ -1013,6 +1076,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     queueOpen,
     eqOpen,
     stageOpen,
+    sheetOpen,
   });
 
   const handleFailure = (msg: string) => {
@@ -1040,6 +1104,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
         queueOpen: previewState?.queueOpen ?? queueOpen,
         eqOpen: previewState?.eqOpen ?? eqOpen,
         stageOpen: previewState?.stageOpen ?? stageOpen,
+        sheetOpen: previewState?.sheetOpen ?? sheetOpen,
       });
     } else {
       setPreview(null);
@@ -1102,6 +1167,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       queueOpen: previewState?.queueOpen ?? queueOpen,
       eqOpen: previewState?.eqOpen ?? eqOpen,
       stageOpen: previewState?.stageOpen ?? stageOpen,
+      sheetOpen: previewState?.sheetOpen ?? sheetOpen,
     });
     applyEqNodes();
     if (track.fileId) void fetchTrackAudioMeta(track.fileId, { analyze: true });
@@ -1176,7 +1242,13 @@ export function togglePlayerEq() {
 export function togglePlayerStage(force?: boolean) {
   if (!previewState) return;
   const next = force ?? !previewState.stageOpen;
-  setPreview({ ...previewState, stageOpen: next });
+  setPreview({ ...previewState, stageOpen: next, sheetOpen: next ? false : previewState.sheetOpen });
+}
+
+export function togglePlayerSheet(force?: boolean) {
+  if (!previewState) return;
+  const next = force ?? !previewState.sheetOpen;
+  setPreview({ ...previewState, sheetOpen: next, stageOpen: next ? false : previewState.stageOpen });
 }
 
 // ---------- Reactive Music Likes Store (Profile-Scoped, Serialized & Mutation-Versioned) ----------
@@ -1519,18 +1591,27 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [savingLrc, setSavingLrc] = useState(false);
-  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes & { source?: string }; error?: string }>({ trackKey: track.key });
+  const [offsetMs, setOffsetMs] = useState(0);
+  const [savingOffset, setSavingOffset] = useState(false);
+  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes & { source?: string; offsetMs?: number; hasWordSync?: boolean }; error?: string }>({ trackKey: track.key });
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
     setEditing(false);
+    setOffsetMs(0);
     const reqSeq = ++reqSeqRef.current;
     setState({ trackKey: track.key });
     if (!track.artist || !track.title) return;
     let cancelled = false;
-    api<LyricsRes & { source?: string }>(`/music/lyrics?${qs}`).then(
+    api<LyricsRes & { source?: string; offsetMs?: number; hasWordSync?: boolean }>(`/music/lyrics?${qs}`).then(
       (d) => {
-        if (!cancelled && reqSeq === reqSeqRef.current) setState({ trackKey: track.key, lyrics: d });
+        if (!cancelled && reqSeq === reqSeqRef.current) {
+          setState({ trackKey: track.key, lyrics: d });
+          const initialOffset = typeof d.offsetMs === 'number' && d.offsetMs !== 0
+            ? d.offsetMs
+            : parseLrcOffsetMs(d.syncedLyrics);
+          setOffsetMs(initialOffset);
+        }
       },
       (e: Error) => {
         if (!cancelled && reqSeq === reqSeqRef.current) setState({ trackKey: track.key, error: e.message });
@@ -1542,6 +1623,23 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   const lyrics = state.trackKey === track.key ? state.lyrics : undefined;
   const error = state.trackKey === track.key ? state.error : undefined;
   const reload = () => setRetryToken((n) => n + 1);
+
+  const nudgeOffset = async (deltaOrZero: number | 'reset') => {
+    const next = deltaOrZero === 'reset' ? 0 : Math.max(-15_000, Math.min(15_000, offsetMs + deltaOrZero));
+    setOffsetMs(next);
+    if (!track.fileId) return;
+    setSavingOffset(true);
+    try {
+      await api<{ fileId: string; offsetMs: number }>(`/music/lyrics/offset/${encodeURIComponent(track.fileId)}`, {
+        method: 'PUT',
+        json: { offsetMs: next },
+      });
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSavingOffset(false);
+    }
+  };
 
   const openEditor = () => {
     setDraft(lyrics?.syncedLyrics || lyrics?.plainLyrics || '');
@@ -1585,15 +1683,17 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   };
 
   const parsed = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
+  const hasWordSync = useMemo(() => parsed.some((l) => Boolean(l.words?.length)), [parsed]);
+  const effectiveTimeSec = currentTimeSec + offsetMs / 1000;
   const activeIdx = useMemo(() => {
     if (!isFullTrack || !parsed.length) return -1;
     let idx = -1;
     for (let i = 0; i < parsed.length; i++) {
-      if (parsed[i]!.timeSec <= currentTimeSec + 0.25) idx = i;
+      if (parsed[i]!.timeSec <= effectiveTimeSec + 0.25) idx = i;
       else break;
     }
     return idx;
-  }, [isFullTrack, parsed, currentTimeSec]);
+  }, [isFullTrack, parsed, effectiveTimeSec]);
   const activeRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     if (isFullTrack && activeIdx >= 0) activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1606,11 +1706,42 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
           <strong>{track.title}</strong>
           <small className="muted">
             {' · '}{track.artist}
-            {parsed.length > 0 ? ' · Synced lyrics' : ''}
+            {hasWordSync ? ' · Word-synced ELRC' : parsed.length > 0 ? ' · Synced lyrics' : ''}
             {lyrics?.source === 'local' ? ' · Local .lrc' : ''}
           </small>
         </div>
-        <div className="toolbar" style={{ gap: 10 }}>
+        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          {parsed.length > 0 && isFullTrack && !editing && (
+            <span className="lyrics-offset-group" aria-label="Lyric timing offset">
+              <button
+                type="button"
+                className="lyrics-offset-btn"
+                title="Delay lyrics 250ms"
+                disabled={savingOffset}
+                onClick={() => void nudgeOffset(-250)}
+              >
+                −.25s
+              </button>
+              <button
+                type="button"
+                className="lyrics-offset-val"
+                title={offsetMs === 0 ? 'Lyric timing offset: 0ms' : 'Click to reset lyric timing offset'}
+                disabled={savingOffset || offsetMs === 0}
+                onClick={() => void nudgeOffset('reset')}
+              >
+                {offsetMs === 0 ? 'Sync' : `${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000).toFixed(2)}s`}
+              </button>
+              <button
+                type="button"
+                className="lyrics-offset-btn"
+                title="Advance lyrics 250ms"
+                disabled={savingOffset}
+                onClick={() => void nudgeOffset(250)}
+              >
+                +.25s
+              </button>
+            </span>
+          )}
           {(lyrics?.syncedLyrics || lyrics?.plainLyrics) && (
             <button type="button" className="link-btn" onClick={downloadLrc}>Export .lrc</button>
           )}
@@ -1623,7 +1754,7 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
       {editing && track.fileId ? (
         <div className="lyrics-editor">
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-            <small className="muted">Paste plain text or synced <code>[mm:ss.xx]</code> LRC timestamps:</small>
+            <small className="muted">Paste plain text, synced <code>[mm:ss.xx]</code> LRC, or word-synced <code>&lt;mm:ss.xx&gt;</code> ELRC:</small>
             <label className="link-btn" style={{ cursor: 'pointer' }}>
               Load .lrc file
               <input type="file" accept=".lrc,.txt" style={{ display: 'none' }} onChange={(e) => void onUploadFile(e.target.files?.[0])} />
@@ -1633,7 +1764,7 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
             rows={8}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="[00:12.40] First line of lyrics..."
+            placeholder="[00:12.40] <00:12.40>First <00:12.90>line <00:13.30>of lyrics..."
           />
           <div className="toolbar" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
             <button type="button" className="pill pill-white pill-sm" disabled={savingLrc || !draft.trim()} onClick={() => void saveLocalLrc()}>
@@ -1647,24 +1778,43 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
           <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
         </div>
       ) : !lyrics ? (
-        <p className="muted" style={{ margin: '0.5rem 0' }}>Loading lyrics from LRCLIB…</p>
+        <p className="muted" style={{ margin: '0.5rem 0' }}>Loading lyrics…</p>
       ) : lyrics.instrumental ? (
         <p className="muted" style={{ margin: '0.5rem 0' }}>Instrumental track.</p>
       ) : parsed.length > 0 ? (
         <div className="karaoke-list">
           {!isFullTrack && <p className="muted" style={{ fontSize: 12, margin: '0 0 0.5rem' }}>Playing 30s preview — own the track for full-song karaoke sync.</p>}
-          {parsed.map((line, i) => (
-            <button
-              key={`${line.timeSec}-${i}`}
-              ref={i === activeIdx ? activeRef : undefined}
-              type="button"
-              className={`karaoke-line${i === activeIdx ? ' active' : activeIdx >= 0 && i < activeIdx ? ' past' : ''}`}
-              onClick={() => isFullTrack && seekMusicPlayer(line.timeSec)}
-              title={isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
-            >
-              {line.text}
-            </button>
-          ))}
+          {parsed.map((line, i) => {
+            const isActiveLine = i === activeIdx;
+            const isPastLine = activeIdx >= 0 && i < activeIdx;
+            return (
+              <button
+                key={`${line.timeSec}-${i}`}
+                ref={isActiveLine ? activeRef : undefined}
+                type="button"
+                className={`karaoke-line${isActiveLine ? ' active' : isPastLine ? ' past' : ''}`}
+                onClick={() => isFullTrack && seekMusicPlayer(Math.max(0, line.timeSec - offsetMs / 1000))}
+                title={isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
+              >
+                {line.words && line.words.length > 0 ? (
+                  line.words.map((w, wi) => {
+                    const wordActive = isActiveLine && effectiveTimeSec >= w.timeSec && (w.endSec == null || effectiveTimeSec < w.endSec);
+                    const wordPast = isPastLine || (isActiveLine && w.endSec != null && effectiveTimeSec >= w.endSec);
+                    return (
+                      <span
+                        key={`${w.timeSec}-${wi}`}
+                        className={`karaoke-word${wordActive ? ' is-active' : wordPast ? ' is-past' : ''}`}
+                      >
+                        {w.text}
+                      </span>
+                    );
+                  })
+                ) : (
+                  line.text
+                )}
+              </button>
+            );
+          })}
         </div>
       ) : lyrics.plainLyrics ? (
         <pre className="lyrics-box" style={{ maxHeight: 240 }}>{lyrics.plainLyrics}</pre>
@@ -1959,11 +2109,11 @@ export function WaveformScrubber({
   );
 }
 
-function PlayerEqDrawer({ eq, cur }: { eq: EqConfig; cur: PlayerState }) {
+function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: PlayerState; inline?: boolean }) {
   const rg = resolveAppliedReplayGain(cur, eq);
   const lufs = cur.audioMeta?.analysis?.trackLufs;
   return (
-    <div className="lyrics-drawer eq-drawer" role="region" aria-label="Audio engine, equalizer, loudness, and stream quality">
+    <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer eq-drawer'} role="region" aria-label="Audio engine, equalizer, loudness, and stream quality">
       <div className="lyrics-drawer-head">
         <div>
           <strong>Audio Engine &amp; 10-Band EQ</strong>
@@ -1981,7 +2131,7 @@ function PlayerEqDrawer({ eq, cur }: { eq: EqConfig; cur: PlayerState }) {
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
           <button type="button" className="link-btn" onClick={() => setEqPreset('flat')}>Reset EQ</button>
-          <button type="button" className="link-btn" onClick={togglePlayerEq}>Hide</button>
+          {!inline && <button type="button" className="link-btn" onClick={togglePlayerEq}>Hide</button>}
         </div>
       </div>
       <div className="eq-controls-row">
@@ -2186,10 +2336,208 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
   );
 }
 
+function MobilePlayerSheet({ cur, accentRgb, liked }: { cur: PlayerState; accentRgb: string; liked: boolean }) {
+  const [tab, setTab] = useState<'playing' | 'lyrics' | 'queue' | 'audio'>('playing');
+  const [dragY, setDragY] = useState(0);
+  const dragStartRef = useRef<{ y: number; active: boolean } | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        togglePlayerSheet(false);
+        return;
+      }
+      if (e.key === 'Tab' && sheetRef.current) {
+        const focusables = [...sheetRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        )];
+        if (!focusables.length) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      prev?.focus();
+    };
+  }, []);
+
+  const hasQueue = cur.queue.length > 1;
+  const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
+  const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
+  const analysis = cur.audioMeta?.analysis;
+  const offlineCached = isTrackOfflineCached(cur.fileId);
+
+  return (
+    <div
+      ref={sheetRef}
+      className="mobile-sheet-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Now playing ${cur.title}`}
+      style={{
+        ['--player-accent' as string]: accentRgb,
+        transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
+        transition: dragY > 0 ? 'none' : undefined,
+      }}
+    >
+      {cur.coverUrl && <img className="music-stage-bg" src={img(cur.coverUrl, { w: 500 })} alt="" aria-hidden="true" />}
+      <div className="music-stage-scrim" aria-hidden="true" />
+      <div
+        className="mobile-sheet-head"
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (t) dragStartRef.current = { y: t.clientY, active: true };
+        }}
+        onTouchMove={(e) => {
+          const st = dragStartRef.current;
+          const t = e.touches[0];
+          if (!st?.active || !t) return;
+          const dy = Math.max(0, t.clientY - st.y);
+          setDragY(dy);
+        }}
+        onTouchEnd={() => {
+          const dy = dragY;
+          dragStartRef.current = null;
+          setDragY(0);
+          if (dy > 90) togglePlayerSheet(false);
+        }}
+      >
+        <div className="mobile-sheet-handle" aria-hidden="true" />
+        <div className="mobile-sheet-topbar">
+          <button ref={closeBtnRef} type="button" className="queue-icon-btn" aria-label="Close player sheet" onClick={() => togglePlayerSheet(false)}>
+            ⌄
+          </button>
+          <div className="studio-seg" role="tablist" aria-label="Player sheet view">
+            <button type="button" role="tab" aria-selected={tab === 'playing'} onClick={() => setTab('playing')}>Playing</button>
+            <button type="button" role="tab" aria-selected={tab === 'lyrics'} onClick={() => setTab('lyrics')}>Lyrics</button>
+            <button type="button" role="tab" aria-selected={tab === 'queue'} onClick={() => setTab('queue')}>Queue</button>
+            <button type="button" role="tab" aria-selected={tab === 'audio'} onClick={() => setTab('audio')}>Audio</button>
+          </div>
+          <button
+            type="button"
+            className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+            aria-pressed={liked}
+            aria-label={liked ? `Unlike ${cur.title}` : `Like ${cur.title}`}
+            onClick={() => void toggleTrackLike(cur)}
+          >
+            {liked ? '♥' : '♡'}
+          </button>
+        </div>
+      </div>
+
+      <div className="mobile-sheet-body">
+        {tab === 'playing' && (
+          <div className="mobile-sheet-playing">
+            <div className="mobile-sheet-art-wrap">
+              {cur.coverUrl ? (
+                <img className="mobile-sheet-art" src={img(cur.coverUrl, { w: 500 })} alt="" />
+              ) : (
+                <div className="mobile-sheet-art music-stage-art-ph" aria-hidden="true">♪</div>
+              )}
+            </div>
+            <div className="mobile-sheet-meta">
+              <h2>{cur.title}</h2>
+              <p className="muted">{cur.artist}{cur.album ? ` · ${cur.album}` : ''}</p>
+              <div className="toolbar" style={{ gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
+                {offlineCached && <span className="tag">↓ Offline</span>}
+                {cur.crossfadeSec === 'sweet' && <span className="tag">Sweet Fades</span>}
+              </div>
+            </div>
+            <div className="mobile-sheet-scrub">
+              <WaveformScrubber
+                peaks={analysis?.waveformPeaks}
+                seed={cur.key}
+                currentTimeSec={cur.currentTimeSec}
+                durationSec={cur.durationSec}
+                introEndSec={analysis?.introEndSec}
+                outroStartSec={analysis?.outroStartSec}
+                showFadeCues={cur.crossfadeSec === 'sweet'}
+                accentRgb={accentRgb}
+                disabled={Boolean(cur.error)}
+                height={40}
+                onSeek={seekMusicPlayer}
+              />
+              <div className="mobile-sheet-times">
+                <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
+                <span className="preview-time">{fmtClock(cur.durationSec)}</span>
+              </div>
+            </div>
+            <div className="mobile-sheet-transport">
+              <button type="button" className={`pill ${cur.shuffle ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={cur.shuffle} aria-label="Shuffle" onClick={togglePlayerShuffle}>⇄</button>
+              <button type="button" className="pill pill-glass" aria-label="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>‹‹</button>
+              <button type="button" className="pill pill-white mobile-sheet-play-btn" aria-label={cur.playing ? 'Pause' : 'Play'} onClick={() => void toggleCurrentPlayback()}>
+                {cur.loading ? '…' : cur.playing ? '❚❚' : '▶'}
+              </button>
+              <button type="button" className="pill pill-glass" aria-label="Next track" disabled={!hasNext} onClick={nextMusicTrack}>››</button>
+              <button type="button" className={`pill ${cur.repeat !== 'off' ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={cur.repeat !== 'off'} aria-label={`Repeat ${cur.repeat}`} onClick={cyclePlayerRepeat}>
+                {cur.repeat === 'one' ? '↻1' : '↻'}
+              </button>
+            </div>
+            {cur.isFullTrack && (
+              <div className="toolbar" style={{ justifyContent: 'center', gap: 10 }}>
+                <select
+                  className="player-xfade-select"
+                  aria-label="Track transition mode"
+                  value={String(cur.crossfadeSec)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setPlayerCrossfade(v === 'sweet' ? 'sweet' : (Number(v) as CrossfadeMode));
+                  }}
+                >
+                  <option value="0">Gapless</option>
+                  <option value="sweet">Sweet Fades</option>
+                  <option value="2">Fade 2s</option>
+                  <option value="4">Fade 4s</option>
+                  <option value="6">Fade 6s</option>
+                  <option value="8">Fade 8s</option>
+                </select>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setTab('lyrics')}>Lyrics</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setTab('audio')}>EQ &amp; Audio</button>
+              </div>
+            )}
+          </div>
+        )}
+        {tab === 'lyrics' && (
+          <div className="mobile-sheet-scroll">
+            <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline />
+          </div>
+        )}
+        {tab === 'queue' && (
+          <div className="mobile-sheet-scroll">
+            <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} inline />
+          </div>
+        )}
+        {tab === 'audio' && (
+          <div className="mobile-sheet-scroll">
+            <PlayerEqDrawer eq={cur.eq ?? eqConfig} cur={cur} inline />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function MusicPreviewBar() {
   const cur = useMusicPreview();
   const likes = useMusicLikes();
+  const offline = useMusicOffline();
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
+  const miniTouchRef = useRef<{ x: number; y: number } | null>(null);
   const isOpen = Boolean(cur);
   useEffect(() => {
     if (!isOpen) return;
@@ -2224,13 +2572,79 @@ export function MusicPreviewBar() {
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   const analysis = cur.audioMeta?.analysis;
+  const isCached = Boolean(cur.fileId && offline.cachedFileUrls[cur.fileId]);
   return (
     <>
       {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
+      {cur.sheetOpen && <MobilePlayerSheet cur={cur} accentRgb={accentRgb} liked={liked} />}
       <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
         {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
         {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
         {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} cur={cur} />}
+        <div
+          className="mobile-mini-player"
+          role="region"
+          aria-label="Mobile music player"
+          onTouchStart={(e) => {
+            const t = e.touches[0];
+            if (t) miniTouchRef.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchEnd={(e) => {
+            const start = miniTouchRef.current;
+            const t = e.changedTouches[0];
+            miniTouchRef.current = null;
+            if (!start || !t) return;
+            const dx = t.clientX - start.x;
+            const dy = t.clientY - start.y;
+            if (Math.abs(dx) > 52 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+              if (dx < 0 && hasNext) nextMusicTrack();
+              else if (dx > 0 && hasPrev) prevMusicTrack();
+            } else if (dy < -42 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+              togglePlayerSheet(true);
+            }
+          }}
+        >
+          <button
+            type="button"
+            className="mobile-mini-main"
+            aria-label={`Expand player for ${cur.title}`}
+            onClick={() => togglePlayerSheet(true)}
+          >
+            {cur.coverUrl ? (
+              <img className="mobile-mini-art" src={img(cur.coverUrl, { w: 120 })} alt="" />
+            ) : (
+              <span className="mobile-mini-art preview-art-ph" aria-hidden="true">♪</span>
+            )}
+            <span className="mobile-mini-text">
+              <strong>{cur.title}</strong>
+              <small className={cur.error ? 's-problem' : 'muted'}>
+                {cur.error ?? `${cur.artist}${isCached ? ' · ↓ Offline' : ''}`}
+              </small>
+            </span>
+          </button>
+          <div className="mobile-mini-actions">
+            <button
+              type="button"
+              className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+              aria-pressed={liked}
+              aria-label={liked ? `Unlike ${cur.title}` : `Like ${cur.title}`}
+              onClick={() => void toggleTrackLike(cur)}
+            >
+              {liked ? '♥' : '♡'}
+            </button>
+            <button
+              type="button"
+              className="pill pill-white pill-sm"
+              aria-label={cur.playing ? 'Pause' : 'Play'}
+              onClick={() => void toggleCurrentPlayback()}
+            >
+              {cur.loading ? '…' : cur.playing ? '❚❚' : '▶'}
+            </button>
+          </div>
+          <div className="mobile-mini-progress" aria-hidden="true">
+            <div className="mobile-mini-progress-fill" style={{ width: `${Math.max(0, Math.min(100, cur.progress * 100))}%` }} />
+          </div>
+        </div>
         <div className="preview-bar" role="region" aria-label="Music player">
           {cur.coverUrl ? (
             <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">

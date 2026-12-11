@@ -22,6 +22,13 @@ import { SetupWizard } from './setup-wizard.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
 
+// Register the PWA service worker so offline audio/lyrics/waveform caching works out of the box.
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window !== 'undefined' && window.isSecureContext) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('sw.js').catch(() => undefined);
+  });
+}
+
 const root = createRootRoute({ component: Shell });
 const page = (path: string, component: () => JSX.Element) => createRoute({ getParentRoute: () => root, path, component });
 

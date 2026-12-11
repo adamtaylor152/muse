@@ -57,10 +57,17 @@ Muse 360 already ships a substantial music foundation that Phase 1 builds direct
   - Upgraded **10-Band Web Audio EQ** (`32 Hz – 16 kHz`) with smooth 5-band→10-band migration, **EBU R128 Loudness Normalization** (`Off | Auto | Track | Album` toward `-14 LUFS` + `-1 dBFS` true-peak safety limiter), and **Stream Quality** selector (`Original`, `Opus 256k/160k/96k`).
   - **Sweet Fades** transition mode reading measured outgoing `outroStartSec` & incoming `introEndSec`, upgraded live **Signal Path** telemetry in the Studio right panel, and library analysis coverage card in Music Health.
 
-### Milestone 3: Offline PWA Audio Caching, Mobile Touch Sheet & Enhanced Lyrics
-- Cache Storage / OPFS offline pinning for playlists & albums (audio + cover + `.lrc` + waveform) with offline scrobble flush.
-- Mobile-first swipeable mini-player & full Now Playing / Lyrics / Queue touch sheet.
-- Enhanced word-by-word LRC (`ELRC`) support + saved per-track lyric timing offsets (`±ms`).
+### Milestone 3: Offline PWA Audio Caching, Mobile Touch Sheet & Enhanced Lyrics *(Shipped)*
+- **Database (`0041_lyrics_offset.sql`)**: `music_lyric_offset` table storing per-track lyric timing offsets (`±15,000 ms`).
+- **Backend (`apps/server/src/music-audio.ts`, `music-discover.ts`, `auth.ts`)**:
+  - `GET /api/music/offline/manifest` (`?kind=playlist|album|liked&profile=...`) for deterministic Cache Storage bundle pinning.
+  - `POST /api/music/scrobble-play/batch` for reconnecting PWA offline play outbox flushing.
+  - `PUT /api/music/lyrics/offset/:fileId` + upgraded `GET /api/music/lyrics` returning saved `offsetMs` and `hasWordSync` (ELRC detection).
+- **PWA & Frontend (`apps/web/public/sw.js`, `apps/web/src/music-offline.ts`, `music-extras.tsx`, `music-studio.tsx`, `music.tsx`, `main.tsx`, `app.css`)**:
+  - Auto-registered service worker with offline-first audio cache (`muse-offline-audio-v1`) and native HTTP `206 Partial Content` Range slicing so offline playback & waveform scrubbing work on desktop and mobile PWAs.
+  - Ref-counted offline pinning (`↓ Offline` / `↓ Downloaded`) on Liked Songs, Playlists, and Albums + dedicated **Offline Downloads** view with storage quota, offline quality picker, and automatic offline scrobble outbox flush on reconnect.
+  - Mobile-first swipeable mini-player (swipe left/right to skip, swipe up/tap to expand), swipe-down-to-dismiss **Mobile Touch Sheet** (`Playing | Lyrics | Queue | Audio`), and Mobile Bottom Tab Bar.
+  - Enhanced word-by-word **ELRC** (`<mm:ss.xx>`) karaoke highlighting + persisted `±250ms` per-track lyric timing sync controls.
 
 ### Milestone 4: Muse Connect, Household Jam & Full Multi-Room Hardware Players (`packages/players`)
 - WebSocket Connect hub (`/api/music/connect`) for session handoff, remote control, and LAN QR **Muse Jam** collaborative live queues.
