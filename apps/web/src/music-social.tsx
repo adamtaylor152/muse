@@ -16,6 +16,8 @@ export type SharedPlaylistSummary = {
   isShared: boolean;
   shareToken: string | null;
   coverUrl: string | null;
+  pinned?: boolean;
+  folderName?: string | null;
   artwork: string[];
   trackCount: number;
   collaboratorCount: number;

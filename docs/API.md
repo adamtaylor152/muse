@@ -165,6 +165,14 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/music/health/fingerprint/:id` | Admin. Run AcoustID fingerprinting & track mapping on an album's unmatched audio files. |
 | GET, PUT | `/api/settings/music-postprocess` | Admin. Configure automatic `cover.jpg`, synced `.lrc` lyrics, and `ffmpeg` MusicBrainz metadata tag writing on audio import. |
 | POST | `/api/music/playlists/import` | `{ text? \| url? }`: parse M3U, `"Artist - Song"` lines, or a public playlist URL and match individual songs against MusicBrainz. |
+| GET, PUT | `/api/music/likes` | List (`?kind=track\|album\|artist\|playlist`) or save (`{ kind, targetId, title, artistName?, albumTitle?, coverUrl?, fileId?, workId?, mbid?, albumMbid?, durationMs?, rating? }`) the user's liked songs & music favorites. |
+| GET | `/api/music/likes/keys` | Lightweight list of liked keys (`kind:targetId`) and liked track count for instant heart-state hydration across the UI. |
+| DELETE | `/api/music/likes/:kind/:targetId` | Remove a liked song, album, artist, or playlist. |
+| GET | `/api/music/tracks` | `?q&workId&genre&decade&quality=all\|hires\|lossless\|lossy&liked&unplayed&sort&dir&offset&limit`: Focus Library track browser across all owned streamable tracks with live facet counts. |
+| GET | `/api/music/studio/home` | Studio Home summary: library fidelity stats (`losslessPct`, `hiresCount`, totals) and 6-tile Quick-Access items (Liked Songs, pinned/recent playlists, recent albums). |
+| PATCH | `/api/music/playlists/:id/studio` | `{ pinned?, folderName?, smartRules? }`: pin a playlist to the Left Library Rail, assign a folder, or store smart-playlist rules. |
+| POST | `/api/music/playlists/:id/acquire-missing` | Admin/Request. Queue downloads (or submit approval requests for non-admin requesters) for up to 25 unowned acquirable tracks in a playlist using the configured music quality target. |
+| GET | `/api/music/playlists/:id/export.m3u8` | Download a playlist as standard Extended M3U8 (`#EXTM3U`). |
 | POST | `/api/me/listenbrainz/scrobble` | Submit finished Plexamp / Jellyfin track plays to the signed-in user's ListenBrainz account immediately. |
 | GET | `/api/stats/music` | `?days=365`: music library totals, lossless vs. lossy quality breakdown, top artists/albums/tracks, and largest unplayed albums. |
 | POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist (with genres, bio, portrait, links) and their studio albums/EPs. |

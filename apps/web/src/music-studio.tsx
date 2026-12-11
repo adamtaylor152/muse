@@ -1,0 +1,1413 @@
+// Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
+import { Link } from '@tanstack/react-router';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { api, useApi } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
+import { img } from './data.ts';
+import { toast } from './library.ts';
+import { LogoMark } from './logo.tsx';
+import {
+  addToMusicQueue,
+  formatQualityLabel,
+  isTrackLiked,
+  PlayerLyricsDrawer,
+  PlayerQueueDrawer,
+  playMusicQueue,
+  playNextInQueue,
+  togglePlayerEq,
+  togglePlayerStage,
+  toggleTrackLike,
+  useArtAccent,
+  useMusicLikes,
+  useMusicPreview,
+  type PlayableTrack,
+} from './music-extras.tsx';
+import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
+import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
+import { Icon } from './ui.tsx';
+
+export type StudioSection =
+  | 'home'
+  | 'focus'
+  | 'liked'
+  | 'playlist'
+  | 'discover'
+  | 'artists'
+  | 'albums'
+  | 'songs'
+  | 'lists'
+  | 'health';
+
+type StudioTrack = {
+  fileId: string;
+  workId: string;
+  unitId: string | null;
+  mbid: string | null;
+  albumMbid: string | null;
+  artistMbid: string | null;
+  title: string;
+  artistName: string;
+  albumTitle: string | null;
+  year: number | null;
+  coverUrl: string | null;
+  durationMs: number | null;
+  audioFormat: string | null;
+  bitDepth: number | null;
+  sampleRateKhz: number | null;
+  bitrateKbps: number | null;
+  lossless: boolean;
+  hiRes: boolean;
+  genres: string[];
+  plays: number;
+  liked: boolean;
+  addedAt: string | null;
+};
+
+type TracksResponse = {
+  items: StudioTrack[];
+  total: number;
+  filteredTotal: number;
+  offset: number;
+  limit: number;
+  facets: {
+    losslessCount: number;
+    hiresCount: number;
+    likedCount: number;
+    unplayedCount: number;
+    genres: string[];
+  };
+};
+
+type StudioHomeResponse = {
+  stats: {
+    totalTracks: number;
+    totalAlbums: number;
+    totalArtists: number;
+    totalPlaylists: number;
+    likedCount: number;
+    losslessPct: number;
+    hiresCount: number;
+  };
+  quickAccess: {
+    kind: 'liked' | 'playlist' | 'album';
+    id: string;
+    title: string;
+    subtitle: string;
+    coverUrl: string | null;
+    mbid?: string | null;
+    pinned?: boolean;
+  }[];
+};
+
+type MusicLikeItem = {
+  kind: 'track' | 'album' | 'artist' | 'playlist';
+  targetId: string;
+  rating: number | null;
+  title: string;
+  artistName: string | null;
+  albumTitle: string | null;
+  coverUrl: string | null;
+  fileId: string | null;
+  workId: string | null;
+  mbid: string | null;
+  albumMbid: string | null;
+  durationMs: number | null;
+  audioFormat: string | null;
+  bitDepth: number | null;
+  sampleRateKhz: number | null;
+  lossless: boolean;
+  createdAt: string;
+};
+
+type PlaylistTrackRow = {
+  id: string;
+  position: number;
+  workId: string | null;
+  fileId: string | null;
+  mbid: string | null;
+  albumMbid: string | null;
+  title: string;
+  artistName: string;
+  albumTitle: string | null;
+  coverUrl: string | null;
+  durationMs: number | null;
+  addedBy: string | null;
+  addedByName: string | null;
+  addedAt: string;
+};
+
+type PlaylistDetail = SharedPlaylistSummary & {
+  collaborators: { userId: string; username: string; avatar: string | null; role: 'editor' | 'viewer'; addedAt: string }[];
+  tracks: PlaylistTrackRow[];
+};
+
+function fmtDur(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return '—';
+  const total = Math.round(ms / 1000);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function greetingLabel(): string {
+  const h = new Date().getHours();
+  if (h < 12) return 'Good morning';
+  if (h < 18) return 'Good afternoon';
+  return 'Good evening';
+}
+
+function shuffleCopy<T>(arr: T[]): T[] {
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
+const studioTrackToPlayable = (t: StudioTrack): PlayableTrack => ({
+  key: `file:${t.fileId}`,
+  title: t.title,
+  artist: t.artistName,
+  album: t.albumTitle,
+  coverUrl: t.coverUrl,
+  fileId: t.fileId,
+  workId: t.workId,
+  mbid: t.mbid,
+  albumMbid: t.albumMbid,
+  durationMs: t.durationMs,
+  audioFormat: t.audioFormat,
+  bitDepth: t.bitDepth,
+  sampleRateKhz: t.sampleRateKhz,
+  bitrateKbps: t.bitrateKbps,
+});
+
+const likeToPlayable = (l: MusicLikeItem): PlayableTrack => ({
+  key: l.fileId ? `file:${l.fileId}` : l.targetId,
+  title: l.title,
+  artist: l.artistName ?? 'Unknown artist',
+  album: l.albumTitle,
+  coverUrl: l.coverUrl,
+  fileId: l.fileId,
+  workId: l.workId,
+  mbid: l.mbid,
+  albumMbid: l.albumMbid,
+  durationMs: l.durationMs,
+  audioFormat: l.audioFormat,
+  bitDepth: l.bitDepth,
+  sampleRateKhz: l.sampleRateKhz,
+});
+
+const plTrackToPlayable = (t: PlaylistTrackRow): PlayableTrack => ({
+  key: t.fileId ? `file:${t.fileId}` : t.mbid ? `track:${t.mbid}` : `pl:${t.id}`,
+  title: t.title,
+  artist: t.artistName,
+  album: t.albumTitle,
+  coverUrl: t.coverUrl,
+  fileId: t.fileId,
+  workId: t.workId,
+  mbid: t.mbid,
+  albumMbid: t.albumMbid,
+  durationMs: t.durationMs,
+});
+
+function QualityPill({ track }: { track: { fileId?: string | null; audioFormat?: string | null; bitDepth?: number | null; sampleRateKhz?: number | null; lossless?: boolean; hiRes?: boolean } }) {
+  const label = formatQualityLabel(track);
+  const cls = track.hiRes ? 'studio-q-pill is-hires' : track.lossless ? 'studio-q-pill is-lossless' : !track.fileId ? 'studio-q-pill is-preview' : 'studio-q-pill';
+  return <span className={cls}>{label}</span>;
+}
+
+const FOCUS_PAGE_SIZE = 100;
+
+function FocusTracksView() {
+  const cur = useMusicPreview();
+  const likes = useMusicLikes();
+  const [q, setQ] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
+  const [quality, setQuality] = useState<'all' | 'hires' | 'lossless' | 'lossy'>('all');
+  const [likedOnly, setLikedOnly] = useState(false);
+  const [unplayedOnly, setUnplayedOnly] = useState(false);
+  const [genre, setGenre] = useState<string | null>(null);
+  const [sort, setSort] = useState<'recent' | 'title' | 'artist' | 'album' | 'year' | 'plays' | 'quality'>('recent');
+  const [extraItems, setExtraItems] = useState<StudioTrack[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQ(q.trim()), 200);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  const baseQs = useMemo(() => {
+    const p = new URLSearchParams({ sort });
+    if (debouncedQ) p.set('q', debouncedQ);
+    if (quality !== 'all') p.set('quality', quality);
+    if (likedOnly) p.set('liked', 'true');
+    if (unplayedOnly) p.set('unplayed', 'true');
+    if (genre) p.set('genre', genre);
+    return p.toString();
+  }, [debouncedQ, quality, likedOnly, unplayedOnly, genre, sort]);
+
+  useEffect(() => {
+    setExtraItems([]);
+    setMoreError(null);
+  }, [baseQs]);
+
+  const { data, error, reload } = useApi<TracksResponse>(`/music/tracks?${baseQs}&limit=${FOCUS_PAGE_SIZE}&offset=0`, ['activity']);
+  const items = useMemo(() => {
+    const first = data?.items ?? [];
+    if (!extraItems.length) return first;
+    const seen = new Set(first.map((t) => t.fileId));
+    return [...first, ...extraItems.filter((t) => !seen.has(t.fileId))];
+  }, [data?.items, extraItems]);
+  const queue = useMemo(() => items.map(studioTrackToPlayable), [items]);
+
+  const loadMore = async () => {
+    if (!data || loadingMore || items.length >= data.filteredTotal) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    const reqQs = baseQs;
+    try {
+      const next = await api<TracksResponse>(`/music/tracks?${reqQs}&limit=${FOCUS_PAGE_SIZE}&offset=${items.length}`);
+      if (reqQs === baseQs && next.items.length) {
+        setExtraItems((prev) => [...prev, ...next.items]);
+      }
+    } catch (e) {
+      setMoreError((e as Error).message);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const playAll = (shuffled = false) => {
+    if (!queue.length) return;
+    void playMusicQueue(shuffled ? shuffleCopy(queue) : queue, 0);
+  };
+
+  return (
+    <div className="studio-section">
+      <div className="studio-section-head">
+        <div>
+          <span className="page-kicker kicker-music">Focus Library</span>
+          <h1 className="studio-h1">Your Tracks</h1>
+          <p className="muted" style={{ fontSize: 13, marginTop: 2 }}>
+            {data ? `${data.filteredTotal.toLocaleString()} of ${data.total.toLocaleString()} streamable tracks` : 'Loading library…'}
+          </p>
+        </div>
+        <div className="toolbar" style={{ gap: 8 }}>
+          <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length} onClick={() => playAll(false)}>
+            <Icon.play /> Play all
+          </button>
+          <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => playAll(true)}>
+            ⇄ Shuffle
+          </button>
+        </div>
+      </div>
+
+      <div className="studio-focus-controls">
+        <div className="studio-search-box">
+          <Icon.search />
+          <input
+            type="search"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Filter songs, artists, albums…"
+            aria-label="Filter library tracks"
+          />
+        </div>
+        <select
+          className="studio-select"
+          aria-label="Sort tracks"
+          value={sort}
+          onChange={(e) => setSort(e.target.value as typeof sort)}
+        >
+          <option value="recent">Recently added</option>
+          <option value="title">Title (A–Z)</option>
+          <option value="artist">Artist (A–Z)</option>
+          <option value="album">Album</option>
+          <option value="plays">Most played</option>
+          <option value="quality">Highest quality</option>
+          <option value="year">Release year</option>
+        </select>
+      </div>
+
+      <div className="chips chips-scroll" role="group" aria-label="Focus filters" style={{ marginBottom: '0.85rem' }}>
+        <button type="button" aria-pressed={quality === 'all' && !likedOnly && !unplayedOnly && !genre} onClick={() => { setQuality('all'); setLikedOnly(false); setUnplayedOnly(false); setGenre(null); }}>
+          All{data ? ` (${data.total})` : ''}
+        </button>
+        <button type="button" aria-pressed={quality === 'hires'} onClick={() => setQuality(quality === 'hires' ? 'all' : 'hires')}>
+          ✦ Hi-Res 24-bit{data ? ` (${data.facets.hiresCount})` : ''}
+        </button>
+        <button type="button" aria-pressed={quality === 'lossless'} onClick={() => setQuality(quality === 'lossless' ? 'all' : 'lossless')}>
+          Lossless{data ? ` (${data.facets.losslessCount})` : ''}
+        </button>
+        <button type="button" aria-pressed={quality === 'lossy'} onClick={() => setQuality(quality === 'lossy' ? 'all' : 'lossy')}>
+          Lossy
+        </button>
+        <button type="button" aria-pressed={likedOnly} onClick={() => setLikedOnly((v) => !v)}>
+          ♥ Liked{data ? ` (${data.facets.likedCount})` : ''}
+        </button>
+        <button type="button" aria-pressed={unplayedOnly} onClick={() => setUnplayedOnly((v) => !v)}>
+          Unplayed{data ? ` (${data.facets.unplayedCount})` : ''}
+        </button>
+        {(data?.facets.genres ?? []).slice(0, 8).map((g) => (
+          <button key={g} type="button" aria-pressed={genre === g} onClick={() => setGenre(genre === g ? null : g)}>
+            {g}
+          </button>
+        ))}
+      </div>
+
+      {error ? (
+        <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span className="s-problem">{error}</span>
+          <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+        </div>
+      ) : !data ? (
+        <p className="muted">Loading tracks…</p>
+      ) : items.length === 0 ? (
+        <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+          <p className="muted">No tracks match these Focus filters.</p>
+        </div>
+      ) : (
+        <>
+          <div className="studio-table-wrap">
+            <table className="studio-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 38 }}>#</th>
+                  <th>Title</th>
+                  <th className="studio-col-album">Album</th>
+                  <th className="studio-col-format">Format</th>
+                  <th className="studio-col-plays" style={{ textAlign: 'right' }}>Plays</th>
+                  <th style={{ width: 36, textAlign: 'center' }} aria-label="Like">♥</th>
+                  <th style={{ width: 58, textAlign: 'right' }}>Time</th>
+                  <th style={{ width: 112 }} aria-label="Actions" />
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((t, idx) => {
+                  const pt = studioTrackToPlayable(t);
+                  const active = cur?.key === pt.key;
+                  const playing = active && cur.playing;
+                  const liked = isTrackLiked(likes, pt);
+                  return (
+                    <tr
+                      key={t.fileId}
+                      className={active ? 'is-active' : undefined}
+                      onClick={() => void playMusicQueue(queue, idx)}
+                    >
+                      <td className="studio-td-num">
+                        {playing ? (
+                          <span className="studio-eq-bars" aria-label="Playing">
+                            <i /><i /><i />
+                          </span>
+                        ) : (
+                          <span>{idx + 1}</span>
+                        )}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="studio-track-cell studio-title-play-btn"
+                          aria-label={`Play ${t.title} by ${t.artistName}`}
+                          onClick={(e) => { e.stopPropagation(); void playMusicQueue(queue, idx); }}
+                        >
+                          {t.coverUrl ? (
+                            <img className="studio-track-art" src={img(t.coverUrl, { w: 96 })} alt="" loading="lazy" />
+                          ) : (
+                            <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
+                          )}
+                          <span className="studio-track-text">
+                            <strong className={active ? 'studio-accent-text' : undefined}>{t.title}</strong>
+                            <small className="muted">{t.artistName}</small>
+                          </span>
+                        </button>
+                      </td>
+                      <td className="studio-col-album muted">{t.albumTitle ?? 'Single'}</td>
+                      <td className="studio-col-format"><QualityPill track={t} /></td>
+                      <td className="studio-col-plays muted tabular-nums" style={{ textAlign: 'right' }}>{t.plays || '—'}</td>
+                      <td style={{ textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+                          aria-pressed={liked}
+                          aria-label={liked ? `Remove ${t.title} from Liked Songs` : `Like ${t.title}`}
+                          onClick={() => void toggleTrackLike(pt)}
+                        >
+                          {liked ? '♥' : '♡'}
+                        </button>
+                      </td>
+                      <td className="muted tabular-nums" style={{ textAlign: 'right' }}>{fmtDur(t.durationMs)}</td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div className="studio-row-actions">
+                          <button type="button" className="queue-icon-btn" title="Play next" aria-label={`Play ${t.title} next`} onClick={() => playNextInQueue(pt)}>↷</button>
+                          <button type="button" className="queue-icon-btn" title="Add to queue" aria-label={`Add ${t.title} to queue`} onClick={() => addToMusicQueue(pt)}>+</button>
+                          <AddToPlaylistButton
+                            compact
+                            track={{
+                              workId: t.workId,
+                              fileId: t.fileId,
+                              mbid: t.mbid,
+                              albumMbid: t.albumMbid,
+                              title: t.title,
+                              artistName: t.artistName,
+                              albumTitle: t.albumTitle,
+                              coverUrl: t.coverUrl,
+                              durationMs: t.durationMs,
+                            }}
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {moreError && (
+            <p className="s-problem" style={{ textAlign: 'center', fontSize: 12, marginTop: 8 }}>{moreError}</p>
+          )}
+          {data.filteredTotal > items.length && (
+            <div style={{ display: 'flex', justifyContent: 'center', marginTop: '1rem' }}>
+              <button type="button" className="pill pill-glass pill-sm" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? 'Loading more…' : `Show more (${items.length} / ${data.filteredTotal})`}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function LikedSongsView() {
+  const cur = useMusicPreview();
+  const { data, error, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
+  const [filter, setFilter] = useState('');
+  const all = data?.items ?? [];
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((x) => `${x.title} ${x.artistName ?? ''} ${x.albumTitle ?? ''}`.toLowerCase().includes(q));
+  }, [all, filter]);
+  const queue = useMemo(() => filtered.map(likeToPlayable), [filtered]);
+
+  return (
+    <div className="studio-section">
+      <div className="studio-hero studio-hero-liked">
+        <div className="studio-hero-art studio-liked-art" aria-hidden="true">♥</div>
+        <div className="studio-hero-meta">
+          <span className="page-kicker kicker-music">Personal Collection</span>
+          <h1 className="studio-h1">Liked Songs</h1>
+          <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+            {all.length} {all.length === 1 ? 'song' : 'songs'} · Synced to your Muse profile
+          </p>
+          <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem' }}>
+            <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(queue, 0)}>
+              <Icon.play /> Play
+            </button>
+            <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(shuffleCopy(queue), 0)}>
+              ⇄ Shuffle
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {all.length > 0 && (
+        <div className="studio-search-box" style={{ maxWidth: 340, marginBottom: '0.85rem' }}>
+          <Icon.search />
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter liked songs…"
+            aria-label="Filter liked songs"
+          />
+        </div>
+      )}
+
+      {error ? (
+        <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span className="s-problem">{error}</span>
+          <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+        </div>
+      ) : !data ? (
+        <p className="muted">Loading liked songs…</p>
+      ) : filtered.length === 0 ? (
+        <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+          <p className="muted">{all.length === 0 ? 'Tap ♡ on any track in the Focus Library, playlists, or player bar to build your Liked Songs.' : 'No liked songs match your filter.'}</p>
+        </div>
+      ) : (
+        <div className="studio-table-wrap">
+          <table className="studio-table">
+            <thead>
+              <tr>
+                <th style={{ width: 38 }}>#</th>
+                <th>Title</th>
+                <th className="studio-col-album">Album</th>
+                <th className="studio-col-format">Format</th>
+                <th style={{ width: 36, textAlign: 'center' }}>♥</th>
+                <th style={{ width: 58, textAlign: 'right' }}>Time</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((item, idx) => {
+                const pt = likeToPlayable(item);
+                const active = cur?.key === pt.key;
+                return (
+                  <tr key={item.targetId} className={active ? 'is-active' : undefined} onClick={() => void playMusicQueue(queue, idx)}>
+                    <td className="studio-td-num">{idx + 1}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="studio-track-cell studio-title-play-btn"
+                        aria-label={`Play ${item.title} by ${item.artistName ?? 'Unknown artist'}`}
+                        onClick={(e) => { e.stopPropagation(); void playMusicQueue(queue, idx); }}
+                      >
+                        {item.coverUrl ? (
+                          <img className="studio-track-art" src={img(item.coverUrl, { w: 96 })} alt="" loading="lazy" />
+                        ) : (
+                          <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
+                        )}
+                        <span className="studio-track-text">
+                          <strong className={active ? 'studio-accent-text' : undefined}>{item.title}</strong>
+                          <small className="muted">{item.artistName ?? 'Unknown artist'}</small>
+                        </span>
+                      </button>
+                    </td>
+                    <td className="studio-col-album muted">{item.albumTitle ?? '—'}</td>
+                    <td className="studio-col-format"><QualityPill track={item} /></td>
+                    <td style={{ textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="studio-heart-btn is-liked"
+                        aria-label={`Remove ${item.title} from Liked Songs`}
+                        onClick={() => void toggleTrackLike(pt).then(() => reload())}
+                      >
+                        ♥
+                      </button>
+                    </td>
+                    <td className="muted tabular-nums" style={{ textAlign: 'right' }}>{fmtDur(item.durationMs)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: string; onDeleted: () => void; onChanged: () => void }) {
+  const me = useMe();
+  const cur = useMusicPreview();
+  const likes = useMusicLikes();
+  const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
+  const { data: rawPl, error, reload } = useApi<PlaylistDetail>(`/music/playlists/${encodeURIComponent(playlistId)}`, ['activity']);
+  const pl = rawPl && rawPl.id === playlistId ? rawPl : null;
+  const [acquiring, setAcquiring] = useState(false);
+
+  const queue = useMemo(() => (pl?.tracks ?? []).map(plTrackToPlayable), [pl?.tracks]);
+  const missingCount = useMemo(() => (pl?.tracks ?? []).filter((t) => !t.fileId && (t.mbid || t.albumMbid)).length, [pl?.tracks]);
+
+  if (error) {
+    return (
+      <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <span className="s-problem">{error}</span>
+        <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+      </div>
+    );
+  }
+  if (!pl) return <p className="muted">Loading playlist…</p>;
+
+  const togglePin = async () => {
+    try {
+      await api(`/music/playlists/${pl.id}/studio`, { method: 'PATCH', json: { pinned: !pl.pinned } });
+      toast(pl.pinned ? `Unpinned “${pl.title}”.` : `Pinned “${pl.title}” to your Library rail.`);
+      reload();
+      onChanged();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const setFolder = async () => {
+    const next = window.prompt('Playlist folder name (leave blank to remove from folder):', pl.folderName ?? '');
+    if (next === null) return;
+    try {
+      await api(`/music/playlists/${pl.id}/studio`, { method: 'PATCH', json: { folderName: next.trim() || null } });
+      toast(next.trim() ? `Moved to folder “${next.trim()}”.` : 'Removed from folder.');
+      reload();
+      onChanged();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const acquireMissing = async () => {
+    setAcquiring(true);
+    try {
+      const r = await api<{ totalMissing: number; queued: number; requested?: number; skipped: number; errors: string[] }>(
+        `/music/playlists/${pl.id}/acquire-missing`,
+        { method: 'POST' },
+      );
+      const parts: string[] = [];
+      if (r.queued > 0) parts.push(`Queued ${r.queued} ${r.queued === 1 ? 'track' : 'tracks'} for download`);
+      if (r.requested && r.requested > 0) parts.push(`Submitted ${r.requested} ${r.requested === 1 ? 'request' : 'requests'} for approval`);
+      if (r.errors.length > 0) parts.push(`${r.errors.length} failed (${r.errors[0]})`);
+      toast(parts.length ? `${parts.join(' · ')}.` : 'No acquirable tracks with MusicBrainz IDs found.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setAcquiring(false);
+    }
+  };
+
+  const moveTrack = async (from: number, to: number) => {
+    if (to < 0 || to >= pl.tracks.length) return;
+    const ids = pl.tracks.map((t) => t.id);
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved!);
+    try {
+      await api(`/music/playlists/${pl.id}/reorder`, { method: 'PUT', json: { trackIds: ids } });
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const removeTrack = async (trackId: string) => {
+    try {
+      await api(`/music/playlists/${pl.id}/tracks/${trackId}`, { method: 'DELETE' });
+      reload();
+      onChanged();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const deletePlaylist = async () => {
+    if (!window.confirm(`Delete playlist “${pl.title}”?`)) return;
+    try {
+      await api(`/music/playlists/${pl.id}`, { method: 'DELETE' });
+      toast(`Deleted “${pl.title}”.`);
+      onChanged();
+      onDeleted();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const copyShare = async () => {
+    if (!pl.shareToken) return;
+    const base = window.location.href.split('#')[0];
+    const url = `${base}#/music?playlist=${encodeURIComponent(pl.shareToken)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast('Copied share link.');
+    } catch {
+      toast(url);
+    }
+  };
+
+  return (
+    <div className="studio-section">
+      <div className="studio-hero">
+        <div className={`studio-hero-art${pl.artwork.length >= 4 ? ' is-mosaic' : ''}`}>
+          {pl.artwork.length >= 4 ? (
+            pl.artwork.slice(0, 4).map((u, i) => <img key={i} src={img(u, { w: 180 })} alt="" />)
+          ) : pl.artwork[0] ? (
+            <img src={img(pl.artwork[0], { w: 300 })} alt="" />
+          ) : (
+            <span aria-hidden="true">♪</span>
+          )}
+        </div>
+        <div className="studio-hero-meta">
+          <span className="page-kicker kicker-music">
+            {pl.collaborative ? 'Collaborative Playlist' : 'Playlist'}
+            {pl.folderName ? ` · 📁 ${pl.folderName}` : ''}
+          </span>
+          <h1 className="studio-h1">{pl.title}</h1>
+          {pl.description && <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>{pl.description}</p>}
+          <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            By {pl.ownerName} · {pl.trackCount} {pl.trackCount === 1 ? 'track' : 'tracks'}
+          </p>
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8, marginTop: '0.85rem' }}>
+            <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(queue, 0)}>
+              <Icon.play /> Play
+            </button>
+            <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => void playMusicQueue(shuffleCopy(queue), 0)}>
+              ⇄ Shuffle
+            </button>
+            {canAcquire && missingCount > 0 && (
+              <button type="button" className="pill pill-white pill-sm" disabled={acquiring} onClick={() => void acquireMissing()}>
+                {acquiring ? 'Acquiring…' : `+ Acquire missing (${missingCount})`}
+              </button>
+            )}
+            {pl.canEdit && (
+              <>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void togglePin()}>
+                  {pl.pinned ? '📌 Pinned' : 'Pin to rail'}
+                </button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void setFolder()}>
+                  📁 {pl.folderName ? 'Change folder' : 'Folder'}
+                </button>
+              </>
+            )}
+            <a className="pill pill-glass pill-sm" href={`api/music/playlists/${pl.id}/export.m3u8`} download>
+              Export .m3u8
+            </a>
+            {pl.shareToken && (
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => void copyShare()}>
+                Share link
+              </button>
+            )}
+            {pl.canManage && (
+              <button type="button" className="link-btn s-problem" onClick={() => void deletePlaylist()}>
+                Delete
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {pl.tracks.length === 0 ? (
+        <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+          <p className="muted">This playlist is empty. Add songs from Focus Library, albums, or save your current Play Queue.</p>
+        </div>
+      ) : (
+        <div className="studio-table-wrap">
+          <table className="studio-table">
+            <thead>
+              <tr>
+                <th style={{ width: 38 }}>#</th>
+                <th>Title</th>
+                <th className="studio-col-album">Album</th>
+                <th className="studio-col-format">Status</th>
+                <th style={{ width: 36, textAlign: 'center' }}>♥</th>
+                <th style={{ width: 58, textAlign: 'right' }}>Time</th>
+                {pl.canEdit && <th style={{ width: 92 }} aria-label="Reorder or remove" />}
+              </tr>
+            </thead>
+            <tbody>
+              {pl.tracks.map((t, idx) => {
+                const pt = plTrackToPlayable(t);
+                const active = cur?.key === pt.key;
+                const liked = isTrackLiked(likes, pt);
+                return (
+                  <tr key={t.id} className={active ? 'is-active' : undefined} onClick={() => void playMusicQueue(queue, idx)}>
+                    <td className="studio-td-num">{idx + 1}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="studio-track-cell studio-title-play-btn"
+                        aria-label={`Play ${t.title} by ${t.artistName}`}
+                        onClick={(e) => { e.stopPropagation(); void playMusicQueue(queue, idx); }}
+                      >
+                        {t.coverUrl ? (
+                          <img className="studio-track-art" src={img(t.coverUrl, { w: 96 })} alt="" loading="lazy" />
+                        ) : (
+                          <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
+                        )}
+                        <span className="studio-track-text">
+                          <strong className={active ? 'studio-accent-text' : undefined}>{t.title}</strong>
+                          <small className="muted">{t.artistName}</small>
+                        </span>
+                      </button>
+                    </td>
+                    <td className="studio-col-album muted">{t.albumTitle ?? '—'}</td>
+                    <td className="studio-col-format">
+                      <span className={`studio-q-pill${t.fileId ? ' is-lossless' : ' is-preview'}`}>
+                        {t.fileId ? 'Owned' : '30s preview'}
+                      </span>
+                    </td>
+                    <td style={{ textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+                        aria-pressed={liked}
+                        onClick={() => void toggleTrackLike(pt)}
+                      >
+                        {liked ? '♥' : '♡'}
+                      </button>
+                    </td>
+                    <td className="muted tabular-nums" style={{ textAlign: 'right' }}>{fmtDur(t.durationMs)}</td>
+                    {pl.canEdit && (
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div className="studio-row-actions">
+                          <button type="button" className="queue-icon-btn" disabled={idx === 0} aria-label="Move up" onClick={() => void moveTrack(idx, idx - 1)}>↑</button>
+                          <button type="button" className="queue-icon-btn" disabled={idx === pl.tracks.length - 1} aria-label="Move down" onClick={() => void moveTrack(idx, idx + 1)}>↓</button>
+                          <button type="button" className="queue-icon-btn" aria-label="Remove track" onClick={() => void removeTrack(t.id)}>×</button>
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StudioRightPanel({ onClose }: { onClose: () => void }) {
+  const cur = useMusicPreview();
+  const likes = useMusicLikes();
+  const [tab, setTab] = useState<'lyrics' | 'queue' | 'signal'>('lyrics');
+  const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
+
+  const playLikedQuick = async () => {
+    try {
+      const res = await api<{ items: MusicLikeItem[] }>('/music/likes?kind=track');
+      if (res.items.length) {
+        void playMusicQueue(res.items.map(likeToPlayable), 0);
+        return;
+      }
+      const tr = await api<TracksResponse>('/music/tracks?limit=50');
+      if (tr.items.length) void playMusicQueue(tr.items.map(studioTrackToPlayable), 0);
+      else toast('Add some music to your library first.');
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  return (
+    <aside className="studio-context" aria-label="Now playing studio panel" style={{ ['--player-accent' as string]: accentRgb }}>
+      <div className="studio-context-head">
+        <div className="studio-seg" role="tablist" aria-label="Now playing view">
+          <button type="button" role="tab" aria-selected={tab === 'lyrics'} onClick={() => setTab('lyrics')}>Lyrics</button>
+          <button type="button" role="tab" aria-selected={tab === 'queue'} onClick={() => setTab('queue')}>
+            Queue{cur && cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'signal'} onClick={() => setTab('signal')}>Signal</button>
+        </div>
+        <button type="button" className="queue-icon-btn" aria-label="Collapse right panel" title="Collapse panel" onClick={onClose}>×</button>
+      </div>
+
+      {!cur ? (
+        <div className="studio-context-empty">
+          <div className="studio-empty-disc" aria-hidden="true">♪</div>
+          <strong>Ready to listen</strong>
+          <p className="muted" style={{ fontSize: 13 }}>
+            Pick any track, album, playlist, or Smart Mix to see live karaoke lyrics, queue, and your audio signal path here.
+          </p>
+          <button type="button" className="pill pill-brand pill-sm" onClick={() => void playLikedQuick()}>
+            <Icon.play /> Start listening
+          </button>
+        </div>
+      ) : (
+        <div className="studio-context-body">
+          <div className="studio-now-card">
+            <button type="button" className="studio-now-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
+              {cur.coverUrl ? (
+                <img className="studio-now-art" src={img(cur.coverUrl, { w: 240 })} alt="" />
+              ) : (
+                <span className="studio-now-art studio-track-art-ph">♪</span>
+              )}
+            </button>
+            <div className="studio-now-meta">
+              <div className="studio-now-title-row">
+                <strong>{cur.title}</strong>
+                <button
+                  type="button"
+                  className={`studio-heart-btn${isTrackLiked(likes, cur) ? ' is-liked' : ''}`}
+                  aria-pressed={isTrackLiked(likes, cur)}
+                  onClick={() => void toggleTrackLike(cur)}
+                >
+                  {isTrackLiked(likes, cur) ? '♥' : '♡'}
+                </button>
+              </div>
+              <small className="muted">{cur.artist}{cur.album ? ` · ${cur.album}` : ''}</small>
+              <div className="toolbar" style={{ gap: 6, marginTop: 6 }}>
+                <QualityPill track={{ ...cur, lossless: Boolean(cur.audioFormat && /flac|alac|wav/i.test(cur.audioFormat)), hiRes: Boolean((cur.bitDepth ?? 0) >= 24 || (cur.sampleRateKhz ?? 0) > 48) }} />
+                <button type="button" className="link-btn" style={{ fontSize: 11 }} onClick={() => togglePlayerStage(true)}>Stage ⤢</button>
+              </div>
+            </div>
+          </div>
+
+          {tab === 'lyrics' && (
+            <div className="studio-context-scroll">
+              <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline />
+            </div>
+          )}
+
+          {tab === 'queue' && (
+            <div className="studio-context-scroll">
+              <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} inline />
+            </div>
+          )}
+
+          {tab === 'signal' && (
+            <div className="studio-context-scroll">
+              <div className="studio-signal-path">
+                <div className="studio-signal-step">
+                  <span className="studio-signal-dot is-cyan" />
+                  <div>
+                    <strong>Source Stream</strong>
+                    <small className="muted">
+                      {formatQualityLabel(cur)}
+                      {cur.bitrateKbps ? ` · ${cur.bitrateKbps.toLocaleString()} kbps` : ''}
+                      {cur.isFullTrack ? ' · Local Direct Stream' : ' · Remote Preview'}
+                    </small>
+                  </div>
+                </div>
+                <div className="studio-signal-step">
+                  <span className="studio-signal-dot is-green" />
+                  <div>
+                    <strong>Loudness Normalization</strong>
+                    <small className="muted">{cur.eq?.normalize ? 'Active · Dynamic compressor leveling' : 'Bypassed (Bit-faithful gain)'}</small>
+                  </div>
+                </div>
+                <div className="studio-signal-step">
+                  <span className="studio-signal-dot is-violet" />
+                  <div>
+                    <strong>5-Band Web Audio EQ</strong>
+                    <small className="muted">
+                      {cur.eq && cur.eq.gains.some((g) => Math.abs(g) > 0.05) ? `Active (${cur.eq.preset})` : 'Flat · Transparent'}
+                    </small>
+                  </div>
+                </div>
+                <div className="studio-signal-step">
+                  <span className="studio-signal-dot is-indigo" />
+                  <div>
+                    <strong>Track Transitions</strong>
+                    <small className="muted">{cur.crossfadeSec > 0 ? `Smooth Crossfade (${cur.crossfadeSec}s)` : 'Gapless Preload'}</small>
+                  </div>
+                </div>
+                <div className="studio-signal-step">
+                  <span className="studio-signal-dot is-white" />
+                  <div>
+                    <strong>Output Endpoint</strong>
+                    <small className="muted">Muse Web Audio Engine · This Browser</small>
+                  </div>
+                </div>
+              </div>
+              <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem' }}>
+                <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Configure EQ</button>
+                {cur.albumMbid && (
+                  <Link to="/music/album/$mbid" params={{ mbid: cur.albumMbid }} className="pill pill-glass pill-sm">Open Album</Link>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+}
+
+export function MusicStudio({
+  section,
+  onSelectSection,
+  selectedPlaylistId,
+  onSelectPlaylist,
+  addMusicNode,
+  discoverNode,
+  artistsNode,
+  albumsNode,
+  songsNode,
+  listsNode,
+  healthNode,
+  homeExtraShelves,
+}: {
+  section: StudioSection;
+  onSelectSection: (s: StudioSection) => void;
+  selectedPlaylistId: string | null;
+  onSelectPlaylist: (id: string) => void;
+  addMusicNode: ReactNode;
+  discoverNode: ReactNode;
+  artistsNode: ReactNode;
+  albumsNode: ReactNode;
+  songsNode: ReactNode;
+  listsNode: ReactNode;
+  healthNode: ReactNode;
+  homeExtraShelves: ReactNode;
+}) {
+  const me = useMe();
+  const cur = useMusicPreview();
+  const likes = useMusicLikes();
+  const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
+
+  const [rightOpen, setRightOpen] = useState(true);
+  const [showAdd, setShowAdd] = useState(false);
+  const [creatingPl, setCreatingPl] = useState(false);
+  const [newPlTitle, setNewPlTitle] = useState('');
+  const [standaloneMode, setStandaloneMode] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.hash.includes('standalone=1') || window.matchMedia('(display-mode: standalone)').matches && window.location.hash.startsWith('#/music');
+  });
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (standaloneMode) document.documentElement.dataset.musicStandalone = '1';
+    else delete document.documentElement.dataset.musicStandalone;
+    return () => { delete document.documentElement.dataset.musicStandalone; };
+  }, [standaloneMode]);
+
+  // Swap the active web app manifest to music.webmanifest while in Muse Music Studio so "Install App" launches directly into Music.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+    if (!link) return;
+    const prevHref = link.getAttribute('href') || 'manifest.webmanifest';
+    link.setAttribute('href', 'music.webmanifest');
+    return () => { link.setAttribute('href', prevHref); };
+  }, []);
+
+  const { data: homeData } = useApi<StudioHomeResponse>('/music/studio/home', ['activity']);
+  const { data: playlistsData, reload: reloadPlaylists } = useApi<{ playlists: SharedPlaylistSummary[] }>('/music/playlists', ['activity']);
+  const playlists = playlistsData?.playlists ?? [];
+
+  const createPlaylist = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newPlTitle.trim()) return;
+    try {
+      const created = await api<{ id: string; title: string }>('/music/playlists', {
+        method: 'POST',
+        json: { title: newPlTitle.trim(), collaborative: true, isShared: true },
+      });
+      setNewPlTitle('');
+      setCreatingPl(false);
+      reloadPlaylists();
+      onSelectPlaylist(created.id);
+      toast(`Created playlist “${created.title}”.`);
+    } catch (err) {
+      toast((err as Error).message);
+    }
+  };
+
+  const quickPlayPlaylist = async (id: string) => {
+    try {
+      const d = await api<PlaylistDetail>(`/music/playlists/${id}`);
+      if (!d.tracks.length) {
+        toast(`“${d.title}” has no tracks yet.`);
+        return;
+      }
+      void playMusicQueue(d.tracks.map(plTrackToPlayable), 0);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const quickPlayLiked = async () => {
+    try {
+      const d = await api<{ items: MusicLikeItem[] }>('/music/likes?kind=track');
+      if (!d.items.length) {
+        toast('No liked songs yet — tap ♡ on any track to add one.');
+        return;
+      }
+      void playMusicQueue(d.items.map(likeToPlayable), 0);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const quickPlayAlbum = async (workId: string) => {
+    try {
+      const collected: StudioTrack[] = [];
+      let offset = 0;
+      for (;;) {
+        const d = await api<TracksResponse>(`/music/tracks?workId=${encodeURIComponent(workId)}&limit=250&offset=${offset}`);
+        collected.push(...d.items);
+        if (collected.length >= d.filteredTotal || !d.items.length) break;
+        offset = collected.length;
+      }
+      if (collected.length) {
+        void playMusicQueue(collected.map(studioTrackToPlayable), 0);
+      } else {
+        toast('No streamable tracks found for this album.');
+      }
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const openQuickTile = (tile: StudioHomeResponse['quickAccess'][number]) => {
+    if (tile.kind === 'liked') onSelectSection('liked');
+    else if (tile.kind === 'playlist') onSelectPlaylist(tile.id);
+    else if (tile.mbid) window.location.hash = `#/music/album/${encodeURIComponent(tile.mbid)}`;
+    else onSelectSection('albums');
+  };
+
+  const likedCount = likes.loaded ? likes.trackCount : (homeData?.stats.likedCount ?? 0);
+
+  return (
+    <div
+      className={`music-studio${rightOpen ? ' has-right' : ''}${standaloneMode ? ' is-standalone' : ''}`}
+      style={{ ['--player-accent' as string]: accentRgb }}
+    >
+      {/* COLUMN 1: LEFT LIBRARY RAIL */}
+      <aside className="studio-rail" aria-label="Music navigation and library">
+        {standaloneMode && (
+          <div className="studio-rail-brand">
+            <div className="toolbar" style={{ gap: 8 }}>
+              <LogoMark size={24} />
+              <strong>muse <span className="studio-accent-text">music</span></strong>
+            </div>
+            <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
+              ⇄ 360
+            </button>
+          </div>
+        )}
+
+        <nav className="studio-rail-nav" aria-label="Music sections">
+          {(
+            [
+              ['home', '⌂', 'Home'],
+              ['focus', '⊞', 'Focus Library'],
+              ['discover', '✦', 'Discover'],
+              ['artists', '🎤', 'Artists'],
+              ['albums', '◉', 'Albums'],
+              ['songs', '♪', 'Songs'],
+              ['lists', '☰', 'Lists & charts'],
+              ['health', '✚', 'Health & Mobile'],
+            ] as const
+          ).map(([id, icon, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`studio-rail-btn${section === id ? ' is-active' : ''}`}
+              aria-current={section === id ? 'page' : undefined}
+              onClick={() => onSelectSection(id)}
+            >
+              <span className="studio-rail-ico" aria-hidden="true">{icon}</span>
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="studio-rail-lib">
+          <div className="studio-rail-lib-head">
+            <span>Your Library</span>
+            <button
+              type="button"
+              className="queue-icon-btn"
+              title="New playlist"
+              aria-label="New playlist"
+              onClick={() => setCreatingPl((v) => !v)}
+            >
+              +
+            </button>
+          </div>
+
+          {creatingPl && (
+            <form className="studio-new-pl" onSubmit={(e) => void createPlaylist(e)}>
+              <input
+                type="text"
+                value={newPlTitle}
+                onChange={(e) => setNewPlTitle(e.target.value)}
+                placeholder="Playlist name…"
+                autoFocus
+              />
+              <button type="submit" className="pill pill-brand pill-sm">Create</button>
+            </form>
+          )}
+
+          <div className="studio-rail-list">
+            <div
+              className={`studio-pl-item${section === 'liked' ? ' is-active' : ''}`}
+              role="button"
+              tabIndex={0}
+              onClick={() => onSelectSection('liked')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectSection('liked'); } }}
+            >
+              <span className="studio-pl-thumb studio-liked-art" aria-hidden="true">♥</span>
+              <span className="studio-pl-text">
+                <strong>Liked Songs</strong>
+                <small className="muted">📌 {likedCount} {likedCount === 1 ? 'track' : 'tracks'}</small>
+              </span>
+              <button
+                type="button"
+                className="studio-pl-play"
+                aria-label="Play Liked Songs"
+                onClick={(e) => { e.stopPropagation(); void quickPlayLiked(); }}
+              >
+                ▶
+              </button>
+            </div>
+
+            {playlists.map((p) => {
+              const active = section === 'playlist' && selectedPlaylistId === p.id;
+              return (
+                <div
+                  key={p.id}
+                  className={`studio-pl-item${active ? ' is-active' : ''}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectPlaylist(p.id)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectPlaylist(p.id); } }}
+                >
+                  {p.artwork[0] ? (
+                    <img className="studio-pl-thumb" src={img(p.artwork[0], { w: 96 })} alt="" loading="lazy" />
+                  ) : (
+                    <span className="studio-pl-thumb studio-track-art-ph" aria-hidden="true">♪</span>
+                  )}
+                  <span className="studio-pl-text">
+                    <strong>{p.title}</strong>
+                    <small className="muted">
+                      {p.pinned ? '📌 ' : ''}
+                      {p.folderName ? `📁 ${p.folderName} · ` : ''}
+                      {p.trackCount} {p.trackCount === 1 ? 'track' : 'tracks'}
+                    </small>
+                  </span>
+                  <button
+                    type="button"
+                    className="studio-pl-play"
+                    aria-label={`Play ${p.title}`}
+                    onClick={(e) => { e.stopPropagation(); void quickPlayPlaylist(p.id); }}
+                  >
+                    ▶
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="studio-rail-foot">
+            <button type="button" className="link-btn" onClick={() => onSelectSection('health')}>
+              ✦ {homeData ? `${homeData.stats.losslessPct}% Lossless` : 'Health'}
+            </button>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setStandaloneMode((v) => !v)}
+              title={standaloneMode ? 'Show Muse 360 top navigation' : 'Hide top nav for distraction-free Focus mode'}
+            >
+              {standaloneMode ? 'Show Nav' : 'Focus Mode'}
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* COLUMN 2: CENTER STAGE */}
+      <div className="studio-main">
+        <div className="studio-main-ambient" aria-hidden="true" />
+        <div className="studio-main-toolbar">
+          <div className="studio-mobile-pills chips chips-scroll" role="tablist" aria-label="Music view">
+            <button type="button" aria-pressed={section === 'home'} onClick={() => onSelectSection('home')}>Home</button>
+            <button type="button" aria-pressed={section === 'focus'} onClick={() => onSelectSection('focus')}>Focus</button>
+            <button type="button" aria-pressed={section === 'liked'} onClick={() => onSelectSection('liked')}>♥ Liked</button>
+            <button type="button" aria-pressed={section === 'discover'} onClick={() => onSelectSection('discover')}>Discover</button>
+            <button type="button" aria-pressed={section === 'artists'} onClick={() => onSelectSection('artists')}>Artists</button>
+            <button type="button" aria-pressed={section === 'albums'} onClick={() => onSelectSection('albums')}>Albums</button>
+            <button type="button" aria-pressed={section === 'songs'} onClick={() => onSelectSection('songs')}>Songs</button>
+            <button type="button" aria-pressed={section === 'lists'} onClick={() => onSelectSection('lists')}>Lists</button>
+            <button type="button" aria-pressed={section === 'health'} onClick={() => onSelectSection('health')}>Health</button>
+          </div>
+          <div className="toolbar" style={{ gap: 8, marginLeft: 'auto' }}>
+            {(canDo(me, 'admin') || canDo(me, 'request')) && (
+              <button type="button" className={`pill ${showAdd ? 'pill-white' : 'pill-glass'} pill-sm`} onClick={() => setShowAdd((v) => !v)}>
+                + Add music
+              </button>
+            )}
+            <button
+              type="button"
+              className={`pill ${rightOpen ? 'pill-white' : 'pill-glass'} pill-sm studio-desktop-only`}
+              aria-pressed={rightOpen}
+              onClick={() => setRightOpen((v) => !v)}
+            >
+              Now Playing
+            </button>
+          </div>
+        </div>
+
+        <div className="studio-main-scroll">
+          {showAdd && <div style={{ marginBottom: '1rem' }}>{addMusicNode}</div>}
+
+          {section === 'home' && (
+            <div className="studio-section">
+              <div className="studio-section-head">
+                <div>
+                  <span className="page-kicker kicker-music">Muse Music Studio · Local Lossless Service</span>
+                  <h1 className="studio-h1">{greetingLabel()}</h1>
+                </div>
+                {homeData && (
+                  <div className="studio-stat-pills">
+                    <span className="studio-q-pill is-lossless">{homeData.stats.losslessPct}% Lossless</span>
+                    {homeData.stats.hiresCount > 0 && (
+                      <span className="studio-q-pill is-hires">✦ {homeData.stats.hiresCount} Hi-Res</span>
+                    )}
+                    <span className="studio-q-pill">{homeData.stats.totalTracks.toLocaleString()} tracks</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Spotify-style 6-Tile Quick Access Grid */}
+              {homeData && homeData.quickAccess.length > 0 && (
+                <div className="studio-quick-grid" aria-label="Quick access">
+                  {homeData.quickAccess.map((tile) => (
+                    <div
+                      key={`${tile.kind}-${tile.id}`}
+                      className="studio-quick-tile"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openQuickTile(tile)}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter' && e.key !== ' ') return;
+                        e.preventDefault();
+                        openQuickTile(tile);
+                      }}
+                    >
+                      {tile.kind === 'liked' ? (
+                        <span className="studio-quick-art studio-liked-art" aria-hidden="true">♥</span>
+                      ) : tile.coverUrl ? (
+                        <img className="studio-quick-art" src={img(tile.coverUrl, { w: 120 })} alt="" />
+                      ) : (
+                        <span className="studio-quick-art studio-track-art-ph" aria-hidden="true">♪</span>
+                      )}
+                      <span className="studio-quick-meta">
+                        <strong>{tile.title}</strong>
+                        <small className="muted">{tile.subtitle}</small>
+                      </span>
+                      <button
+                        type="button"
+                        className="studio-quick-play"
+                        aria-label={`Play ${tile.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (tile.kind === 'liked') void quickPlayLiked();
+                          else if (tile.kind === 'playlist') void quickPlayPlaylist(tile.id);
+                          else void quickPlayAlbum(tile.id);
+                        }}
+                      >
+                        ▶
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="shelves music-shelves" style={{ marginTop: '1.25rem' }}>
+                <ListeningNowStrip />
+                <MusicDailyMixesShelf />
+                <MusicPlaylistsShelf />
+                {homeExtraShelves}
+              </div>
+            </div>
+          )}
+
+          {section === 'focus' && <FocusTracksView />}
+          {section === 'liked' && <LikedSongsView />}
+          {section === 'playlist' && selectedPlaylistId && (
+            <InlinePlaylistView
+              key={selectedPlaylistId}
+              playlistId={selectedPlaylistId}
+              onChanged={reloadPlaylists}
+              onDeleted={() => onSelectSection('home')}
+            />
+          )}
+          {section === 'discover' && discoverNode}
+          {section === 'artists' && artistsNode}
+          {section === 'albums' && albumsNode}
+          {section === 'songs' && songsNode}
+          {section === 'lists' && listsNode}
+          {section === 'health' && healthNode}
+        </div>
+      </div>
+
+      {/* COLUMN 3: RIGHT CONTEXTUAL PANEL */}
+      {rightOpen && <StudioRightPanel onClose={() => setRightOpen(false)} />}
+    </div>
+  );
+}
