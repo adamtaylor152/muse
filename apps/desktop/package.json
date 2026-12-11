@@ -1,6 +1,6 @@
 {
   "name": "@muse/desktop",
-  "version": "0.1.254",
+  "version": "0.1.255",
   "private": true,
   "description": "Muse 360 — Native desktop application for macOS, Windows, and Linux",
   "homepage": "https://github.com/adamtaylor152/muse",
