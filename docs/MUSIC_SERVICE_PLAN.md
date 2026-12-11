@@ -30,7 +30,7 @@ Muse 360 already ships a substantial music foundation that Phase 1 builds direct
 
 ## 3. Phased Delivery Roadmap
 
-### Milestone 1: Muse Music 3-Column Studio, Liked Songs, Focus Library & Playlist Superpowers *(Current)*
+### Milestone 1: Muse Music 3-Column Studio, Liked Songs, Focus Library & Playlist Superpowers *(Shipped)*
 - **Database (`0039_music_studio_core.sql`)**:
   - `music_like`: per-user Hearts + optional 1–5 star ratings for tracks, albums, artists, and playlists (works in both multi-user and auth-off setups).
   - `music_playlist` Studio fields: `pinned`, `folder_name`, `smart_rules`.
@@ -45,10 +45,17 @@ Muse 360 already ships a substantial music foundation that Phase 1 builds direct
   - Center Stage: Quick-Access Home, Focus Track Table with composable filter chips, Liked Songs view, inline Playlist Detail view (with Acquire Missing & M3U8 export), and seamless hosting of Discover, Artists, Albums, Lists, and Health.
   - Right Contextual Panel (`Lyrics | Queue | Info & Signal Path`) + upgraded Player Bar (Heart button, Quality/Signal Path trigger, Full-Screen Immersive Stage `⤢` with dynamic cover-art ambient wash and giant click-to-seek synced lyrics).
 
-### Milestone 2: Audiophile Analysis Worker, Sweet Fades, Waveform Scrubber & Adaptive Transcoding
-- Background FFmpeg `ebur128` + PCM envelope worker (`audio_analysis` table): Track/Album LUFS, True Peak, intro/outro Sweet Fade cues, 200-bar waveform peaks.
-- Adaptive streaming & cached transcoding (`/api/music/stream/:fileId?profile=original|high|medium|low&format=opus|aac|mp3&offset=sec`) + OpenSubsonic `ReplayGain` & `transcodeOffset` integration.
-- Tactile Canvas Waveform Scrubber in the player bar + 10-band Graphic/Parametric EQ + Sweet Fades transition scheduler.
+### Milestone 2: Audiophile Analysis Worker, Sweet Fades, Waveform Scrubber & Adaptive Transcoding *(Shipped)*
+- **Database (`0040_audio_analysis.sql`)**: `audio_analysis` table storing EBU R128 Track & Album LUFS/Gain/True Peak/LRA, BPM, Musical Key, intro/outro Sweet Fade cue timestamps, and 200-bar `waveform_peaks`.
+- **Backend (`apps/server/src/music-audio.ts`, `music-power.ts`, `opensubsonic.ts`, `worker.ts`)**:
+  - Background FFmpeg `ebur128` + 4kHz mono PCM envelope analysis worker with energy-domain album loudness rollup and single-flight deduplication (`analyze-audio` scheduled job + `analyze-audio-file` on-demand job).
+  - Adaptive streaming & bounded 500 MB LRU-cached transcoding (`/api/music/stream/:fileId?profile=original|high|medium|low&format=opus|aac|mp3|flac&bitrate=...&offset=...`) with full HTTP `206 Partial Content` seeking and live `-ss` offset piping.
+  - OpenSubsonic integration: `replayGain` (`trackGain`, `albumGain`, `trackPeak`, `albumPeak`) + `bpm` on songs, `transcodeOffset` extension advertisement, and adaptive transcode/timeOffset streaming on `stream.view`.
+  - Audio analysis APIs: `GET /api/music/tracks/:fileId/audio-meta`, `GET /api/music/audio-analysis/status`, `POST /api/music/audio-analysis/scan`.
+- **Frontend (`apps/web/src/music-extras.tsx`, `music-studio.tsx`, `app.css`)**:
+  - High-DPI Canvas **Waveform Scrubber** (`WaveformScrubber`) in the bottom player bar and Full-Screen Stage with hover timestamp preview, Sweet Fades cyan cue markers, and full keyboard slider accessibility.
+  - Upgraded **10-Band Web Audio EQ** (`32 Hz – 16 kHz`) with smooth 5-band→10-band migration, **EBU R128 Loudness Normalization** (`Off | Auto | Track | Album` toward `-14 LUFS` + `-1 dBFS` true-peak safety limiter), and **Stream Quality** selector (`Original`, `Opus 256k/160k/96k`).
+  - **Sweet Fades** transition mode reading measured outgoing `outroStartSec` & incoming `introEndSec`, upgraded live **Signal Path** telemetry in the Studio right panel, and library analysis coverage card in Music Health.
 
 ### Milestone 3: Offline PWA Audio Caching, Mobile Touch Sheet & Enhanced Lyrics
 - Cache Storage / OPFS offline pinning for playlists & albums (audio + cover + `.lrc` + waveform) with offline scrobble flush.

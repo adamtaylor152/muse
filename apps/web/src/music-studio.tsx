@@ -14,6 +14,8 @@ import {
   PlayerQueueDrawer,
   playMusicQueue,
   playNextInQueue,
+  resolveAppliedReplayGain,
+  STREAM_PROFILE_LABELS,
   togglePlayerEq,
   togglePlayerStage,
   toggleTrackLike,
@@ -938,59 +940,109 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          {tab === 'signal' && (
-            <div className="studio-context-scroll">
-              <div className="studio-signal-path">
-                <div className="studio-signal-step">
-                  <span className="studio-signal-dot is-cyan" />
-                  <div>
-                    <strong>Source Stream</strong>
-                    <small className="muted">
-                      {formatQualityLabel(cur)}
-                      {cur.bitrateKbps ? ` · ${cur.bitrateKbps.toLocaleString()} kbps` : ''}
-                      {cur.isFullTrack ? ' · Local Direct Stream' : ' · Remote Preview'}
-                    </small>
+          {tab === 'signal' && (() => {
+            const analysis = cur.audioMeta?.analysis;
+            const rg = resolveAppliedReplayGain(cur, cur.eq);
+            const activeProfile = cur.url?.includes('profile=low')
+              ? 'low'
+              : cur.url?.includes('profile=medium')
+                ? 'medium'
+                : cur.url?.includes('profile=high')
+                  ? 'high'
+                  : 'original';
+            const fmtCue = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+            const eqActive = Boolean(cur.eq && cur.eq.gains.some((g) => Math.abs(g) > 0.05));
+            return (
+              <div className="studio-context-scroll">
+                <div className="studio-signal-path">
+                  <div className="studio-signal-step">
+                    <span className="studio-signal-dot is-cyan" />
+                    <div>
+                      <strong>Source &amp; Transport</strong>
+                      <small className="muted">
+                        {formatQualityLabel(cur)}
+                        {cur.bitrateKbps ? ` · ${cur.bitrateKbps.toLocaleString()} kbps` : ''}
+                        {cur.isFullTrack
+                          ? ` · ${activeProfile === 'original' ? 'Direct Play (Bit-exact)' : `Transcode (${STREAM_PROFILE_LABELS[activeProfile]})`}`
+                          : ' · Remote 30s Preview'}
+                      </small>
+                    </div>
+                  </div>
+                  <div className="studio-signal-step">
+                    <span className="studio-signal-dot is-green" />
+                    <div>
+                      <strong>EBU R128 Loudness</strong>
+                      <small className="muted">
+                        {analysis?.trackLufs != null
+                          ? `${analysis.trackLufs.toFixed(1)} LUFS${analysis.albumLufs != null ? ` · Album ${analysis.albumLufs.toFixed(1)} LUFS` : ''}${analysis.loudnessRange != null ? ` · LRA ${analysis.loudnessRange.toFixed(1)} LU` : ''}`
+                          : cur.isFullTrack
+                            ? 'Analyzing track loudness…'
+                            : 'Preview stream'}
+                      </small>
+                      <small className="muted">
+                        {rg.source === 'album'
+                          ? `Applied Album Gain: ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB + True-Peak Limiter (-1 dBFS)`
+                          : rg.source === 'track'
+                            ? `Applied Track Gain: ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB + True-Peak Limiter (-1 dBFS)`
+                            : rg.source === 'compressor'
+                              ? 'Active · Dynamic leveling (pending EBU R128 scan)'
+                              : 'Bypassed (Bit-faithful gain)'}
+                      </small>
+                    </div>
+                  </div>
+                  <div className="studio-signal-step">
+                    <span className="studio-signal-dot is-violet" />
+                    <div>
+                      <strong>10-Band Web Audio EQ</strong>
+                      <small className="muted">
+                        {eqActive ? `Active (${cur.eq!.preset}) · 32 Hz – 16 kHz` : 'Flat · Transparent'}
+                      </small>
+                    </div>
+                  </div>
+                  <div className="studio-signal-step">
+                    <span className="studio-signal-dot is-indigo" />
+                    <div>
+                      <strong>Transitions &amp; Track DNA</strong>
+                      <small className="muted">
+                        {cur.crossfadeSec === 'sweet'
+                          ? 'Sweet Fades (Adaptive intro/outro overlap)'
+                          : cur.crossfadeSec > 0
+                            ? `Smooth Crossfade (${cur.crossfadeSec}s)`
+                            : 'Gapless Preload'}
+                      </small>
+                      {analysis && (
+                        <small className="muted">
+                          {[
+                            analysis.bpm != null ? `${Math.round(analysis.bpm)} BPM` : null,
+                            analysis.musicalKey ? `Key ${analysis.musicalKey}` : null,
+                            analysis.outroStartSec != null ? `Outro cue ${fmtCue(analysis.outroStartSec)}` : null,
+                            analysis.waveformPeaks.length > 0 ? `${analysis.waveformPeaks.length}-bar waveform` : null,
+                          ].filter(Boolean).join(' · ') || 'Waveform ready'}
+                        </small>
+                      )}
+                    </div>
+                  </div>
+                  <div className="studio-signal-step">
+                    <span className="studio-signal-dot is-white" />
+                    <div>
+                      <strong>Output Endpoint</strong>
+                      <small className="muted">
+                        {eqActive || rg.source !== 'bypass'
+                          ? 'Muse Web Audio DSP · This Browser'
+                          : 'Direct Browser Audio Output'}
+                      </small>
+                    </div>
                   </div>
                 </div>
-                <div className="studio-signal-step">
-                  <span className="studio-signal-dot is-green" />
-                  <div>
-                    <strong>Loudness Normalization</strong>
-                    <small className="muted">{cur.eq?.normalize ? 'Active · Dynamic compressor leveling' : 'Bypassed (Bit-faithful gain)'}</small>
-                  </div>
-                </div>
-                <div className="studio-signal-step">
-                  <span className="studio-signal-dot is-violet" />
-                  <div>
-                    <strong>5-Band Web Audio EQ</strong>
-                    <small className="muted">
-                      {cur.eq && cur.eq.gains.some((g) => Math.abs(g) > 0.05) ? `Active (${cur.eq.preset})` : 'Flat · Transparent'}
-                    </small>
-                  </div>
-                </div>
-                <div className="studio-signal-step">
-                  <span className="studio-signal-dot is-indigo" />
-                  <div>
-                    <strong>Track Transitions</strong>
-                    <small className="muted">{cur.crossfadeSec > 0 ? `Smooth Crossfade (${cur.crossfadeSec}s)` : 'Gapless Preload'}</small>
-                  </div>
-                </div>
-                <div className="studio-signal-step">
-                  <span className="studio-signal-dot is-white" />
-                  <div>
-                    <strong>Output Endpoint</strong>
-                    <small className="muted">Muse Web Audio Engine · This Browser</small>
-                  </div>
+                <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem' }}>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Audio Engine &amp; EQ</button>
+                  {cur.albumMbid && (
+                    <Link to="/music/album/$mbid" params={{ mbid: cur.albumMbid }} className="pill pill-glass pill-sm">Open Album</Link>
+                  )}
                 </div>
               </div>
-              <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem' }}>
-                <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Configure EQ</button>
-                {cur.albumMbid && (
-                  <Link to="/music/album/$mbid" params={{ mbid: cur.albumMbid }} className="pill pill-glass pill-sm">Open Album</Link>
-                )}
-              </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       )}
     </aside>
