@@ -8,7 +8,7 @@ import { canDo, useMe } from './auth.tsx';
 import { hue, img, type Status } from './data.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
-import { getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
+import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
@@ -28,6 +28,7 @@ export type PlayableTrack = {
   bitDepth?: number | null;
   sampleRateKhz?: number | null;
   bitrateKbps?: number | null;
+  offlineStreamUrl?: string | null;
 };
 
 export type AudioAnalysis = {
@@ -460,6 +461,7 @@ function parseElrcWords(lineText: string, lineTimeSec: number): { plainText: str
   let lastIdx = 0;
   let curTime = lineTimeSec;
   let firstTag = true;
+  let terminalTime: number | undefined;
   while ((match = wordRe.exec(lineText)) !== null) {
     const chunk = lineText.slice(lastIdx, match.index);
     if (chunk.length > 0 && (!firstTag || chunk.trim().length > 0)) {
@@ -473,10 +475,16 @@ function parseElrcWords(lineText: string, lineTimeSec: number): { plainText: str
   const tail = lineText.slice(lastIdx);
   if (tail.trim().length > 0) {
     words.push({ timeSec: curTime, text: tail });
+  } else if (!firstTag && words.length > 0) {
+    // Preserve an explicit terminal `<mm:ss.xx>` tag as the last word's end boundary.
+    terminalTime = curTime;
   }
   if (!words.length) return { plainText: lineText.replace(wordRe, '').trim() };
   for (let i = 0; i < words.length - 1; i++) {
     words[i]!.endSec = words[i + 1]!.timeSec;
+  }
+  if (terminalTime != null && terminalTime >= words[words.length - 1]!.timeSec) {
+    words[words.length - 1]!.endSec = terminalTime;
   }
   const plainText = words.map((w) => w.text).join('').replace(/\s+/g, ' ').trim();
   return { plainText, words };
@@ -763,13 +771,15 @@ function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) 
   if (forceEnd && curSec < 5) return;
   scrobbledSeq = previewSeq;
   const { fileId, title, artist, album } = previewState;
+  const playId = generatePlayId();
   const payload = {
+    playId,
     fileId,
     listenedMs: Math.round(curSec * 1000),
     durationMs: durSec > 0 ? Math.round(durSec * 1000) : null,
-    title,
-    artistName: artist,
-    albumTitle: album ?? null,
+    title: title && title.length <= 300 ? title : undefined,
+    artistName: artist && artist.length <= 300 ? artist : undefined,
+    albumTitle: album && album.length <= 300 ? album : null,
   };
   if (!isBrowserOnline()) {
     queueOfflineScrobble(payload);
@@ -857,7 +867,7 @@ function maybePreloadNext(state: PlayerState) {
   const nextTrack = state.queue[nextIdx];
   if (!nextTrack?.fileId) return;
   void fetchTrackAudioMeta(nextTrack.fileId, { analyze: false });
-  const nextUrl = musicStreamUrl(nextTrack.fileId);
+  const nextUrl = nextTrack.offlineStreamUrl || musicStreamUrl(nextTrack.fileId);
   if (preloadedNextIndex === nextIdx && preloadedNextUrl === nextUrl) return;
   if (!preloadEl) preloadEl = new Audio();
   preloadEl.crossOrigin = 'anonymous';
@@ -973,7 +983,7 @@ async function crossfadeToIndex(
   const track = queue[index];
   if (!track?.fileId || !audioEl) return;
   const outgoing = audioEl;
-  const streamUrl = musicStreamUrl(track.fileId);
+  const streamUrl = track.offlineStreamUrl || musicStreamUrl(track.fileId);
   const incoming = preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl
     ? preloadEl
     : new Audio();
@@ -1115,7 +1125,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   try {
     let streamUrl: string | null = null;
     if (track.fileId) {
-      streamUrl = musicStreamUrl(track.fileId);
+      streamUrl = track.offlineStreamUrl || musicStreamUrl(track.fileId);
     } else {
       const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`);
       if (seq !== previewSeq) return;
@@ -1592,24 +1602,29 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   const [draft, setDraft] = useState('');
   const [savingLrc, setSavingLrc] = useState(false);
   const [offsetMs, setOffsetMs] = useState(0);
+  const [offsetUnavailable, setOffsetUnavailable] = useState(false);
   const [savingOffset, setSavingOffset] = useState(false);
-  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes & { source?: string; offsetMs?: number; hasWordSync?: boolean }; error?: string }>({ trackKey: track.key });
+  const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes & { source?: string; offsetMs?: number | null; offsetUnavailable?: boolean; hasWordSync?: boolean }; error?: string }>({ trackKey: track.key });
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
     setEditing(false);
     setOffsetMs(0);
+    setOffsetUnavailable(false);
     const reqSeq = ++reqSeqRef.current;
     setState({ trackKey: track.key });
     if (!track.artist || !track.title) return;
     let cancelled = false;
-    api<LyricsRes & { source?: string; offsetMs?: number; hasWordSync?: boolean }>(`/music/lyrics?${qs}`).then(
+    api<LyricsRes & { source?: string; offsetMs?: number | null; offsetUnavailable?: boolean; hasWordSync?: boolean }>(`/music/lyrics?${qs}`).then(
       (d) => {
         if (!cancelled && reqSeq === reqSeqRef.current) {
           setState({ trackKey: track.key, lyrics: d });
-          const initialOffset = typeof d.offsetMs === 'number' && d.offsetMs !== 0
+          setOffsetUnavailable(Boolean(d.offsetUnavailable));
+          const initialOffset = typeof d.offsetMs === 'number'
             ? d.offsetMs
-            : parseLrcOffsetMs(d.syncedLyrics);
+            : d.offsetUnavailable
+              ? 0
+              : parseLrcOffsetMs(d.syncedLyrics);
           setOffsetMs(initialOffset);
         }
       },
@@ -1627,6 +1642,7 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   const nudgeOffset = async (deltaOrZero: number | 'reset') => {
     const next = deltaOrZero === 'reset' ? 0 : Math.max(-15_000, Math.min(15_000, offsetMs + deltaOrZero));
     setOffsetMs(next);
+    setOffsetUnavailable(false);
     if (!track.fileId) return;
     setSavingOffset(true);
     try {
@@ -1685,15 +1701,17 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   const parsed = useMemo(() => parseLrc(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
   const hasWordSync = useMemo(() => parsed.some((l) => Boolean(l.words?.length)), [parsed]);
   const effectiveTimeSec = currentTimeSec + offsetMs / 1000;
+  // Use exact line boundaries for word-synced ELRC so final words are not cut short by early line lookahead.
   const activeIdx = useMemo(() => {
     if (!isFullTrack || !parsed.length) return -1;
+    const lookahead = hasWordSync ? 0 : 0.25;
     let idx = -1;
     for (let i = 0; i < parsed.length; i++) {
-      if (parsed[i]!.timeSec <= effectiveTimeSec + 0.25) idx = i;
+      if (parsed[i]!.timeSec <= effectiveTimeSec + lookahead) idx = i;
       else break;
     }
     return idx;
-  }, [isFullTrack, parsed, effectiveTimeSec]);
+  }, [isFullTrack, parsed, effectiveTimeSec, hasWordSync]);
   const activeRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     if (isFullTrack && activeIdx >= 0) activeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1708,6 +1726,7 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
             {' · '}{track.artist}
             {hasWordSync ? ' · Word-synced ELRC' : parsed.length > 0 ? ' · Synced lyrics' : ''}
             {lyrics?.source === 'local' ? ' · Local .lrc' : ''}
+            {offsetUnavailable ? ' · Sync offset unavailable' : ''}
           </small>
         </div>
         <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -1725,11 +1744,11 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
               <button
                 type="button"
                 className="lyrics-offset-val"
-                title={offsetMs === 0 ? 'Lyric timing offset: 0ms' : 'Click to reset lyric timing offset'}
+                title={offsetMs === 0 ? 'Lyric timing offset: 0.00s' : 'Click to set lyric timing offset to 0.00s'}
                 disabled={savingOffset || offsetMs === 0}
                 onClick={() => void nudgeOffset('reset')}
               >
-                {offsetMs === 0 ? 'Sync' : `${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000).toFixed(2)}s`}
+                {offsetMs === 0 ? '0.00s' : `${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000).toFixed(2)}s`}
               </button>
               <button
                 type="button"
@@ -1787,28 +1806,31 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
           {parsed.map((line, i) => {
             const isActiveLine = i === activeIdx;
             const isPastLine = activeIdx >= 0 && i < activeIdx;
+            const lineHasWords = Boolean(line.words && line.words.length > 0);
             return (
               <button
                 key={`${line.timeSec}-${i}`}
                 ref={isActiveLine ? activeRef : undefined}
                 type="button"
-                className={`karaoke-line${isActiveLine ? ' active' : isPastLine ? ' past' : ''}`}
+                className={`karaoke-line${lineHasWords ? ' has-words' : ''}${isActiveLine ? ' active' : isPastLine ? ' past' : ''}`}
                 onClick={() => isFullTrack && seekMusicPlayer(Math.max(0, line.timeSec - offsetMs / 1000))}
                 title={isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
               >
-                {line.words && line.words.length > 0 ? (
-                  line.words.map((w, wi) => {
-                    const wordActive = isActiveLine && effectiveTimeSec >= w.timeSec && (w.endSec == null || effectiveTimeSec < w.endSec);
-                    const wordPast = isPastLine || (isActiveLine && w.endSec != null && effectiveTimeSec >= w.endSec);
-                    return (
-                      <span
-                        key={`${w.timeSec}-${wi}`}
-                        className={`karaoke-word${wordActive ? ' is-active' : wordPast ? ' is-past' : ''}`}
-                      >
-                        {w.text}
-                      </span>
-                    );
-                  })
+                {lineHasWords ? (
+                  <span className="karaoke-words">
+                    {line.words!.map((w, wi) => {
+                      const wordActive = isActiveLine && effectiveTimeSec >= w.timeSec && (w.endSec == null || effectiveTimeSec < w.endSec);
+                      const wordPast = isPastLine || (isActiveLine && w.endSec != null && effectiveTimeSec >= w.endSec);
+                      return (
+                        <span
+                          key={`${w.timeSec}-${wi}`}
+                          className={`karaoke-word${wordActive ? ' is-active' : wordPast ? ' is-past' : ''}`}
+                        >
+                          {w.text}
+                        </span>
+                      );
+                    })}
+                  </span>
                 ) : (
                   line.text
                 )}

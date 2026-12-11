@@ -1,6 +1,7 @@
 // Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
 import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
@@ -510,20 +511,32 @@ export function OfflinePinButton({
   const busyOther = Boolean(off.activeJob && off.activeJob.bundleKey !== bundleKey);
   if (!off.supported) return null;
 
+  // Keep Remove enabled for already-downloaded collections even when offline or empty.
+  const isDisabled = Boolean(active) || busyOther || (!pinned && (disabled || !off.isOnline || !off.canPin));
+  const titleText = pinned
+    ? 'Click to remove offline download'
+    : !off.canPin
+      ? (off.swStatus === 'needs-reload'
+        ? 'Reload the app once to activate offline downloads'
+        : off.swStatus === 'failed'
+          ? `Offline service worker failed: ${off.swError ?? 'reload to retry'}`
+          : 'Activating offline service worker…')
+      : `Download for offline playback (${STREAM_PROFILE_LABELS[off.profile]})`;
+
   return (
     <button
       type="button"
       className={`pill ${pinned ? 'pill-white' : 'pill-glass'} pill-${size}`}
-      disabled={disabled || Boolean(active) || busyOther || (!pinned && !off.isOnline)}
+      disabled={isDisabled}
       aria-pressed={pinned}
-      title={pinned ? 'Click to remove offline download' : `Download for offline playback (${STREAM_PROFILE_LABELS[off.profile]})`}
+      title={titleText}
       onClick={() => {
         if (pinned) void unpinOfflineBundle(bundleKey);
         else void pinOfflineBundle({ kind, id, mbid });
       }}
     >
       {active
-        ? `↓ ${active.done}/${active.total}`
+        ? (active.total > 0 ? `↓ ${active.done}/${active.total}` : '↓ Preparing…')
         : pinned
           ? '↓ Downloaded'
           : '↓ Offline'}
@@ -538,7 +551,20 @@ function OfflineDownloadsView() {
     () => Object.values(off.bundles).sort((a, b) => Date.parse(b.pinnedAt) - Date.parse(a.pinnedAt)),
     [off.bundles],
   );
-  const totalBytes = useMemo(() => bundles.reduce((s, b) => s + (b.bytesCached || 0), 0), [bundles]);
+  // Deduplicate shared audio across collections by unique streamUrl (which includes profile).
+  const totalBytes = useMemo(() => {
+    const byUrl = new Map<string, number>();
+    for (const b of bundles) {
+      for (const t of b.tracks) {
+        const sz = t.cachedBytes ?? t.sizeBytes ?? 0;
+        const prev = byUrl.get(t.streamUrl) ?? 0;
+        if (sz > prev) byUrl.set(t.streamUrl, sz);
+      }
+    }
+    let sum = 0;
+    for (const sz of byUrl.values()) sum += sz;
+    return sum;
+  }, [bundles]);
   const totalTracks = Object.keys(off.cachedFileUrls).length;
 
   useEffect(() => {
@@ -583,11 +609,26 @@ function OfflineDownloadsView() {
         </div>
       </div>
 
-      {!off.supported && (
+      {!off.supported ? (
         <div className="panel" style={{ padding: '1rem 1.25rem', marginBottom: '1rem' }}>
           <p className="s-problem" style={{ margin: 0 }}>
             Offline caching requires a secure HTTPS (or localhost) context with browser Cache Storage enabled.
           </p>
+        </div>
+      ) : off.swStatus !== 'ready' && (
+        <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+          <p className={off.swStatus === 'failed' ? 's-problem' : 'muted'} style={{ margin: 0, fontSize: 13 }}>
+            {off.swStatus === 'needs-reload'
+              ? 'Offline service worker is installed — reload once to take control and enable offline downloads.'
+              : off.swStatus === 'failed'
+                ? `Couldn’t register the offline service worker${off.swError ? ` (${off.swError})` : ''}. Reload or check browser PWA permissions.`
+                : 'Activating offline service worker…'}
+          </p>
+          {(off.swStatus === 'needs-reload' || off.swStatus === 'failed') && (
+            <button type="button" className="pill pill-white pill-sm" onClick={() => window.location.reload()}>
+              Reload app
+            </button>
+          )}
         </div>
       )}
 
@@ -639,7 +680,7 @@ function OfflineDownloadsView() {
           <p className="muted" style={{ marginBottom: '0.9rem' }}>
             Nothing downloaded yet. Open Liked Songs, any Playlist, or any Album and tap <strong>↓ Offline</strong> — or pin your Liked Songs right now.
           </p>
-          {off.supported && off.isOnline && (
+          {off.canPin && off.isOnline && (
             <button type="button" className="pill pill-brand pill-sm" onClick={() => void pinOfflineBundle({ kind: 'liked' })}>
               ↓ Download Liked Songs
             </button>
@@ -663,6 +704,7 @@ function OfflineDownloadsView() {
               bitDepth: t.bitDepth ?? null,
               sampleRateKhz: t.sampleRateKhz ?? null,
               bitrateKbps: t.bitrateKbps ?? null,
+              offlineStreamUrl: t.streamUrl,
             }));
             return (
               <div key={b.bundleKey} className="offline-bundle-card panel">
@@ -1706,29 +1748,32 @@ export function MusicStudio({
       {/* COLUMN 3: RIGHT CONTEXTUAL PANEL */}
       {rightOpen && <StudioRightPanel onClose={() => setRightOpen(false)} />}
 
-      {/* MOBILE BOTTOM TAB BAR */}
-      <nav className="studio-mobile-nav" aria-label="Music mobile navigation">
-        {(
-          [
-            ['home', '⌂', 'Home'],
-            ['focus', '⊞', 'Library'],
-            ['liked', '♥', 'Liked'],
-            ['offline', '↓', 'Offline'],
-            ['discover', '✦', 'Discover'],
-          ] as const
-        ).map(([id, icon, label]) => (
-          <button
-            key={id}
-            type="button"
-            className={`studio-mobile-nav-btn${section === id ? ' is-active' : ''}`}
-            aria-current={section === id ? 'page' : undefined}
-            onClick={() => onSelectSection(id)}
-          >
-            <span aria-hidden="true">{icon}</span>
-            <small>{label}</small>
-          </button>
-        ))}
-      </nav>
+      {/* MOBILE BOTTOM TAB BAR (Standalone PWA / Focus Mode only — rendered outside Studio stacking context so Shell mobile bar never overlaps) */}
+      {standaloneMode && typeof document !== 'undefined' && createPortal(
+        <nav className="studio-mobile-nav" aria-label="Music mobile navigation">
+          {(
+            [
+              ['home', '⌂', 'Home'],
+              ['focus', '⊞', 'Library'],
+              ['liked', '♥', 'Liked'],
+              ['offline', '↓', 'Offline'],
+              ['discover', '✦', 'Discover'],
+            ] as const
+          ).map(([id, icon, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`studio-mobile-nav-btn${section === id ? ' is-active' : ''}`}
+              aria-current={section === id ? 'page' : undefined}
+              onClick={() => onSelectSection(id)}
+            >
+              <span aria-hidden="true">{icon}</span>
+              <small>{label}</small>
+            </button>
+          ))}
+        </nav>,
+        document.body,
+      )}
     </div>
   );
 }

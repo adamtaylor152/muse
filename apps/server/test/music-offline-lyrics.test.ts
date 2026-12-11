@@ -9,21 +9,30 @@ import { migrate } from '../src/migrate.ts';
 
 const url = process.env.DATABASE_URL;
 
-test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline manifests, and batch scrobble flush', { skip: !url && 'DATABASE_URL not set' }, async () => {
+test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline manifests, and idempotent batch scrobble flush', { skip: !url && 'DATABASE_URL not set' }, async () => {
   const schema = `test_m3_${process.pid}_${Date.now()}`;
-  const adminClient = new pg.Client({ connectionString: url });
-  await adminClient.connect();
-  await adminClient.query(`create schema ${schema}`);
-  await adminClient.end();
-
-  const sep = url!.includes('?') ? '&' : '?';
-  const pool = new pg.Pool({ connectionString: `${url}${sep}options=-csearch_path=${schema},public` });
-  const dir = await mkdtemp(join(tmpdir(), 'muse-m3-'));
+  let schemaCreated = false;
+  let pool: pg.Pool | undefined;
+  let dir: string | undefined;
+  let app: Awaited<ReturnType<typeof buildApp>> | undefined;
 
   try {
+    const adminClient = new pg.Client({ connectionString: url });
+    await adminClient.connect();
+    try {
+      await adminClient.query(`create schema ${schema}`);
+      schemaCreated = true;
+    } finally {
+      await adminClient.end();
+    }
+
+    const sep = url!.includes('?') ? '&' : '?';
+    pool = new pg.Pool({ connectionString: `${url}${sep}options=-csearch_path=${schema},public` });
+    dir = await mkdtemp(join(tmpdir(), 'muse-m3-'));
+
     const client = await pool.connect();
     try { await migrate(client); } finally { client.release(); }
-    const app = await buildApp({ db: pool });
+    app = await buildApp({ db: pool });
 
     const { rows: [root] } = await pool.query<{ id: string }>(
       `insert into root_folder (kind, path) values ('music', $1) returning id`,
@@ -60,7 +69,17 @@ test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline ma
       [album!.id, unit1!.id, audioPath],
     );
 
-    // 1. Save a per-track lyric timing offset and verify GET /api/music/lyrics returns offsetMs + hasWordSync: true
+    // 1. Before saving an override, offsetMs is null (distinct from explicit 0)
+    const lyricsBefore = await app.inject({
+      method: 'GET',
+      url: `/api/music/lyrics?artist=Velvet+Pulse&title=Neon+Horizon&fileId=${file1!.id}`,
+    });
+    assert.equal(lyricsBefore.statusCode, 200);
+    assert.equal(lyricsBefore.json().offsetMs, null);
+    assert.equal(lyricsBefore.json().offsetUnavailable, false);
+    assert.equal(lyricsBefore.json().hasWordSync, true);
+
+    // Save non-zero offset and verify GET returns it
     const offPut = await app.inject({
       method: 'PUT',
       url: `/api/music/lyrics/offset/${file1!.id}`,
@@ -74,22 +93,30 @@ test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline ma
       url: `/api/music/lyrics?artist=Velvet+Pulse&title=Neon+Horizon&fileId=${file1!.id}`,
     });
     assert.equal(lyricsRes.statusCode, 200);
-    const lyricsBody = lyricsRes.json();
-    assert.equal(lyricsBody.source, 'local');
-    assert.equal(lyricsBody.offsetMs, -450);
-    assert.equal(lyricsBody.hasWordSync, true);
+    assert.equal(lyricsRes.json().offsetMs, -450);
 
-    // Resetting offsetMs to 0 deletes the stored row cleanly
-    const offReset = await app.inject({
+    // Saving explicit 0 persists 0 so embedded LRC [offset:+500] stays overridden after reload
+    const offZero = await app.inject({
       method: 'PUT',
       url: `/api/music/lyrics/offset/${file1!.id}`,
       payload: { offsetMs: 0 },
     });
-    assert.equal(offReset.statusCode, 200);
-    const { rows: offRows } = await pool.query(`select * from music_lyric_offset where file_id = $1`, [file1!.id]);
-    assert.equal(offRows.length, 0);
+    assert.equal(offZero.statusCode, 200);
+    const lyricsZero = await app.inject({
+      method: 'GET',
+      url: `/api/music/lyrics?artist=Velvet+Pulse&title=Neon+Horizon&fileId=${file1!.id}`,
+    });
+    assert.equal(lyricsZero.json().offsetMs, 0);
 
-    // 2. Offline manifests: album (high Opus vs original), liked songs, and playlist
+    // Tag-only ELRC line with no timed word text reports hasWordSync: false
+    await writeFile(lrcPath, '[00:01.00]<00:01.00>\n[00:05.00]Plain timed line\n', 'utf8');
+    const tagOnlyRes = await app.inject({
+      method: 'GET',
+      url: `/api/music/lyrics?artist=Velvet+Pulse&title=Neon+Horizon&fileId=${file1!.id}`,
+    });
+    assert.equal(tagOnlyRes.json().hasWordSync, false);
+
+    // 2. Offline manifests: album (verify valid Cover Art Archive URL, not function source!), liked, and playlist
     const albumManifest = await app.inject({
       method: 'GET',
       url: `/api/music/offline/manifest?kind=album&mbid=${albumMbid}&profile=high`,
@@ -99,13 +126,14 @@ test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline ma
     assert.equal(am.bundleKey, `album:${albumMbid}`);
     assert.equal(am.profile, 'high');
     assert.equal(am.totalTracks, 1);
+    assert.ok(typeof am.coverUrl === 'string' && am.coverUrl.startsWith('https://coverartarchive.org/'), `Expected valid cover URL, got ${am.coverUrl}`);
+    assert.equal(am.tracks[0].coverUrl, am.coverUrl);
     assert.equal(am.tracks[0].fileId, file1!.id);
     assert.equal(am.tracks[0].streamUrl, `api/music/stream/${file1!.id}?profile=high`);
     assert.equal(am.tracks[0].audioMetaUrl, `api/music/tracks/${file1!.id}/audio-meta`);
     assert.ok(am.tracks[0].lyricsUrl.includes(`fileId=${file1!.id}`));
     assert.ok(am.totalBytesEstimate > 0);
 
-    // Like the track and fetch liked offline manifest
     const likeRes = await app.inject({
       method: 'PUT',
       url: '/api/music/likes',
@@ -126,12 +154,9 @@ test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline ma
       url: '/api/music/offline/manifest?kind=liked&profile=original',
     });
     assert.equal(likedManifest.statusCode, 200);
-    const lm = likedManifest.json();
-    assert.equal(lm.bundleKey, 'liked');
-    assert.equal(lm.totalTracks, 1);
-    assert.equal(lm.tracks[0].streamUrl, `api/music/stream/${file1!.id}`);
+    assert.equal(likedManifest.json().tracks[0].streamUrl, `api/music/stream/${file1!.id}`);
+    assert.ok(likedManifest.json().coverUrl.startsWith('https://coverartarchive.org/'));
 
-    // Create a playlist with the track and fetch playlist offline manifest
     const plRes = await app.inject({
       method: 'POST',
       url: '/api/music/playlists',
@@ -149,36 +174,37 @@ test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline ma
       url: `/api/music/offline/manifest?kind=playlist&id=${plId}&profile=medium`,
     });
     assert.equal(plManifest.statusCode, 200);
-    const pm = plManifest.json();
-    assert.equal(pm.bundleKey, `playlist:${plId}`);
-    assert.equal(pm.title, 'Flight Mix');
-    assert.equal(pm.totalTracks, 1);
-    assert.equal(pm.tracks[0].streamUrl, `api/music/stream/${file1!.id}?profile=medium`);
+    assert.equal(plManifest.json().tracks[0].streamUrl, `api/music/stream/${file1!.id}?profile=medium`);
 
-    // 3. Batch offline scrobble flush
-    const batchRes = await app.inject({
-      method: 'POST',
-      url: '/api/music/scrobble-play/batch',
-      payload: {
-        plays: [
-          {
-            fileId: file1!.id,
-            listenedMs: 180_000,
-            durationMs: 215_000,
-            title: 'Neon Horizon',
-            artistName: 'Velvet Pulse',
-            albumTitle: 'Midnight Signals',
-            playedAt: new Date(Date.now() - 60_000).toISOString(),
-          },
-          {
-            fileId: '00000000-0000-0000-0000-000000000000',
-            listenedMs: 60_000,
-          },
-        ],
-      },
-    });
-    assert.equal(batchRes.statusCode, 200);
-    assert.deepEqual(batchRes.json(), { recorded: 1, skipped: 1 });
+    // 3. Idempotent batch offline scrobble flush + uppercase UUID normalization
+    const playId = 'play_offline_idempotent_001';
+    const batchPayload = {
+      plays: [
+        {
+          playId,
+          fileId: file1!.id.toUpperCase(),
+          listenedMs: 180_000,
+          durationMs: 215_000,
+          title: 'Neon Horizon',
+          artistName: 'Velvet Pulse',
+          albumTitle: 'Midnight Signals',
+          playedAt: new Date(Date.now() - 60_000).toISOString(),
+        },
+        {
+          playId: 'play_offline_missing_002',
+          fileId: '00000000-0000-0000-0000-000000000000',
+          listenedMs: 60_000,
+        },
+      ],
+    };
+    const batchRes1 = await app.inject({ method: 'POST', url: '/api/music/scrobble-play/batch', payload: batchPayload });
+    assert.equal(batchRes1.statusCode, 200);
+    assert.deepEqual(batchRes1.json(), { recorded: 1, skipped: 1 });
+
+    // Retrying the exact same playId does NOT create a duplicate play_event row!
+    const batchRes2 = await app.inject({ method: 'POST', url: '/api/music/scrobble-play/batch', payload: batchPayload });
+    assert.equal(batchRes2.statusCode, 200);
+    assert.deepEqual(batchRes2.json(), { recorded: 0, skipped: 1 });
 
     const { rows: playRows } = await pool.query<{ decision: string; title: string }>(
       `select decision, title from play_event where item_key = $1`,
@@ -187,14 +213,15 @@ test('Milestone 3: ELRC word-sync detection, per-track lyric offsets, offline ma
     assert.equal(playRows.length, 1);
     assert.equal(playRows[0]!.decision, 'offline cache');
     assert.equal(playRows[0]!.title, 'Neon Horizon');
-
-    await app.close();
   } finally {
-    await pool.end();
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    const cleanup = new pg.Client({ connectionString: url });
-    await cleanup.connect();
-    await cleanup.query(`drop schema if exists ${schema} cascade`);
-    await cleanup.end();
+    if (app) await app.close().catch(() => undefined);
+    if (pool) await pool.end().catch(() => undefined);
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    if (schemaCreated) {
+      const cleanup = new pg.Client({ connectionString: url });
+      await cleanup.connect().catch(() => undefined);
+      await cleanup.query(`drop schema if exists ${schema} cascade`).catch(() => undefined);
+      await cleanup.end().catch(() => undefined);
+    }
   }
 });

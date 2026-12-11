@@ -3680,7 +3680,8 @@ span.row-poster { display: block; }
 
 /* ---------- Muse Music Studio (Spotify-style 3-Column Workspace + Standalone PWA Mode + Full-Screen Stage) ---------- */
 :root[data-music-standalone='1'] .nav,
-:root[data-music-standalone='1'] .footer {
+:root[data-music-standalone='1'] .footer,
+:root[data-music-standalone='1'] .mobile-bar {
   display: none;
 }
 
@@ -4386,6 +4387,14 @@ span.row-poster { display: block; }
 }
 
 /* ---------- Milestone 3: Word-by-Word ELRC Lyrics, Timing Offset, Offline Downloads & Mobile Touch Sheet ---------- */
+.karaoke-line.has-words {
+  display: block;
+}
+.karaoke-words {
+  display: inline;
+  white-space: normal;
+  word-break: break-word;
+}
 .karaoke-word {
   display: inline;
   opacity: 0.52;
@@ -4584,7 +4593,7 @@ span.row-poster { display: block; }
 
 @media (max-width: 768px) {
   .preview-dock {
-    bottom: calc(58px + env(safe-area-inset-bottom));
+    bottom: calc(var(--mobile-bar-h, 64px) + 8px + env(safe-area-inset-bottom));
     left: 8px;
     right: 8px;
     padding: 0;
@@ -4657,7 +4666,8 @@ span.row-poster { display: block; }
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 65;
+    z-index: 55;
+    min-height: var(--mobile-bar-h, 64px);
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     padding: 6px 4px max(6px, env(safe-area-inset-bottom));

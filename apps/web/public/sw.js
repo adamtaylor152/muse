@@ -1,8 +1,9 @@
-// MUSE service worker: push notifications + offline PWA audio/lyrics/waveform/artwork caching with HTTP 206 Range support.
+// MUSE service worker: push notifications + app shell offline relaunch + offline PWA audio/lyrics/waveform/artwork caching with HTTP 206 Range support.
+const SHELL_CACHE = 'muse-app-shell-v1';
 const MUSIC_META_CACHE = 'muse-music-meta-v2';
 const ART_CACHE = 'muse-art-v1';
 const OFFLINE_AUDIO_CACHE = 'muse-offline-audio-v1';
-const KEEP_CACHES = new Set([MUSIC_META_CACHE, ART_CACHE, OFFLINE_AUDIO_CACHE]);
+const KEEP_CACHES = new Set([SHELL_CACHE, MUSIC_META_CACHE, ART_CACHE, OFFLINE_AUDIO_CACHE]);
 
 const MUSIC_META_PATTERNS = [
   /\/api\/music\/playlists/,
@@ -17,6 +18,9 @@ const MUSIC_META_PATTERNS = [
   /\/api\/music\/likes/,
   /\/api\/music\/studio\/home/,
 ];
+
+const AUDIO_META_PATH_RE = /\/api\/music\/tracks\/[^/]+\/audio-meta$/;
+const SHELL_STATIC_RE = /\/(manifest\.webmanifest|music\.webmanifest|icon\.svg|logo\.svg)$/;
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -64,11 +68,63 @@ async function buildRangeResponse(cached, rangeHeader) {
   return new Response(slice, { status: 206, statusText: 'Partial Content', headers });
 }
 
+function safeCachePut(cacheName, key, response) {
+  try {
+    const clone = response.clone();
+    void caches.open(cacheName).then((c) => c.put(key, clone)).catch(() => undefined);
+  } catch { /* ignore clone/cache errors so live responses never fail */ }
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+
+  // App shell navigation: network-first online (always latest build), cached shell fallback offline.
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req).then((res) => {
+        if (res.ok && res.status === 200) {
+          safeCachePut(SHELL_CACHE, self.registration.scope, res);
+          safeCachePut(SHELL_CACHE, req, res);
+        }
+        return res;
+      }).catch(async () => {
+        const shellCache = await caches.open(SHELL_CACHE);
+        const hit = (await shellCache.match(req)) || (await shellCache.match(self.registration.scope));
+        return hit || Response.error();
+      }),
+    );
+    return;
+  }
+
+  // Immutable hashed Vite build assets (/assets/*): cache-first into SHELL_CACHE for offline relaunch.
+  if (/\/assets\//.test(url.pathname)) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then((cache) =>
+        cache.match(req).then((hit) => {
+          if (hit) return hit;
+          return fetch(req).then((res) => {
+            if (res.ok && res.status === 200) safeCachePut(SHELL_CACHE, req, res);
+            return res;
+          });
+        }),
+      ),
+    );
+    return;
+  }
+
+  // Web manifests and app icons: network-first with SHELL_CACHE fallback.
+  if (SHELL_STATIC_RE.test(url.pathname)) {
+    event.respondWith(
+      fetch(req).then((res) => {
+        if (res.ok && res.status === 200) safeCachePut(SHELL_CACHE, req, res);
+        return res;
+      }).catch(() => caches.open(SHELL_CACHE).then((c) => c.match(req)).then((hit) => hit || Response.error())),
+    );
+    return;
+  }
 
   // Offline-first audio stream serving with native HTTP 206 Partial Content seeking.
   if (/\/api\/music\/stream\//.test(url.pathname)) {
@@ -85,21 +141,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first cache for music playlists/mixes/lyrics/audio-meta so offline PWA keeps full fidelity.
+  // Network-first cache for music metadata/lyrics/audio-meta: prefer freshest exact response offline before falling back to pinned snapshot.
   if (MUSIC_META_PATTERNS.some((re) => re.test(url.pathname))) {
     event.respondWith(
       fetch(req).then((res) => {
-        if (res.ok) {
-          const clone = res.clone();
-          void caches.open(MUSIC_META_CACHE).then((c) => c.put(req, clone)).catch(() => undefined);
-        }
+        if (res.ok && res.status === 200) safeCachePut(MUSIC_META_CACHE, req, res);
         return res;
       }).catch(async () => {
+        const metaCache = await caches.open(MUSIC_META_CACHE);
+        const exactMeta = await metaCache.match(req);
+        if (exactMeta) return exactMeta;
         const offCache = await caches.open(OFFLINE_AUDIO_CACHE);
-        const offHit = (await offCache.match(url.href)) || (await offCache.match(`${url.origin}${url.pathname}`));
-        if (offHit) return offHit;
-        const metaHit = (await caches.match(req)) || (await caches.match(`${url.origin}${url.pathname}`));
-        return metaHit || Response.error();
+        const exactOff = await offCache.match(url.href);
+        if (exactOff) return exactOff;
+        if (AUDIO_META_PATH_RE.test(url.pathname)) {
+          const bareUrl = `${url.origin}${url.pathname}`;
+          const bareHit = (await metaCache.match(bareUrl)) || (await offCache.match(bareUrl));
+          if (bareHit) return bareHit;
+        }
+        return Response.error();
       }),
     );
     return;
@@ -112,7 +172,7 @@ self.addEventListener('fetch', (event) => {
         cache.match(req).then((hit) => {
           if (hit) return hit;
           return fetch(req).then((res) => {
-            if (res.ok) void cache.put(req, res.clone()).catch(() => undefined);
+            if (res.ok && res.status === 200) safeCachePut(ART_CACHE, req, res);
             return res;
           });
         }),

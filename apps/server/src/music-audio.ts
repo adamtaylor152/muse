@@ -760,19 +760,15 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
     );
     if (!fRow) return reply.code(404).send({ error: 'Audio file not found in library' });
     const offsetMs = Math.max(-15_000, Math.min(15_000, Math.round(req.body.offsetMs)));
-    if (offsetMs === 0) {
-      await db.query(`delete from music_lyric_offset where file_id = $1`, [fRow.id]);
-    } else {
-      await db.query(
-        `insert into music_lyric_offset (file_id, offset_ms, updated_by, updated_at)
-         values ($1, $2, $3, now())
-         on conflict (file_id) do update set
-           offset_ms = excluded.offset_ms,
-           updated_by = excluded.updated_by,
-           updated_at = now()`,
-        [fRow.id, offsetMs, req.user?.id ?? 'local'],
-      );
-    }
+    await db.query(
+      `insert into music_lyric_offset (file_id, offset_ms, updated_by, updated_at)
+       values ($1, $2, $3, now())
+       on conflict (file_id) do update set
+         offset_ms = excluded.offset_ms,
+         updated_by = excluded.updated_by,
+         updated_at = now()`,
+      [fRow.id, offsetMs, req.user?.id ?? 'local'],
+    );
     return { fileId: fRow.id, offsetMs };
   });
 
@@ -813,6 +809,9 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       duration_ms: number | null;
     };
 
+    const resolveCover = (storedCover: string | null, albumMbid: string | null) =>
+      storedCover || (albumMbid ? COVER(albumMbid) : null);
+
     const buildTrack = (r: RawOfflineRow) => {
       const mi = (r.facts?.mediaInfo as Record<string, unknown> | undefined) ?? {};
       const audioFormat = (typeof mi.musicFormat === 'string' && mi.musicFormat) || extname(r.path).replace(/^\./, '').toLowerCase() || null;
@@ -843,7 +842,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
         title: r.title,
         artist: r.artist_name,
         album: r.album_title,
-        coverUrl: r.cover_url,
+        coverUrl: resolveCover(r.cover_url, r.album_mbid),
         durationMs: r.duration_ms,
         audioFormat,
         bitDepth,
@@ -872,9 +871,9 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
                 coalesce(ml.title, u.title, w.title) as title,
                 coalesce(ml.artist_name, w.metadata->>'artistName', 'Unknown Artist') as artist_name,
                 coalesce(ml.album_title, case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end) as album_title,
-                coalesce(ml.cover_url, nullif(w.metadata->>'poster_path', ''), case when e.value is not null then $2 || '/' || e.value || '/front-250' end) as cover_url,
+                coalesce(ml.cover_url, nullif(w.metadata->>'poster_path', '')) as cover_url,
                 ml.mbid,
-                coalesce(ml.album_mbid, e.value) as album_mbid,
+                coalesce(ml.album_mbid, e.value, nullif(w.metadata->>'albumMbid', '')) as album_mbid,
                 coalesce(ml.duration_ms, (u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as duration_ms
            from music_like ml
            join file f on f.id = ml.file_id
@@ -888,10 +887,10 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
             and ${streamable}
           order by ml.created_at desc
           limit 250`,
-        [ownerKey, COVER],
+        [ownerKey],
       );
       rows = q.rows;
-      coverUrl = rows[0]?.cover_url ?? null;
+      coverUrl = rows[0] ? resolveCover(rows[0].cover_url, rows[0].album_mbid) : null;
     } else if (req.query.kind === 'playlist') {
       if (!req.query.id) return reply.code(400).send({ error: 'id is required for playlist offline manifest' });
       const { rows: [pl] } = await db.query<{ id: string; title: string; owner_id: string | null; is_shared: boolean; owner_name: string | null }>(
@@ -916,9 +915,9 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
                 coalesce(t.title, u.title, w.title) as title,
                 coalesce(t.artist_name, w.metadata->>'artistName', 'Unknown Artist') as artist_name,
                 coalesce(t.album_title, case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end) as album_title,
-                coalesce(t.cover_url, nullif(w.metadata->>'poster_path', ''), case when e.value is not null then $2 || '/' || e.value || '/front-250' end) as cover_url,
+                coalesce(t.cover_url, nullif(w.metadata->>'poster_path', '')) as cover_url,
                 t.mbid,
-                coalesce(t.album_mbid, e.value) as album_mbid,
+                coalesce(t.album_mbid, e.value, nullif(w.metadata->>'albumMbid', '')) as album_mbid,
                 coalesce(t.duration_ms, (u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as duration_ms
            from music_playlist_track t
            join file f on f.id = t.file_id
@@ -930,42 +929,42 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
           where t.playlist_id = $1 and t.file_id is not null
             and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
             and ${streamable}
-          order by t.position asc
+          order by t.position asc, t.added_at asc, t.id asc
           limit 250`,
-        [pl.id, COVER],
+        [pl.id],
       );
       rows = q.rows;
-      coverUrl = rows[0]?.cover_url ?? null;
+      coverUrl = rows[0] ? resolveCover(rows[0].cover_url, rows[0].album_mbid) : null;
     } else {
       if (!req.query.id && !req.query.mbid) return reply.code(400).send({ error: 'id or mbid is required for album offline manifest' });
       const { rows: [album] } = req.query.id
         ? await db.query<{ id: string; title: string; artist_name: string | null; cover_url: string | null; mbid: string | null }>(
             `select w.id, w.title, w.metadata->>'artistName' as artist_name,
-                    coalesce(nullif(w.metadata->>'poster_path', ''), case when e.value is not null then $2 || '/' || e.value || '/front-250' end) as cover_url,
+                    nullif(w.metadata->>'poster_path', '') as cover_url,
                     e.value as mbid
                from work w
                left join lateral (
                  select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
                ) e on true
               where w.id = $1 and w.kind = 'album' and w.added_at is not null and w.status = 'active'`,
-            [req.query.id, COVER],
+            [req.query.id],
           )
         : await db.query<{ id: string; title: string; artist_name: string | null; cover_url: string | null; mbid: string | null }>(
             `select w.id, w.title, w.metadata->>'artistName' as artist_name,
-                    coalesce(nullif(w.metadata->>'poster_path', ''), $2 || '/' || e.value || '/front-250') as cover_url,
+                    nullif(w.metadata->>'poster_path', '') as cover_url,
                     e.value as mbid
                from external_id e
                join work w on w.id = e.work_id
               where e.provider = 'musicbrainz' and e.namespace = 'release_group' and lower(e.value) = lower($1)
                 and w.kind = 'album' and w.added_at is not null and w.status = 'active'
               limit 1`,
-            [req.query.mbid!, COVER],
+            [req.query.mbid!],
           );
       if (!album) return reply.code(404).send({ error: 'Album not found in library' });
       bundleKey = `album:${album.mbid ?? album.id}`;
       title = album.title;
       subtitle = album.artist_name ?? 'Album';
-      coverUrl = album.cover_url;
+      coverUrl = resolveCover(album.cover_url, album.mbid);
       const q = await db.query<RawOfflineRow>(
         `select f.id as file_id, f.work_id, f.path, f.size, f.facts,
                 coalesce(u.title, regexp_replace(regexp_replace(f.path, '^.*/', ''), '\\.[^.]+$', '')) as title,
@@ -984,7 +983,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
             coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 9999) asc,
             f.path asc
           limit 250`,
-        [album.id, album.cover_url, album.mbid],
+        [album.id, coverUrl, album.mbid],
       );
       rows = q.rows;
     }
@@ -1004,10 +1003,11 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
     };
   });
 
-  /** Batch scrobble endpoint for flushing offline PWA play queues once back online. */
+  /** Batch scrobble endpoint for flushing offline PWA play queues once back online (idempotent via playId). */
   app.post<{
     Body: {
       plays: Array<{
+        playId?: string;
         fileId: string;
         listenedMs: number;
         durationMs?: number | null;
@@ -1033,6 +1033,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
               required: ['fileId', 'listenedMs'],
               additionalProperties: false,
               properties: {
+                playId: { type: 'string', minLength: 8, maxLength: 80, pattern: '^[a-zA-Z0-9_-]+$' },
                 fileId: { type: 'string', format: 'uuid' },
                 listenedMs: { type: 'integer', minimum: 5000, maximum: 86_400_000 },
                 durationMs: { type: ['integer', 'null'], minimum: 0, maximum: 86_400_000 },
@@ -1050,10 +1051,10 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
     const account = req.user ? `muse:${req.user.id}` : 'muse:local';
     const accountName = req.user?.username ?? 'Muse Player';
     const now = Date.now();
-    const minTs = now - 30 * 86_400_000;
+    const minTs = Date.UTC(2000, 0, 1);
     const maxTs = now + 5 * 60_000;
 
-    const fileIds = [...new Set(req.body.plays.map((p) => p.fileId))];
+    const normalizedIds = [...new Set(req.body.plays.map((p) => p.fileId.toLowerCase()))];
     const { rows: fileRows } = await db.query<{
       file_id: string;
       work_id: string;
@@ -1073,22 +1074,28 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
          join work w on w.id = f.work_id
          left join unit u on u.id = f.unit_ids[1]
         where f.id = any($1::uuid[]) and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
-      [fileIds],
+      [normalizedIds],
     );
-    const byFile = new Map(fileRows.map((r) => [r.file_id, r]));
+    const byFile = new Map(fileRows.map((r) => [r.file_id.toLowerCase(), r]));
 
     let recorded = 0;
     let skipped = 0;
+    let matchedAny = false;
+    let fallbackOffset = 0;
     for (const p of req.body.plays) {
-      const row = byFile.get(p.fileId);
+      const row = byFile.get(p.fileId.toLowerCase());
       if (!row) { skipped += 1; continue; }
+      matchedAny = true;
       const title = p.title?.trim() || row.unit_title || row.work_title;
       const artistName = p.artistName?.trim() || row.artist_name || 'Unknown Artist';
       const albumTitle = p.albumTitle?.trim() || (row.work_kind === 'album' ? row.work_title : row.album_title) || null;
       const durationMs = p.durationMs ?? row.length_ms ?? p.listenedMs;
       const parsedAt = p.playedAt ? Date.parse(p.playedAt) : NaN;
-      const atDate = Number.isFinite(parsedAt) && parsedAt >= minTs && parsedAt <= maxTs ? new Date(parsedAt) : new Date(now);
-      await db.query(
+      const atDate = Number.isFinite(parsedAt) && parsedAt >= minTs && parsedAt <= maxTs
+        ? new Date(parsedAt)
+        : new Date(now - (fallbackOffset++) * 1000);
+      const session = p.playId ? `muse:play:${p.playId}` : `muse:offline:${randomUUID()}`;
+      const ins = await db.query(
         `insert into play_event (
            server_id, session, item_key, account, account_name, media_type,
            title, show_title, album_title, work_id, unit_id,
@@ -1097,21 +1104,22 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
            null, $1, $2, $3, $4, 'track',
            $5, $6, $7, $8, $9,
            'stopped', $10, $11, $12, 'offline cache', $13::jsonb, 'muse_player', $14
-         )`,
+         )
+         on conflict (account, session) where source = 'muse_player' do nothing`,
         [
-          `muse:offline:${randomUUID()}`, `file:${row.file_id}`, account, accountName,
+          session, `file:${row.file_id}`, account, accountName,
           title, artistName, albumTitle, row.work_id, row.unit_id,
           p.listenedMs, durationMs, p.listenedMs,
           JSON.stringify({ title: 'Muse Offline PWA', product: 'MUSE' }),
           atDate.toISOString(),
         ],
       );
-      recorded += 1;
+      if ((ins.rowCount ?? 0) > 0) recorded += 1;
     }
 
-    if (recorded > 0) {
+    if (matchedAny) {
       await refreshPlays(db);
-      if (req.user) {
+      if (recorded > 0 && req.user) {
         const lbCfg = await getSetting<{ scrobble?: boolean }>(db, `listenbrainz:${req.user.id}`).catch(() => null);
         if (lbCfg?.scrobble) {
           await enqueue(db, 'listenbrainz-scrobble', {}, { dedupeKey: 'listenbrainz-scrobble', runAfter: new Date(Date.now() + 5_000) }).catch(() => undefined);

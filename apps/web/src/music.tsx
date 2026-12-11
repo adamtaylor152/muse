@@ -1823,13 +1823,15 @@ export function MusicAlbumPage() {
                 <button className="pill pill-white pill-lg" onClick={() => void playMusicQueue(albumPlayQueue, 0)}>
                   <Icon.play /> Play album
                 </button>
-                <OfflinePinButton
-                  kind="album"
-                  id={lib?.workId}
-                  mbid={data.mbid}
-                  bundleKey={`album:${data.mbid}`}
-                  size="lg"
-                />
+                {lib?.workId && (
+                  <OfflinePinButton
+                    kind="album"
+                    id={lib.workId}
+                    mbid={data.mbid}
+                    bundleKey={`album:${data.mbid}`}
+                    size="lg"
+                  />
+                )}
               </>
             )}
             {lib?.play.map((l) => (

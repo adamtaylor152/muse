@@ -1308,17 +1308,23 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       },
     },
   }, async (req) => {
-    let offsetMs = 0;
+    const ELRC_WORD_RE = /<\d{1,3}:\d{2}(?:\.\d{1,3})?>[^\r\n<]*\S/;
+    let offsetMs: number | null = null;
+    let offsetUnavailable = false;
     if (req.query.fileId) {
-      const { rows: [offRow] } = await db.query<{ offset_ms: number }>(
-        `select offset_ms from music_lyric_offset where file_id = $1`,
-        [req.query.fileId],
-      ).catch(() => ({ rows: [] }));
-      if (offRow && Number.isFinite(offRow.offset_ms)) offsetMs = offRow.offset_ms;
+      try {
+        const { rows: [offRow] } = await db.query<{ offset_ms: number }>(
+          `select offset_ms from music_lyric_offset where file_id = $1`,
+          [req.query.fileId],
+        );
+        if (offRow && Number.isFinite(offRow.offset_ms)) offsetMs = offRow.offset_ms;
+      } catch {
+        offsetUnavailable = true;
+      }
       const local = await readLocalLrcForFile(db, req.query.fileId);
       if (local) {
-        const hasWordSync = Boolean(local.syncedLyrics && /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/.test(local.syncedLyrics));
-        return { ...local, offsetMs, hasWordSync };
+        const hasWordSync = Boolean(local.syncedLyrics && ELRC_WORD_RE.test(local.syncedLyrics));
+        return { ...local, offsetMs, offsetUnavailable, hasWordSync };
       }
     }
     const rawDuration = req.query.duration;
@@ -1350,10 +1356,10 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       },
       'lrclib',
     );
-    if ('found' in data && data.found === false) return { found: false, plainLyrics: null, syncedLyrics: null, instrumental: false, offsetMs, hasWordSync: false };
+    if ('found' in data && data.found === false) return { found: false, plainLyrics: null, syncedLyrics: null, instrumental: false, offsetMs, offsetUnavailable, hasWordSync: false };
     const synced = 'syncedLyrics' in data && typeof data.syncedLyrics === 'string' ? data.syncedLyrics : null;
-    const hasWordSync = Boolean(synced && /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/.test(synced));
-    return { found: true, ...data, offsetMs, hasWordSync };
+    const hasWordSync = Boolean(synced && ELRC_WORD_RE.test(synced));
+    return { found: true, ...data, offsetMs, offsetUnavailable, hasWordSync };
   });
 
   /** Keyless 30-second audio preview URL for any track via iTunes Search API, cached in api_cache. */
