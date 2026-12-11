@@ -743,12 +743,12 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
 
   // ---------- 4. OpenSubsonic Compatibility API (/rest/:op and /rest/:op.view) ----------
   const authenticateSubsonic = async (params: Record<string, string | undefined>, req: FastifyRequest): Promise<{ id: string; username: string } | null> => {
-    // Allow X-Api-Key header or apiKey param
+    // Allow X-Api-Key header or apiKey param (matches app_user.api_key SHA-256 hash in auth.ts)
     const apiKey = String(params.apiKey ?? req.headers['x-api-key'] ?? '').trim();
     if (apiKey) {
       const hash = createHash('sha256').update(apiKey).digest('hex');
       const { rows: [u] } = await db.query<{ id: string; username: string }>(
-        `select u.id, u.username from api_key k join app_user u on u.id = k.user_id where k.token_hash = $1`,
+        `select id, username from app_user where api_key = $1`,
         [hash],
       ).catch(() => ({ rows: [] as { id: string; username: string }[] }));
       if (u) return u;
