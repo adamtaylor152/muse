@@ -36,8 +36,23 @@ const ACTIVITY = [
   { path: '/import-files', label: 'Import files' },
   { path: '/activity', label: 'Log' },
 ];
-/** A phone's bottom bar fits this many tabs; the rest join the More menu there. */
-const PHONE_TABS = 3;
+/** Primary tabs in the mobile app-style bottom bar. */
+const MOBILE_TABS = [
+  { path: '/', label: 'Home', accent: 'home', icon: Icon.home },
+  { path: '/movies', label: 'Movies', accent: 'movie', icon: Icon.film },
+  { path: '/tv', label: 'TV', accent: 'tv', icon: Icon.tv },
+  { path: '/music', label: 'Music', accent: 'music', icon: Icon.music },
+] as const;
+/** Secondary destinations in the mobile "More" sheet (balanced 3×3 grid with Activity/Downloads + Settings). */
+const MOBILE_MORE_ITEMS = [
+  { path: '/watchlist', label: 'Watchlist', icon: Icon.bookmark },
+  { path: '/movie-night', label: 'Movie Night', icon: Icon.sparkles },
+  { path: '/lists', label: 'Lists', icon: Icon.list },
+  { path: '/requests', label: 'Requests', icon: Icon.inbox },
+  { path: '/calendar', label: 'Calendar', icon: Icon.calendar },
+  { path: '/stats', label: 'Stats', icon: Icon.chart },
+  { path: '/history', label: 'History', icon: Icon.clock },
+] as const;
 
 /** Wraps the Activity pages: admins get tabs between them. */
 export function ActivityHub() {
@@ -95,6 +110,7 @@ export function Shell() {
   const { data: attention } = useApi<unknown[]>(admin ? '/attention' : null, ['attention']);
   const problems = attention?.length ?? 0;
   const [open, setOpen] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const more = useRef<HTMLDetailsElement>(null);
   const path = useLocation({ select: (l) => l.pathname });
@@ -109,6 +125,7 @@ export function Shell() {
   const isSetup = path === '/setup';
   useEffect(() => {
     closeMore();
+    setSheetOpen(false);
     if (isSetup) setOpen(false);
   }, [path, isSetup]);
 
@@ -117,9 +134,13 @@ export function Shell() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         if (isSetup) return;
         e.preventDefault();
+        setSheetOpen(false);
         setOpen(true);
       }
-      if (e.key === 'Escape') closeMore();
+      if (e.key === 'Escape') {
+        closeMore();
+        setSheetOpen(false);
+      }
     };
     const onClick = (e: MouseEvent) => { if (!more.current?.contains(e.target as Node)) closeMore(); };
     const onScroll = () => setScrolled(window.scrollY > 24);
@@ -144,6 +165,14 @@ export function Shell() {
     );
   }
 
+  const isPrimaryMobile = (tabPath: string) =>
+    tabPath === '/' ? path === '/'
+      : tabPath === '/movies' ? path.startsWith('/movies') || path.startsWith('/title/movie-')
+        : tabPath === '/tv' ? path.startsWith('/tv') || path.startsWith('/title/tv-')
+          : path.startsWith(tabPath);
+  const inActivity = ACTIVITY.some((a) => path.startsWith(a.path));
+  const mobileMoreActive = sheetOpen || !MOBILE_TABS.some((t) => isPrimaryMobile(t.path));
+
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
@@ -155,11 +184,9 @@ export function Shell() {
               {t.label}
             </Link>
           ))}
-          <button className="tab-search" onClick={() => setOpen(true)}>Search</button>
           <details className="more" ref={more}>
             <summary className={MORE.some((m) => path.startsWith(m.path)) ? 'on' : undefined}>More</summary>
             <div className="more-menu" onClick={closeMore}>
-              {TABS.slice(PHONE_TABS).map((t) => <Link key={t.path} to={t.path} className="phone-only" activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
               {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
               {!admin && <Link to="/downloads" activeProps={{ 'aria-current': 'page' }}>Downloads</Link>}
             </div>
@@ -192,6 +219,81 @@ export function Shell() {
           <a href="https://musicbrainz.org" target="_blank" rel="noreferrer">MusicBrainz</a> and <Link to="/credits">others</Link>. This product uses the TMDB API but is not endorsed or certified by TMDB.
         </p>
       </footer>
+      {sheetOpen && (
+        <>
+          <div className="mobile-sheet-backdrop" onClick={() => setSheetOpen(false)} aria-hidden="true" />
+          <div id="mobile-more-sheet" className="mobile-sheet" role="dialog" aria-label="More navigation">
+            <div className="mobile-sheet-handle" aria-hidden="true" />
+            <button
+              type="button"
+              className="mobile-sheet-search"
+              onClick={() => { setSheetOpen(false); setOpen(true); }}
+            >
+              <Icon.search />
+              <span>Search titles, #tags, settings…</span>
+            </button>
+            <div className="mobile-sheet-grid" onClick={() => setSheetOpen(false)}>
+              {MOBILE_MORE_ITEMS.map((item) => {
+                const Glyph = item.icon;
+                return (
+                  <Link key={item.path} to={item.path} className="mobile-sheet-item" activeProps={{ 'aria-current': 'page' }}>
+                    <span className="mobile-sheet-icon"><Glyph /></span>
+                    <span>{item.label}</span>
+                  </Link>
+                );
+              })}
+              <Link
+                to={admin && problems ? '/attention' : '/downloads'}
+                className={`mobile-sheet-item${inActivity ? ' is-active' : ''}`}
+                aria-current={inActivity ? 'page' : undefined}
+              >
+                <span className="mobile-sheet-icon">
+                  <Icon.downloads />
+                  {admin && problems > 0 && <span className="mobile-badge" aria-hidden="true">{problems}</span>}
+                </span>
+                <span>{admin ? 'Activity' : 'Downloads'}</span>
+              </Link>
+              <Link to="/settings" className="mobile-sheet-item" activeProps={{ 'aria-current': 'page' }}>
+                <span className="mobile-sheet-icon"><Icon.settings /></span>
+                <span>Settings</span>
+              </Link>
+            </div>
+          </div>
+        </>
+      )}
+      <nav aria-label="Mobile navigation" className="mobile-bar">
+        {MOBILE_TABS.map((t) => {
+          const Glyph = t.icon;
+          const active = isPrimaryMobile(t.path);
+          return (
+            <Link
+              key={t.path}
+              to={t.path}
+              className={`mobile-tab${active ? ' is-active' : ''}`}
+              data-accent={t.accent}
+              aria-current={active ? 'page' : undefined}
+              onClick={() => setSheetOpen(false)}
+            >
+              <span className="mobile-tab-icon"><Glyph /></span>
+              <span className="mobile-tab-label">{t.label}</span>
+            </Link>
+          );
+        })}
+        <button
+          type="button"
+          className={`mobile-tab${mobileMoreActive ? ' is-active' : ''}`}
+          data-accent="more"
+          aria-expanded={sheetOpen}
+          aria-controls="mobile-more-sheet"
+          onClick={() => setSheetOpen((v) => !v)}
+        >
+          <span className="mobile-tab-icon">
+            <Icon.grid />
+            {admin && problems > 0 && <span className="mobile-tab-dot" aria-hidden="true" />}
+          </span>
+          <span className="mobile-tab-label">More</span>
+        </button>
+      </nav>
       <Spotlight open={open} onClose={() => setOpen(false)} />
       <AutoOnboarding />
       <MusicPreviewBar />
