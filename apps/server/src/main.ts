@@ -105,6 +105,7 @@ const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, a
   { kind: 'sync-smart-mixes', everyMs: HOUR },
   { kind: 'check-artist-concerts', everyMs: 24 * HOUR },
   { kind: 'sync-lb-playlists', everyMs: 6 * HOUR },
+  { kind: 'season-pack-upgrades', everyMs: 7 * 24 * HOUR },
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },
