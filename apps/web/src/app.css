@@ -408,9 +408,10 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
 .skeleton-line.short { width: 42%; height: 10px; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chips button {
+  display: inline-flex; align-items: center; justify-content: center;
   height: 36px; padding: 0 16px; border-radius: 999px;
   background: var(--surface-2); border: 1px solid var(--hairline); color: var(--muted);
-  font-size: 14px; font-weight: 500; transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+  font-size: 14px; font-weight: 500; line-height: 1.2; transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
 }
 .chips button:hover { background: var(--surface-3); border-color: var(--hairline-strong); color: var(--text); }
 .chips button[aria-pressed='true'] {
@@ -1512,6 +1513,7 @@ a.row-title:hover { text-decoration: underline; }
 .file-pick { position: relative; overflow: hidden; cursor: pointer; }
 .file-pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .file-pick:focus-within { outline: 3px solid #fff; outline-offset: 3px; }
+.music-library-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; min-width: 0; }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .filters-selects, .filters-meta { display: contents; }
 .filters input, .filters select {
@@ -1528,7 +1530,28 @@ a.row-title:hover { text-decoration: underline; }
 }
 .filters input:focus, .filters select:focus { outline: none; border-color: var(--brand-indigo); background-color: var(--surface-2); box-shadow: var(--focus-ring); }
 .filters input { min-width: 210px; }
-.filters .view-toggle { margin-left: auto; }
+.filters .view-toggle { margin-left: auto; flex-wrap: nowrap; flex-shrink: 0; align-items: center; }
+.filters .pill-sm {
+  height: 36px; min-height: 36px; padding: 0 14px; border-radius: 999px;
+  font-size: 14px; font-weight: 500;
+}
+.filters .pill-sm[aria-pressed='true'] {
+  background: var(--pill-active-bg); border-color: var(--pill-active-border);
+  box-shadow: var(--rim-strong); color: var(--text); font-weight: 600;
+}
+.bulk-panel { padding: 12px 16px; }
+.bulk-panel .toolbar { flex-wrap: wrap; gap: 8px; align-items: center; }
+.bulk-panel .inline-form { align-items: center; gap: 6px; }
+.bulk-panel .inline-form select,
+.bulk-panel .inline-form input:not([type='checkbox']):not([type='radio']) {
+  height: 32px; border-radius: 9px; font-size: 13px;
+}
+.bulk-panel .inline-form select {
+  padding: 0 28px 0 10px; background-position: right 9px center;
+}
+.bulk-panel .inline-form input:not([type='checkbox']):not([type='radio']) {
+  padding: 0 10px; width: 10rem; flex: 0 1 10rem; min-width: 110px;
+}
 .saved-view { display: inline-flex; align-items: center; }
 .saved-view button:first-child { border-radius: 999px 0 0 999px; padding-right: 10px; }
 .chips .saved-x { border-radius: 0 999px 999px 0; padding: 0 12px 0 6px; color: var(--muted); }
@@ -3236,10 +3259,14 @@ span.row-poster { display: block; }
     flex-wrap: nowrap; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain;
     scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 2px;
   }
-  .chips-scroll button, .chips-scroll a, .genre-row .chips a { height: 33px; padding: 0 13px; white-space: nowrap; }
+  .chips-scroll button, .chips-scroll a, .genre-row .chips a { height: 33px; min-height: 33px; padding: 0 13px; white-space: nowrap; }
   .chips-scroll > button, .chips-scroll > a, .chips-scroll > .chips { flex: 0 0 auto; }
-  .cal-head-chips { width: 100%; align-items: center; }
+  .cal-head-chips { align-items: center; }
   .cal-head-chips > .chips { flex-wrap: nowrap; }
+  .page-head > .chips-scroll {
+    width: calc(100% + var(--gutter) * 2); max-width: none;
+    margin-inline: calc(var(--gutter) * -1); padding: 1px var(--gutter) 2px;
+  }
 
   /* Home screen: crisp mobile hero + inviting horizontal shelves + swipeable genres */
   .hero { height: min(68vh, 540px); min-height: 430px; }
@@ -3273,12 +3300,15 @@ span.row-poster { display: block; }
   .genre-row .chips a { flex: 0 0 auto; }
 
   /* Library browse: compact 3-row mobile filter bar + zero-bleed poster grid */
+  .music-library-section { gap: 14px; }
   .filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: stretch; }
   .filters > input[type='search'] { width: 100%; min-width: 0; height: 40px; border-radius: 12px; font-size: 15px; }
   .filters-selects {
     display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; min-width: 0;
+    width: calc(100% + var(--gutter) * 2); max-width: none;
+    margin-inline: calc(var(--gutter) * -1); padding: 2px var(--gutter);
     overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none;
-    -webkit-overflow-scrolling: touch; padding: 1px 0 3px;
+    -webkit-overflow-scrolling: touch;
   }
   .filters-selects select {
     flex: 0 0 auto; height: 34px; padding: 0 30px 0 12px; font-size: 13px;
@@ -3288,8 +3318,17 @@ span.row-poster { display: block; }
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;
   }
   .filters-meta .view-toggle { margin-left: auto; }
-  .filters-meta .filter-count { font-size: 13px; }
-  .filters .view-toggle button { height: 30px; padding: 0 12px; font-size: 12.5px; }
+  .filters-meta .filter-count { font-size: 13px; line-height: 1; font-variant-numeric: tabular-nums; }
+  .filters-meta .link-btn { font-size: 13px; line-height: 1; }
+  .filters-meta .pill-sm {
+    height: 32px; min-height: 32px; padding: 0 13px; border-radius: 999px;
+    font-size: 13px; font-weight: 500; line-height: 1;
+  }
+  .filters .view-toggle button {
+    height: 32px; min-height: 32px; padding: 0 13px; border-radius: 999px;
+    font-size: 13px; line-height: 1; white-space: nowrap;
+  }
+  .bulk-panel { padding: 12px 14px; }
 
   /* Calendar toolbar stays horizontal wrap */
   .filters.cal-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 8px; }
@@ -3386,9 +3425,11 @@ span.row-poster { display: block; }
   .calendar { overflow-x: auto; }
 
   /* Music */
+  .add-artist { max-width: none; }
   .add-artist .toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .add-artist .chips button { height: 33px; min-height: 33px; padding: 0 13px; white-space: nowrap; }
   .add-artist .inline-form { flex-wrap: nowrap; align-items: center; width: 100%; }
-  .add-artist .inline-form input { flex: 1 1 auto; min-width: 0; height: 40px; font-size: 15px; }
+  .add-artist .inline-form input:not([type='checkbox']):not([type='radio']) { flex: 1 1 auto; min-width: 0; height: 40px; border-radius: 12px; font-size: 15px; }
   .add-artist .inline-form .pill { height: 40px; padding: 0 16px; font-size: 14px; flex: none; }
   .mix-autosync-bar { font-size: 13px; }
   .mix-card { padding: 12px; gap: 12px; }

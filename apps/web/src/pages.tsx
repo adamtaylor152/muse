@@ -454,8 +454,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         </div>
       </div>
       {selecting && admin && count > 0 && (
-        <div className="panel" style={{ marginBottom: '1rem', padding: '0.75rem 1rem' }} role="region" aria-label="Bulk actions">
-          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+        <div className="panel bulk-panel" role="region" aria-label="Bulk actions">
+          <div className="toolbar">
             <strong>{picked.size} selected</strong>
             <button className="link-btn" onClick={() => setPicked(picked.size === entries.length ? new Set() : new Set(entries.map((e) => e.id)))}>
               {picked.size === entries.length ? 'Clear all' : `Select all ${entries.length}`}
@@ -466,7 +466,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('rename')}>Rename files</button>
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('keep')}>Keep out of clean-up</button>
             {type === 'tv' && (
-              <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <span className="inline-form">
                 <select aria-label="Bulk monitoring preset" value={bulkPreset} onChange={(e) => setBulkPreset(e.target.value)}>
                   <option value="">Monitor preset…</option>
                   <option value="all">All episodes</option>
@@ -480,7 +480,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
               </span>
             )}
             {targets && targets.length > 0 && (
-              <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <span className="inline-form">
                 <select aria-label="Bulk quality target" value={bulkTarget} onChange={(e) => setBulkTarget(e.target.value)}>
                   <option value="">Quality target…</option>
                   {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
@@ -489,7 +489,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
               </span>
             )}
             {roots && roots.length > 0 && (
-              <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <span className="inline-form">
                 <select aria-label="Bulk root folder" value={bulkRoot} onChange={(e) => setBulkRoot(e.target.value)}>
                   <option value="">Root folder…</option>
                   {roots.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
@@ -506,7 +506,7 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
               </span>
             )}
             {smartCols && smartCols.length > 0 && (
-              <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <span className="inline-form">
                 <select aria-label="Bulk smart collection" value={bulkCol} onChange={(e) => setBulkCol(e.target.value)}>
                   <option value="">Smart collection…</option>
                   {smartCols.map((sc) => <option key={sc.id} value={sc.id}>{sc.name}</option>)}
@@ -514,8 +514,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
                 {bulkCol && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('add-collection', { collectionId: bulkCol })}>Add</button>}
               </span>
             )}
-            <span className="inline-form" style={{ gap: '0.35rem' }}>
-              <input aria-label="Bulk tag" placeholder="Tag (e.g. keep-forever)" value={bulkTag} onChange={(e) => setBulkTag(e.target.value)} style={{ width: '10.5rem', fontSize: '0.82rem', padding: '0.3rem 0.5rem' }} />
+            <span className="inline-form">
+              <input aria-label="Bulk tag" placeholder="Tag (e.g. keep-forever)" value={bulkTag} onChange={(e) => setBulkTag(e.target.value)} />
               {bulkTag.trim() && (
                 <>
                   <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => { const t = bulkTag.trim(); setBulkTag(''); void runBulk('add-tag', { tag: t }); }}>+ Tag</button>
