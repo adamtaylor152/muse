@@ -7,6 +7,7 @@ import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { img, tmdbImg } from './data.ts';
 import { IssueAutoFixBar } from './autonomy-ops-panels.tsx';
+import { HouseholdActivityPanel } from './movies-tv-power.tsx';
 
 
 type RequestRow = {
@@ -192,6 +193,7 @@ export function Requests() {
               ))}
             </ul>
           )}
+          <HouseholdActivityPanel />
         </>
       )}
     </div>
