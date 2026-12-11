@@ -184,8 +184,8 @@ export function ListsPage() {
                 : 'Charts Muse 360 updates every few hours, curated Trakt, TMDB & MusicBrainz lists, and ListenBrainz charts.'}
           </p>
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', alignItems: 'flex-end' }}>
-          <div className="chips" role="tablist" aria-label="Collections view">
+        <div className="lists-head-controls">
+          <div className="chips chips-scroll" role="tablist" aria-label="Collections view">
             <button role="tab" aria-selected={tab === 'lists'} aria-pressed={tab === 'lists'} onClick={() => setTab('lists')}>Movies &amp; TV</button>
             <button role="tab" aria-selected={tab === 'music'} aria-pressed={tab === 'music'} onClick={() => setTab('music')}>Music</button>
             <button role="tab" aria-selected={tab === 'smart'} aria-pressed={tab === 'smart'} onClick={() => setTab('smart')}>Smart collections</button>

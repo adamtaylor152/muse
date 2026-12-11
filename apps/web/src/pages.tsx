@@ -407,47 +407,51 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
       )}
       <div className="filters">
         <input type="search" aria-label={`Filter ${title.toLowerCase()}`} placeholder="Filter by title" value={f.q} onChange={(e) => setF({ ...f, q: e.target.value })} />
-        <select aria-label="Status" value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as Filters['status'] })}>
-          {(offline ? OFFLINE_FILTERS : FILTERS).map((s) => <option key={s} value={s}>{s === 'all' ? 'Any status' : STATUS_LABEL[s]}</option>)}
-        </select>
-        {decades.length > 1 && (
-          <select aria-label="Decade" value={f.decade} onChange={(e) => setF({ ...f, decade: e.target.value })}>
-            <option value="">Any year</option>{decades.map((d) => <option key={d} value={d}>{d}s</option>)}
+        <div className="filters-selects">
+          <select aria-label="Status" value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as Filters['status'] })}>
+            {(offline ? OFFLINE_FILTERS : FILTERS).map((s) => <option key={s} value={s}>{s === 'all' ? 'Any status' : STATUS_LABEL[s]}</option>)}
           </select>
-        )}
-        {genres.length > 0 && (
-          <select aria-label="Genre" value={f.genre ?? ''} onChange={(e) => setF({ ...f, genre: e.target.value || undefined })}>
-            <option value="">Any genre</option>{genres.map((g) => <option key={g}>{g}</option>)}
+          {decades.length > 1 && (
+            <select aria-label="Decade" value={f.decade} onChange={(e) => setF({ ...f, decade: e.target.value })}>
+              <option value="">Any year</option>{decades.map((d) => <option key={d} value={d}>{d}s</option>)}
+            </select>
+          )}
+          {genres.length > 0 && (
+            <select aria-label="Genre" value={f.genre ?? ''} onChange={(e) => setF({ ...f, genre: e.target.value || undefined })}>
+              <option value="">Any genre</option>{genres.map((g) => <option key={g}>{g}</option>)}
+            </select>
+          )}
+          {tags.length > 0 && (
+            <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setTagFilter(e.target.value || undefined)}>
+              <option value="">Any tag</option>{tags.map((t) => <option key={t} value={t}>#{t}</option>)}
+            </select>
+          )}
+          {!offline && (
+            <select aria-label="Downloading new releases" value={f.monitored} onChange={(e) => setF({ ...f, monitored: e.target.value as Filters['monitored'] })}>
+              <option value="">Downloading or not</option><option value="yes">Downloading new releases</option><option value="no">Not downloading</option>
+            </select>
+          )}
+          <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Sort, dir: undefined })}>
+            <option value="added">Recently added</option><option value="title">Title</option><option value="year">Newest first</option>
+            {!offline && <option value="size">Largest first</option>}
           </select>
-        )}
-        {tags.length > 0 && (
-          <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setTagFilter(e.target.value || undefined)}>
-            <option value="">Any tag</option>{tags.map((t) => <option key={t} value={t}>#{t}</option>)}
-          </select>
-        )}
-        {!offline && (
-          <select aria-label="Downloading new releases" value={f.monitored} onChange={(e) => setF({ ...f, monitored: e.target.value as Filters['monitored'] })}>
-            <option value="">Downloading or not</option><option value="yes">Downloading new releases</option><option value="no">Not downloading</option>
-          </select>
-        )}
-        <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Sort, dir: undefined })}>
-          <option value="added">Recently added</option><option value="title">Title</option><option value="year">Newest first</option>
-          {!offline && <option value="size">Largest first</option>}
-        </select>
-        {filtered && <button className="link-btn" onClick={clearFilters}>Clear</button>}
-        {filtered && !offline && <button className="link-btn" onClick={saveView}>Save this view</button>}
-        {!offline && total > 0 && <span className="muted filter-count">{total} {total === 1 ? 'title' : 'titles'}</span>}
-        {!offline && admin && count > 0 && (
-          <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); }}>
-            {selecting ? 'Done selecting' : 'Select'}
-          </button>
-        )}
-        {!offline && type !== 'music' && count > 0 && (
-          <div className="chips view-toggle" role="group" aria-label="View">
-            <button aria-pressed={view === 'posters'} onClick={() => pickView('posters')}>Posters</button>
-            <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
-          </div>
-        )}
+        </div>
+        <div className="filters-meta">
+          {filtered && <button className="link-btn" onClick={clearFilters}>Clear</button>}
+          {filtered && !offline && <button className="link-btn" onClick={saveView}>Save this view</button>}
+          {!offline && total > 0 && <span className="muted filter-count">{total} {total === 1 ? 'title' : 'titles'}</span>}
+          {!offline && admin && count > 0 && (
+            <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); }}>
+              {selecting ? 'Done selecting' : 'Select'}
+            </button>
+          )}
+          {!offline && type !== 'music' && count > 0 && (
+            <div className="chips view-toggle" role="group" aria-label="View">
+              <button aria-pressed={view === 'posters'} onClick={() => pickView('posters')}>Posters</button>
+              <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
+            </div>
+          )}
+        </div>
       </div>
       {selecting && admin && count > 0 && (
         <div className="panel" style={{ marginBottom: '1rem', padding: '0.75rem 1rem' }} role="region" aria-label="Bulk actions">
@@ -570,28 +574,30 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
 /** Dense list for big libraries; sorting happens on the server. */
 function LibraryTable({ entries, sort, dir, onSort, selecting = false, picked, onToggle }: { entries: Entry[]; sort: Sort; dir?: 'asc' | 'desc'; onSort: (s: Sort, d: 'asc' | 'desc') => void; selecting?: boolean; picked?: ReadonlySet<string>; onToggle?: (id: string) => void }) {
   const current = dir ?? (sort === 'title' ? 'asc' : 'desc');
-  const th = (key: Sort, label: string) => (
-    <th aria-sort={sort === key ? (current === 'asc' ? 'ascending' : 'descending') : undefined}>
+  const th = (key: Sort, label: string, cls?: string) => (
+    <th className={cls} aria-sort={sort === key ? (current === 'asc' ? 'ascending' : 'descending') : undefined}>
       <button onClick={() => onSort(key, sort === key ? (current === 'asc' ? 'desc' : 'asc') : key === 'title' ? 'asc' : 'desc')}>{label}</button>
     </th>
   );
   return (
-    <table className="lib-table">
-      <thead><tr>{selecting && <th />} {th('title', 'Title')}{th('year', 'Year')}<th>Status</th><th>Episodes</th>{th('size', 'On disk')}{th('added', 'Added')}</tr></thead>
-      <tbody>
-        {entries.map((e) => (
-          <tr key={e.id}>
-            {selecting && <td><input type="checkbox" aria-label={`Select ${e.title}`} checked={Boolean(picked?.has(e.id))} onChange={() => onToggle?.(e.id)} /></td>}
-            <td><Link {...detailLink(entryToItem(e))}>{e.title}</Link></td>
-            <td>{e.year ?? ''}</td>
-            <td><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>{e.status === 'available' && e.resolution && <span className="tag tag-res">{e.resolution === '2160p' ? '4K' : e.resolution}</span>}</td>
-            <td>{e.episodes ? `${e.episodes.have} of ${e.episodes.total}` : ''}</td>
-            <td>{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
-            <td>{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className="lib-table-wrap">
+      <table className="lib-table">
+        <thead><tr>{selecting && <th className="col-check" />} {th('title', 'Title', 'col-title')}{th('year', 'Year', 'col-year')}<th className="col-status">Status</th><th className="col-extra">Episodes</th>{th('size', 'On disk', 'col-extra')}{th('added', 'Added', 'col-extra')}</tr></thead>
+        <tbody>
+          {entries.map((e) => (
+            <tr key={e.id}>
+              {selecting && <td className="col-check"><input type="checkbox" aria-label={`Select ${e.title}`} checked={Boolean(picked?.has(e.id))} onChange={() => onToggle?.(e.id)} /></td>}
+              <td className="col-title"><Link {...detailLink(entryToItem(e))}>{e.title}</Link></td>
+              <td className="col-year">{e.year ?? ''}</td>
+              <td className="col-status"><span className="status-inline"><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>{e.status === 'available' && e.resolution && <span className="tag tag-res">{e.resolution === '2160p' ? '4K' : e.resolution}</span>}</span></td>
+              <td className="col-extra">{e.episodes ? `${e.episodes.have} of ${e.episodes.total}` : ''}</td>
+              <td className="col-extra">{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
+              <td className="col-extra">{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

@@ -272,9 +272,9 @@ export function StatsPage() {
           <button role="tab" aria-selected={statsTab === 'overview'} aria-pressed={statsTab === 'overview'} onClick={() => setStatsTab('overview')}>Overview</button>
           <button role="tab" aria-selected={statsTab === 'music'} aria-pressed={statsTab === 'music'} onClick={() => setStatsTab('music')}>Music</button>
         </div>
-        <div className="chips" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
+        <div className="chips chips-scroll" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
         {statsTab === 'overview' && people.length > 1 && (
-          <div className="chips" role="group" aria-label="Whose watching">
+          <div className="chips chips-scroll" role="group" aria-label="Whose watching">
             <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
             {people.map((p) => <button key={p.account} aria-pressed={who === p.account} onClick={() => setWho(p.account)}>{p.name}</button>)}
           </div>

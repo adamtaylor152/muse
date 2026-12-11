@@ -403,11 +403,11 @@ export function History() {
       </div>
       <NowPlaying />
       <div className="toolbar">
-        <div className="chips" role="group" aria-label="Media type">
+        <div className="chips chips-scroll" role="group" aria-label="Media type">
           {MEDIA_FILTERS.map(([id, label]) => <button key={id} aria-pressed={mediaType === id} onClick={() => setMediaType(id)}>{label}</button>)}
         </div>
         {people.length > 1 && (
-          <div className="chips" role="group" aria-label="Whose plays">
+          <div className="chips chips-scroll" role="group" aria-label="Whose plays">
             <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
             {people.map(([acct, name]) => <button key={acct} aria-pressed={who === acct} onClick={() => setWho(acct)}>{name}</button>)}
           </div>

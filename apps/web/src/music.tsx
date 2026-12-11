@@ -556,7 +556,7 @@ export function MusicHub() {
           <span className="page-kicker kicker-music">Library · Audio</span>
           <h1 className="page-title">Music</h1>
         </div>
-        <div className="chips" role="tablist" aria-label="Music view">
+        <div className="chips chips-scroll" role="tablist" aria-label="Music view">
           <button role="tab" aria-selected={tab === 'discover'} aria-pressed={tab === 'discover'} onClick={() => setTab('discover')}>Discover</button>
           <button role="tab" aria-selected={tab === 'artists'} aria-pressed={tab === 'artists'} onClick={() => setTab('artists')}>Artists</button>
           <button role="tab" aria-selected={tab === 'albums'} aria-pressed={tab === 'albums'} onClick={() => setTab('albums')}>Albums</button>
@@ -1038,8 +1038,8 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
   };
 
   const sortDir = f.dir ?? (f.sort === 'title' ? 'asc' : 'desc');
-  const th = (key: Sort, label: string) => (
-    <th aria-sort={f.sort === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+  const th = (key: Sort, label: string, cls?: string) => (
+    <th className={cls} aria-sort={f.sort === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
       <button onClick={() => setF({ ...f, sort: key, dir: f.sort === key ? (sortDir === 'asc' ? 'desc' : 'asc') : key === 'title' ? 'asc' : 'desc' })}>{label}</button>
     </th>
   );
@@ -1059,44 +1059,48 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
 
       <div className="filters">
         <input type="search" aria-label={`Filter ${noun}s`} placeholder={kind === 'track' ? 'Filter by song, artist, or album' : kind === 'album' ? 'Filter by album or artist' : 'Filter by artist'} value={f.q} onChange={(e) => setF({ ...f, q: e.target.value })} />
-        <select aria-label="Status" value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as Filters['status'] })}>
-          {STATUS_FILTERS.map((s) => <option key={s} value={s}>{s === 'all' ? 'Any status' : STATUS_LABEL[s]}</option>)}
-        </select>
-        {decades.length > 1 && (
-          <select aria-label="Decade" value={f.decade} onChange={(e) => setF({ ...f, decade: e.target.value })}>
-            <option value="">Any year</option>{decades.map((d) => <option key={d} value={d}>{d}s</option>)}
+        <div className="filters-selects">
+          <select aria-label="Status" value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as Filters['status'] })}>
+            {STATUS_FILTERS.map((s) => <option key={s} value={s}>{s === 'all' ? 'Any status' : STATUS_LABEL[s]}</option>)}
           </select>
-        )}
-        {genres.length > 0 && (
-          <select aria-label="Genre" value={f.genre ?? ''} onChange={(e) => setF({ ...f, genre: e.target.value || undefined })}>
-            <option value="">Any genre</option>{genres.map((g) => <option key={g}>{g}</option>)}
+          {decades.length > 1 && (
+            <select aria-label="Decade" value={f.decade} onChange={(e) => setF({ ...f, decade: e.target.value })}>
+              <option value="">Any year</option>{decades.map((d) => <option key={d} value={d}>{d}s</option>)}
+            </select>
+          )}
+          {genres.length > 0 && (
+            <select aria-label="Genre" value={f.genre ?? ''} onChange={(e) => setF({ ...f, genre: e.target.value || undefined })}>
+              <option value="">Any genre</option>{genres.map((g) => <option key={g}>{g}</option>)}
+            </select>
+          )}
+          {tags.length > 0 && (
+            <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setF({ ...f, tag: e.target.value || undefined })}>
+              <option value="">Any tag</option>{tags.map((t) => <option key={t} value={t}>#{t}</option>)}
+            </select>
+          )}
+          <select aria-label="Downloading new releases" value={f.monitored} onChange={(e) => setF({ ...f, monitored: e.target.value as Filters['monitored'] })}>
+            <option value="">Downloading or not</option><option value="yes">Downloading new releases</option><option value="no">Not downloading</option>
           </select>
-        )}
-        {tags.length > 0 && (
-          <select aria-label="Tag" value={f.tag ?? ''} onChange={(e) => setF({ ...f, tag: e.target.value || undefined })}>
-            <option value="">Any tag</option>{tags.map((t) => <option key={t} value={t}>#{t}</option>)}
+          <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Sort, dir: undefined })}>
+            <option value="added">Recently added</option><option value="title">Name</option><option value="year">Newest first</option><option value="size">Largest first</option>
           </select>
-        )}
-        <select aria-label="Downloading new releases" value={f.monitored} onChange={(e) => setF({ ...f, monitored: e.target.value as Filters['monitored'] })}>
-          <option value="">Downloading or not</option><option value="yes">Downloading new releases</option><option value="no">Not downloading</option>
-        </select>
-        <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Sort, dir: undefined })}>
-          <option value="added">Recently added</option><option value="title">Name</option><option value="year">Newest first</option><option value="size">Largest first</option>
-        </select>
-        {filtered && <button className="link-btn" onClick={() => setF(NO_FILTERS)}>Clear</button>}
-        {filtered && <button className="link-btn" onClick={saveView}>Save this view</button>}
-        {total > 0 && <span className="muted filter-count">{total} {total === 1 ? noun : `${noun}s`}</span>}
-        {admin && entries.length > 0 && (
-          <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); }}>
-            {selecting ? 'Done selecting' : 'Select'}
-          </button>
-        )}
-        {entries.length > 0 && (
-          <div className="chips view-toggle" role="group" aria-label="View">
-            <button aria-pressed={view === 'posters'} onClick={() => pickView('posters')}>Covers</button>
-            <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
-          </div>
-        )}
+        </div>
+        <div className="filters-meta">
+          {filtered && <button className="link-btn" onClick={() => setF(NO_FILTERS)}>Clear</button>}
+          {filtered && <button className="link-btn" onClick={saveView}>Save this view</button>}
+          {total > 0 && <span className="muted filter-count">{total} {total === 1 ? noun : `${noun}s`}</span>}
+          {admin && entries.length > 0 && (
+            <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); }}>
+              {selecting ? 'Done selecting' : 'Select'}
+            </button>
+          )}
+          {entries.length > 0 && (
+            <div className="chips view-toggle" role="group" aria-label="View">
+              <button aria-pressed={view === 'posters'} onClick={() => pickView('posters')}>Covers</button>
+              <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
+            </div>
+          )}
+        </div>
       </div>
 
       {selecting && admin && entries.length > 0 && (
@@ -1157,50 +1161,54 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
           {!filtered && admin && kind !== 'track' && <a className="pill pill-brand" href="#/library-import?kind=music">Import existing music from disk</a>}
         </div>
       ) : view === 'list' ? (
-        <table className="lib-table">
-          <thead>
-            <tr>
-              {selecting && <th />}
-              {th('title', kind === 'track' ? 'Song' : kind === 'album' ? 'Album' : 'Artist')}
-              {(kind === 'album' || kind === 'track') && <th>Artist</th>}
-              {kind === 'track' && <th>Album</th>}
-              {th('year', 'Year')}
-              <th>Status</th>
-              <th>{kind === 'track' ? 'Length' : kind === 'album' ? 'Tracks' : 'Albums'}</th>
-              {th('size', 'On disk')}
-              {th('added', 'Added')}
-            </tr>
-          </thead>
-          <tbody>
-            {entries.map((e) => {
-              const link = e.mbid
-                ? { to: kind === 'artist' ? '/music/artist/$mbid' as const : kind === 'track' ? '/music/song/$mbid' as const : '/music/album/$mbid' as const, params: { mbid: e.mbid } }
-                : { to: '/work/$id' as const, params: { id: e.id } };
-              return (
-                <tr key={e.id}>
-                  {selecting && <td><input type="checkbox" aria-label={`Select ${e.title}`} checked={picked.has(e.id)} onChange={() => togglePick(e.id)} /></td>}
-                  <td><Link {...link}>{e.title}</Link></td>
-                  {(kind === 'album' || kind === 'track') && <td className="muted">{e.artistName ?? ''}</td>}
-                  {kind === 'track' && (
-                    <td className="muted">
-                      {e.albumTitle && e.albumMbid
-                        ? <Link to="/music/album/$mbid" params={{ mbid: e.albumMbid }}>{e.albumTitle}</Link>
-                        : (e.albumTitle ?? '')}
+        <div className="lib-table-wrap">
+          <table className="lib-table">
+            <thead>
+              <tr>
+                {selecting && <th className="col-check" />}
+                {th('title', kind === 'track' ? 'Song' : kind === 'album' ? 'Album' : 'Artist', 'col-title')}
+                {(kind === 'album' || kind === 'track') && <th className="col-extra">Artist</th>}
+                {kind === 'track' && <th className="col-extra">Album</th>}
+                {th('year', 'Year', 'col-year')}
+                <th className="col-status">Status</th>
+                <th className="col-extra">{kind === 'track' ? 'Length' : kind === 'album' ? 'Tracks' : 'Albums'}</th>
+                {th('size', 'On disk', 'col-extra')}
+                {th('added', 'Added', 'col-extra')}
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map((e) => {
+                const link = e.mbid
+                  ? { to: kind === 'artist' ? '/music/artist/$mbid' as const : kind === 'track' ? '/music/song/$mbid' as const : '/music/album/$mbid' as const, params: { mbid: e.mbid } }
+                  : { to: '/work/$id' as const, params: { id: e.id } };
+                return (
+                  <tr key={e.id}>
+                    {selecting && <td className="col-check"><input type="checkbox" aria-label={`Select ${e.title}`} checked={picked.has(e.id)} onChange={() => togglePick(e.id)} /></td>}
+                    <td className="col-title"><Link {...link}>{e.title}</Link></td>
+                    {(kind === 'album' || kind === 'track') && <td className="muted col-extra">{e.artistName ?? ''}</td>}
+                    {kind === 'track' && (
+                      <td className="muted col-extra">
+                        {e.albumTitle && e.albumMbid
+                          ? <Link to="/music/album/$mbid" params={{ mbid: e.albumMbid }}>{e.albumTitle}</Link>
+                          : (e.albumTitle ?? '')}
+                      </td>
+                    )}
+                    <td className="col-year">{e.year ?? ''}</td>
+                    <td className="col-status">
+                      <span className="status-inline">
+                        <span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>
+                        {e.status === 'available' && e.audioFormat && <span className="tag tag-res">{e.audioFormat}</span>}
+                      </span>
                     </td>
-                  )}
-                  <td>{e.year ?? ''}</td>
-                  <td>
-                    <span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>
-                    {e.status === 'available' && e.audioFormat && <span className="tag tag-res">{e.audioFormat}</span>}
-                  </td>
-                  <td>{kind === 'track' ? fmtDuration(e.lengthMs) : kind === 'album' ? (e.tracks ? `${e.tracks.have} of ${e.tracks.total}` : '') : (e.albums ? `${e.albums.have} of ${e.albums.total}` : '')}</td>
-                  <td>{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
-                  <td>{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                    <td className="col-extra">{kind === 'track' ? fmtDuration(e.lengthMs) : kind === 'album' ? (e.tracks ? `${e.tracks.have} of ${e.tracks.total}` : '') : (e.albums ? `${e.albums.have} of ${e.albums.total}` : '')}</td>
+                    <td className="col-extra">{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
+                    <td className="col-extra">{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       ) : (
         <div className="grid grid-square">
           {entries.map((e) => {
