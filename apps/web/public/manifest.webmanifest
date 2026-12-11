@@ -6,5 +6,12 @@
   "display": "standalone",
   "background_color": "#000000",
   "theme_color": "#000000",
-  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+  "categories": ["entertainment", "music"],
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }],
+  "shortcuts": [
+    { "name": "Music", "url": "./#/music", "description": "Browse albums, playlists, and mixes" },
+    { "name": "Movies", "url": "./#/movies", "description": "Browse movies" },
+    { "name": "TV Shows", "url": "./#/tv", "description": "Browse TV series" },
+    { "name": "Requests", "url": "./#/requests", "description": "View household requests" }
+  ]
 }
