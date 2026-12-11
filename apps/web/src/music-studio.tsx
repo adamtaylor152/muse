@@ -215,6 +215,8 @@ function QualityPill({ track }: { track: { fileId?: string | null; audioFormat?:
   return <span className={cls}>{label}</span>;
 }
 
+const FOCUS_PAGE_SIZE = 100;
+
 function FocusTracksView() {
   const cur = useMusicPreview();
   const likes = useMusicLikes();
@@ -225,26 +227,55 @@ function FocusTracksView() {
   const [unplayedOnly, setUnplayedOnly] = useState(false);
   const [genre, setGenre] = useState<string | null>(null);
   const [sort, setSort] = useState<'recent' | 'title' | 'artist' | 'album' | 'year' | 'plays' | 'quality'>('recent');
-  const [limit, setLimit] = useState(100);
+  const [extraItems, setExtraItems] = useState<StudioTrack[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQ(q.trim()), 200);
     return () => clearTimeout(t);
   }, [q]);
 
-  const qs = useMemo(() => {
-    const p = new URLSearchParams({ sort, limit: String(limit) });
+  const baseQs = useMemo(() => {
+    const p = new URLSearchParams({ sort });
     if (debouncedQ) p.set('q', debouncedQ);
     if (quality !== 'all') p.set('quality', quality);
     if (likedOnly) p.set('liked', 'true');
     if (unplayedOnly) p.set('unplayed', 'true');
     if (genre) p.set('genre', genre);
     return p.toString();
-  }, [debouncedQ, quality, likedOnly, unplayedOnly, genre, sort, limit]);
+  }, [debouncedQ, quality, likedOnly, unplayedOnly, genre, sort]);
 
-  const { data } = useApi<TracksResponse>(`/music/tracks?${qs}`, ['activity']);
-  const items = data?.items ?? [];
+  useEffect(() => {
+    setExtraItems([]);
+    setMoreError(null);
+  }, [baseQs]);
+
+  const { data, error, reload } = useApi<TracksResponse>(`/music/tracks?${baseQs}&limit=${FOCUS_PAGE_SIZE}&offset=0`, ['activity']);
+  const items = useMemo(() => {
+    const first = data?.items ?? [];
+    if (!extraItems.length) return first;
+    const seen = new Set(first.map((t) => t.fileId));
+    return [...first, ...extraItems.filter((t) => !seen.has(t.fileId))];
+  }, [data?.items, extraItems]);
   const queue = useMemo(() => items.map(studioTrackToPlayable), [items]);
+
+  const loadMore = async () => {
+    if (!data || loadingMore || items.length >= data.filteredTotal) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    const reqQs = baseQs;
+    try {
+      const next = await api<TracksResponse>(`/music/tracks?${reqQs}&limit=${FOCUS_PAGE_SIZE}&offset=${items.length}`);
+      if (reqQs === baseQs && next.items.length) {
+        setExtraItems((prev) => [...prev, ...next.items]);
+      }
+    } catch (e) {
+      setMoreError((e as Error).message);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const playAll = (shuffled = false) => {
     if (!queue.length) return;
@@ -324,7 +355,12 @@ function FocusTracksView() {
         ))}
       </div>
 
-      {!data ? (
+      {error ? (
+        <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span className="s-problem">{error}</span>
+          <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+        </div>
+      ) : !data ? (
         <p className="muted">Loading tracks…</p>
       ) : items.length === 0 ? (
         <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
@@ -368,17 +404,22 @@ function FocusTracksView() {
                         )}
                       </td>
                       <td>
-                        <div className="studio-track-cell">
+                        <button
+                          type="button"
+                          className="studio-track-cell studio-title-play-btn"
+                          aria-label={`Play ${t.title} by ${t.artistName}`}
+                          onClick={(e) => { e.stopPropagation(); void playMusicQueue(queue, idx); }}
+                        >
                           {t.coverUrl ? (
                             <img className="studio-track-art" src={img(t.coverUrl, { w: 96 })} alt="" loading="lazy" />
                           ) : (
                             <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
                           )}
-                          <div className="studio-track-text">
+                          <span className="studio-track-text">
                             <strong className={active ? 'studio-accent-text' : undefined}>{t.title}</strong>
                             <small className="muted">{t.artistName}</small>
-                          </div>
-                        </div>
+                          </span>
+                        </button>
                       </td>
                       <td className="studio-col-album muted">{t.albumTitle ?? 'Single'}</td>
                       <td className="studio-col-format"><QualityPill track={t} /></td>
@@ -421,10 +462,13 @@ function FocusTracksView() {
               </tbody>
             </table>
           </div>
+          {moreError && (
+            <p className="s-problem" style={{ textAlign: 'center', fontSize: 12, marginTop: 8 }}>{moreError}</p>
+          )}
           {data.filteredTotal > items.length && (
             <div style={{ display: 'flex', justifyContent: 'center', marginTop: '1rem' }}>
-              <button type="button" className="pill pill-glass pill-sm" onClick={() => setLimit((n) => Math.min(250, n + 100))}>
-                Show more ({items.length} / {data.filteredTotal})
+              <button type="button" className="pill pill-glass pill-sm" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? 'Loading more…' : `Show more (${items.length} / ${data.filteredTotal})`}
               </button>
             </div>
           )}
@@ -436,7 +480,7 @@ function FocusTracksView() {
 
 function LikedSongsView() {
   const cur = useMusicPreview();
-  const { data, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
+  const { data, error, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
   const [filter, setFilter] = useState('');
   const all = data?.items ?? [];
   const filtered = useMemo(() => {
@@ -480,7 +524,12 @@ function LikedSongsView() {
         </div>
       )}
 
-      {!data ? (
+      {error ? (
+        <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span className="s-problem">{error}</span>
+          <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+        </div>
+      ) : !data ? (
         <p className="muted">Loading liked songs…</p>
       ) : filtered.length === 0 ? (
         <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
@@ -507,17 +556,22 @@ function LikedSongsView() {
                   <tr key={item.targetId} className={active ? 'is-active' : undefined} onClick={() => void playMusicQueue(queue, idx)}>
                     <td className="studio-td-num">{idx + 1}</td>
                     <td>
-                      <div className="studio-track-cell">
+                      <button
+                        type="button"
+                        className="studio-track-cell studio-title-play-btn"
+                        aria-label={`Play ${item.title} by ${item.artistName ?? 'Unknown artist'}`}
+                        onClick={(e) => { e.stopPropagation(); void playMusicQueue(queue, idx); }}
+                      >
                         {item.coverUrl ? (
                           <img className="studio-track-art" src={img(item.coverUrl, { w: 96 })} alt="" loading="lazy" />
                         ) : (
                           <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
                         )}
-                        <div className="studio-track-text">
+                        <span className="studio-track-text">
                           <strong className={active ? 'studio-accent-text' : undefined}>{item.title}</strong>
                           <small className="muted">{item.artistName ?? 'Unknown artist'}</small>
-                        </div>
-                      </div>
+                        </span>
+                      </button>
                     </td>
                     <td className="studio-col-album muted">{item.albumTitle ?? '—'}</td>
                     <td className="studio-col-format"><QualityPill track={item} /></td>
@@ -548,12 +602,21 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
   const cur = useMusicPreview();
   const likes = useMusicLikes();
   const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
-  const { data: pl, reload } = useApi<PlaylistDetail>(`/music/playlists/${encodeURIComponent(playlistId)}`, ['activity']);
+  const { data: rawPl, error, reload } = useApi<PlaylistDetail>(`/music/playlists/${encodeURIComponent(playlistId)}`, ['activity']);
+  const pl = rawPl && rawPl.id === playlistId ? rawPl : null;
   const [acquiring, setAcquiring] = useState(false);
 
   const queue = useMemo(() => (pl?.tracks ?? []).map(plTrackToPlayable), [pl?.tracks]);
   const missingCount = useMemo(() => (pl?.tracks ?? []).filter((t) => !t.fileId && (t.mbid || t.albumMbid)).length, [pl?.tracks]);
 
+  if (error) {
+    return (
+      <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <span className="s-problem">{error}</span>
+        <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+      </div>
+    );
+  }
   if (!pl) return <p className="muted">Loading playlist…</p>;
 
   const togglePin = async () => {
@@ -583,11 +646,15 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
   const acquireMissing = async () => {
     setAcquiring(true);
     try {
-      const r = await api<{ totalMissing: number; queued: number; skipped: number; errors: string[] }>(
+      const r = await api<{ totalMissing: number; queued: number; requested?: number; skipped: number; errors: string[] }>(
         `/music/playlists/${pl.id}/acquire-missing`,
         { method: 'POST' },
       );
-      toast(r.queued > 0 ? `Queued ${r.queued} missing ${r.queued === 1 ? 'track' : 'tracks'} for FLAC download!` : 'No acquirable tracks with MusicBrainz IDs found.');
+      const parts: string[] = [];
+      if (r.queued > 0) parts.push(`Queued ${r.queued} ${r.queued === 1 ? 'track' : 'tracks'} for download`);
+      if (r.requested && r.requested > 0) parts.push(`Submitted ${r.requested} ${r.requested === 1 ? 'request' : 'requests'} for approval`);
+      if (r.errors.length > 0) parts.push(`${r.errors.length} failed (${r.errors[0]})`);
+      toast(parts.length ? `${parts.join(' · ')}.` : 'No acquirable tracks with MusicBrainz IDs found.');
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -730,17 +797,22 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
                   <tr key={t.id} className={active ? 'is-active' : undefined} onClick={() => void playMusicQueue(queue, idx)}>
                     <td className="studio-td-num">{idx + 1}</td>
                     <td>
-                      <div className="studio-track-cell">
+                      <button
+                        type="button"
+                        className="studio-track-cell studio-title-play-btn"
+                        aria-label={`Play ${t.title} by ${t.artistName}`}
+                        onClick={(e) => { e.stopPropagation(); void playMusicQueue(queue, idx); }}
+                      >
                         {t.coverUrl ? (
                           <img className="studio-track-art" src={img(t.coverUrl, { w: 96 })} alt="" loading="lazy" />
                         ) : (
                           <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
                         )}
-                        <div className="studio-track-text">
+                        <span className="studio-track-text">
                           <strong className={active ? 'studio-accent-text' : undefined}>{t.title}</strong>
                           <small className="muted">{t.artistName}</small>
-                        </div>
-                      </div>
+                        </span>
+                      </button>
                     </td>
                     <td className="studio-col-album muted">{t.albumTitle ?? '—'}</td>
                     <td className="studio-col-format">
@@ -973,6 +1045,16 @@ export function MusicStudio({
     return () => { delete document.documentElement.dataset.musicStandalone; };
   }, [standaloneMode]);
 
+  // Swap the active web app manifest to music.webmanifest while in Muse Music Studio so "Install App" launches directly into Music.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+    if (!link) return;
+    const prevHref = link.getAttribute('href') || 'manifest.webmanifest';
+    link.setAttribute('href', 'music.webmanifest');
+    return () => { link.setAttribute('href', prevHref); };
+  }, []);
+
   const { data: homeData } = useApi<StudioHomeResponse>('/music/studio/home', ['activity']);
   const { data: playlistsData, reload: reloadPlaylists } = useApi<{ playlists: SharedPlaylistSummary[] }>('/music/playlists', ['activity']);
   const playlists = playlistsData?.playlists ?? [];
@@ -1023,14 +1105,29 @@ export function MusicStudio({
 
   const quickPlayAlbum = async (workId: string) => {
     try {
-      const d = await api<TracksResponse>(`/music/tracks?limit=50`);
-      const albumTracks = d.items.filter((t) => t.workId === workId);
-      if (albumTracks.length) {
-        void playMusicQueue(albumTracks.map(studioTrackToPlayable), 0);
+      const collected: StudioTrack[] = [];
+      let offset = 0;
+      for (;;) {
+        const d = await api<TracksResponse>(`/music/tracks?workId=${encodeURIComponent(workId)}&limit=250&offset=${offset}`);
+        collected.push(...d.items);
+        if (collected.length >= d.filteredTotal || !d.items.length) break;
+        offset = collected.length;
+      }
+      if (collected.length) {
+        void playMusicQueue(collected.map(studioTrackToPlayable), 0);
+      } else {
+        toast('No streamable tracks found for this album.');
       }
     } catch (e) {
       toast((e as Error).message);
     }
+  };
+
+  const openQuickTile = (tile: StudioHomeResponse['quickAccess'][number]) => {
+    if (tile.kind === 'liked') onSelectSection('liked');
+    else if (tile.kind === 'playlist') onSelectPlaylist(tile.id);
+    else if (tile.mbid) window.location.hash = `#/music/album/${encodeURIComponent(tile.mbid)}`;
+    else onSelectSection('albums');
   };
 
   const likedCount = likes.loaded ? likes.trackCount : (homeData?.stats.likedCount ?? 0);
@@ -1245,17 +1342,11 @@ export function MusicStudio({
                       className="studio-quick-tile"
                       role="button"
                       tabIndex={0}
-                      onClick={() => {
-                        if (tile.kind === 'liked') onSelectSection('liked');
-                        else if (tile.kind === 'playlist') onSelectPlaylist(tile.id);
-                        else if (tile.mbid) window.location.hash = `#/music/album/${encodeURIComponent(tile.mbid)}`;
-                        else onSelectSection('albums');
-                      }}
+                      onClick={() => openQuickTile(tile)}
                       onKeyDown={(e) => {
                         if (e.key !== 'Enter' && e.key !== ' ') return;
                         e.preventDefault();
-                        if (tile.kind === 'liked') onSelectSection('liked');
-                        else if (tile.kind === 'playlist') onSelectPlaylist(tile.id);
+                        openQuickTile(tile);
                       }}
                     >
                       {tile.kind === 'liked' ? (
@@ -1300,6 +1391,7 @@ export function MusicStudio({
           {section === 'liked' && <LikedSongsView />}
           {section === 'playlist' && selectedPlaylistId && (
             <InlinePlaylistView
+              key={selectedPlaylistId}
               playlistId={selectedPlaylistId}
               onChanged={reloadPlaylists}
               onDeleted={() => onSelectSection('home')}

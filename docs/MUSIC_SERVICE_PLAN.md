@@ -38,7 +38,7 @@ Muse 360 already ships a substantial music foundation that Phase 1 builds direct
   - Likes CRUD & fast lookup keys (`GET/PUT /api/music/likes`, `DELETE /api/music/likes/:kind/:targetId`, `GET /api/music/likes/keys`).
   - Focus Track Browser (`GET /api/music/tracks`) with server-side search, quality (`hires`, `lossless`, `lossy`), liked, unplayed, genre, decade, sorting, and live facet counts.
   - Studio Home Summary (`GET /api/music/studio/home`) for the 6-tile Quick-Access Grid and fidelity overview.
-  - Playlist upgrades: pin/folder/smart-rules (`PATCH /api/music/playlists/:id/studio`), one-click **Acquire Missing FLACs** (`POST /api/music/playlists/:id/acquire-missing`), and Extended M3U8 export (`GET /api/music/playlists/:id/export.m3u8`).
+  - Playlist upgrades: pin/folder/smart-rules (`PATCH /api/music/playlists/:id/studio`), one-click **Acquire Missing Tracks** (`POST /api/music/playlists/:id/acquire-missing`, honoring request approval policies and the configured music quality target), and Extended M3U8 export (`GET /api/music/playlists/:id/export.m3u8`).
 - **Frontend (`apps/web/src/music-studio.tsx` + `music-extras.tsx` + `music.webmanifest`)**:
   - 3-column Spotify-style Muse Music Studio (Option B integrated nav + standalone PWA Option A / Studio Focus toggle).
   - Left Library Rail (navigation, pinned Liked Songs, folder-grouped/pinned playlists with hover-play, Smart/Daily Mixes, quick playlist creator).

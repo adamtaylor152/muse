@@ -4009,6 +4009,8 @@ span.row-poster { display: block; }
   text-align: center;
 }
 .studio-track-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.studio-title-play-btn { width: 100%; padding: 0; text-align: left; }
+.studio-title-play-btn:hover strong { text-decoration: underline; }
 .studio-track-art {
   width: 36px;
   height: 36px;

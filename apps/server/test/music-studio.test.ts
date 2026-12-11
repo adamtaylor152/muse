@@ -33,11 +33,11 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
 
     const pw = await hashPassword('password123');
     await db.query(
-      `insert into app_user (username, password_hash, roles, api_key) values ('alice', $1, '{admin}', $2)`,
-      [pw, hashToken('key-alice')],
+      `insert into app_user (username, password_hash, roles, api_key) values ('alice', $1, '{admin}', $2), ('bob', $1, '{request}', $3)`,
+      [pw, hashToken('key-alice'), hashToken('key-bob')],
     );
 
-    // Seed two albums + tracks (one 24-bit Hi-Res FLAC, one MP3 320 lossy)
+    // Seed three albums/tracks: 24-bit Hi-Res FLAC, MP3 320 lossy, and probed ALAC .m4a (without facts.lossless)
     const { rows: [album1] } = await db.query<{ id: string }>(
       `insert into work (kind, title, year, genres, metadata, added_at, status)
        values ('album', 'Hurry Up, We''re Dreaming', 2011, '{Synth-Pop,Electronic}', '{"artistName":"M83"}', now(), 'active')
@@ -54,6 +54,18 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
        values ($1, array[$2::uuid], '/music/M83/02 Midnight City.flac', 64000000, '{"lossless":true,"mediaInfo":{"musicFormat":"flac-24bit","audioBitDepth":24,"audioSampleRateKhz":96,"bitrateKbps":2840}}')
        returning id`,
       [album1!.id, u1!.id],
+    );
+    const { rows: [u1b] } = await db.query<{ id: string }>(
+      `insert into unit (work_id, kind, numbering, title, metadata)
+       values ($1, 'track', '{"disc":1,"track":1}', 'Intro', '{"lengthMs":322000}')
+       returning id`,
+      [album1!.id],
+    );
+    const { rows: [f1b] } = await db.query<{ id: string }>(
+      `insert into file (work_id, unit_ids, path, size, facts)
+       values ($1, array[$2::uuid], '/music/M83/01 Intro.m4a', 38000000, '{"mediaInfo":{"musicFormat":"alac","audioBitDepth":16,"audioSampleRateKhz":44.1,"bitrateKbps":940}}')
+       returning id`,
+      [album1!.id, u1b!.id],
     );
 
     const { rows: [album2] } = await db.query<{ id: string }>(
@@ -124,12 +136,18 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
     assert.equal(likesList.items[0].lossless, true);
     assert.equal(likesList.items[0].bitDepth, 24);
 
-    // 2. Focus Tracks API: filter by quality=hires, quality=lossy, liked=true, q
+    // 2. Focus Tracks API: filter by quality=hires, quality=lossless (incl. probed ALAC .m4a), quality=lossy, liked=true, workId, q
     const allTracks = (await app.inject({ method: 'GET', url: '/api/music/tracks', headers })).json();
-    assert.equal(allTracks.total, 2);
+    assert.equal(allTracks.total, 3);
     assert.equal(allTracks.facets.hiresCount, 1);
-    assert.equal(allTracks.facets.losslessCount, 1);
+    assert.equal(allTracks.facets.losslessCount, 2);
     assert.equal(allTracks.facets.likedCount, 1);
+
+    const albumScoped = (await app.inject({ method: 'GET', url: `/api/music/tracks?workId=${album1!.id}`, headers })).json();
+    assert.equal(albumScoped.filteredTotal, 2);
+    assert.equal(albumScoped.items[0].fileId, f1b!.id, 'album-scoped query orders by disc/track asc (track 1 first)');
+    assert.equal(albumScoped.items[0].lossless, true, 'probed ALAC .m4a classified as lossless');
+    assert.equal(albumScoped.items[1].fileId, f1!.id);
 
     const hiResTracks = (await app.inject({ method: 'GET', url: '/api/music/tracks?quality=hires', headers })).json();
     assert.equal(hiResTracks.filteredTotal, 1);
@@ -145,7 +163,24 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
     assert.equal(likedTracks.filteredTotal, 1);
     assert.equal(likedTracks.items[0].title, 'Midnight City');
 
-    // 3. Playlist pinning, folder assignment, M3U8 export, and Acquire Missing
+    // Non-admin member Bob can write & delete his own likes (MEMBER_WRITES) including non-UUID file:custom targets.
+    const bobHeaders = { 'x-api-key': 'key-bob' };
+    const bobLike = await app.inject({
+      method: 'PUT',
+      url: '/api/music/likes',
+      headers: bobHeaders,
+      payload: { kind: 'track', targetId: 'file:custom', title: 'Custom Track', artistName: 'Indie Artist' },
+    });
+    assert.equal(bobLike.statusCode, 200);
+    const bobDel = await app.inject({
+      method: 'DELETE',
+      url: `/api/music/likes/track/${encodeURIComponent('file:custom')}`,
+      headers: bobHeaders,
+    });
+    assert.equal(bobDel.statusCode, 200);
+    assert.equal(bobDel.json().removed, true);
+
+    // 3. Playlist pinning, folder assignment, metadata PATCH preserving Studio fields, M3U8 export, approval-gated & admin Acquire Missing, and file reconciliation
     const pl = (await app.inject({
       method: 'POST',
       url: '/api/music/playlists',
@@ -169,6 +204,15 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
     assert.equal(pinRes.json().pinned, true);
     assert.equal(pinRes.json().folderName, 'Night Vibes');
 
+    const patchMeta = (await app.inject({
+      method: 'PATCH',
+      url: `/api/music/playlists/${pl.id}`,
+      headers,
+      payload: { description: 'Updated desc' },
+    })).json();
+    assert.equal(patchMeta.pinned, true, 'metadata PATCH preserves pinned');
+    assert.equal(patchMeta.folderName, 'Night Vibes', 'metadata PATCH preserves folderName');
+
     const plList = (await app.inject({ method: 'GET', url: '/api/music/playlists', headers })).json();
     assert.equal(plList.playlists[0].pinned, true);
     assert.equal(plList.playlists[0].folderName, 'Night Vibes');
@@ -178,18 +222,38 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
     assert.ok(m3uRes.body.includes('#EXTM3U'));
     assert.ok(m3uRes.body.includes('/music/M83/02 Midnight City.flac'));
 
+    // Non-admin requester Bob triggers pending request (not immediate download).
+    const bobAcqRes = await app.inject({ method: 'POST', url: `/api/music/playlists/${pl.id}/acquire-missing`, headers: bobHeaders });
+    assert.equal(bobAcqRes.statusCode, 200);
+    assert.equal(bobAcqRes.json().queued, 0);
+    assert.equal(bobAcqRes.json().requested, 1);
+
+    // Admin Alice triggers immediate acquisition; then simulate imported file on that work & verify playlist reconciliation.
     const acqRes = await app.inject({ method: 'POST', url: `/api/music/playlists/${pl.id}/acquire-missing`, headers });
     assert.equal(acqRes.statusCode, 200);
     assert.equal(acqRes.json().totalMissing, 1);
     assert.equal(acqRes.json().queued, 1);
 
+    const { rows: [recWork] } = await db.query<{ work_id: string }>(
+      `select work_id from external_id where provider = 'musicbrainz' and namespace = 'recording' and lower(value) = lower($1)`,
+      [fakeRecMbid],
+    );
+    const { rows: [acqFile] } = await db.query<{ id: string }>(
+      `insert into file (work_id, path, size, facts) values ($1, '/music/Tame Impala/Borderline.flac', 32000000, '{"lossless":true}') returning id`,
+      [recWork!.work_id],
+    );
+    const plAfterImport = (await app.inject({ method: 'GET', url: `/api/music/playlists/${pl.id}`, headers })).json();
+    assert.equal(plAfterImport.tracks[1].fileId, acqFile!.id, 'playlist GET resolves newly acquired file');
+    const acqAgain = (await app.inject({ method: 'POST', url: `/api/music/playlists/${pl.id}/acquire-missing`, headers })).json();
+    assert.equal(acqAgain.totalMissing, 0, 'reconciled track is not selected for acquisition again');
+
     // 4. Studio Home summary
     const homeRes = await app.inject({ method: 'GET', url: '/api/music/studio/home', headers });
     assert.equal(homeRes.statusCode, 200);
     const home = homeRes.json();
-    assert.equal(home.stats.totalTracks, 2);
+    assert.equal(home.stats.totalTracks, 4);
     assert.equal(home.stats.likedCount, 1);
-    assert.equal(home.stats.losslessPct, 50);
+    assert.equal(home.stats.losslessPct, 75);
     assert.equal(home.stats.hiresCount, 1);
     assert.equal(home.quickAccess[0].kind, 'liked');
     assert.equal(home.quickAccess[1].kind, 'playlist');

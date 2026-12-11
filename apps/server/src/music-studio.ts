@@ -8,6 +8,7 @@ import { can, type User } from './auth.ts';
 import { publish } from './jobs.ts';
 import { addAlbum, addTrack, COVER, musicBrainz, streamableAudioSql } from './music.ts';
 import { visibleTo } from './plays.ts';
+import { createMusicRequest } from './routes-people.ts';
 
 const UUID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
 const UUID_TEST = new RegExp(UUID_RE, 'i');
@@ -62,7 +63,7 @@ export type MusicLikeItem = {
 const ownerKeyOf = (user: User | undefined) => user?.id ?? 'local';
 const isAdminUser = (user: User | undefined) => !user || can(user, 'admin');
 
-const LOSSLESS_SQL = `(lower(f.path) like '%.flac' or lower(f.path) like '%.alac' or lower(f.path) like '%.wav' or coalesce((f.facts->>'lossless')::boolean, false))`;
+const LOSSLESS_SQL = `(lower(f.path) like '%.flac' or lower(f.path) like '%.alac' or lower(f.path) like '%.wav' or lower(coalesce(f.facts->'mediaInfo'->>'musicFormat', '')) in ('flac', 'flac-24bit', 'alac', 'wav') or coalesce((f.facts->>'lossless')::boolean, false))`;
 const BIT_DEPTH_SQL = `coalesce(case when (f.facts->'mediaInfo'->>'audioBitDepth') ~ '^\\d+$' then (f.facts->'mediaInfo'->>'audioBitDepth')::int end, case when (f.facts->>'bitDepth') ~ '^\\d+$' then (f.facts->>'bitDepth')::int end)`;
 const SAMPLE_RATE_SQL = `case when (f.facts->'mediaInfo'->>'audioSampleRateKhz') ~ '^\\d+(\\.\\d+)?$' then (f.facts->'mediaInfo'->>'audioSampleRateKhz')::float8 end`;
 const BITRATE_SQL = `case when (f.facts->'mediaInfo'->>'bitrateKbps') ~ '^\\d+$' then (f.facts->'mediaInfo'->>'bitrateKbps')::int end`;
@@ -289,7 +290,8 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   }, async (req) => {
     const ownerKey = ownerKeyOf(req.user);
     const targetId = req.params.targetId;
-    const rawFileId = targetId.startsWith('file:') ? targetId.slice(5) : UUID_TEST.test(targetId) ? targetId : null;
+    const candidateUuid = targetId.startsWith('file:') ? targetId.slice(5) : targetId;
+    const rawFileId = UUID_TEST.test(candidateUuid) ? candidateUuid : null;
     const res = rawFileId && req.params.kind === 'track'
       ? await db.query(
         `delete from music_like where owner_key = $1 and kind = $2 and (target_id = $3 or target_id = $4 or file_id = $5::uuid)`,
@@ -307,6 +309,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   app.get<{
     Querystring: {
       q?: string;
+      workId?: string;
       genre?: string;
       decade?: number;
       quality?: 'all' | 'hires' | 'lossless' | 'lossy';
@@ -324,6 +327,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         additionalProperties: false,
         properties: {
           q: { type: 'string', maxLength: 200 },
+          workId: { type: 'string', pattern: UUID_RE },
           genre: { type: 'string', maxLength: 100 },
           decade: { type: 'integer', minimum: 1900, maximum: 2100 },
           quality: { enum: ['all', 'hires', 'lossless', 'lossy'] },
@@ -340,6 +344,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const ownerKey = ownerKeyOf(req.user);
     const viewerId = req.user && !can(req.user, 'admin') ? req.user.id : null;
     const q = req.query.q?.trim() || null;
+    const workIdFilter = req.query.workId?.trim() || null;
     const genre = req.query.genre?.trim() || null;
     const decade = req.query.decade ?? null;
     const quality = req.query.quality ?? 'all';
@@ -408,6 +413,10 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
 
     const where: string[] = [];
     const params: unknown[] = [ownerKey, viewerId];
+    if (workIdFilter) {
+      params.push(workIdFilter);
+      where.push(`"workId" = $${params.length}::uuid`);
+    }
     if (q) {
       params.push(`%${q}%`);
       const p = `$${params.length}`;
@@ -429,8 +438,9 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
 
     const whereSql = where.length ? `where ${where.join(' and ')}` : '';
     const d = dir === 'asc' ? 'asc' : 'desc';
-    const orderSql =
-      sort === 'title' ? `lower(title) ${d}, lower("artistName") asc`
+    const orderSql = workIdFilter && !req.query.sort
+      ? `disc_num asc, track_num asc, "fileId" asc`
+      : sort === 'title' ? `lower(title) ${d}, lower("artistName") asc`
         : sort === 'artist' ? `lower("artistName") ${d}, lower(coalesce("albumTitle", '')) asc, disc_num asc, track_num asc`
           : sort === 'album' ? `lower(coalesce("albumTitle", '')) ${d}, disc_num asc, track_num asc`
             : sort === 'year' ? `year ${d} nulls last, lower(title) asc`
@@ -661,7 +671,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     };
   });
 
-  /** One-click Muse Superpower: queue downloads for every unowned track in a playlist. */
+  /** One-click Muse Superpower: queue downloads (or submit approval requests for non-admin requesters) for unowned tracks in a playlist. */
   app.post<{ Params: { id: string } }>('/api/music/playlists/:id/acquire-missing', {
     schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: UUID_RE } } } },
   }, async (req, reply) => {
@@ -672,6 +682,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     if (!access.exists) return reply.code(404).send({ error: 'Playlist not found' });
     if (!access.canView) return reply.code(403).send({ error: 'You do not have access to this playlist' });
 
+    // Filter to entries that have a valid MusicBrainz recording/album ID AND are not already resolved to an owned audio file BEFORE applying LIMIT 25.
     const { rows: missing } = await db.query<{
       id: string;
       mbid: string | null;
@@ -681,52 +692,101 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       album_title: string | null;
       duration_ms: number | null;
     }>(
-      `select id, mbid, album_mbid, title, artist_name, album_title, duration_ms
-         from music_playlist_track
-        where playlist_id = $1 and file_id is null
-        order by position asc
+      `select t.id, t.mbid, t.album_mbid, t.title, t.artist_name, t.album_title, t.duration_ms
+         from music_playlist_track t
+        where t.playlist_id = $1
+          and t.file_id is null
+          and (t.mbid ~* $2 or t.album_mbid ~* $2)
+          and not exists (
+            select 1
+              from file f
+              join work w on w.id = f.work_id and w.status = 'active' and w.added_at is not null and w.kind in ('album', 'track')
+              left join unit un on un.id = f.unit_ids[1]
+              left join external_id te on te.work_id = w.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+              left join external_id ae on ae.work_id = w.id and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
+             where ${streamableAudioSql('f')}
+               and (
+                 (t.mbid is not null and (lower(te.value) = lower(t.mbid) or lower(un.metadata->>'recordingMbid') = lower(t.mbid)))
+                 or (t.work_id is not null and w.id = t.work_id and (w.kind = 'track' or lower(coalesce(un.title, '')) = lower(t.title)))
+                 or (t.album_mbid is not null and lower(ae.value) = lower(t.album_mbid) and lower(coalesce(un.title, '')) = lower(t.title))
+               )
+          )
+        order by t.position asc
         limit 25`,
-      [req.params.id],
+      [req.params.id, UUID_RE],
     );
     if (!missing.length) {
-      return { totalMissing: 0, queued: 0, skipped: 0, errors: [] as string[] };
+      return { totalMissing: 0, queued: 0, requested: 0, skipped: 0, errors: [] as string[] };
     }
 
-    const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
+    const adminDirect = isAdminUser(req.user);
+    const { rows: [root] } = adminDirect
+      ? await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`)
+      : { rows: [] as { id: string }[] };
     let queued = 0;
+    let requested = 0;
     let skipped = 0;
     const errors: string[] = [];
     const seenAlbums = new Set<string>();
 
     for (const t of missing) {
       try {
-        if (t.mbid && UUID_TEST.test(t.mbid)) {
-          await addTrack(db, mb, t.mbid, root?.id ?? null, {
-            title: t.title,
-            artistName: t.artist_name,
-            albumTitle: t.album_title,
-            albumMbid: t.album_mbid && UUID_TEST.test(t.album_mbid) ? t.album_mbid : null,
-            lengthMs: t.duration_ms,
-          });
-          queued++;
-        } else if (t.album_mbid && UUID_TEST.test(t.album_mbid)) {
-          const key = t.album_mbid.toLowerCase();
+        const hasRec = Boolean(t.mbid && UUID_TEST.test(t.mbid));
+        const hasAlb = Boolean(t.album_mbid && UUID_TEST.test(t.album_mbid));
+        if (!hasRec && hasAlb) {
+          const key = t.album_mbid!.toLowerCase();
           if (seenAlbums.has(key)) {
             skipped++;
             continue;
           }
           seenAlbums.add(key);
-          await addAlbum(db, mb, t.album_mbid, root?.id ?? null);
+        }
+
+        if (adminDirect) {
+          const workId = hasRec
+            ? await addTrack(db, mb, t.mbid!, root?.id ?? null, {
+              title: t.title,
+              artistName: t.artist_name,
+              albumTitle: t.album_title,
+              albumMbid: hasAlb ? t.album_mbid : null,
+              lengthMs: t.duration_ms,
+            })
+            : await addAlbum(db, mb, t.album_mbid!, root?.id ?? null);
+          await db.query(`update music_playlist_track set work_id = coalesce(work_id, $2) where id = $1`, [t.id, workId]);
           queued++;
         } else {
-          skipped++;
+          // Non-admin household members go through the standard music request & approval policy.
+          const res = await createMusicRequest(db, f, req.user, {
+            type: hasRec ? 'track' : 'album',
+            mbid: hasRec ? t.mbid! : t.album_mbid!,
+            title: t.title,
+            artistName: t.artist_name,
+            albumTitle: t.album_title ?? undefined,
+            albumMbid: hasAlb ? t.album_mbid! : undefined,
+            note: `Requested from playlist “${access.title}”`,
+          });
+          if (res.code === 409) {
+            skipped++;
+          } else if (res.code >= 400) {
+            const msg = typeof (res.body as { error?: unknown })?.error === 'string'
+              ? (res.body as { error: string }).error
+              : `HTTP ${res.code}`;
+            errors.push(`${t.title}: ${msg}`);
+          } else {
+            const body = res.body as { status?: string; workId?: string };
+            if (body.workId) {
+              await db.query(`update music_playlist_track set work_id = coalesce(work_id, $2) where id = $1`, [t.id, body.workId]);
+            }
+            if (body.status === 'approved') queued++;
+            else requested++;
+          }
         }
       } catch (err) {
         errors.push(`${t.title}: ${(err as Error).message}`);
       }
     }
 
-    return { totalMissing: missing.length, queued, skipped, errors };
+    return { totalMissing: missing.length, queued, requested, skipped, errors };
   });
 
   /** Export any playlist as Extended M3U8. */
@@ -738,9 +798,26 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     if (!access.canView) return reply.code(403).send({ error: 'You do not have access to this playlist' });
 
     const { rows } = await db.query<{ title: string; artist_name: string; duration_ms: number | null; file_path: string | null }>(
-      `select t.title, t.artist_name, t.duration_ms, f.path as file_path
+      `select t.title, t.artist_name, t.duration_ms, coalesce(f.path, rf.path) as file_path
          from music_playlist_track t
          left join file f on f.id = t.file_id
+         left join lateral (
+           select f2.path
+             from file f2
+             join work w on w.id = f2.work_id and w.status = 'active' and w.added_at is not null and w.kind in ('album', 'track')
+             left join unit un on un.id = f2.unit_ids[1]
+             left join external_id te on te.work_id = w.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+             left join external_id ae on ae.work_id = w.id and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
+            where t.file_id is null
+              and ${streamableAudioSql('f2')}
+              and (
+                (t.mbid is not null and (lower(te.value) = lower(t.mbid) or lower(un.metadata->>'recordingMbid') = lower(t.mbid)))
+                or (t.work_id is not null and w.id = t.work_id and (w.kind = 'track' or lower(coalesce(un.title, '')) = lower(t.title)))
+                or (t.album_mbid is not null and lower(ae.value) = lower(t.album_mbid) and lower(coalesce(un.title, '')) = lower(t.title))
+              )
+            order by f2.size desc
+            limit 1
+         ) rf on true
         where t.playlist_id = $1
         order by t.position asc, t.added_at asc`,
       [req.params.id],

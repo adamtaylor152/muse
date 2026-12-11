@@ -730,6 +730,7 @@ async function crossfadeToIndex(
   setPreview({
     ...track,
     ...playerPrefs,
+    eq: eqConfig,
     isFullTrack: true,
     url: streamUrl,
     loading: false,
@@ -742,6 +743,8 @@ async function crossfadeToIndex(
     queueIndex: index,
     lyricsOpen: previewState?.lyricsOpen ?? Boolean(drawers.lyricsOpen),
     queueOpen: previewState?.queueOpen ?? Boolean(drawers.queueOpen),
+    eqOpen: previewState?.eqOpen,
+    stageOpen: previewState?.stageOpen,
   });
 
   const startedAt = Date.now();
@@ -770,9 +773,12 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
   const lyricsOpen = Boolean(drawers.lyricsOpen);
   const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
+  const stageOpen = Boolean(previewState?.stageOpen);
+  const eqOpen = Boolean(previewState?.eqOpen);
   setPreview({
     ...track,
     ...playerPrefs,
+    eq: eqConfig,
     isFullTrack,
     loading: true,
     playing: false,
@@ -784,6 +790,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     queueIndex: index,
     lyricsOpen,
     queueOpen,
+    eqOpen,
+    stageOpen,
   });
 
   const handleFailure = (msg: string) => {
@@ -795,6 +803,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       setPreview({
         ...track,
         ...playerPrefs,
+        eq: eqConfig,
         isFullTrack,
         url: undefined,
         loading: false,
@@ -807,6 +816,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
         queueIndex: index,
         lyricsOpen: previewState?.lyricsOpen ?? lyricsOpen,
         queueOpen: previewState?.queueOpen ?? queueOpen,
+        eqOpen: previewState?.eqOpen ?? eqOpen,
+        stageOpen: previewState?.stageOpen ?? stageOpen,
       });
     } else {
       setPreview(null);
@@ -851,6 +862,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     setPreview({
       ...track,
       ...playerPrefs,
+      eq: eqConfig,
       isFullTrack,
       url: streamUrl,
       loading: false,
@@ -863,6 +875,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       queueIndex: index,
       lyricsOpen: previewState?.lyricsOpen ?? lyricsOpen,
       queueOpen: previewState?.queueOpen ?? queueOpen,
+      eqOpen: previewState?.eqOpen ?? eqOpen,
+      stageOpen: previewState?.stageOpen ?? stageOpen,
     });
   } catch {
     if (seq !== previewSeq) return;
@@ -938,36 +952,65 @@ export function togglePlayerStage(force?: boolean) {
   setPreview({ ...previewState, stageOpen: next });
 }
 
-// ---------- Reactive Music Likes Store (Synced with /api/music/likes) ----------
-type LikesSnapshot = { keys: Set<string>; trackCount: number; loaded: boolean };
-let likesSnap: LikesSnapshot = { keys: new Set(), trackCount: 0, loaded: false };
+// ---------- Reactive Music Likes Store (Profile-Scoped, Serialized & Mutation-Versioned) ----------
+type LikesSnapshot = { profileKey: string; keys: Set<string>; trackCount: number; loaded: boolean; failedAt: number | null };
+let likesSnap: LikesSnapshot = { profileKey: '', keys: new Set(), trackCount: 0, loaded: false, failedAt: null };
 let likesFetchInFlight: Promise<void> | null = null;
+let likesProfileSeq = 0;
+let likesMutationSeq = 0;
+const likeWriteQueues = new Map<string, Promise<void>>();
 const likesSubs = new Set<() => void>();
 const emitLikes = () => likesSubs.forEach((l) => l());
 
-export function refreshMusicLikes() {
+function ensureLikesProfile(profileKey: string) {
+  if (likesSnap.profileKey === profileKey) return;
+  likesProfileSeq += 1;
+  likesMutationSeq += 1;
+  likesFetchInFlight = null;
+  likeWriteQueues.clear();
+  likesSnap = { profileKey, keys: new Set(), trackCount: 0, loaded: false, failedAt: null };
+  emitLikes();
+}
+
+export function refreshMusicLikes(profileKey = likesSnap.profileKey || 'local') {
+  ensureLikesProfile(profileKey);
   if (likesFetchInFlight) return likesFetchInFlight;
-  likesFetchInFlight = api<{ keys: string[]; trackCount: number }>('/music/likes/keys')
+  const reqProfileSeq = likesProfileSeq;
+  const reqMutSeq = likesMutationSeq;
+  const p = api<{ keys: string[]; trackCount: number }>('/music/likes/keys')
     .then((d) => {
-      likesSnap = { keys: new Set(d.keys), trackCount: d.trackCount, loaded: true };
+      if (reqProfileSeq !== likesProfileSeq) return;
+      if (reqMutSeq !== likesMutationSeq) {
+        // Newer optimistic mutations happened while fetching; do not clobber them.
+        return;
+      }
+      likesSnap = { profileKey, keys: new Set(d.keys), trackCount: d.trackCount, loaded: true, failedAt: null };
       emitLikes();
     })
     .catch(() => {
-      likesSnap = { ...likesSnap, loaded: true };
+      if (reqProfileSeq !== likesProfileSeq) return;
+      likesSnap = { ...likesSnap, loaded: false, failedAt: Date.now() };
       emitLikes();
     })
     .finally(() => {
-      likesFetchInFlight = null;
+      if (likesFetchInFlight === p) likesFetchInFlight = null;
     });
-  return likesFetchInFlight;
+  likesFetchInFlight = p;
+  return p;
 }
 
 export function useMusicLikes() {
+  const me = useMe();
+  const profileKey = me?.id ?? 'local';
   const snap = useSyncExternalStore((l) => (likesSubs.add(l), () => likesSubs.delete(l)), () => likesSnap);
   useEffect(() => {
-    if (!likesSnap.loaded && !likesFetchInFlight) void refreshMusicLikes();
-  }, []);
-  return snap;
+    ensureLikesProfile(profileKey);
+    const shouldRetry = snap.failedAt === null || Date.now() - snap.failedAt > 10_000;
+    if ((!likesSnap.loaded || likesSnap.profileKey !== profileKey) && shouldRetry && !likesFetchInFlight) {
+      void refreshMusicLikes(profileKey);
+    }
+  }, [profileKey, snap.failedAt]);
+  return snap.profileKey === profileKey ? snap : { profileKey, keys: new Set<string>(), trackCount: 0, loaded: false, failedAt: null };
 }
 
 export function trackLikeTargetId(track: { key?: string; fileId?: string | null; mbid?: string | null }): string {
@@ -996,54 +1039,67 @@ export async function toggleTrackLike(track: {
 }) {
   const targetId = trackLikeTargetId(track);
   if (!targetId) return;
-  const currentlyLiked = isTrackLiked(likesSnap, track);
+  const reqProfileSeq = likesProfileSeq;
+  const wantLiked = !isTrackLiked(likesSnap, track);
+  likesMutationSeq += 1;
+
   const nextKeys = new Set(likesSnap.keys);
-  if (currentlyLiked) {
+  if (!wantLiked) {
     nextKeys.delete(`track:${targetId}`);
     if (track.fileId) {
       nextKeys.delete(`track:file:${track.fileId}`);
       nextKeys.delete(`track:${track.fileId}`);
     }
-    likesSnap = { keys: nextKeys, trackCount: Math.max(0, likesSnap.trackCount - 1), loaded: true };
-    emitLikes();
-    try {
-      await api(`/music/likes/track/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
-      toast(`Removed “${track.title}” from Liked Songs.`);
-    } catch (e) {
-      void refreshMusicLikes();
-      toast((e as Error).message);
-    }
+    likesSnap = { ...likesSnap, keys: nextKeys, trackCount: Math.max(0, likesSnap.trackCount - 1), loaded: true, failedAt: null };
   } else {
     nextKeys.add(`track:${targetId}`);
     if (track.fileId) {
       nextKeys.add(`track:file:${track.fileId}`);
       nextKeys.add(`track:${track.fileId}`);
     }
-    likesSnap = { keys: nextKeys, trackCount: likesSnap.trackCount + 1, loaded: true };
-    emitLikes();
-    try {
-      await api('/music/likes', {
-        method: 'PUT',
-        json: {
-          kind: 'track',
-          targetId,
-          title: track.title,
-          artistName: track.artist,
-          albumTitle: track.album ?? null,
-          coverUrl: track.coverUrl ?? null,
-          fileId: track.fileId ?? null,
-          workId: track.workId ?? null,
-          mbid: track.mbid ?? null,
-          albumMbid: track.albumMbid ?? null,
-          durationMs: track.durationMs ?? null,
-        },
-      });
-      toast(`Saved “${track.title}” to Liked Songs.`);
-    } catch (e) {
-      void refreshMusicLikes();
-      toast((e as Error).message);
-    }
+    likesSnap = { ...likesSnap, keys: nextKeys, trackCount: likesSnap.trackCount + 1, loaded: true, failedAt: null };
   }
+  emitLikes();
+
+  // Serialize writes per targetId so rapid like/unlike clicks always reach the server in click order.
+  const prev = likeWriteQueues.get(targetId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(async () => {
+    if (reqProfileSeq !== likesProfileSeq) return;
+    try {
+      if (!wantLiked) {
+        await api(`/music/likes/track/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
+        if (reqProfileSeq === likesProfileSeq) toast(`Removed “${track.title}” from Liked Songs.`);
+      } else {
+        await api('/music/likes', {
+          method: 'PUT',
+          json: {
+            kind: 'track',
+            targetId,
+            title: track.title,
+            artistName: track.artist,
+            albumTitle: track.album ?? null,
+            coverUrl: track.coverUrl ?? null,
+            fileId: track.fileId ?? null,
+            workId: track.workId ?? null,
+            mbid: track.mbid ?? null,
+            albumMbid: track.albumMbid ?? null,
+            durationMs: track.durationMs ?? null,
+          },
+        });
+        if (reqProfileSeq === likesProfileSeq) toast(`Saved “${track.title}” to Liked Songs.`);
+      }
+    } catch (e) {
+      if (reqProfileSeq === likesProfileSeq) {
+        void refreshMusicLikes(likesSnap.profileKey || 'local');
+        toast((e as Error).message);
+      }
+    }
+  });
+  const tracked = next.finally(() => {
+    if (likeWriteQueues.get(targetId) === tracked) likeWriteQueues.delete(targetId);
+  });
+  likeWriteQueues.set(targetId, tracked);
+  return tracked;
 }
 
 export function formatQualityLabel(track: {
@@ -1528,18 +1584,45 @@ function PlayerEqDrawer({ eq }: { eq: EqConfig }) {
 }
 
 function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; accentRgb: string; liked: boolean }) {
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const exitBtnRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    exitBtnRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') togglePlayerStage(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        togglePlayerStage(false);
+        return;
+      }
+      if (e.key === 'Tab' && overlayRef.current) {
+        const focusables = [...overlayRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        )];
+        if (!focusables.length) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      prev?.focus();
+    };
   }, []);
   const hasQueue = cur.queue.length > 1;
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   return (
     <div
+      ref={overlayRef}
       className="music-stage-overlay"
       role="dialog"
       aria-modal="true"
@@ -1554,7 +1637,7 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
           {cur.eq?.normalize && <span className="tag">Normalized</span>}
           {cur.crossfadeSec > 0 && <span className="tag">Crossfade {cur.crossfadeSec}s</span>}
         </div>
-        <button type="button" className="pill pill-glass pill-sm" onClick={() => togglePlayerStage(false)}>
+        <button ref={exitBtnRef} type="button" className="pill pill-glass pill-sm" onClick={() => togglePlayerStage(false)}>
           Exit Stage (Esc)
         </button>
       </div>
