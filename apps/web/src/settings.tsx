@@ -16,6 +16,7 @@ import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
 import { BacklogHunterPanel, Companion4kPanel, IndexerOpsPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
 import { RequestRulesAndSeasonPackPanel, StorageAutopilotAndAlertsPanel } from './movies-tv-power.tsx';
+import { SmartHomePanel } from './smart-home-panel.tsx';
 
 function QualitySection() {
   return (
@@ -1240,6 +1241,7 @@ function Indexers() {
     <BacklogHunterPanel />
     <RequestRulesAndSeasonPackPanel />
     <StorageAutopilotAndAlertsPanel />
+    <SmartHomePanel />
     <ReleasePushPanel />
     <ExternalAppsBridgePanel />
     <ConfigPanel section="indexing" />
