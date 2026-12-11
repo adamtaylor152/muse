@@ -30,6 +30,7 @@ import { syncPlexWatched } from './watched.ts';
 import { syncLists, syncSubscription } from './lists.ts';
 import { syncMusicLists, syncMusicSubscription } from './music-lists.ts';
 import { checkMusicRadar, runScheduledSmartMixSync, syncListenBrainzScrobbles } from './music-power.ts';
+import { runConcertAlertsCheck, runListenBrainzPlaylistAutoSync } from './music-automation.ts';
 import { sendAllTraktHistory, trakt as traktClient } from './trakt.ts';
 import type { Aggregator } from '@muse/cache';
 import { librarySnapshot } from './stats.ts';
@@ -173,6 +174,8 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'music-radar': async () => { await checkMusicRadar(db, musicF); },
     'sync-smart-mixes': async () => { await runScheduledSmartMixSync(db, musicF); },
+    'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
+    'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
     'sync-list': async ({ id }) => { await syncSubscription(lists, String(id)); },
     'sync-music-list': async ({ id }) => { await syncMusicSubscription(db, musicF, String(id), agg); },
     backup: async () => backupJob(db),
