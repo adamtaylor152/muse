@@ -639,7 +639,10 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       return (await res.json()) as T;
     },
     /** Triggers an on-demand aggregator refresh via POST /v1/admin/refresh using the operator's ADMIN_TOKEN. */
-    async adminRefresh<T = Record<string, unknown>>(adminToken: string, target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' = 'all'): Promise<T> {
+    async adminRefresh<T = Record<string, unknown>>(
+      adminToken: string,
+      target: 'all' | 'music' | 'lists' | 'anime' | 'imdb' | 'packs' | 'hygiene' | 'r2' | 'art' | 'evict' | 'digest' = 'all',
+    ): Promise<T> {
       const res = await f(`${root}/v1/admin/refresh`, {
         method: 'POST',
         headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
@@ -647,6 +650,45 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         signal: timeout(60_000),
       });
       if (!res.ok) throw Object.assign(new Error(`Aggregator refresh answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
+      return (await res.json()) as T;
+    },
+    /** Lists flagged and revoked installs from GET /v1/admin/installs. */
+    async adminInstalls<T = { flagged: { id: string; reason: string; revoked: boolean; flaggedAt: string }[]; revoked: { id: string; reason: string; revokedAt: string }[] }>(
+      adminToken: string,
+    ): Promise<T> {
+      const res = await f(`${root}/v1/admin/installs`, { headers: { authorization: `Bearer ${adminToken}` }, signal: timeout() });
+      if (!res.ok) throw Object.assign(new Error(`Aggregator installs answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
+      return (await res.json()) as T;
+    },
+    /** Unflags (and unrevokes) an install via POST /v1/admin/installs/:id/unflag. */
+    async adminUnflagInstall<T = { ok: boolean; id: string }>(adminToken: string, id: string): Promise<T> {
+      const res = await f(`${root}/v1/admin/installs/${encodeURIComponent(id)}/unflag`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}` },
+        signal: timeout(),
+      });
+      if (!res.ok) throw Object.assign(new Error(`Aggregator unflag answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
+      return (await res.json()) as T;
+    },
+    /** Revokes an install via POST /v1/admin/installs/:id/revoke. */
+    async adminRevokeInstall<T = { ok: boolean; id: string }>(adminToken: string, id: string, reason?: string): Promise<T> {
+      const res = await f(`${root}/v1/admin/installs/${encodeURIComponent(id)}/revoke`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify(reason ? { reason } : {}),
+        signal: timeout(),
+      });
+      if (!res.ok) throw Object.assign(new Error(`Aggregator revoke answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
+      return (await res.json()) as T;
+    },
+    /** Sends or previews the Discord ops digest via POST /v1/admin/digest. */
+    async adminDigest<T = { ok: boolean; sent: boolean; content: string }>(adminToken: string, dryRun = false): Promise<T> {
+      const res = await f(`${root}/v1/admin/digest${dryRun ? '?dryRun=1' : ''}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}` },
+        signal: timeout(15_000),
+      });
+      if (!res.ok) throw Object.assign(new Error(`Aggregator digest answered ${res.status}`), { statusCode: res.status === 401 || res.status === 404 ? res.status : 502 });
       return (await res.json()) as T;
     },
     /** A fetch for provider images: through the aggregator (15s timeout for slow archive.org redirects), else straight from the image host. */
