@@ -29,7 +29,15 @@ let source: EventSource | undefined;
 function connect() {
   if (source) return;
   source = new EventSource('api/events');
-  for (const type of ['activity', 'attention', 'queue', 'library-import', 'log']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
+  for (const type of ['activity', 'attention', 'queue', 'library-import', 'log', 'music-connect', 'music-jam']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
+}
+/** Tears down and (if listeners remain) recreates the SSE EventSource when auth session changes. */
+export function resetLive() {
+  if (source) {
+    source.close();
+    source = undefined;
+  }
+  if (listeners.size > 0) connect();
 }
 /** Tell this page something changed, as if the server had sent the event (e.g. 'watched' after marking something). */
 export const announce = (type: string) => listeners.forEach((l) => l(type, null));

@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
 import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSwitch, plexHomeUsers, plexUser, type PlexHomeUser } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -18,9 +19,14 @@ type Fetch = typeof fetch;
 
 export type User = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null; ratingCap: string | null; quota: Record<string, { limit: number; days: number }> };
 
+/** Emits session/user authorization invalidations so long-lived SSE streams terminate immediately on logout or role changes. */
+export const authEvents = new EventEmitter();
+authEvents.setMaxListeners(0);
+
 declare module 'fastify' {
   interface FastifyRequest {
     user?: User;
+    sessionTokenHash?: string;
   }
 }
 
@@ -133,13 +139,16 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
   if (typeof apiKey === 'string' && apiKey) return (await db.query<User>(`select ${USER_COLS} from app_user where api_key = $1`, [hashToken(apiKey)])).rows[0];
   const cookie = sessionCookie(req);
   if (!cookie) return undefined;
-  return (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [hashToken(cookie)])).rows[0];
+  const tokenHash = hashToken(cookie);
+  const u = (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [tokenHash])).rows[0];
+  if (u) req.sessionTokenHash = tokenHash;
+  return u;
 }
 
 /** Paths reachable without signing in. */
-const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/];
+const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/command$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -239,6 +248,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (n > 0) return reply.code(409).send({ error: 'MUSE is already set up. Sign in instead.' });
     const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ($1, $2, '{admin}') returning id`, [req.body.username, await hashPassword(req.body.password)]);
     await initWizardIfNew();
+    authEvents.emit('setup-complete');
     await startSession(db, reply, u!.id);
     return reply.code(201).send({ ok: true });
   });
@@ -254,7 +264,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
 
   app.post('/api/auth/logout', async (req, reply) => {
     const cookie = sessionCookie(req);
-    if (cookie) await db.query(`delete from session where token = $1`, [hashToken(cookie)]);
+    if (cookie) {
+      const tokenHash = hashToken(cookie);
+      await db.query(`delete from session where token = $1`, [tokenHash]);
+      authEvents.emit('session-revoked', tokenHash);
+    }
     reply.header('set-cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
     return { ok: true };
   });
@@ -615,6 +629,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
           b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
       );
+      if (r.rowCount && b.roles !== undefined) authEvents.emit('user-revoked', req.params.id);
       return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });
@@ -635,6 +650,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       }
     }
     const r = await db.query(`delete from app_user where id = $1`, [req.params.id]);
+    if (r.rowCount) authEvents.emit('user-revoked', req.params.id);
     return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'User not found' });
   });
 

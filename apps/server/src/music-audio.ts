@@ -529,14 +529,14 @@ export async function sendAudioFileWithRange(
   reply: FastifyReply,
   filePath: string,
   mime: string,
-  opts: { attachmentName?: string; extraHeaders?: Record<string, string> } = {},
+  opts: { attachmentName?: string; extraHeaders?: Record<string, string>; cacheControl?: string } = {},
 ) {
   const st = await stat(filePath).catch(() => null);
   if (!st || !st.isFile()) return reply.code(404).send({ error: 'Audio file missing on disk' });
   const size = st.size;
 
   reply.header('accept-ranges', 'bytes');
-  reply.header('cache-control', 'private, max-age=3600');
+  reply.header('cache-control', opts.cacheControl ?? 'private, max-age=3600');
   reply.header('content-type', mime);
   if (opts.attachmentName) {
     const safeName = opts.attachmentName.replace(/[\r\n"\\]/g, '').trim() || 'audio';
@@ -584,7 +584,7 @@ export async function streamAudioWithProfile(
   req: FastifyRequest,
   reply: FastifyReply,
   file: { id: string; path: string },
-  opts: { profile?: StreamProfile; format?: string; bitrate?: number; offsetSec?: number; attachmentName?: string },
+  opts: { profile?: StreamProfile; format?: string; bitrate?: number; offsetSec?: number; attachmentName?: string; cacheControl?: string },
 ) {
   const ext = extname(file.path).toLowerCase();
   const rawMime = AUDIO_MIME[ext];
@@ -601,6 +601,7 @@ export async function streamAudioWithProfile(
   if (!spec && offsetSec === 0) {
     return sendAudioFileWithRange(req, reply, file.path, rawMime, {
       attachmentName: opts.attachmentName,
+      cacheControl: opts.cacheControl,
       extraHeaders: { 'x-muse-stream-mode': 'direct' },
     });
   }
@@ -637,12 +638,14 @@ export async function streamAudioWithProfile(
     const cachedPath = await getOrCreateTranscodedFile(file.id, file.path, st.mtimeMs, effectiveSpec);
     return sendAudioFileWithRange(req, reply, cachedPath, effectiveSpec.mime, {
       attachmentName: opts.attachmentName,
+      cacheControl: opts.cacheControl,
       extraHeaders: { 'x-muse-stream-mode': `transcode:${effectiveSpec.format}:${effectiveSpec.bitrateKbps}` },
     });
   } catch {
     // Graceful fallback to direct stream if ffmpeg codec is unavailable on host.
     return sendAudioFileWithRange(req, reply, file.path, rawMime, {
       attachmentName: opts.attachmentName,
+      cacheControl: opts.cacheControl,
       extraHeaders: { 'x-muse-stream-mode': 'direct-fallback' },
     });
   }

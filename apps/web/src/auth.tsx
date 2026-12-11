@@ -1,6 +1,6 @@
 // Sign-in gate: first run creates the admin; afterwards local, Plex, Jellyfin or single sign-on.
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
-import { api } from './api.ts';
+import { api, resetLive } from './api.ts';
 import { configureImageCdn } from './data.ts';
 import { Logo } from './logo.tsx';
 import { clearSessionOfflineCaches, setOfflineAccount } from './music-offline.ts';
@@ -14,11 +14,18 @@ type Status = {
 };
 
 let status: Status | undefined;
+let lastAuthIdentity: string | null = null;
 const subs = new Set<() => void>();
 const refresh = async () => {
   status = await api<Status>('/auth/status').catch(() => ({ setup: false, user: null, methods: { local: true, plex: false, jellyfin: false, oidc: false }, offline: true }) as Status);
   configureImageCdn(status.imageCdn);
   const offline = Boolean((status as { offline?: boolean }).offline);
+  const nextIdentity = status.user ? `${status.user.id}:${status.user.roles.join(',')}` : (offline ? 'offline' : 'anon');
+  if (lastAuthIdentity !== null && lastAuthIdentity !== nextIdentity) {
+    // Recreate EventSource whenever signed-in user or role set changes so stale credentials never linger.
+    resetLive();
+  }
+  lastAuthIdentity = nextIdentity;
   if (status.user) setOfflineAccount(status.user.id);
   else if (!offline) setOfflineAccount(null);
   subs.forEach((s) => s());
@@ -31,6 +38,7 @@ export const canDo = (me: Me | undefined, role: string) => !me || me.roles.inclu
 export const signOut = async () => {
   await clearSessionOfflineCaches();
   await api('/auth/logout', { method: 'POST' });
+  resetLive();
   await refresh();
 };
 
@@ -70,7 +78,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [invite, setInvite] = useState(inviteToken);
   useEffect(() => {
     void refresh();
-    const out = () => { void clearSessionOfflineCaches(); void refresh(); };
+    const out = () => { void clearSessionOfflineCaches(); resetLive(); void refresh(); };
     const hash = () => setInvite(inviteToken());
     window.addEventListener('muse:signed-out', out);
     window.addEventListener('hashchange', hash);
