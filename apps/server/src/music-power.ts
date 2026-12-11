@@ -4,7 +4,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { createReadStream } from 'node:fs';
 import { access, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -20,6 +19,7 @@ import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { addAlbum, AUDIO_MIME, CAA_RELEASE_COVER, COVER, envFingerprinter, listenBrainz, mapMusicFiles, musicBrainz, pickPrimaryRelease, streamableAudioSql, syncAlbumTracks } from './music.ts';
+import { streamAudioWithProfile, type StreamProfile, type TranscodeFormat } from './music-audio.ts';
 import { annotateMusicCards, type MusicCard } from './music-discover.ts';
 import { refreshPlays, visibleTo } from './plays.ts';
 import { openFields } from './secrets.ts';
@@ -1685,60 +1685,37 @@ export async function runScheduledSmartMixSync(
 export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { db: pg.Pool; fetch?: Fetch; agg?: Aggregator }) {
   const mb = musicBrainz(f);
 
-  /** Full-track audio streaming for owned music files with HTTP Range (206 Partial Content) support. */
-  app.get<{ Params: { fileId: string } }>('/api/music/stream/:fileId', {
-    schema: { params: { type: 'object', properties: { fileId: { type: 'string', format: 'uuid' } } } },
+  /** Full-track audio streaming for owned music files with HTTP Range (206) and optional adaptive transcoding (`?profile=original|high|medium|low&format=opus|aac|mp3|flac&bitrate=...&offset=...`). */
+  app.get<{
+    Params: { fileId: string };
+    Querystring: { profile?: StreamProfile; format?: TranscodeFormat; bitrate?: number; offset?: number };
+  }>('/api/music/stream/:fileId', {
+    schema: {
+      params: { type: 'object', properties: { fileId: { type: 'string', format: 'uuid' } } },
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          profile: { enum: ['original', 'high', 'medium', 'low'] },
+          format: { enum: ['opus', 'aac', 'mp3', 'flac'] },
+          bitrate: { type: 'integer', minimum: 64, maximum: 320 },
+          offset: { type: 'number', minimum: 0, maximum: 86_400 },
+        },
+      },
+    },
   }, async (req, reply) => {
-    const { rows: [row] } = await db.query<{ path: string }>(
-      `select f.path from file f join work w on w.id = f.work_id
+    const { rows: [row] } = await db.query<{ id: string; path: string }>(
+      `select f.id, f.path from file f join work w on w.id = f.work_id
        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.params.fileId],
     );
     if (!row) return reply.code(404).send({ error: 'Audio file not found' });
-    const mime = AUDIO_MIME[extname(row.path).toLowerCase()];
-    if (!mime) return reply.code(415).send({ error: 'Unsupported audio format' });
-
-    const st = await stat(row.path).catch(() => null);
-    if (!st || !st.isFile()) return reply.code(404).send({ error: 'Audio file missing on disk' });
-    const size = st.size;
-
-    reply.header('accept-ranges', 'bytes');
-    reply.header('cache-control', 'private, max-age=3600');
-    reply.header('content-type', mime);
-
-    const rangeHeader = req.headers.range;
-    if (rangeHeader) {
-      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
-      if (!m || (!m[1] && !m[2])) {
-        reply.header('content-range', `bytes */${size}`);
-        return reply.code(416).send();
-      }
-      let start: number;
-      let end: number;
-      if (!m[1] && m[2]) {
-        const suffix = Number(m[2]);
-        if (!Number.isFinite(suffix) || suffix <= 0) {
-          reply.header('content-range', `bytes */${size}`);
-          return reply.code(416).send();
-        }
-        start = Math.max(0, size - suffix);
-        end = size - 1;
-      } else {
-        start = Number(m[1]);
-        end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-      }
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) {
-        reply.header('content-range', `bytes */${size}`);
-        return reply.code(416).send();
-      }
-      reply.code(206);
-      reply.header('content-range', `bytes ${start}-${end}/${size}`);
-      reply.header('content-length', String(end - start + 1));
-      return reply.send(createReadStream(row.path, { start, end }));
-    }
-
-    reply.header('content-length', String(size));
-    return reply.send(createReadStream(row.path));
+    return streamAudioWithProfile(req, reply, row, {
+      profile: req.query.profile,
+      format: req.query.format,
+      bitrate: req.query.bitrate,
+      offsetSec: req.query.offset,
+    });
   });
 
   /** Dynamic Smart Music Auto-Mixes generated from library files & listening history. */

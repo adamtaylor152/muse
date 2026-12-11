@@ -29,9 +29,40 @@ export type PlayableTrack = {
   bitrateKbps?: number | null;
 };
 
+export type AudioAnalysis = {
+  fileId: string;
+  trackLufs: number | null;
+  trackPeakDb: number | null;
+  trackGainDb: number | null;
+  albumLufs: number | null;
+  albumGainDb: number | null;
+  albumPeakDb: number | null;
+  loudnessRange: number | null;
+  bpm: number | null;
+  musicalKey: string | null;
+  introEndSec: number | null;
+  outroStartSec: number | null;
+  durationSec: number | null;
+  waveformPeaks: number[];
+  analyzedAt: string;
+};
+
+export type AudioMetaRes = {
+  fileId: string;
+  analyzed: boolean;
+  audioFormat: string | null;
+  bitDepth: number | null;
+  sampleRateKhz: number | null;
+  bitrateKbps: number | null;
+  analysis: AudioAnalysis | null;
+};
+
 export type RepeatMode = 'off' | 'all' | 'one';
+export type CrossfadeMode = 'sweet' | 0 | 2 | 4 | 6 | 8;
+export type StreamProfile = 'original' | 'high' | 'medium' | 'low';
 export type PlayerPrefs = {
-  crossfadeSec: 0 | 2 | 4 | 6 | 8;
+  crossfadeSec: CrossfadeMode;
+  streamProfile: StreamProfile;
   repeat: RepeatMode;
   shuffle: boolean;
   volume: number;
@@ -39,35 +70,78 @@ export type PlayerPrefs = {
 };
 
 export type EqPresetName = 'flat' | 'bass' | 'vocal' | 'acoustic' | 'latenight' | 'custom';
+export type NormalizeMode = 'off' | 'auto' | 'track' | 'album';
+export type EqGains10 = [number, number, number, number, number, number, number, number, number, number];
 export type EqConfig = {
   preset: EqPresetName;
-  gains: [number, number, number, number, number]; // dB (-12..+12) at 60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz
+  gains: EqGains10; // dB (-12..+12) across 10 ISO octave bands (32Hz..16kHz)
   normalize: boolean;
+  normalizeMode: NormalizeMode;
 };
 
-export const EQ_FREQS = [60, 230, 910, 3600, 14000] as const;
-export const EQ_LABELS = ['60Hz', '230Hz', '910Hz', '3.6k', '14k'] as const;
-export const EQ_PRESETS: Record<Exclude<EqPresetName, 'custom'>, [number, number, number, number, number]> = {
-  flat: [0, 0, 0, 0, 0],
-  bass: [5, 3, 0, -1, 1],
-  vocal: [-2, 0, 4, 3, 0],
-  acoustic: [2, 1, 1, 2, 3],
-  latenight: [3, 1, -1, -2, -3],
+export const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
+export const EQ_LABELS = ['32', '64', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'] as const;
+export const EQ_PRESETS: Record<Exclude<EqPresetName, 'custom'>, EqGains10> = {
+  flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  bass: [5.5, 5, 3.5, 2, 0.5, 0, -0.5, 0, 1, 1.5],
+  vocal: [-2.5, -2, -1, 0.5, 2.5, 4, 3.5, 2, 0.5, -0.5],
+  acoustic: [2.5, 2, 1.5, 1, 1, 1, 1.5, 2, 2.5, 2],
+  latenight: [3, 2.5, 1.5, 0.5, 0, -0.5, -1.5, -2, -2.5, -3],
 };
+
+export const STREAM_PROFILE_LABELS: Record<StreamProfile, string> = {
+  original: 'Original (Direct)',
+  high: 'High · Opus 256k',
+  medium: 'Medium · Opus 160k',
+  low: 'Data Saver · Opus 96k',
+};
+
+function clampGainDb(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(-12, Math.min(12, Math.round(n * 2) / 2)) : 0;
+}
+
+function migrateLegacy5To10(g: number[]): EqGains10 {
+  const a = clampGainDb(g[0]);
+  const b = clampGainDb(g[1]);
+  const c = clampGainDb(g[2]);
+  const d = clampGainDb(g[3]);
+  const e = clampGainDb(g[4]);
+  return [
+    a,
+    a,
+    clampGainDb((a + b) / 2),
+    b,
+    clampGainDb((b + c) / 2),
+    c,
+    clampGainDb((c + d) / 2),
+    d,
+    clampGainDb((d + e) / 2),
+    e,
+  ];
+}
 
 const EQ_KEY = 'muse.music.eq';
 function loadEq(): EqConfig {
-  const def: EqConfig = { preset: 'flat', gains: [0, 0, 0, 0, 0], normalize: false };
+  const def: EqConfig = { preset: 'flat', gains: [...EQ_PRESETS.flat], normalize: false, normalizeMode: 'off' };
   if (typeof window === 'undefined') return def;
   try {
-    const raw = JSON.parse(window.localStorage.getItem(EQ_KEY) || '{}') as Partial<EqConfig>;
-    const gains = Array.isArray(raw.gains) && raw.gains.length === 5
-      ? raw.gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0))) as EqConfig['gains']
-      : def.gains;
+    const raw = JSON.parse(window.localStorage.getItem(EQ_KEY) || '{}') as Partial<Omit<EqConfig, 'gains'>> & { gains?: unknown };
+    const rawGains = Array.isArray(raw.gains) ? raw.gains : null;
+    const gains: EqGains10 = rawGains && rawGains.length === 10
+      ? rawGains.map(clampGainDb) as EqGains10
+      : rawGains && rawGains.length === 5
+        ? migrateLegacy5To10(rawGains as number[])
+        : [...EQ_PRESETS.flat];
     const preset: EqPresetName = raw.preset && ['flat', 'bass', 'vocal', 'acoustic', 'latenight', 'custom'].includes(raw.preset)
       ? raw.preset
       : 'flat';
-    return { preset, gains, normalize: Boolean(raw.normalize) };
+    const normalizeMode: NormalizeMode = raw.normalizeMode && ['off', 'auto', 'track', 'album'].includes(raw.normalizeMode)
+      ? raw.normalizeMode
+      : raw.normalize
+        ? 'auto'
+        : 'off';
+    return { preset, gains, normalize: normalizeMode !== 'off', normalizeMode };
   } catch {
     return def;
   }
@@ -76,12 +150,37 @@ function loadEq(): EqConfig {
 let eqConfig: EqConfig = loadEq();
 let audioCtx: AudioContext | null = null;
 let eqFilters: BiquadFilterNode[] = [];
-let eqCompressor: DynamicsCompressorNode | null = null;
-let eqMasterGain: GainNode | null = null;
+let eqReplayGain: GainNode | null = null;
+let eqLimiter: DynamicsCompressorNode | null = null;
 const connectedDecks = new WeakSet<HTMLAudioElement>();
 
 function isEqActive(cfg: EqConfig): boolean {
-  return cfg.normalize || cfg.gains.some((g) => Math.abs(g) > 0.05);
+  return (cfg.normalize && cfg.normalizeMode !== 'off') || cfg.gains.some((g) => Math.abs(g) > 0.05);
+}
+
+export function resolveAppliedReplayGain(
+  state: PlayerState | null,
+  cfg: EqConfig = eqConfig,
+): { gainDb: number; source: 'album' | 'track' | 'compressor' | 'bypass' } {
+  if (!cfg.normalize || cfg.normalizeMode === 'off') return { gainDb: 0, source: 'bypass' };
+  const analysis = state?.audioMeta?.analysis;
+  if (analysis) {
+    let useAlbum = cfg.normalizeMode === 'album';
+    if (cfg.normalizeMode === 'auto' && state && state.album) {
+      const prev = state.queue[state.queueIndex - 1];
+      const next = state.queue[state.queueIndex + 1];
+      const samePrev = Boolean(prev?.album && prev.album === state.album && prev.artist === state.artist);
+      const sameNext = Boolean(next?.album && next.album === state.album && next.artist === state.artist);
+      useAlbum = samePrev || sameNext;
+    }
+    if (useAlbum && analysis.albumGainDb != null && Number.isFinite(analysis.albumGainDb)) {
+      return { gainDb: analysis.albumGainDb, source: 'album' };
+    }
+    if (analysis.trackGainDb != null && Number.isFinite(analysis.trackGainDb)) {
+      return { gainDb: analysis.trackGainDb, source: 'track' };
+    }
+  }
+  return { gainDb: 0, source: 'compressor' };
 }
 
 function applyEqNodes() {
@@ -90,12 +189,36 @@ function applyEqNodes() {
   for (let i = 0; i < eqFilters.length; i++) {
     eqFilters[i]!.gain.setTargetAtTime(eqConfig.gains[i] ?? 0, now, 0.03);
   }
-  if (eqCompressor) {
-    eqCompressor.threshold.setTargetAtTime(eqConfig.normalize ? -18 : 0, now, 0.05);
-    eqCompressor.ratio.setTargetAtTime(eqConfig.normalize ? 4 : 1, now, 0.05);
+  const rg = resolveAppliedReplayGain(previewState, eqConfig);
+  if (eqReplayGain) {
+    if (rg.source === 'album' || rg.source === 'track') {
+      const linear = Math.max(0.1, Math.min(4, Math.pow(10, rg.gainDb / 20)));
+      eqReplayGain.gain.setTargetAtTime(linear, now, 0.05);
+    } else if (rg.source === 'compressor') {
+      eqReplayGain.gain.setTargetAtTime(1.12, now, 0.05);
+    } else {
+      eqReplayGain.gain.setTargetAtTime(1, now, 0.05);
+    }
   }
-  if (eqMasterGain) {
-    eqMasterGain.gain.setTargetAtTime(eqConfig.normalize ? 1.15 : 1, now, 0.05);
+  if (eqLimiter) {
+    if (rg.source === 'album' || rg.source === 'track') {
+      // Transparent true-peak safety limiter at -1 dBFS
+      eqLimiter.threshold.setTargetAtTime(-1, now, 0.04);
+      eqLimiter.knee.setTargetAtTime(3, now, 0.04);
+      eqLimiter.ratio.setTargetAtTime(20, now, 0.04);
+      eqLimiter.attack.setTargetAtTime(0.002, now, 0.04);
+      eqLimiter.release.setTargetAtTime(0.1, now, 0.04);
+    } else if (rg.source === 'compressor') {
+      // Fallback gentle dynamic leveling while track is unanalyzed
+      eqLimiter.threshold.setTargetAtTime(-18, now, 0.05);
+      eqLimiter.knee.setTargetAtTime(18, now, 0.05);
+      eqLimiter.ratio.setTargetAtTime(4, now, 0.05);
+      eqLimiter.attack.setTargetAtTime(0.01, now, 0.05);
+      eqLimiter.release.setTargetAtTime(0.2, now, 0.05);
+    } else {
+      eqLimiter.threshold.setTargetAtTime(0, now, 0.05);
+      eqLimiter.ratio.setTargetAtTime(1, now, 0.05);
+    }
   }
 }
 
@@ -115,21 +238,22 @@ function connectAudioEq(el: HTMLAudioElement) {
         const f = audioCtx!.createBiquadFilter();
         f.type = idx === 0 ? 'lowshelf' : idx === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
         f.frequency.value = freq;
-        f.Q.value = 1.1;
+        f.Q.value = idx === 0 || idx === EQ_FREQS.length - 1 ? 0.8 : 1.4;
         f.gain.value = eqConfig.gains[idx] ?? 0;
         return f;
       });
-      eqCompressor = audioCtx.createDynamicsCompressor();
-      eqCompressor.knee.value = 18;
-      eqCompressor.attack.value = 0.01;
-      eqCompressor.release.value = 0.2;
-      eqMasterGain = audioCtx.createGain();
+      eqReplayGain = audioCtx.createGain();
+      eqLimiter = audioCtx.createDynamicsCompressor();
+      eqLimiter.threshold.value = -1;
+      eqLimiter.knee.value = 3;
+      eqLimiter.ratio.value = 20;
+      eqLimiter.attack.value = 0.002;
+      eqLimiter.release.value = 0.1;
       for (let i = 0; i < eqFilters.length - 1; i++) eqFilters[i]!.connect(eqFilters[i + 1]!);
-      eqFilters[eqFilters.length - 1]!.connect(eqCompressor);
-      eqCompressor.connect(eqMasterGain);
-      eqMasterGain.connect(audioCtx.destination);
+      eqFilters[eqFilters.length - 1]!.connect(eqReplayGain);
+      eqReplayGain.connect(eqLimiter);
+      eqLimiter.connect(audioCtx.destination);
     }
-    el.crossOrigin = 'anonymous';
     const src = audioCtx.createMediaElementSource(el);
     src.connect(eqFilters[0]!);
     connectedDecks.add(el);
@@ -141,7 +265,7 @@ function connectAudioEq(el: HTMLAudioElement) {
 }
 
 function saveEq(next: EqConfig) {
-  eqConfig = next;
+  eqConfig = { ...next, normalize: next.normalizeMode !== 'off' };
   try { window.localStorage.setItem(EQ_KEY, JSON.stringify(eqConfig)); } catch { /* quota */ }
   if (audioEl && isEqActive(eqConfig)) connectAudioEq(audioEl);
   else applyEqNodes();
@@ -149,17 +273,21 @@ function saveEq(next: EqConfig) {
 }
 
 export function setEqPreset(preset: Exclude<EqPresetName, 'custom'>) {
-  saveEq({ ...eqConfig, preset, gains: [...EQ_PRESETS[preset]] as EqConfig['gains'] });
+  saveEq({ ...eqConfig, preset, gains: [...EQ_PRESETS[preset]] as EqGains10 });
 }
 
 export function setEqBand(bandIndex: number, db: number) {
-  const next = [...eqConfig.gains] as EqConfig['gains'];
-  next[bandIndex] = Math.max(-12, Math.min(12, Math.round(db * 2) / 2));
+  const next = [...eqConfig.gains] as EqGains10;
+  next[bandIndex] = clampGainDb(db);
   saveEq({ ...eqConfig, preset: 'custom', gains: next });
 }
 
+export function setEqNormalizeMode(normalizeMode: NormalizeMode) {
+  saveEq({ ...eqConfig, normalizeMode, normalize: normalizeMode !== 'off' });
+}
+
 export function toggleEqNormalize() {
-  saveEq({ ...eqConfig, normalize: !eqConfig.normalize });
+  setEqNormalizeMode(eqConfig.normalizeMode === 'off' ? 'auto' : 'off');
 }
 
 export async function startMusicRadio(opts: { artistMbid?: string | null; artist?: string | null; title?: string | null }) {
@@ -182,14 +310,21 @@ export async function startMusicRadio(opts: { artistMbid?: string | null; artist
 
 const PREFS_KEY = 'muse.music.prefs';
 function loadPrefs(): PlayerPrefs {
-  const def: PlayerPrefs = { crossfadeSec: 0, repeat: 'off', shuffle: false, volume: 1, muted: false };
+  const def: PlayerPrefs = { crossfadeSec: 0, streamProfile: 'original', repeat: 'off', shuffle: false, volume: 1, muted: false };
   if (typeof window === 'undefined') return def;
   try {
     const raw = JSON.parse(window.localStorage.getItem(PREFS_KEY) || '{}') as Partial<PlayerPrefs>;
-    const cf = ([0, 2, 4, 6, 8] as const).includes(raw.crossfadeSec as 0) ? (raw.crossfadeSec as PlayerPrefs['crossfadeSec']) : 0;
+    const cf: CrossfadeMode = raw.crossfadeSec === 'sweet'
+      ? 'sweet'
+      : ([0, 2, 4, 6, 8] as const).includes(raw.crossfadeSec as 0)
+        ? (raw.crossfadeSec as CrossfadeMode)
+        : 0;
+    const sp: StreamProfile = raw.streamProfile && (['original', 'high', 'medium', 'low'] as const).includes(raw.streamProfile)
+      ? raw.streamProfile
+      : 'original';
     const rep = raw.repeat === 'all' || raw.repeat === 'one' ? raw.repeat : 'off';
     const vol = typeof raw.volume === 'number' && Number.isFinite(raw.volume) ? Math.max(0, Math.min(1, raw.volume)) : 1;
-    return { crossfadeSec: cf, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted) };
+    return { crossfadeSec: cf, streamProfile: sp, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted) };
   } catch {
     return def;
   }
@@ -204,11 +339,61 @@ function savePrefs(patch: Partial<PlayerPrefs>) {
   if (previewState) setPreview({ ...previewState, ...playerPrefs });
 }
 
-export const setPlayerCrossfade = (crossfadeSec: PlayerPrefs['crossfadeSec']) => savePrefs({ crossfadeSec });
+export const setPlayerCrossfade = (crossfadeSec: CrossfadeMode) => savePrefs({ crossfadeSec });
+export const setPlayerStreamProfile = (streamProfile: StreamProfile) => {
+  savePrefs({ streamProfile });
+  clearPreloadDeck();
+  toast(`Stream quality: ${STREAM_PROFILE_LABELS[streamProfile]} (applies to next track).`);
+};
 export const togglePlayerShuffle = () => savePrefs({ shuffle: !playerPrefs.shuffle });
 export const cyclePlayerRepeat = () => savePrefs({ repeat: playerPrefs.repeat === 'off' ? 'all' : playerPrefs.repeat === 'all' ? 'one' : 'off' });
 export const setPlayerVolume = (volume: number) => savePrefs({ volume: Math.max(0, Math.min(1, volume)), muted: volume <= 0 });
 export const togglePlayerMute = () => savePrefs({ muted: !playerPrefs.muted });
+
+export function musicStreamUrl(fileId: string, profile: StreamProfile = playerPrefs.streamProfile): string {
+  const base = `api/music/stream/${encodeURIComponent(fileId)}`;
+  return profile === 'original' ? base : `${base}?profile=${encodeURIComponent(profile)}`;
+}
+
+const audioMetaCache = new Map<string, AudioMetaRes>();
+const audioMetaInFlight = new Map<string, Promise<AudioMetaRes | null>>();
+function cacheAudioMeta(meta: AudioMetaRes) {
+  if (audioMetaCache.size >= 300 && !audioMetaCache.has(meta.fileId)) {
+    const oldest = audioMetaCache.keys().next().value;
+    if (oldest) audioMetaCache.delete(oldest);
+  }
+  audioMetaCache.set(meta.fileId, meta);
+}
+
+export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } = {}): Promise<AudioMetaRes | null> {
+  const cached = audioMetaCache.get(fileId);
+  if (cached && (cached.analyzed || !opts.analyze)) return Promise.resolve(cached);
+  const inflightKey = `${fileId}:${opts.analyze ? '1' : '0'}`;
+  const existing = audioMetaInFlight.get(inflightKey);
+  if (existing) return existing;
+  const p = api<AudioMetaRes>(`/music/tracks/${encodeURIComponent(fileId)}/audio-meta${opts.analyze ? '?analyze=1' : ''}`)
+    .then((meta) => {
+      cacheAudioMeta(meta);
+      if (previewState?.fileId === fileId) {
+        setPreview({
+          ...previewState,
+          audioMeta: meta,
+          audioFormat: previewState.audioFormat ?? meta.audioFormat,
+          bitDepth: previewState.bitDepth ?? meta.bitDepth,
+          sampleRateKhz: previewState.sampleRateKhz ?? meta.sampleRateKhz,
+          bitrateKbps: previewState.bitrateKbps ?? meta.bitrateKbps,
+        });
+        applyEqNodes();
+      }
+      return meta;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (audioMetaInFlight.get(inflightKey) === p) audioMetaInFlight.delete(inflightKey);
+    });
+  audioMetaInFlight.set(inflightKey, p);
+  return p;
+}
 
 type PlayerState = {
   key: string;
@@ -225,6 +410,7 @@ type PlayerState = {
   bitDepth?: number | null;
   sampleRateKhz?: number | null;
   bitrateKbps?: number | null;
+  audioMeta?: AudioMetaRes | null;
   isFullTrack: boolean;
   url?: string;
   loading: boolean;
@@ -240,7 +426,8 @@ type PlayerState = {
   eqOpen?: boolean;
   stageOpen?: boolean;
   eq?: EqConfig;
-  crossfadeSec: PlayerPrefs['crossfadeSec'];
+  crossfadeSec: CrossfadeMode;
+  streamProfile: StreamProfile;
   repeat: RepeatMode;
   shuffle: boolean;
   volume: number;
@@ -311,6 +498,7 @@ function restoreQueueSession(): PlayerState | null {
     return {
       ...track,
       ...playerPrefs,
+      eq: eqConfig,
       isFullTrack,
       loading: false,
       playing: false,
@@ -582,15 +770,36 @@ function resolveNextQueueIndex(state: PlayerState, manual = false): number {
   return -1;
 }
 
+function computeClientSweetFade(
+  state: PlayerState,
+  nextFileId: string | null | undefined,
+  dur: number,
+): { triggerAtSec: number; fadeSec: number } | null {
+  if (!Number.isFinite(dur) || dur <= 10) return null;
+  const outro = state.audioMeta?.analysis?.outroStartSec;
+  const intro = nextFileId ? audioMetaCache.get(nextFileId)?.analysis?.introEndSec : null;
+  if (typeof outro === 'number' && Number.isFinite(outro) && outro > 4 && outro < dur - 0.8) {
+    const tail = Math.max(1.5, Math.min(8, dur - outro));
+    const lead = typeof intro === 'number' && Number.isFinite(intro) ? Math.max(0.5, Math.min(6, intro)) : 2;
+    const desiredFade = Math.max(2, Math.min(8, Math.round(((tail + lead) / 2) * 10) / 10));
+    const fadeSec = Math.max(1.5, Math.min(desiredFade, dur - outro));
+    const triggerAtSec = Math.max(dur - 8, Math.min(dur - 1.5, dur - fadeSec));
+    return { triggerAtSec, fadeSec };
+  }
+  return { triggerAtSec: dur - 4, fadeSec: 4 };
+}
+
 function maybePreloadNext(state: PlayerState) {
   if (typeof Audio === 'undefined' || !state.playing || crossfadeTimer) return;
   const nextIdx = resolveNextQueueIndex(state, false);
   if (nextIdx < 0 || nextIdx === state.queueIndex) return;
   const nextTrack = state.queue[nextIdx];
   if (!nextTrack?.fileId) return;
-  const nextUrl = `api/music/stream/${encodeURIComponent(nextTrack.fileId)}`;
+  void fetchTrackAudioMeta(nextTrack.fileId, { analyze: false });
+  const nextUrl = musicStreamUrl(nextTrack.fileId);
   if (preloadedNextIndex === nextIdx && preloadedNextUrl === nextUrl) return;
   if (!preloadEl) preloadEl = new Audio();
+  preloadEl.crossOrigin = 'anonymous';
   preloadEl.preload = 'auto';
   preloadEl.src = nextUrl;
   preloadEl.load();
@@ -610,24 +819,29 @@ function attachAudioListeners(el: HTMLAudioElement) {
     const cur = el.currentTime;
     maybeScrobbleCurrent(cur, dur, false);
     const remaining = dur > 0 ? dur - cur : Infinity;
-    if (remaining <= Math.max(10, playerPrefs.crossfadeSec + 4)) maybePreloadNext(previewState);
-    // Smooth dual-deck crossfade when configured and next full track is ready.
-    if (
-      playerPrefs.crossfadeSec > 0
-      && !crossfadeTimer
-      && previewState.playing
-      && dur > playerPrefs.crossfadeSec + 2
-      && remaining > 0.25
-      && remaining <= playerPrefs.crossfadeSec
-    ) {
+    const preloadWindow = playerPrefs.crossfadeSec === 'sweet'
+      ? 14
+      : Math.max(10, playerPrefs.crossfadeSec + 4);
+    if (remaining <= preloadWindow) maybePreloadNext(previewState);
+    // Smooth dual-deck crossfade or Plexamp-style Sweet Fades when configured and next full track is ready.
+    if (!crossfadeTimer && previewState.playing && remaining > 0.35) {
       const nextIdx = resolveNextQueueIndex(previewState, false);
       const nextTrack = nextIdx >= 0 ? previewState.queue[nextIdx] : undefined;
       if (nextTrack?.fileId && nextIdx !== previewState.queueIndex) {
-        void crossfadeToIndex(previewState.queue, nextIdx, playerPrefs.crossfadeSec, {
-          lyricsOpen: previewState.lyricsOpen,
-          queueOpen: previewState.queueOpen,
-        });
-        return;
+        let fadeSecToUse = 0;
+        if (playerPrefs.crossfadeSec === 'sweet') {
+          const sf = computeClientSweetFade(previewState, nextTrack.fileId, dur);
+          if (sf && cur >= sf.triggerAtSec) fadeSecToUse = sf.fadeSec;
+        } else if (playerPrefs.crossfadeSec > 0 && dur > playerPrefs.crossfadeSec + 2 && remaining <= playerPrefs.crossfadeSec) {
+          fadeSecToUse = playerPrefs.crossfadeSec;
+        }
+        if (fadeSecToUse > 0) {
+          void crossfadeToIndex(previewState.queue, nextIdx, fadeSecToUse, {
+            lyricsOpen: previewState.lyricsOpen,
+            queueOpen: previewState.queueOpen,
+          });
+          return;
+        }
       }
     }
     setPreview({
@@ -698,7 +912,7 @@ async function crossfadeToIndex(
   const track = queue[index];
   if (!track?.fileId || !audioEl) return;
   const outgoing = audioEl;
-  const streamUrl = `api/music/stream/${encodeURIComponent(track.fileId)}`;
+  const streamUrl = musicStreamUrl(track.fileId);
   const incoming = preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl
     ? preloadEl
     : new Audio();
@@ -707,11 +921,13 @@ async function crossfadeToIndex(
     preloadedNextIndex = -1;
     preloadedNextUrl = '';
   } else {
+    incoming.crossOrigin = 'anonymous';
     incoming.src = streamUrl;
   }
   const targetVol = playerPrefs.muted ? 0 : playerPrefs.volume;
   incoming.volume = 0;
   attachAudioListeners(incoming);
+  connectAudioEq(incoming);
 
   const seq = ++previewSeq;
   try {
@@ -727,10 +943,12 @@ async function crossfadeToIndex(
   audioEl = incoming;
   crossfadingFromEl = outgoing;
   const estDur = track.durationMs ? track.durationMs / 1000 : 0;
+  const cachedMeta = audioMetaCache.get(track.fileId) ?? null;
   setPreview({
     ...track,
     ...playerPrefs,
     eq: eqConfig,
+    audioMeta: cachedMeta,
     isFullTrack: true,
     url: streamUrl,
     loading: false,
@@ -746,6 +964,8 @@ async function crossfadeToIndex(
     eqOpen: previewState?.eqOpen,
     stageOpen: previewState?.stageOpen,
   });
+  applyEqNodes();
+  void fetchTrackAudioMeta(track.fileId, { analyze: true });
 
   const startedAt = Date.now();
   const fadeMs = Math.max(500, fadeSec * 1000);
@@ -759,7 +979,6 @@ async function crossfadeToIndex(
       incoming.volume = v;
     }
   }, 80);
-  // Ensure outgoing keeps its final targetVol reference clean if muted toggled mid-fade.
   void targetVol;
 }
 
@@ -775,10 +994,12 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
   const stageOpen = Boolean(previewState?.stageOpen);
   const eqOpen = Boolean(previewState?.eqOpen);
+  const cachedMeta = track.fileId ? (audioMetaCache.get(track.fileId) ?? null) : null;
   setPreview({
     ...track,
     ...playerPrefs,
     eq: eqConfig,
+    audioMeta: cachedMeta,
     isFullTrack,
     loading: true,
     playing: false,
@@ -804,6 +1025,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
         ...track,
         ...playerPrefs,
         eq: eqConfig,
+        audioMeta: cachedMeta,
         isFullTrack,
         url: undefined,
         loading: false,
@@ -828,7 +1050,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   try {
     let streamUrl: string | null = null;
     if (track.fileId) {
-      streamUrl = `api/music/stream/${encodeURIComponent(track.fileId)}`;
+      streamUrl = musicStreamUrl(track.fileId);
     } else {
       const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`);
       if (seq !== previewSeq) return;
@@ -850,10 +1072,12 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     } else {
       clearPreloadDeck();
       el = ensureAudioEl();
+      if (isFullTrack) el.crossOrigin = 'anonymous';
+      else el.removeAttribute('crossorigin');
       el.src = streamUrl;
     }
     el.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
-    connectAudioEq(el);
+    if (isFullTrack) connectAudioEq(el);
     await el.play();
     if (seq !== previewSeq) {
       if (el.getAttribute('src') === streamUrl) el.pause();
@@ -863,6 +1087,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       ...track,
       ...playerPrefs,
       eq: eqConfig,
+      audioMeta: track.fileId ? (audioMetaCache.get(track.fileId) ?? cachedMeta) : null,
       isFullTrack,
       url: streamUrl,
       loading: false,
@@ -878,6 +1103,8 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       eqOpen: previewState?.eqOpen ?? eqOpen,
       stageOpen: previewState?.stageOpen ?? stageOpen,
     });
+    applyEqNodes();
+    if (track.fileId) void fetchTrackAudioMeta(track.fileId, { analyze: true });
   } catch {
     if (seq !== previewSeq) return;
     handleFailure(isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`);
@@ -1528,54 +1755,293 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
   );
 }
 
-function PlayerEqDrawer({ eq }: { eq: EqConfig }) {
+function buildFallbackWaveform(seed: string, count = 120): number[] {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    h ^= h << 13;
+    h ^= h >>> 17;
+    h ^= h << 5;
+    const norm = ((h >>> 0) % 1000) / 1000;
+    const env = Math.sin((i / (count - 1)) * Math.PI);
+    const wave = 0.25 + 0.55 * env * (0.45 + 0.55 * norm);
+    out.push(Math.max(24, Math.min(230, Math.round(wave * 255))));
+  }
+  return out;
+}
+
+export function WaveformScrubber({
+  peaks,
+  seed,
+  currentTimeSec,
+  durationSec,
+  introEndSec,
+  outroStartSec,
+  showFadeCues,
+  accentRgb,
+  disabled,
+  height = 28,
+  onSeek,
+}: {
+  peaks?: number[] | null;
+  seed: string;
+  currentTimeSec: number;
+  durationSec: number;
+  introEndSec?: number | null;
+  outroStartSec?: number | null;
+  showFadeCues?: boolean;
+  accentRgb: string;
+  disabled?: boolean;
+  height?: number;
+  onSeek: (sec: number) => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [width, setWidth] = useState(260);
+  const [hoverFrac, setHoverFrac] = useState<number | null>(null);
+  const draggingRef = useRef(false);
+
+  const hasMeasuredPeaks = Boolean(peaks && peaks.length >= 16);
+  const bars = useMemo(
+    () => (hasMeasuredPeaks ? peaks! : buildFallbackWaveform(seed, 120)),
+    [hasMeasuredPeaks, peaks, seed],
+  );
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const next = Math.max(80, Math.floor(el.clientWidth));
+      setWidth((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const progress = safeDur > 0 ? Math.max(0, Math.min(1, currentTimeSec / safeDur)) : 0;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    canvas.width = Math.max(1, Math.round(width * dpr));
+    canvas.height = Math.max(1, Math.round(height * dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const barPitch = 3;
+    const barW = 2;
+    const count = Math.max(24, Math.min(bars.length, Math.floor(width / barPitch)));
+    const actualPitch = width / count;
+    const midY = height / 2;
+    const maxAmp = Math.max(4, height - 4);
+
+    for (let i = 0; i < count; i++) {
+      const srcIdx = Math.min(bars.length - 1, Math.floor((i / count) * bars.length));
+      const val = (bars[srcIdx] ?? 32) / 255;
+      const barH = Math.max(3, Math.round(val * maxAmp));
+      const x = i * actualPitch;
+      const frac = (i + 0.5) / count;
+      if (frac <= progress) {
+        ctx.fillStyle = hasMeasuredPeaks ? `rgb(${accentRgb})` : `rgb(${accentRgb} / 0.85)`;
+      } else if (hoverFrac != null && frac <= hoverFrac) {
+        ctx.fillStyle = `rgb(${accentRgb} / 0.45)`;
+      } else {
+        ctx.fillStyle = hasMeasuredPeaks ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 255, 255, 0.14)';
+      }
+      const y = midY - barH / 2;
+      const bw = Math.min(barW, Math.max(1.2, actualPitch - 0.8));
+      if (typeof ctx.roundRect === 'function') {
+        ctx.beginPath();
+        ctx.roundRect(x, y, bw, barH, 1);
+        ctx.fill();
+      } else {
+        ctx.fillRect(x, y, bw, barH);
+      }
+    }
+
+    if (showFadeCues && safeDur > 0) {
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.82)';
+      if (typeof introEndSec === 'number' && introEndSec > 0.5 && introEndSec < safeDur * 0.4) {
+        const ix = Math.round((introEndSec / safeDur) * width);
+        ctx.fillRect(ix, 1, 1.5, height - 2);
+      }
+      if (typeof outroStartSec === 'number' && outroStartSec > safeDur * 0.5 && outroStartSec < safeDur - 0.5) {
+        const ox = Math.round((outroStartSec / safeDur) * width);
+        ctx.fillRect(ox, 1, 1.5, height - 2);
+      }
+    }
+
+    if (safeDur > 0) {
+      const px = Math.max(0, Math.min(width - 1.5, progress * width));
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillRect(px, 0, 1.5, height);
+    }
+  }, [bars, hasMeasuredPeaks, width, height, progress, hoverFrac, accentRgb, showFadeCues, introEndSec, outroStartSec, safeDur]);
+
+  const fracFromClientX = (clientX: number): number => {
+    const rect = wrapRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  };
+
+  const commitSeek = (frac: number) => {
+    if (disabled || safeDur <= 0) return;
+    onSeek(frac * safeDur);
+  };
+
   return (
-    <div className="lyrics-drawer eq-drawer" role="region" aria-label="Equalizer and loudness">
+    <div
+      ref={wrapRef}
+      className={`waveform-scrubber${disabled ? ' is-disabled' : ''}${hasMeasuredPeaks ? ' is-measured' : ''}`}
+      style={{ height }}
+      role="slider"
+      tabIndex={disabled ? -1 : 0}
+      aria-label="Seek track position"
+      aria-valuemin={0}
+      aria-valuemax={Math.max(1, Math.round(safeDur))}
+      aria-valuenow={Math.round(Math.min(currentTimeSec, safeDur || currentTimeSec))}
+      aria-valuetext={`${fmtClock(currentTimeSec)} of ${fmtClock(safeDur)}`}
+      aria-disabled={disabled || undefined}
+      onPointerDown={(e) => {
+        if (disabled || safeDur <= 0) return;
+        draggingRef.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        const f = fracFromClientX(e.clientX);
+        setHoverFrac(f);
+        commitSeek(f);
+      }}
+      onPointerMove={(e) => {
+        if (disabled || safeDur <= 0) return;
+        const f = fracFromClientX(e.clientX);
+        setHoverFrac(f);
+        if (draggingRef.current) commitSeek(f);
+      }}
+      onPointerUp={(e) => {
+        if (draggingRef.current) {
+          draggingRef.current = false;
+          try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        }
+      }}
+      onPointerLeave={() => {
+        if (!draggingRef.current) setHoverFrac(null);
+      }}
+      onKeyDown={(e) => {
+        if (disabled || safeDur <= 0) return;
+        if (e.key === 'ArrowLeft') { e.preventDefault(); onSeek(Math.max(0, currentTimeSec - 5)); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); onSeek(Math.min(safeDur, currentTimeSec + 5)); }
+        else if (e.key === 'PageDown') { e.preventDefault(); onSeek(Math.max(0, currentTimeSec - 15)); }
+        else if (e.key === 'PageUp') { e.preventDefault(); onSeek(Math.min(safeDur, currentTimeSec + 15)); }
+        else if (e.key === 'Home') { e.preventDefault(); onSeek(0); }
+        else if (e.key === 'End') { e.preventDefault(); onSeek(safeDur); }
+      }}
+    >
+      <canvas ref={canvasRef} className="waveform-canvas" style={{ width: '100%', height }} aria-hidden="true" />
+      {hoverFrac != null && safeDur > 0 && (
+        <span
+          className="waveform-tooltip"
+          style={{ left: `${Math.max(6, Math.min(94, hoverFrac * 100))}%` }}
+          aria-hidden="true"
+        >
+          {fmtClock(hoverFrac * safeDur)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function PlayerEqDrawer({ eq, cur }: { eq: EqConfig; cur: PlayerState }) {
+  const rg = resolveAppliedReplayGain(cur, eq);
+  const lufs = cur.audioMeta?.analysis?.trackLufs;
+  return (
+    <div className="lyrics-drawer eq-drawer" role="region" aria-label="Audio engine, equalizer, loudness, and stream quality">
       <div className="lyrics-drawer-head">
         <div>
-          <strong>Equalizer &amp; loudness</strong>
-          <small className="muted"> · 5-band Web Audio EQ{eq.normalize ? ' · Loudness normalized' : ''}</small>
+          <strong>Audio Engine &amp; 10-Band EQ</strong>
+          <small className="muted">
+            {' · '}
+            {rg.source === 'album'
+              ? `EBU R128 Album (${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB)`
+              : rg.source === 'track'
+                ? `EBU R128 Track (${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB)`
+                : rg.source === 'compressor'
+                  ? 'Dynamic loudness leveling'
+                  : 'Loudness bypass'}
+            {lufs != null ? ` · ${lufs.toFixed(1)} LUFS` : ''}
+          </small>
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
-          <button type="button" className="link-btn" onClick={() => setEqPreset('flat')}>Reset</button>
+          <button type="button" className="link-btn" onClick={() => setEqPreset('flat')}>Reset EQ</button>
           <button type="button" className="link-btn" onClick={togglePlayerEq}>Hide</button>
         </div>
       </div>
-      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6, marginBottom: '0.75rem' }}>
-        {(['flat', 'bass', 'vocal', 'acoustic', 'latenight'] as const).map((p) => (
-          <button
-            key={p}
-            type="button"
-            className={`pill ${eq.preset === p ? 'pill-white' : 'pill-glass'} pill-sm`}
-            onClick={() => setEqPreset(p)}
-          >
-            {p === 'flat' ? 'Flat' : p === 'bass' ? 'Bass Boost' : p === 'vocal' ? 'Vocal' : p === 'acoustic' ? 'Acoustic' : 'Late Night'}
-          </button>
-        ))}
-        <button
-          type="button"
-          className={`pill ${eq.normalize ? 'pill-white' : 'pill-glass'} pill-sm`}
-          aria-pressed={eq.normalize}
-          onClick={toggleEqNormalize}
-          title="Gentle dynamic loudness normalization across tracks"
-        >
-          {eq.normalize ? 'Normalize: On' : 'Normalize: Off'}
-        </button>
+      <div className="eq-controls-row">
+        <div className="toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
+          {(['flat', 'bass', 'vocal', 'acoustic', 'latenight'] as const).map((p) => (
+            <button
+              key={p}
+              type="button"
+              className={`pill ${eq.preset === p ? 'pill-white' : 'pill-glass'} pill-sm`}
+              onClick={() => setEqPreset(p)}
+            >
+              {p === 'flat' ? 'Flat' : p === 'bass' ? 'Bass Boost' : p === 'vocal' ? 'Vocal' : p === 'acoustic' ? 'Acoustic' : 'Late Night'}
+            </button>
+          ))}
+        </div>
+        <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <label className="eq-inline-select">
+            <span className="muted">Loudness</span>
+            <select
+              aria-label="Loudness normalization mode"
+              className="player-xfade-select"
+              value={eq.normalizeMode}
+              onChange={(e) => setEqNormalizeMode(e.target.value as NormalizeMode)}
+            >
+              <option value="off">Off (Bit-exact)</option>
+              <option value="auto">Auto (Album / Track)</option>
+              <option value="track">Track (-14 LUFS)</option>
+              <option value="album">Album (-14 LUFS)</option>
+            </select>
+          </label>
+          <label className="eq-inline-select">
+            <span className="muted">Quality</span>
+            <select
+              aria-label="Streaming audio quality profile"
+              className="player-xfade-select"
+              value={cur.streamProfile}
+              onChange={(e) => setPlayerStreamProfile(e.target.value as StreamProfile)}
+            >
+              <option value="original">{STREAM_PROFILE_LABELS.original}</option>
+              <option value="high">{STREAM_PROFILE_LABELS.high}</option>
+              <option value="medium">{STREAM_PROFILE_LABELS.medium}</option>
+              <option value="low">{STREAM_PROFILE_LABELS.low}</option>
+            </select>
+          </label>
+        </div>
       </div>
-      <div className="eq-bands">
+      <div className="eq-bands eq-bands-10">
         {EQ_LABELS.map((lbl, idx) => (
           <label key={lbl} className="eq-band">
-            <span className="muted" style={{ fontSize: 11 }}>{eq.gains[idx]! > 0 ? `+${eq.gains[idx]}` : eq.gains[idx]} dB</span>
+            <span className="muted eq-band-val">{eq.gains[idx]! > 0 ? `+${eq.gains[idx]}` : eq.gains[idx]}</span>
             <input
               type="range"
               min={-12}
               max={12}
               step={0.5}
               value={eq.gains[idx]}
-              aria-label={`${lbl} gain`}
+              aria-label={`${lbl} Hz gain`}
               onChange={(e) => setEqBand(idx, Number(e.target.value))}
             />
-            <span className="muted" style={{ fontSize: 11 }}>{lbl}</span>
+            <span className="muted eq-band-lbl">{lbl}</span>
           </label>
         ))}
       </div>
@@ -1620,6 +2086,8 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
   const hasQueue = cur.queue.length > 1;
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
+  const analysis = cur.audioMeta?.analysis;
+  const rg = resolveAppliedReplayGain(cur, cur.eq ?? eqConfig);
   return (
     <div
       ref={overlayRef}
@@ -1632,10 +2100,20 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
       {cur.coverUrl && <img className="music-stage-bg" src={img(cur.coverUrl, { w: 500 })} alt="" aria-hidden="true" />}
       <div className="music-stage-scrim" aria-hidden="true" />
       <div className="music-stage-top">
-        <div className="toolbar" style={{ gap: 8 }}>
+        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
           <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
-          {cur.eq?.normalize && <span className="tag">Normalized</span>}
-          {cur.crossfadeSec > 0 && <span className="tag">Crossfade {cur.crossfadeSec}s</span>}
+          {rg.source !== 'bypass' && (
+            <span className="tag">
+              {rg.source === 'album' || rg.source === 'track'
+                ? `EBU R128 ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB`
+                : 'Normalized'}
+            </span>
+          )}
+          {cur.crossfadeSec === 'sweet'
+            ? <span className="tag">Sweet Fades</span>
+            : cur.crossfadeSec > 0 && <span className="tag">Crossfade {cur.crossfadeSec}s</span>}
+          {analysis?.bpm != null && <span className="tag">{Math.round(analysis.bpm)} BPM</span>}
+          {analysis?.musicalKey && <span className="tag">{analysis.musicalKey}</span>}
         </div>
         <button ref={exitBtnRef} type="button" className="pill pill-glass pill-sm" onClick={() => togglePlayerStage(false)}>
           Exit Stage (Esc)
@@ -1667,16 +2145,18 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
           </div>
           <div className="music-stage-scrub">
             <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
-            <input
-              type="range"
-              aria-label="Seek track position"
-              className="preview-range"
-              min={0}
-              max={Math.max(1, cur.durationSec || 1)}
-              step={0.25}
-              value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
+            <WaveformScrubber
+              peaks={analysis?.waveformPeaks}
+              seed={cur.key}
+              currentTimeSec={cur.currentTimeSec}
+              durationSec={cur.durationSec}
+              introEndSec={analysis?.introEndSec}
+              outroStartSec={analysis?.outroStartSec}
+              showFadeCues={cur.crossfadeSec === 'sweet'}
+              accentRgb={accentRgb}
               disabled={Boolean(cur.error)}
-              onChange={(e) => seekMusicPlayer(Number(e.target.value))}
+              height={42}
+              onSeek={seekMusicPlayer}
             />
             <span className="preview-time">{fmtClock(cur.durationSec)}</span>
           </div>
@@ -1716,7 +2196,7 @@ export function MusicPreviewBar() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName))) return;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName) || target.getAttribute('role') === 'slider')) return;
       if (e.code === 'Space') {
         e.preventDefault();
         void toggleCurrentPlayback();
@@ -1743,13 +2223,14 @@ export function MusicPreviewBar() {
   const hasQueue = cur.queue.length > 1;
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
+  const analysis = cur.audioMeta?.analysis;
   return (
     <>
       {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
       <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
         {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
         {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
-        {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} />}
+        {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} cur={cur} />}
         <div className="preview-bar" role="region" aria-label="Music player">
           {cur.coverUrl ? (
             <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
@@ -1780,16 +2261,18 @@ export function MusicPreviewBar() {
             </small>
             <div className="preview-scrub">
               <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
-              <input
-                type="range"
-                aria-label="Seek track position"
-                className="preview-range"
-                min={0}
-                max={Math.max(1, cur.durationSec || 1)}
-                step={0.25}
-                value={Math.min(cur.currentTimeSec, cur.durationSec || 1)}
+              <WaveformScrubber
+                peaks={analysis?.waveformPeaks}
+                seed={cur.key}
+                currentTimeSec={cur.currentTimeSec}
+                durationSec={cur.durationSec}
+                introEndSec={analysis?.introEndSec}
+                outroStartSec={analysis?.outroStartSec}
+                showFadeCues={cur.crossfadeSec === 'sweet'}
+                accentRgb={accentRgb}
                 disabled={Boolean(cur.error)}
-                onChange={(e) => seekMusicPlayer(Number(e.target.value))}
+                height={26}
+                onSeek={seekMusicPlayer}
               />
               <span className="preview-time">{fmtClock(cur.durationSec)}</span>
             </div>
@@ -1837,15 +2320,19 @@ export function MusicPreviewBar() {
               <select
                 className="player-xfade-select"
                 aria-label="Track transition crossfade"
-                title="Gapless preload or smooth crossfade duration"
-                value={cur.crossfadeSec}
-                onChange={(e) => setPlayerCrossfade(Number(e.target.value) as PlayerPrefs['crossfadeSec'])}
+                title="Gapless preload, adaptive Sweet Fades, or smooth crossfade duration"
+                value={String(cur.crossfadeSec)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setPlayerCrossfade(v === 'sweet' ? 'sweet' : (Number(v) as CrossfadeMode));
+                }}
               >
-                <option value={0}>Gapless</option>
-                <option value={2}>Fade 2s</option>
-                <option value={4}>Fade 4s</option>
-                <option value={6}>Fade 6s</option>
-                <option value={8}>Fade 8s</option>
+                <option value="0">Gapless</option>
+                <option value="sweet">Sweet Fades</option>
+                <option value="2">Fade 2s</option>
+                <option value="4">Fade 4s</option>
+                <option value="6">Fade 6s</option>
+                <option value="8">Fade 8s</option>
               </select>
             )}
             <span className="player-volume-wrap">
@@ -2657,11 +3144,19 @@ type MusicDuplicatesReport = {
   reclaimableBytes: number;
 };
 
+type AudioAnalysisStatus = {
+  totalFiles: number;
+  analyzedFiles: number;
+  pendingFiles: number;
+  inFlight: number;
+};
+
 export function MusicHealthTab() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, error, reload } = useApi<MusicHealthData>('/music/health', ['activity']);
   const { data: dupes, reload: reloadDupes } = useApi<MusicDuplicatesReport>('/music/health/duplicates', ['activity']);
+  const { data: analysisStatus, reload: reloadAnalysis } = useApi<AudioAnalysisStatus>('/music/audio-analysis/status', ['activity']);
   const [busy, setBusy] = useState<string>();
 
   if (error) {
@@ -2675,6 +3170,56 @@ export function MusicHealthTab() {
   if (!data) return <p className="empty">Auditing your music library…</p>;
   const dupeCount = dupes?.totalDuplicateFiles ?? 0;
   const totalIssues = data.incompleteAlbums.length + data.lossyAlbums.length + data.missingCover.length + data.unmatchedAudio.length + data.foldableSingles.length + dupeCount;
+
+  const triggerAudioAnalysis = async (sync: boolean) => {
+    setBusy('analysis');
+    try {
+      const r = await api<{ ok: boolean; mode: string; analyzed?: number; failed?: number }>(`/music/audio-analysis/scan?sync=${sync ? '1' : '0'}&limit=25`, {
+        method: 'POST',
+      });
+      if (r.mode === 'sync') {
+        toast(`Analyzed ${r.analyzed ?? 0} tracks${r.failed ? ` (${r.failed} failed)` : ''} for EBU R128 loudness, Sweet Fades, and waveforms.`);
+      } else {
+        toast('Queued background audio analysis for EBU R128 loudness, Sweet Fades, and waveforms.');
+      }
+      reloadAnalysis();
+    } catch (e) { toast((e as Error).message); } finally { setBusy(undefined); }
+  };
+
+  const analysisCard = analysisStatus && analysisStatus.totalFiles > 0 ? (
+    <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+      <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades &amp; Waveforms</h3>
+          <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
+            {analysisStatus.analyzedFiles.toLocaleString()} / {analysisStatus.totalFiles.toLocaleString()} tracks analyzed
+            {analysisStatus.pendingFiles > 0
+              ? ` · ${analysisStatus.pendingFiles.toLocaleString()} pending`
+              : ' · 100% coverage'}
+            {analysisStatus.inFlight > 0 ? ` · ${analysisStatus.inFlight} running` : ''}
+          </p>
+        </div>
+        {admin && analysisStatus.pendingFiles > 0 && (
+          <div className="toolbar" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="pill pill-white pill-sm"
+              disabled={busy === 'analysis'}
+              onClick={() => void triggerAudioAnalysis(false)}
+            >
+              {busy === 'analysis' ? 'Queueing…' : 'Analyze library in background'}
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="audio-analysis-bar" role="progressbar" aria-valuenow={analysisStatus.analyzedFiles} aria-valuemin={0} aria-valuemax={analysisStatus.totalFiles}>
+        <div
+          className="audio-analysis-bar-fill"
+          style={{ width: `${Math.min(100, Math.round((analysisStatus.analyzedFiles / Math.max(1, analysisStatus.totalFiles)) * 100))}%` }}
+        />
+      </div>
+    </section>
+  ) : null;
 
   const cleanDuplicates = async (fileIds?: string[]) => {
     const label = fileIds ? `${fileIds.length} duplicate file(s)` : `all ${dupeCount} duplicate files (${bytes(dupes?.reclaimableBytes ?? 0)})`;
@@ -2720,15 +3265,19 @@ export function MusicHealthTab() {
 
   if (totalIssues === 0) {
     return (
-      <div className="empty-card">
-        <LogoMark size={30} />
-        <p className="empty">Your music library looks spotless — complete albums, lossless audio, local cover art, and cleanly matched tracks.</p>
+      <div style={{ display: 'grid', gap: '1.25rem' }}>
+        {analysisCard}
+        <div className="empty-card">
+          <LogoMark size={30} />
+          <p className="empty">Your music library looks spotless — complete albums, lossless audio, local cover art, and cleanly matched tracks.</p>
+        </div>
       </div>
     );
   }
 
   return (
     <div style={{ display: 'grid', gap: '1.5rem' }}>
+      {analysisCard}
       <div className="stat-strip">
         <div className="stat-tile"><strong>{data.incompleteAlbums.length}</strong><small>Incomplete albums</small></div>
         <div className="stat-tile"><strong>{data.lossyAlbums.length}</strong><small>Lossy → FLAC upgrades</small></div>

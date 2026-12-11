@@ -3568,20 +3568,102 @@ span.row-poster { display: block; }
   .player-volume-wrap { display: none; }
 }
 
+.eq-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 0.75rem;
+}
+.eq-inline-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
 .eq-bands {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
   align-items: center;
 }
+.eq-bands.eq-bands-10 {
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 8px;
+}
 .eq-band {
   display: grid;
   justify-items: center;
   gap: 6px;
 }
+.eq-band-val,
+.eq-band-lbl {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .eq-band input[type="range"] {
   width: 100%;
   accent-color: rgb(var(--player-accent, 139 92 246));
+}
+@media (max-width: 720px) {
+  .eq-bands.eq-bands-10 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    row-gap: 12px;
+  }
+}
+
+.waveform-scrubber {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 80px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: 6px;
+  outline: none;
+}
+.waveform-scrubber:focus-visible {
+  box-shadow: 0 0 0 2px rgb(var(--player-accent, 139 92 246) / 0.75);
+}
+.waveform-scrubber.is-disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.waveform-canvas {
+  display: block;
+  width: 100%;
+}
+.waveform-tooltip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  background: rgb(12 12 16 / 0.94);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  color: #fff;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 5;
+}
+
+.audio-analysis-bar {
+  margin-top: 0.65rem;
+  height: 6px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+  overflow: hidden;
+}
+.audio-analysis-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand-violet), var(--brand-cyan));
+  transition: width 0.25s ease;
 }
 .lyrics-editor textarea {
   width: 100%;

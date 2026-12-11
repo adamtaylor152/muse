@@ -1,13 +1,12 @@
 // OpenSubsonic API compatibility server (/rest/*), Two-Way Scrobbling (ListenBrainz & Last.fm),
 // and Auto-Generated Daily Mixes for mobile native streaming (Amperfy, Symfonium, Substreamer, CarPlay).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, COVER, streamableAudioSql } from './music.ts';
+import { streamAudioWithProfile } from './music-audio.ts';
 import { interleaveRadioTracks, readLocalLrcForFile } from './music-power.ts';
 import { openFields, sealFields } from './secrets.ts';
 
@@ -169,6 +168,11 @@ type OwnedTrackRow = {
   track: number | null;
   length_ms: number | null;
   album_mbid: string | null;
+  track_gain_db?: number | null;
+  album_gain_db?: number | null;
+  track_peak_db?: number | null;
+  album_peak_db?: number | null;
+  bpm?: number | null;
 };
 
 function toSubsonicSong(r: OwnedTrackRow) {
@@ -181,6 +185,11 @@ function toSubsonicSong(r: OwnedTrackRow) {
   const contentType = AUDIO_MIME[`.${ext}`] ?? 'audio/mpeg';
   const durationSec = r.length_ms ? Math.max(1, Math.round(r.length_ms / 1000)) : Math.max(1, Number(facts.durationSec ?? 180));
   const bitRate = Number(facts.bitrateKbps ?? 0) || undefined;
+  const replayGain: Record<string, number> = {};
+  if (typeof r.track_gain_db === 'number' && Number.isFinite(r.track_gain_db)) replayGain.trackGain = r.track_gain_db;
+  if (typeof r.album_gain_db === 'number' && Number.isFinite(r.album_gain_db)) replayGain.albumGain = r.album_gain_db;
+  if (typeof r.track_peak_db === 'number' && Number.isFinite(r.track_peak_db)) replayGain.trackPeak = Number((10 ** (r.track_peak_db / 20)).toFixed(4));
+  if (typeof r.album_peak_db === 'number' && Number.isFinite(r.album_peak_db)) replayGain.albumPeak = Number((10 ** (r.album_peak_db / 20)).toFixed(4));
   return {
     id: r.file_id,
     parent: r.work_id,
@@ -198,6 +207,8 @@ function toSubsonicSong(r: OwnedTrackRow) {
     suffix: ext,
     duration: durationSec,
     ...(bitRate ? { bitRate } : {}),
+    ...(typeof r.bpm === 'number' && r.bpm > 0 ? { bpm: Math.round(r.bpm) } : {}),
+    ...(Object.keys(replayGain).length ? { replayGain } : {}),
     path: `${artist}/${album}/${basename(r.path)}`,
     albumId: r.work_id,
     artistId: `ar-${Buffer.from(artist.toLowerCase()).toString('base64url').slice(0, 24)}`,
@@ -803,10 +814,12 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
                 coalesce((u.numbering->>'disc')::int, 1) as disc,
                 coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) as track,
                 (u.metadata->>'lengthMs')::int as length_ms,
-                (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release-group' and e.status = 'current' limit 1) as album_mbid
+                (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release-group' and e.status = 'current' limit 1) as album_mbid,
+                aa.track_gain_db, aa.album_gain_db, aa.track_peak_db, aa.album_peak_db, aa.bpm
            from file f
            join work w on w.id = f.work_id
            left join unit u on u.id = f.unit_ids[1]
+           left join audio_analysis aa on aa.file_id = f.id
           where w.kind in ('album', 'track') and w.status = 'active' and ${streamableAudioSql('f')}
           order by w.title asc, coalesce((u.numbering->>'disc')::int, 1) asc, coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) asc
           limit 2000`,
@@ -826,6 +839,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           openSubsonicExtensions: [
             { name: 'songLyrics', versions: [1] },
             { name: 'formPost', versions: [1] },
+            { name: 'transcodeOffset', versions: [1] },
           ],
         });
 
@@ -1083,35 +1097,20 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       case 'stream':
       case 'download': {
         const id = params.id ?? '';
-        const { rows: [fRow] } = await db.query<{ path: string }>(
-          `select f.path from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
+        const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
+          `select f.id, f.path from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
           [id],
         ).catch(() => ({ rows: [] }));
         if (!fRow?.path) return reply.code(404).send({ error: 'Audio file not found' });
-        const st = await stat(fRow.path).catch(() => null);
-        if (!st || !st.isFile()) return reply.code(404).send({ error: 'Audio file missing on disk' });
-        const ext = extname(fRow.path).toLowerCase();
-        const mime = AUDIO_MIME[ext] ?? 'application/octet-stream';
-        const range = req.headers.range;
-        if (range && op === 'stream') {
-          const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-          if (m) {
-            const start = m[1] ? Number(m[1]) : 0;
-            const end = m[2] ? Math.min(st.size - 1, Number(m[2])) : st.size - 1;
-            if (start <= end && start < st.size) {
-              reply
-                .code(206)
-                .header('content-type', mime)
-                .header('accept-ranges', 'bytes')
-                .header('content-range', `bytes ${start}-${end}/${st.size}`)
-                .header('content-length', String(end - start + 1));
-              return reply.send(createReadStream(fRow.path, { start, end }));
-            }
-          }
-        }
-        reply.header('content-type', mime).header('accept-ranges', 'bytes').header('content-length', String(st.size));
-        if (op === 'download') reply.header('content-disposition', `attachment; filename="${basename(fRow.path).replace(/"/g, '')}"`);
-        return reply.send(createReadStream(fRow.path));
+        const maxBitRate = op === 'stream' && params.maxBitRate ? Number(params.maxBitRate) : undefined;
+        const reqFmt = op === 'stream' && params.format && params.format !== 'raw' ? params.format : undefined;
+        const offsetSec = op === 'stream' && params.timeOffset ? Number(params.timeOffset) : 0;
+        return streamAudioWithProfile(req, reply, fRow, {
+          format: reqFmt,
+          bitrate: maxBitRate && Number.isFinite(maxBitRate) && maxBitRate > 0 ? maxBitRate : undefined,
+          offsetSec: Number.isFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0,
+          attachmentName: op === 'download' ? basename(fRow.path) : undefined,
+        });
       }
 
       case 'scrobble': {
