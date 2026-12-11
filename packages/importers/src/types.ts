@@ -124,12 +124,15 @@ export type PlanIssue = {
 
 export type PlanWatchItem = { user: number; kind: 'movie' | 'series'; title?: string; aliases: PlanAlias[] };
 
+export type PlanPathMapping = { host: string; remotePath: string; localPath: string };
+
 export type ImportPlan = {
   source: { app: SourceApp; version: string; url?: string };
   works: PlanWork[];
   rootFolders: { path: string; freeSpace?: number }[];
   indexers: PlanIndexer[];
   downloadClients: PlanClient[];
+  remotePathMappings?: PlanPathMapping[];
   qualityProfiles: PlanProfile[];
   customFormats: PlanProfile[];
   metadataProfiles?: PlanProfile[];

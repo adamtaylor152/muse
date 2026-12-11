@@ -11,14 +11,24 @@ export interface IndexerRelease {
   publishedAt?: Date;
   protocol: Protocol;
   seeders?: number;
+  leechers?: number;
   peers?: number;
   grabs?: number;
+  filesCount?: number;
   infoHash?: string;
   categories: number[];
   indexer: string;
   indexerId?: string | null;
   imdbId?: string;
   tvdbId?: number;
+  tmdbId?: number;
+  tvmazeId?: number;
+  /** Per-release Hit-and-Run minimum seed ratio advertised by Torznab (`minimumratio`). */
+  minimumRatio?: number;
+  /** Per-release Hit-and-Run minimum seed time in minutes (converted from Torznab `minimumseedtime` seconds). */
+  minimumSeedTimeMinutes?: number;
+  /** True when a Newznab indexer flags the NZB archive as password-protected (`password=1`). */
+  passwordProtected?: boolean;
   /** Tracker flags: freeleech, halfleech, doubleupload, internal, scene, ... */
   flags?: string[];
 }
@@ -34,6 +44,8 @@ export interface QueueItem {
   etaSeconds?: number;
   state: QueueState;
   savePath?: string;
+  /** Exact path to the downloaded file or root folder on the client's filesystem (avoids doubling savePath + name). */
+  contentPath?: string;
   category?: string;
   ratio?: number;
   seedingSeconds?: number;
@@ -41,7 +53,32 @@ export interface QueueItem {
   errorMessage?: string;
 }
 
-export type TestResult = { ok: true; version?: string } | { ok: false; error: string };
+export type DiagnosticSeverity = 'error' | 'warning' | 'info';
+
+export interface ClientDiagnostic {
+  code: string;
+  severity: DiagnosticSeverity;
+  title: string;
+  detail: string;
+  suggestion?: string;
+}
+
+export interface ClientInfo {
+  version?: string;
+  apiVersion?: string;
+  /** Resolved remote download directories this client writes completed files into (default + category + move_completed). */
+  downloadDirs: string[];
+  defaultDownloadDir?: string;
+  categoryDownloadDir?: string;
+  freeSpaceBytes?: number;
+  paused?: boolean;
+  categories?: string[];
+  diagnostics: ClientDiagnostic[];
+}
+
+export type TestResult =
+  | { ok: true; version?: string; warnings?: ClientDiagnostic[]; info?: ClientInfo }
+  | { ok: false; error: string; code?: string; hint?: string };
 
 export interface AddRequest {
   url?: string;
@@ -52,11 +89,19 @@ export interface AddRequest {
   category?: string;
   savePath?: string;
   paused?: boolean;
+  /** Optional per-grab seed ratio limit (torrent clients that support per-torrent limits). */
+  seedRatioLimit?: number;
+  /** Optional per-grab seed time limit in minutes (torrent clients that support per-torrent limits). */
+  seedTimeMinutes?: number;
+  /** Optional priority (-1 low, 0 normal, 1 high). */
+  priority?: -1 | 0 | 1;
 }
 
 export interface DownloadClient {
   readonly protocol: Protocol;
-  test(): Promise<TestResult>;
+  test(category?: string): Promise<TestResult>;
+  /** Deeply inspects client configuration, download directories, free space, and misconfiguration warnings. */
+  inspect?(category?: string): Promise<ClientInfo>;
   add(req: AddRequest): Promise<{ id: string }>;
   list(category?: string): Promise<QueueItem[]>;
   remove(id: string, deleteData: boolean): Promise<void>;

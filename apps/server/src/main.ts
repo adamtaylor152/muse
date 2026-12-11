@@ -80,6 +80,8 @@ const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, a
   { kind: 'backlog-hunter', everyMs: HOUR / 4 }, // runs at the interval configured in Backlog Hunter
   { kind: 'sync-companion-4k', everyMs: 6 * HOUR },
   { kind: 'sync-prowlarr', everyMs: 6 * HOUR },
+  { kind: 'sync-jackett', everyMs: 6 * HOUR },
+  { kind: 'check-integrations', everyMs: HOUR / 2 },
   { kind: 'media-sync', everyMs: 6 * HOUR },
   { kind: 'media-sync-quick', everyMs: HOUR / 4 }, // only Plex libraries that changed
   { kind: 'refresh-plays', everyMs: 5 * 60_000 },

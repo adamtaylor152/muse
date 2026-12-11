@@ -1,5 +1,17 @@
-import { expectOk, send, type FetchFn } from './http.ts';
-import { clamp01, runTest, type AddRequest, type ClientSettings, type DownloadClient, type IndexerRelease, type QueueItem, type QueueState, type TestResult } from './types.ts';
+import { expectOk, joinRemotePath, send, type FetchFn } from './http.ts';
+import {
+  clamp01,
+  runTest,
+  type AddRequest,
+  type ClientDiagnostic,
+  type ClientInfo,
+  type ClientSettings,
+  type DownloadClient,
+  type IndexerRelease,
+  type QueueItem,
+  type QueueState,
+  type TestResult,
+} from './types.ts';
 import type { IndexerCaps, SearchQuery } from './indexers/newznab.ts';
 
 // slskd (Soulseek daemon) REST API client — acts as both a music indexer (searching Soulseek peers)
@@ -368,12 +380,71 @@ export class SlskdIndexer {
   }
 }
 
+type RawSlskdApplication = {
+  version?: { full?: string; current?: string };
+  server?: {
+    address?: string;
+    state?: string;
+    isConnected?: boolean;
+    isLoggedIn?: boolean;
+    isTransitioning?: boolean;
+  };
+};
+
+type RawSlskdOptions = {
+  directories?: {
+    downloads?: string;
+    incomplete?: string;
+  };
+  transfers?: {
+    download?: {
+      destination?: {
+        subdirectory?: string;
+      };
+    };
+  };
+  remoteFileManagement?: boolean;
+};
+
+function sanitizeSlskdSegment(seg: string): string {
+  return seg.replace(/[<>:"/\\|?*]/g, '_').trim();
+}
+
+function deriveSlskdLocalPaths(
+  downloadsRoot: string | undefined,
+  subdirTemplate: string | undefined,
+  username: string,
+  normDir: string,
+  fileName?: string,
+): string | undefined {
+  if (!downloadsRoot) return undefined;
+  const tpl = subdirTemplate === undefined ? '${SOURCE_DIRECTORY}' : subdirTemplate.trim();
+  const leafDir = sanitizeSlskdSegment(baseName(normDir));
+  const cleanFile = fileName ? sanitizeSlskdSegment(baseName(fileName)) : '';
+  let sub = '';
+  if (tpl === '' || tpl === '{}') {
+    sub = '';
+  } else if (tpl === '${SOURCE_DIRECTORY}') {
+    sub = leafDir;
+  } else if (tpl === '${SOURCE_USERNAME}') {
+    sub = sanitizeSlskdSegment(username);
+  } else if (tpl === '${SOURCE_USERNAME}/${SOURCE_DIRECTORY}') {
+    sub = [sanitizeSlskdSegment(username), leafDir].filter(Boolean).join('/');
+  } else {
+    // Unknown custom template: fall back to leafDir only if template references SOURCE_DIRECTORY.
+    sub = tpl.includes('${SOURCE_DIRECTORY}') ? leafDir : '';
+  }
+  const parts = [sub, cleanFile].filter(Boolean);
+  return parts.length ? joinRemotePath(downloadsRoot, ...parts) : downloadsRoot;
+}
+
 function mapSlskdState(raw = ''): QueueState {
   const s = raw.toLowerCase();
   if (s.includes('errored') || s.includes('rejected') || s.includes('cancelled') || s.includes('aborted') || s.includes('timedout')) return 'failed';
-  if (s.includes('succeeded') || s.includes('completed')) return 'completed';
+  // Note: slskd flags enum includes "Completed" in failed states too ("Completed, Errored"). Only "Succeeded" (or bare "Completed") is complete.
+  if (s.includes('succeeded') || s.trim() === 'completed') return 'completed';
   if (s.includes('inprogress') || s.includes('initializing')) return 'downloading';
-  if (s.includes('queued')) return 'queued';
+  if (s.includes('queued') || s.includes('requested')) return 'queued';
   return 'queued';
 }
 
@@ -382,6 +453,7 @@ export class SlskdClient implements DownloadClient {
   readonly #base: string;
   readonly #apiKey?: string;
   readonly #fetch: FetchFn;
+  #cachedOptions?: { downloadsDir?: string; subdirTemplate?: string } | null;
 
   constructor(s: ClientSettings) {
     this.#base = s.url.replace(/\/+$/, '');
@@ -389,15 +461,72 @@ export class SlskdClient implements DownloadClient {
     this.#fetch = s.fetch ?? fetch;
   }
 
+  async #loadOptions(): Promise<{ downloadsDir?: string; subdirTemplate?: string } | null> {
+    if (this.#cachedOptions !== undefined) return this.#cachedOptions;
+    try {
+      const opts = await slskdJson<RawSlskdOptions>(this.#fetch, `${this.#base}/api/v0/options`, { headers: slskdHeaders(this.#apiKey) });
+      this.#cachedOptions = {
+        downloadsDir: opts.directories?.downloads?.trim() || undefined,
+        subdirTemplate: opts.transfers?.download?.destination?.subdirectory,
+      };
+    } catch {
+      this.#cachedOptions = null;
+    }
+    return this.#cachedOptions;
+  }
+
   async test(): Promise<TestResult> {
     return runTest(async () => {
-      const data = await slskdJson<{ version?: { full?: string; current?: string } }>(
+      const data = await slskdJson<RawSlskdApplication>(
         this.#fetch,
         `${this.#base}/api/v0/application`,
         { headers: slskdHeaders(this.#apiKey) },
       );
       return data.version?.full ?? data.version?.current ?? 'slskd';
     });
+  }
+
+  async inspect(): Promise<ClientInfo> {
+    const [app, opts] = await Promise.all([
+      slskdJson<RawSlskdApplication>(this.#fetch, `${this.#base}/api/v0/application`, { headers: slskdHeaders(this.#apiKey) }),
+      slskdJson<RawSlskdOptions>(this.#fetch, `${this.#base}/api/v0/options`, { headers: slskdHeaders(this.#apiKey) }).catch(() => null),
+    ]);
+    const version = app.version?.full ?? app.version?.current ?? 'slskd';
+    const downloadsDir = opts?.directories?.downloads?.trim() || undefined;
+    const subdirTemplate = opts?.transfers?.download?.destination?.subdirectory;
+    this.#cachedOptions = opts ? { downloadsDir, subdirTemplate } : null;
+
+    const diagnostics: ClientDiagnostic[] = [];
+    if (app.server && (!app.server.isConnected || !app.server.isLoggedIn)) {
+      diagnostics.push({
+        code: 'slskd-server-disconnected',
+        severity: 'error',
+        title: 'slskd is not connected to the Soulseek network',
+        detail: `slskd is running, but its Soulseek server state is “${app.server.state || 'Disconnected'}”. Searches and downloads won’t work until it logs in.`,
+        suggestion: 'Check your Soulseek username/password and connection settings in slskd.',
+      });
+    }
+    if (
+      subdirTemplate !== undefined
+      && subdirTemplate.trim() !== '${SOURCE_DIRECTORY}'
+      && subdirTemplate.trim() !== '{}'
+      && subdirTemplate.trim() !== ''
+      && subdirTemplate.trim() !== '${SOURCE_USERNAME}'
+      && subdirTemplate.trim() !== '${SOURCE_USERNAME}/${SOURCE_DIRECTORY}'
+    ) {
+      diagnostics.push({
+        code: 'slskd-custom-subdir',
+        severity: 'warning',
+        title: 'slskd uses a custom download subdirectory template',
+        detail: `slskd’s destination subdirectory template is “${subdirTemplate}” instead of the default “\${SOURCE_DIRECTORY}”. Muse may need manual import if completed folders land in unexpected paths.`,
+      });
+    }
+    return {
+      version,
+      downloadDirs: downloadsDir ? [downloadsDir] : [],
+      ...(downloadsDir ? { defaultDownloadDir: downloadsDir } : {}),
+      diagnostics,
+    };
   }
 
   async add(req: AddRequest): Promise<{ id: string }> {
@@ -416,7 +545,12 @@ export class SlskdClient implements DownloadClient {
   }
 
   async list(): Promise<QueueItem[]> {
-    const users = await slskdJson<RawTransferUser[]>(this.#fetch, `${this.#base}/api/v0/transfers/downloads`, { headers: slskdHeaders(this.#apiKey) });
+    const [users, opts] = await Promise.all([
+      slskdJson<RawTransferUser[]>(this.#fetch, `${this.#base}/api/v0/transfers/downloads`, { headers: slskdHeaders(this.#apiKey) }),
+      this.#loadOptions(),
+    ]);
+    const downloadsDir = opts?.downloadsDir;
+    const subdirTpl = opts?.subdirTemplate;
     const items: QueueItem[] = [];
     for (const u of Array.isArray(users) ? users : []) {
       for (const dir of u.directories ?? []) {
@@ -432,6 +566,7 @@ export class SlskdClient implements DownloadClient {
             : states.some((x) => x === 'downloading') ? 'downloading'
             : 'queued';
           const name = baseName(normDir) || normDir;
+          const contentPath = deriveSlskdLocalPaths(downloadsDir, subdirTpl, u.username, normDir);
           items.push({
             id: `${u.username}::${normDir}`,
             name,
@@ -439,7 +574,8 @@ export class SlskdClient implements DownloadClient {
             downloadedBytes,
             progress: sizeBytes > 0 ? clamp01(downloadedBytes / sizeBytes) : state === 'completed' ? 1 : 0,
             state,
-            savePath: dirName(normDir) || '.',
+            savePath: downloadsDir ?? (dirName(normDir) || '.'),
+            ...(contentPath ? { contentPath } : {}),
             errorMessage: files.find((f) => f.exception)?.exception ?? undefined,
           });
         }
@@ -449,6 +585,7 @@ export class SlskdClient implements DownloadClient {
           const sizeBytes = f.size || 0;
           const downloadedBytes = f.bytesTransferred || 0;
           const state = mapSlskdState(f.state);
+          const contentPath = deriveSlskdLocalPaths(downloadsDir, subdirTpl, u.username, fileDir, filePath);
           items.push({
             id: `${u.username}::${filePath}`,
             name: baseName(filePath) || filePath,
@@ -456,7 +593,8 @@ export class SlskdClient implements DownloadClient {
             downloadedBytes,
             progress: sizeBytes > 0 ? clamp01(downloadedBytes / sizeBytes) : state === 'completed' ? 1 : 0,
             state,
-            savePath: fileDir || '.',
+            savePath: downloadsDir ?? (fileDir || '.'),
+            ...(contentPath ? { contentPath } : {}),
             errorMessage: f.exception ?? undefined,
           });
         }

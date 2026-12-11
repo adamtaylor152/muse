@@ -8,7 +8,7 @@ import type { IndexerRelease } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { AUDIO, clientFor, finalizeImportedWorkRequests, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
+import { AUDIO, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, logActivity, publish, resolve as resolveAttention } from './jobs.ts';
@@ -85,7 +85,7 @@ async function scanDownloadMedia(rootPath: string, rootReal?: string): Promise<{
   return out;
 }
 
-/** Resolves the best local filesystem path for a grab (checking job payload, download client, and path mappings). */
+/** Resolves the best local filesystem path for a grab (re-applying current path mappings to the client's or stored remote path). */
 async function resolveGrabLocalPath(
   db: pg.Pool,
   grab: { id: string; client_id: string | null; client_item_id: string | null },
@@ -94,12 +94,14 @@ async function resolveGrabLocalPath(
 ): Promise<string | null> {
   if (explicitPath?.trim()) return resolvePath(explicitPath.trim());
 
-  // 1. Check most recent import-download job payload for this grab.
+  // 1. Check most recent import-download job payload for this grab and re-apply current path mappings to `remote`.
   const { rows: [job] } = await db.query<{ payload: { path?: string; remote?: string } }>(
     `select payload from job where kind = 'import-download' and payload->>'grabId' = $1 order by created_at desc limit 1`,
     [grab.id],
   );
-  if (job?.payload?.path) return resolvePath(job.payload.path);
+  if (job?.payload?.remote && grab.client_id) {
+    return resolvePath(await localPath(db, grab.client_id, job.payload.remote));
+  }
 
   // 2. Ask the download client directly and apply path mappings.
   if (grab.client_id && grab.client_item_id) {
@@ -110,12 +112,13 @@ async function resolveGrabLocalPath(
     if (dc) {
       const items = await clientFor(dc, f).list(dc.category).catch(() => []);
       const hit = items.find((i) => i.id.toLowerCase() === grab.client_item_id!.toLowerCase());
-      if (hit?.savePath) {
-        const remote = join(hit.savePath, hit.name);
+      const remote = hit ? downloadRemotePath(hit) : null;
+      if (remote) {
         return resolvePath(await localPath(db, dc.id, remote));
       }
     }
   }
+  if (job?.payload?.path) return resolvePath(job.payload.path);
   return null;
 }
 

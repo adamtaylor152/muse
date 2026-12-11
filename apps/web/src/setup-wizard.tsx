@@ -2239,9 +2239,13 @@ function DownloadsStep({
   onNext: () => void;
 }) {
   const showMusic = media.includes('music');
-  const [idxMode, setIdxMode] = useState<'prowlarr' | 'manual' | null>(() => (detectedIndexers.length > 0 ? 'prowlarr' : null));
+  const [idxMode, setIdxMode] = useState<'prowlarr' | 'jackett' | 'manual' | null>(() => (
+    detectedIndexers.some((d) => d.kind === 'prowlarr') ? 'prowlarr' : detectedIndexers.some((d) => d.kind === 'jackett') ? 'jackett' : null
+  ));
   const [prowUrl, setProwUrl] = useState(() => detectedIndexers.find((d) => d.kind === 'prowlarr')?.url ?? '');
   const [prowKey, setProwKey] = useState('');
+  const [jackUrl, setJackUrl] = useState(() => detectedIndexers.find((d) => d.kind === 'jackett')?.url ?? '');
+  const [jackKey, setJackKey] = useState('');
   const prowUrlTouchedRef = useRef(false);
 
   const [manImpl, setManImpl] = useState('torznab');
@@ -2350,6 +2354,23 @@ function DownloadsStep({
     }
   };
 
+  const importJackett = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy('jackett');
+    setError(undefined);
+    try {
+      const r = await api<{ added: number; total: number }>('/indexers/jackett', { json: { url: jackUrl.trim(), apiKey: jackKey.trim() } });
+      toast(`Imported ${r.added} of ${r.total} Jackett trackers.`);
+      setJackKey('');
+      setIdxMode(null);
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const addManualIndexer = async (e: FormEvent) => {
     e.preventDefault();
     setBusy('indexer');
@@ -2385,11 +2406,10 @@ function DownloadsStep({
       if (cliUser.trim()) settings.username = cliUser.trim();
       if (cliPass) settings.password = cliPass;
       if (cliKey.trim()) settings.apiKey = cliKey.trim();
-      if (cliCat.trim()) settings.category = cliCat.trim();
-      await api('/download-clients', {
+      const res = await api<{ version?: string; warnings?: { title: string }[] }>('/download-clients', {
         json: { name: cliName.trim(), implementation: activeClient.id, category: cliCat.trim() || undefined, settings },
       });
-      toast(`Connected ${cliName}.`);
+      toast(res.warnings?.length ? `Connected ${cliName} (${res.warnings.length} configuration warning${res.warnings.length === 1 ? '' : 's'} — review in Settings).` : `Connected ${cliName}.`);
       setClientImpl(null);
       onChanged();
     } catch (err) {
@@ -2466,6 +2486,9 @@ function DownloadsStep({
             <button type="button" className="pill pill-white pill-sm" onClick={() => { setIdxMode(idxMode === 'prowlarr' ? null : 'prowlarr'); setError(undefined); }}>
               Import from Prowlarr{detectedIndexers.some((d) => d.kind === 'prowlarr') ? ' ●' : ''}
             </button>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => { setIdxMode(idxMode === 'jackett' ? null : 'jackett'); setError(undefined); }}>
+              Import from Jackett{detectedIndexers.some((d) => d.kind === 'jackett') ? ' ●' : ''}
+            </button>
             <button type="button" className="pill pill-glass pill-sm" onClick={() => { setIdxMode(idxMode === 'manual' ? null : 'manual'); setError(undefined); }}>
               Add manually
             </button>
@@ -2483,6 +2506,37 @@ function DownloadsStep({
             ))}
             {indexers.length > 6 && <small className="muted">+{indexers.length - 6} more</small>}
           </div>
+        )}
+
+        {idxMode === 'jackett' && (
+          <form className="wizard-subpanel form" onSubmit={importJackett}>
+            <div className="subcard-head">
+              <strong>Import individual trackers from Jackett</strong>
+              {detectedIndexers.some((d) => d.kind === 'jackett') && <StatusPill tone="ok">Detected on port 9117</StatusPill>}
+            </div>
+            <div className="field-grid">
+              <label className="field">
+                <span className="field-label">Jackett address</span>
+                <input
+                  type="url"
+                  value={jackUrl}
+                  onChange={(e) => setJackUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:9117"
+                  required
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">API key</span>
+                <input type="password" value={jackKey} onChange={(e) => setJackKey(e.target.value)} placeholder="Top-right of Jackett dashboard" required />
+              </label>
+            </div>
+            <div className="form-actions">
+              <button type="submit" className="pill pill-white" disabled={busy !== null}>
+                {busy === 'jackett' ? 'Importing…' : 'Bring in Jackett trackers'}
+              </button>
+              <button type="button" className="pill pill-glass" onClick={() => setIdxMode(null)}>Cancel</button>
+            </div>
+          </form>
         )}
 
         {idxMode === 'prowlarr' && (

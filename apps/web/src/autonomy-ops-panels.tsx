@@ -646,6 +646,25 @@ type ProwlarrSyncRes = {
   intervalHours: number;
   removeMissing: boolean;
   lastSyncAt: string | null;
+  lastResult: {
+    added: number;
+    updated: number;
+    disabled: number;
+    total: number;
+    version?: string;
+    failingCount?: number;
+    healthWarnings?: { code: string; severity: 'error' | 'warning' | 'info'; title: string; detail: string }[];
+    error?: string;
+  } | null;
+};
+
+type JackettSyncRes = {
+  enabled: boolean;
+  url: string;
+  hasApiKey: boolean;
+  intervalHours: number;
+  removeMissing: boolean;
+  lastSyncAt: string | null;
   lastResult: { added: number; updated: number; disabled: number; total: number; error?: string } | null;
 };
 
@@ -683,6 +702,7 @@ type TestSearchRes = {
 
 export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () => void }) {
   const { data: syncData, reload: reloadSync } = useApi<ProwlarrSyncRes>('/indexers/prowlarr/sync');
+  const { data: jackettData, reload: reloadJackett } = useApi<JackettSyncRes>('/indexers/jackett/sync');
   const { data: presetsData, reload: reloadPresets } = useApi<{ source: string; version: string; presets: IndexerPresetItem[] }>('/indexers/presets');
 
   const [pUrl, setPUrl] = useState('');
@@ -691,6 +711,13 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
   const [pHours, setPHours] = useState(6);
   const [pRemove, setPRemove] = useState(false);
   const [syncInit, setSyncInit] = useState(false);
+
+  const [jUrl, setJUrl] = useState('');
+  const [jKey, setJKey] = useState('');
+  const [jEnabled, setJEnabled] = useState(false);
+  const [jHours, setJHours] = useState(6);
+  const [jRemove, setJRemove] = useState(false);
+  const [jInit, setJInit] = useState(false);
   const [busy, setBusy] = useState(false);
 
   // Preset install inline state
@@ -714,6 +741,54 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
       setSyncInit(true);
     }
   }, [syncData, syncInit]);
+
+  useEffect(() => {
+    if (jackettData && !jInit) {
+      setJUrl(jackettData.url);
+      setJEnabled(jackettData.enabled);
+      setJHours(jackettData.intervalHours);
+      setJRemove(jackettData.removeMissing);
+      setJInit(true);
+    }
+  }, [jackettData, jInit]);
+
+  const saveJackettSync = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setBusy(true);
+    try {
+      await api('/indexers/jackett/sync', {
+        method: 'PUT',
+        json: {
+          enabled: jEnabled,
+          url: jUrl.trim(),
+          ...(jKey.trim() ? { apiKey: jKey.trim() } : {}),
+          intervalHours: jHours,
+          removeMissing: jRemove,
+        },
+      });
+      setJKey('');
+      toast('Saved Jackett live sync settings.');
+      reloadJackett();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runJackettSync = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ added: number; updated: number; disabled: number; total: number }>('/indexers/jackett/sync/run', { method: 'POST', json: {} });
+      toast(`Jackett synced: ${r.added} added, ${r.updated} updated, ${r.disabled} disabled (${r.total} total).`);
+      reloadJackett();
+      onIndexersChanged?.();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const saveProwlarrSync = async (ev: FormEvent) => {
     ev.preventDefault();
@@ -831,6 +906,69 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
             <button type="button" className="pill pill-glass pill-sm" disabled={busy || !pUrl.trim()} onClick={() => void runProwlarrSync()}>Sync now</button>
           </div>
         </form>
+        {syncData?.lastResult && (
+          <div style={{ marginTop: '0.65rem', display: 'grid', gap: '0.35rem' }}>
+            {syncData.lastResult.error ? (
+              <div className="callout callout-bad"><span className="s-problem">Last sync failed: {syncData.lastResult.error}</span></div>
+            ) : (
+              <small className="muted">
+                Last sync{syncData.lastResult.version ? ` (Prowlarr v${syncData.lastResult.version})` : ''}: {syncData.lastResult.total} indexers ({syncData.lastResult.added} added, {syncData.lastResult.updated} updated, {syncData.lastResult.disabled} disabled)
+                {syncData.lastResult.failingCount ? ` · ${syncData.lastResult.failingCount} failing in Prowlarr` : ''}
+              </small>
+            )}
+            {(syncData.lastResult.healthWarnings ?? []).map((w, idx) => (
+              <div key={`${w.code}-${idx}`} className={`callout${w.severity === 'error' ? ' callout-bad' : ' callout-warn'}`}>
+                <strong>{w.title}</strong> — <small className="muted">{w.detail}</small>
+              </div>
+            ))}
+          </div>
+        )}
+      </Panel>
+
+      <Panel
+        title="Jackett live auto-sync"
+        lede="Keep individual Jackett trackers synced automatically (without using Jackett’s slow /all aggregate endpoint)."
+        badge={jackettData?.lastSyncAt ? <StatusPill tone={jackettData.lastResult?.error ? 'bad' : 'ok'}>Last synced {jackettData.lastSyncAt.slice(0, 10)}</StatusPill> : undefined}
+      >
+        <form onSubmit={(e) => void saveJackettSync(e)} style={{ display: 'grid', gap: '0.65rem' }}>
+          <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
+            <span>Enable scheduled Jackett sync</span>
+            <input type="checkbox" checked={jEnabled} onChange={(e) => setJEnabled(e.target.checked)} />
+          </label>
+          <div className="inline-form" style={{ flexWrap: 'wrap' }}>
+            <label className="select-label grow">
+              <span>Jackett URL</span>
+              <input type="url" placeholder="http://jackett:9117" value={jUrl} onChange={(e) => setJUrl(e.target.value)} />
+            </label>
+            <label className="select-label">
+              <span>Jackett key {jackettData?.hasApiKey ? '(saved)' : ''}</span>
+              <input type="password" placeholder={jackettData?.hasApiKey ? '••••••••' : 'Paste Jackett key'} value={jKey} onChange={(e) => setJKey(e.target.value)} />
+            </label>
+            <label className="select-label">
+              <span>Every (hrs)</span>
+              <input type="number" min={1} max={168} value={jHours} onChange={(e) => setJHours(Number(e.target.value) || 6)} style={{ width: '5rem' }} />
+            </label>
+          </div>
+          <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
+            <span>Disable trackers removed from Jackett</span>
+            <input type="checkbox" checked={jRemove} onChange={(e) => setJRemove(e.target.checked)} />
+          </label>
+          <div className="toolbar" style={{ gap: '0.4rem' }}>
+            <button type="submit" className="pill pill-white pill-sm" disabled={busy}>Save Jackett sync</button>
+            <button type="button" className="pill pill-glass pill-sm" disabled={busy || !jUrl.trim()} onClick={() => void runJackettSync()}>Sync now</button>
+          </div>
+        </form>
+        {jackettData?.lastResult && (
+          <div style={{ marginTop: '0.65rem' }}>
+            {jackettData.lastResult.error ? (
+              <div className="callout callout-bad"><span className="s-problem">Last sync failed: {jackettData.lastResult.error}</span></div>
+            ) : (
+              <small className="muted">
+                Last sync: {jackettData.lastResult.total} trackers ({jackettData.lastResult.added} added, {jackettData.lastResult.updated} updated, {jackettData.lastResult.disabled} disabled)
+              </small>
+            )}
+          </div>
+        )}
       </Panel>
 
       <Panel
