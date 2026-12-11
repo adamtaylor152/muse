@@ -1045,9 +1045,9 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
   );
 
   return (
-    <section aria-label={kind === 'artist' ? 'Music artists' : kind === 'track' ? 'Individual songs' : 'Music albums'}>
+    <section className="music-library-section" aria-label={kind === 'artist' ? 'Music artists' : kind === 'track' ? 'Individual songs' : 'Music albums'}>
       {mine.length > 0 && (
-        <div className="chips" role="group" aria-label="Saved views" style={{ marginBottom: '0.75rem' }}>
+        <div className="chips" role="group" aria-label="Saved views">
           {mine.map((v) => (
             <span key={v.name} className="saved-view">
               <button aria-pressed={JSON.stringify(v.filters) === JSON.stringify(f)} onClick={() => setF(v.filters)}>{v.name}</button>
@@ -1104,8 +1104,8 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
       </div>
 
       {selecting && admin && entries.length > 0 && (
-        <div className="panel" style={{ marginBottom: '1rem', padding: '0.75rem 1rem' }} role="region" aria-label="Bulk actions">
-          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+        <div className="panel bulk-panel" role="region" aria-label="Bulk actions">
+          <div className="toolbar">
             <strong>{picked.size} selected</strong>
             <button className="link-btn" onClick={() => setPicked(picked.size === entries.length ? new Set() : new Set(entries.map((e) => e.id)))}>
               {picked.size === entries.length ? 'Clear all' : `Select all ${entries.length}`}
@@ -1114,7 +1114,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('unmonitor')}>Unmonitor</button>
             <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('search')}>Search now</button>
             {targets && targets.length > 0 && (
-              <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <span className="inline-form">
                 <select aria-label="Bulk quality target" value={bulkTarget} onChange={(e) => setBulkTarget(e.target.value)}>
                   <option value="">Quality target…</option>{targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                 </select>
@@ -1122,15 +1122,15 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
               </span>
             )}
             {roots && roots.length > 0 && (
-              <span className="inline-form" style={{ gap: '0.35rem' }}>
+              <span className="inline-form">
                 <select aria-label="Bulk root folder" value={bulkRoot} onChange={(e) => setBulkRoot(e.target.value)}>
                   <option value="">Root folder…</option>{roots.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
                 </select>
                 {bulkRoot && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-root', { rootFolderId: bulkRoot })}>Move</button>}
               </span>
             )}
-            <span className="inline-form" style={{ gap: '0.35rem' }}>
-              <input aria-label="Bulk tag" placeholder="Tag (e.g. vinyl)" value={bulkTag} onChange={(e) => setBulkTag(e.target.value)} style={{ width: '9.5rem', fontSize: '0.82rem', padding: '0.3rem 0.5rem' }} />
+            <span className="inline-form">
+              <input aria-label="Bulk tag" placeholder="Tag (e.g. vinyl)" value={bulkTag} onChange={(e) => setBulkTag(e.target.value)} />
               {bulkTag.trim() && (
                 <>
                   <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => { const t = bulkTag.trim(); setBulkTag(''); void runBulk('add-tag', { tag: t }); }}>+ Tag</button>
