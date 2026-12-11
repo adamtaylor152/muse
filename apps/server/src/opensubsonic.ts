@@ -1098,12 +1098,14 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       case 'download': {
         const id = params.id ?? '';
         const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
-          `select f.id, f.path from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
+          `select f.id, f.path from file f join work w on w.id = f.work_id
+            where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
           [id],
         ).catch(() => ({ rows: [] }));
         if (!fRow?.path) return reply.code(404).send({ error: 'Audio file not found' });
-        const maxBitRate = op === 'stream' && params.maxBitRate ? Number(params.maxBitRate) : undefined;
-        const reqFmt = op === 'stream' && params.format && params.format !== 'raw' ? params.format : undefined;
+        const wantRaw = params.format === 'raw';
+        const maxBitRate = op === 'stream' && !wantRaw && params.maxBitRate ? Number(params.maxBitRate) : undefined;
+        const reqFmt = op === 'stream' && !wantRaw && params.format ? params.format : undefined;
         const offsetSec = op === 'stream' && params.timeOffset ? Number(params.timeOffset) : 0;
         return streamAudioWithProfile(req, reply, fRow, {
           format: reqFmt,

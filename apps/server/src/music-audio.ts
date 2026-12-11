@@ -593,7 +593,9 @@ export async function streamAudioWithProfile(
   if (!st || !st.isFile()) return reply.code(404).send({ error: 'Audio file missing on disk' });
 
   const spec = resolveTranscodeSpec({ profile: opts.profile, format: opts.format, bitrate: opts.bitrate });
-  const offsetSec = typeof opts.offsetSec === 'number' && Number.isFinite(opts.offsetSec) && opts.offsetSec > 0 ? opts.offsetSec : 0;
+  const offsetSec = typeof opts.offsetSec === 'number' && Number.isFinite(opts.offsetSec) && opts.offsetSec > 0
+    ? Math.min(86_400, opts.offsetSec)
+    : 0;
 
   if (!spec && offsetSec === 0) {
     return sendAudioFileWithRange(req, reply, file.path, rawMime, {
