@@ -41,6 +41,9 @@ importers:
       '@muse/parser':
         specifier: workspace:*
         version: link:../../packages/parser
+      '@muse/players':
+        specifier: workspace:*
+        version: link:../../packages/players
       '@muse/quality':
         specifier: workspace:*
         version: link:../../packages/quality
@@ -97,6 +100,8 @@ importers:
   packages/notify: {}
 
   packages/parser: {}
+
+  packages/players: {}
 
   packages/quality:
     dependencies:

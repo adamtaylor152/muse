@@ -4697,3 +4697,107 @@ span.row-poster { display: block; }
     padding-bottom: 180px;
   }
 }
+
+/* ---------- Milestone 4A: Muse Connect, Multi-Room Speakers & Muse Jam ---------- */
+.connect-drawer {
+  max-height: min(62vh, 460px);
+  overflow-y: auto;
+}
+.connect-static-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.04);
+  border: 1px solid var(--hairline);
+}
+.connect-static-form input {
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgb(0 0 0 / 0.35);
+  border: 1px solid var(--hairline);
+  color: inherit;
+  font-size: 12.5px;
+}
+.connect-device-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 6px;
+}
+.connect-device-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgb(255 255 255 / 0.04);
+  border: 1px solid var(--hairline);
+  transition: border-color 0.15s, background 0.15s;
+}
+.connect-device-card.is-self {
+  border-color: rgb(var(--player-accent, 139 92 246) / 0.45);
+  background: rgb(var(--player-accent, 139 92 246) / 0.08);
+}
+.connect-device-card.is-playing {
+  border-color: rgb(34 197 94 / 0.45);
+}
+.connect-device-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.connect-device-meta {
+  min-width: 0;
+  flex: 1;
+}
+.connect-device-meta small {
+  display: block;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.connect-protocol-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.connect-device-vol {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.connect-device-vol input[type="range"] {
+  flex: 1;
+  accent-color: rgb(var(--player-accent, 139 92 246));
+}
+.jam-panel {
+  margin-top: 6px;
+}
+.jam-header-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgb(var(--player-accent, 139 92 246) / 0.12);
+  border: 1px solid rgb(var(--player-accent, 139 92 246) / 0.35);
+}
+.jam-code-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  background: rgb(0 0 0 / 0.45);
+  border: 1px solid var(--hairline-strong);
+}

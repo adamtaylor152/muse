@@ -8,6 +8,7 @@ import { canDo, useMe } from './auth.tsx';
 import { hue, img, type Status } from './data.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { PlayerConnectDrawer, useMuseConnectClient, type ConnectCommand, type ConnectTrack } from './music-connect.tsx';
 import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
@@ -429,6 +430,7 @@ type PlayerState = {
   lyricsOpen: boolean;
   queueOpen: boolean;
   eqOpen?: boolean;
+  connectOpen?: boolean;
   stageOpen?: boolean;
   sheetOpen?: boolean;
   eq?: EqConfig;
@@ -1033,6 +1035,7 @@ async function crossfadeToIndex(
     lyricsOpen: previewState?.lyricsOpen ?? Boolean(drawers.lyricsOpen),
     queueOpen: previewState?.queueOpen ?? Boolean(drawers.queueOpen),
     eqOpen: previewState?.eqOpen,
+    connectOpen: previewState?.connectOpen,
     stageOpen: previewState?.stageOpen,
     sheetOpen: previewState?.sheetOpen,
   });
@@ -1067,6 +1070,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
   const stageOpen = Boolean(previewState?.stageOpen);
   const sheetOpen = Boolean(previewState?.sheetOpen);
   const eqOpen = Boolean(previewState?.eqOpen);
+  const connectOpen = Boolean(previewState?.connectOpen);
   const cachedMeta = track.fileId ? (audioMetaCache.get(track.fileId) ?? null) : null;
   setPreview({
     ...track,
@@ -1085,6 +1089,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
     lyricsOpen,
     queueOpen,
     eqOpen,
+    connectOpen,
     stageOpen,
     sheetOpen,
   });
@@ -1113,6 +1118,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
         lyricsOpen: previewState?.lyricsOpen ?? lyricsOpen,
         queueOpen: previewState?.queueOpen ?? queueOpen,
         eqOpen: previewState?.eqOpen ?? eqOpen,
+        connectOpen: previewState?.connectOpen ?? connectOpen,
         stageOpen: previewState?.stageOpen ?? stageOpen,
         sheetOpen: previewState?.sheetOpen ?? sheetOpen,
       });
@@ -1176,6 +1182,7 @@ async function startQueueIndex(queue: PlayableTrack[], index: number, drawers: {
       lyricsOpen: previewState?.lyricsOpen ?? lyricsOpen,
       queueOpen: previewState?.queueOpen ?? queueOpen,
       eqOpen: previewState?.eqOpen ?? eqOpen,
+      connectOpen: previewState?.connectOpen ?? connectOpen,
       stageOpen: previewState?.stageOpen ?? stageOpen,
       sheetOpen: previewState?.sheetOpen ?? sheetOpen,
     });
@@ -1234,19 +1241,25 @@ export function prevMusicTrack() {
 export function togglePlayerLyrics() {
   if (!previewState) return;
   const next = !previewState.lyricsOpen;
-  setPreview({ ...previewState, lyricsOpen: next, queueOpen: next ? false : previewState.queueOpen, eqOpen: next ? false : previewState.eqOpen });
+  setPreview({ ...previewState, lyricsOpen: next, queueOpen: next ? false : previewState.queueOpen, eqOpen: next ? false : previewState.eqOpen, connectOpen: next ? false : previewState.connectOpen });
 }
 
 export function togglePlayerQueue() {
   if (!previewState) return;
   const next = !previewState.queueOpen;
-  setPreview({ ...previewState, queueOpen: next, lyricsOpen: next ? false : previewState.lyricsOpen, eqOpen: next ? false : previewState.eqOpen });
+  setPreview({ ...previewState, queueOpen: next, lyricsOpen: next ? false : previewState.lyricsOpen, eqOpen: next ? false : previewState.eqOpen, connectOpen: next ? false : previewState.connectOpen });
 }
 
 export function togglePlayerEq() {
   if (!previewState) return;
   const next = !previewState.eqOpen;
-  setPreview({ ...previewState, eqOpen: next, eq: eqConfig, lyricsOpen: next ? false : previewState.lyricsOpen, queueOpen: next ? false : previewState.queueOpen });
+  setPreview({ ...previewState, eqOpen: next, eq: eqConfig, lyricsOpen: next ? false : previewState.lyricsOpen, queueOpen: next ? false : previewState.queueOpen, connectOpen: next ? false : previewState.connectOpen });
+}
+
+export function togglePlayerConnect() {
+  if (!previewState) return;
+  const next = !previewState.connectOpen;
+  setPreview({ ...previewState, connectOpen: next, lyricsOpen: next ? false : previewState.lyricsOpen, queueOpen: next ? false : previewState.queueOpen, eqOpen: next ? false : previewState.eqOpen });
 }
 
 export function togglePlayerStage(force?: boolean) {
@@ -2358,8 +2371,22 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
   );
 }
 
-function MobilePlayerSheet({ cur, accentRgb, liked }: { cur: PlayerState; accentRgb: string; liked: boolean }) {
-  const [tab, setTab] = useState<'playing' | 'lyrics' | 'queue' | 'audio'>('playing');
+function MobilePlayerSheet({
+  cur,
+  accentRgb,
+  liked,
+  selfPlayerId,
+  onPauseLocal,
+  onApplyJamQueue,
+}: {
+  cur: PlayerState;
+  accentRgb: string;
+  liked: boolean;
+  selfPlayerId: string;
+  onPauseLocal: () => void;
+  onApplyJamQueue: (queue: ConnectTrack[], index: number, play: boolean) => void;
+}) {
+  const [tab, setTab] = useState<'playing' | 'lyrics' | 'queue' | 'audio' | 'connect'>('playing');
   const [dragY, setDragY] = useState(0);
   const dragStartRef = useRef<{ y: number; active: boolean } | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
@@ -2448,6 +2475,7 @@ function MobilePlayerSheet({ cur, accentRgb, liked }: { cur: PlayerState; accent
             <button type="button" role="tab" aria-selected={tab === 'lyrics'} onClick={() => setTab('lyrics')}>Lyrics</button>
             <button type="button" role="tab" aria-selected={tab === 'queue'} onClick={() => setTab('queue')}>Queue</button>
             <button type="button" role="tab" aria-selected={tab === 'audio'} onClick={() => setTab('audio')}>Audio</button>
+            <button type="button" role="tab" aria-selected={tab === 'connect'} onClick={() => setTab('connect')}>Cast</button>
           </div>
           <button
             type="button"
@@ -2549,6 +2577,17 @@ function MobilePlayerSheet({ cur, accentRgb, liked }: { cur: PlayerState; accent
             <PlayerEqDrawer eq={cur.eq ?? eqConfig} cur={cur} inline />
           </div>
         )}
+        {tab === 'connect' && (
+          <div className="mobile-sheet-scroll">
+            <PlayerConnectDrawer
+              cur={cur}
+              selfPlayerId={selfPlayerId}
+              onPauseLocal={onPauseLocal}
+              onApplyJamQueue={onApplyJamQueue}
+              inline
+            />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2560,6 +2599,55 @@ export function MusicPreviewBar() {
   const offline = useMusicOffline();
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
   const miniTouchRef = useRef<{ x: number; y: number } | null>(null);
+
+  const pauseLocal = () => {
+    if (audioEl && !audioEl.paused) {
+      audioEl.pause();
+      if (previewState) setPreview({ ...previewState, playing: false });
+    }
+  };
+
+  const applyJamQueue = (queue: ConnectTrack[], index: number, play: boolean) => {
+    if (!queue.length) return;
+    if (play) {
+      void playMusicQueue(queue, index);
+    } else {
+      pauseLocal();
+    }
+  };
+
+  const handleRemoteConnectCommand = (cmd: ConnectCommand, fromUser?: string) => {
+    if (cmd.action === 'transfer' || cmd.action === 'play') {
+      if (cmd.queue?.length) {
+        const idx = Math.max(0, Math.min(cmd.queue.length - 1, cmd.queueIndex ?? 0));
+        void playMusicQueue(cmd.queue, idx).then(() => {
+          if (typeof cmd.positionSec === 'number' && cmd.positionSec > 1) seekMusicPlayer(cmd.positionSec);
+        });
+        toast(`Playback transferred from ${fromUser || 'Muse Connect'}.`);
+      } else if (previewState && !previewState.playing) {
+        void toggleCurrentPlayback();
+      }
+    } else if (cmd.action === 'pause') {
+      pauseLocal();
+    } else if (cmd.action === 'resume') {
+      if (previewState && !previewState.playing) void toggleCurrentPlayback();
+    } else if (cmd.action === 'stop') {
+      stopMusicPreview();
+    } else if (cmd.action === 'next') {
+      nextMusicTrack();
+    } else if (cmd.action === 'prev') {
+      prevMusicTrack();
+    } else if (cmd.action === 'seek' && typeof cmd.positionSec === 'number') {
+      seekMusicPlayer(cmd.positionSec);
+    } else if (cmd.action === 'volume' && typeof cmd.volume === 'number') {
+      setPlayerVolume(cmd.volume);
+    } else if (cmd.action === 'mute' && typeof cmd.muted === 'boolean') {
+      if (Boolean(previewState?.muted) !== cmd.muted) togglePlayerMute();
+    }
+  };
+
+  const { playerId: selfPlayerId } = useMuseConnectClient(cur, handleRemoteConnectCommand);
+
   const isOpen = Boolean(cur);
   useEffect(() => {
     if (!isOpen) return;
@@ -2598,11 +2686,29 @@ export function MusicPreviewBar() {
   return (
     <>
       {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
-      {cur.sheetOpen && <MobilePlayerSheet cur={cur} accentRgb={accentRgb} liked={liked} />}
+      {cur.sheetOpen && (
+        <MobilePlayerSheet
+          cur={cur}
+          accentRgb={accentRgb}
+          liked={liked}
+          selfPlayerId={selfPlayerId}
+          onPauseLocal={pauseLocal}
+          onApplyJamQueue={applyJamQueue}
+        />
+      )}
       <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
         {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
         {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
         {cur.eqOpen && <PlayerEqDrawer eq={cur.eq ?? eqConfig} cur={cur} />}
+        {cur.connectOpen && (
+          <PlayerConnectDrawer
+            cur={cur}
+            selfPlayerId={selfPlayerId}
+            onPauseLocal={pauseLocal}
+            onApplyJamQueue={applyJamQueue}
+            onClose={togglePlayerConnect}
+          />
+        )}
         <div
           className="mobile-mini-player"
           role="region"
@@ -2792,6 +2898,9 @@ export function MusicPreviewBar() {
                 onChange={(e) => setPlayerVolume(Number(e.target.value))}
               />
             </span>
+            <button type="button" className={`pill ${cur.connectOpen ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={Boolean(cur.connectOpen)} title="Multi-room speakers, Muse Connect & Jam" onClick={togglePlayerConnect}>
+              Devices
+            </button>
             <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
               Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
             </button>

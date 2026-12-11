@@ -749,8 +749,13 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     reply.raw.write(': connected\n\n');
     const isAdmin = !req.user || can(req.user, 'admin');
+    const viewerKey = req.user?.id ?? 'local';
     const send = (e: { type: string; data: unknown }) => {
       if (e.type === 'log' && !isAdmin) return;
+      if (e.type === 'music-connect' && e.data && typeof e.data === 'object' && 'ownerKey' in e.data) {
+        const owner = (e.data as { ownerKey?: string | null }).ownerKey;
+        if (owner && owner !== 'local' && owner !== viewerKey && !isAdmin) return;
+      }
       if (!reply.raw.writableEnded) reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
     };
     const ping = setInterval(() => {
