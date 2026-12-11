@@ -1265,4 +1265,6 @@ export function musicConnectRoutes(
     publish('music-jam', { kind: 'ended', code, seq });
     return { ok: true };
   });
+
+  return { manager, ensureConfigLoaded };
 }
