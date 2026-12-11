@@ -807,6 +807,12 @@ type AggStatsPayload = {
     artistArt: Record<string, number>;
     images: { files: number; bytes: number };
     r2?: { enabled: boolean; bucket?: string; publicUrl?: string | null; mirrored?: number; uploads?: number };
+    backups?: {
+      latest: { bucket: string; objectKey: string; bytes: number; durationMs: number; status: 'ok' | 'error'; error: string | null; at: string } | null;
+      recentOkCount: number;
+      recentTotalBytes: number;
+    };
+    endpoints?: { route: string; requests: number; errors5xx: number; avgMs: number }[];
     installs: { activeToday: number; active7d: number; flagged: number; revoked: number };
     jobs: Record<string, { lastRunAt: string; error?: string }>;
   };
@@ -919,6 +925,14 @@ function AggregatorOpsPanel() {
             <strong>{s.r2?.enabled ? `${(s.r2.mirrored ?? 0).toLocaleString()} on R2` : 'Local PVC'}</strong>
             <small>{s.r2?.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : 'Image edge tier'}</small>
           </div>
+          {s.backups?.latest && (
+            <div className="stat-tile">
+              <strong className={s.backups.latest.status === 'ok' ? 's-available' : 's-problem'}>
+                {s.backups.latest.status === 'ok' ? bytes(s.backups.latest.bytes) : 'Backup failed'}
+              </strong>
+              <small>R2 backup · {ago(s.backups.latest.at)}</small>
+            </div>
+          )}
           {s.hygiene && <div className="stat-tile"><strong>{s.hygiene.hotRows7d.toLocaleString()}</strong><small>Hot rows (7d) · {s.hygiene.coldRows180d} cold</small></div>}
           {s.errors && (
             <div className="stat-tile">
@@ -1028,6 +1042,23 @@ function AggregatorOpsPanel() {
             </li>
           ))}
         </ul>
+      )}
+
+      {s?.endpoints && s.endpoints.length > 0 && (
+        <div className="panel-sub" style={{ marginTop: '0.9rem' }}>
+          <h3 className="sub-label">Top aggregator endpoints</h3>
+          <ul className="rows">
+            {s.endpoints.slice(0, 8).map((ep) => (
+              <li key={ep.route} className="row">
+                <div className="row-main">
+                  <span className="row-title"><code>{ep.route}</code></span>
+                  <small className="muted row-sub">{ep.requests.toLocaleString()} requests · {ep.avgMs}ms avg</small>
+                </div>
+                {ep.errors5xx > 0 && <StatusPill tone="bad">{ep.errors5xx} 5xx</StatusPill>}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </Panel>
   );
