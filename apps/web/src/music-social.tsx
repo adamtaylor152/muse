@@ -166,6 +166,8 @@ export function MusicPlaylistsShelf() {
   const [newCollab, setNewCollab] = useState(true);
   const [newShared, setNewShared] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [lbBusy, setLbBusy] = useState(false);
+  const { data: lbCfg, setData: setLbCfg } = useApi<{ enabled: boolean; lastSummary: string | null }>('/settings/music-lb-auto');
   const [openId, setOpenId] = useState<string | null>(null);
   const [sharedToken, setSharedToken] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -215,6 +217,36 @@ export function MusicPlaylistsShelf() {
     }
   };
 
+  const syncListenBrainzWeekly = async () => {
+    setLbBusy(true);
+    try {
+      const r = await api<{ playlistsSynced: number; tracksImported: number; summary: string }>('/music/listenbrainz/sync-playlists', { method: 'POST' });
+      toast(r.summary);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setLbBusy(false);
+    }
+  };
+
+  const toggleLbAuto = async () => {
+    if (!lbCfg) return;
+    setLbBusy(true);
+    try {
+      const next = await api<{ enabled: boolean; lastSummary: string | null }>('/settings/music-lb-auto', {
+        method: 'PUT',
+        json: { enabled: !lbCfg.enabled },
+      });
+      setLbCfg(next);
+      toast(next.enabled ? 'ListenBrainz Weekly auto-import enabled.' : 'ListenBrainz Weekly auto-import paused.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setLbBusy(false);
+    }
+  };
+
   return (
     <section className="music-playlists-section" aria-label="Shared and collaborative playlists">
       <div className="band-head" style={{ paddingInline: 'var(--gutter, 24px)', marginBottom: '0.5rem' }}>
@@ -222,9 +254,21 @@ export function MusicPlaylistsShelf() {
           <h2 style={{ margin: 0 }}>Shared &amp; collaborative playlists</h2>
           {offlineMode && <span className="tag">Offline snapshot</span>}
         </div>
-        <button type="button" className="pill pill-glass pill-sm" disabled={offlineMode} onClick={() => setCreating((v) => !v)}>
-          {creating ? 'Cancel' : '+ New playlist'}
-        </button>
+        <div className="toolbar" style={{ gap: 8 }}>
+          {lbCfg && !offlineMode && (
+            <>
+              <button type="button" className={`pill ${lbCfg.enabled ? 'pill-white' : 'pill-glass'} pill-sm`} disabled={lbBusy} onClick={() => void toggleLbAuto()}>
+                {lbCfg.enabled ? 'LB Weekly: Auto' : 'LB Weekly: Off'}
+              </button>
+              <button type="button" className="pill pill-glass pill-sm" disabled={lbBusy} onClick={() => void syncListenBrainzWeekly()}>
+                {lbBusy ? 'Syncing…' : 'Sync LB Weekly'}
+              </button>
+            </>
+          )}
+          <button type="button" className="pill pill-glass pill-sm" disabled={offlineMode} onClick={() => setCreating((v) => !v)}>
+            {creating ? 'Cancel' : '+ New playlist'}
+          </button>
+        </div>
       </div>
 
       {creating && (
