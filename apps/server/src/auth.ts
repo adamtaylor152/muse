@@ -217,6 +217,20 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     };
   });
 
+  /** Initializes the guided first-run wizard state once when the owner account is first created. */
+  const initWizardIfNew = async () => {
+    const existing = await getSetting(db, 'onboarding.wizard');
+    if (!existing) {
+      await setSetting(db, 'onboarding.wizard', {
+        status: 'in_progress',
+        path: null,
+        step: 'start',
+        media: ['movie', 'tv', 'music'],
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  };
+
   /** First run: the first account is the admin. */
   app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string', minLength: 8 } } } },
@@ -224,6 +238,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const n = await userCount(db);
     if (n > 0) return reply.code(409).send({ error: 'MUSE is already set up. Sign in instead.' });
     const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ($1, $2, '{admin}') returning id`, [req.body.username, await hashPassword(req.body.password)]);
+    await initWizardIfNew();
     await startSession(db, reply, u!.id);
     return reply.code(201).send({ ok: true });
   });
@@ -267,6 +282,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       if (n === 0) {
         id = await addUser(db, { ...plexAccount, roles: ['admin'] });
         await setAccountToken(db, token);
+        await initWizardIfNew();
       } else if (req.query.invite) {
         id = await redeemInvite(db, req.query.invite, (c, inv) => addUser(c, { ...plexAccount, email: plexAccount.email ?? inv.email, roles: inv.roles }));
         if (!id) return reply.code(410).send({ error: INVITE_GONE });

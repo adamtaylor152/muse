@@ -146,7 +146,14 @@ export function FranchisesView() {
 }
 
 type OnboardingStep = { id: string; title: string; detail: string; done: boolean; to: string; optional?: boolean };
-type OnboardingState = { dismissed: boolean; complete: boolean; doneCount: number; totalRequired: number; steps: OnboardingStep[] };
+type OnboardingState = {
+  dismissed: boolean;
+  complete: boolean;
+  doneCount: number;
+  totalRequired: number;
+  steps: OnboardingStep[];
+  wizard?: { status: 'in_progress' | 'completed' | 'skipped'; step?: string } | null;
+};
 
 export function SetupChecklist() {
   const admin = canDo(useMe(), 'admin');
@@ -176,7 +183,16 @@ export function SetupChecklist() {
           <span className="section-kicker">Getting started</span>
           <h2 id="setup-checklist-title" style={{ margin: '0.15rem 0 0' }}>Set up Muse 360 ({data.doneCount} of {data.totalRequired} ready)</h2>
         </div>
-        <button className="pill pill-glass pill-sm" disabled={hiding} onClick={() => void dismiss()}>Dismiss</button>
+        <div className="toolbar">
+          <Link className="pill pill-brand pill-sm" to="/setup">
+            {data.wizard?.status === 'in_progress'
+              ? 'Continue setup wizard'
+              : data.wizard?.status === 'skipped'
+                ? 'Resume setup wizard'
+                : 'Open setup wizard'}
+          </Link>
+          <button className="pill pill-glass pill-sm" disabled={hiding} onClick={() => void dismiss()}>Dismiss</button>
+        </div>
       </div>
       <div className="meter" style={{ marginBottom: '0.85rem' }} role="progressbar" aria-label="Setup progress" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
         <span style={{ width: `${pct}%` }} />

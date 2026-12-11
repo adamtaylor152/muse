@@ -102,5 +102,5 @@ test('a Plex server keeps all its addresses, maps folders, scans in the right li
 test('a Jellyfin server lists its library folders', { skip }, async () => {
   const id = (await db.query(`insert into media_server (kind, name, settings) values ('jellyfin', 'JF', '{"url":"http://jf:8096","apiKey":"k"}') returning id`)).rows[0].id;
   const r = (await app.inject({ method: 'GET', url: `/api/media-servers/${id}/folders` })).json();
-  assert.deepEqual(r.libraries, [{ name: 'Films', locations: ['/media/films'] }]);
+  assert.deepEqual(r.libraries, [{ name: 'Films', kind: 'movie', locations: ['/media/films'] }]);
 });

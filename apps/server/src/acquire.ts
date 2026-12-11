@@ -96,14 +96,65 @@ const sameVersion = (col: string, n: number) => `coalesce(${col}->>'version', ''
 
 const isMusicKind = (kind: string) => kind === 'album' || kind === 'track';
 
+/** Resolves the effective default video and music quality targets consistently across acquisition, Wanted, and diagnostic search. */
+export async function defaultQualityTargets(db: pg.Pool | pg.ClientBase): Promise<{
+  video: { name: string; config: QualityTarget };
+  music: { name: string; config: QualityTarget };
+}> {
+  const { rows: [row] } = await db.query<{
+    videoName: string | null;
+    videoConfig: QualityTarget | null;
+    musicName: string | null;
+    musicConfig: QualityTarget | null;
+  }>(
+    `with video_def as (
+       select name, config from quality_target
+       where is_default
+       order by (coalesce(config->>'kind', 'video') <> 'music') desc, created_at asc
+       limit 1
+     ),
+     music_def as (
+       select q.name, q.config, q.is_default, q.created_at, 0 as prio
+       from quality_target q
+       join setting s on s.key = 'quality.defaultMusicTargetId' and (s.value #>> '{}') = q.id::text
+       where q.config->>'kind' = 'music'
+       union all
+       select q.name, q.config, q.is_default, q.created_at, 1 as prio
+       from quality_target q
+       where q.config->>'kind' = 'music'
+       order by prio asc, is_default desc, created_at asc
+       limit 1
+     )
+     select
+       (select name from video_def) as "videoName",
+       (select config from video_def) as "videoConfig",
+       (select name from music_def) as "musicName",
+       (select config from music_def) as "musicConfig"`,
+  );
+  const videoFallback = preset('balanced1080p');
+  const musicFallback = preset('losslessMusic');
+  return {
+    video: row?.videoConfig ? { name: row.videoName ?? row.videoConfig.name, config: row.videoConfig } : { name: videoFallback.name, config: videoFallback },
+    music: row?.musicConfig ? { name: row.musicName ?? row.musicConfig.name, config: row.musicConfig } : { name: musicFallback.name, config: musicFallback },
+  };
+}
+
 export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, version: Version = null): Promise<QualityTarget> {
   const { rows: [t] } = await db.query<{ kind: string; config: QualityTarget | null }>(
     `select w.kind,
             coalesce(
               (select config from quality_target where id = coalesce($2::uuid, w.target_id)),
               case when w.kind in ('album', 'track')
-                then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1)
-                else (select config from quality_target where is_default)
+                then coalesce(
+                  (select q.config from quality_target q
+                   join setting s on s.key = 'quality.defaultMusicTargetId' and (s.value #>> '{}') = q.id::text
+                   where q.config->>'kind' = 'music' limit 1),
+                  (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1)
+                )
+                else coalesce(
+                  (select config from quality_target where is_default and coalesce(config->>'kind', 'video') <> 'music' limit 1),
+                  (select config from quality_target where is_default limit 1)
+                )
               end
             ) as config
      from work w where w.id = $1`,

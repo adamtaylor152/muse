@@ -289,13 +289,19 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString
 const normalizeTag = (raw: string) =>
   raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
 
-function readUrlParams(): { path: string; kind: ImportKind; autostart: boolean; session: string } {
+function readUrlParams(): { path: string; kind: ImportKind; autostart: boolean; session: string; reselect: boolean } {
   const hash = location.hash;
   const qIdx = hash.indexOf('?');
   const sp = new URLSearchParams(qIdx >= 0 ? hash.slice(qIdx + 1) : location.search);
   const k = sp.get('kind');
   const kind: ImportKind = k === 'series' || k === 'music' ? k : 'movie';
-  return { path: sp.get('path') ?? '', kind, autostart: sp.get('autostart') === '1', session: sp.get('session') ?? '' };
+  return {
+    path: sp.get('path') ?? '',
+    kind,
+    autostart: sp.get('autostart') === '1',
+    session: sp.get('session') ?? '',
+    reselect: sp.get('reselect') === '1',
+  };
 }
 
 function setSessionHash(sessionId?: string) {
@@ -1021,7 +1027,9 @@ export function LibraryImportPage() {
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
   const [unmappedRefresh, setUnmappedRefresh] = useState(0);
   const [showIgnored, setShowIgnored] = useState(false);
-  const [startError, setStartError] = useState<string>();
+  const [startError, setStartError] = useState<string | undefined>(() =>
+    initial.reselect ? 'Your folder path could not be carried across restart — please select the folder again below.' : undefined,
+  );
   const [starting, setStarting] = useState(false);
   const [addingRoot, setAddingRoot] = useState(false);
 

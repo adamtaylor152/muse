@@ -63,7 +63,7 @@ const outbound: typeof fetch = plexTv
       return paced(input, init);
     }) as typeof fetch)
   : paced;
-const app = buildApp({ db, tmdb, aggregator: agg, fetch: outbound });
+const app = buildApp({ db, tmdb, aggregator: agg, fetch: outbound, probeFetch: fetch });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
