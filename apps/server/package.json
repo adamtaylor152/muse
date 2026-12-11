@@ -13,6 +13,7 @@
     "@muse/metadata": "workspace:*",
     "@muse/notify": "workspace:*",
     "@muse/parser": "workspace:*",
+    "@muse/players": "workspace:*",
     "@muse/quality": "workspace:*",
     "fastify": "^5.12.8",
     "pg": "^8.23.1"

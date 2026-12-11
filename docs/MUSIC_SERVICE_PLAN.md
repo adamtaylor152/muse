@@ -70,11 +70,11 @@ Muse 360 already ships a substantial music foundation that Phase 1 builds direct
   - Enhanced word-by-word **ELRC** (`<mm:ss.xx>`) karaoke highlighting + persisted `±250ms` per-track lyric timing sync controls.
 
 ### Milestone 4: Muse Connect, Household Jam & Full Multi-Room Hardware Players (`packages/players`)
-- WebSocket Connect hub (`/api/music/connect`) for session handoff, remote control, and LAN QR **Muse Jam** collaborative live queues.
-- Modular `PlayerProvider` architecture + server-side continuous `ffmpeg` audio pipeline + automatic physical device merging:
-  - **Wave 4A:** Web/Desktop Connect, Google Cast, Sonos S1/S2 (+ grouping), DLNA/UPnP, Local DAC / Jukebox.
-  - **Wave 4B:** AirPlay 1 & 2, Sendspin (Open Home / ESPHome), Snapcast, Squeezelite/Slimproto, WiiM/HEOS/BluOS/MusicCast/MPD.
-  - **Wave 4C:** Home Assistant `media_player` bridge + TTS Announcement ducking/resume + Live Internet Radio (Radio Browser).
+- **Wave 4A *(Shipped)*:**
+  - Zero-dependency `@muse/players` package (`packages/players`) with `PlayerProvider` contract, pure-Node SSDP + mDNS discovery, **Automatic Physical Device Merging** (deduplicating multi-protocol speakers by MAC/IP with protocol priority & user overrides), **Muse Connect** (Web/Desktop/Mobile session handoff & remote control over SSE), **Sonos S1/S2** (+ native `ZoneGroupTopology` room grouping/ungrouping), **Google Cast (CastV2)**, **DLNA/UPnP AVTransport**, and **Local Server DAC / Jukebox** (`ffplay`).
+  - Database `0042_music_connect_players.sql` (`music_player_config`, `music_jam_session`), cookie-free capability-token LAN hardware audio stream endpoint (`/api/music/players/stream/:token`), **Muse Jam** collaborative live queues, and Spotify-style **Devices & Jam** drawer in the player bar & Mobile Touch Sheet.
+- **Wave 4B:** AirPlay 1 & 2, Sendspin (Open Home / ESPHome), Snapcast, Squeezelite/Slimproto, WiiM/HEOS/BluOS/MusicCast/MPD.
+- **Wave 4C:** Home Assistant `media_player` bridge + TTS Announcement ducking/resume + Live Internet Radio (Radio Browser).
 
 ### Milestone 5: "Own Your Algorithm" — Guest DJs, Sonic Embeddings & Muse Wrapped
 - Infinite Autoplay + Smart Shuffle (with optional acquirable discovery injections) + Guest DJs (DJ Stretch, DJ Deep Cuts, DJ Time Machine, DJ Twofer, DJ Contiguous).

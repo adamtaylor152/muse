@@ -6,6 +6,7 @@ import { posix, win32 } from 'node:path';
 export type ManagedTool =
   | 'ffmpeg'
   | 'ffprobe'
+  | 'ffplay'
   | 'fpcalc'
   | '7z'
   | 'unrar'
@@ -19,6 +20,7 @@ export type BinEnv = Record<string, string | undefined>;
 const EXPLICIT_ENV: Partial<Record<ManagedTool, string>> = {
   ffmpeg: 'MUSE_FFMPEG',
   ffprobe: 'MUSE_FFPROBE',
+  ffplay: 'MUSE_FFPLAY',
   fpcalc: 'FPCALC',
   '7z': 'MUSE_7Z',
   unrar: 'MUSE_UNRAR',
