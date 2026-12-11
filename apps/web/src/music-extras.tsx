@@ -1513,33 +1513,108 @@ export function ArtistConcertsBand({ mbid, artistName }: { mbid: string; artistN
   );
 }
 
+type ConcertAlertCfg = {
+  enabled: boolean;
+  city: string;
+  country: string;
+  lastCheckedAt: string | null;
+  lastMatches: number;
+};
+
 export function MusicConcertsShelf() {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
   const { data } = useApi<{ shows: LibraryConcert[]; artistsChecked: number }>('/music/concerts');
-  if (!data?.shows.length) return null;
+  const { data: alertCfg, setData: setAlertCfg } = useApi<ConcertAlertCfg>(admin ? '/settings/music-concerts' : null);
+  const [city, setCity] = useState('');
+  const [country, setCountry] = useState('');
+  const [alertOpen, setAlertOpen] = useState(false);
+  const [savingAlert, setSavingAlert] = useState(false);
+
+  useEffect(() => {
+    if (!alertCfg) return;
+    setCity(alertCfg.city);
+    setCountry(alertCfg.country);
+  }, [alertCfg]);
+
+  const saveAlerts = async (patch: Partial<Pick<ConcertAlertCfg, 'enabled' | 'city' | 'country'>>) => {
+    setSavingAlert(true);
+    try {
+      const next = await api<ConcertAlertCfg>('/settings/music-concerts', { method: 'PUT', json: patch });
+      setAlertCfg(next);
+      toast(next.enabled ? `Concert alerts active${next.city ? ` for ${next.city}` : ''}.` : 'Concert alerts paused.');
+    } catch (e) { toast((e as Error).message); } finally { setSavingAlert(false); }
+  };
+
+  const checkAlertsNow = async () => {
+    setSavingAlert(true);
+    try {
+      const r = await api<{ checkedArtists: number; newAlerts: number }>('/music/concerts/check-now', { method: 'POST' });
+      toast(r.newAlerts > 0 ? `Found ${r.newAlerts} new concert ${r.newAlerts === 1 ? 'alert' : 'alerts'} across ${r.checkedArtists} artists.` : `Checked ${r.checkedArtists} artists — no new shows matched.`);
+    } catch (e) { toast((e as Error).message); } finally { setSavingAlert(false); }
+  };
+
+  if (!data?.shows.length && !alertCfg?.enabled) return null;
   return (
     <section className="shelf" aria-label="Live shows from your artists">
       <div className="shelf-head">
-        <h2>Live shows from your artists</h2>
-        <span className="muted" style={{ fontSize: 13 }}>Upcoming concerts from your music library</span>
+        <div>
+          <h2>Live shows from your artists</h2>
+          <span className="muted" style={{ fontSize: 13 }}>
+            Upcoming concerts from your music library
+            {alertCfg?.enabled ? ` · Alerts on${alertCfg.city ? ` (${alertCfg.city})` : ''}` : ''}
+          </span>
+        </div>
+        {admin && alertCfg && (
+          <div className="toolbar" style={{ gap: 8 }}>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => setAlertOpen((v) => !v)}>
+              {alertOpen ? 'Hide alerts' : alertCfg.enabled ? 'Concert alerts: On' : 'Concert alerts'}
+            </button>
+          </div>
+        )}
       </div>
-      <div className="concerts-grid">
-        {data.shows.slice(0, 8).map((s) => {
-          const dt = splitConcertDate(s.date);
-          return (
-            <Link key={`${s.artistMbid}-${s.mbid}`} to="/music/artist/$mbid" params={{ mbid: s.artistMbid }} className="panel concert-card">
-              <div className="concert-date-badge" aria-hidden="true">
-                <span className="concert-mon">{dt.mon}</span>
-                <strong className="concert-day">{dt.day}</strong>
+      {admin && alertOpen && alertCfg && (
+        <div className="playlist-create-bar" style={{ marginInline: 0 }}>
+          <input placeholder="City (optional, e.g. Austin)" value={city} onChange={(e) => setCity(e.target.value)} />
+          <input placeholder="Country (optional, e.g. US)" value={country} onChange={(e) => setCountry(e.target.value)} />
+          <button
+            type="button"
+            className="pill pill-white pill-sm"
+            disabled={savingAlert}
+            onClick={() => void saveAlerts({ enabled: true, city, country })}
+          >
+            {savingAlert ? 'Saving…' : 'Save & enable'}
+          </button>
+          {alertCfg.enabled && (
+            <button type="button" className="pill pill-glass pill-sm" disabled={savingAlert} onClick={() => void saveAlerts({ enabled: false })}>
+              Pause
+            </button>
+          )}
+          <button type="button" className="pill pill-glass pill-sm" disabled={savingAlert} onClick={() => void checkAlertsNow()}>
+            Check now
+          </button>
+        </div>
+      )}
+      {data?.shows && data.shows.length > 0 && (
+        <div className="concerts-grid">
+          {data.shows.slice(0, 8).map((s) => {
+            const dt = splitConcertDate(s.date);
+            return (
+              <Link key={`${s.artistMbid}-${s.mbid}`} to="/music/artist/$mbid" params={{ mbid: s.artistMbid }} className="panel concert-card">
+                <div className="concert-date-badge" aria-hidden="true">
+                  <span className="concert-mon">{dt.mon}</span>
+                  <strong className="concert-day">{dt.day}</strong>
               </div>
               <div className="concert-info">
                 <strong className="concert-artist">{s.artistName}</strong>
                 <span className="concert-name">{s.name}</span>
                 <span className="muted concert-where">{[s.venue, s.city].filter(Boolean).join(' · ') || s.date}</span>
               </div>
-            </Link>
-          );
-        })}
-      </div>
+              </Link>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -1912,10 +1987,27 @@ type MusicHealthData = {
   acoustIdReady: boolean;
 };
 
+type MusicDuplicateGroup = {
+  groupKey: string;
+  label: string;
+  artistName: string;
+  albumTitle: string;
+  keep: { fileId: string; qualityLabel: string; size: number; path: string };
+  extras: { fileId: string; qualityLabel: string; size: number; path: string; reason?: string }[];
+  reclaimableBytes: number;
+};
+
+type MusicDuplicatesReport = {
+  groups: MusicDuplicateGroup[];
+  totalDuplicateFiles: number;
+  reclaimableBytes: number;
+};
+
 export function MusicHealthTab() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, error, reload } = useApi<MusicHealthData>('/music/health', ['activity']);
+  const { data: dupes, reload: reloadDupes } = useApi<MusicDuplicatesReport>('/music/health/duplicates', ['activity']);
   const [busy, setBusy] = useState<string>();
 
   if (error) {
@@ -1927,7 +2019,22 @@ export function MusicHealthTab() {
     );
   }
   if (!data) return <p className="empty">Auditing your music library…</p>;
-  const totalIssues = data.incompleteAlbums.length + data.lossyAlbums.length + data.missingCover.length + data.unmatchedAudio.length + data.foldableSingles.length;
+  const dupeCount = dupes?.totalDuplicateFiles ?? 0;
+  const totalIssues = data.incompleteAlbums.length + data.lossyAlbums.length + data.missingCover.length + data.unmatchedAudio.length + data.foldableSingles.length + dupeCount;
+
+  const cleanDuplicates = async (fileIds?: string[]) => {
+    const label = fileIds ? `${fileIds.length} duplicate file(s)` : `all ${dupeCount} duplicate files (${bytes(dupes?.reclaimableBytes ?? 0)})`;
+    if (!confirm(`Move ${label} to the Recycle Bin? Higher-quality copies are always kept.`)) return;
+    setBusy('dupes');
+    try {
+      const r = await api<{ cleaned: number; freedBytes: number }>('/music/health/duplicates/clean', {
+        json: fileIds ? { fileIds } : {},
+      });
+      toast(`Moved ${r.cleaned} duplicate ${r.cleaned === 1 ? 'file' : 'files'} (${bytes(r.freedBytes)}) to the Recycle Bin.`);
+      reloadDupes();
+      reload();
+    } catch (e) { toast((e as Error).message); } finally { setBusy(undefined); }
+  };
 
   const fetchCovers = async (workIds?: string[]) => {
     setBusy('covers');
@@ -1971,10 +2078,46 @@ export function MusicHealthTab() {
       <div className="stat-strip">
         <div className="stat-tile"><strong>{data.incompleteAlbums.length}</strong><small>Incomplete albums</small></div>
         <div className="stat-tile"><strong>{data.lossyAlbums.length}</strong><small>Lossy → FLAC upgrades</small></div>
+        <div className="stat-tile"><strong>{dupeCount}</strong><small>Duplicate tracks ({bytes(dupes?.reclaimableBytes ?? 0)})</small></div>
         <div className="stat-tile"><strong>{data.missingCover.length}</strong><small>Missing cover.jpg</small></div>
         <div className="stat-tile"><strong>{data.unmatchedAudio.length}</strong><small>Unmatched audio</small></div>
         <div className="stat-tile"><strong>{data.foldableSingles.length}</strong><small>Single → Album upgrades</small></div>
       </div>
+
+      {dupes && dupes.groups.length > 0 && (
+        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+          <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
+            <h3 style={{ margin: 0 }}>Smart duplicate tracks ({dupes.totalDuplicateFiles} extra · {bytes(dupes.reclaimableBytes)})</h3>
+            {admin && (
+              <button type="button" className="pill pill-white pill-sm" disabled={busy === 'dupes'} onClick={() => void cleanDuplicates()}>
+                {busy === 'dupes' ? 'Cleaning…' : 'Clean all to Recycle Bin'}
+              </button>
+            )}
+          </div>
+          <ul className="rows">
+            {dupes.groups.slice(0, 25).map((g) => (
+              <li key={g.groupKey} className="row">
+                <div className="row-main">
+                  <span className="row-title">{g.artistName} — {g.label}</span>
+                  <small className="muted">
+                    Keep <strong className="s-available">{g.keep.qualityLabel}</strong> ({bytes(g.keep.size)}) · Remove {g.extras.map((e) => `${e.qualityLabel} (${bytes(e.size)})`).join(', ')}
+                  </small>
+                </div>
+                {admin && (
+                  <button
+                    type="button"
+                    className="pill pill-glass pill-sm"
+                    disabled={busy === 'dupes'}
+                    onClick={() => void cleanDuplicates(g.extras.map((e) => e.fileId))}
+                  >
+                    Recycle {g.extras.length === 1 ? 'extra' : `${g.extras.length} extras`}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {data.incompleteAlbums.length > 0 && (
         <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
