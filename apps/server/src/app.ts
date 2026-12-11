@@ -35,6 +35,7 @@ import { musicAutomationRoutes } from './music-automation.ts';
 import { moviesTvPowerRoutes } from './movies-tv-power.ts';
 import { openSubsonicAndScrobbleRoutes } from './opensubsonic.ts';
 import { householdNotifyAndAutopilotRoutes } from './household-notify.ts';
+import { smartHomeRoutes } from './smart-home.ts';
 import { mediaServerRoutes } from './routes-mediaserver.ts';
 import { systemRoutes } from './routes-system.ts';
 import { franchiseRoutes } from './franchises.ts';
@@ -196,7 +197,8 @@ export function buildApp({
   musicSocialRoutes(app, { db });
   musicStudioRoutes(app, { db, fetch: musicFetch });
   musicAudioRoutes(app, { db });
-  musicConnectRoutes(app, { db, allowLoopbackSpeakers });
+  const connect = musicConnectRoutes(app, { db, allowLoopbackSpeakers });
+  smartHomeRoutes(app, { db, players: connect.manager, ensurePlayersLoaded: connect.ensureConfigLoaded });
   musicAutomationRoutes(app, { db, agg, fetch: musicFetch });
   openSubsonicAndScrobbleRoutes(app, { db, fetch: fetchImpl });
   moviesTvPowerRoutes(app, { db });
