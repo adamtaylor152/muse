@@ -5,7 +5,7 @@ import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { img, type Status } from './data.ts';
+import { hue, img, type Status } from './data.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Icon, Shelf } from './ui.tsx';
@@ -114,7 +114,134 @@ function fmtClock(sec: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-let previewState: PlayerState | null = null;
+const SESSION_KEY = 'muse.music.session';
+const MIXES_CACHE_KEY = 'muse.music.mixes.cache';
+
+function persistQueueSession(state: PlayerState | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!state || !state.queue.length) {
+      window.localStorage.removeItem(SESSION_KEY);
+      return;
+    }
+    window.localStorage.setItem(SESSION_KEY, JSON.stringify({
+      queue: state.queue.slice(0, 200),
+      queueIndex: state.queueIndex,
+      currentTimeSec: Math.floor(state.currentTimeSec),
+      savedAt: Date.now(),
+    }));
+  } catch { /* quota */ }
+}
+
+function restoreQueueSession(): PlayerState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(SESSION_KEY) || 'null') as {
+      queue?: PlayableTrack[];
+      queueIndex?: number;
+      currentTimeSec?: number;
+      savedAt?: number;
+    } | null;
+    if (!raw?.queue?.length) return null;
+    // Drop sessions older than 7 days
+    if (raw.savedAt && Date.now() - raw.savedAt > 7 * 86_400_000) return null;
+    const idx = Math.max(0, Math.min(raw.queue.length - 1, raw.queueIndex ?? 0));
+    const track = raw.queue[idx]!;
+    const isFullTrack = Boolean(track.fileId);
+    const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
+    return {
+      ...track,
+      ...playerPrefs,
+      isFullTrack,
+      loading: false,
+      playing: false,
+      error: null,
+      progress: estDur > 0 && raw.currentTimeSec ? Math.min(1, raw.currentTimeSec / estDur) : 0,
+      currentTimeSec: raw.currentTimeSec ?? 0,
+      durationSec: estDur,
+      queue: raw.queue,
+      queueIndex: idx,
+      lyricsOpen: false,
+      queueOpen: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const accentCache = new Map<string, string>();
+function rgbToAccent(r: number, g: number, b: number): string {
+  // Boost slightly so dark-mode glow stays luminous without washing out white text
+  const max = Math.max(r, g, b, 1);
+  const scale = max < 140 ? 150 / max : 1;
+  const rr = Math.min(240, Math.round(r * scale));
+  const gg = Math.min(240, Math.round(g * scale));
+  const bb = Math.min(240, Math.round(b * scale));
+  return `${rr} ${gg} ${bb}`;
+}
+
+function fallbackAccentRgb(seed: string): string {
+  const h = hue(seed);
+  // HSL(h, 68%, 54%) -> RGB triplet for CSS `rgb(var(--player-accent) / 0.22)`
+  const s = 0.68;
+  const l = 0.54;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  const [r1, g1, b1] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  return `${Math.round((r1 + m) * 255)} ${Math.round((g1 + m) * 255)} ${Math.round((b1 + m) * 255)}`;
+}
+
+/** Extracts a vibrant album-art accent RGB triplet via a tiny offscreen canvas, with deterministic fallback. */
+function useArtAccent(coverUrl: string | null | undefined, seed: string): string {
+  const [accent, setAccent] = useState<string>(() => (coverUrl && accentCache.get(coverUrl)) || fallbackAccentRgb(seed));
+  useEffect(() => {
+    const fallback = fallbackAccentRgb(seed);
+    if (!coverUrl || typeof Image === 'undefined' || typeof document === 'undefined') {
+      setAccent(fallback);
+      return;
+    }
+    const cached = accentCache.get(coverUrl);
+    if (cached) { setAccent(cached); return; }
+    setAccent(fallback);
+    let alive = true;
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.onload = () => {
+      if (!alive) return;
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 12;
+        canvas.height = 12;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(im, 0, 0, 12, 12);
+        const data = ctx.getImageData(0, 0, 12, 12).data;
+        let r = 0; let g = 0; let b = 0; let wSum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const pr = data[i]!; const pg = data[i + 1]!; const pb = data[i + 2]!; const pa = data[i + 3]!;
+          if (pa < 128) continue;
+          const lum = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+          if (lum < 22 || lum > 238) continue;
+          const sat = Math.max(pr, pg, pb) - Math.min(pr, pg, pb);
+          const weight = 1 + sat / 64;
+          r += pr * weight; g += pg * weight; b += pb * weight; wSum += weight;
+        }
+        if (wSum > 0) {
+          const rgb = rgbToAccent(r / wSum, g / wSum, b / wSum);
+          accentCache.set(coverUrl, rgb);
+          setAccent(rgb);
+        }
+      } catch { /* tainted cross-origin canvas: keep deterministic fallback */ }
+    };
+    im.src = img(coverUrl, { w: 120 });
+    return () => { alive = false; };
+  }, [coverUrl, seed]);
+  return accent;
+}
+
+let previewState: PlayerState | null = restoreQueueSession();
+let lastSessionSaveAt = 0;
 let audioEl: HTMLAudioElement | null = null;
 let preloadEl: HTMLAudioElement | null = null;
 let preloadedNextIndex = -1;
@@ -171,14 +298,22 @@ function syncMediaSession(state: PlayerState | null) {
   }
   try {
     if (typeof MediaMetadata !== 'undefined') {
-      const artSrc = state.coverUrl && typeof window !== 'undefined'
-        ? new URL(img(state.coverUrl, { w: 500 }), window.location.href).href
+      const artFor = (w: number) => state.coverUrl && typeof window !== 'undefined'
+        ? new URL(img(state.coverUrl, { w }), window.location.href).href
         : null;
+      const a96 = artFor(185);
+      const a192 = artFor(250);
+      const a512 = artFor(500);
+      const artwork = [
+        a96 && { src: a96, sizes: '96x96' },
+        a192 && { src: a192, sizes: '192x192' },
+        a512 && { src: a512, sizes: '512x512' },
+      ].filter(Boolean) as MediaImage[];
       ms.metadata = new MediaMetadata({
         title: state.title,
         artist: state.artist,
         album: state.album ?? '',
-        artwork: artSrc ? [{ src: artSrc, sizes: '500x500' }] : [],
+        artwork,
       });
     }
     ms.playbackState = state.playing ? 'playing' : 'paused';
@@ -227,7 +362,14 @@ function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) 
 }
 
 const setPreview = (next: PlayerState | null) => {
+  const prevKey = previewState?.key;
+  const prevLen = previewState?.queue.length;
   previewState = next;
+  const now = Date.now();
+  if (!next || next.key !== prevKey || next.queue.length !== prevLen || now - lastSessionSaveAt > 5000) {
+    lastSessionSaveAt = now;
+    persistQueueSession(next);
+  }
   syncMediaSession(next);
   reportListeningPresence(next);
   emitPreview();
@@ -943,6 +1085,7 @@ function PlayerQueueDrawer({ queue, currentIndex }: { queue: PlayableTrack[]; cu
 
 export function MusicPreviewBar() {
   const cur = useMusicPreview();
+  const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
   const isOpen = Boolean(cur);
   useEffect(() => {
     if (!isOpen) return;
@@ -973,7 +1116,7 @@ export function MusicPreviewBar() {
   const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   return (
-    <div className="preview-dock">
+    <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
       {cur.lyricsOpen && <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} />}
       {cur.queueOpen && <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} />}
       <div className="preview-bar" role="region" aria-label="Music player">
@@ -1127,7 +1270,18 @@ type SmartMixAutoSyncCfg = {
 export function MusicMixesShelf() {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const { data } = useApi<{ mixes: SmartMusicMix[]; hasMediaServers: boolean }>('/music/mixes', ['activity']);
+  const { data: liveData, error: mixesError } = useApi<{ mixes: SmartMusicMix[]; hasMediaServers: boolean }>('/music/mixes', ['activity']);
+  const [cachedMixes, setCachedMixes] = useState<{ mixes: SmartMusicMix[]; hasMediaServers: boolean } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try { return JSON.parse(window.localStorage.getItem(MIXES_CACHE_KEY) || 'null'); } catch { return null; }
+  });
+  useEffect(() => {
+    if (!liveData?.mixes?.length || typeof window === 'undefined') return;
+    setCachedMixes(liveData);
+    try { window.localStorage.setItem(MIXES_CACHE_KEY, JSON.stringify(liveData)); } catch { /* quota */ }
+  }, [liveData]);
+  const data = liveData ?? (mixesError ? cachedMixes : undefined);
+  const usingOfflineMixes = Boolean(!liveData && mixesError && cachedMixes?.mixes.length);
   const { data: autoSync, setData: setAutoSync } = useApi<SmartMixAutoSyncCfg>(admin && data?.hasMediaServers ? '/settings/music-mixes' : null);
   const [syncingSlugs, setSyncingSlugs] = useState<ReadonlySet<string>>(() => new Set());
   const [savingAuto, setSavingAuto] = useState(false);
@@ -1191,7 +1345,10 @@ export function MusicMixesShelf() {
     <section className="shelf" aria-label="Smart mixes">
       <div className="shelf-head">
         <div>
-          <h2>Smart mixes</h2>
+          <div className="toolbar" style={{ gap: 8 }}>
+            <h2 style={{ margin: 0 }}>Smart mixes</h2>
+            {usingOfflineMixes && <span className="tag">Offline snapshot</span>}
+          </div>
           <span className="muted" style={{ fontSize: 13 }}>Built from your library &amp; listening history</span>
         </div>
         {admin && data.hasMediaServers && autoSync && (
