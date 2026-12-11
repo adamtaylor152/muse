@@ -17,10 +17,36 @@ import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
 import { MusicAlbumPage, MusicArtistPage, MusicHub, MusicListPage, MusicSongPage } from './music.tsx';
+import { setOfflineSwStatus } from './music-offline.ts';
 import { MovieNightPage } from './power-intelligence-panels.tsx';
 import { SetupWizard } from './setup-wizard.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
+
+// Register the PWA service worker and report readiness only once the page is controlled.
+if (typeof window !== 'undefined') {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) {
+    setOfflineSwStatus('unsupported');
+  } else {
+    const syncController = () => {
+      if (navigator.serviceWorker.controller) setOfflineSwStatus('ready');
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', syncController);
+    syncController();
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('sw.js').then(
+        async () => {
+          await navigator.serviceWorker.ready;
+          if (navigator.serviceWorker.controller) setOfflineSwStatus('ready');
+          else setOfflineSwStatus('needs-reload');
+        },
+        (err: unknown) => {
+          setOfflineSwStatus('failed', err instanceof Error ? err.message : 'Service worker registration failed');
+        },
+      );
+    });
+  }
+}
 
 const root = createRootRoute({ component: Shell });
 const page = (path: string, component: () => JSX.Element) => createRoute({ getParentRoute: () => root, path, component });
