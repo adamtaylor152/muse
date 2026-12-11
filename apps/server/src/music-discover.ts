@@ -7,7 +7,7 @@ import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { entryById } from './library.ts';
 import { CAA_RELEASE_COVER, cleanGenres, COVER, extractMusicLinks, fetchWikiInfo, listenBrainz, musicBrainz, pickPrimaryRelease, streamableAudioSql } from './music.ts';
-import { classifyAudioQuality, type AudioQualitySummary } from './music-power.ts';
+import { classifyAudioQuality, readLocalLrcForFile, type AudioQualitySummary } from './music-power.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 
 const MBID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
@@ -1292,8 +1292,8 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     };
   });
 
-  /** Keyless song lyrics (synced LRC + plain text) via LRCLIB, cached in api_cache. */
-  app.get<{ Querystring: { artist: string; title: string; album?: string; duration?: number } }>('/api/music/lyrics', {
+  /** Keyless song lyrics (synced LRC + plain text): prefers local `.lrc` sidecar when fileId is provided, else LRCLIB cached in api_cache. */
+  app.get<{ Querystring: { artist: string; title: string; album?: string; duration?: number; fileId?: string } }>('/api/music/lyrics', {
     schema: {
       querystring: {
         type: 'object',
@@ -1303,10 +1303,15 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
           title: { type: 'string', minLength: 1, maxLength: 200 },
           album: { type: 'string', maxLength: 200 },
           duration: { type: 'number', minimum: 0 },
+          fileId: { type: 'string', format: 'uuid' },
         },
       },
     },
   }, async (req) => {
+    if (req.query.fileId) {
+      const local = await readLocalLrcForFile(db, req.query.fileId);
+      if (local) return local;
+    }
     const rawDuration = req.query.duration;
     const durationSec = rawDuration && rawDuration > 0
       ? Math.round(rawDuration > 10000 ? rawDuration / 1000 : rawDuration)

@@ -10,7 +10,7 @@ import { entryToItem, reloadLibrary, remember, toast, type Entry } from './libra
 import { LogoMark } from './logo.tsx';
 import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
-import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, type PlayableTrack } from './music-extras.tsx';
+import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 
 // ---------- Shared types ----------
@@ -1424,6 +1424,9 @@ export function MusicArtistPage() {
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeArtist()}>Remove</button>
               </>
             )}
+            <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.mbid, artist: data.name })}>
+              Start radio
+            </button>
             <MusicWantlistButton kind="artist" mbid={data.mbid} title={data.name} coverUrl={data.image} />
           </div>
         </div>
@@ -1825,6 +1828,9 @@ export function MusicAlbumPage() {
                 Request lossless upgrade
               </button>
             ) : null}
+            <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}>
+              Start radio
+            </button>
             <MusicWantlistButton kind="album" mbid={data.mbid} title={data.title} artistName={data.artistName} year={data.year} coverUrl={data.coverUrl} />
           </div>
         </div>
@@ -2210,6 +2216,13 @@ export function MusicSongPage() {
               })}
             >
               Play next
+            </button>
+            <button
+              type="button"
+              className="pill pill-glass pill-lg"
+              onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}
+            >
+              Start radio
             </button>
             <AddToPlaylistButton
               compact={false}
