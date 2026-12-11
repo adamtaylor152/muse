@@ -1,0 +1,223 @@
+// Shared SSRF destination policy, safe HTTP fetch with validated redirects, and bounded TCP helper
+// used across all @muse/players hardware providers (Sonos, Cast, DLNA, AirPlay, Sendspin, Snapcast,
+// Squeezelite, WiiM, HEOS, BluOS, MusicCast, MPD).
+import { lookup } from 'node:dns/promises';
+import net from 'node:net';
+
+export type SafeNetOptions = {
+  /** Strictly for deterministic local mock-server tests; never enabled in production. */
+  allowLoopback?: boolean;
+};
+
+const MAX_REDIRECTS = 3;
+
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
+
+export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
+  const clean = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (clean.startsWith('::ffff:')) {
+    return isBlockedSpeakerIp(clean.slice(7), allowLoopback);
+  }
+  const version = net.isIP(clean);
+  if (version === 4) {
+    const parts = clean.split('.').map(Number);
+    const [a, b, c, d] = parts;
+    if (a == null || b == null || c == null || d == null) return true;
+    // 0.0.0.0/8 (unspecified)
+    if (a === 0) return true;
+    // 127.0.0.0/8 (loopback)
+    if (a === 127) return !allowLoopback;
+    // 169.254.0.0/16 (link-local / cloud IMDS 169.254.169.254, ECS 169.254.170.2)
+    if (a === 169 && b === 254) return true;
+    // Alibaba Cloud metadata 100.100.100.200
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    // Multicast & reserved broadcast (224.0.0.0/4, 240.0.0.0/4)
+    if (a >= 224) return true;
+    return false;
+  }
+  if (version === 6) {
+    if (clean === '::' || clean === '0:0:0:0:0:0:0:0') return true;
+    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1') return !allowLoopback;
+    // AWS EC2 IPv6 IMDS
+    if (clean === 'fd00:ec2::254') return true;
+    // IPv6 multicast ff00::/8
+    if (clean.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+/** Validates a speaker hostname or IP literal against the shared SSRF destination policy. */
+export async function assertSafeSpeakerHost(host: string, opts: SafeNetOptions = {}): Promise<string> {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) throw new Error('Speaker host is empty');
+  if (BLOCKED_HOSTNAMES.has(clean) || clean.endsWith('.localhost')) {
+    if (!(opts.allowLoopback && (clean === 'localhost' || clean === 'localhost.localdomain'))) {
+      throw new Error(`Blocked speaker destination host: ${clean}`);
+    }
+  }
+  if (net.isIP(clean)) {
+    if (isBlockedSpeakerIp(clean, opts.allowLoopback)) {
+      throw new Error(`Blocked speaker destination IP: ${clean}`);
+    }
+    return clean;
+  }
+  const addrs = await lookup(clean, { all: true }).catch(() => []);
+  if (!addrs.length) {
+    throw new Error(`Could not resolve speaker host: ${clean}`);
+  }
+  for (const a of addrs) {
+    if (isBlockedSpeakerIp(a.address, opts.allowLoopback)) {
+      throw new Error(`Speaker host "${clean}" resolves to blocked IP ${a.address}`);
+    }
+  }
+  return clean;
+}
+
+/** Validates an http/https/ws/wss speaker URL against the shared SSRF destination policy. */
+export async function assertSafeSpeakerUrl(
+  rawUrl: string,
+  opts: SafeNetOptions & { allowWebSocket?: boolean } = {},
+): Promise<URL> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid speaker URL');
+  }
+  const allowedProtocols = opts.allowWebSocket
+    ? new Set(['http:', 'https:', 'ws:', 'wss:'])
+    : new Set(['http:', 'https:']);
+  if (!allowedProtocols.has(u.protocol)) {
+    throw new Error(`Unsupported speaker URL protocol: ${u.protocol}`);
+  }
+  if (u.username || u.password) {
+    throw new Error('Speaker URL must not contain credentials');
+  }
+  await assertSafeSpeakerHost(u.hostname, opts);
+  return u;
+}
+
+/** Formats host + port cleanly for IPv4, hostnames, and IPv6 literals. */
+export function formatHostPort(host: string, port: number): string {
+  const clean = host.trim().replace(/^\[|\]$/g, '');
+  return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
+}
+
+/** Performs an HTTP request to a hardware speaker with SSRF checks before request and on redirects. */
+export async function safeSpeakerFetch(
+  rawUrl: string,
+  init: RequestInit & { timeoutMs?: number } = {},
+  opts: SafeNetOptions = {},
+): Promise<{ res: Response; finalUrl: string }> {
+  const { timeoutMs = 4500, ...rest } = init;
+  const method = (rest.method ?? 'GET').toUpperCase();
+  const allowRedirect = method === 'GET' || method === 'HEAD';
+  let current = await assertSafeSpeakerUrl(rawUrl, opts);
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetch(current.href, {
+      ...rest,
+      redirect: 'manual',
+      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      if (!allowRedirect) {
+        throw new Error(`Speaker ${method} refused redirect (HTTP ${res.status})`);
+      }
+      const loc = res.headers.get('location');
+      if (!loc || hop === MAX_REDIRECTS) {
+        throw new Error(`Speaker redirect limit exceeded (${res.status})`);
+      }
+      current = await assertSafeSpeakerUrl(new URL(loc, current.href).href, opts);
+      continue;
+    }
+    return { res, finalUrl: current.href };
+  }
+  throw new Error('Speaker request failed after redirects');
+}
+
+/**
+ * Executes a bounded short-lived TCP line-oriented exchange against a LAN speaker (HEOS, Snapcast, MPD).
+ * Validates the destination host against the shared SSRF policy before connecting.
+ */
+export async function tcpLineExchange(
+  host: string,
+  port: number,
+  opts: SafeNetOptions & {
+    timeoutMs?: number;
+    /** Optional initial greeting predicate before sending `payload`. */
+    waitForGreeting?: (acc: string) => boolean;
+    /** Payload written once connected (and after optional greeting). */
+    payload: string;
+    /** Predicate indicating the response buffer is complete. */
+    isComplete: (acc: string) => boolean;
+    maxBytes?: number;
+  },
+): Promise<string> {
+  await assertSafeSpeakerHost(host, opts);
+  const timeoutMs = opts.timeoutMs ?? 4500;
+  const maxBytes = opts.maxBytes ?? 512 * 1024;
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let sent = false;
+    let greetingBuf = '';
+    let responseBuf = '';
+    const sock = net.createConnection({ host, port });
+
+    const finish = (err?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.end(); sock.destroy(); } catch { /* ignore */ }
+      if (err) reject(err);
+      else resolve(value ?? '');
+    };
+
+    const timer = setTimeout(() => finish(new Error(`TCP speaker ${host}:${port} timed out`)), timeoutMs);
+
+    sock.on('error', (err) => finish(err));
+    sock.on('connect', () => {
+      if (!opts.waitForGreeting) {
+        sent = true;
+        sock.write(opts.payload, 'utf8');
+      }
+    });
+    sock.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (!sent && opts.waitForGreeting) {
+        greetingBuf += text;
+        if (greetingBuf.length > maxBytes) {
+          finish(new Error('TCP speaker greeting exceeded size limit'));
+          return;
+        }
+        if (opts.waitForGreeting(greetingBuf)) {
+          sent = true;
+          sock.write(opts.payload, 'utf8');
+        }
+        return;
+      }
+      responseBuf += text;
+      if (responseBuf.length > maxBytes) {
+        finish(new Error('TCP speaker response exceeded size limit'));
+        return;
+      }
+      if (opts.isComplete(responseBuf)) {
+        finish(undefined, responseBuf);
+      }
+    });
+    sock.on('end', () => {
+      if (!settled) {
+        if (opts.isComplete(responseBuf)) finish(undefined, responseBuf);
+        else finish(new Error(`TCP speaker ${host}:${port} closed before completing response`));
+      }
+    });
+  });
+}
