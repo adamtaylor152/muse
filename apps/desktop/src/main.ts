@@ -79,11 +79,43 @@ function commitSettings<T>(task: () => Promise<T>): Promise<T> {
 }
 
 /** Validates an optional renderer-supplied hash route (e.g. `#/library-import?...`) preserved across restart. */
+const MAX_HASH_ROUTE_LENGTH = 16_384;
 function sanitizeHashRoute(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2000 || !/^#\/[^\r\n]*$/.test(trimmed)) return null;
-  return trimmed;
+  if (!trimmed || !/^#\/[^\r\n]*$/.test(trimmed)) return null;
+  if (trimmed.length <= MAX_HASH_ROUTE_LENGTH) return trimmed;
+  // If an encoded library-import path somehow exceeds the max URL budget, keep the destination and prompt re-selection.
+  if (trimmed.startsWith('#/library-import?')) return '#/library-import?reselect=1';
+  return null;
+}
+
+/** Applies OS login-item changes (when requested) and persists desktop.json atomically, rolling back login-item on failure. */
+function persistSettings(patch: Partial<DesktopSettings>): Promise<void> {
+  return commitSettings(async () => {
+    const prev = settings;
+    const candidate: DesktopSettings = { ...prev, ...patch };
+    const shouldApplyLogin = patch.startAtLogin !== undefined;
+    if (shouldApplyLogin) {
+      await applyLoginItem(candidate.startAtLogin);
+    }
+    try {
+      await saveSettings(dirs.settingsFile, candidate);
+    } catch (saveErr) {
+      if (shouldApplyLogin) {
+        try {
+          await applyLoginItem(prev.startAtLogin);
+        } catch (rollbackErr) {
+          const saveMsg = (saveErr as Error).message || String(saveErr);
+          const rbMsg = (rollbackErr as Error).message || String(rollbackErr);
+          throw new Error(`Failed to save settings (${saveMsg}) and failed to restore OS login item (${rbMsg}).`);
+        }
+      }
+      throw saveErr;
+    }
+    settings = candidate;
+    updateTray();
+  });
 }
 
 async function setLinuxAutostart(enabled: boolean): Promise<void> {
@@ -359,7 +391,7 @@ async function stopBackendUnlocked(): Promise<boolean> {
   return clean;
 }
 
-async function bootBackendUnlocked() {
+async function bootBackendUnlocked(options?: { showWindow?: boolean }) {
   if (isQuitting) return;
   const ac = new AbortController();
   bootAbortController = ac;
@@ -423,8 +455,8 @@ async function bootBackendUnlocked() {
       return;
     }
 
-    const startHidden = process.argv.includes('--hidden');
-    if (!startHidden) {
+    const showWindow = options?.showWindow ?? !process.argv.includes('--hidden');
+    if (showWindow) {
       openOrFocusMainWindow();
     } else if (splashWindow && !splashWindow.isDestroyed()) {
       splashWindow.close();
@@ -450,7 +482,7 @@ async function bootBackendUnlocked() {
 }
 
 function bootBackend(): Promise<void> {
-  return runSerialized(() => bootBackendUnlocked());
+  return runSerialized(() => bootBackendUnlocked({ showWindow: !process.argv.includes('--hidden') }));
 }
 
 function restartBackend(targetHash?: string | null): Promise<void> {
@@ -458,12 +490,14 @@ function restartBackend(targetHash?: string | null): Promise<void> {
   return runSerialized(async () => {
     if (isQuitting) return;
     if (safeHash) pendingWindowHash = safeHash;
+    const hadVisibleWindow = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
     // Create the replacement splash window before closing mainWindow so window-all-closed never quits on macOS.
     createSplashWindow();
     setSplashStatus('Restarting Muse 360…');
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
     await stopBackendUnlocked();
-    await bootBackendUnlocked();
+    // Treat --hidden as an initial-launch preference only: reopen when restart closed a visible window or carries a target route.
+    await bootBackendUnlocked({ showWindow: hadVisibleWindow || Boolean(safeHash) });
   });
 }
 
@@ -545,19 +579,9 @@ function wireIpc() {
     const shouldRestart = p.applyRestart === true;
     const targetHash = sanitizeHashRoute(p.hash);
 
-    await commitSettings(async () => {
-      const candidate: DesktopSettings = {
-        ...settings,
-        ...(wantLan !== undefined ? { lanAccess: wantLan } : {}),
-        ...(wantStart !== undefined ? { startAtLogin: wantStart } : {}),
-      };
-      // Apply OS login-item first whenever requested so Linux autostart errors propagate without mutating settings.
-      if (wantStart !== undefined) {
-        await applyLoginItem(candidate.startAtLogin);
-      }
-      await saveSettings(dirs.settingsFile, candidate);
-      settings = candidate;
-      updateTray();
+    await persistSettings({
+      ...(wantLan !== undefined ? { lanAccess: wantLan } : {}),
+      ...(wantStart !== undefined ? { startAtLogin: wantStart } : {}),
     });
 
     const restartRequired = isLanRestartPending();
@@ -635,12 +659,7 @@ app.whenReady().then(async () => {
       openWindow: () => openOrFocusMainWindow(),
       toggleLanAccess: async (enabled) => {
         try {
-          await commitSettings(async () => {
-            const candidate = { ...settings, lanAccess: enabled };
-            await saveSettings(dirs.settingsFile, candidate);
-            settings = candidate;
-            updateTray();
-          });
+          await persistSettings({ lanAccess: enabled });
           await restartBackend();
         } catch (err) {
           console.error('Failed to update LAN setting from tray:', (err as Error).message);
@@ -649,13 +668,7 @@ app.whenReady().then(async () => {
       },
       toggleStartAtLogin: async (enabled) => {
         try {
-          await commitSettings(async () => {
-            const candidate = { ...settings, startAtLogin: enabled };
-            await applyLoginItem(enabled);
-            await saveSettings(dirs.settingsFile, candidate);
-            settings = candidate;
-            updateTray();
-          });
+          await persistSettings({ startAtLogin: enabled });
         } catch (err) {
           console.error('Failed to update start-at-login from tray:', (err as Error).message);
           updateTray();

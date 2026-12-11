@@ -677,9 +677,10 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   app.put<{ Params: { id: string }; Body: FolderMapping[] }>('/api/media-servers/:id/folders', {
     schema: { body: { type: 'array', maxItems: 50, items: { type: 'object', required: ['from', 'to'], additionalProperties: false, properties: { from: { type: 'string', minLength: 1 }, to: { type: 'string', minLength: 1 } } } } },
   }, async (req, reply) => {
-    const invalid = req.body.find((m) => !isAbsoluteCrossPlatform(m.from.trim()));
-    if (invalid) return reply.code(400).send({ error: `Mapping source must be an absolute path: ${invalid.from}` });
-    const r = await db.query(`update media_server set settings = settings || jsonb_build_object('folders', $2::jsonb) where id = $1`, [req.params.id, JSON.stringify(req.body)]);
+    const normalized = req.body.map((m) => ({ from: m.from.trim(), to: m.to.trim() }));
+    const invalid = normalized.find((m) => !isAbsoluteCrossPlatform(m.from) || !m.to);
+    if (invalid) return reply.code(400).send({ error: `Mapping source must be an absolute path: ${invalid.from || '(empty)'}` });
+    const r = await db.query(`update media_server set settings = settings || jsonb_build_object('folders', $2::jsonb) where id = $1`, [req.params.id, JSON.stringify(normalized)]);
     return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'Media server not found' });
   });
 

@@ -3,10 +3,10 @@
 import { access } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import type { parse } from '@muse/parser';
-import { label, parseMusic, preset, upgradesWanted, type QualityTarget } from '@muse/quality';
+import { label, parseMusic, upgradesWanted, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { availableFrom, currentFileFromRow, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
+import { availableFrom, currentFileFromRow, defaultQualityTargets, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { proposeImports, type ImportItem } from './folder-import.ts';
@@ -62,9 +62,9 @@ async function couldBeBetter(db: pg.Pool): Promise<Base[]> {
        and (w.kind in ('movie', 'album', 'track') or exists (select 1 from unit u where u.id = any (f.unit_ids) and u.monitored))
      order by f.imported_at desc`,
   );
-  const { rows: defaults } = await db.query<{ config: QualityTarget; is_default: boolean }>(`select config, is_default from quality_target order by is_default desc, created_at`);
-  const videoFallback = defaults.find((d) => d.is_default)?.config ?? preset('balanced1080p');
-  const musicFallback = defaults.find((d) => d.config.kind === 'music')?.config ?? preset('losslessMusic');
+  const { video: videoDef, music: musicDef } = await defaultQualityTargets(db);
+  const videoFallback = videoDef.config;
+  const musicFallback = musicDef.config;
   const out = new Map<string, Base & { labels: string[] }>();
   const seenAlbum = new Set<string>();
   for (const r of rows) {

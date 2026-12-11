@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import pg from 'pg';
-import { targetFor } from '../src/acquire.ts';
+import { defaultQualityTargets, targetFor } from '../src/acquire.ts';
 import { buildApp } from '../src/app.ts';
 import { setAccountToken } from '../src/identity.ts';
 import { migrate } from '../src/migrate.ts';
@@ -257,6 +257,7 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
       payload: { name: 'Lossless Music', config: { name: 'Lossless Music', kind: 'music', audio: { flac: 'must' }, criteriaOrder: ['audio'] }, isDefault: false },
     });
     assert.equal(m1.statusCode, 201);
+    const m1Id = m1.json().id as string;
 
     const m2 = await app.inject({
       method: 'POST',
@@ -280,6 +281,9 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
     assert.equal(effVideo.name, '1080p Balanced');
     assert.equal(effVideo.sizeMbPerHour?.max, 2500);
     assert.equal(effMusic.name, 'Portable Music');
+    const sharedDefs = await defaultQualityTargets(db);
+    assert.equal(sharedDefs.video.name, '1080p Balanced');
+    assert.equal(sharedDefs.music.name, 'Portable Music');
 
     const ob2 = await app.inject({ method: 'GET', url: '/api/system/onboarding', headers: { cookie: adminCookie } });
     const targets = ob2.json().summary.targets as { name: string; isDefault: boolean; isMusicDefault: boolean }[];
@@ -287,7 +291,22 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
     assert.equal(targets.find((t) => t.name === 'Portable Music')?.isMusicDefault, true);
     assert.equal(targets.find((t) => t.name === 'Lossless Music')?.isMusicDefault, false);
 
-    // 6. Media server folders: accepts Windows drive paths on PUT and includes machineId in onboarding summary
+    // Marking another music target default via PUT (Settings -> Quality) updates quality.defaultMusicTargetId in sync
+    const putMusicDef = await app.inject({
+      method: 'PUT',
+      url: `/api/quality/targets/${m1Id}`,
+      headers: { cookie: adminCookie },
+      payload: { name: 'Lossless Music', config: { name: 'Lossless Music', kind: 'music', audio: { flac: 'must' }, criteriaOrder: ['audio'] }, isDefault: true },
+    });
+    assert.equal(putMusicDef.statusCode, 200);
+    assert.equal((await targetFor(db, albumWork!.id)).name, 'Lossless Music');
+    assert.equal((await defaultQualityTargets(db)).music.name, 'Lossless Music');
+    // Deleting the non-default music target preserves the active default pointer
+    const delM2 = await app.inject({ method: 'DELETE', url: `/api/quality/targets/${m2Id}`, headers: { cookie: adminCookie } });
+    assert.equal(delM2.statusCode, 204);
+    assert.equal((await defaultQualityTargets(db)).music.name, 'Lossless Music');
+
+    // 6. Media server folders: accepts Windows drive paths (trimmed on storage) on PUT and includes machineId in onboarding summary
     const { rows: [srv] } = await db.query<{ id: string }>(
       `insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', '{"url":"http://127.0.0.1:32400","token":"t","machineId":"machine-1"}') returning id`,
     );
@@ -295,9 +314,14 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
       method: 'PUT',
       url: `/api/media-servers/${srv!.id}/folders`,
       headers: { cookie: adminCookie },
-      payload: [{ from: 'D:\\Media\\Movies', to: '/data/movies' }],
+      payload: [{ from: '  D:\\Media\\Movies  ', to: ' /data/movies ' }],
     });
     assert.equal(winMap.statusCode, 200);
+    const { rows: [storedSrv] } = await db.query<{ folders: { from: string; to: string }[] }>(
+      `select settings->'folders' as folders from media_server where id = $1`,
+      [srv!.id],
+    );
+    assert.deepEqual(storedSrv?.folders, [{ from: 'D:\\Media\\Movies', to: '/data/movies' }]);
     const badMap = await app.inject({
       method: 'PUT',
       url: `/api/media-servers/${srv!.id}/folders`,

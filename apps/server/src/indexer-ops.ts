@@ -2,10 +2,10 @@
 import { prowlarrIndexers } from '@muse/acquire';
 import type { Aggregator } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { evaluate, preset, type QualityTarget } from '@muse/quality';
+import { evaluate, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { engineOptions, indexerFor, indexerOptions, wrapIndexerFetch, type IntegrationRow } from './acquire.ts';
+import { defaultQualityTargets, engineOptions, indexerFor, indexerOptions, wrapIndexerFetch, type IntegrationRow } from './acquire.ts';
 export { wrapIndexerFetch };
 import { can } from './auth.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
@@ -457,17 +457,11 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
       [req.body.indexerIds?.length ? req.body.indexerIds : null],
     );
 
-    let target: QualityTarget = kind === 'music' ? preset('losslessMusic') : preset('balanced1080p');
-    let targetName = target.name;
+    const defaults = await defaultQualityTargets(db);
+    let target: QualityTarget = kind === 'music' ? defaults.music.config : defaults.video.config;
+    let targetName = kind === 'music' ? defaults.music.name : defaults.video.name;
     if (req.body.targetId) {
       const { rows: [t] } = await db.query<{ name: string; config: QualityTarget }>(`select name, config from quality_target where id = $1`, [req.body.targetId]);
-      if (t) { target = t.config; targetName = t.name; }
-    } else {
-      const { rows: [t] } = await db.query<{ name: string; config: QualityTarget }>(
-        kind === 'music'
-          ? `select name, config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1`
-          : `select name, config from quality_target where is_default limit 1`,
-      );
       if (t) { target = t.config; targetName = t.name; }
     }
 

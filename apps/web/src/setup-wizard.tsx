@@ -1,7 +1,7 @@
 // First-time guided setup wizard (#/setup): adapts to fresh installs, existing libraries, *arr migrations, and Desktop vs Docker.
 import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { absolute, api, useApi } from './api.ts';
+import { absolute, api, ApiError, useApi } from './api.ts';
 import { canDo, plexPopup, useMe } from './auth.tsx';
 import { desktopBridge, type MuseDesktopInfo } from './desktop.ts';
 import { reloadLibrary, toast } from './library.ts';
@@ -124,7 +124,7 @@ type ImportPreview = {
 
 type HardlinkReport = {
   roots: { id: string; path: string; kind: string; exists: boolean; dev: number | null }[];
-  mappings: { id: string; clientName: string; remote: string; local: string; exists: boolean; dev: number | null }[];
+  mappings: { id: string; clientId: string | null; clientName: string; remote: string; local: string; exists: boolean; dev: number | null }[];
   checks: {
     mappingId: string;
     clientName: string;
@@ -232,6 +232,7 @@ export function SetupWizard() {
   const [probing, setProbing] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [exitError, setExitError] = useState<string>();
+  const [syncNotice, setSyncNotice] = useState<string>();
   const [lanExitPrompt, setLanExitPrompt] = useState(false);
 
   const [desktopInfo, setDesktopInfo] = useState<MuseDesktopInfo | null>(null);
@@ -259,7 +260,7 @@ export function SetupWizard() {
       setPath(nextPath);
       if (w.media?.length) setMedia(w.media);
       const allowed = stepsFor(nextPath);
-      if (w.status === 'in_progress' && allowed.includes(w.step as StepId)) {
+      if ((w.status === 'in_progress' || w.status === 'skipped') && allowed.includes(w.step as StepId)) {
         setStep(w.step as StepId);
       }
     }
@@ -308,7 +309,7 @@ export function SetupWizard() {
           if (saved?.revision !== undefined) revisionRef.current = saved.revision;
           return saved;
         } catch (err) {
-          // If another tab bumped revision on a non-terminal write, sync revision and drop stale update; terminal writes throw so the user can retry.
+          const isConflict = err instanceof ApiError && err.status === 409;
           if (isTerminal) {
             // Re-sync revision once and retry terminal write if a concurrent tab caused a revision bump.
             const fresh = await api<OnboardingState>('/system/onboarding').catch(() => null);
@@ -323,6 +324,28 @@ export function SetupWizard() {
             }
             throw err;
           }
+          if (isConflict) {
+            // Another tab updated setup state: refresh revision and reconcile displayed state instead of blindly replaying.
+            const fresh = await api<OnboardingState>('/system/onboarding').catch(() => null);
+            if (fresh?.wizard) {
+              const fw = fresh.wizard;
+              if (fw.revision !== undefined) revisionRef.current = fw.revision;
+              const nextPath: WizardPath = fw.path === 'migrate' ? 'migrate' : 'fresh';
+              setPath(nextPath);
+              if (fw.media?.length) setMedia(fw.media);
+              const allowed = stepsFor(nextPath);
+              const syncedStep: StepId = allowed.includes(fw.step as StepId) ? (fw.step as StepId) : 'start';
+              setStep(syncedStep);
+              const msg = fw.status === 'completed'
+                ? 'Setup was completed in another tab. Your view has been synced to the latest state.'
+                : fw.status === 'skipped'
+                  ? 'Setup was skipped in another tab. Your view has been synced to the latest step.'
+                  : `Setup was updated in another tab — synced to “${STEP_LABELS[syncedStep]}”.`;
+              setSyncNotice(msg);
+              toast(msg);
+              void reloadOnboarding();
+            }
+          }
           return null;
         }
       };
@@ -330,7 +353,7 @@ export function SetupWizard() {
       writeChainRef.current = chained.then(() => undefined, () => undefined);
       return chained;
     },
-    [],
+    [reloadOnboarding],
   );
 
   const persistProgress = useCallback(
@@ -370,6 +393,7 @@ export function SetupWizard() {
     if (finishing || desktopSaving) return;
     setStep(next);
     setExitError(undefined);
+    setSyncNotice(undefined);
     persistProgress({ path: nextPath, step: next, media });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -512,6 +536,18 @@ export function SetupWizard() {
             <div className="callout callout-bad">
               <strong>Couldn’t save setup progress</strong>
               <small>{exitError}</small>
+            </div>
+          </div>
+        )}
+
+        {syncNotice && (
+          <div className="wizard-card" role="status">
+            <div className="callout callout-warn">
+              <strong>Synced with another tab</strong>
+              <small>{syncNotice}</small>
+              <div className="toolbar">
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setSyncNotice(undefined)}>Dismiss</button>
+              </div>
             </div>
           </div>
         )}
@@ -801,28 +837,43 @@ function ImportStep({
   const [configDir, setConfigDir] = useState('');
   const [databaseUrl, setDatabaseUrl] = useState('');
   const [dbPath, setDbPath] = useState('');
-  const [serverId, setServerId] = useState('');
+  const plexServers = useMemo(() => servers.filter((s) => s.kind === 'plex'), [servers]);
+  const [serverId, setServerId] = useState(() => plexServers[0]?.id ?? '');
   const [userMap, setUserMap] = useState<Record<string, string>>({});
+  const [customUserMap, setCustomUserMap] = useState<Record<string, boolean>>({});
   const [keepSyncing, setKeepSyncing] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string>();
   const [previewState, setPreviewState] = useState<{ sourceApp: ImportAppId; data: ImportPreview } | null>(null);
   const [queued, setQueued] = useState<{ app: string; summary: string }[]>([]);
   const previewReqRef = useRef(0);
   const urlTouchedRef = useRef(false);
 
-  const plexServers = servers.filter((s) => s.kind === 'plex');
-  const { data: users } = useApi<{ id: string; username: string }[]>(app === 'tautulli' ? '/users' : null);
+  const { data: users } = useApi<{ id: string; username: string; plexId?: string | null }[]>(app === 'tautulli' ? '/users' : null);
+
+  // Keep the selected Tautulli Plex server synchronized to an explicit server ID so preview/upload match what is shown.
+  useEffect(() => {
+    if (plexServers.length === 0) {
+      if (serverId) setServerId('');
+    } else if (!plexServers.some((s) => s.id === serverId)) {
+      setServerId(plexServers[0]!.id);
+    }
+  }, [plexServers, serverId]);
+
+  const effectiveServerId = serverId || plexServers[0]?.id || '';
 
   const detectedForApp = detected.find((d) => d.kind === app);
 
   const selectApp = (next: ImportAppId) => {
+    if (applying) return;
     previewReqRef.current += 1;
     urlTouchedRef.current = false;
     setApp(next);
     setError(undefined);
     setPreviewState(null);
     setUserMap({});
+    setCustomUserMap({});
     setBusy(false);
     setApiKey('');
     setDatabaseUrl('');
@@ -847,11 +898,12 @@ function ImportStep({
       const body = sourceApp === 'seerr'
         ? { app: sourceApp, configDir: configDir.trim(), ...(databaseUrl.trim() ? { databaseUrl: databaseUrl.trim() } : {}) }
         : sourceApp === 'tautulli'
-          ? { app: sourceApp, dbPath: dbPath.trim(), ...(serverId ? { serverId } : {}) }
+          ? { app: sourceApp, dbPath: dbPath.trim(), ...(effectiveServerId ? { serverId: effectiveServerId } : {}) }
           : { app: sourceApp, url: url.trim(), apiKey: apiKey.trim() };
       const res = await api<ImportPreview>('/import/preview', { json: body });
       if (previewReqRef.current !== reqId) return;
       setUserMap({});
+      setCustomUserMap({});
       setPreviewState({ sourceApp, data: res });
     } catch (err) {
       if (previewReqRef.current !== reqId) return;
@@ -866,7 +918,7 @@ function ImportStep({
     setBusy(true);
     setError(undefined);
     try {
-      const qs = serverId ? `?serverId=${encodeURIComponent(serverId)}` : '';
+      const qs = effectiveServerId ? `?serverId=${encodeURIComponent(effectiveServerId)}` : '';
       const res = await fetch(`api/import/tautulli/upload${qs}`, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
@@ -876,6 +928,7 @@ function ImportStep({
       if (previewReqRef.current !== reqId) return;
       if (!res.ok) throw new Error(data.error || 'Upload failed');
       setUserMap({});
+      setCustomUserMap({});
       setPreviewState({ sourceApp: 'tautulli', data: data as ImportPreview });
     } catch (err) {
       if (previewReqRef.current !== reqId) return;
@@ -887,12 +940,20 @@ function ImportStep({
 
   const applyImport = async () => {
     if (!previewState) return;
+    const opGen = previewReqRef.current;
     const { sourceApp, data: preview } = previewState;
+    const isTautulli = preview.app === 'tautulli' || sourceApp === 'tautulli';
+    const cleanUserMap = Object.fromEntries(
+      Object.entries(userMap)
+        .map(([k, v]): [string, string] => [k, v.trim()])
+        .filter(([, v]) => v.length > 0),
+    );
     setBusy(true);
+    setApplying(true);
     setError(undefined);
     try {
       await api(`/import/${preview.id}/apply`, {
-        json: preview.app === 'tautulli' || sourceApp === 'tautulli' ? { userMap } : { keepSyncing },
+        json: isTautulli ? { userMap: cleanUserMap } : { keepSyncing },
       });
       const label = IMPORT_APPS.find(([id]) => id === sourceApp)?.[1] ?? sourceApp;
       const topCounts = Object.entries(preview.counts)
@@ -901,15 +962,19 @@ function ImportStep({
         .map(([k, n]) => `${n.toLocaleString()} ${COUNT_LABEL[k] ?? k}`)
         .join(', ');
       setQueued((q) => [...q, { app: label, summary: topCounts || 'Queued in background' }]);
-      setPreviewState(null);
-      setUserMap({});
-      setApiKey('');
       toast(`Started importing from ${label}.`);
       onChanged();
+      if (previewReqRef.current === opGen) {
+        setPreviewState(null);
+        setUserMap({});
+        setCustomUserMap({});
+        setApiKey('');
+      }
     } catch (err) {
-      setError((err as Error).message);
+      if (previewReqRef.current === opGen) setError((err as Error).message);
     } finally {
-      setBusy(false);
+      setApplying(false);
+      if (previewReqRef.current === opGen) setBusy(false);
     }
   };
 
@@ -942,7 +1007,7 @@ function ImportStep({
         {IMPORT_APPS.map(([id, label]) => {
           const hit = detected.find((d) => d.kind === id);
           return (
-            <button key={id} type="button" aria-pressed={app === id} onClick={() => selectApp(id)}>
+            <button key={id} type="button" aria-pressed={app === id} disabled={applying} onClick={() => selectApp(id)}>
               {label}{hit ? ' ●' : ''}
             </button>
           );
@@ -961,8 +1026,7 @@ function ImportStep({
               {plexServers.length > 1 && (
                 <label className="field">
                   <span className="field-label">Plex server for imported plays</span>
-                  <select value={serverId} onChange={(e) => setServerId(e.target.value)}>
-                    <option value="">Default ({plexServers[0]!.name})</option>
+                  <select value={effectiveServerId} onChange={(e) => setServerId(e.target.value)}>
                     {plexServers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
                   </select>
                 </label>
@@ -1047,19 +1111,49 @@ function ImportStep({
             <div className="panel-sub">
               <p className="muted">Unmatched Tautulli accounts (optional — leave blank to keep as their own Plex account):</p>
               <div className="field-grid">
-                {preview.unmatchedUsers.map((u) => (
-                  <label key={u.userId} className="stacked-field">
-                    {u.friendlyName || u.username} ({u.plays.toLocaleString()} plays)
-                    <input
-                      placeholder="Muse username or Plex ID (optional)"
-                      value={userMap[u.userId] ?? ''}
-                      onChange={(e) => setUserMap({ ...userMap, [u.userId]: e.target.value })}
-                      list="wiz-muse-users-list"
-                    />
-                  </label>
-                ))}
+                {preview.unmatchedUsers.map((u) => {
+                  const isCustom = Boolean(customUserMap[u.userId]);
+                  const currentVal = userMap[u.userId] ?? '';
+                  const selectVal = isCustom ? '__custom__' : currentVal;
+                  return (
+                    <label key={u.userId} className="stacked-field">
+                      {u.friendlyName || u.username} ({u.plays.toLocaleString()} plays)
+                      <select
+                        value={selectVal}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v === '__custom__') {
+                            setCustomUserMap((prev) => ({ ...prev, [u.userId]: true }));
+                            setUserMap((prev) => ({ ...prev, [u.userId]: '' }));
+                          } else {
+                            setCustomUserMap((prev) => ({ ...prev, [u.userId]: false }));
+                            setUserMap((prev) => ({ ...prev, [u.userId]: v }));
+                          }
+                        }}
+                      >
+                        <option value="">Keep as separate Plex account</option>
+                        {(users ?? []).map((mu) => {
+                          const accountId = mu.plexId || `muse:${mu.id}`;
+                          return (
+                            <option key={mu.id} value={accountId}>
+                              {mu.username}{mu.plexId ? ` (Plex ${mu.plexId})` : ''}
+                            </option>
+                          );
+                        })}
+                        <option value="__custom__">Enter Plex ID manually…</option>
+                      </select>
+                      {isCustom && (
+                        <input
+                          className="input-mono"
+                          placeholder="Explicit Plex account ID"
+                          value={currentVal}
+                          onChange={(e) => setUserMap((prev) => ({ ...prev, [u.userId]: e.target.value }))}
+                        />
+                      )}
+                    </label>
+                  );
+                })}
               </div>
-              {users && <datalist id="wiz-muse-users-list">{users.map((u) => <option key={u.id} value={u.username} />)}</datalist>}
             </div>
           )}
           {preview.maskedSecrets > 0 && (
@@ -1081,7 +1175,7 @@ function ImportStep({
             <button type="button" className="pill pill-brand" disabled={busy} onClick={() => void applyImport()}>
               {busy ? 'Starting import…' : 'Start import'}
             </button>
-            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => { previewReqRef.current += 1; setPreviewState(null); setUserMap({}); }}>Back</button>
+            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => { previewReqRef.current += 1; setPreviewState(null); setUserMap({}); setCustomUserMap({}); }}>Back</button>
           </div>
         </div>
       )}
@@ -1167,18 +1261,32 @@ function MediaServerStep({
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string>();
+  const [plexDiscoveryError, setPlexDiscoveryError] = useState<string>();
   const [peopleDone, setPeopleDone] = useState<string>();
   const [historyDone, setHistoryDone] = useState<string>();
+
+  const fetchPlexServers = useCallback(async () => {
+    setLoadingPlex(true);
+    setPlexDiscoveryError(undefined);
+    try {
+      const res = await api<PlexServersRes>('/plex/servers');
+      setPlexData(res);
+      if (!res.connected && res.error) {
+        setPlexDiscoveryError(res.error);
+      }
+    } catch (err) {
+      setPlexData(null);
+      setPlexDiscoveryError((err as Error).message || 'Could not reach Plex.tv to list your servers.');
+    } finally {
+      setLoadingPlex(false);
+    }
+  }, []);
 
   // If the owner already signed in with Plex on Step 0, fetch their Plex servers immediately with zero second OAuth.
   useEffect(() => {
     if (!hasPlexToken) return;
-    setLoadingPlex(true);
-    void api<PlexServersRes>('/plex/servers')
-      .then((res) => setPlexData(res))
-      .catch(() => undefined)
-      .finally(() => setLoadingPlex(false));
-  }, [hasPlexToken]);
+    void fetchPlexServers();
+  }, [hasPlexToken, fetchPlexServers]);
 
   useEffect(() => () => { plexAbort.current?.abort(); }, []);
 
@@ -1188,6 +1296,7 @@ function MediaServerStep({
     plexAbort.current = ctrl;
     setBusy('plex-pin');
     setError(undefined);
+    setPlexDiscoveryError(undefined);
     try {
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServerInfo[] }>(
         '/plex/pin',
@@ -1418,9 +1527,18 @@ function MediaServerStep({
               </>
             ) : (
               <>
-                <p className="muted">Sign in with Plex once and Muse 360 automatically discovers your local &amp; remote server addresses.</p>
+                {plexDiscoveryError ? (
+                  <p className="form-error" role="alert">{plexDiscoveryError}</p>
+                ) : (
+                  <p className="muted">Sign in with Plex once and Muse 360 automatically discovers your local &amp; remote server addresses.</p>
+                )}
                 <div className="toolbar">
-                  <button type="button" className="pill pill-white" disabled={busy !== null} onClick={() => void signInPlex()}>
+                  {hasPlexToken && plexDiscoveryError && (
+                    <button type="button" className="pill pill-white" disabled={busy !== null || loadingPlex} onClick={() => void fetchPlexServers()}>
+                      Retry with saved Plex account
+                    </button>
+                  )}
+                  <button type="button" className={hasPlexToken && plexDiscoveryError ? 'pill pill-glass' : 'pill pill-white'} disabled={busy !== null} onClick={() => void signInPlex()}>
                     Sign in with Plex
                   </button>
                   <button type="button" className="pill pill-glass" onClick={() => setManualPlex((m) => !m)}>
@@ -1731,22 +1849,31 @@ function LibraryAndQualityStep({
     }
   };
 
+  const createdTargetsRef = useRef<Map<string, string>>(new Map());
+
   const pickPreset = async (p: Preset) => {
     setBusy(`preset:${p.id}`);
     const isMusic = p.kind === 'music';
+    const cacheKey = `${isMusic ? 'music' : 'video'}:${p.name}`;
     try {
-      const existing = targets.find((t) => t.name === p.name && (isMusic ? t.kind === 'music' : t.kind !== 'music'));
-      if (existing) {
+      const existingId = targets.find((t) => t.name === p.name && (isMusic ? t.kind === 'music' : t.kind !== 'music'))?.id
+        ?? createdTargetsRef.current.get(cacheKey);
+      if (existingId) {
         // Preserve any custom edits the owner already made to this target; only update the default pointer.
-        await api(`/quality/targets/${existing.id}/make-default`, { method: 'POST' });
+        await api(`/quality/targets/${existingId}/make-default`, { method: 'POST' });
       } else {
         const { id: _pid, ...config } = p;
         const created = await api<{ id: string }>('/quality/targets', {
           method: 'POST',
           json: { name: p.name, config, isDefault: !isMusic },
         });
-        if (isMusic && created?.id) {
-          await api(`/quality/targets/${created.id}/make-default`, { method: 'POST' });
+        if (created?.id) {
+          createdTargetsRef.current.set(cacheKey, created.id);
+          // Refresh targets immediately so a subsequent retry sees the created target even if make-default fails.
+          onChanged();
+          if (isMusic) {
+            await api(`/quality/targets/${created.id}/make-default`, { method: 'POST' });
+          }
         }
       }
       toast(`Set “${p.name}” as your ${isMusic ? 'music' : 'video'} default.`);
@@ -2153,16 +2280,29 @@ function DownloadsStep({
     }
   }, [detectedIndexers, prowUrl]);
 
+  const detectedClientsRef = useRef(detectedClients);
+  detectedClientsRef.current = detectedClients;
+
+  // Reset the client form only when the owner picks a different download client implementation.
   useEffect(() => {
-    if (!activeClient) return;
+    const selected = DOWNLOAD_CLIENTS.find((c) => c.id === clientImpl) ?? null;
+    if (!selected) return;
     cliUrlTouchedRef.current = false;
-    setCliName(activeClient.name);
-    setCliUrl(detectedClientMatch?.url ?? '');
+    const match = detectedClientsRef.current.find((d) => d.kind === clientImpl);
+    setCliName(selected.name);
+    setCliUrl(match?.url ?? '');
     setCliUser('');
     setCliPass('');
     setCliKey('');
     setError(undefined);
-  }, [clientImpl, activeClient, detectedClientMatch?.url]);
+  }, [clientImpl]);
+
+  // If loopback discovery resolves after the owner already selected a client, fill only an untouched URL.
+  useEffect(() => {
+    if (clientImpl && detectedClientMatch?.url && !cliUrlTouchedRef.current) {
+      setCliUrl(detectedClientMatch.url);
+    }
+  }, [clientImpl, detectedClientMatch?.url]);
 
   const refreshHardlinks = useCallback(async () => {
     if (!folderCount || !clients.length) {
@@ -2276,12 +2416,34 @@ function DownloadsStep({
     }
   };
 
+  const removePathMapping = async (id: string) => {
+    setBusy(`mapping:${id}`);
+    try {
+      await api(`/path-mappings/${id}`, { method: 'DELETE' });
+      toast('Removed path mapping.');
+      void refreshHardlinks();
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const enabledClients = clients.filter((c) => c.enabled);
+  const hardlinkMappings = hardlinks?.mappings ?? [];
+  const hasGlobalMapping = hardlinkMappings.some((m) => m.clientId === null);
+  const mappedClientIds = new Set(hardlinkMappings.map((m) => m.clientId).filter((id): id is string => Boolean(id)));
+  const uncheckedClients = enabledClients.filter((c) => !hasGlobalMapping && !mappedClientIds.has(c.id));
+
   const badChecks = (hardlinks?.checks ?? []).filter((c) => c.status !== 'hardlink-ready');
   const goodChecks = (hardlinks?.checks ?? []).filter((c) => c.status === 'hardlink-ready');
+  const showPathMappingEditor = Boolean(
+    hardlinks && clients.length > 0 && (inContainer || badChecks.length > 0 || hardlinkMappings.length > 0),
+  );
   const showHardlinkBlock = Boolean(
     hardlinkError
     || hardlinkLoading
-    || (hardlinks && (goodChecks.length > 0 || badChecks.length > 0 || (inContainer && clients.length > 0 && hardlinks.mappings.length === 0))),
+    || (hardlinks && (goodChecks.length > 0 || badChecks.length > 0 || showPathMappingEditor)),
   );
 
   return (
@@ -2480,28 +2642,60 @@ function DownloadsStep({
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshHardlinks()}>Retry check</button>
               </div>
             </div>
-          ) : badChecks.length > 0 ? (
-            <div className="callout callout-warn">
-              <strong>{badChecks[0]!.status === 'missing-path' ? 'Path not reachable' : 'Different filesystems detected'}</strong>
-              <small>{badChecks[0]!.message}</small>
-            </div>
-          ) : goodChecks.length > 0 ? (
-            <div className="callout">
-              <strong>Instant hardlinks ready ✓</strong>
-              <small className="muted">Your download folder and media library share the same filesystem — imports won’t double disk usage while seeding.</small>
-            </div>
-          ) : inContainer ? (
-            <div className="wizard-subpanel">
-              <p className="muted" style={{ marginBottom: '0.6rem' }}>
-                Running in Docker? If your download client uses a different folder path than Muse 360 (for example <code>/downloads</code> vs <code>/data/downloads</code>), map it here:
-              </p>
-              <form className="wizard-inline-add" onSubmit={addPathMapping}>
-                <input className="input-mono" value={mapRemote} onChange={(e) => setMapRemote(e.target.value)} placeholder="Client path (e.g. /downloads)" />
-                <input className="input-mono" value={mapLocal} onChange={(e) => setMapLocal(e.target.value)} placeholder="Muse path (e.g. /data/downloads)" />
-                <button className="pill pill-glass" disabled={!mapRemote.trim() || !mapLocal.trim() || busy === 'mapping'}>Add mapping</button>
-              </form>
-            </div>
-          ) : null}
+          ) : (
+            <>
+              {badChecks.length > 0 ? (
+                <div className="callout callout-warn">
+                  <strong>{badChecks[0]!.status === 'missing-path' ? 'Path not reachable' : 'Different filesystems detected'}</strong>
+                  <small>{badChecks[0]!.message}</small>
+                </div>
+              ) : goodChecks.length > 0 ? (
+                <div className="callout">
+                  <strong>{uncheckedClients.length === 0 ? 'Instant hardlinks ready ✓' : 'Mapped folders are hardlink-ready'}</strong>
+                  <small className="muted">
+                    {uncheckedClients.length === 0
+                      ? 'Your download folder and media library share the same filesystem — imports won’t double disk usage while seeding.'
+                      : `Your mapped download folders share a filesystem with your media library. ${uncheckedClients.map((c) => c.name).join(', ')} ${uncheckedClients.length === 1 ? 'has' : 'have'} no path mapping yet and ${uncheckedClients.length === 1 ? 'was' : 'were'} not checked.`}
+                  </small>
+                </div>
+              ) : null}
+
+              {showPathMappingEditor && (
+                <div className="wizard-subpanel">
+                  {hardlinkMappings.length > 0 && (
+                    <div className="wizard-done-list" style={{ marginBottom: '0.75rem' }}>
+                      {hardlinkMappings.map((m) => (
+                        <div key={m.id} className="wizard-done-item">
+                          <StatusPill tone={m.exists ? 'info' : 'warn'}>{m.clientName}</StatusPill>
+                          <code>{m.remote} → {m.local}</code>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            disabled={busy !== null}
+                            onClick={() => void removePathMapping(m.id)}
+                          >
+                            {busy === `mapping:${m.id}` ? 'Removing…' : 'Remove'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <p className="muted" style={{ marginBottom: '0.6rem' }}>
+                    {inContainer
+                      ? <>Running in Docker? If your download client uses a different folder path than Muse 360 (for example <code>/downloads</code> vs <code>/data/downloads</code>), map or update it here:</>
+                      : <>Map a download client folder to the path Muse 360 sees, then re-check hardlinks:</>}
+                  </p>
+                  <form className="wizard-inline-add" onSubmit={addPathMapping}>
+                    <input className="input-mono" value={mapRemote} onChange={(e) => setMapRemote(e.target.value)} placeholder="Client path (e.g. /downloads)" />
+                    <input className="input-mono" value={mapLocal} onChange={(e) => setMapLocal(e.target.value)} placeholder="Muse path (e.g. /data/downloads)" />
+                    <button className="pill pill-glass" disabled={!mapRemote.trim() || !mapLocal.trim() || busy !== null}>
+                      {busy === 'mapping' ? 'Saving…' : 'Save mapping'}
+                    </button>
+                  </form>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 
