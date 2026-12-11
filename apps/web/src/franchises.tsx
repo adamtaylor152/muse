@@ -1,6 +1,6 @@
 // Movie Franchises / TMDB Collections ("Complete the Series") and First-Run Guided Setup Checklist.
-import { Link, useNavigate } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { Link } from '@tanstack/react-router';
+import { useState } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { tmdbImg } from './data.ts';
@@ -157,16 +157,8 @@ type OnboardingState = {
 
 export function SetupChecklist() {
   const admin = canDo(useMe(), 'admin');
-  const navigate = useNavigate();
   const { data, reload } = useApi<OnboardingState>(admin ? '/system/onboarding' : null);
   const [hiding, setHiding] = useState(false);
-
-  // First-time owners who haven't skipped or finished the wizard yet are guided straight into #/setup.
-  useEffect(() => {
-    if (admin && data?.wizard?.status === 'in_progress') {
-      void navigate({ to: '/setup', replace: true });
-    }
-  }, [admin, data?.wizard?.status, navigate]);
 
   if (!admin || !data || data.dismissed || data.complete) return null;
 
@@ -193,7 +185,11 @@ export function SetupChecklist() {
         </div>
         <div className="toolbar">
           <Link className="pill pill-brand pill-sm" to="/setup">
-            {data.wizard?.status === 'skipped' ? 'Resume setup wizard' : 'Open setup wizard'}
+            {data.wizard?.status === 'in_progress'
+              ? 'Continue setup wizard'
+              : data.wizard?.status === 'skipped'
+                ? 'Resume setup wizard'
+                : 'Open setup wizard'}
           </Link>
           <button className="pill pill-glass pill-sm" disabled={hiding} onClick={() => void dismiss()}>Dismiss</button>
         </div>
