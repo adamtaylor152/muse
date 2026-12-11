@@ -196,6 +196,14 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
     const delStatic = await app.inject({ method: 'DELETE', url: `/api/music/players/static/${staticId}` });
     assert.equal(delStatic.statusCode, 200);
 
+    // 2b. Verify all Wave 4B protocols are registered and static MPD / WiiM / AirPlay / Sendspin are accepted
+    const listAll = await app.inject({ method: 'GET', url: '/api/music/players' });
+    assert.equal(listAll.statusCode, 200);
+    const registeredProtocols = (listAll.json().protocols as Array<{ protocol: string }>).map((p) => p.protocol);
+    for (const expected of ['sonos', 'airplay', 'cast', 'sendspin', 'snapcast', 'squeezelite', 'wiim', 'heos', 'bluos', 'musiccast', 'dlna', 'mpd', 'jukebox']) {
+      assert.ok(registeredProtocols.includes(expected), `Expected protocol ${expected} to be registered`);
+    }
+
     // 3. Muse Jam collaborative live session lifecycle
     const badTargetJam = await app.inject({
       method: 'POST',

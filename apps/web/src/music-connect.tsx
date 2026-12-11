@@ -115,6 +115,37 @@ export type MuseJamController = {
   syncLocalPlayback: (snapshot: { queueIndex: number; playing: boolean; positionSec: number }) => void;
 };
 
+type StaticSpeakerProtocol =
+  | 'sonos'
+  | 'airplay'
+  | 'cast'
+  | 'sendspin'
+  | 'snapcast'
+  | 'squeezelite'
+  | 'wiim'
+  | 'heos'
+  | 'bluos'
+  | 'musiccast'
+  | 'dlna'
+  | 'mpd';
+
+const STATIC_PROTOCOL_OPTIONS: ReadonlyArray<{ value: StaticSpeakerProtocol; label: string; defaultPort: string }> = [
+  { value: 'sonos', label: 'Sonos', defaultPort: '1400' },
+  { value: 'airplay', label: 'AirPlay 1 / 2', defaultPort: '7000' },
+  { value: 'cast', label: 'Google Cast', defaultPort: '8009' },
+  { value: 'sendspin', label: 'Sendspin (Open Home)', defaultPort: '8927' },
+  { value: 'snapcast', label: 'Snapcast', defaultPort: '1705' },
+  { value: 'squeezelite', label: 'Squeezelite / LMS', defaultPort: '9000' },
+  { value: 'wiim', label: 'WiiM / LinkPlay', defaultPort: '80' },
+  { value: 'heos', label: 'Denon / Marantz HEOS', defaultPort: '1255' },
+  { value: 'bluos', label: 'BluOS (Bluesound / NAD)', defaultPort: '11000' },
+  { value: 'musiccast', label: 'Yamaha MusicCast', defaultPort: '80' },
+  { value: 'dlna', label: 'DLNA / UPnP', defaultPort: '1400' },
+  { value: 'mpd', label: 'MPD', defaultPort: '6600' },
+];
+
+const GROUPABLE_PROTOCOLS = new Set(['sonos', 'sendspin', 'snapcast', 'squeezelite', 'wiim', 'heos', 'bluos']);
+
 const PROTOCOL_BADGE: Record<string, string> = {
   connect: 'Muse Connect',
   sonos: 'Sonos',
@@ -628,7 +659,7 @@ export function PlayerConnectDrawer({
   const [scanning, setScanning] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [addingStatic, setAddingStatic] = useState(false);
-  const [staticProto, setStaticProto] = useState<'sonos' | 'cast' | 'dlna'>('sonos');
+  const [staticProto, setStaticProto] = useState<StaticSpeakerProtocol>('sonos');
   const [staticName, setStaticName] = useState('');
   const [staticHost, setStaticHost] = useState('');
   const [staticPort, setStaticPort] = useState('1400');
@@ -762,7 +793,6 @@ export function PlayerConnectDrawer({
     }
   };
 
-  const sonosPlayers = useMemo(() => players.filter((p) => p.protocols.includes('sonos')), [players]);
   const { activeJam, jamSessions, jamBusy } = jam;
 
   return (
@@ -800,14 +830,15 @@ export function PlayerConnectDrawer({
                 aria-label="Speaker protocol"
                 value={staticProto}
                 onChange={(e) => {
-                  const p = e.target.value as 'sonos' | 'cast' | 'dlna';
+                  const p = e.target.value as StaticSpeakerProtocol;
                   setStaticProto(p);
-                  setStaticPort(p === 'cast' ? '8009' : '1400');
+                  const found = STATIC_PROTOCOL_OPTIONS.find((o) => o.value === p);
+                  if (found) setStaticPort(found.defaultPort);
                 }}
               >
-                <option value="sonos">Sonos</option>
-                <option value="cast">Google Cast</option>
-                <option value="dlna">DLNA / UPnP</option>
+                {STATIC_PROTOCOL_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
               </select>
               <input
                 type="text"
@@ -843,7 +874,7 @@ export function PlayerConnectDrawer({
           ) : players.length === 0 ? (
             <div style={{ padding: '0.75rem 0' }}>
               <p className="muted" style={{ margin: '0 0 0.6rem', fontSize: 13 }}>
-                No remote speakers found yet. Click <strong>Scan LAN</strong> to discover Sonos, Google Cast, DLNA speakers, and local Server DAC outputs.
+                No remote speakers found yet. Click <strong>Scan LAN</strong> to discover Sonos, AirPlay, Google Cast, Sendspin, Snapcast, Squeezelite, WiiM, HEOS, BluOS, MusicCast, DLNA, MPD, and local Server DAC outputs.
               </p>
               <button type="button" className="pill pill-white pill-sm" disabled={scanning} onClick={() => void scanLan()}>
                 {scanning ? 'Scanning…' : 'Scan LAN Speakers'}
@@ -854,8 +885,10 @@ export function PlayerConnectDrawer({
               {players.map((p) => {
                 const isSelf = p.id === selfPlayerId;
                 const staticId = p.endpoints?.find((e) => e.staticConfigId)?.staticConfigId;
-                const canGroupSonos = p.protocols.includes('sonos') && sonosPlayers.length > 1;
-                const otherSonos = sonosPlayers.find((s) => s.id !== p.id);
+                const groupProtos = p.protocols.filter((pr) => GROUPABLE_PROTOCOLS.has(pr));
+                const groupPeer = p.capabilities.includes('group')
+                  ? players.find((other) => other.id !== p.id && other.protocols.some((pr) => groupProtos.includes(pr)))
+                  : undefined;
                 return (
                   <div key={p.id} className={`connect-device-card${isSelf ? ' is-self' : ''}${p.state === 'playing' ? ' is-playing' : ''}`}>
                     <div className="connect-device-top">
@@ -907,7 +940,7 @@ export function PlayerConnectDrawer({
                             Stop
                           </button>
                         )}
-                        {canGroupSonos && otherSonos && (
+                        {groupPeer && (
                           p.groupCoordinatorId ? (
                             <button
                               type="button"
@@ -922,9 +955,9 @@ export function PlayerConnectDrawer({
                               type="button"
                               className="pill pill-glass pill-sm"
                               disabled={busyId === p.id}
-                              onClick={() => void sendCommand(p.id, { action: 'group', coordinatorId: otherSonos.id }, `Grouped ${p.name} with ${otherSonos.name}.`)}
+                              onClick={() => void sendCommand(p.id, { action: 'group', coordinatorId: groupPeer.id }, `Grouped ${p.name} with ${groupPeer.name}.`)}
                             >
-                              Group w/ {otherSonos.name}
+                              Group w/ {groupPeer.name}
                             </button>
                           )
                         )}

@@ -73,7 +73,10 @@ Muse 360 already ships a substantial music foundation that Phase 1 builds direct
 - **Wave 4A *(Shipped)*:**
   - Zero-dependency `@muse/players` package (`packages/players`) with `PlayerProvider` contract, pure-Node SSDP + mDNS discovery, **Automatic Physical Device Merging** (deduplicating multi-protocol speakers by MAC/IP with protocol priority & user overrides), **Muse Connect** (Web/Desktop/Mobile session handoff & remote control over SSE), **Sonos S1/S2** (+ native `ZoneGroupTopology` room grouping/ungrouping), **Google Cast (CastV2)**, **DLNA/UPnP AVTransport**, and **Local Server DAC / Jukebox** (`ffplay`).
   - Database `0042_music_connect_players.sql` (`music_player_config`, `music_jam_session`), cookie-free capability-token LAN hardware audio stream endpoint (`/api/music/players/stream/:token`), **Muse Jam** collaborative live queues, and Spotify-style **Devices & Jam** drawer in the player bar & Mobile Touch Sheet.
-- **Wave 4B:** AirPlay 1 & 2, Sendspin (Open Home / ESPHome), Snapcast, Squeezelite/Slimproto, WiiM/HEOS/BluOS/MusicCast/MPD.
+- **Wave 4B *(Shipped)*:**
+  - Shared SSRF-safe network layer (`packages/players/src/net.ts`) enforcing loopback/metadata/redirect destination protection across all HTTP, WebSocket, TLS, and TCP providers.
+  - Nine new pure-Node hardware providers registered in `@muse/players` and wired into `musicConnectRoutes` & the Devices drawer: **AirPlay 1 & 2** (`_airplay._tcp` + `_raop._tcp`), **Sendspin** (Open Home / ESPHome RFC 6455 WebSocket + synchronized grouping), **Snapcast** (TCP JSON-RPC 2.0 + `Group.SetClients` + optional `ffmpeg` PCM feeder), **Squeezelite / Slimproto** (binary `strm`/`audg` encoders + UDP 3483 discovery + Lyrion/LMS JSON-RPC & `sync` grouping), **WiiM / LinkPlay** (HTTP API + multi-room grouping), **Denon / Marantz HEOS** (TCP port 1255 CLI + native grouping), **BluOS / Bluesound / NAD** (HTTP port 11000 + `AddSlave`/`RemoveSlave` grouping), **Yamaha MusicCast** (YXC HTTP + AVTransport), and **MPD** (TCP port 6600 text protocol).
+  - Generalized multi-protocol grouping UI and 12-protocol static cross-VLAN speaker setup in `PlayerConnectDrawer`.
 - **Wave 4C:** Home Assistant `media_player` bridge + TTS Announcement ducking/resume + Live Internet Radio (Radio Browser).
 
 ### Milestone 5: "Own Your Algorithm" — Guest DJs, Sonic Embeddings & Muse Wrapped

@@ -1,6 +1,7 @@
 // Pure-Node Google Cast (CastV2) provider: mDNS `_googlecast._tcp.local` discovery + TLS port 8009 protobuf framing.
 import tls from 'node:tls';
 import { mdnsBrowse } from '../mdns.ts';
+import { assertSafeSpeakerHost, type SafeNetOptions } from '../net.ts';
 import type { DiscoveredEndpoint, PlayerProvider, PlayStreamRequest } from '../types.ts';
 
 const CAST_SENDER = 'sender-0';
@@ -120,7 +121,9 @@ async function withCastSession<T>(
     nextReqId: () => number;
   }) => Promise<T>,
   timeoutMs = 7000,
+  netOpts: SafeNetOptions = {},
 ): Promise<T> {
+  await assertSafeSpeakerHost(host, netOpts);
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let reqId = 1;
@@ -229,6 +232,11 @@ export class CastPlayerProvider implements PlayerProvider {
   readonly protocol = 'cast' as const;
   readonly label = 'Google Cast';
   private readonly sessions = new Map<string, CastSessionState>();
+  private readonly allowLoopback: boolean;
+
+  constructor(opts: SafeNetOptions = {}) {
+    this.allowLoopback = Boolean(opts.allowLoopback);
+  }
 
   async discover(timeoutMs = 1800): Promise<DiscoveredEndpoint[]> {
     const hits = await mdnsBrowse('_googlecast._tcp.local', timeoutMs);
@@ -326,7 +334,7 @@ export class CastPlayerProvider implements PlayerProvider {
         transportId,
         mediaSessionId: typeof firstStatus?.mediaSessionId === 'number' ? firstStatus.mediaSessionId : null,
       });
-    }, 9000);
+    }, 9000, { allowLoopback: this.allowLoopback });
   }
 
   private async sendMediaCommand(ep: DiscoveredEndpoint, payload: Record<string, unknown>): Promise<void> {
@@ -391,7 +399,7 @@ export class CastPlayerProvider implements PlayerProvider {
       if (CAST_ERROR_TYPES.has(String(resp.type ?? ''))) {
         throw new Error(`Google Cast "${ep.name}" rejected ${String(payload.type ?? 'command')} (${String(resp.reason ?? resp.type)})`);
       }
-    });
+    }, 7000, { allowLoopback: this.allowLoopback });
   }
 
   async pause(ep: DiscoveredEndpoint): Promise<void> {
@@ -424,7 +432,7 @@ export class CastPlayerProvider implements PlayerProvider {
       if (CAST_ERROR_TYPES.has(String(res.type ?? ''))) {
         throw new Error(`Google Cast "${ep.name}" rejected volume change (${String(res.type)})`);
       }
-    });
+    }, 7000, { allowLoopback: this.allowLoopback });
   }
 
   async setMute(ep: DiscoveredEndpoint, muted: boolean): Promise<void> {
@@ -439,6 +447,6 @@ export class CastPlayerProvider implements PlayerProvider {
       if (CAST_ERROR_TYPES.has(String(res.type ?? ''))) {
         throw new Error(`Google Cast "${ep.name}" rejected mute change (${String(res.type)})`);
       }
-    });
+    }, 7000, { allowLoopback: this.allowLoopback });
   }
 }
