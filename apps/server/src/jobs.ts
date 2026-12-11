@@ -16,7 +16,7 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
   'refresh-metadata': -10, 'sync-episodes': -10, 'sync-album-tracks': -10, 'identify-artist': -10,
-  'probe-work': -15,
+  'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18,
 };
 
 export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {

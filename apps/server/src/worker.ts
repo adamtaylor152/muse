@@ -31,6 +31,7 @@ import { syncLists, syncSubscription } from './lists.ts';
 import { syncMusicLists, syncMusicSubscription } from './music-lists.ts';
 import { checkMusicRadar, runScheduledSmartMixSync, syncListenBrainzScrobbles } from './music-power.ts';
 import { runConcertAlertsCheck, runListenBrainzPlaylistAutoSync } from './music-automation.ts';
+import { analyzeAudioFile, analyzePendingAudioFiles } from './music-audio.ts';
 import { runScheduledSeasonPackUpgrades } from './movies-tv-power.ts';
 import { getStorageAutopilotConfig, runStorageAutopilot } from './household-notify.ts';
 import { sendAllTraktHistory, trakt as traktClient } from './trakt.ts';
@@ -176,6 +177,8 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'music-radar': async () => { await checkMusicRadar(db, musicF); },
     'sync-smart-mixes': async () => { await runScheduledSmartMixSync(db, musicF); },
+    'analyze-audio': async ({ limit }) => { await analyzePendingAudioFiles(db, typeof limit === 'number' ? limit : 15); },
+    'analyze-audio-file': async ({ fileId }) => { if (typeof fileId === 'string') await analyzeAudioFile(db, fileId); },
     'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
     'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
     'season-pack-upgrades': async () => { await runScheduledSeasonPackUpgrades(db); },
