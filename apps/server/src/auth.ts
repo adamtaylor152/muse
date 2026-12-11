@@ -139,7 +139,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/daily-mixes\//, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
