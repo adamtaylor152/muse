@@ -2919,7 +2919,7 @@ span.row-poster { display: block; }
 
 .wizard-media-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
   gap: 10px;
 }
 .wizard-choice-pill {
@@ -2946,7 +2946,7 @@ span.row-poster { display: block; }
 
 .wizard-path-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 14px;
 }
 .wizard-path-card {
@@ -3001,7 +3001,7 @@ span.row-poster { display: block; }
 
 .wizard-preset-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   gap: 10px;
 }
 .wizard-preset-card {
@@ -3020,7 +3020,7 @@ span.row-poster { display: block; }
 
 .wizard-summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr));
   gap: 10px;
 }
 .wizard-summary-tile {

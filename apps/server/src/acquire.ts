@@ -102,8 +102,16 @@ export async function targetFor(db: pg.Pool | pg.ClientBase, workId: string, ver
             coalesce(
               (select config from quality_target where id = coalesce($2::uuid, w.target_id)),
               case when w.kind in ('album', 'track')
-                then (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1)
-                else (select config from quality_target where is_default)
+                then coalesce(
+                  (select q.config from quality_target q
+                   join setting s on s.key = 'quality.defaultMusicTargetId' and (s.value #>> '{}') = q.id::text
+                   where q.config->>'kind' = 'music' limit 1),
+                  (select config from quality_target where config->>'kind' = 'music' order by is_default desc, created_at limit 1)
+                )
+                else coalesce(
+                  (select config from quality_target where is_default and coalesce(config->>'kind', 'video') <> 'music' limit 1),
+                  (select config from quality_target where is_default limit 1)
+                )
               end
             ) as config
      from work w where w.id = $1`,

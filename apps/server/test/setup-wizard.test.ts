@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import pg from 'pg';
+import { targetFor } from '../src/acquire.ts';
 import { buildApp } from '../src/app.ts';
 import { setAccountToken } from '../src/identity.ts';
 import { migrate } from '../src/migrate.ts';
@@ -192,6 +193,27 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
     });
     assert.equal(skip.statusCode, 200);
     assert.equal(skip.json().status, 'skipped');
+    const skippedRev = skip.json().revision;
+
+    // Stale in_progress write must NOT reopen a finished/skipped wizard
+    const lateProgress = await app.inject({
+      method: 'PUT',
+      url: '/api/system/onboarding/wizard',
+      headers: { cookie: adminCookie },
+      payload: { status: 'in_progress', step: 'ready' },
+    });
+    assert.equal(lateProgress.statusCode, 200);
+    assert.equal(lateProgress.json().status, 'skipped');
+
+    // Outdated expectedRevision returns 409 Conflict with current server state
+    const conflict = await app.inject({
+      method: 'PUT',
+      url: '/api/system/onboarding/wizard',
+      headers: { cookie: adminCookie },
+      payload: { status: 'completed', expectedRevision: skippedRev - 1 },
+    });
+    assert.equal(conflict.statusCode, 409);
+    assert.equal(conflict.json().wizard.revision, skippedRev);
 
     // 4. GET /api/plex/servers returns connected:false before token, then lists servers with zero re-auth after token is saved
     const plexNone = await app.inject({ method: 'GET', url: '/api/plex/servers', headers: { cookie: adminCookie } });
@@ -217,6 +239,108 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
     assert.equal(probeOk.statusCode, 200);
     assert.equal(probeOk.json().services.length, 1);
     assert.equal(probeOk.json().services[0].kind, 'prowlarr');
+
+    // 5. Quality target defaults: make-default preserves custom config and tracks music default separately from video default
+    const v1 = await app.inject({
+      method: 'POST',
+      url: '/api/quality/targets',
+      headers: { cookie: adminCookie },
+      payload: { name: '1080p Balanced', config: { name: '1080p Balanced', kind: 'video', sizeMbPerHour: { max: 2500 }, criteriaOrder: ['resolution', 'source'] }, isDefault: true },
+    });
+    assert.equal(v1.statusCode, 201);
+    const v1Id = v1.json().id as string;
+
+    const m1 = await app.inject({
+      method: 'POST',
+      url: '/api/quality/targets',
+      headers: { cookie: adminCookie },
+      payload: { name: 'Lossless Music', config: { name: 'Lossless Music', kind: 'music', audio: { flac: 'must' }, criteriaOrder: ['audio'] }, isDefault: false },
+    });
+    assert.equal(m1.statusCode, 201);
+
+    const m2 = await app.inject({
+      method: 'POST',
+      url: '/api/quality/targets',
+      headers: { cookie: adminCookie },
+      payload: { name: 'Portable Music', config: { name: 'Portable Music', kind: 'music', audio: { 'mp3-320': 'prefer' }, criteriaOrder: ['audio'] }, isDefault: false },
+    });
+    assert.equal(m2.statusCode, 201);
+    const m2Id = m2.json().id as string;
+
+    const setMusicDef = await app.inject({ method: 'POST', url: `/api/quality/targets/${m2Id}/make-default`, headers: { cookie: adminCookie } });
+    assert.equal(setMusicDef.statusCode, 200);
+    const setVidDef = await app.inject({ method: 'POST', url: `/api/quality/targets/${v1Id}/make-default`, headers: { cookie: adminCookie } });
+    assert.equal(setVidDef.statusCode, 200);
+
+    // Custom video config was preserved, and music work resolves Portable Music while movie work resolves 1080p Balanced
+    const { rows: [movieWork] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at) values ('movie', 'Test Film', now()) returning id`);
+    const { rows: [albumWork] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at) values ('album', 'Test Album', now()) returning id`);
+    const effVideo = await targetFor(db, movieWork!.id);
+    const effMusic = await targetFor(db, albumWork!.id);
+    assert.equal(effVideo.name, '1080p Balanced');
+    assert.equal(effVideo.sizeMbPerHour?.max, 2500);
+    assert.equal(effMusic.name, 'Portable Music');
+
+    const ob2 = await app.inject({ method: 'GET', url: '/api/system/onboarding', headers: { cookie: adminCookie } });
+    const targets = ob2.json().summary.targets as { name: string; isDefault: boolean; isMusicDefault: boolean }[];
+    assert.equal(targets.find((t) => t.name === '1080p Balanced')?.isDefault, true);
+    assert.equal(targets.find((t) => t.name === 'Portable Music')?.isMusicDefault, true);
+    assert.equal(targets.find((t) => t.name === 'Lossless Music')?.isMusicDefault, false);
+
+    // 6. Media server folders: accepts Windows drive paths on PUT and includes machineId in onboarding summary
+    const { rows: [srv] } = await db.query<{ id: string }>(
+      `insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', '{"url":"http://127.0.0.1:32400","token":"t","machineId":"machine-1"}') returning id`,
+    );
+    const winMap = await app.inject({
+      method: 'PUT',
+      url: `/api/media-servers/${srv!.id}/folders`,
+      headers: { cookie: adminCookie },
+      payload: [{ from: 'D:\\Media\\Movies', to: '/data/movies' }],
+    });
+    assert.equal(winMap.statusCode, 200);
+    const badMap = await app.inject({
+      method: 'PUT',
+      url: `/api/media-servers/${srv!.id}/folders`,
+      headers: { cookie: adminCookie },
+      payload: [{ from: 'relative/movies', to: '/data/movies' }],
+    });
+    assert.equal(badMap.statusCode, 400);
+
+    const ob3 = await app.inject({ method: 'GET', url: '/api/system/onboarding', headers: { cookie: adminCookie } });
+    assert.equal(ob3.json().summary.servers[0].machineId, 'machine-1');
+
+    await app.close();
+  });
+});
+
+test('GET /api/plex/servers sanitizes upstream Plex errors and probeFetch bypasses throttled fetch', { skip: !url && 'DATABASE_URL not set' }, async () => {
+  const failingPlexFetch: typeof fetch = async () => new Response('Sensitive upstream body secret=123', { status: 500 });
+  const fastProbeFetch: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.port === '8989' && u.pathname === '/ping') return jsonRes({ status: 'OK' });
+    throw new Error('ECONNREFUSED');
+  };
+
+  await withDb(async (db) => {
+    const app = buildApp({ db, fetch: failingPlexFetch, probeFetch: fastProbeFetch });
+    const setupRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/setup',
+      payload: { username: 'owner', password: 'password123' },
+    });
+    const adminCookie = setupRes.headers['set-cookie']!.toString().split(';')[0]!;
+    await setAccountToken(db, 'bad-token');
+
+    const plexErr = await app.inject({ method: 'GET', url: '/api/plex/servers', headers: { cookie: adminCookie } });
+    assert.equal(plexErr.statusCode, 200);
+    assert.equal(plexErr.json().connected, false);
+    assert.equal(plexErr.json().error, 'Could not load Plex servers.');
+    assert.ok(!JSON.stringify(plexErr.json()).includes('secret=123'));
+
+    // probe-local uses dedicated probeFetch (unthrottled transport), not failingPlexFetch
+    const probeRes = await app.inject({ method: 'GET', url: '/api/system/probe-local', headers: { cookie: adminCookie } });
+    assert.equal(probeRes.statusCode, 200);
+    assert.equal(probeRes.json().services[0].kind, 'sonarr');
 
     await app.close();
   });

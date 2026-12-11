@@ -106,11 +106,16 @@ export function Shell() {
             : path.startsWith('/music') ? 'music'
               : 'utility';
   const closeMore = () => more.current?.removeAttribute('open');
-  useEffect(closeMore, [path]);
+  const isSetup = path === '/setup';
+  useEffect(() => {
+    closeMore();
+    if (isSetup) setOpen(false);
+  }, [path, isSetup]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (isSetup) return;
         e.preventDefault();
         setOpen(true);
       }
@@ -126,9 +131,9 @@ export function Shell() {
       window.removeEventListener('click', onClick);
       window.removeEventListener('scroll', onScroll);
     };
-  }, []);
+  }, [isSetup]);
 
-  if (path === '/setup') {
+  if (isSetup) {
     return (
       <>
         <main id="main" data-section="setup">

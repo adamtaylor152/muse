@@ -74,9 +74,9 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({
-  db, tmdb, fetch: fetchImpl, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner,
+  db, tmdb, fetch: fetchImpl, probeFetch, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner,
 }: {
-  db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
+  db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; probeFetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
   overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
@@ -186,7 +186,7 @@ export function buildApp({
   musicListRoutes(app, { db, fetch: musicFetch, agg });
   musicPowerRoutes(app, { db, fetch: musicFetch, agg });
   musicSocialRoutes(app, { db });
-  systemRoutes(app, { db, fetch: fetchImpl, hasTmdb: Boolean(tmdb), hasAggregator: Boolean(agg) });
+  systemRoutes(app, { db, fetch: fetchImpl, probeFetch: probeFetch ?? fetchImpl, hasTmdb: Boolean(tmdb), hasAggregator: Boolean(agg) });
   franchiseRoutes(app, { db, tmdb });
   compatArrRoutes(app, { db, tmdb, fetch: fetchImpl });
   overlayRoutes(app, { db, fetch: fetchImpl, runner: overlayRenderer });

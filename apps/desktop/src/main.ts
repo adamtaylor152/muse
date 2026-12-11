@@ -50,6 +50,8 @@ let isQuitting = false;
 let shutdownDone = false;
 let currentStatus: 'starting' | 'running' | 'error' = 'starting';
 let lifecycleChain: Promise<void> = Promise.resolve();
+let settingsWriteChain: Promise<void> = Promise.resolve();
+let pendingWindowHash: string | null = null;
 let bootAbortController: AbortController | null = null;
 
 // Ensure only a single Muse 360 instance runs per user session.
@@ -69,15 +71,32 @@ function runSerialized(task: () => Promise<void>): Promise<void> {
   return next;
 }
 
-function setLinuxAutostart(enabled: boolean) {
+/** Serializes all desktop.json mutations and commits in-memory state only after save (and optional OS side effects) succeed. */
+function commitSettings<T>(task: () => Promise<T>): Promise<T> {
+  const next = settingsWriteChain.then(task, task);
+  settingsWriteChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+/** Validates an optional renderer-supplied hash route (e.g. `#/library-import?...`) preserved across restart. */
+function sanitizeHashRoute(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2000 || !/^#\/[^\r\n]*$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+async function setLinuxAutostart(enabled: boolean): Promise<void> {
   const autostartDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'autostart');
   const desktopFile = join(autostartDir, 'muse360.desktop');
-  if (!enabled) return rm(desktopFile, { force: true }).catch(() => undefined);
+  if (!enabled) {
+    await rm(desktopFile, { force: true });
+    return;
+  }
   const execPath = process.env.APPIMAGE || process.execPath;
   const content = `[Desktop Entry]\nType=Application\nName=Muse 360\nComment=Movies, TV, and Music. One living-room home.\nExec="${execPath}" --hidden\nX-GNOME-Autostart-enabled=true\n`;
-  return mkdir(autostartDir, { recursive: true })
-    .then(() => writeFile(desktopFile, content, 'utf8'))
-    .catch(() => undefined);
+  await mkdir(autostartDir, { recursive: true });
+  await writeFile(desktopFile, content, 'utf8');
 }
 
 async function applyLoginItem(enabled: boolean) {
@@ -298,8 +317,12 @@ function openOrFocusMainWindow() {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const maximized = mainWindow.isMaximized();
     const b = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
-    settings = { ...settings, windowBounds: { x: b.x, y: b.y, width: b.width, height: b.height, maximized } };
-    void saveSettings(dirs.settingsFile, settings).catch(() => undefined);
+    const windowBounds = { x: b.x, y: b.y, width: b.width, height: b.height, maximized };
+    void commitSettings(async () => {
+      const candidate = { ...settings, windowBounds };
+      await saveSettings(dirs.settingsFile, candidate);
+      settings = candidate;
+    }).catch(() => undefined);
   };
 
   mainWindow.on('close', () => {
@@ -314,7 +337,9 @@ function openOrFocusMainWindow() {
     }
   });
 
-  void mainWindow.loadURL(serverHandle.url);
+  const targetHash = pendingWindowHash;
+  pendingWindowHash = null;
+  void mainWindow.loadURL(targetHash ? `${serverHandle.url}/${targetHash}` : serverHandle.url);
 }
 
 async function stopBackendUnlocked(): Promise<boolean> {
@@ -428,9 +453,11 @@ function bootBackend(): Promise<void> {
   return runSerialized(() => bootBackendUnlocked());
 }
 
-function restartBackend(): Promise<void> {
+function restartBackend(targetHash?: string | null): Promise<void> {
+  const safeHash = sanitizeHashRoute(targetHash);
   return runSerialized(async () => {
     if (isQuitting) return;
+    if (safeHash) pendingWindowHash = safeHash;
     // Create the replacement splash window before closing mainWindow so window-all-closed never quits on macOS.
     createSplashWindow();
     setSplashStatus('Restarting Muse 360…');
@@ -486,13 +513,19 @@ function wireIpc() {
     await shell.openPath(existsSync(file) ? file : dirs.logDir);
   });
 
+  const isServerBoundToLan = () => Boolean(serverHandle && serverHandle.host === '0.0.0.0');
+  const isLanRestartPending = () => Boolean(serverHandle && settings.lanAccess !== isServerBoundToLan());
+
   const buildDesktopInfo = () => ({
     version: app.getVersion(),
     platform: process.platform,
     arch: process.arch,
     url: serverHandle?.url ?? null,
     lanUrl: serverHandle ? lanUrlFor(serverHandle.port, settings.lanAccess) : null,
+    activeLanUrl: serverHandle ? lanUrlFor(serverHandle.port, isServerBoundToLan()) : null,
     lanAccess: settings.lanAccess,
+    lanAccessActive: isServerBoundToLan(),
+    lanRestartRequired: isLanRestartPending(),
     startAtLogin: settings.startAtLogin,
     managedPostgres: Boolean(pgHandle?.managed),
     dataDir: dirs.dataDir,
@@ -504,31 +537,40 @@ function wireIpc() {
     return buildDesktopInfo();
   });
 
-  ipcMain.handle('muse:update-settings', async (event, patch?: { lanAccess?: boolean; startAtLogin?: boolean; applyRestart?: boolean }) => {
+  ipcMain.handle('muse:update-settings', async (event, patch?: { lanAccess?: boolean; startAtLogin?: boolean; applyRestart?: boolean; hash?: string }) => {
     assertTrustedSender(event);
     const p = patch && typeof patch === 'object' ? patch : {};
-    const prevLan = settings.lanAccess;
-    const next = {
-      ...settings,
-      ...(typeof p.lanAccess === 'boolean' ? { lanAccess: p.lanAccess } : {}),
-      ...(typeof p.startAtLogin === 'boolean' ? { startAtLogin: p.startAtLogin } : {}),
-    };
-    const startChanged = next.startAtLogin !== settings.startAtLogin;
-    const lanChanged = next.lanAccess !== prevLan;
-    settings = next;
-    await saveSettings(dirs.settingsFile, settings);
-    if (startChanged) await applyLoginItem(settings.startAtLogin);
-    updateTray();
-    if (lanChanged && p.applyRestart) {
-      void restartBackend();
+    const wantLan = typeof p.lanAccess === 'boolean' ? p.lanAccess : undefined;
+    const wantStart = typeof p.startAtLogin === 'boolean' ? p.startAtLogin : undefined;
+    const shouldRestart = p.applyRestart === true;
+    const targetHash = sanitizeHashRoute(p.hash);
+
+    await commitSettings(async () => {
+      const candidate: DesktopSettings = {
+        ...settings,
+        ...(wantLan !== undefined ? { lanAccess: wantLan } : {}),
+        ...(wantStart !== undefined ? { startAtLogin: wantStart } : {}),
+      };
+      // Apply OS login-item first whenever requested so Linux autostart errors propagate without mutating settings.
+      if (wantStart !== undefined) {
+        await applyLoginItem(candidate.startAtLogin);
+      }
+      await saveSettings(dirs.settingsFile, candidate);
+      settings = candidate;
+      updateTray();
+    });
+
+    const restartRequired = isLanRestartPending();
+    if (restartRequired && shouldRestart) {
+      void restartBackend(targetHash);
       return { info: buildDesktopInfo(), restartRequired: false, restarting: true };
     }
-    return { info: buildDesktopInfo(), restartRequired: lanChanged, restarting: false };
+    return { info: buildDesktopInfo(), restartRequired, restarting: false };
   });
 
-  ipcMain.handle('muse:restart-server', (event) => {
+  ipcMain.handle('muse:restart-server', (event, hash?: string) => {
     assertTrustedSender(event, true);
-    return restartBackend();
+    return restartBackend(hash);
   });
 
   ipcMain.handle('muse:check-for-updates', (event) => {
@@ -588,19 +630,36 @@ app.whenReady().then(async () => {
   wireIpc();
 
   if (!isSmokeTest) {
-    await applyLoginItem(settings.startAtLogin);
+    await applyLoginItem(settings.startAtLogin).catch(() => undefined);
     tray = new DesktopTray({
       openWindow: () => openOrFocusMainWindow(),
       toggleLanAccess: async (enabled) => {
-        settings = { ...settings, lanAccess: enabled };
-        await saveSettings(dirs.settingsFile, settings);
-        await restartBackend();
+        try {
+          await commitSettings(async () => {
+            const candidate = { ...settings, lanAccess: enabled };
+            await saveSettings(dirs.settingsFile, candidate);
+            settings = candidate;
+            updateTray();
+          });
+          await restartBackend();
+        } catch (err) {
+          console.error('Failed to update LAN setting from tray:', (err as Error).message);
+          updateTray();
+        }
       },
       toggleStartAtLogin: async (enabled) => {
-        settings = { ...settings, startAtLogin: enabled };
-        await saveSettings(dirs.settingsFile, settings);
-        await applyLoginItem(enabled);
-        updateTray();
+        try {
+          await commitSettings(async () => {
+            const candidate = { ...settings, startAtLogin: enabled };
+            await applyLoginItem(enabled);
+            await saveSettings(dirs.settingsFile, candidate);
+            settings = candidate;
+            updateTray();
+          });
+        } catch (err) {
+          console.error('Failed to update start-at-login from tray:', (err as Error).message);
+          updateTray();
+        }
       },
       checkForUpdates: () => void checkForUpdatesInteractive(),
       restartServer: () => restartBackend(),

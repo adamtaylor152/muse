@@ -17,6 +17,7 @@ export type WizardState = {
   path: WizardPath | null;
   step: string;
   media: WizardMedia[];
+  revision?: number;
   updatedAt: string;
 };
 
@@ -34,6 +35,7 @@ export type OnboardingState = {
     hasTmdb: boolean;
     hasAggregator: boolean;
     hasPlexToken: boolean;
+    publicUrl?: string | null;
   };
   counts?: {
     folders: number;
@@ -46,8 +48,8 @@ export type OnboardingState = {
   };
   summary?: {
     folders: { id: string; path: string; kind: string; works: number }[];
-    servers: { id: string; kind: string; name: string }[];
-    targets: { id: string; name: string; isDefault: boolean; kind: string | null }[];
+    servers: { id: string; kind: string; name: string; machineId?: string | null }[];
+    targets: { id: string; name: string; isDefault: boolean; isMusicDefault?: boolean; kind: string | null }[];
     indexers: { id: string; name: string; implementation: string; enabled: boolean }[];
     clients: { id: string; name: string; implementation: string; enabled: boolean }[];
   };
@@ -77,7 +79,7 @@ type PlexServersRes = {
 };
 
 type ServerFoldersRes = {
-  libraries: { name: string; locations: string[] }[];
+  libraries: { name: string; kind?: 'movie' | 'series' | 'music' | null; locations: string[] }[];
   mappings: { from: string; to: string }[];
   suggestions: { from: string; to: string }[];
   roots: { path: string; seenAs: string; covered: boolean }[];
@@ -106,6 +108,8 @@ type Preset = {
   [key: string]: unknown;
 };
 
+type TautulliUser = { userId: string; username: string; friendlyName?: string; plays: number };
+
 type ImportPreview = {
   id: string;
   app?: string;
@@ -115,6 +119,7 @@ type ImportPreview = {
   unsupported: string[];
   matchedPct?: number;
   span?: { from: string; to: string };
+  unmatchedUsers?: TautulliUser[];
 };
 
 type HardlinkReport = {
@@ -163,6 +168,8 @@ const IMPORT_APPS = [
   ['seerr', 'Seerr / Overseerr', ''],
   ['tautulli', 'Tautulli', ''],
 ] as const;
+
+type ImportAppId = (typeof IMPORT_APPS)[number][0];
 
 const COUNT_LABEL: Record<string, string> = {
   movies: 'movies',
@@ -213,7 +220,7 @@ export function SetupWizard() {
   const admin = canDo(me, 'admin');
   const navigate = useNavigate();
   const desktop = desktopBridge();
-  const { data: onboarding, reload: reloadOnboarding } = useApi<OnboardingState>(admin ? '/system/onboarding' : null, ['activity']);
+  const { data: onboarding, error: onboardingError, reload: reloadOnboarding } = useApi<OnboardingState>(admin ? '/system/onboarding' : null, ['activity']);
   const { data: presets } = useApi<Preset[]>(admin ? '/quality/presets' : null);
 
   const [hydrated, setHydrated] = useState(false);
@@ -224,19 +231,30 @@ export function SetupWizard() {
   const [detected, setDetected] = useState<DetectedLocalService[]>([]);
   const [probing, setProbing] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [exitError, setExitError] = useState<string>();
+  const [lanExitPrompt, setLanExitPrompt] = useState(false);
+
   const [desktopInfo, setDesktopInfo] = useState<MuseDesktopInfo | null>(null);
-  const [desktopRestartNeeded, setDesktopRestartNeeded] = useState(false);
+  const [desktopSaving, setDesktopSaving] = useState(false);
+  const desktopWriteRef = useRef<Promise<unknown>>(Promise.resolve());
+  const desktopInfoRef = useRef<MuseDesktopInfo | null>(null);
+
+  // Serialize wizard progress and terminal writes so an older progress PUT can never overwrite Finish/Skip.
+  const writeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const terminatingRef = useRef(false);
+  const revisionRef = useRef<number | undefined>(undefined);
 
   // Redirect non-admins away cleanly.
   useEffect(() => {
     if (me && !admin) void navigate({ to: '/' });
   }, [me, admin, navigate]);
 
-  // Hydrate initial step/path/media once from persisted wizard state.
+  // Hydrate initial step/path/media once from persisted wizard state before accepting user input.
   useEffect(() => {
     if (hydrated || !onboarding) return;
     const w = onboarding.wizard;
     if (w) {
+      revisionRef.current = w.revision;
       const nextPath: WizardPath = w.path === 'migrate' ? 'migrate' : 'fresh';
       setPath(nextPath);
       if (w.media?.length) setMedia(w.media);
@@ -248,10 +266,13 @@ export function SetupWizard() {
     setHydrated(true);
   }, [onboarding, hydrated]);
 
-  // Load Desktop runtime info if running inside Muse 360 Desktop.
+  // Load Desktop runtime info (including any persisted pending LAN restart state).
   useEffect(() => {
     if (!desktop) return;
-    void desktop.getInfo().then(setDesktopInfo, () => undefined);
+    void desktop.getInfo().then((info) => {
+      desktopInfoRef.current = info;
+      setDesktopInfo(info);
+    }, () => undefined);
   }, [desktop]);
 
   // Probe common local loopback ports once to highlight running apps.
@@ -274,57 +295,167 @@ export function SetupWizard() {
   const steps = useMemo(() => stepsFor(path), [path]);
   const stepIdx = Math.max(0, steps.indexOf(step));
 
-  const persistWizard = useCallback((patch: Partial<{ status: WizardStatus; path: WizardPath | null; step: string; media: WizardMedia[] }>) => {
-    void api('/system/onboarding/wizard', { method: 'PUT', json: patch }).catch(() => undefined);
-  }, []);
+  const saveWizardPatch = useCallback(
+    (patch: Partial<{ status: WizardStatus; path: WizardPath | null; step: string; media: WizardMedia[]; reopen: boolean }>, isTerminal = false): Promise<WizardState | null> => {
+      const run = async (): Promise<WizardState | null> => {
+        if (!isTerminal && terminatingRef.current) return null;
+        const body = {
+          ...patch,
+          ...(revisionRef.current !== undefined ? { expectedRevision: revisionRef.current } : {}),
+        };
+        try {
+          const saved = await api<WizardState>('/system/onboarding/wizard', { method: 'PUT', json: body });
+          if (saved?.revision !== undefined) revisionRef.current = saved.revision;
+          return saved;
+        } catch (err) {
+          // If another tab bumped revision on a non-terminal write, sync revision and drop stale update; terminal writes throw so the user can retry.
+          if (isTerminal) {
+            // Re-sync revision once and retry terminal write if a concurrent tab caused a revision bump.
+            const fresh = await api<OnboardingState>('/system/onboarding').catch(() => null);
+            if (fresh?.wizard?.revision !== undefined && fresh.wizard.revision !== revisionRef.current) {
+              revisionRef.current = fresh.wizard.revision;
+              const retried = await api<WizardState>('/system/onboarding/wizard', {
+                method: 'PUT',
+                json: { ...patch, expectedRevision: revisionRef.current },
+              });
+              if (retried?.revision !== undefined) revisionRef.current = retried.revision;
+              return retried;
+            }
+            throw err;
+          }
+          return null;
+        }
+      };
+      const chained = writeChainRef.current.then(run, run);
+      writeChainRef.current = chained.then(() => undefined, () => undefined);
+      return chained;
+    },
+    [],
+  );
+
+  const persistProgress = useCallback(
+    (patch: Partial<{ path: WizardPath | null; step: string; media: WizardMedia[] }>) => {
+      if (terminatingRef.current) return;
+      void saveWizardPatch(patch, false).catch(() => undefined);
+    },
+    [saveWizardPatch],
+  );
+
+  const updateDesktopSetting = useCallback(async (patch: { lanAccess?: boolean; startAtLogin?: boolean }) => {
+    if (!desktop?.updateSettings) return;
+    setDesktopSaving(true);
+    setExitError(undefined);
+    const task = desktop.updateSettings(patch).then((res) => {
+      desktopInfoRef.current = res.info;
+      setDesktopInfo(res.info);
+      if (!res.info.lanRestartRequired) setLanExitPrompt(false);
+      return res;
+    });
+    desktopWriteRef.current = task.catch(() => undefined);
+    try {
+      await task;
+    } catch (err) {
+      toast((err as Error).message || 'Could not update Desktop setting.');
+      // Refresh desktop info so UI reflects actual persisted state.
+      void desktop.getInfo().then((info) => {
+        desktopInfoRef.current = info;
+        setDesktopInfo(info);
+      }, () => undefined);
+    } finally {
+      setDesktopSaving(false);
+    }
+  }, [desktop]);
 
   const goStep = (next: StepId, nextPath: WizardPath = path) => {
+    if (finishing || desktopSaving) return;
     setStep(next);
-    persistWizard({ status: 'in_progress', path: nextPath, step: next, media });
+    setExitError(undefined);
+    persistProgress({ path: nextPath, step: next, media });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const skipWizard = async () => {
-    setFinishing(true);
-    try {
-      await api('/system/onboarding/wizard', { method: 'PUT', json: { status: 'skipped', path, step, media } });
-    } catch { /* ignore */ }
-    setFinishing(false);
-    void navigate({ to: '/' });
+  const computeFinishHash = (): string => {
+    if (!openInteractiveImport) return '#/';
+    const firstFolder = onboarding?.summary?.folders[0];
+    return firstFolder
+      ? `#/library-import?path=${encodeURIComponent(firstFolder.path)}&kind=${firstFolder.kind}`
+      : '#/library-import';
   };
 
-  const finishWizard = async () => {
+  const runTerminalExit = async (mode: 'skipped' | 'completed', lanResolution?: 'apply' | 'discard') => {
+    if (finishing || desktopSaving) return;
     setFinishing(true);
+    setExitError(undefined);
+    terminatingRef.current = true;
     try {
-      await api('/system/onboarding/wizard', { method: 'PUT', json: { status: 'completed', path, step: 'ready', media } });
-      await reloadLibrary();
-    } catch { /* ignore */ }
-    if (desktop && desktopRestartNeeded) {
-      toast('Applying Desktop LAN setting and restarting Muse 360…');
-      await desktop.restartServer().catch(() => undefined);
-      return;
-    }
-    setFinishing(false);
-    if (openInteractiveImport) {
-      const firstFolder = onboarding?.summary?.folders[0];
-      location.hash = firstFolder
-        ? `#/library-import?path=${encodeURIComponent(firstFolder.path)}&kind=${firstFolder.kind}`
-        : '#/library-import';
-    } else {
-      void navigate({ to: '/' });
+      // Wait for any in-flight Desktop settings write before inspecting pending LAN restart state.
+      await desktopWriteRef.current;
+      const latestInfo = desktop ? await desktop.getInfo().catch(() => desktopInfoRef.current) : null;
+      if (latestInfo) {
+        desktopInfoRef.current = latestInfo;
+        setDesktopInfo(latestInfo);
+      }
+
+      const pendingLan = Boolean(desktop && latestInfo?.lanRestartRequired);
+      if (mode === 'skipped' && pendingLan && !lanResolution) {
+        terminatingRef.current = false;
+        setFinishing(false);
+        setLanExitPrompt(true);
+        return;
+      }
+
+      if (pendingLan && lanResolution === 'discard' && desktop?.updateSettings && latestInfo) {
+        const reverted = await desktop.updateSettings({ lanAccess: Boolean(latestInfo.lanAccessActive) });
+        desktopInfoRef.current = reverted.info;
+        setDesktopInfo(reverted.info);
+      }
+
+      await saveWizardPatch(
+        { status: mode, path, step: mode === 'completed' ? 'ready' : step, media },
+        true,
+      );
+      setLanExitPrompt(false);
+
+      // Keep library refresh separate from the terminal save so a refresh hiccup never blocks exiting setup.
+      if (mode === 'completed') {
+        void reloadLibrary().catch(() => undefined);
+      }
+
+      const targetHash = mode === 'completed' ? computeFinishHash() : '#/';
+      const shouldRestart = Boolean(desktop && (lanResolution === 'apply' || (mode === 'completed' && latestInfo?.lanRestartRequired)));
+      if (shouldRestart && desktop) {
+        toast('Applying Desktop LAN setting and restarting Muse 360…');
+        await desktop.restartServer(targetHash);
+        return;
+      }
+
+      setFinishing(false);
+      if (mode === 'completed' && openInteractiveImport) {
+        location.hash = targetHash;
+      } else {
+        void navigate({ to: '/' });
+      }
+    } catch (err) {
+      terminatingRef.current = false;
+      setFinishing(false);
+      const msg = (err as Error).message || 'Could not save setup state. Please try again.';
+      setExitError(msg);
+      toast(msg);
     }
   };
 
   const toggleMedia = (m: WizardMedia) => {
+    if (finishing || desktopSaving) return;
     setMedia((cur) => {
       const next = cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m];
-      if (!next.length) return cur; // keep at least one media type active
-      persistWizard({ media: next });
+      if (!next.length) return cur;
+      persistProgress({ media: next });
       return next;
     });
   };
 
   const choosePathAndContinue = (chosen: WizardPath) => {
+    if (finishing || desktopSaving) return;
     setPath(chosen);
     const nextStep: StepId = chosen === 'migrate' ? 'import' : 'server';
     goStep(nextStep, chosen);
@@ -333,6 +464,8 @@ export function SetupWizard() {
   const env = onboarding?.environment;
   const counts = onboarding?.counts;
   const summary = onboarding?.summary;
+  const desktopRestartNeeded = Boolean(desktop && desktopInfo?.lanRestartRequired);
+  const exitDisabled = finishing || desktopSaving || !hydrated;
 
   const detectedImports = detected.filter((d) => d.category === 'import');
   const detectedServers = detected.filter((d) => d.category === 'server');
@@ -356,109 +489,162 @@ export function SetupWizard() {
                 key={id}
                 type="button"
                 className={`wizard-rail-step${current ? ' is-current' : ''}${past ? ' is-done' : ''}`}
+                aria-label={STEP_LABELS[id]}
                 aria-current={current ? 'step' : undefined}
+                disabled={exitDisabled}
                 onClick={() => goStep(id)}
               >
-                <span className="wizard-rail-num">{past ? '✓' : i + 1}</span>
+                <span className="wizard-rail-num" aria-hidden="true">{past ? '✓' : i + 1}</span>
                 <span className="wizard-rail-label">{STEP_LABELS[id]}</span>
               </button>
             );
           })}
         </nav>
 
-        <button type="button" className="pill pill-glass pill-sm" disabled={finishing} onClick={() => void skipWizard()}>
-          Skip to Muse 360
+        <button type="button" className="pill pill-glass pill-sm" disabled={exitDisabled} onClick={() => void runTerminalExit('skipped')}>
+          {finishing ? 'Saving…' : 'Skip to Muse 360'}
         </button>
       </header>
 
       <div className="wizard-stage">
-        {step === 'start' && (
-          <StartStep
-            media={media}
-            path={path}
-            onToggleMedia={toggleMedia}
-            onPickPath={choosePathAndContinue}
-            detectedImports={detectedImports}
-            detectedServers={detectedServers}
-            detectedClients={detectedClients}
-            detectedIndexers={detectedIndexers}
-            probing={probing}
-            onReprobe={() => void runProbe()}
-            inContainer={Boolean(env?.inContainer)}
-            isDesktop={Boolean(desktop || env?.isDesktop)}
-          />
+        {exitError && (
+          <div className="wizard-card" role="alert">
+            <div className="callout callout-bad">
+              <strong>Couldn’t save setup progress</strong>
+              <small>{exitError}</small>
+            </div>
+          </div>
         )}
 
-        {step === 'import' && (
-          <ImportStep
-            detected={detectedImports}
-            servers={summary?.servers ?? []}
-            onChanged={reloadOnboarding}
-            onBack={() => goStep('start')}
-            onNext={() => goStep('server')}
-          />
+        {lanExitPrompt && desktopInfo && (
+          <div className="wizard-card" role="region" aria-label="Pending LAN change">
+            <div className="callout callout-warn">
+              <strong>Pending Desktop LAN change</strong>
+              <small>
+                You changed Wi-Fi / LAN access to <strong>{desktopInfo.lanAccess ? 'enabled' : 'disabled'}</strong>, but Muse 360 is still running with LAN <strong>{desktopInfo.lanAccessActive ? 'enabled' : 'disabled'}</strong>. Apply and restart now, or discard the change before leaving setup.
+              </small>
+              <div className="toolbar">
+                <button type="button" className="pill pill-brand pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'apply')}>
+                  Apply &amp; restart
+                </button>
+                <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'discard')}>
+                  Discard change &amp; skip
+                </button>
+                <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => setLanExitPrompt(false)}>
+                  Stay in setup
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
-        {step === 'server' && (
-          <MediaServerStep
-            media={media}
-            hasPlexToken={Boolean(env?.hasPlexToken)}
-            servers={summary?.servers ?? []}
-            detected={detectedServers}
-            onChanged={reloadOnboarding}
-            onBack={() => goStep(path === 'migrate' ? 'import' : 'start')}
-            onNext={() => goStep('library')}
-          />
-        )}
+        {!hydrated ? (
+          <section className="wizard-card" aria-busy={!onboardingError}>
+            {onboardingError ? (
+              <div className="settings-stack">
+                <h1>Couldn’t load setup state</h1>
+                <p className="muted">{onboardingError}</p>
+                <div className="toolbar">
+                  <button type="button" className="pill pill-white" onClick={reloadOnboarding}>Retry</button>
+                </div>
+              </div>
+            ) : (
+              <div className="settings-stack">
+                <span className="page-kicker">First-time setup</span>
+                <h1>Loading your setup…</h1>
+                <p className="muted">Checking saved progress and connected services.</p>
+              </div>
+            )}
+          </section>
+        ) : (
+          <>
+            {step === 'start' && (
+              <StartStep
+                media={media}
+                path={path}
+                onToggleMedia={toggleMedia}
+                onPickPath={choosePathAndContinue}
+                detectedImports={detectedImports}
+                detectedServers={detectedServers}
+                detectedClients={detectedClients}
+                detectedIndexers={detectedIndexers}
+                probing={probing}
+                onReprobe={() => void runProbe()}
+                inContainer={Boolean(env?.inContainer)}
+                isDesktop={Boolean(desktop || env?.isDesktop)}
+              />
+            )}
 
-        {step === 'library' && (
-          <LibraryAndQualityStep
-            media={media}
-            folders={summary?.folders ?? []}
-            servers={summary?.servers ?? []}
-            targets={summary?.targets ?? []}
-            presets={presets ?? []}
-            inContainer={Boolean(env?.inContainer)}
-            openInteractiveImport={openInteractiveImport}
-            onToggleInteractiveImport={setOpenInteractiveImport}
-            onChanged={() => { reloadOnboarding(); void reloadLibrary(); }}
-            onBack={() => goStep('server')}
-            onNext={() => goStep('downloads')}
-          />
-        )}
+            {step === 'import' && (
+              <ImportStep
+                detected={detectedImports}
+                servers={summary?.servers ?? []}
+                onChanged={reloadOnboarding}
+                onBack={() => goStep('start')}
+                onNext={() => goStep('server')}
+              />
+            )}
 
-        {step === 'downloads' && (
-          <DownloadsStep
-            media={media}
-            indexers={summary?.indexers ?? []}
-            clients={summary?.clients ?? []}
-            folderCount={counts?.folders ?? 0}
-            detectedIndexers={detectedIndexers}
-            detectedClients={detectedClients}
-            inContainer={Boolean(env?.inContainer)}
-            onChanged={reloadOnboarding}
-            onBack={() => goStep('library')}
-            onNext={() => goStep('ready')}
-          />
-        )}
+            {step === 'server' && (
+              <MediaServerStep
+                media={media}
+                hasPlexToken={Boolean(env?.hasPlexToken)}
+                servers={summary?.servers ?? []}
+                detected={detectedServers}
+                onChanged={reloadOnboarding}
+                onBack={() => goStep(path === 'migrate' ? 'import' : 'start')}
+                onNext={() => goStep('library')}
+              />
+            )}
 
-        {step === 'ready' && (
-          <ReadyStep
-            media={media}
-            onboarding={onboarding}
-            desktopInfo={desktopInfo}
-            desktopRestartNeeded={desktopRestartNeeded}
-            onDesktopUpdated={(info, restartNeeded) => {
-              setDesktopInfo(info);
-              if (restartNeeded) setDesktopRestartNeeded(true);
-            }}
-            openInteractiveImport={openInteractiveImport}
-            finishing={finishing}
-            onJumpStep={goStep}
-            onBack={() => goStep('downloads')}
-            onFinish={() => void finishWizard()}
-            onChanged={reloadOnboarding}
-          />
+            {step === 'library' && (
+              <LibraryAndQualityStep
+                media={media}
+                folders={summary?.folders ?? []}
+                servers={summary?.servers ?? []}
+                targets={summary?.targets ?? []}
+                presets={presets ?? []}
+                inContainer={Boolean(env?.inContainer)}
+                openInteractiveImport={openInteractiveImport}
+                onToggleInteractiveImport={setOpenInteractiveImport}
+                onChanged={() => { reloadOnboarding(); void reloadLibrary(); }}
+                onBack={() => goStep('server')}
+                onNext={() => goStep('downloads')}
+              />
+            )}
+
+            {step === 'downloads' && (
+              <DownloadsStep
+                media={media}
+                indexers={summary?.indexers ?? []}
+                clients={summary?.clients ?? []}
+                folderCount={counts?.folders ?? 0}
+                detectedIndexers={detectedIndexers}
+                detectedClients={detectedClients}
+                inContainer={Boolean(env?.inContainer)}
+                onChanged={reloadOnboarding}
+                onBack={() => goStep('library')}
+                onNext={() => goStep('ready')}
+              />
+            )}
+
+            {step === 'ready' && (
+              <ReadyStep
+                media={media}
+                onboarding={onboarding}
+                desktopInfo={desktopInfo}
+                desktopRestartNeeded={desktopRestartNeeded}
+                desktopSaving={desktopSaving}
+                onUpdateDesktop={updateDesktopSetting}
+                openInteractiveImport={openInteractiveImport}
+                finishing={finishing}
+                onJumpStep={goStep}
+                onBack={() => goStep('downloads')}
+                onFinish={() => void runTerminalExit('completed')}
+                onChanged={reloadOnboarding}
+              />
+            )}
+          </>
         )}
       </div>
     </div>
@@ -606,85 +792,117 @@ function ImportStep({
   onBack: () => void;
   onNext: () => void;
 }) {
-  const [app, setApp] = useState<(typeof IMPORT_APPS)[number][0]>(() => {
+  const [app, setApp] = useState<ImportAppId>(() => {
     const first = detected[0]?.kind;
-    return IMPORT_APPS.some(([id]) => id === first) ? (first as (typeof IMPORT_APPS)[number][0]) : 'sonarr';
+    return IMPORT_APPS.some(([id]) => id === first) ? (first as ImportAppId) : 'sonarr';
   });
   const [url, setUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [configDir, setConfigDir] = useState('');
+  const [databaseUrl, setDatabaseUrl] = useState('');
   const [dbPath, setDbPath] = useState('');
+  const [serverId, setServerId] = useState('');
+  const [userMap, setUserMap] = useState<Record<string, string>>({});
   const [keepSyncing, setKeepSyncing] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [previewState, setPreviewState] = useState<{ sourceApp: ImportAppId; data: ImportPreview } | null>(null);
   const [queued, setQueued] = useState<{ app: string; summary: string }[]>([]);
-
-  const detectedForApp = detected.find((d) => d.kind === app);
-  useEffect(() => {
-    setError(undefined);
-    setPreview(null);
-    if (detectedForApp?.url) setUrl(detectedForApp.url);
-    else setUrl('');
-    setApiKey('');
-  }, [app, detectedForApp?.url]);
+  const previewReqRef = useRef(0);
+  const urlTouchedRef = useRef(false);
 
   const plexServers = servers.filter((s) => s.kind === 'plex');
+  const { data: users } = useApi<{ id: string; username: string }[]>(app === 'tautulli' ? '/users' : null);
+
+  const detectedForApp = detected.find((d) => d.kind === app);
+
+  const selectApp = (next: ImportAppId) => {
+    previewReqRef.current += 1;
+    urlTouchedRef.current = false;
+    setApp(next);
+    setError(undefined);
+    setPreviewState(null);
+    setUserMap({});
+    setBusy(false);
+    setApiKey('');
+    setDatabaseUrl('');
+    const hit = detected.find((d) => d.kind === next);
+    setUrl(hit?.url ?? '');
+  };
+
+  // Prefill untouched URL if loopback detection finishes after mount.
+  useEffect(() => {
+    if (!urlTouchedRef.current && !url && detectedForApp?.url) {
+      setUrl(detectedForApp.url);
+    }
+  }, [detectedForApp?.url, url]);
 
   const runPreview = async (e: FormEvent) => {
     e.preventDefault();
+    const reqId = ++previewReqRef.current;
+    const sourceApp = app;
     setBusy(true);
     setError(undefined);
     try {
-      const body = app === 'seerr'
-        ? { app, configDir: configDir.trim() }
-        : app === 'tautulli'
-          ? { app, dbPath: dbPath.trim() }
-          : { app, url: url.trim(), apiKey: apiKey.trim() };
+      const body = sourceApp === 'seerr'
+        ? { app: sourceApp, configDir: configDir.trim(), ...(databaseUrl.trim() ? { databaseUrl: databaseUrl.trim() } : {}) }
+        : sourceApp === 'tautulli'
+          ? { app: sourceApp, dbPath: dbPath.trim(), ...(serverId ? { serverId } : {}) }
+          : { app: sourceApp, url: url.trim(), apiKey: apiKey.trim() };
       const res = await api<ImportPreview>('/import/preview', { json: body });
-      setPreview(res);
+      if (previewReqRef.current !== reqId) return;
+      setUserMap({});
+      setPreviewState({ sourceApp, data: res });
     } catch (err) {
+      if (previewReqRef.current !== reqId) return;
       setError((err as Error).message);
     } finally {
-      setBusy(false);
+      if (previewReqRef.current === reqId) setBusy(false);
     }
   };
 
   const uploadTautulli = async (file: File) => {
+    const reqId = ++previewReqRef.current;
     setBusy(true);
     setError(undefined);
     try {
-      const res = await fetch('api/import/tautulli/upload', {
+      const qs = serverId ? `?serverId=${encodeURIComponent(serverId)}` : '';
+      const res = await fetch(`api/import/tautulli/upload${qs}`, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
         body: file,
       });
       const data = await res.json();
+      if (previewReqRef.current !== reqId) return;
       if (!res.ok) throw new Error(data.error || 'Upload failed');
-      setPreview(data as ImportPreview);
+      setUserMap({});
+      setPreviewState({ sourceApp: 'tautulli', data: data as ImportPreview });
     } catch (err) {
+      if (previewReqRef.current !== reqId) return;
       setError((err as Error).message);
     } finally {
-      setBusy(false);
+      if (previewReqRef.current === reqId) setBusy(false);
     }
   };
 
   const applyImport = async () => {
-    if (!preview) return;
+    if (!previewState) return;
+    const { sourceApp, data: preview } = previewState;
     setBusy(true);
     setError(undefined);
     try {
       await api(`/import/${preview.id}/apply`, {
-        json: preview.app === 'tautulli' ? { userMap: {} } : { keepSyncing },
+        json: preview.app === 'tautulli' || sourceApp === 'tautulli' ? { userMap } : { keepSyncing },
       });
-      const label = IMPORT_APPS.find(([id]) => id === app)?.[1] ?? app;
+      const label = IMPORT_APPS.find(([id]) => id === sourceApp)?.[1] ?? sourceApp;
       const topCounts = Object.entries(preview.counts)
         .filter(([, n]) => n > 0)
         .slice(0, 3)
         .map(([k, n]) => `${n.toLocaleString()} ${COUNT_LABEL[k] ?? k}`)
         .join(', ');
       setQueued((q) => [...q, { app: label, summary: topCounts || 'Queued in background' }]);
-      setPreview(null);
+      setPreviewState(null);
+      setUserMap({});
       setApiKey('');
       toast(`Started importing from ${label}.`);
       onChanged();
@@ -694,6 +912,9 @@ function ImportStep({
       setBusy(false);
     }
   };
+
+  const preview = previewState?.data ?? null;
+  const previewLabel = previewState ? (IMPORT_APPS.find(([id]) => id === previewState.sourceApp)?.[1] ?? previewState.sourceApp) : '';
 
   return (
     <section className="wizard-card" aria-labelledby="wiz-import-title">
@@ -721,7 +942,7 @@ function ImportStep({
         {IMPORT_APPS.map(([id, label]) => {
           const hit = detected.find((d) => d.kind === id);
           return (
-            <button key={id} type="button" aria-pressed={app === id} onClick={() => setApp(id)}>
+            <button key={id} type="button" aria-pressed={app === id} onClick={() => selectApp(id)}>
               {label}{hit ? ' ●' : ''}
             </button>
           );
@@ -737,6 +958,15 @@ function ImportStep({
             </div>
           ) : app === 'tautulli' ? (
             <div className="settings-stack">
+              {plexServers.length > 1 && (
+                <label className="field">
+                  <span className="field-label">Plex server for imported plays</span>
+                  <select value={serverId} onChange={(e) => setServerId(e.target.value)}>
+                    <option value="">Default ({plexServers[0]!.name})</option>
+                    {plexServers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
+                </label>
+              )}
               <form className="form" onSubmit={runPreview}>
                 <label className="field">
                   <span className="field-label">Path to tautulli.db</span>
@@ -759,6 +989,11 @@ function ImportStep({
                 <input className="input-mono" value={configDir} onChange={(e) => setConfigDir(e.target.value)} placeholder="/config/seerr" required />
                 <small className="muted">The folder containing <code>settings.json</code> and <code>db/db.sqlite3</code>.</small>
               </label>
+              <label className="field">
+                <span className="field-label">Postgres URL (only if Seerr uses Postgres)</span>
+                <input type="password" value={databaseUrl} onChange={(e) => setDatabaseUrl(e.target.value)} placeholder="postgres://user:pass@host:5432/seerr" />
+                <small className="muted">Leave empty for standard SQLite Seerr / Overseerr installs.</small>
+              </label>
               {error && <p className="form-error" role="alert">{error}</p>}
               <div className="form-actions">
                 <button className="pill pill-white" disabled={busy}>{busy ? 'Reading…' : 'Preview import'}</button>
@@ -775,7 +1010,13 @@ function ImportStep({
               <div className="field-grid">
                 <label className="field">
                   <span className="field-label">{IMPORT_APPS.find(([id]) => id === app)![1]} address</span>
-                  <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={IMPORT_APPS.find(([id]) => id === app)![2]} required />
+                  <input
+                    type="url"
+                    value={url}
+                    onChange={(e) => { urlTouchedRef.current = true; setUrl(e.target.value); }}
+                    placeholder={IMPORT_APPS.find(([id]) => id === app)![2]}
+                    required
+                  />
                 </label>
                 <label className="field">
                   <span className="field-label">API key</span>
@@ -792,7 +1033,7 @@ function ImportStep({
       ) : (
         <div className="wizard-subpanel">
           <div className="subcard-head">
-            <strong>Ready to bring over from {IMPORT_APPS.find(([id]) => id === app)?.[1]}</strong>
+            <strong>Ready to bring over from {previewLabel}</strong>
             <StatusPill tone="info">Dry run</StatusPill>
           </div>
           <ul className="counts">
@@ -802,12 +1043,31 @@ function ImportStep({
                 <li key={k}><strong>{n.toLocaleString()}</strong> {COUNT_LABEL[k] ?? k}</li>
               ))}
           </ul>
+          {preview.unmatchedUsers && preview.unmatchedUsers.length > 0 && (
+            <div className="panel-sub">
+              <p className="muted">Unmatched Tautulli accounts (optional — leave blank to keep as their own Plex account):</p>
+              <div className="field-grid">
+                {preview.unmatchedUsers.map((u) => (
+                  <label key={u.userId} className="stacked-field">
+                    {u.friendlyName || u.username} ({u.plays.toLocaleString()} plays)
+                    <input
+                      placeholder="Muse username or Plex ID (optional)"
+                      value={userMap[u.userId] ?? ''}
+                      onChange={(e) => setUserMap({ ...userMap, [u.userId]: e.target.value })}
+                      list="wiz-muse-users-list"
+                    />
+                  </label>
+                ))}
+              </div>
+              {users && <datalist id="wiz-muse-users-list">{users.map((u) => <option key={u.id} value={u.username} />)}</datalist>}
+            </div>
+          )}
           {preview.maskedSecrets > 0 && (
             <div className="callout callout-warn">
               {preview.maskedSecrets} indexer{preview.maskedSecrets === 1 ? '' : 's'} or download client{preview.maskedSecrets === 1 ? '' : 's'} have masked passwords that the old app won’t export. They’ll be added paused so you can re-enter passwords in Settings or the Downloads step.
             </div>
           )}
-          {preview.app !== 'tautulli' && (
+          {preview.app !== 'tautulli' && previewState?.sourceApp !== 'tautulli' && (
             <label className="setting-row is-switch switch">
               <span className="setting-row-main">
                 <span className="setting-row-title">Keep syncing every 30 minutes</span>
@@ -821,7 +1081,7 @@ function ImportStep({
             <button type="button" className="pill pill-brand" disabled={busy} onClick={() => void applyImport()}>
               {busy ? 'Starting import…' : 'Start import'}
             </button>
-            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => setPreview(null)}>Back</button>
+            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => { previewReqRef.current += 1; setPreviewState(null); setUserMap({}); }}>Back</button>
           </div>
         </div>
       )}
@@ -851,7 +1111,7 @@ function MediaServerStep({
 }: {
   media: WizardMedia[];
   hasPlexToken: boolean;
-  servers: { id: string; kind: string; name: string }[];
+  servers: { id: string; kind: string; name: string; machineId?: string | null }[];
   detected: DetectedLocalService[];
   onChanged: () => void;
   onBack: () => void;
@@ -885,12 +1145,32 @@ function MediaServerStep({
   const [navUser, setNavUser] = useState('');
   const [navPass, setNavPass] = useState('');
 
+  // Track untouched fields so late localhost discovery prefills defaults without overwriting user input.
+  const touchedRef = useRef({ jfKind: false, jfName: false, jfUrl: false, navUrl: false, plexUrl: false });
+
+  useEffect(() => {
+    if (detectedJf) {
+      if (!touchedRef.current.jfKind) setJfKind(detectedJf.kind === 'emby' ? 'emby' : 'jellyfin');
+      if (!touchedRef.current.jfName) setJfName(detectedJf.name || (detectedJf.kind === 'emby' ? 'Emby' : 'Jellyfin'));
+      if (!touchedRef.current.jfUrl) setJfUrl(detectedJf.url);
+    }
+  }, [detectedJf]);
+
+  useEffect(() => {
+    if (detectedNav && !touchedRef.current.navUrl) setNavUrl(detectedNav.url);
+  }, [detectedNav]);
+
+  useEffect(() => {
+    const detPlex = detected.find((d) => d.kind === 'plex');
+    if (detPlex && !touchedRef.current.plexUrl) setPlexManualUrl(detPlex.url);
+  }, [detected]);
+
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string>();
   const [peopleDone, setPeopleDone] = useState<string>();
   const [historyDone, setHistoryDone] = useState<string>();
 
-  // If the owner already signed in with Plex on Step 0, fetch their Plex servers immediately with zero second OAuth!
+  // If the owner already signed in with Plex on Step 0, fetch their Plex servers immediately with zero second OAuth.
   useEffect(() => {
     if (!hasPlexToken) return;
     setLoadingPlex(true);
@@ -932,7 +1212,7 @@ function MediaServerStep({
   };
 
   const connectPlexServer = async (name: string, settings: { machineId: string } | { url: string }) => {
-    setBusy(`connect:${name}`);
+    setBusy(`connect:${'machineId' in settings ? settings.machineId : name}`);
     setError(undefined);
     try {
       await api('/media-servers', { json: { kind: 'plex', name, settings } });
@@ -1089,7 +1369,16 @@ function MediaServerStep({
       <div className="wizard-subpanel">
         {tab === 'plex' && (
           <div className="settings-stack">
-            {loadingPlex ? (
+            {plexAuthUrl ? (
+              <div className="callout">
+                <strong>Waiting for Plex approval…</strong>
+                <small className="muted">Approve Muse 360 in the Plex window that opened, then return here to pick your server.</small>
+                <div className="toolbar">
+                  <a className="pill pill-glass pill-sm" href={plexAuthUrl} target="_blank" rel="noreferrer">Open Plex again</a>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={cancelPlex}>Cancel</button>
+                </div>
+              </div>
+            ) : loadingPlex ? (
               <p className="muted">Checking your Plex account for servers…</p>
             ) : plexData?.connected ? (
               <>
@@ -1100,7 +1389,7 @@ function MediaServerStep({
                 {plexData.servers.length > 0 ? (
                   <div className="wizard-server-list">
                     {plexData.servers.map((s) => {
-                      const already = servers.some((x) => x.kind === 'plex' && x.name === s.name);
+                      const already = servers.some((x) => x.kind === 'plex' && (x.machineId ? x.machineId === s.machineId : x.name === s.name));
                       return (
                         <button
                           key={s.machineId}
@@ -1114,7 +1403,7 @@ function MediaServerStep({
                             <small className="muted">{s.owned ? 'Owned by you' : 'Shared with you'} · {s.connections.length} address{s.connections.length === 1 ? '' : 'es'}</small>
                           </span>
                           <StatusPill tone={already ? 'ok' : 'info'}>
-                            {already ? 'Connected' : busy === `connect:${s.name}` ? 'Connecting…' : 'Connect'}
+                            {already ? 'Connected' : busy === `connect:${s.machineId}` ? 'Connecting…' : 'Connect'}
                           </StatusPill>
                         </button>
                       );
@@ -1127,15 +1416,6 @@ function MediaServerStep({
                   {manualPlex ? 'Hide manual address' : 'Enter a Plex address manually instead'}
                 </button>
               </>
-            ) : plexAuthUrl ? (
-              <div className="callout">
-                <strong>Waiting for Plex approval…</strong>
-                <small className="muted">Approve Muse 360 in the Plex window that opened, then return here to pick your server.</small>
-                <div className="toolbar">
-                  <a className="pill pill-glass pill-sm" href={plexAuthUrl} target="_blank" rel="noreferrer">Open Plex again</a>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={cancelPlex}>Cancel</button>
-                </div>
-              </div>
             ) : (
               <>
                 <p className="muted">Sign in with Plex once and Muse 360 automatically discovers your local &amp; remote server addresses.</p>
@@ -1150,7 +1430,7 @@ function MediaServerStep({
               </>
             )}
 
-            {manualPlex && (
+            {manualPlex && !plexAuthUrl && (
               <form
                 className="form"
                 onSubmit={(e) => {
@@ -1165,7 +1445,13 @@ function MediaServerStep({
                   </label>
                   <label className="field">
                     <span className="field-label">Plex address</span>
-                    <input type="url" value={plexManualUrl} onChange={(e) => setPlexManualUrl(e.target.value)} placeholder="http://192.168.1.10:32400" required />
+                    <input
+                      type="url"
+                      value={plexManualUrl}
+                      onChange={(e) => { touchedRef.current.plexUrl = true; setPlexManualUrl(e.target.value); }}
+                      placeholder="http://192.168.1.10:32400"
+                      required
+                    />
                   </label>
                 </div>
                 <div className="form-actions">
@@ -1187,18 +1473,35 @@ function MediaServerStep({
             <div className="field-grid">
               <label className="field">
                 <span className="field-label">Server</span>
-                <select value={jfKind} onChange={(e) => setJfKind(e.target.value as 'jellyfin' | 'emby')}>
+                <select
+                  value={jfKind}
+                  onChange={(e) => {
+                    touchedRef.current.jfKind = true;
+                    setJfKind(e.target.value as 'jellyfin' | 'emby');
+                  }}
+                >
                   <option value="jellyfin">Jellyfin</option>
                   <option value="emby">Emby</option>
                 </select>
               </label>
               <label className="field">
                 <span className="field-label">Name</span>
-                <input value={jfName} onChange={(e) => setJfName(e.target.value)} placeholder="Living room" required />
+                <input
+                  value={jfName}
+                  onChange={(e) => { touchedRef.current.jfName = true; setJfName(e.target.value); }}
+                  placeholder="Living room"
+                  required
+                />
               </label>
               <label className="field">
                 <span className="field-label">Address</span>
-                <input type="url" value={jfUrl} onChange={(e) => setJfUrl(e.target.value)} placeholder="http://192.168.1.10:8096" required />
+                <input
+                  type="url"
+                  value={jfUrl}
+                  onChange={(e) => { touchedRef.current.jfUrl = true; setJfUrl(e.target.value); }}
+                  placeholder="http://192.168.1.10:8096"
+                  required
+                />
               </label>
               <label className="field">
                 <span className="field-label">API key</span>
@@ -1226,7 +1529,13 @@ function MediaServerStep({
               </label>
               <label className="field">
                 <span className="field-label">Address</span>
-                <input type="url" value={navUrl} onChange={(e) => setNavUrl(e.target.value)} placeholder="http://192.168.1.10:4533" required />
+                <input
+                  type="url"
+                  value={navUrl}
+                  onChange={(e) => { touchedRef.current.navUrl = true; setNavUrl(e.target.value); }}
+                  placeholder="http://192.168.1.10:4533"
+                  required
+                />
               </label>
               <label className="field">
                 <span className="field-label">Username</span>
@@ -1276,7 +1585,7 @@ function LibraryAndQualityStep({
   media: WizardMedia[];
   folders: { id: string; path: string; kind: string; works: number }[];
   servers: { id: string; kind: string; name: string }[];
-  targets: { id: string; name: string; isDefault: boolean; kind: string | null }[];
+  targets: { id: string; name: string; isDefault: boolean; isMusicDefault?: boolean; kind: string | null }[];
   presets: Preset[];
   inContainer: boolean;
   openInteractiveImport: boolean;
@@ -1288,17 +1597,21 @@ function LibraryAndQualityStep({
   const desktop = desktopBridge();
   const [folderPath, setFolderPath] = useState('');
   const [folderKind, setFolderKind] = useState<'movie' | 'series' | 'music'>(() => (media.includes('movie') ? 'movie' : media.includes('tv') ? 'series' : 'music'));
+  const [folderHint, setFolderHint] = useState<string>();
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browseData, setBrowseData] = useState<BrowseResult | null>(null);
+  const [showAllDirs, setShowAllDirs] = useState(false);
   const [detectedSubs, setDetectedSubs] = useState<DetectedSubfolder[] | null>(null);
   const [selectedSubs, setSelectedSubs] = useState<Record<string, boolean>>({});
   const [serverFolders, setServerFolders] = useState<{ serverId: string; serverName: string; data: ServerFoldersRes } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string>();
+  const browseReqRef = useRef(0);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const primaryServer = servers.find((s) => s.kind !== 'subsonic');
 
-  // Inspect connected media server's library locations to offer 1-click folder adds or Docker path mappings.
+  // Inspect connected media server's library locations to offer folder prefill or Docker path mappings.
   useEffect(() => {
     if (!primaryServer) { setServerFolders(null); return; }
     let live = true;
@@ -1309,18 +1622,28 @@ function LibraryAndQualityStep({
   }, [primaryServer?.id, primaryServer?.name, folders.length]);
 
   const loadBrowse = async (target?: string) => {
+    const reqId = ++browseReqRef.current;
     setBusy('browse');
     setError(undefined);
     try {
       const qs = target ? `?path=${encodeURIComponent(target)}` : '';
       const res = await api<BrowseResult>(`/library-import/browse${qs}`);
+      if (browseReqRef.current !== reqId) return;
       setBrowseData(res);
+      setShowAllDirs(false);
       setBrowserOpen(true);
     } catch (err) {
+      if (browseReqRef.current !== reqId) return;
       setError((err as Error).message);
     } finally {
-      setBusy(null);
+      if (browseReqRef.current === reqId) setBusy(null);
     }
+  };
+
+  const closeBrowser = () => {
+    browseReqRef.current += 1;
+    setBrowserOpen(false);
+    setBusy((b) => (b === 'browse' ? null : b));
   };
 
   const detectUnder = async (parentPath: string) => {
@@ -1346,6 +1669,7 @@ function LibraryAndQualityStep({
       await api('/root-folders', { json: { path: p.trim(), kind: k } });
       toast(`Added ${p}. Scanning in the background.`);
       setFolderPath('');
+      setFolderHint(undefined);
       onChanged();
     } catch (err) {
       setError((err as Error).message);
@@ -1360,19 +1684,33 @@ function LibraryAndQualityStep({
     if (!picks.length) return;
     setBusy('add-batch');
     setError(undefined);
-    let added = 0;
+    const succeeded = new Set<string>();
+    const errors: string[] = [];
     for (const f of picks) {
       try {
         await api('/root-folders', { json: { path: f.path, kind: f.kind } });
-        added++;
+        succeeded.add(f.path);
       } catch (err) {
-        setError((err as Error).message);
+        errors.push(`${f.path}: ${(err as Error).message}`);
       }
     }
-    if (added) {
-      toast(`Added ${added} library folder${added === 1 ? '' : 's'}.`);
-      setDetectedSubs(null);
+    if (succeeded.size > 0) {
+      toast(`Added ${succeeded.size} library folder${succeeded.size === 1 ? '' : 's'}.`);
       onChanged();
+    }
+    if (errors.length > 0) {
+      // Retain only the failed/unadded rows so the user can fix or retry them without re-detecting.
+      const remaining = detectedSubs.filter((f) => !succeeded.has(f.path));
+      setDetectedSubs(remaining.length ? remaining : null);
+      setSelectedSubs((cur) => {
+        const next: Record<string, boolean> = {};
+        for (const f of remaining) next[f.path] = Boolean(cur[f.path]);
+        return next;
+      });
+      setError(errors[0]);
+    } else if (succeeded.size > 0) {
+      const remaining = detectedSubs.filter((f) => !succeeded.has(f.path));
+      setDetectedSubs(remaining.length ? remaining : null);
     }
     setBusy(null);
   };
@@ -1393,17 +1731,25 @@ function LibraryAndQualityStep({
     }
   };
 
-  const pickPreset = async (p: Preset, makeDefault: boolean) => {
+  const pickPreset = async (p: Preset) => {
     setBusy(`preset:${p.id}`);
+    const isMusic = p.kind === 'music';
     try {
-      const existing = targets.find((t) => t.name === p.name);
-      const { id: _pid, ...config } = p;
+      const existing = targets.find((t) => t.name === p.name && (isMusic ? t.kind === 'music' : t.kind !== 'music'));
       if (existing) {
-        await api(`/quality/targets/${existing.id}`, { method: 'PUT', json: { name: p.name, config, isDefault: makeDefault || existing.isDefault } });
+        // Preserve any custom edits the owner already made to this target; only update the default pointer.
+        await api(`/quality/targets/${existing.id}/make-default`, { method: 'POST' });
       } else {
-        await api('/quality/targets', { method: 'POST', json: { name: p.name, config, isDefault: makeDefault } });
+        const { id: _pid, ...config } = p;
+        const created = await api<{ id: string }>('/quality/targets', {
+          method: 'POST',
+          json: { name: p.name, config, isDefault: !isMusic },
+        });
+        if (isMusic && created?.id) {
+          await api(`/quality/targets/${created.id}/make-default`, { method: 'POST' });
+        }
       }
-      toast(`Saved “${p.name}”${makeDefault ? ' as your default Quality Target' : ''}.`);
+      toast(`Set “${p.name}” as your ${isMusic ? 'music' : 'video'} default.`);
       onChanged();
     } catch (err) {
       toast((err as Error).message);
@@ -1416,13 +1762,20 @@ function LibraryAndQualityStep({
   const showMusic = media.includes('music');
   const videoPresets = presets.filter((p) => p.kind !== 'music');
   const musicPresets = presets.filter((p) => p.kind === 'music');
-  const defaultTargetName = targets.find((t) => t.isDefault)?.name;
+  const defaultVideoTarget = targets.find((t) => t.isDefault && t.kind !== 'music');
+  const defaultMusicTarget = targets.find((t) => t.isMusicDefault);
 
-  // Candidate paths reported by Plex/Jellyfin that aren't already configured as Muse root folders.
   const existingPaths = new Set(folders.map((f) => f.path.toLowerCase()));
   const serverPathSuggestions = (serverFolders?.data.libraries ?? [])
-    .flatMap((lib) => lib.locations.map((loc) => ({ libName: lib.name, path: loc, kind: guessKindFromName(lib.name) })))
+    .flatMap((lib) => lib.locations.map((loc) => ({
+      libName: lib.name,
+      path: loc,
+      kind: lib.kind ?? null,
+    })))
     .filter((x) => x.path && !existingPaths.has(x.path.toLowerCase()));
+
+  const visibleDirEntries = browseData ? (showAllDirs ? browseData.entries : browseData.entries.slice(0, 48)) : [];
+  const hiddenDirCount = browseData ? Math.max(0, browseData.entries.length - visibleDirEntries.length) : 0;
 
   return (
     <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-lib-title">
@@ -1447,6 +1800,7 @@ function LibraryAndQualityStep({
                   const chosen = await desktop.pickFolder(folderPath || undefined);
                   if (chosen) {
                     setFolderPath(chosen);
+                    setFolderHint(undefined);
                     void detectUnder(chosen);
                   }
                 }}
@@ -1490,18 +1844,29 @@ function LibraryAndQualityStep({
           <div className="wizard-subpanel">
             <div className="subcard-head">
               <strong>Folders found on {serverFolders?.serverName}</strong>
-              <small className="muted">Click any to add to Muse 360</small>
+              <small className="muted">Click one to prefill below, confirm its media type, and add</small>
             </div>
             <div className="wizard-suggest-chips">
-              {serverPathSuggestions.slice(0, 6).map((s) => (
+              {serverPathSuggestions.slice(0, 8).map((s) => (
                 <button
                   key={s.path}
                   type="button"
                   className="pill pill-glass pill-sm"
                   disabled={busy !== null}
-                  onClick={() => void addRootFolder(s.path, s.kind)}
+                  onClick={() => {
+                    const pickedKind = s.kind ?? guessKindFromName(s.libName);
+                    setFolderPath(s.path);
+                    setFolderKind(pickedKind);
+                    setFolderHint(
+                      s.kind
+                        ? `Prefilled from ${serverFolders?.serverName} (${s.libName}). Click Add folder to scan.`
+                        : `Prefilled from ${serverFolders?.serverName} (${s.libName}) — please confirm whether it holds Movies, TV, or Music before adding.`,
+                    );
+                    folderInputRef.current?.focus();
+                  }}
                 >
-                  + {s.libName} (<code>{s.path}</code>)
+                  {s.kind && <KindTag kind={s.kind} />}
+                  <span>{s.libName} (<code>{s.path}</code>)</span>
                 </button>
               ))}
             </div>
@@ -1513,42 +1878,60 @@ function LibraryAndQualityStep({
             <div className="subcard-head">
               <div className="toolbar">
                 {browseData.parent && (
-                  <button type="button" className="pill pill-glass pill-sm" onClick={() => void loadBrowse(browseData.parent!)}>↑ Up</button>
+                  <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'browse'} onClick={() => void loadBrowse(browseData.parent!)}>↑ Up</button>
                 )}
                 <code>{browseData.path || 'Drives'}</code>
               </div>
               <div className="toolbar">
                 {browseData.path && (
                   <>
-                    <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'detect'} onClick={() => { setFolderPath(browseData.path); void detectUnder(browseData.path); setBrowserOpen(false); }}>
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      disabled={busy === 'detect'}
+                      onClick={() => { setFolderPath(browseData.path); void detectUnder(browseData.path); closeBrowser(); }}
+                    >
                       Auto-detect subfolders
                     </button>
-                    <button type="button" className="pill pill-brand pill-sm" onClick={() => { setFolderPath(browseData.path); setBrowserOpen(false); }}>
+                    <button
+                      type="button"
+                      className="pill pill-brand pill-sm"
+                      onClick={() => { setFolderPath(browseData.path); setFolderHint(undefined); closeBrowser(); }}
+                    >
                       Use this folder
                     </button>
                   </>
                 )}
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => setBrowserOpen(false)}>Close</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={closeBrowser}>Close</button>
               </div>
             </div>
             {browseData.quick.length > 0 && (
               <div className="chips" role="group" aria-label="Quick locations">
                 {browseData.quick.map((q) => (
-                  <button key={q.path} type="button" aria-pressed={q.path === browseData.path} onClick={() => void loadBrowse(q.path)}>{q.label}</button>
+                  <button key={q.path} type="button" disabled={busy === 'browse'} aria-pressed={q.path === browseData.path} onClick={() => void loadBrowse(q.path)}>{q.label}</button>
                 ))}
               </div>
             )}
-            {browseData.entries.length > 0 && (
-              <ul className="libimp-dir-grid">
-                {browseData.entries.slice(0, 48).map((e) => (
-                  <li key={e.path}>
-                    <button type="button" className="libimp-dir-btn" onClick={() => void loadBrowse(e.path)}>
-                      <span className="libimp-dir-icon" aria-hidden="true">▸</span>
-                      <span className="libimp-dir-name">{e.name}</span>
+            {visibleDirEntries.length > 0 && (
+              <>
+                <ul className="libimp-dir-grid">
+                  {visibleDirEntries.map((e) => (
+                    <li key={e.path}>
+                      <button type="button" className="libimp-dir-btn" disabled={busy === 'browse'} onClick={() => void loadBrowse(e.path)}>
+                        <span className="libimp-dir-icon" aria-hidden="true">▸</span>
+                        <span className="libimp-dir-name">{e.name}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {hiddenDirCount > 0 && (
+                  <div className="toolbar">
+                    <button type="button" className="pill pill-glass pill-sm" onClick={() => setShowAllDirs(true)}>
+                      Show {hiddenDirCount} more folder{hiddenDirCount === 1 ? '' : 's'}
                     </button>
-                  </li>
-                ))}
-              </ul>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -1593,9 +1976,10 @@ function LibraryAndQualityStep({
           }}
         >
           <input
+            ref={folderInputRef}
             className="input-mono"
             value={folderPath}
-            onChange={(e) => setFolderPath(e.target.value)}
+            onChange={(e) => { setFolderPath(e.target.value); setFolderHint(undefined); }}
             placeholder={desktop ? 'Pick a folder or enter a full path' : inContainer ? '/media/movies' : '/path/to/movies'}
             aria-label="Library folder path"
           />
@@ -1607,6 +1991,7 @@ function LibraryAndQualityStep({
           <button className="pill pill-white" disabled={!folderPath.trim() || busy !== null}>Add folder</button>
         </form>
 
+        {folderHint && <small className="muted">{folderHint}</small>}
         {error && <p className="form-error" role="alert">{error}</p>}
 
         {folders.length > 0 && (
@@ -1624,29 +2009,29 @@ function LibraryAndQualityStep({
       <div className="wizard-block">
         <h2 className="wizard-subhead">Quality preference</h2>
         <p className="muted wizard-block-note">
-          Pick a starting point — no custom format spreadsheets or regex needed. You can fine-tune or create multi-version targets later in Settings → Quality.
+          Pick a starting point — no custom format spreadsheets or regex needed. Existing customized targets keep their rules when selected as default.
         </p>
 
         {showVideo && videoPresets.length > 0 && (
           <div className="wizard-preset-grid">
             {videoPresets.map((p) => {
-              const isSelected = defaultTargetName === p.name || (!defaultTargetName && p.id === 'balanced1080p');
-              const isSaved = targets.some((t) => t.name === p.name);
+              const isSelected = defaultVideoTarget ? defaultVideoTarget.name === p.name : p.id === 'balanced1080p';
+              const isSaved = targets.some((t) => t.name === p.name && t.kind !== 'music');
               return (
                 <button
                   key={p.id}
                   type="button"
                   className={`wizard-preset-card${isSelected ? ' is-selected' : ''}`}
                   disabled={busy === `preset:${p.id}`}
-                  onClick={() => void pickPreset(p, true)}
+                  onClick={() => void pickPreset(p)}
                 >
                   <div className="wizard-preset-top">
                     <strong>{p.name}</strong>
-                    {defaultTargetName === p.name ? (
+                    {defaultVideoTarget?.name === p.name ? (
                       <StatusPill tone="ok">Default</StatusPill>
                     ) : isSaved ? (
-                      <StatusPill tone="info">Added</StatusPill>
-                    ) : !defaultTargetName && p.id === 'balanced1080p' ? (
+                      <StatusPill tone="info">Saved</StatusPill>
+                    ) : !defaultVideoTarget && p.id === 'balanced1080p' ? (
                       <StatusPill tone="muted">Built-in default</StatusPill>
                     ) : null}
                   </div>
@@ -1662,18 +2047,25 @@ function LibraryAndQualityStep({
             <h3 className="sub-label" style={{ marginTop: '0.85rem' }}>Music quality</h3>
             <div className="wizard-preset-grid">
               {musicPresets.map((p) => {
-                const isSaved = targets.some((t) => t.name === p.name);
+                const isSelected = defaultMusicTarget ? defaultMusicTarget.name === p.name : p.id === 'losslessMusic';
+                const isSaved = targets.some((t) => t.name === p.name && t.kind === 'music');
                 return (
                   <button
                     key={p.id}
                     type="button"
-                    className={`wizard-preset-card${isSaved ? ' is-selected' : ''}`}
+                    className={`wizard-preset-card${isSelected ? ' is-selected' : ''}`}
                     disabled={busy === `preset:${p.id}`}
-                    onClick={() => void pickPreset(p, !showVideo)}
+                    onClick={() => void pickPreset(p)}
                   >
                     <div className="wizard-preset-top">
                       <strong>{p.name}</strong>
-                      {isSaved && <StatusPill tone="ok">Active</StatusPill>}
+                      {defaultMusicTarget?.name === p.name ? (
+                        <StatusPill tone="ok">Default</StatusPill>
+                      ) : isSaved ? (
+                        <StatusPill tone="info">Saved</StatusPill>
+                      ) : !defaultMusicTarget && p.id === 'losslessMusic' ? (
+                        <StatusPill tone="muted">Built-in default</StatusPill>
+                      ) : null}
                     </div>
                     <small className="muted">{PRESET_DESC[p.id] ?? 'Music preset.'}</small>
                   </button>
@@ -1723,6 +2115,7 @@ function DownloadsStep({
   const [idxMode, setIdxMode] = useState<'prowlarr' | 'manual' | null>(() => (detectedIndexers.length > 0 ? 'prowlarr' : null));
   const [prowUrl, setProwUrl] = useState(() => detectedIndexers.find((d) => d.kind === 'prowlarr')?.url ?? '');
   const [prowKey, setProwKey] = useState('');
+  const prowUrlTouchedRef = useRef(false);
 
   const [manImpl, setManImpl] = useState('torznab');
   const [manName, setManName] = useState('');
@@ -1740,15 +2133,29 @@ function DownloadsStep({
   const [cliPass, setCliPass] = useState('');
   const [cliKey, setCliKey] = useState('');
   const [cliCat, setCliCat] = useState('muse');
+  const cliUrlTouchedRef = useRef(false);
 
   const [hardlinks, setHardlinks] = useState<HardlinkReport | null>(null);
+  const [hardlinkError, setHardlinkError] = useState<string>();
+  const [hardlinkLoading, setHardlinkLoading] = useState(false);
+  const hardlinkReqRef = useRef(0);
+
   const [mapRemote, setMapRemote] = useState('');
   const [mapLocal, setMapLocal] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string>();
 
+  // Prefill Prowlarr URL if local detection completes after mount.
+  useEffect(() => {
+    const detProw = detectedIndexers.find((d) => d.kind === 'prowlarr');
+    if (detProw && !prowUrlTouchedRef.current && !prowUrl) {
+      setProwUrl(detProw.url);
+    }
+  }, [detectedIndexers, prowUrl]);
+
   useEffect(() => {
     if (!activeClient) return;
+    cliUrlTouchedRef.current = false;
     setCliName(activeClient.name);
     setCliUrl(detectedClientMatch?.url ?? '');
     setCliUser('');
@@ -1757,15 +2164,34 @@ function DownloadsStep({
     setError(undefined);
   }, [clientImpl, activeClient, detectedClientMatch?.url]);
 
-  // Run automatic hardlink / filesystem check once folders + download clients exist.
-  useEffect(() => {
-    if (!folderCount || !clients.length) { setHardlinks(null); return; }
-    let live = true;
-    void api<HardlinkReport>('/system/hardlinks')
-      .then((r) => { if (live) setHardlinks(r); })
-      .catch(() => undefined);
-    return () => { live = false; };
+  const refreshHardlinks = useCallback(async () => {
+    if (!folderCount || !clients.length) {
+      hardlinkReqRef.current += 1;
+      setHardlinks(null);
+      setHardlinkError(undefined);
+      setHardlinkLoading(false);
+      return;
+    }
+    const reqId = ++hardlinkReqRef.current;
+    // Clear stale report immediately so an outdated green verdict never persists on failure.
+    setHardlinks(null);
+    setHardlinkError(undefined);
+    setHardlinkLoading(true);
+    try {
+      const r = await api<HardlinkReport>('/system/hardlinks');
+      if (hardlinkReqRef.current !== reqId) return;
+      setHardlinks(r);
+    } catch (err) {
+      if (hardlinkReqRef.current !== reqId) return;
+      setHardlinkError((err as Error).message || 'Could not verify hardlinks.');
+    } finally {
+      if (hardlinkReqRef.current === reqId) setHardlinkLoading(false);
+    }
   }, [folderCount, clients.length]);
+
+  useEffect(() => {
+    void refreshHardlinks();
+  }, [refreshHardlinks]);
 
   const importProwlarr = async (e: FormEvent) => {
     e.preventDefault();
@@ -1842,8 +2268,7 @@ function DownloadsStep({
       toast('Saved path mapping.');
       setMapRemote('');
       setMapLocal('');
-      const r = await api<HardlinkReport>('/system/hardlinks').catch(() => null);
-      if (r) setHardlinks(r);
+      void refreshHardlinks();
     } catch (err) {
       toast((err as Error).message);
     } finally {
@@ -1853,6 +2278,11 @@ function DownloadsStep({
 
   const badChecks = (hardlinks?.checks ?? []).filter((c) => c.status !== 'hardlink-ready');
   const goodChecks = (hardlinks?.checks ?? []).filter((c) => c.status === 'hardlink-ready');
+  const showHardlinkBlock = Boolean(
+    hardlinkError
+    || hardlinkLoading
+    || (hardlinks && (goodChecks.length > 0 || badChecks.length > 0 || (inContainer && clients.length > 0 && hardlinks.mappings.length === 0))),
+  );
 
   return (
     <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-dl-title">
@@ -1902,7 +2332,13 @@ function DownloadsStep({
             <div className="field-grid">
               <label className="field">
                 <span className="field-label">Prowlarr address</span>
-                <input type="url" value={prowUrl} onChange={(e) => setProwUrl(e.target.value)} placeholder="http://127.0.0.1:9696" required />
+                <input
+                  type="url"
+                  value={prowUrl}
+                  onChange={(e) => { prowUrlTouchedRef.current = true; setProwUrl(e.target.value); }}
+                  placeholder="http://127.0.0.1:9696"
+                  required
+                />
               </label>
               <label className="field">
                 <span className="field-label">API key</span>
@@ -1990,7 +2426,13 @@ function DownloadsStep({
               </label>
               <label className="field">
                 <span className="field-label">Address</span>
-                <input type="url" value={cliUrl} onChange={(e) => setCliUrl(e.target.value)} placeholder={activeClient.placeholder} required />
+                <input
+                  type="url"
+                  value={cliUrl}
+                  onChange={(e) => { cliUrlTouchedRef.current = true; setCliUrl(e.target.value); }}
+                  placeholder={activeClient.placeholder}
+                  required
+                />
               </label>
               {activeClient.auth === 'user' && (
                 <label className="field">
@@ -2025,10 +2467,20 @@ function DownloadsStep({
       </div>
 
       {/* Automatic Hardlink & Path Sanity Check */}
-      {hardlinks && (goodChecks.length > 0 || badChecks.length > 0 || (inContainer && clients.length > 0 && hardlinks.mappings.length === 0)) && (
+      {showHardlinkBlock && (
         <div className="wizard-block">
           <h2 className="wizard-subhead">Hardlink &amp; path check</h2>
-          {badChecks.length > 0 ? (
+          {hardlinkLoading ? (
+            <p className="muted">Checking filesystems between downloads and library folders…</p>
+          ) : hardlinkError ? (
+            <div className="callout callout-warn">
+              <strong>Couldn’t verify hardlinks</strong>
+              <small>{hardlinkError}</small>
+              <div className="toolbar">
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshHardlinks()}>Retry check</button>
+              </div>
+            </div>
+          ) : badChecks.length > 0 ? (
             <div className="callout callout-warn">
               <strong>{badChecks[0]!.status === 'missing-path' ? 'Path not reachable' : 'Different filesystems detected'}</strong>
               <small>{badChecks[0]!.message}</small>
@@ -2072,7 +2524,8 @@ function ReadyStep({
   onboarding,
   desktopInfo,
   desktopRestartNeeded,
-  onDesktopUpdated,
+  desktopSaving,
+  onUpdateDesktop,
   openInteractiveImport,
   finishing,
   onJumpStep,
@@ -2084,7 +2537,8 @@ function ReadyStep({
   onboarding?: OnboardingState;
   desktopInfo: MuseDesktopInfo | null;
   desktopRestartNeeded: boolean;
-  onDesktopUpdated: (info: MuseDesktopInfo, restartNeeded: boolean) => void;
+  desktopSaving: boolean;
+  onUpdateDesktop: (patch: { lanAccess?: boolean; startAtLogin?: boolean }) => Promise<void>;
   openInteractiveImport: boolean;
   finishing: boolean;
   onJumpStep: (step: StepId) => void;
@@ -2099,17 +2553,31 @@ function ReadyStep({
   const [makingInvite, setMakingInvite] = useState(false);
   const [tmdbKey, setTmdbKey] = useState('');
   const [savingKey, setSavingKey] = useState(false);
-  const [updatingDesktop, setUpdatingDesktop] = useState(false);
+
+  // Determine a reachable share origin for household invite links (never generate a useless 127.0.0.1 link on Desktop).
+  const publicUrl = env?.publicUrl?.replace(/\/+$/, '') || null;
+  const shareableBase = desktop
+    ? (publicUrl ?? (desktopInfo?.lanAccessActive && desktopInfo?.activeLanUrl ? desktopInfo.activeLanUrl.replace(/\/+$/, '') : null))
+    : (publicUrl ?? absolute('/').replace(/\/+$/, ''));
 
   const createQuickInvite = async () => {
+    if (!shareableBase) return;
     setMakingInvite(true);
     try {
       const r = await api<{ token?: string }>('/invites', { json: { days: 7 } });
       if (r.token) {
-        const link = `${absolute('/')}#/invite/${r.token}`;
+        const link = `${shareableBase}/#/invite/${r.token}`;
         setInviteLink(link);
-        void navigator.clipboard?.writeText(link).catch(() => undefined);
-        toast('Invite link created and copied.');
+        let copied = false;
+        if (navigator.clipboard?.writeText) {
+          try {
+            await navigator.clipboard.writeText(link);
+            copied = true;
+          } catch {
+            copied = false;
+          }
+        }
+        toast(copied ? 'Invite link created and copied.' : 'Invite link created — copy it below.');
       }
     } catch (err) {
       toast((err as Error).message);
@@ -2134,25 +2602,19 @@ function ReadyStep({
     }
   };
 
-  const toggleDesktop = async (patch: { lanAccess?: boolean; startAtLogin?: boolean }) => {
-    if (!desktop?.updateSettings) return;
-    setUpdatingDesktop(true);
-    try {
-      const res = await desktop.updateSettings(patch);
-      onDesktopUpdated(res.info, res.restartRequired);
-    } catch (err) {
-      toast((err as Error).message);
-    } finally {
-      setUpdatingDesktop(false);
-    }
-  };
-
   const metadataLive = Boolean(env?.hasTmdb || env?.hasAggregator);
+  const defaultVideo = onboarding?.summary?.targets.find((t) => t.isDefault && t.kind !== 'music')?.name;
+  const defaultMusic = onboarding?.summary?.targets.find((t) => t.isMusicDefault)?.name;
+  const qualitySummary = [
+    (media.includes('movie') || media.includes('tv')) ? (defaultVideo ?? '1080p Balanced') : null,
+    media.includes('music') ? (defaultMusic ?? 'Lossless Music') : null,
+  ].filter(Boolean).join(' · ');
+
   const summaryRows: { label: string; ok: boolean; value: string; jump: StepId }[] = [
     { label: 'Media focus', ok: true, value: media.map((m) => (m === 'movie' ? 'Movies' : m === 'tv' ? 'TV' : 'Music')).join(' · '), jump: 'start' },
     { label: 'Media servers', ok: (counts?.servers ?? 0) > 0, value: counts?.servers ? `${counts.servers} connected` : 'Skipped (connect anytime)', jump: 'server' },
     { label: 'Library folders', ok: (counts?.folders ?? 0) > 0, value: counts?.folders ? `${counts.folders} folder${counts.folders === 1 ? '' : 's'}` : 'Skipped (add anytime)', jump: 'library' },
-    { label: 'Quality target', ok: true, value: onboarding?.summary?.targets.find((t) => t.isDefault)?.name ?? '1080p Balanced (default)', jump: 'library' },
+    { label: 'Quality defaults', ok: true, value: qualitySummary || '1080p Balanced', jump: 'library' },
     {
       label: 'Automation',
       ok: (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0,
@@ -2162,6 +2624,8 @@ function ReadyStep({
       jump: 'downloads',
     },
   ];
+
+  const disableActions = finishing || desktopSaving;
 
   return (
     <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-ready-title">
@@ -2175,7 +2639,7 @@ function ReadyStep({
 
       <div className="wizard-summary-grid">
         {summaryRows.map((r) => (
-          <button key={r.label} type="button" className="wizard-summary-tile" onClick={() => onJumpStep(r.jump)}>
+          <button key={r.label} type="button" className="wizard-summary-tile" disabled={disableActions} onClick={() => onJumpStep(r.jump)}>
             <span className="wizard-summary-head">
               <small className="muted">{r.label}</small>
               <StatusPill tone={r.ok ? 'ok' : 'muted'}>{r.ok ? 'Ready' : 'Later'}</StatusPill>
@@ -2198,8 +2662,8 @@ function ReadyStep({
               <input
                 type="checkbox"
                 checked={desktopInfo.startAtLogin}
-                disabled={updatingDesktop || !desktop.updateSettings}
-                onChange={(e) => void toggleDesktop({ startAtLogin: e.target.checked })}
+                disabled={disableActions || !desktop.updateSettings}
+                onChange={(e) => void onUpdateDesktop({ startAtLogin: e.target.checked })}
               />
             </label>
             <label className="setting-row is-switch switch">
@@ -2210,8 +2674,8 @@ function ReadyStep({
               <input
                 type="checkbox"
                 checked={desktopInfo.lanAccess}
-                disabled={updatingDesktop || !desktop.updateSettings}
-                onChange={(e) => void toggleDesktop({ lanAccess: e.target.checked })}
+                disabled={disableActions || !desktop.updateSettings}
+                onChange={(e) => void onUpdateDesktop({ lanAccess: e.target.checked })}
               />
             </label>
             {desktopInfo.lanAccess && desktopInfo.lanUrl && (
@@ -2221,7 +2685,12 @@ function ReadyStep({
               </div>
             )}
             {desktopRestartNeeded && (
-              <small className="muted">Muse 360 Desktop will restart its local server automatically when you click Finish to apply the network change.</small>
+              <div className="callout callout-warn">
+                <strong>Restart pending</strong>
+                <small>
+                  Muse 360 Desktop will restart its local server when you click Finish so LAN access becomes <strong>{desktopInfo.lanAccess ? 'enabled' : 'disabled'}</strong>.
+                </small>
+              </div>
             )}
           </div>
         </div>
@@ -2258,10 +2727,14 @@ function ReadyStep({
         <div className="wizard-block-head">
           <div>
             <h2 className="wizard-subhead">Invite your household</h2>
-            <small className="muted">Create a 7-day single-use invite link so family or friends can request movies, shows, and music.</small>
+            <small className="muted">
+              {shareableBase
+                ? 'Create a 7-day single-use invite link so family or friends can request movies, shows, and music.'
+                : 'Enable Wi-Fi / LAN access above (and finish setup to restart) or configure a Public URL in Settings → Sign-in before creating shareable invite links.'}
+            </small>
           </div>
-          {!inviteLink && (
-            <button type="button" className="pill pill-glass pill-sm" disabled={makingInvite} onClick={() => void createQuickInvite()}>
+          {!inviteLink && shareableBase && (
+            <button type="button" className="pill pill-glass pill-sm" disabled={makingInvite || disableActions} onClick={() => void createQuickInvite()}>
               {makingInvite ? 'Creating…' : 'Create invite link'}
             </button>
           )}
@@ -2270,16 +2743,20 @@ function ReadyStep({
       </div>
 
       <footer className="wizard-foot">
-        <button type="button" className="pill pill-glass" onClick={onBack}>← Back</button>
+        <button type="button" className="pill pill-glass" disabled={disableActions} onClick={onBack}>← Back</button>
         <div className="wizard-foot-right">
-          <button type="button" className="pill pill-brand pill-lg" disabled={finishing} onClick={onFinish}>
-            {finishing
-              ? 'Finishing…'
-              : openInteractiveImport
-                ? 'Review & match library →'
-                : desktopRestartNeeded
-                  ? 'Apply & open Muse 360 →'
-                  : 'Open Muse 360 →'}
+          <button type="button" className="pill pill-brand pill-lg" disabled={disableActions} onClick={onFinish}>
+            {desktopSaving
+              ? 'Saving Desktop setting…'
+              : finishing
+                ? 'Finishing…'
+                : openInteractiveImport && desktopRestartNeeded
+                  ? 'Apply & review library →'
+                  : openInteractiveImport
+                    ? 'Review & match library →'
+                    : desktopRestartNeeded
+                      ? 'Apply & open Muse 360 →'
+                      : 'Open Muse 360 →'}
           </button>
         </div>
       </footer>

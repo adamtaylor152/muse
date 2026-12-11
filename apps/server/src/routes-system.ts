@@ -21,6 +21,7 @@ export type WizardState = {
   path: WizardPath | null;
   step: string;
   media: WizardMedia[];
+  revision: number;
   updatedAt: string;
 };
 
@@ -208,8 +209,9 @@ function normalizeWizardState(raw: unknown): WizardState | null {
   const step = typeof o.step === 'string' && o.step.trim() ? o.step.trim() : 'start';
   const mediaRaw = Array.isArray(o.media) ? o.media.filter((m): m is WizardMedia => m === 'movie' || m === 'tv' || m === 'music') : [];
   const media: WizardMedia[] = mediaRaw.length ? [...new Set(mediaRaw)] : ['movie', 'tv', 'music'];
+  const revision = typeof o.revision === 'number' && Number.isInteger(o.revision) && o.revision >= 1 ? o.revision : 1;
   const updatedAt = typeof o.updatedAt === 'string' ? o.updatedAt : new Date().toISOString();
-  return { status, path, step, media, updatedAt };
+  return { status, path, step, media, revision, updatedAt };
 }
 
 export const SYSTEM_TASKS = [
@@ -354,7 +356,7 @@ async function listRecycledItems(bins: BinSpec[]): Promise<RecycledItem[]> {
 
 export function systemRoutes(
   app: FastifyInstance,
-  { db, fetch: f, hasTmdb = false, hasAggregator = false }: { db: pg.Pool; fetch?: typeof fetch; hasTmdb?: boolean; hasAggregator?: boolean },
+  { db, fetch: f, probeFetch, hasTmdb = false, hasAggregator = false }: { db: pg.Pool; fetch?: typeof fetch; probeFetch?: typeof fetch; hasTmdb?: boolean; hasAggregator?: boolean },
 ) {
   const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
     if (req.user && !can(req.user, 'admin')) {
@@ -694,10 +696,12 @@ export function systemRoutes(
   /** Admin: live first-run setup checklist + full guided wizard state & environment context. */
   app.get('/api/system/onboarding', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    const [dismissed, rawWizard, plexTok, counts, foldersRes, serversRes, targetsRes, indexersRes, clientsRes] = await Promise.all([
+    const [dismissed, rawWizard, plexTok, publicUrl, defaultMusicTargetId, counts, foldersRes, serversRes, targetsRes, indexersRes, clientsRes] = await Promise.all([
       getSetting<boolean>(db, 'onboarding.dismissed'),
       getSetting<unknown>(db, 'onboarding.wizard'),
       accountToken(db),
+      getSetting<string>(db, 'publicUrl'),
+      getSetting<string>(db, 'quality.defaultMusicTargetId'),
       db.query<{ folders: number; servers: number; indexers: number; clients: number; works: number; targets: number; users: number }>(
         `select
            (select count(*)::int from root_folder) as folders,
@@ -711,9 +715,11 @@ export function systemRoutes(
       db.query<{ id: string; path: string; kind: string; works: number }>(
         `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
       ),
-      db.query<{ id: string; kind: string; name: string }>(`select id, kind, name from media_server order by name`),
-      db.query<{ id: string; name: string; isDefault: boolean; kind: string | null }>(
-        `select id, name, is_default as "isDefault", config->>'kind' as kind from quality_target order by is_default desc, name`,
+      db.query<{ id: string; kind: string; name: string; machineId: string | null }>(
+        `select id, kind, name, settings->>'machineId' as "machineId" from media_server order by name`,
+      ),
+      db.query<{ id: string; name: string; isDefault: boolean; kind: string | null; createdAt: string }>(
+        `select id, name, is_default as "isDefault", config->>'kind' as kind, created_at as "createdAt" from quality_target order by is_default desc, created_at asc, name asc`,
       ),
       db.query<{ id: string; name: string; implementation: string; enabled: boolean }>(
         `select id, name, implementation, enabled from indexer order by priority, name`,
@@ -732,6 +738,14 @@ export function systemRoutes(
     ];
     const required = steps.filter((s) => !s.optional);
     const doneCount = required.filter((s) => s.done).length;
+    const musicTargets = targetsRes.rows.filter((t) => t.kind === 'music');
+    const effectiveMusicId = musicTargets.some((t) => t.id === defaultMusicTargetId)
+      ? defaultMusicTargetId
+      : (musicTargets[0]?.id ?? null);
+    const summaryTargets = targetsRes.rows.map(({ createdAt: _c, ...t }) => ({
+      ...t,
+      isMusicDefault: t.kind === 'music' && t.id === effectiveMusicId,
+    }));
     return {
       dismissed: Boolean(dismissed),
       complete: doneCount === required.length,
@@ -746,12 +760,13 @@ export function systemRoutes(
         hasTmdb: Boolean(hasTmdb),
         hasAggregator: Boolean(hasAggregator),
         hasPlexToken: Boolean(plexTok),
+        publicUrl: publicUrl?.trim() || null,
       },
       counts: c,
       summary: {
         folders: foldersRes.rows,
         servers: serversRes.rows,
-        targets: targetsRes.rows,
+        targets: summaryTargets,
         indexers: indexersRes.rows,
         clients: clientsRes.rows,
       },
@@ -759,7 +774,16 @@ export function systemRoutes(
   });
 
   /** Admin: update persisted first-run setup wizard progress, path, media focus, or completion status. */
-  app.put<{ Body: { status?: WizardStatus; path?: WizardPath | null; step?: string; media?: WizardMedia[] } }>('/api/system/onboarding/wizard', {
+  app.put<{
+    Body: {
+      status?: WizardStatus;
+      path?: WizardPath | null;
+      step?: string;
+      media?: WizardMedia[];
+      expectedRevision?: number;
+      reopen?: boolean;
+    };
+  }>('/api/system/onboarding/wizard', {
     schema: {
       body: {
         type: 'object',
@@ -769,33 +793,66 @@ export function systemRoutes(
           path: { anyOf: [{ enum: ['fresh', 'migrate'] }, { type: 'null' }] },
           step: { type: 'string', minLength: 1, maxLength: 40 },
           media: { type: 'array', minItems: 1, maxItems: 3, items: { enum: ['movie', 'tv', 'music'] } },
+          expectedRevision: { type: 'integer', minimum: 0 },
+          reopen: { type: 'boolean' },
         },
       },
     },
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    const prev = normalizeWizardState(await getSetting<unknown>(db, 'onboarding.wizard')) ?? {
-      status: 'in_progress' as WizardStatus,
-      path: null as WizardPath | null,
-      step: 'start',
-      media: ['movie', 'tv', 'music'] as WizardMedia[],
-      updatedAt: new Date().toISOString(),
-    };
-    const next: WizardState = {
-      status: req.body.status ?? prev.status,
-      path: req.body.path !== undefined ? req.body.path : prev.path,
-      step: req.body.step ?? prev.step,
-      media: req.body.media ? [...new Set(req.body.media)] : prev.media,
-      updatedAt: new Date().toISOString(),
-    };
-    await setSetting(db, 'onboarding.wizard', next);
-    return next;
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      const { rows: [existingRow] } = await client.query<{ value: unknown }>(
+        `select value from setting where key = 'onboarding.wizard' for update`,
+      );
+      const existing = normalizeWizardState(existingRow?.value);
+      if (existing && req.body.expectedRevision !== undefined && existing.revision !== req.body.expectedRevision) {
+        await client.query('rollback');
+        return reply.code(409).send({ error: 'Setup state changed in another tab.', wizard: existing });
+      }
+      const prev: WizardState = existing ?? {
+        status: 'in_progress',
+        path: null,
+        step: 'start',
+        media: ['movie', 'tv', 'music'],
+        revision: 0,
+        updatedAt: new Date().toISOString(),
+      };
+      const prevTerminal = prev.status === 'completed' || prev.status === 'skipped';
+      // Never allow an in-flight progress write to reopen a finished/skipped wizard unless explicitly reopened.
+      if (prevTerminal && req.body.status === 'in_progress' && req.body.reopen !== true) {
+        await client.query('rollback');
+        return prev;
+      }
+      const nextStatus: WizardStatus = req.body.status ?? prev.status;
+      const next: WizardState = {
+        status: nextStatus,
+        path: req.body.path !== undefined ? req.body.path : prev.path,
+        step: req.body.step ?? prev.step,
+        media: req.body.media ? [...new Set(req.body.media)] : prev.media,
+        revision: prev.revision + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      await client.query(
+        `insert into setting (key, value) values ('onboarding.wizard', $1::jsonb)
+         on conflict (key) do update set value = excluded.value`,
+        [JSON.stringify(next)],
+      );
+      await client.query('commit');
+      return next;
+    } catch (err) {
+      await client.query('rollback');
+      throw err;
+    } finally {
+      client.release();
+    }
   });
 
   /** Admin: safely probes common localhost ports (127.0.0.1 only) to auto-detect locally running media & *arr apps. */
   app.get('/api/system/probe-local', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    return { services: await probeLocalServices(f ?? fetch) };
+    return { services: await probeLocalServices(probeFetch ?? fetch) };
   });
 
   app.post<{ Body: { dismissed: boolean } }>('/api/system/onboarding/dismiss', {

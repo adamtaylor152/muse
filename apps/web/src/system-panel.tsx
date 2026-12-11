@@ -1,6 +1,7 @@
 // Unified System Health, Disk Space, Background Task Runner, Hardlink Verifier, and Recycle Bin Browser.
 import { useState, type FormEvent } from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
 import { configureImageCdn } from './data.ts';
 import { toast } from './library.ts';
 import { KindTag, Panel, StatusPill } from './settings.tsx';
@@ -52,6 +53,7 @@ const uptimeLabel = (sec: number) => {
 };
 
 export function SystemHealthPanel() {
+  const admin = canDo(useMe(), 'admin');
   const { data: status, error: statusError, reload: reloadStatus } = useApi<SystemStatus>('/system/status', ['activity', 'queue']);
   const { data: hardlinks, error: hardlinksError, reload: reloadHardlinks } = useApi<HardlinkReport>('/system/hardlinks');
   const { data: bin, error: binError, reload: reloadBin } = useApi<RecycleBinData>('/system/recycle-bin', ['activity']);
@@ -207,7 +209,7 @@ export function SystemHealthPanel() {
             {updateInfo?.updateAvailable && updateInfo.releaseUrl && (
               <a className="pill pill-brand" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">View v{updateInfo.latestVersion}</a>
             )}
-            <a className="pill pill-glass" href="#/setup">Setup wizard</a>
+            {admin && <a className="pill pill-glass" href="#/setup">Setup wizard</a>}
             <button type="button" className="pill pill-glass" disabled={checkingUpdate} onClick={() => void checkUpdatesNow()}>
               {checkingUpdate ? 'Checking…' : 'Check updates'}
             </button>
