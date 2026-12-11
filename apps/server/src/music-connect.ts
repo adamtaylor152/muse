@@ -1,13 +1,14 @@
 // Milestone 4A — Muse Connect (Session Handoff & Remote Control), Multi-Room Hardware Players
 // (Sonos S1/S2 + grouping, Google Cast, DLNA/UPnP, Local Server DAC / Jukebox),
 // Scoped Hardware Audio Stream Pipeline, and Muse Jam Collaborative LAN Queues.
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { extname } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import {
+  assertSafeSpeakerUrl,
   CastPlayerProvider,
   DlnaPlayerProvider,
   JukeboxPlayerProvider,
@@ -24,6 +25,7 @@ import { streamAudioWithProfile, type TranscodeFormat } from './music-audio.ts';
 
 const JAM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const STREAM_TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_JAM_QUEUE = 250;
 const HOST_RE = /^[a-zA-Z0-9._:\-\[\]]{1,253}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -54,6 +56,12 @@ type JamRow = {
   expires_at: string;
 };
 
+type TargetDeliveryStatus = {
+  attempted: boolean;
+  ok: boolean;
+  error?: string;
+};
+
 function generateJamCode(): string {
   const bytes = randomBytes(6);
   let code = '';
@@ -63,15 +71,42 @@ function generateJamCode(): string {
   return code;
 }
 
-/** Resolves a LAN-reachable HTTP base URL for hardware speakers (Sonos/Cast/DLNA) to pull audio from Muse. */
-export function resolveLanBaseUrl(req: FastifyRequest): string {
-  const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() || 'http';
-  const reqHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.headers.host || '';
-  if (reqHost && !/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(reqHost)) {
-    return `${proto}://${reqHost}`;
+function normalizeConfiguredOrigin(raw: string | undefined): string | null {
+  if (!raw?.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    return u.origin;
+  } catch {
+    return null;
   }
-  const portMatch = /:(\d+)$/.exec(reqHost);
-  const port = portMatch?.[1] || process.env.PORT || '4000';
+}
+
+/**
+ * Resolves a trusted, LAN-reachable HTTP(S) base URL for hardware speakers (Sonos/Cast/DLNA)
+ * to pull audio from Muse without trusting arbitrary request Host / X-Forwarded-Host headers.
+ * Priority:
+ *   1. Operator-configured `MUSE_LAN_URL` or `MUSE_PUBLIC_URL`
+ *   2. Reverse-proxy headers ONLY when `MUSE_TRUST_PROXY=1` is explicitly enabled
+ *   3. Server's own non-internal LAN IPv4 address + listening port (or loopback fallback)
+ */
+export function resolveLanBaseUrl(req: FastifyRequest): string {
+  const configured = normalizeConfiguredOrigin(process.env.MUSE_LAN_URL)
+    ?? normalizeConfiguredOrigin(process.env.MUSE_PUBLIC_URL);
+  if (configured) return configured;
+
+  if (process.env.MUSE_TRUST_PROXY === '1') {
+    const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim().toLowerCase();
+    const safeProto = proto === 'https' ? 'https' : 'http';
+    const reqHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.headers.host || '';
+    if (reqHost && HOST_RE.test(reqHost) && !/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(reqHost)) {
+      const origin = normalizeConfiguredOrigin(`${safeProto}://${reqHost}`);
+      if (origin) return origin;
+    }
+  }
+
+  const port = String(req.socket?.localPort || process.env.PORT || '4000');
   const ifaces = networkInterfaces();
   for (const list of Object.values(ifaces)) {
     for (const addr of list ?? []) {
@@ -84,16 +119,21 @@ export function resolveLanBaseUrl(req: FastifyRequest): string {
 }
 
 let cachedFfplayBin: string | null | undefined;
-function detectFfplayBinary(): string | null {
-  if (cachedFfplayBin !== undefined) return cachedFfplayBin;
+let ffplayProbeInFlight: Promise<string | null> | null = null;
+
+/** Asynchronously probes `ffplay -version` with a deadline, sharing one in-flight promise across callers. */
+function detectFfplayBinaryAsync(): Promise<string | null> {
+  if (cachedFfplayBin !== undefined) return Promise.resolve(cachedFfplayBin);
+  if (ffplayProbeInFlight) return ffplayProbeInFlight;
   const candidate = resolveBin('ffplay');
-  try {
-    const check = spawnSync(candidate, ['-version'], { stdio: 'ignore', timeout: 2000 });
-    cachedFfplayBin = check.status === 0 ? candidate : null;
-  } catch {
-    cachedFfplayBin = null;
-  }
-  return cachedFfplayBin;
+  ffplayProbeInFlight = new Promise<string | null>((resolve) => {
+    execFile(candidate, ['-version'], { timeout: 2000 }, (err) => {
+      cachedFfplayBin = err ? null : candidate;
+      ffplayProbeInFlight = null;
+      resolve(cachedFfplayBin);
+    });
+  });
+  return ffplayProbeInFlight;
 }
 
 function serializeJam(row: JamRow) {
@@ -116,10 +156,57 @@ function serializeJam(row: JamRow) {
   };
 }
 
-export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+function validateTrackInput(raw: unknown): { ok: true; track: QueueTrack } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'A valid track object is required' };
+  }
+  const t = raw as Record<string, unknown>;
+  if (typeof t.title !== 'string' || !t.title.trim()) {
+    return { ok: false, error: 'Track title must be a non-empty string' };
+  }
+  if (typeof t.artist !== 'string' || !t.artist.trim()) {
+    return { ok: false, error: 'Track artist must be a non-empty string' };
+  }
+  if (t.key !== undefined && typeof t.key !== 'string') {
+    return { ok: false, error: 'Track key must be a string' };
+  }
+  if (t.fileId !== undefined && t.fileId !== null && (typeof t.fileId !== 'string' || (t.fileId !== '' && !UUID_RE.test(t.fileId)))) {
+    return { ok: false, error: 'Track fileId must be a valid UUID or null' };
+  }
+  if (t.album !== undefined && t.album !== null && typeof t.album !== 'string') {
+    return { ok: false, error: 'Track album must be a string or null' };
+  }
+  if (t.coverUrl !== undefined && t.coverUrl !== null && typeof t.coverUrl !== 'string') {
+    return { ok: false, error: 'Track coverUrl must be a string or null' };
+  }
+  if (t.durationMs !== undefined && t.durationMs !== null && (typeof t.durationMs !== 'number' || !Number.isFinite(t.durationMs) || t.durationMs < 0)) {
+    return { ok: false, error: 'Track durationMs must be a non-negative number or null' };
+  }
+  return {
+    ok: true,
+    track: {
+      key: (typeof t.key === 'string' && t.key.trim() ? t.key.trim().slice(0, 160) : `jam-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
+      fileId: typeof t.fileId === 'string' && t.fileId ? t.fileId : null,
+      title: t.title.trim().slice(0, 240),
+      artist: t.artist.trim().slice(0, 240),
+      album: typeof t.album === 'string' && t.album.trim() ? t.album.trim().slice(0, 240) : null,
+      coverUrl: typeof t.coverUrl === 'string' && t.coverUrl.trim() ? t.coverUrl.trim().slice(0, 1024) : null,
+      durationMs: typeof t.durationMs === 'number' ? t.durationMs : null,
+    },
+  };
+}
+
+export function musicConnectRoutes(
+  app: FastifyInstance,
+  { db, allowLoopbackSpeakers = false }: { db: pg.Pool; allowLoopbackSpeakers?: boolean },
+) {
   const connectOwners = new Map<string, string>(); // clientId -> ownerKey
   const streamTokens = new Map<string, HardwareStreamToken>();
+  const jukeboxSessionSeq = new Map<string, number>();
   let configLoaded = false;
+  let configLoadPromise: Promise<void> | null = null;
+  let jamEventSeq = 0;
+  const nextJamSeq = () => ++jamEventSeq;
 
   const manager = new PlayerManager({
     onChanged: () => {
@@ -127,44 +214,66 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     },
   });
 
-  manager.registerProvider(new SonosPlayerProvider());
+  manager.registerProvider(new SonosPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new CastPlayerProvider());
-  manager.registerProvider(new DlnaPlayerProvider());
+  manager.registerProvider(new DlnaPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new JukeboxPlayerProvider({
-    resolveFfplay: detectFfplayBinary,
+    resolveFfplay: detectFfplayBinaryAsync,
+    onTrackEnded: (endpointId) => {
+      const playerId = `jukebox:${endpointId}`;
+      const expectedSeq = jukeboxSessionSeq.get(playerId);
+      if (expectedSeq !== undefined && manager.getCommandSequence(playerId) !== expectedSeq) {
+        return;
+      }
+      for (const [k, v] of streamTokens.entries()) {
+        if (v.playerId === playerId) streamTokens.delete(k);
+      }
+      manager.markTrackEnded(playerId, expectedSeq);
+    },
   }));
 
-  async function ensureConfigLoaded() {
+  async function ensureConfigLoaded(): Promise<void> {
     if (configLoaded) return;
-    configLoaded = true;
-    try {
-      const { rows } = await db.query<{
-        id: string;
-        kind: string;
-        player_id: string | null;
-        protocol: PlayerProtocol;
-        name: string;
-        host: string | null;
-        port: number | null;
-        preferred_protocol: PlayerProtocol | null;
-        enabled: boolean;
-      }>(`select id, kind, player_id, protocol, name, host, port, preferred_protocol, enabled from music_player_config`);
+    if (!configLoadPromise) {
+      configLoadPromise = (async () => {
+        const { rows } = await db.query<{
+          id: string;
+          kind: string;
+          player_id: string | null;
+          protocol: PlayerProtocol;
+          name: string;
+          host: string | null;
+          port: number | null;
+          preferred_protocol: PlayerProtocol | null;
+          enabled: boolean;
+        }>(`select id, kind, player_id, protocol, name, host, port, preferred_protocol, enabled from music_player_config`);
 
-      const statics = [];
-      for (const r of rows) {
-        if (r.kind === 'override' && r.player_id) {
-          manager.setOverride(r.player_id, {
-            customName: r.name,
-            preferredProtocol: r.preferred_protocol,
-            enabled: r.enabled,
-          });
-        } else if (r.kind === 'static' && r.host) {
-          const ep = await manager.probeStatic(r.protocol, r.host, r.port ?? undefined, r.name, r.id);
-          statics.push(ep);
+        const statics = [];
+        for (const r of rows) {
+          if (r.kind === 'override' && r.player_id) {
+            manager.setOverride(r.player_id, {
+              customName: r.name,
+              preferredProtocol: r.preferred_protocol,
+              enabled: r.enabled,
+            });
+          } else if (r.kind === 'static' && r.host) {
+            const ep = await manager.probeStatic(r.protocol, r.host, r.port ?? undefined, r.name, r.id);
+            statics.push(ep);
+          }
         }
-      }
-      if (statics.length) manager.setStaticEndpoints(statics);
-    } catch { /* table may not exist in minimal tests before migrate */ }
+        if (statics.length) manager.setStaticEndpoints(statics);
+        configLoaded = true;
+      })().catch((err) => {
+        // Clear in-flight promise on failure so subsequent requests retry loading config.
+        configLoadPromise = null;
+        throw err;
+      });
+    }
+    try {
+      await configLoadPromise;
+    } catch {
+      /* table may not exist in minimal tests before migrate; next request will retry */
+    }
   }
 
   function pruneExpiredTokens() {
@@ -174,17 +283,18 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     }
   }
 
-  function mintHardwareStreamToken(opts: {
+  /**
+   * Mints a provisional hardware stream token without revoking the currently playing token yet.
+   * Call `commit()` once the hardware speaker accepts the new stream, or `rollback()` on failure
+   * so an unreachable/rejected replacement never breaks the still-playing track.
+   */
+  function mintProvisionalStreamToken(opts: {
     fileId: string;
     playerId: string;
     filePath: string;
     protocol: PlayerProtocol;
-  }): { token: string; ext: string; contentType: string } {
+  }) {
     pruneExpiredTokens();
-    // Revoke older tokens for this player so only active playback tokens remain valid.
-    for (const [k, v] of streamTokens.entries()) {
-      if (v.playerId === opts.playerId) streamTokens.delete(k);
-    }
     const rawExt = extname(opts.filePath).toLowerCase();
     const rawMime = AUDIO_MIME[rawExt] ?? 'audio/mpeg';
     // Transcode uncommon formats (e.g. opus/ogg) to MP3 for Sonos/DLNA compatibility; pass FLAC/MP3/AAC directly!
@@ -203,6 +313,14 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
       token,
       ext: needsCompatMp3 ? 'mp3' : (rawExt.replace(/^\./, '') || 'mp3'),
       contentType: needsCompatMp3 ? 'audio/mpeg' : rawMime,
+      commit: () => {
+        for (const [k, v] of streamTokens.entries()) {
+          if (v.playerId === opts.playerId && k !== token) streamTokens.delete(k);
+        }
+      },
+      rollback: () => {
+        streamTokens.delete(token);
+      },
     };
   }
 
@@ -222,12 +340,16 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     const isAdmin = !req.user || can(req.user, 'admin');
     const owner = connectOwners.get(clientId);
     if (!owner || owner === 'local' || owner === viewerKey || isAdmin) return true;
-    // Allow Jam participants to control a Connect device if it is the target of an open Jam room with guest control enabled.
+    // Allow ONLY joined participants (or the host) of an active Jam with guest control enabled
+    // that legitimately targets this Connect player.
     const { rows } = await db.query<{ id: string }>(
       `select id from music_jam_session
-        where target_player_id = $1 and allow_guest_control = true and expires_at > now()
+        where target_player_id = $1
+          and allow_guest_control = true
+          and expires_at > now()
+          and (host_user_id = $2 or participants @> jsonb_build_array(jsonb_build_object('id', $2::text)))
         limit 1`,
-      [`connect:${clientId}`],
+      [`connect:${clientId}`, viewerKey],
     );
     return rows.length > 0;
   }
@@ -250,27 +372,36 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     if (!fileRow) throw new Error('Audio file not found in library');
     const player = manager.getPlayer(playerId);
     if (!player) throw new Error('Player not found');
-    const minted = mintHardwareStreamToken({
+    const minted = mintProvisionalStreamToken({
       fileId: fileRow.id,
       playerId,
       filePath: fileRow.path,
       protocol: player.primaryProtocol,
     });
     const baseUrl = player.primaryProtocol === 'jukebox'
-      ? `http://127.0.0.1:${(req.socket.localPort || process.env.PORT || '4000')}`
+      ? `http://127.0.0.1:${(req.socket?.localPort || process.env.PORT || '4000')}`
       : resolveLanBaseUrl(req);
     const streamUrl = `${baseUrl}/api/music/players/stream/${minted.token}.${minted.ext}`;
-    await manager.playStream(
-      playerId,
-      {
-        streamUrl,
-        contentType: minted.contentType,
-        track,
-        startSec,
-        volume: player.volume,
-      },
-      queueState,
-    );
+    try {
+      await manager.playStream(
+        playerId,
+        {
+          streamUrl,
+          contentType: minted.contentType,
+          track,
+          startSec,
+          volume: player.volume,
+        },
+        queueState,
+      );
+      minted.commit();
+      if (player.primaryProtocol === 'jukebox') {
+        jukeboxSessionSeq.set(playerId, manager.getCommandSequence(playerId));
+      }
+    } catch (err) {
+      minted.rollback();
+      throw err;
+    }
   }
 
   // ---------- 1. Muse Connect Client Registration ----------
@@ -400,6 +531,12 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     }
     const defaultPort = req.body.protocol === 'cast' ? 8009 : 1400;
     const port = req.body.port ?? defaultPort;
+    const hostUrl = host.includes(':') && !host.startsWith('[') ? `http://[${host}]:${port}/` : `http://${host}:${port}/`;
+    try {
+      await assertSafeSpeakerUrl(hostUrl, { allowLoopback: allowLoopbackSpeakers });
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
     const { rows: [row] } = await db.query<{ id: string }>(
       `insert into music_player_config (kind, protocol, name, host, port)
        values ('static', $1, $2, $3, $4) returning id`,
@@ -444,11 +581,35 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
       return reply.code(403).send({ error: 'Only admins can configure speakers' });
     }
     await ensureConfigLoaded();
-    const player = manager.getPlayer(req.params.id);
-    if (!player) return reply.code(404).send({ error: 'Player not found' });
-    const name = req.body.customName?.trim() || player.name;
-    const preferred = req.body.preferredProtocol ?? null;
-    const enabled = req.body.enabled ?? true;
+    // Look up including disabled players so an admin can re-enable a previously disabled speaker.
+    const player = manager.getPlayer(req.params.id, { includeDisabled: true });
+    const { rows: [existingRow] } = await db.query<{
+      protocol: PlayerProtocol;
+      name: string;
+      preferred_protocol: PlayerProtocol | null;
+      enabled: boolean;
+    }>(
+      `select protocol, name, preferred_protocol, enabled from music_player_config where kind = 'override' and player_id = $1`,
+      [req.params.id],
+    );
+    if (!player && !existingRow) return reply.code(404).send({ error: 'Player not found' });
+
+    const existingOverride = manager.getOverride(req.params.id);
+    const hasName = Object.prototype.hasOwnProperty.call(req.body, 'customName');
+    const hasPreferred = Object.prototype.hasOwnProperty.call(req.body, 'preferredProtocol');
+    const hasEnabled = Object.prototype.hasOwnProperty.call(req.body, 'enabled');
+
+    const name = hasName
+      ? (req.body.customName?.trim() || existingRow?.name || player?.name || req.params.id)
+      : (existingOverride?.customName ?? existingRow?.name ?? player?.name ?? req.params.id);
+    const preferred: PlayerProtocol | null = hasPreferred
+      ? (req.body.preferredProtocol ?? null)
+      : (existingOverride?.preferredProtocol ?? existingRow?.preferred_protocol ?? null);
+    const enabled = hasEnabled
+      ? Boolean(req.body.enabled)
+      : (existingOverride?.enabled ?? existingRow?.enabled ?? true);
+    const protocol: PlayerProtocol = player?.primaryProtocol ?? existingRow?.protocol ?? 'dlna';
+
     await db.query(
       `insert into music_player_config (kind, player_id, protocol, name, preferred_protocol, enabled, updated_at)
        values ('override', $1, $2, $3, $4, $5, now())
@@ -457,7 +618,7 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
          preferred_protocol = excluded.preferred_protocol,
          enabled = excluded.enabled,
          updated_at = now()`,
-      [req.params.id, player.primaryProtocol, name, preferred, enabled],
+      [req.params.id, protocol, name, preferred, enabled],
     );
     manager.setOverride(req.params.id, { customName: name, preferredProtocol: preferred, enabled });
     return { ok: true, players: visiblePlayersFor(req) };
@@ -567,6 +728,7 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     const raw = req.params.token.split('.')[0] ?? '';
     const entry = streamTokens.get(raw);
     if (!entry || entry.expiresAt <= Date.now()) {
+      reply.header('cache-control', 'no-store');
       return reply.code(404).send({ error: 'Stream token expired or invalid' });
     }
     const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
@@ -574,10 +736,14 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
         where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
       [entry.fileId],
     );
-    if (!fRow) return reply.code(404).send({ error: 'Audio file not found' });
+    if (!fRow) {
+      reply.header('cache-control', 'no-store');
+      return reply.code(404).send({ error: 'Audio file not found' });
+    }
     return streamAudioWithProfile(req, reply, fRow, {
       format: entry.format,
       bitrate: entry.bitrate,
+      cacheControl: 'no-store',
     });
   });
 
@@ -607,7 +773,7 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
         properties: {
           title: { type: 'string', minLength: 1, maxLength: 120 },
           targetPlayerId: { type: ['string', 'null'], maxLength: 120 },
-          queue: { type: 'array', maxItems: 250 },
+          queue: { type: 'array', maxItems: MAX_JAM_QUEUE },
           queueIndex: { type: 'integer', minimum: 0 },
           playing: { type: 'boolean' },
           positionSec: { type: 'number', minimum: 0 },
@@ -616,55 +782,110 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
       },
     },
   }, async (req, reply) => {
+    await ensureConfigLoaded();
     const hostId = req.user?.id ?? 'local';
     const hostName = req.user?.username ?? 'Muse Host';
+    const targetPlayerId = req.body.targetPlayerId ?? null;
+
+    // Validate that targetPlayerId exists and that the creator is authorized to share a private Connect device.
+    if (targetPlayerId) {
+      const target = manager.getPlayer(targetPlayerId);
+      if (!target) {
+        return reply.code(404).send({ error: 'Target player not found' });
+      }
+      if (target.primaryProtocol === 'connect') {
+        const clientId = target.id.replace(/^connect:/, '');
+        const owner = connectOwners.get(clientId);
+        if (owner && owner !== 'local' && owner !== hostId && req.user && !can(req.user, 'admin')) {
+          return reply.code(403).send({ error: 'You cannot share another user’s private device in a Jam' });
+        }
+      }
+    }
+
     const title = req.body.title?.trim() || `${hostName}’s Jam`;
-    const code = generateJamCode();
     const participants = [{ id: hostId, name: hostName, joinedAt: new Date().toISOString() }];
     const queue = Array.isArray(req.body.queue) ? req.body.queue : [];
     const queueIndex = Math.max(0, Math.min(Math.max(0, queue.length - 1), req.body.queueIndex ?? 0));
 
-    const { rows: [row] } = await db.query<JamRow>(
-      `insert into music_jam_session (
-         code, host_user_id, host_name, target_player_id, title,
-         queue, queue_index, playing, position_sec, allow_guest_control, participants
-       ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11::jsonb)
-       returning *`,
-      [
-        code, hostId, hostName, req.body.targetPlayerId ?? null, title,
-        JSON.stringify(queue), queueIndex, Boolean(req.body.playing), req.body.positionSec ?? 0,
-        req.body.allowGuestControl ?? true, JSON.stringify(participants),
-      ],
-    );
-    const jam = serializeJam(row!);
-    publish('music-jam', { kind: 'created', code: jam.code, jam });
-    return reply.code(201).send(jam);
+    // Reclaim expired Jam codes before inserting, and retry on unique code collision.
+    await db.query(`delete from music_jam_session where expires_at <= now()`);
+
+    let row: JamRow | undefined;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const code = generateJamCode();
+      try {
+        const res = await db.query<JamRow>(
+          `insert into music_jam_session (
+             code, host_user_id, host_name, target_player_id, title,
+             queue, queue_index, playing, position_sec, allow_guest_control, participants
+           ) values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11::jsonb)
+           returning *`,
+          [
+            code, hostId, hostName, targetPlayerId, title,
+            JSON.stringify(queue), queueIndex, Boolean(req.body.playing), req.body.positionSec ?? 0,
+            req.body.allowGuestControl ?? true, JSON.stringify(participants),
+          ],
+        );
+        row = res.rows[0];
+        break;
+      } catch (err) {
+        if ((err as { code?: string }).code === '23505') continue;
+        throw err;
+      }
+    }
+    if (!row) {
+      return reply.code(503).send({ error: 'Could not allocate a unique Jam code — please try again' });
+    }
+    const seq = nextJamSeq();
+    const jam = serializeJam(row);
+    publish('music-jam', { kind: 'created', code: jam.code, seq, jam });
+    return reply.code(201).send({ ...jam, seq });
   });
 
   app.get<{ Params: { code: string } }>('/api/music/jam/:code', {
     schema: { params: { type: 'object', properties: { code: { type: 'string', minLength: 4, maxLength: 12 } } } },
   }, async (req, reply) => {
     const code = req.params.code.trim().toUpperCase();
-    const { rows: [row] } = await db.query<JamRow>(
-      `select * from music_jam_session where code = $1 and expires_at > now()`,
-      [code],
-    );
-    if (!row) return reply.code(404).send({ error: 'Jam session not found or expired' });
-
     const uid = req.user?.id ?? 'local';
     const uname = req.user?.username ?? 'Guest';
-    const participants = Array.isArray(row.participants) ? [...row.participants] : [];
-    if (!participants.some((p) => p.id === uid)) {
-      participants.push({ id: uid, name: uname, joinedAt: new Date().toISOString() });
-      const { rows: [updated] } = await db.query<JamRow>(
-        `update music_jam_session set participants = $2::jsonb, updated_at = now() where id = $1 returning *`,
-        [row.id, JSON.stringify(participants)],
+
+    // Serialize concurrent joins with FOR UPDATE so simultaneous guests never overwrite each other.
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      const { rows: [row] } = await client.query<JamRow>(
+        `select * from music_jam_session where code = $1 and expires_at > now() for update`,
+        [code],
       );
-      const jam = serializeJam(updated ?? row);
-      publish('music-jam', { kind: 'updated', code: jam.code, jam });
-      return jam;
+      if (!row) {
+        await client.query('rollback');
+        return reply.code(404).send({ error: 'Jam session not found or expired' });
+      }
+      const participants = Array.isArray(row.participants) ? [...row.participants] : [];
+      if (!participants.some((p) => p.id === uid)) {
+        participants.push({ id: uid, name: uname, joinedAt: new Date().toISOString() });
+        const { rows: [updated] } = await client.query<JamRow>(
+          `update music_jam_session set participants = $2::jsonb, updated_at = now() where id = $1 returning *`,
+          [row.id, JSON.stringify(participants)],
+        );
+        if (!updated) {
+          await client.query('rollback');
+          return reply.code(404).send({ error: 'Jam session ended' });
+        }
+        await client.query('commit');
+        const seq = nextJamSeq();
+        const jam = serializeJam(updated);
+        publish('music-jam', { kind: 'updated', code: jam.code, seq, jam });
+        return { ...jam, seq };
+      }
+      await client.query('commit');
+      return serializeJam(row);
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
-    return serializeJam(row);
   });
 
   app.post<{
@@ -690,64 +911,117 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     },
   }, async (req, reply) => {
     const code = req.params.code.trim().toUpperCase();
-    const { rows: [row] } = await db.query<JamRow>(
-      `select * from music_jam_session where code = $1 and expires_at > now()`,
-      [code],
-    );
-    if (!row) return reply.code(404).send({ error: 'Jam session not found or expired' });
-
     const uid = req.user?.id ?? 'local';
-    const isHostOrAdmin = uid === row.host_user_id || !req.user || can(req.user, 'admin');
-    if ((req.body.op === 'remove' || req.body.op === 'jump') && !isHostOrAdmin && !row.allow_guest_control) {
-      return reply.code(403).send({ error: 'Only the Jam host can remove or jump tracks' });
-    }
 
-    const queue = Array.isArray(row.queue) ? [...row.queue] : [];
-    let queueIndex = row.queue_index;
-
+    // Validate track payload upfront before locking row.
+    let validatedTrack: QueueTrack | undefined;
     if (req.body.op === 'add' || req.body.op === 'playNext') {
-      const t = req.body.track;
-      if (!t || typeof t.title !== 'string' || typeof t.artist !== 'string') {
-        return reply.code(400).send({ error: 'A valid track with title and artist is required' });
-      }
-      const cleanTrack: QueueTrack = {
-        key: t.key || `jam-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        fileId: t.fileId ?? null,
-        title: t.title.slice(0, 240),
-        artist: t.artist.slice(0, 240),
-        album: t.album ? t.album.slice(0, 240) : null,
-        coverUrl: t.coverUrl ?? null,
-        durationMs: typeof t.durationMs === 'number' ? t.durationMs : null,
-      };
-      if (req.body.op === 'playNext' && queue.length > 0) {
-        queue.splice(Math.min(queue.length, queueIndex + 1), 0, cleanTrack);
-      } else {
-        queue.push(cleanTrack);
-      }
-    } else if (req.body.op === 'remove') {
-      const idx = req.body.index;
-      if (idx == null || idx < 0 || idx >= queue.length) return reply.code(400).send({ error: 'Invalid queue index' });
-      queue.splice(idx, 1);
-      if (idx < queueIndex) queueIndex = Math.max(0, queueIndex - 1);
-      else if (queueIndex >= queue.length) queueIndex = Math.max(0, queue.length - 1);
-    } else if (req.body.op === 'jump') {
-      const idx = req.body.index;
-      if (idx == null || idx < 0 || idx >= queue.length) return reply.code(400).send({ error: 'Invalid queue index' });
-      queueIndex = idx;
+      const check = validateTrackInput(req.body.track);
+      if (!check.ok) return reply.code(400).send({ error: check.error });
+      validatedTrack = check.track;
     }
 
-    const { rows: [updated] } = await db.query<JamRow>(
-      `update music_jam_session set queue = $2::jsonb, queue_index = $3, updated_at = now() where id = $1 returning *`,
-      [row.id, JSON.stringify(queue.slice(0, 250)), queueIndex],
-    );
-    const jam = serializeJam(updated!);
-    publish('music-jam', { kind: 'queue', code: jam.code, op: req.body.op, by: req.user?.username ?? 'Guest', jam });
-    return jam;
+    // Lock the Jam row FOR UPDATE to serialize competing queue edits.
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      const { rows: [row] } = await client.query<JamRow>(
+        `select * from music_jam_session where code = $1 and expires_at > now() for update`,
+        [code],
+      );
+      if (!row) {
+        await client.query('rollback');
+        return reply.code(404).send({ error: 'Jam session not found or expired' });
+      }
+
+      const isHostOrAdmin = uid === row.host_user_id || !req.user || can(req.user, 'admin');
+      if ((req.body.op === 'remove' || req.body.op === 'jump') && !isHostOrAdmin && !row.allow_guest_control) {
+        await client.query('rollback');
+        return reply.code(403).send({ error: 'Only the Jam host can remove or jump tracks' });
+      }
+
+      const queue = Array.isArray(row.queue) ? [...row.queue] : [];
+      let queueIndex = row.queue_index;
+      let playing = row.playing;
+      let positionSec = row.position_sec;
+
+      const prevActive = queue[queueIndex];
+      const prevActiveKey = prevActive?.key ?? null;
+      const prevActiveFileId = prevActive?.fileId ?? null;
+
+      if (req.body.op === 'add' || req.body.op === 'playNext') {
+        if (queue.length >= MAX_JAM_QUEUE) {
+          await client.query('rollback');
+          return reply.code(400).send({ error: `Jam queue is full (maximum ${MAX_JAM_QUEUE} tracks)` });
+        }
+        if (req.body.op === 'playNext' && queue.length > 0) {
+          queue.splice(Math.min(queue.length, queueIndex + 1), 0, validatedTrack!);
+        } else {
+          queue.push(validatedTrack!);
+        }
+      } else if (req.body.op === 'remove') {
+        const idx = req.body.index;
+        if (idx == null || idx < 0 || idx >= queue.length) {
+          await client.query('rollback');
+          return reply.code(400).send({ error: 'Invalid queue index' });
+        }
+        queue.splice(idx, 1);
+        if (idx < queueIndex) queueIndex = Math.max(0, queueIndex - 1);
+        else if (queueIndex >= queue.length) queueIndex = Math.max(0, queue.length - 1);
+      } else if (req.body.op === 'jump') {
+        const idx = req.body.index;
+        if (idx == null || idx < 0 || idx >= queue.length) {
+          await client.query('rollback');
+          return reply.code(400).send({ error: 'Invalid queue index' });
+        }
+        queueIndex = idx;
+      }
+
+      // Keep playback state coherent when the active track changes or the queue becomes empty.
+      if (queue.length === 0) {
+        queueIndex = 0;
+        playing = false;
+        positionSec = 0;
+      } else {
+        const nextActive = queue[queueIndex];
+        const sameActive = nextActive && nextActive.key === prevActiveKey && (nextActive.fileId ?? null) === prevActiveFileId;
+        if (!sameActive) {
+          positionSec = 0;
+        }
+      }
+
+      const { rows: [updated] } = await client.query<JamRow>(
+        `update music_jam_session
+            set queue = $2::jsonb, queue_index = $3, playing = $4, position_sec = $5, updated_at = now()
+          where id = $1 returning *`,
+        [row.id, JSON.stringify(queue), queueIndex, playing, positionSec],
+      );
+      if (!updated) {
+        await client.query('rollback');
+        return reply.code(404).send({ error: 'Jam session ended' });
+      }
+      await client.query('commit');
+      const seq = nextJamSeq();
+      const jam = serializeJam(updated);
+      publish('music-jam', { kind: 'queue', code: jam.code, op: req.body.op, seq, by: req.user?.username ?? 'Guest', jam });
+      return { ...jam, seq };
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   });
 
   app.post<{
     Params: { code: string };
-    Body: { action: 'play' | 'pause' | 'next' | 'prev' | 'seek'; positionSec?: number; queueIndex?: number };
+    Body: {
+      action: 'play' | 'pause' | 'next' | 'prev' | 'seek' | 'sync';
+      positionSec?: number;
+      queueIndex?: number;
+      playing?: boolean;
+      opId?: string;
+    };
   }>('/api/music/jam/:code/control', {
     schema: {
       params: { type: 'object', properties: { code: { type: 'string', minLength: 4, maxLength: 12 } } },
@@ -756,79 +1030,183 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
         required: ['action'],
         additionalProperties: false,
         properties: {
-          action: { enum: ['play', 'pause', 'next', 'prev', 'seek'] },
+          action: { enum: ['play', 'pause', 'next', 'prev', 'seek', 'sync'] },
           positionSec: { type: 'number', minimum: 0 },
           queueIndex: { type: 'integer', minimum: 0 },
+          playing: { type: 'boolean' },
+          opId: { type: 'string', minLength: 1, maxLength: 64 },
         },
       },
     },
   }, async (req, reply) => {
     const code = req.params.code.trim().toUpperCase();
-    const { rows: [row] } = await db.query<JamRow>(
-      `select * from music_jam_session where code = $1 and expires_at > now()`,
-      [code],
-    );
-    if (!row) return reply.code(404).send({ error: 'Jam session not found or expired' });
-
     const uid = req.user?.id ?? 'local';
-    const isHostOrAdmin = uid === row.host_user_id || !req.user || can(req.user, 'admin');
-    if (!isHostOrAdmin && !row.allow_guest_control) {
-      return reply.code(403).send({ error: 'Guest playback control is disabled for this Jam' });
-    }
+    const opId = req.body.opId || randomBytes(8).toString('hex');
 
-    const queue = Array.isArray(row.queue) ? row.queue : [];
-    let playing = row.playing;
-    let queueIndex = row.queue_index;
-    let positionSec = row.position_sec;
+    let updated: JamRow | undefined;
+    let prevQueueIndex = 0;
+    let transitioned = false;
+    let explicitIndexChange = false;
 
-    if (req.body.action === 'play') {
-      playing = true;
-      if (typeof req.body.queueIndex === 'number' && req.body.queueIndex < queue.length) {
-        queueIndex = req.body.queueIndex;
-        positionSec = 0;
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      const { rows: [row] } = await client.query<JamRow>(
+        `select * from music_jam_session where code = $1 and expires_at > now() for update`,
+        [code],
+      );
+      if (!row) {
+        await client.query('rollback');
+        return reply.code(404).send({ error: 'Jam session not found or expired' });
       }
-    } else if (req.body.action === 'pause') {
-      playing = false;
-    } else if (req.body.action === 'next' && queueIndex + 1 < queue.length) {
-      queueIndex += 1;
-      positionSec = 0;
-      playing = true;
-    } else if (req.body.action === 'prev' && queueIndex > 0) {
-      queueIndex -= 1;
-      positionSec = 0;
-      playing = true;
-    } else if (req.body.action === 'seek' && typeof req.body.positionSec === 'number') {
-      positionSec = req.body.positionSec;
+
+      const targetConnectOwner = row.target_player_id?.startsWith('connect:')
+        ? connectOwners.get(row.target_player_id.slice('connect:'.length))
+        : undefined;
+      const isTargetOwner = Boolean(targetConnectOwner && (targetConnectOwner === 'local' || targetConnectOwner === uid));
+      const isHostOrAdmin = uid === row.host_user_id || !req.user || can(req.user, 'admin');
+
+      if (req.body.action === 'sync') {
+        if (!isHostOrAdmin && !isTargetOwner) {
+          await client.query('rollback');
+          return reply.code(403).send({ error: 'Only the Jam target device or host can sync playback progress' });
+        }
+      } else if (!isHostOrAdmin && !row.allow_guest_control) {
+        await client.query('rollback');
+        return reply.code(403).send({ error: 'Guest playback control is disabled for this Jam' });
+      }
+
+      const queue = Array.isArray(row.queue) ? row.queue : [];
+      prevQueueIndex = row.queue_index;
+      let playing = row.playing;
+      let queueIndex = row.queue_index;
+      let positionSec = row.position_sec;
+
+      if (req.body.action === 'sync') {
+        if (typeof req.body.queueIndex === 'number' && req.body.queueIndex >= 0 && req.body.queueIndex < queue.length) {
+          queueIndex = req.body.queueIndex;
+        }
+        if (typeof req.body.positionSec === 'number') positionSec = req.body.positionSec;
+        if (typeof req.body.playing === 'boolean') playing = req.body.playing;
+      } else if (req.body.action === 'play') {
+        playing = true;
+        if (typeof req.body.queueIndex === 'number' && req.body.queueIndex < queue.length) {
+          explicitIndexChange = req.body.queueIndex !== prevQueueIndex;
+          queueIndex = req.body.queueIndex;
+          positionSec = 0;
+        }
+      } else if (req.body.action === 'pause') {
+        playing = false;
+        if (typeof req.body.positionSec === 'number') positionSec = req.body.positionSec;
+      } else if (req.body.action === 'next') {
+        if (queueIndex + 1 < queue.length) {
+          queueIndex += 1;
+          positionSec = 0;
+          playing = true;
+          transitioned = true;
+        }
+      } else if (req.body.action === 'prev') {
+        if (queueIndex > 0) {
+          queueIndex -= 1;
+          positionSec = 0;
+          playing = true;
+          transitioned = true;
+        }
+      } else if (req.body.action === 'seek' && typeof req.body.positionSec === 'number') {
+        positionSec = req.body.positionSec;
+      }
+
+      const res = await client.query<JamRow>(
+        `update music_jam_session
+            set playing = $2, queue_index = $3, position_sec = $4, updated_at = now()
+          where id = $1 returning *`,
+        [row.id, playing, queueIndex, positionSec],
+      );
+      updated = res.rows[0];
+      if (!updated) {
+        await client.query('rollback');
+        return reply.code(404).send({ error: 'Jam session ended' });
+      }
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
 
-    const { rows: [updated] } = await db.query<JamRow>(
-      `update music_jam_session
-          set playing = $2, queue_index = $3, position_sec = $4, updated_at = now()
-        where id = $1 returning *`,
-      [row.id, playing, queueIndex, positionSec],
-    );
-    const jam = serializeJam(updated!);
+    // Assign ordering sequence at commit time so late hardware I/O cannot overwrite newer snapshots in clients.
+    const seq = nextJamSeq();
+    const jam = serializeJam(updated);
+    let targetDelivery: TargetDeliveryStatus | undefined;
+
     // Forward Jam playback control directly to bound hardware speakers (Sonos/Cast/DLNA/Jukebox).
-    if (jam.targetPlayerId && !jam.targetPlayerId.startsWith('connect:')) {
+    if (req.body.action !== 'sync' && jam.targetPlayerId && !jam.targetPlayerId.startsWith('connect:')) {
       await ensureConfigLoaded();
       const target = manager.getPlayer(jam.targetPlayerId);
-      if (target) {
+      if (!target) {
+        targetDelivery = { attempted: true, ok: false, error: 'Bound speaker is offline or unavailable' };
+      } else {
         try {
           if (req.body.action === 'pause') {
             await manager.pause(target.id);
+            targetDelivery = { attempted: true, ok: true };
           } else if (req.body.action === 'seek') {
-            await manager.seek(target.id, positionSec);
-          } else {
+            await manager.seek(target.id, jam.positionSec);
+            targetDelivery = { attempted: true, ok: true };
+          } else if (req.body.action === 'next' || req.body.action === 'prev') {
+            if (!transitioned) {
+              // Keep a paused speaker paused when navigation cannot advance/retreat.
+              targetDelivery = { attempted: false, ok: true };
+            } else {
+              const tr = jam.queue[jam.queueIndex];
+              if (!tr?.fileId) {
+                targetDelivery = { attempted: true, ok: false, error: 'Selected track has no local audio file for hardware playback' };
+              } else {
+                await startHardwareTrack(req, target.id, tr, 0, { queue: jam.queue, queueIndex: jam.queueIndex });
+                targetDelivery = { attempted: true, ok: true };
+              }
+            }
+          } else if (req.body.action === 'play') {
             const tr = jam.queue[jam.queueIndex];
-            if (tr?.fileId) {
-              await startHardwareTrack(req, target.id, tr, positionSec, { queue: jam.queue, queueIndex: jam.queueIndex });
+            const sameLoadedPausedTrack = !explicitIndexChange
+              && target.state === 'paused'
+              && Boolean(tr?.fileId)
+              && target.currentTrack?.fileId === tr?.fileId;
+            if (sameLoadedPausedTrack) {
+              // Resume paused hardware speaker in-place without reloading from 0s!
+              await manager.resume(target.id);
+              targetDelivery = { attempted: true, ok: true };
+            } else if (!tr?.fileId) {
+              targetDelivery = { attempted: true, ok: false, error: 'Selected track has no local audio file for hardware playback' };
+            } else {
+              await startHardwareTrack(req, target.id, tr, jam.positionSec, { queue: jam.queue, queueIndex: jam.queueIndex });
+              targetDelivery = { attempted: true, ok: true };
             }
           }
-        } catch { /* keep Jam state updated even if speaker momentarily unreachable */ }
+        } catch (err) {
+          targetDelivery = { attempted: true, ok: false, error: (err as Error).message };
+        }
       }
     }
-    publish('music-jam', { kind: 'control', code: jam.code, action: req.body.action, by: req.user?.username ?? 'Guest', jam });
-    return jam;
+
+    publish('music-jam', {
+      kind: req.body.action === 'sync' ? 'sync' : 'control',
+      code: jam.code,
+      action: req.body.action,
+      explicitIndexChange,
+      seq,
+      opId,
+      by: req.user?.username ?? 'Guest',
+      jam,
+      ...(targetDelivery ? { targetDelivery } : {}),
+    });
+    return {
+      ...jam,
+      seq,
+      opId,
+      ...(targetDelivery ? { targetDelivery } : {}),
+    };
   });
 
   app.delete<{ Params: { code: string } }>('/api/music/jam/:code', {
@@ -845,7 +1223,8 @@ export function musicConnectRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
       return reply.code(403).send({ error: 'Only the Jam host can end this session' });
     }
     await db.query(`delete from music_jam_session where id = $1`, [row.id]);
-    publish('music-jam', { kind: 'ended', code });
+    const seq = nextJamSeq();
+    publish('music-jam', { kind: 'ended', code, seq });
     return { ok: true };
   });
 }

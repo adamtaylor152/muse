@@ -61,13 +61,18 @@ function sonosUrl(ep: DiscoveredEndpoint, path: string): string {
 export class SonosPlayerProvider implements PlayerProvider {
   readonly protocol = 'sonos' as const;
   readonly label = 'Sonos';
+  private readonly allowLoopback: boolean;
+
+  constructor(opts: { allowLoopback?: boolean } = {}) {
+    this.allowLoopback = Boolean(opts.allowLoopback);
+  }
 
   async discover(timeoutMs = 1800): Promise<DiscoveredEndpoint[]> {
     const hits = await ssdpSearch('urn:schemas-upnp-org:device:ZonePlayer:1', timeoutMs);
     const endpoints: DiscoveredEndpoint[] = [];
     const settled = await Promise.allSettled(
       hits.map(async (hit) => {
-        const desc = await fetchUpnpDescription(hit.location);
+        const desc = await fetchUpnpDescription(hit.location, 2500, { allowLoopback: this.allowLoopback });
         if (!desc) return null;
         if (desc.manufacturer && !/sonos/i.test(desc.manufacturer)) return null;
         const rincon = (desc.udn ?? '').replace(/^uuid:/i, '') || `sonos:${desc.host}`;
@@ -99,14 +104,17 @@ export class SonosPlayerProvider implements PlayerProvider {
       if (s.status === 'fulfilled' && s.value) endpoints.push(s.value);
     }
 
-    // Best-effort ZoneGroupTopology query from the first discovered Sonos speaker to hydrate native groups.
+    // Best-effort ZoneGroupTopology query from the first discovered Sonos speaker to hydrate native multi-room groups.
     if (endpoints.length > 0) {
       const zgtUrl = endpoints[0]!.metadata?.zoneGroupTopologyUrl;
       if (zgtUrl) {
         try {
-          const xml = await upnpSoapAction(zgtUrl, SONOS_ZGT, 'GetZoneGroupState', {}, 2500);
+          const xml = await upnpSoapAction(zgtUrl, SONOS_ZGT, 'GetZoneGroupState', {}, 2500, { allowLoopback: this.allowLoopback });
           const groups = parseSonosZoneGroupState(xml);
           for (const g of groups) {
+            // Only mark rooms as grouped when the zone group contains more than one visible member,
+            // so standalone rooms stay eligible for "Group w/" in the Devices picker.
+            if (g.memberUdns.length <= 1) continue;
             for (const ep of endpoints) {
               const id = rinconId(ep);
               if (g.memberUdns.includes(id)) {
@@ -125,7 +133,7 @@ export class SonosPlayerProvider implements PlayerProvider {
 
   async probeEndpoint(host: string, port = 1400, name?: string): Promise<DiscoveredEndpoint | null> {
     const loc = `http://${host}:${port}/xml/device_description.xml`;
-    const desc = await fetchUpnpDescription(loc, 2000);
+    const desc = await fetchUpnpDescription(loc, 2000, { allowLoopback: this.allowLoopback });
     const rincon = (desc?.udn ?? '').replace(/^uuid:/i, '') || `sonos:${host}:${port}`;
     return {
       protocol: 'sonos',
@@ -149,7 +157,7 @@ export class SonosPlayerProvider implements PlayerProvider {
     };
   }
 
-  async playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<void> {
+  async playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<{ positionSec?: number }> {
     const avtUrl = ep.metadata?.avTransportUrl || sonosUrl(ep, '/MediaRenderer/AVTransport/Control');
     const didl = buildDidlLiteMetadata({
       title: req.track.title,
@@ -164,26 +172,33 @@ export class SonosPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       CurrentURI: req.streamUrl,
       CurrentURIMetaData: didl,
-    });
-    await upnpSoapAction(avtUrl, SONOS_AVT, 'Play', { InstanceID: 0, Speed: 1 });
+    }, 5000, { allowLoopback: this.allowLoopback });
+    await upnpSoapAction(avtUrl, SONOS_AVT, 'Play', { InstanceID: 0, Speed: 1 }, 5000, { allowLoopback: this.allowLoopback });
     if (req.startSec && req.startSec > 1) {
-      await this.seek(ep, req.startSec).catch(() => undefined);
+      try {
+        await this.seek(ep, req.startSec);
+        return { positionSec: req.startSec };
+      } catch {
+        // Playback started at 0s even though post-play Seek failed; report actual applied position.
+        return { positionSec: 0 };
+      }
     }
+    return { positionSec: 0 };
   }
 
   async pause(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = ep.metadata?.avTransportUrl || sonosUrl(ep, '/MediaRenderer/AVTransport/Control');
-    await upnpSoapAction(avtUrl, SONOS_AVT, 'Pause', { InstanceID: 0 });
+    await upnpSoapAction(avtUrl, SONOS_AVT, 'Pause', { InstanceID: 0 }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async resume(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = ep.metadata?.avTransportUrl || sonosUrl(ep, '/MediaRenderer/AVTransport/Control');
-    await upnpSoapAction(avtUrl, SONOS_AVT, 'Play', { InstanceID: 0, Speed: 1 });
+    await upnpSoapAction(avtUrl, SONOS_AVT, 'Play', { InstanceID: 0, Speed: 1 }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async stop(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = ep.metadata?.avTransportUrl || sonosUrl(ep, '/MediaRenderer/AVTransport/Control');
-    await upnpSoapAction(avtUrl, SONOS_AVT, 'Stop', { InstanceID: 0 });
+    await upnpSoapAction(avtUrl, SONOS_AVT, 'Stop', { InstanceID: 0 }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async seek(ep: DiscoveredEndpoint, sec: number): Promise<void> {
@@ -192,7 +207,7 @@ export class SonosPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       Unit: 'REL_TIME',
       Target: formatUpnpTime(sec),
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async setVolume(ep: DiscoveredEndpoint, volume: number): Promise<void> {
@@ -202,7 +217,7 @@ export class SonosPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       Channel: 'Master',
       DesiredVolume: vol100,
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async setMute(ep: DiscoveredEndpoint, muted: boolean): Promise<void> {
@@ -211,7 +226,7 @@ export class SonosPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       Channel: 'Master',
       DesiredMute: muted ? 1 : 0,
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   /** Native Sonos grouping: points the joining room's AVTransport at `x-rincon:<coordinatorRinconId>`. */
@@ -222,12 +237,12 @@ export class SonosPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       CurrentURI: `x-rincon:${coordId}`,
       CurrentURIMetaData: '',
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   /** Native Sonos ungrouping: promotes the room back to a standalone group coordinator. */
   async leaveGroup(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = ep.metadata?.avTransportUrl || sonosUrl(ep, '/MediaRenderer/AVTransport/Control');
-    await upnpSoapAction(avtUrl, SONOS_AVT, 'BecomeCoordinatorOfStandaloneGroup', { InstanceID: 0 });
+    await upnpSoapAction(avtUrl, SONOS_AVT, 'BecomeCoordinatorOfStandaloneGroup', { InstanceID: 0 }, 5000, { allowLoopback: this.allowLoopback });
   }
 }

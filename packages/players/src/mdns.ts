@@ -30,17 +30,22 @@ export function encodeDnsName(name: string): Buffer {
   return Buffer.concat(bufs);
 }
 
-/** Builds a standard DNS-SD PTR query packet for an mDNS service type (e.g. `_googlecast._tcp.local`). */
-export function buildMdnsPtrQuery(serviceType: string): Buffer {
+/** Builds an mDNS DNS-SD query packet for any record type (PTR=12, SRV=33, TXT=16, A=1). */
+export function buildMdnsQuery(name: string, qtype: number): Buffer {
   const header = Buffer.alloc(12);
   header.writeUInt16BE(0, 0); // ID
   header.writeUInt16BE(0, 2); // Standard query
   header.writeUInt16BE(1, 4); // QDCOUNT = 1
-  const qname = encodeDnsName(serviceType);
+  const qname = encodeDnsName(name);
   const tail = Buffer.alloc(4);
-  tail.writeUInt16BE(TYPE_PTR, 0);
+  tail.writeUInt16BE(qtype, 0);
   tail.writeUInt16BE(0x8001, 2); // QU bit + IN class
   return Buffer.concat([header, qname, tail]);
+}
+
+/** Builds a standard DNS-SD PTR query packet for an mDNS service type (e.g. `_googlecast._tcp.local`). */
+export function buildMdnsPtrQuery(serviceType: string): Buffer {
+  return buildMdnsQuery(serviceType, TYPE_PTR);
 }
 
 function readDnsName(buf: Buffer, offset: number, depth = 0): { name: string; nextOffset: number } | null {
@@ -149,9 +154,18 @@ export async function mdnsBrowse(serviceType: string, timeoutMs = 1800): Promise
     const txts = new Map<string, Record<string, string>>();
     const ips = new Map<string, string>();
     const rinfoByInstance = new Map<string, string>();
+    const followUpSent = new Set<string>();
 
     let done = false;
     const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const sendFollowUp = (name: string, qtype: number) => {
+      if (done) return;
+      const dedupeKey = `${qtype}:${name.toLowerCase()}`;
+      if (followUpSent.has(dedupeKey)) return;
+      followUpSent.add(dedupeKey);
+      const q = buildMdnsQuery(name, qtype);
+      try { sock.send(q, 0, q.length, MDNS_PORT, MDNS_ADDR); } catch { /* ignore */ }
+    };
     const finish = () => {
       if (done) return;
       done = true;
@@ -187,15 +201,21 @@ export async function mdnsBrowse(serviceType: string, timeoutMs = 1800): Promise
       for (const [k, v] of parsed.txts) txts.set(k, { ...(txts.get(k) ?? {}), ...v });
       for (const ptr of parsed.ptrs) {
         if (ptr.name === normType || ptr.target.toLowerCase().endsWith(`.${normType}`)) {
+          const instKey = ptr.target.toLowerCase();
           instances.add(ptr.target);
-          rinfoByInstance.set(ptr.target.toLowerCase(), rinfo.address);
+          rinfoByInstance.set(instKey, rinfo.address);
+          // RFC 6763 Section 12: request missing SRV/TXT when responder omits additional records.
+          if (!srvs.has(instKey)) sendFollowUp(ptr.target, TYPE_SRV);
+          if (!txts.has(instKey)) sendFollowUp(ptr.target, TYPE_TXT);
         }
       }
       // Also capture direct SRV announcements matching serviceType even without PTR in same packet
-      for (const k of parsed.srvs.keys()) {
+      for (const [k, srv] of parsed.srvs.entries()) {
         if (k.endsWith(`.${normType}`)) {
           instances.add(k);
           rinfoByInstance.set(k, rinfo.address);
+          if (!txts.has(k)) sendFollowUp(k, TYPE_TXT);
+          if (!ips.has(srv.host)) sendFollowUp(srv.host, TYPE_A);
         }
       }
     });

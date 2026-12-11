@@ -63,6 +63,45 @@ export function physicalMergeKey(ep: DiscoveredEndpoint): string {
   return `${ep.protocol}:${ep.endpointId}`;
 }
 
+function endpointIdentityKeys(ep: DiscoveredEndpoint): string[] {
+  if (ep.protocol === 'connect' || ep.protocol === 'jukebox') {
+    return [`${ep.protocol}:${ep.endpointId}`];
+  }
+  const keys: string[] = [];
+  const mac = normalizeMac(ep.mac);
+  if (mac) keys.push(`mac:${mac}`);
+  const host = normalizeHost(ep.host);
+  if (!isLoopbackHost(host)) keys.push(`ip:${host}`);
+  keys.push(`${ep.protocol}:${ep.endpointId}`);
+  return keys;
+}
+
+function mergeDuplicateEndpoint(prev: DiscoveredEndpoint, incoming: DiscoveredEndpoint): DiscoveredEndpoint {
+  // When attaching a static config entry to an already-discovered live endpoint, keep live discovery fields
+  // (such as Sonos ZoneGroupTopology group state, MAC, UDN, model) while applying staticConfigId & custom name.
+  if (incoming.staticConfigId && !prev.staticConfigId) {
+    return {
+      ...prev,
+      name: incoming.name || prev.name,
+      staticConfigId: incoming.staticConfigId,
+      metadata: { ...incoming.metadata, ...prev.metadata },
+    };
+  }
+  return {
+    ...prev,
+    ...incoming,
+    mac: incoming.mac ?? prev.mac,
+    udn: incoming.udn ?? prev.udn,
+    model: incoming.model ?? prev.model,
+    manufacturer: incoming.manufacturer ?? prev.manufacturer,
+    staticConfigId: incoming.staticConfigId ?? prev.staticConfigId,
+    groupId: incoming.groupId !== undefined ? incoming.groupId : prev.groupId,
+    groupCoordinatorId: incoming.groupCoordinatorId !== undefined ? incoming.groupCoordinatorId : prev.groupCoordinatorId,
+    groupMemberIds: incoming.groupMemberIds ?? prev.groupMemberIds,
+    metadata: { ...prev.metadata, ...incoming.metadata },
+  };
+}
+
 export type PlayerRuntimeOverlay = {
   state?: MergedPlayer['state'];
   volume?: number;
@@ -85,13 +124,17 @@ export type PlayerConfigOverride = {
 
 /**
  * Merges multi-protocol endpoints into deduplicated physical players, applying optional
- * per-player custom names, preferred protocol overrides, and live runtime playback state.
+ * per-player custom names, preferred protocol overrides, live runtime playback state,
+ * and persistent canonical ID mapping so discovering a MAC later preserves existing IDs.
  */
 export function mergePhysicalEndpoints(
   endpoints: DiscoveredEndpoint[],
   opts: {
     overrides?: Map<string, PlayerConfigOverride>;
     runtime?: Map<string, PlayerRuntimeOverlay>;
+    /** Mutable alias map (identityKey -> canonical playerId) preserved across scans so IP-only endpoints keep their ID when MAC is discovered later. */
+    knownIds?: Map<string, string>;
+    includeDisabled?: boolean;
   } = {},
 ): MergedPlayer[] {
   const buckets = new Map<string, DiscoveredEndpoint[]>();
@@ -115,21 +158,62 @@ export function mergePhysicalEndpoints(
       if (macKey) key = macKey;
     }
     const list = buckets.get(key) ?? [];
-    // Deduplicate same protocol + endpointId within bucket (keep latest)
+    // Deduplicate same protocol + endpointId within bucket without losing live discovery metadata.
     const dupIdx = list.findIndex((x) => x.protocol === ep.protocol && x.endpointId === ep.endpointId);
-    if (dupIdx >= 0) list[dupIdx] = ep;
+    if (dupIdx >= 0) list[dupIdx] = mergeDuplicateEndpoint(list[dupIdx]!, ep);
     else list.push(ep);
     buckets.set(key, list);
   }
 
-  const players: MergedPlayer[] = [];
+  // Resolve canonical player IDs per bucket; if knownIds already assigned an ID to any IP/MAC in the bucket,
+  // reuse that canonical ID so overrides, runtime state, and Jam bindings remain intact across MAC discovery.
+  const mergedById = new Map<string, DiscoveredEndpoint[]>();
   for (const [key, list] of buckets.entries()) {
+    let id: string;
+    if (key.startsWith('connect:') || key.startsWith('jukebox:')) {
+      id = key;
+    } else {
+      let existingId = opts.knownIds?.get(key);
+      if (!existingId && opts.knownIds) {
+        for (const ep of list) {
+          for (const alias of endpointIdentityKeys(ep)) {
+            const found = opts.knownIds.get(alias);
+            if (found) {
+              existingId = found;
+              break;
+            }
+          }
+          if (existingId) break;
+        }
+      }
+      id = existingId ?? stableMergedId(key);
+      if (opts.knownIds) {
+        opts.knownIds.set(key, id);
+        for (const ep of list) {
+          for (const alias of endpointIdentityKeys(ep)) {
+            opts.knownIds.set(alias, id);
+          }
+        }
+      }
+    }
+
+    const existingList = mergedById.get(id);
+    if (!existingList) {
+      mergedById.set(id, [...list]);
+    } else {
+      for (const ep of list) {
+        const dupIdx = existingList.findIndex((x) => x.protocol === ep.protocol && x.endpointId === ep.endpointId);
+        if (dupIdx >= 0) existingList[dupIdx] = mergeDuplicateEndpoint(existingList[dupIdx]!, ep);
+        else existingList.push(ep);
+      }
+    }
+  }
+
+  const players: MergedPlayer[] = [];
+  for (const [id, list] of mergedById.entries()) {
     list.sort((a, b) => protocolRank(a.protocol) - protocolRank(b.protocol));
-    const id = key.startsWith('connect:') || key.startsWith('jukebox:')
-      ? key
-      : stableMergedId(key);
     const override = opts.overrides?.get(id);
-    if (override?.enabled === false) continue;
+    if (!opts.includeDisabled && override?.enabled === false) continue;
 
     let primary = list[0]!;
     if (override?.preferredProtocol) {
@@ -143,6 +227,13 @@ export function mergePhysicalEndpoints(
 
     const rt = opts.runtime?.get(id);
     const lastSeenAt = list.reduce((latest, e) => (e.lastSeenAt > latest ? e.lastSeenAt : latest), list[0]!.lastSeenAt);
+
+    // Honor explicit null in runtime overlay so ungrouping clears discovered endpoint group fields.
+    const groupId = rt?.groupId !== undefined ? rt.groupId : (primary.groupId ?? null);
+    const groupCoordinatorId = rt?.groupCoordinatorId !== undefined ? rt.groupCoordinatorId : (primary.groupCoordinatorId ?? null);
+    const groupMemberIds = rt?.groupMemberIds !== undefined
+      ? rt.groupMemberIds
+      : (rt?.groupCoordinatorId === null ? undefined : primary.groupMemberIds);
 
     players.push({
       id,
@@ -162,9 +253,9 @@ export function mergePhysicalEndpoints(
       durationSec: rt?.durationSec ?? 0,
       queue: rt?.queue ?? [],
       queueIndex: rt?.queueIndex ?? 0,
-      groupId: rt?.groupId ?? primary.groupId ?? null,
-      groupCoordinatorId: rt?.groupCoordinatorId ?? primary.groupCoordinatorId ?? null,
-      groupMemberIds: rt?.groupMemberIds ?? primary.groupMemberIds,
+      groupId,
+      groupCoordinatorId,
+      groupMemberIds,
       online: true,
       isStatic: list.some((e) => Boolean(e.staticConfigId)),
       lastSeenAt,

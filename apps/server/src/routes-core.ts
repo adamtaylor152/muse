@@ -6,7 +6,7 @@ import { upgradesWanted, whatWouldBeatThis } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
-import { can } from './auth.ts';
+import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
@@ -750,7 +750,9 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     reply.raw.write(': connected\n\n');
     const isAdmin = !req.user || can(req.user, 'admin');
     const viewerKey = req.user?.id ?? 'local';
+    const sessionHash = req.sessionTokenHash;
     const send = (e: { type: string; data: unknown }) => {
+      if (closed) return;
       if (e.type === 'log' && !isAdmin) return;
       if (e.type === 'music-connect' && e.data && typeof e.data === 'object' && 'ownerKey' in e.data) {
         const owner = (e.data as { ownerKey?: string | null }).ownerKey;
@@ -763,11 +765,23 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     }, 25_000);
     ping.unref();
     let closed = false;
+    const onSessionRevoked = (revokedHash: string) => {
+      if (sessionHash && revokedHash === sessionHash) closeStream();
+    };
+    const onUserRevoked = (revokedUserId: string) => {
+      if (req.user && req.user.id === revokedUserId) closeStream();
+    };
+    const onSetupComplete = () => {
+      if (!req.user) closeStream();
+    };
     const cleanup = () => {
       if (closed) return;
       closed = true;
       clearInterval(ping);
       events.off('event', send);
+      authEvents.off('session-revoked', onSessionRevoked);
+      authEvents.off('user-revoked', onUserRevoked);
+      authEvents.off('setup-complete', onSetupComplete);
       activeSse.delete(closeStream);
     };
     const closeStream = () => {
@@ -776,6 +790,9 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     };
     activeSse.add(closeStream);
     events.on('event', send);
+    authEvents.on('session-revoked', onSessionRevoked);
+    authEvents.on('user-revoked', onUserRevoked);
+    authEvents.on('setup-complete', onSetupComplete);
     req.raw.on('close', cleanup);
   });
 }

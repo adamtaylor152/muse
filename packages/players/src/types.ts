@@ -104,7 +104,7 @@ export interface PlayerProvider {
   readonly protocol: PlayerProtocol;
   readonly label: string;
   discover(timeoutMs?: number): Promise<DiscoveredEndpoint[]>;
-  playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<void>;
+  playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<{ positionSec?: number } | void>;
   pause(ep: DiscoveredEndpoint): Promise<void>;
   resume?(ep: DiscoveredEndpoint): Promise<void>;
   stop(ep: DiscoveredEndpoint): Promise<void>;

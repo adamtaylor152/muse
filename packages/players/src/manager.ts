@@ -21,11 +21,19 @@ export class PlayerManager {
   private readonly connectEndpoints = new Map<string, DiscoveredEndpoint>();
   private readonly overrides = new Map<string, PlayerConfigOverride>();
   private readonly runtime = new Map<string, PlayerRuntimeOverlay>();
+  private readonly knownIds = new Map<string, string>();
+  private readonly cmdSeq = new Map<string, number>();
   private readonly connectExpiryMs = 90_000;
   private onChanged?: (players: MergedPlayer[]) => void;
 
   constructor(opts: { onChanged?: (players: MergedPlayer[]) => void } = {}) {
     this.onChanged = opts.onChanged;
+  }
+
+  private nextSeq(playerId: string): number {
+    const n = (this.cmdSeq.get(playerId) ?? 0) + 1;
+    this.cmdSeq.set(playerId, n);
+    return n;
   }
 
   registerProvider(provider: PlayerProvider) {
@@ -38,6 +46,10 @@ export class PlayerManager {
 
   listProtocols(): Array<{ protocol: PlayerProtocol; label: string }> {
     return [...this.providers.values()].map((p) => ({ protocol: p.protocol, label: p.label }));
+  }
+
+  getOverride(playerId: string): PlayerConfigOverride | undefined {
+    return this.overrides.get(playerId);
   }
 
   setOverride(playerId: string, override: PlayerConfigOverride) {
@@ -167,7 +179,7 @@ export class PlayerManager {
     };
   }
 
-  listPlayers(): MergedPlayer[] {
+  listPlayers(opts: { includeDisabled?: boolean } = {}): MergedPlayer[] {
     this.pruneStaleConnectClients();
     const all: DiscoveredEndpoint[] = [
       ...this.connectEndpoints.values(),
@@ -177,17 +189,30 @@ export class PlayerManager {
     return mergePhysicalEndpoints(all, {
       overrides: this.overrides,
       runtime: this.runtime,
+      knownIds: this.knownIds,
+      includeDisabled: opts.includeDisabled,
     });
   }
 
-  getPlayer(playerId: string): MergedPlayer | undefined {
-    return this.listPlayers().find((p) => p.id === playerId);
+  getPlayer(playerId: string, opts: { includeDisabled?: boolean } = {}): MergedPlayer | undefined {
+    return this.listPlayers(opts).find((p) => p.id === playerId);
   }
 
   updateRuntime(playerId: string, patch: Partial<PlayerRuntimeOverlay>) {
     const prev = this.runtime.get(playerId) ?? {};
     this.runtime.set(playerId, { ...prev, ...patch });
     this.notify();
+  }
+
+  /** Marks a player idle when its provider reports EOF/error, unless a newer command superseded it. */
+  markTrackEnded(playerId: string, expectedSeq?: number) {
+    if (expectedSeq !== undefined && this.cmdSeq.get(playerId) !== expectedSeq) return;
+    this.nextSeq(playerId);
+    this.updateRuntime(playerId, { state: 'idle', positionSec: 0 });
+  }
+
+  getCommandSequence(playerId: string): number {
+    return this.cmdSeq.get(playerId) ?? 0;
   }
 
   private pickEndpoint(player: MergedPlayer): { ep: DiscoveredEndpoint; provider: PlayerProvider } {
@@ -202,11 +227,17 @@ export class PlayerManager {
     const player = this.getPlayer(playerId);
     if (!player) throw new Error('Player not found');
     const { ep, provider } = this.pickEndpoint(player);
-    await provider.playStream(ep, req);
+    const seq = this.nextSeq(playerId);
+    const result = await provider.playStream(ep, req);
+    // Do not overwrite state if a newer command (e.g. Stop or Pause) completed while playStream was awaiting I/O.
+    if (this.cmdSeq.get(playerId) !== seq) return;
+    const appliedPos = result && typeof result.positionSec === 'number'
+      ? Math.max(0, result.positionSec)
+      : Math.max(0, req.startSec ?? 0);
     this.updateRuntime(playerId, {
       state: 'playing',
       currentTrack: req.track,
-      positionSec: req.startSec ?? 0,
+      positionSec: appliedPos,
       durationSec: req.track.durationMs ? req.track.durationMs / 1000 : 0,
       ...(queueState ? { queue: queueState.queue, queueIndex: queueState.queueIndex } : {}),
     });
@@ -216,7 +247,9 @@ export class PlayerManager {
     const player = this.getPlayer(playerId);
     if (!player) throw new Error('Player not found');
     const { ep, provider } = this.pickEndpoint(player);
+    const seq = this.nextSeq(playerId);
     await provider.pause(ep);
+    if (this.cmdSeq.get(playerId) !== seq) return;
     this.updateRuntime(playerId, { state: 'paused' });
   }
 
@@ -224,7 +257,9 @@ export class PlayerManager {
     const player = this.getPlayer(playerId);
     if (!player) throw new Error('Player not found');
     const { ep, provider } = this.pickEndpoint(player);
+    const seq = this.nextSeq(playerId);
     if (provider.resume) await provider.resume(ep);
+    if (this.cmdSeq.get(playerId) !== seq) return;
     this.updateRuntime(playerId, { state: 'playing' });
   }
 
@@ -232,7 +267,9 @@ export class PlayerManager {
     const player = this.getPlayer(playerId);
     if (!player) throw new Error('Player not found');
     const { ep, provider } = this.pickEndpoint(player);
+    const seq = this.nextSeq(playerId);
     await provider.stop(ep);
+    if (this.cmdSeq.get(playerId) !== seq) return;
     this.updateRuntime(playerId, { state: 'idle', positionSec: 0 });
   }
 
@@ -241,7 +278,9 @@ export class PlayerManager {
     if (!player) throw new Error('Player not found');
     const { ep, provider } = this.pickEndpoint(player);
     if (!provider.seek) throw new Error(`Player "${player.name}" does not support seeking`);
+    const seq = this.nextSeq(playerId);
     await provider.seek(ep, sec);
+    if (this.cmdSeq.get(playerId) !== seq) return;
     this.updateRuntime(playerId, { positionSec: Math.max(0, sec) });
   }
 
@@ -251,7 +290,8 @@ export class PlayerManager {
     const { ep, provider } = this.pickEndpoint(player);
     const v = Math.max(0, Math.min(1, volume));
     await provider.setVolume(ep, v);
-    this.updateRuntime(playerId, { volume: v, muted: v === 0 });
+    // Keep volume and mute state independent (setting volume does not implicitly unmute).
+    this.updateRuntime(playerId, { volume: v });
   }
 
   async setMute(playerId: string, muted: boolean): Promise<void> {
@@ -282,10 +322,16 @@ export class PlayerManager {
   async leaveGroup(memberPlayerId: string): Promise<void> {
     const member = this.getPlayer(memberPlayerId);
     if (!member) throw new Error('Player not found');
-    const { ep, provider } = this.pickEndpoint(member);
-    if (!provider.leaveGroup) throw new Error(`Player "${member.name}" does not support ungrouping`);
-    await provider.leaveGroup(ep);
-    this.updateRuntime(memberPlayerId, { groupCoordinatorId: null, groupId: null });
+    // Select an endpoint whose provider supports ungrouping (consistent with capability-based joinGroup).
+    for (const ep of member.endpoints) {
+      const prov = this.providers.get(ep.protocol);
+      if (prov?.leaveGroup) {
+        await prov.leaveGroup(ep);
+        this.updateRuntime(memberPlayerId, { groupCoordinatorId: null, groupId: null, groupMemberIds: undefined });
+        return;
+      }
+    }
+    throw new Error(`Player "${member.name}" does not support ungrouping`);
   }
 
   private notify(players?: MergedPlayer[]) {

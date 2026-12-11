@@ -20,13 +20,18 @@ function getControlUrl(ep: DiscoveredEndpoint, key: 'avTransportUrl' | 'renderin
 export class DlnaPlayerProvider implements PlayerProvider {
   readonly protocol = 'dlna' as const;
   readonly label = 'DLNA / UPnP';
+  private readonly allowLoopback: boolean;
+
+  constructor(opts: { allowLoopback?: boolean } = {}) {
+    this.allowLoopback = Boolean(opts.allowLoopback);
+  }
 
   async discover(timeoutMs = 1800): Promise<DiscoveredEndpoint[]> {
     const hits = await ssdpSearch('urn:schemas-upnp-org:device:MediaRenderer:1', timeoutMs);
     const out: DiscoveredEndpoint[] = [];
     const settled = await Promise.allSettled(
       hits.map(async (hit) => {
-        const desc = await fetchUpnpDescription(hit.location);
+        const desc = await fetchUpnpDescription(hit.location, 2500, { allowLoopback: this.allowLoopback });
         if (!desc) return null;
         const avt = desc.services.find((s) => /AVTransport/i.test(s.serviceType));
         if (!avt) return null;
@@ -69,7 +74,7 @@ export class DlnaPlayerProvider implements PlayerProvider {
       `http://${host}:${port}/dmr.xml`,
     ];
     for (const loc of candidates) {
-      const desc = await fetchUpnpDescription(loc, 1800);
+      const desc = await fetchUpnpDescription(loc, 1800, { allowLoopback: this.allowLoopback });
       const avt = desc?.services.find((s) => /AVTransport/i.test(s.serviceType));
       if (desc && avt) {
         const rc = desc.services.find((s) => /RenderingControl/i.test(s.serviceType));
@@ -97,7 +102,7 @@ export class DlnaPlayerProvider implements PlayerProvider {
     return null;
   }
 
-  async playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<void> {
+  async playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<{ positionSec?: number }> {
     const avtUrl = getControlUrl(ep, 'avTransportUrl');
     const avtType = ep.metadata?.avTransportType || AVT_SVC;
     const didl = buildDidlLiteMetadata({
@@ -113,29 +118,36 @@ export class DlnaPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       CurrentURI: req.streamUrl,
       CurrentURIMetaData: didl,
-    });
-    await upnpSoapAction(avtUrl, avtType, 'Play', { InstanceID: 0, Speed: 1 });
+    }, 5000, { allowLoopback: this.allowLoopback });
+    await upnpSoapAction(avtUrl, avtType, 'Play', { InstanceID: 0, Speed: 1 }, 5000, { allowLoopback: this.allowLoopback });
     if (req.startSec && req.startSec > 1) {
-      await this.seek(ep, req.startSec).catch(() => undefined);
+      try {
+        await this.seek(ep, req.startSec);
+        return { positionSec: req.startSec };
+      } catch {
+        // Playback started at 0s even though Seek failed; report actual applied position.
+        return { positionSec: 0 };
+      }
     }
+    return { positionSec: 0 };
   }
 
   async pause(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = getControlUrl(ep, 'avTransportUrl');
     const avtType = ep.metadata?.avTransportType || AVT_SVC;
-    await upnpSoapAction(avtUrl, avtType, 'Pause', { InstanceID: 0 });
+    await upnpSoapAction(avtUrl, avtType, 'Pause', { InstanceID: 0 }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async resume(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = getControlUrl(ep, 'avTransportUrl');
     const avtType = ep.metadata?.avTransportType || AVT_SVC;
-    await upnpSoapAction(avtUrl, avtType, 'Play', { InstanceID: 0, Speed: 1 });
+    await upnpSoapAction(avtUrl, avtType, 'Play', { InstanceID: 0, Speed: 1 }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async stop(ep: DiscoveredEndpoint): Promise<void> {
     const avtUrl = getControlUrl(ep, 'avTransportUrl');
     const avtType = ep.metadata?.avTransportType || AVT_SVC;
-    await upnpSoapAction(avtUrl, avtType, 'Stop', { InstanceID: 0 });
+    await upnpSoapAction(avtUrl, avtType, 'Stop', { InstanceID: 0 }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async seek(ep: DiscoveredEndpoint, sec: number): Promise<void> {
@@ -145,7 +157,7 @@ export class DlnaPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       Unit: 'REL_TIME',
       Target: formatUpnpTime(sec),
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async setVolume(ep: DiscoveredEndpoint, volume: number): Promise<void> {
@@ -156,7 +168,7 @@ export class DlnaPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       Channel: 'Master',
       DesiredVolume: vol100,
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 
   async setMute(ep: DiscoveredEndpoint, muted: boolean): Promise<void> {
@@ -166,6 +178,6 @@ export class DlnaPlayerProvider implements PlayerProvider {
       InstanceID: 0,
       Channel: 'Master',
       DesiredMute: muted ? 1 : 0,
-    });
+    }, 5000, { allowLoopback: this.allowLoopback });
   }
 }

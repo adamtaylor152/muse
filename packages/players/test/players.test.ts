@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  assertSafeSpeakerUrl,
   buildDidlLiteMetadata,
   buildMdnsPtrQuery,
+  buildMdnsQuery,
   decodeCastMessage,
   encodeCastPacket,
   mergePhysicalEndpoints,
@@ -134,4 +136,73 @@ test('CastV2 protobuf CastMessage encode/decode and mDNS PTR query builder round
   const parsed = parseMdnsPacket(query);
   assert.ok(parsed);
   assert.equal(parsed.ptrs.length, 0);
+  const srvQuery = buildMdnsQuery('LivingRoom._googlecast._tcp.local', 33);
+  assert.ok(srvQuery.length > 16);
+});
+
+test('SSRF destination policy, UPnP relative URLBase resolution, MAC identity preservation, and explicit null ungrouping', async () => {
+  await assert.rejects(() => assertSafeSpeakerUrl('http://127.0.0.1:1400/xml/device_description.xml'));
+  await assert.rejects(() => assertSafeSpeakerUrl('http://169.254.169.254/latest/meta-data/'));
+  await assert.rejects(() => assertSafeSpeakerUrl('http://localhost:4000/api/health'));
+  const lanOk = await assertSafeSpeakerUrl('http://192.168.1.40:1400/xml/device_description.xml');
+  assert.equal(lanOk.hostname, '192.168.1.40');
+
+  // Relative UPnP controlURL must resolve against description path (and URLBase when present)
+  const relDesc = parseUpnpDeviceXml(
+    `<root><device><friendlyName>AV Receiver</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>AVTransport/control</controlURL></service></serviceList></device></root>`,
+    'http://192.168.1.50:8080/xml/description.xml',
+  );
+  assert.equal(relDesc?.services[0]?.controlUrl, 'http://192.168.1.50:8080/xml/AVTransport/control');
+
+  // Later MAC discovery preserves the canonical IP-based player ID & retains live group state when static attaches
+  const now = new Date().toISOString();
+  const knownIds = new Map<string, string>();
+  const ipOnly = mergePhysicalEndpoints([{
+    protocol: 'sonos',
+    endpointId: 'sonos:192.168.1.90:1400',
+    name: 'Patio',
+    host: '192.168.1.90',
+    port: 1400,
+    capabilities: ['play', 'pause', 'stop', 'volume', 'group'],
+    staticConfigId: 'cfg-1',
+    lastSeenAt: now,
+  }], { knownIds });
+  const initialId = ipOnly[0]!.id;
+
+  const afterMacScan = mergePhysicalEndpoints([
+    {
+      protocol: 'sonos',
+      endpointId: 'RINCON_99887766554401400',
+      name: 'Patio',
+      host: '192.168.1.90',
+      port: 1400,
+      mac: '998877665544',
+      groupId: 'RINCON_111:1',
+      groupCoordinatorId: 'RINCON_111',
+      capabilities: ['play', 'pause', 'stop', 'volume', 'group'],
+      lastSeenAt: now,
+    },
+    {
+      protocol: 'sonos',
+      endpointId: 'RINCON_99887766554401400',
+      name: 'Patio Custom',
+      host: '192.168.1.90',
+      port: 1400,
+      mac: '998877665544',
+      capabilities: ['play', 'pause', 'stop', 'volume', 'group'],
+      staticConfigId: 'cfg-1',
+      lastSeenAt: now,
+    },
+  ], { knownIds });
+  assert.equal(afterMacScan.length, 1);
+  assert.equal(afterMacScan[0]!.id, initialId, 'Canonical ID must remain stable after MAC discovery');
+  assert.equal(afterMacScan[0]!.groupCoordinatorId, 'RINCON_111', 'Static attachment must retain discovered group state');
+
+  // Explicit null in runtime overlay clears discovered group state after ungrouping
+  const ungrouped = mergePhysicalEndpoints(afterMacScan[0]!.endpoints, {
+    knownIds,
+    runtime: new Map([[initialId, { groupId: null, groupCoordinatorId: null }]]),
+  });
+  assert.equal(ungrouped[0]!.groupId, null);
+  assert.equal(ungrouped[0]!.groupCoordinatorId, null);
 });

@@ -82,10 +82,10 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({
-  db, tmdb, fetch: fetchImpl, probeFetch, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner,
+  db, tmdb, fetch: fetchImpl, probeFetch, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers,
 }: {
   db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; probeFetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
-  overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner;
+  overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner; allowLoopbackSpeakers?: boolean;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
@@ -196,7 +196,7 @@ export function buildApp({
   musicSocialRoutes(app, { db });
   musicStudioRoutes(app, { db, fetch: musicFetch });
   musicAudioRoutes(app, { db });
-  musicConnectRoutes(app, { db });
+  musicConnectRoutes(app, { db, allowLoopbackSpeakers });
   musicAutomationRoutes(app, { db, agg, fetch: musicFetch });
   openSubsonicAndScrobbleRoutes(app, { db, fetch: fetchImpl });
   moviesTvPowerRoutes(app, { db });
@@ -640,11 +640,26 @@ export function openApi(routes: RouteInfo[]) {
     };
     const pathParams = [...r.url.matchAll(/:(\w+)/g)].map((m) => m[1]!);
     const declared = params('path', s.params);
+    const isHardwareStream = path === '/api/music/players/stream/{token}';
     const op = {
       tags: [path.split('/')[2]],
+      ...(isHardwareStream
+        ? {
+            description: 'Capability-authenticated audio stream for hardware speakers (Sonos, Google Cast, DLNA, Jukebox). Authenticated solely by the revocable stream token in the path; no session cookie or X-Api-Key is required.',
+            security: [],
+          }
+        : {}),
       parameters: [
         ...declared,
-        ...pathParams.filter((p) => !declared.some((d) => d.name === p)).map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })),
+        ...pathParams.filter((p) => !declared.some((d) => d.name === p)).map((name) => ({
+          name,
+          in: 'path',
+          required: true,
+          ...(isHardwareStream && name === 'token'
+            ? { description: 'Revocable capability token (optionally suffixed with .ext) minted by Muse for the active hardware playback session.' }
+            : {}),
+          schema: { type: 'string' },
+        })),
         ...params('query', s.querystring),
       ],
       ...(s.body ? { requestBody: { required: true, content: { 'application/json': { schema: s.body } } } } : {}),

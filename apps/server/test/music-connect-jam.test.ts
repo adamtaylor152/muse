@@ -35,7 +35,7 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
 
     const client = await pool.connect();
     try { await migrate(client); } finally { client.release(); }
-    app = await buildApp({ db: pool });
+    app = await buildApp({ db: pool, allowLoopbackSpeakers: true });
 
     // Start a lightweight mock Sonos speaker HTTP server on localhost to verify real UPnP SOAP calls!
     const soapCalls: Array<{ action: string; body: string }> = [];
@@ -145,8 +145,34 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
       headers: { range: 'bytes=0-15' },
     });
     assert.equal(streamRes.statusCode, 206);
+    assert.equal(streamRes.headers['cache-control'], 'no-store');
     assert.equal(streamRes.rawPayload.length, 16);
     assert.equal(streamRes.rawPayload.subarray(0, 4).toString('utf8'), 'fLaC');
+
+    // OpenAPI spec documents hardware stream as capability-authenticated (security: [])
+    const specRes = await app.inject({ method: 'GET', url: '/api/openapi.json' });
+    assert.equal(specRes.statusCode, 200);
+    const streamOp = specRes.json().paths['/api/music/players/stream/{token}']?.get;
+    assert.deepEqual(streamOp?.security, []);
+
+    // Config PATCH preserves omitted fields and can re-enable a disabled player
+    const disableRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/music/players/${encodeURIComponent(sonosPlayer.id)}/config`,
+      payload: { preferredProtocol: 'sonos', enabled: false },
+    });
+    assert.equal(disableRes.statusCode, 200);
+    assert.ok(!(disableRes.json().players as Array<{ id: string }>).some((p) => p.id === sonosPlayer.id));
+
+    const reenableRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/music/players/${encodeURIComponent(sonosPlayer.id)}/config`,
+      payload: { customName: 'Studio Sonos', enabled: true },
+    });
+    assert.equal(reenableRes.statusCode, 200);
+    const reenabled = (reenableRes.json().players as Array<{ id: string; name: string; primaryProtocol: string }>).find((p) => p.id === sonosPlayer.id);
+    assert.equal(reenabled?.name, 'Studio Sonos');
+    assert.equal(reenabled?.primaryProtocol, 'sonos');
 
     // Volume + Stop revokes token cleanly
     const volRes = await app.inject({
@@ -171,6 +197,13 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
     assert.equal(delStatic.statusCode, 200);
 
     // 3. Muse Jam collaborative live session lifecycle
+    const badTargetJam = await app.inject({
+      method: 'POST',
+      url: '/api/music/jam',
+      payload: { title: 'Ghost Jam', targetPlayerId: 'connect:nonexistent_device' },
+    });
+    assert.equal(badTargetJam.statusCode, 404);
+
     const jamCreate = await app.inject({
       method: 'POST',
       url: '/api/music/jam',
@@ -185,6 +218,16 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
     assert.equal(jamCreate.statusCode, 201);
     const jamCode = jamCreate.json().code as string;
     assert.equal(jamCode.length, 6);
+
+    const badAlbumAdd = await app.inject({
+      method: 'POST',
+      url: `/api/music/jam/${jamCode}/queue`,
+      payload: {
+        op: 'add',
+        track: { key: 't-bad', title: 'Bad Album', artist: 'Nova', album: 12345 },
+      },
+    });
+    assert.equal(badAlbumAdd.statusCode, 400);
 
     const jamAdd = await app.inject({
       method: 'POST',

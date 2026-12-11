@@ -108,6 +108,8 @@ type CastSessionState = {
   mediaSessionId: number | null;
 };
 
+const CAST_ERROR_TYPES = new Set(['LOAD_FAILED', 'LOAD_CANCELLED', 'INVALID_REQUEST', 'INVALID_PLAYER_STATE']);
+
 /** Executes a short-lived CastV2 TLS control session against a Cast speaker. */
 async function withCastSession<T>(
   host: string,
@@ -170,33 +172,42 @@ async function withCastSession<T>(
       done(err);
     });
     sock.on('data', (chunk: Buffer) => {
-      rxBuf = Buffer.concat([rxBuf, chunk]);
-      while (rxBuf.length >= 4) {
-        const frameLen = rxBuf.readUInt32BE(0);
-        if (frameLen > 1024 * 1024) {
-          clearTimeout(outerTimer);
-          done(new Error('Oversized CastV2 frame'));
-          return;
-        }
-        if (rxBuf.length < 4 + frameLen) break;
-        const frameBody = rxBuf.subarray(4, 4 + frameLen);
-        rxBuf = rxBuf.subarray(4 + frameLen);
-        const msg = decodeCastMessage(frameBody);
-        if (!msg) continue;
-        let parsed: Record<string, unknown> = {};
-        try { parsed = JSON.parse(msg.payloadUtf8 || '{}') as Record<string, unknown>; } catch { /* ignore */ }
-        if (msg.namespace === NS_HEARTBEAT && parsed.type === 'PING') {
-          send(CAST_RECEIVER, NS_HEARTBEAT, { type: 'PONG' });
-          continue;
-        }
-        for (let i = waiters.length - 1; i >= 0; i--) {
-          const w = waiters[i]!;
-          if (w.predicate(msg, parsed)) {
-            waiters.splice(i, 1);
-            clearTimeout(w.timer);
-            w.resolve(parsed);
+      try {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+        while (rxBuf.length >= 4) {
+          const frameLen = rxBuf.readUInt32BE(0);
+          if (frameLen > 1024 * 1024) {
+            clearTimeout(outerTimer);
+            done(new Error('Oversized CastV2 frame'));
+            return;
+          }
+          if (rxBuf.length < 4 + frameLen) break;
+          const frameBody = rxBuf.subarray(4, 4 + frameLen);
+          rxBuf = rxBuf.subarray(4 + frameLen);
+          const msg = decodeCastMessage(frameBody);
+          if (!msg) continue;
+          let rawParsed: unknown = {};
+          try { rawParsed = JSON.parse(msg.payloadUtf8 || '{}'); } catch { continue; }
+          if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) continue;
+          const parsed = rawParsed as Record<string, unknown>;
+          if (msg.namespace === NS_HEARTBEAT && parsed.type === 'PING') {
+            send(CAST_RECEIVER, NS_HEARTBEAT, { type: 'PONG' });
+            continue;
+          }
+          for (let i = waiters.length - 1; i >= 0; i--) {
+            const w = waiters[i]!;
+            let matched = false;
+            try { matched = w.predicate(msg, parsed); } catch { matched = false; }
+            if (matched) {
+              waiters.splice(i, 1);
+              clearTimeout(w.timer);
+              w.resolve(parsed);
+            }
           }
         }
+      } catch (err) {
+        clearTimeout(outerTimer);
+        done(err instanceof Error ? err : new Error('Malformed Cast frame'));
       }
     });
 
@@ -264,12 +275,18 @@ export class CastPlayerProvider implements PlayerProvider {
       const launchId = nextReqId();
       const statusP = waitFor((m, d) =>
         m.namespace === NS_RECEIVER
-        && d.type === 'RECEIVER_STATUS'
-        && Array.isArray((d.status as { applications?: unknown[] } | undefined)?.applications)
-        && ((d.status as { applications: Array<{ appId?: string }> }).applications.some((a) => a.appId === DEFAULT_MEDIA_RECEIVER_APP_ID)),
+        && (
+          (d.type === 'RECEIVER_STATUS'
+            && Array.isArray((d.status as { applications?: unknown[] } | undefined)?.applications)
+            && ((d.status as { applications: Array<{ appId?: string }> }).applications.some((a) => a.appId === DEFAULT_MEDIA_RECEIVER_APP_ID)))
+          || (CAST_ERROR_TYPES.has(String(d.type ?? '')) && d.requestId === launchId)
+        ),
       );
       send(CAST_RECEIVER, NS_RECEIVER, { type: 'LAUNCH', appId: DEFAULT_MEDIA_RECEIVER_APP_ID, requestId: launchId });
       const statusData = await statusP;
+      if (CAST_ERROR_TYPES.has(String(statusData.type ?? ''))) {
+        throw new Error(`Google Cast "${ep.name}" rejected launch (${String(statusData.type)})`);
+      }
       const apps = ((statusData.status as { applications?: Array<{ appId?: string; transportId?: string }> })?.applications) ?? [];
       const app = apps.find((a) => a.appId === DEFAULT_MEDIA_RECEIVER_APP_ID);
       const transportId = app?.transportId;
@@ -277,7 +294,10 @@ export class CastPlayerProvider implements PlayerProvider {
 
       send(transportId, NS_CONNECTION, { type: 'CONNECT' });
       const loadId = nextReqId();
-      const mediaStatusP = waitFor((m, d) => m.namespace === NS_MEDIA && d.type === 'MEDIA_STATUS', 5000);
+      const mediaStatusP = waitFor((m, d) =>
+        m.namespace === NS_MEDIA
+        && (d.type === 'MEDIA_STATUS' || (CAST_ERROR_TYPES.has(String(d.type ?? '')) && d.requestId === loadId)),
+      5000);
       send(transportId, NS_MEDIA, {
         type: 'LOAD',
         requestId: loadId,
@@ -297,7 +317,10 @@ export class CastPlayerProvider implements PlayerProvider {
           },
         },
       });
-      const mediaStatus = await mediaStatusP.catch((): Record<string, unknown> => ({}));
+      const mediaStatus = await mediaStatusP;
+      if (CAST_ERROR_TYPES.has(String(mediaStatus.type ?? ''))) {
+        throw new Error(`Google Cast "${ep.name}" failed to load media (${String(mediaStatus.reason ?? mediaStatus.type)})`);
+      }
       const firstStatus = Array.isArray(mediaStatus.status) ? (mediaStatus.status[0] as { mediaSessionId?: number } | undefined) : undefined;
       this.sessions.set(ep.endpointId, {
         transportId,
@@ -308,31 +331,66 @@ export class CastPlayerProvider implements PlayerProvider {
 
   private async sendMediaCommand(ep: DiscoveredEndpoint, payload: Record<string, unknown>): Promise<void> {
     await withCastSession(ep.host, ep.port || 8009, async ({ send, waitFor, nextReqId }) => {
-      let cached = this.sessions.get(ep.endpointId);
-      if (!cached?.transportId || cached.mediaSessionId == null) {
+      const refreshSession = async (): Promise<CastSessionState> => {
         const statusId = nextReqId();
         const recvP = waitFor((m, d) => m.namespace === NS_RECEIVER && d.type === 'RECEIVER_STATUS', 3000);
         send(CAST_RECEIVER, NS_RECEIVER, { type: 'GET_STATUS', requestId: statusId });
         const recv = await recvP;
         const apps = ((recv.status as { applications?: Array<{ transportId?: string }> })?.applications) ?? [];
         const transportId = apps[0]?.transportId ?? null;
-        if (!transportId) return;
+        if (!transportId) {
+          this.sessions.delete(ep.endpointId);
+          throw new Error(`Google Cast "${ep.name}" has no active media application`);
+        }
         send(transportId, NS_CONNECTION, { type: 'CONNECT' });
         const msId = nextReqId();
         const msP = waitFor((m, d) => m.namespace === NS_MEDIA && d.type === 'MEDIA_STATUS', 3000);
         send(transportId, NS_MEDIA, { type: 'GET_STATUS', requestId: msId });
-        const ms = await msP.catch((): Record<string, unknown> => ({}));
+        const ms = await msP;
         const first = Array.isArray(ms.status) ? (ms.status[0] as { mediaSessionId?: number } | undefined) : undefined;
-        cached = { transportId, mediaSessionId: typeof first?.mediaSessionId === 'number' ? first.mediaSessionId : null };
-        this.sessions.set(ep.endpointId, cached);
+        const next: CastSessionState = {
+          transportId,
+          mediaSessionId: typeof first?.mediaSessionId === 'number' ? first.mediaSessionId : null,
+        };
+        if (next.mediaSessionId == null) {
+          this.sessions.delete(ep.endpointId);
+          throw new Error(`Google Cast "${ep.name}" has no active media session`);
+        }
+        this.sessions.set(ep.endpointId, next);
+        return next;
+      };
+
+      const dispatch = async (session: CastSessionState): Promise<Record<string, unknown>> => {
+        send(session.transportId!, NS_CONNECTION, { type: 'CONNECT' });
+        const cmdId = nextReqId();
+        const ackP = waitFor((m, d) =>
+          m.namespace === NS_MEDIA
+          && (d.type === 'MEDIA_STATUS' || (CAST_ERROR_TYPES.has(String(d.type ?? '')) && d.requestId === cmdId)),
+        3500);
+        send(session.transportId!, NS_MEDIA, {
+          ...payload,
+          mediaSessionId: session.mediaSessionId,
+          requestId: cmdId,
+        });
+        return ackP;
+      };
+
+      // Always refresh if no cached session; if cached session returns an invalid-session error,
+      // invalidate cache, refresh active session once, and retry.
+      let session = this.sessions.get(ep.endpointId);
+      let usedCached = Boolean(session?.transportId && session.mediaSessionId != null);
+      if (!usedCached) {
+        session = await refreshSession();
       }
-      if (!cached.transportId || cached.mediaSessionId == null) return;
-      send(cached.transportId, NS_CONNECTION, { type: 'CONNECT' });
-      send(cached.transportId, NS_MEDIA, {
-        ...payload,
-        mediaSessionId: cached.mediaSessionId,
-        requestId: nextReqId(),
-      });
+      let resp = await dispatch(session!);
+      if (CAST_ERROR_TYPES.has(String(resp.type ?? '')) && usedCached) {
+        this.sessions.delete(ep.endpointId);
+        session = await refreshSession();
+        resp = await dispatch(session);
+      }
+      if (CAST_ERROR_TYPES.has(String(resp.type ?? ''))) {
+        throw new Error(`Google Cast "${ep.name}" rejected ${String(payload.type ?? 'command')} (${String(resp.reason ?? resp.type)})`);
+      }
     });
   }
 
@@ -357,18 +415,30 @@ export class CastPlayerProvider implements PlayerProvider {
     const level = Math.max(0, Math.min(1, volume));
     await withCastSession(ep.host, ep.port || 8009, async ({ send, waitFor, nextReqId }) => {
       const rid = nextReqId();
-      const ack = waitFor((m, d) => m.namespace === NS_RECEIVER && d.type === 'RECEIVER_STATUS', 2500);
+      const ack = waitFor((m, d) =>
+        m.namespace === NS_RECEIVER
+        && (d.type === 'RECEIVER_STATUS' || (CAST_ERROR_TYPES.has(String(d.type ?? '')) && d.requestId === rid)),
+      3000);
       send(CAST_RECEIVER, NS_RECEIVER, { type: 'SET_VOLUME', volume: { level }, requestId: rid });
-      await ack.catch(() => undefined);
+      const res = await ack;
+      if (CAST_ERROR_TYPES.has(String(res.type ?? ''))) {
+        throw new Error(`Google Cast "${ep.name}" rejected volume change (${String(res.type)})`);
+      }
     });
   }
 
   async setMute(ep: DiscoveredEndpoint, muted: boolean): Promise<void> {
     await withCastSession(ep.host, ep.port || 8009, async ({ send, waitFor, nextReqId }) => {
       const rid = nextReqId();
-      const ack = waitFor((m, d) => m.namespace === NS_RECEIVER && d.type === 'RECEIVER_STATUS', 2500);
+      const ack = waitFor((m, d) =>
+        m.namespace === NS_RECEIVER
+        && (d.type === 'RECEIVER_STATUS' || (CAST_ERROR_TYPES.has(String(d.type ?? '')) && d.requestId === rid)),
+      3000);
       send(CAST_RECEIVER, NS_RECEIVER, { type: 'SET_VOLUME', volume: { muted }, requestId: rid });
-      await ack.catch(() => undefined);
+      const res = await ack;
+      if (CAST_ERROR_TYPES.has(String(res.type ?? ''))) {
+        throw new Error(`Google Cast "${ep.name}" rejected mute change (${String(res.type)})`);
+      }
     });
   }
 }
