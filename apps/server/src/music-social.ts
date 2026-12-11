@@ -123,7 +123,7 @@ async function fetchPlaylistDetail(db: pg.Pool, playlist: PlaylistRow, user: Use
             limit 1
          ) rf on true
         where t.playlist_id = $1
-        order by t.position asc, t.added_at asc`,
+        order by t.position asc, t.added_at asc, t.id asc`,
       [playlist.id],
     ),
   ]);

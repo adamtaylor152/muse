@@ -1308,9 +1308,24 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       },
     },
   }, async (req) => {
+    const ELRC_WORD_RE = /<\d{1,3}:\d{2}(?:\.\d{1,3})?>[^\r\n<]*\S/;
+    let offsetMs: number | null = null;
+    let offsetUnavailable = false;
     if (req.query.fileId) {
+      try {
+        const { rows: [offRow] } = await db.query<{ offset_ms: number }>(
+          `select offset_ms from music_lyric_offset where file_id = $1`,
+          [req.query.fileId],
+        );
+        if (offRow && Number.isFinite(offRow.offset_ms)) offsetMs = offRow.offset_ms;
+      } catch {
+        offsetUnavailable = true;
+      }
       const local = await readLocalLrcForFile(db, req.query.fileId);
-      if (local) return local;
+      if (local) {
+        const hasWordSync = Boolean(local.syncedLyrics && ELRC_WORD_RE.test(local.syncedLyrics));
+        return { ...local, offsetMs, offsetUnavailable, hasWordSync };
+      }
     }
     const rawDuration = req.query.duration;
     const durationSec = rawDuration && rawDuration > 0
@@ -1341,8 +1356,10 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       },
       'lrclib',
     );
-    if ('found' in data && data.found === false) return { found: false, plainLyrics: null, syncedLyrics: null, instrumental: false };
-    return { found: true, ...data };
+    if ('found' in data && data.found === false) return { found: false, plainLyrics: null, syncedLyrics: null, instrumental: false, offsetMs, offsetUnavailable, hasWordSync: false };
+    const synced = 'syncedLyrics' in data && typeof data.syncedLyrics === 'string' ? data.syncedLyrics : null;
+    const hasWordSync = Boolean(synced && ELRC_WORD_RE.test(synced));
+    return { found: true, ...data, offsetMs, offsetUnavailable, hasWordSync };
   });
 
   /** Keyless 30-second audio preview URL for any track via iTunes Search API, cached in api_cache. */

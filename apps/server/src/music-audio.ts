@@ -11,9 +11,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
-import { enqueue, publish } from './jobs.ts';
-import { AUDIO_MIME, streamableAudioSql } from './music.ts';
+import { enqueue, getSetting, publish } from './jobs.ts';
+import { AUDIO_MIME, COVER, streamableAudioSql } from './music.ts';
 import { cacheDir } from './paths.ts';
+import { refreshPlays } from './plays.ts';
 
 const execFileP = promisify(execFile);
 const TARGET_LUFS = -14.0;
@@ -738,5 +739,393 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
     }
     await enqueue(db, 'analyze-audio', { limit: req.query.limit ?? 25 }, { dedupeKey: 'analyze-audio:manual' });
     return { ok: true, mode: 'queued' };
+  });
+
+  /** Save or clear a per-track lyric timing offset (±15,000 ms) for synced LRC / word-by-word ELRC playback. */
+  app.put<{ Params: { fileId: string }; Body: { offsetMs: number } }>('/api/music/lyrics/offset/:fileId', {
+    schema: {
+      params: { type: 'object', properties: { fileId: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        required: ['offsetMs'],
+        additionalProperties: false,
+        properties: { offsetMs: { type: 'integer', minimum: -15_000, maximum: 15_000 } },
+      },
+    },
+  }, async (req, reply) => {
+    const { rows: [fRow] } = await db.query<{ id: string }>(
+      `select f.id from file f join work w on w.id = f.work_id
+        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+      [req.params.fileId],
+    );
+    if (!fRow) return reply.code(404).send({ error: 'Audio file not found in library' });
+    const offsetMs = Math.max(-15_000, Math.min(15_000, Math.round(req.body.offsetMs)));
+    await db.query(
+      `insert into music_lyric_offset (file_id, offset_ms, updated_by, updated_at)
+       values ($1, $2, $3, now())
+       on conflict (file_id) do update set
+         offset_ms = excluded.offset_ms,
+         updated_by = excluded.updated_by,
+         updated_at = now()`,
+      [fRow.id, offsetMs, req.user?.id ?? 'local'],
+    );
+    return { fileId: fRow.id, offsetMs };
+  });
+
+  /** Offline PWA bundle manifest for a playlist, album, or Liked Songs collection. */
+  app.get<{
+    Querystring: { kind: 'playlist' | 'album' | 'liked'; id?: string; mbid?: string; profile?: StreamProfile };
+  }>('/api/music/offline/manifest', {
+    schema: {
+      querystring: {
+        type: 'object',
+        required: ['kind'],
+        additionalProperties: false,
+        properties: {
+          kind: { enum: ['playlist', 'album', 'liked'] },
+          id: { type: 'string', format: 'uuid' },
+          mbid: { type: 'string', pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' },
+          profile: { enum: ['original', 'high', 'medium', 'low'] },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const profile: StreamProfile = req.query.profile ?? 'high';
+    const spec = resolveTranscodeSpec({ profile });
+    const streamable = streamableAudioSql('f');
+
+    type RawOfflineRow = {
+      file_id: string;
+      work_id: string;
+      path: string;
+      size: string | number | null;
+      facts: Record<string, unknown> | null;
+      title: string;
+      artist_name: string;
+      album_title: string | null;
+      cover_url: string | null;
+      mbid: string | null;
+      album_mbid: string | null;
+      duration_ms: number | null;
+    };
+
+    const resolveCover = (storedCover: string | null, albumMbid: string | null) =>
+      storedCover || (albumMbid ? COVER(albumMbid) : null);
+
+    const buildTrack = (r: RawOfflineRow) => {
+      const mi = (r.facts?.mediaInfo as Record<string, unknown> | undefined) ?? {};
+      const audioFormat = (typeof mi.musicFormat === 'string' && mi.musicFormat) || extname(r.path).replace(/^\./, '').toLowerCase() || null;
+      const bitDepth = typeof mi.audioBitDepth === 'number' ? mi.audioBitDepth : null;
+      const sampleRateKhz = typeof mi.audioSampleRateKhz === 'number' ? mi.audioSampleRateKhz : null;
+      const bitrateKbps = typeof mi.bitrateKbps === 'number' ? mi.bitrateKbps : null;
+      const rawSize = r.size != null ? Number(r.size) : null;
+      const durSec = r.duration_ms && r.duration_ms > 0 ? r.duration_ms / 1000 : 210;
+      const estBytes = spec
+        ? Math.round((spec.bitrateKbps * 1000 / 8) * durSec)
+        : (rawSize && Number.isFinite(rawSize) ? rawSize : Math.round(350_000 * durSec));
+      const streamUrl = profile === 'original'
+        ? `api/music/stream/${encodeURIComponent(r.file_id)}`
+        : `api/music/stream/${encodeURIComponent(r.file_id)}?profile=${encodeURIComponent(profile)}`;
+      const lyricsQs = new URLSearchParams({
+        artist: r.artist_name,
+        title: r.title,
+        ...(r.album_title ? { album: r.album_title } : {}),
+        ...(r.duration_ms ? { duration: String(Math.round(r.duration_ms / 1000)) } : {}),
+        fileId: r.file_id,
+      }).toString();
+      return {
+        key: `file:${r.file_id}`,
+        fileId: r.file_id,
+        workId: r.work_id,
+        mbid: r.mbid,
+        albumMbid: r.album_mbid,
+        title: r.title,
+        artist: r.artist_name,
+        album: r.album_title,
+        coverUrl: resolveCover(r.cover_url, r.album_mbid),
+        durationMs: r.duration_ms,
+        audioFormat,
+        bitDepth,
+        sampleRateKhz,
+        bitrateKbps,
+        sizeBytes: estBytes,
+        streamUrl,
+        audioMetaUrl: `api/music/tracks/${encodeURIComponent(r.file_id)}/audio-meta`,
+        lyricsUrl: `api/music/lyrics?${lyricsQs}`,
+      };
+    };
+
+    let bundleKey = '';
+    let title = '';
+    let subtitle = '';
+    let coverUrl: string | null = null;
+    let rows: RawOfflineRow[] = [];
+
+    if (req.query.kind === 'liked') {
+      const ownerKey = req.user?.id ?? 'local';
+      bundleKey = 'liked';
+      title = 'Liked Songs';
+      subtitle = 'Your hearted tracks';
+      const q = await db.query<RawOfflineRow>(
+        `select f.id as file_id, f.work_id, f.path, f.size, f.facts,
+                coalesce(ml.title, u.title, w.title) as title,
+                coalesce(ml.artist_name, w.metadata->>'artistName', 'Unknown Artist') as artist_name,
+                coalesce(ml.album_title, case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end) as album_title,
+                coalesce(ml.cover_url, nullif(w.metadata->>'poster_path', '')) as cover_url,
+                ml.mbid,
+                coalesce(ml.album_mbid, e.value, nullif(w.metadata->>'albumMbid', '')) as album_mbid,
+                coalesce(ml.duration_ms, (u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as duration_ms
+           from music_like ml
+           join file f on f.id = ml.file_id
+           join work w on w.id = f.work_id
+           left join unit u on u.id = f.unit_ids[1]
+           left join lateral (
+             select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
+           ) e on true
+          where ml.owner_key = $1 and ml.kind = 'track' and ml.file_id is not null
+            and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+            and ${streamable}
+          order by ml.created_at desc
+          limit 250`,
+        [ownerKey],
+      );
+      rows = q.rows;
+      coverUrl = rows[0] ? resolveCover(rows[0].cover_url, rows[0].album_mbid) : null;
+    } else if (req.query.kind === 'playlist') {
+      if (!req.query.id) return reply.code(400).send({ error: 'id is required for playlist offline manifest' });
+      const { rows: [pl] } = await db.query<{ id: string; title: string; owner_id: string | null; is_shared: boolean; owner_name: string | null }>(
+        `select p.id, p.title, p.owner_id, p.is_shared, u.username as owner_name
+           from music_playlist p left join app_user u on u.id = p.owner_id
+          where p.id = $1`,
+        [req.query.id],
+      );
+      if (!pl) return reply.code(404).send({ error: 'Playlist not found' });
+      if (req.user && !can(req.user, 'admin') && !pl.is_shared && pl.owner_id !== req.user.id) {
+        const { rows: [mem] } = await db.query<{ user_id: string }>(
+          `select user_id from music_playlist_member where playlist_id = $1 and user_id = $2`,
+          [pl.id, req.user.id],
+        );
+        if (!mem) return reply.code(403).send({ error: 'Not allowed to download this private playlist' });
+      }
+      bundleKey = `playlist:${pl.id}`;
+      title = pl.title;
+      subtitle = pl.owner_name ? `Playlist by ${pl.owner_name}` : 'Playlist';
+      const q = await db.query<RawOfflineRow>(
+        `select f.id as file_id, f.work_id, f.path, f.size, f.facts,
+                coalesce(t.title, u.title, w.title) as title,
+                coalesce(t.artist_name, w.metadata->>'artistName', 'Unknown Artist') as artist_name,
+                coalesce(t.album_title, case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end) as album_title,
+                coalesce(t.cover_url, nullif(w.metadata->>'poster_path', '')) as cover_url,
+                t.mbid,
+                coalesce(t.album_mbid, e.value, nullif(w.metadata->>'albumMbid', '')) as album_mbid,
+                coalesce(t.duration_ms, (u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as duration_ms
+           from music_playlist_track t
+           join file f on f.id = t.file_id
+           join work w on w.id = f.work_id
+           left join unit u on u.id = f.unit_ids[1]
+           left join lateral (
+             select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
+           ) e on true
+          where t.playlist_id = $1 and t.file_id is not null
+            and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+            and ${streamable}
+          order by t.position asc, t.added_at asc, t.id asc
+          limit 250`,
+        [pl.id],
+      );
+      rows = q.rows;
+      coverUrl = rows[0] ? resolveCover(rows[0].cover_url, rows[0].album_mbid) : null;
+    } else {
+      if (!req.query.id && !req.query.mbid) return reply.code(400).send({ error: 'id or mbid is required for album offline manifest' });
+      const { rows: [album] } = req.query.id
+        ? await db.query<{ id: string; title: string; artist_name: string | null; cover_url: string | null; mbid: string | null }>(
+            `select w.id, w.title, w.metadata->>'artistName' as artist_name,
+                    nullif(w.metadata->>'poster_path', '') as cover_url,
+                    e.value as mbid
+               from work w
+               left join lateral (
+                 select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
+               ) e on true
+              where w.id = $1 and w.kind = 'album' and w.added_at is not null and w.status = 'active'`,
+            [req.query.id],
+          )
+        : await db.query<{ id: string; title: string; artist_name: string | null; cover_url: string | null; mbid: string | null }>(
+            `select w.id, w.title, w.metadata->>'artistName' as artist_name,
+                    nullif(w.metadata->>'poster_path', '') as cover_url,
+                    e.value as mbid
+               from external_id e
+               join work w on w.id = e.work_id
+              where e.provider = 'musicbrainz' and e.namespace = 'release_group' and lower(e.value) = lower($1)
+                and w.kind = 'album' and w.added_at is not null and w.status = 'active'
+              limit 1`,
+            [req.query.mbid!],
+          );
+      if (!album) return reply.code(404).send({ error: 'Album not found in library' });
+      bundleKey = `album:${album.mbid ?? album.id}`;
+      title = album.title;
+      subtitle = album.artist_name ?? 'Album';
+      coverUrl = resolveCover(album.cover_url, album.mbid);
+      const q = await db.query<RawOfflineRow>(
+        `select f.id as file_id, f.work_id, f.path, f.size, f.facts,
+                coalesce(u.title, regexp_replace(regexp_replace(f.path, '^.*/', ''), '\\.[^.]+$', '')) as title,
+                coalesce(w.metadata->>'artistName', 'Unknown Artist') as artist_name,
+                w.title as album_title,
+                $2::text as cover_url,
+                null::text as mbid,
+                $3::text as album_mbid,
+                (u.metadata->>'lengthMs')::int as duration_ms
+           from file f
+           join work w on w.id = f.work_id
+           left join unit u on u.id = f.unit_ids[1]
+          where f.work_id = $1 and ${streamable}
+          order by
+            coalesce(case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int end, 1) asc,
+            coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 9999) asc,
+            f.path asc
+          limit 250`,
+        [album.id, coverUrl, album.mbid],
+      );
+      rows = q.rows;
+    }
+
+    const tracks = rows.map(buildTrack);
+    const totalBytesEstimate = tracks.reduce((sum, t) => sum + (t.sizeBytes ?? 0), 0);
+    return {
+      bundleKey,
+      kind: req.query.kind,
+      title,
+      subtitle,
+      coverUrl,
+      profile,
+      totalTracks: tracks.length,
+      totalBytesEstimate,
+      tracks,
+    };
+  });
+
+  /** Batch scrobble endpoint for flushing offline PWA play queues once back online (idempotent via playId). */
+  app.post<{
+    Body: {
+      plays: Array<{
+        playId?: string;
+        fileId: string;
+        listenedMs: number;
+        durationMs?: number | null;
+        title?: string | null;
+        artistName?: string | null;
+        albumTitle?: string | null;
+        playedAt?: string | null;
+      }>;
+    };
+  }>('/api/music/scrobble-play/batch', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['plays'],
+        additionalProperties: false,
+        properties: {
+          plays: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            items: {
+              type: 'object',
+              required: ['fileId', 'listenedMs'],
+              additionalProperties: false,
+              properties: {
+                playId: { type: 'string', minLength: 8, maxLength: 80, pattern: '^[a-zA-Z0-9_-]+$' },
+                fileId: { type: 'string', format: 'uuid' },
+                listenedMs: { type: 'integer', minimum: 5000, maximum: 86_400_000 },
+                durationMs: { type: ['integer', 'null'], minimum: 0, maximum: 86_400_000 },
+                title: { type: ['string', 'null'], maxLength: 300 },
+                artistName: { type: ['string', 'null'], maxLength: 300 },
+                albumTitle: { type: ['string', 'null'], maxLength: 300 },
+                playedAt: { type: ['string', 'null'], maxLength: 64 },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, async (req) => {
+    const account = req.user ? `muse:${req.user.id}` : 'muse:local';
+    const accountName = req.user?.username ?? 'Muse Player';
+    const now = Date.now();
+    const minTs = Date.UTC(2000, 0, 1);
+    const maxTs = now + 5 * 60_000;
+
+    const normalizedIds = [...new Set(req.body.plays.map((p) => p.fileId.toLowerCase()))];
+    const { rows: fileRows } = await db.query<{
+      file_id: string;
+      work_id: string;
+      unit_id: string | null;
+      work_title: string;
+      work_kind: string;
+      artist_name: string | null;
+      album_title: string | null;
+      unit_title: string | null;
+      length_ms: number | null;
+    }>(
+      `select f.id as file_id, w.id as work_id, u.id as unit_id, w.title as work_title, w.kind as work_kind,
+              w.metadata->>'artistName' as artist_name, w.metadata->>'albumTitle' as album_title,
+              u.title as unit_title,
+              coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as length_ms
+         from file f
+         join work w on w.id = f.work_id
+         left join unit u on u.id = f.unit_ids[1]
+        where f.id = any($1::uuid[]) and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+      [normalizedIds],
+    );
+    const byFile = new Map(fileRows.map((r) => [r.file_id.toLowerCase(), r]));
+
+    let recorded = 0;
+    let skipped = 0;
+    let matchedAny = false;
+    let fallbackOffset = 0;
+    for (const p of req.body.plays) {
+      const row = byFile.get(p.fileId.toLowerCase());
+      if (!row) { skipped += 1; continue; }
+      matchedAny = true;
+      const title = p.title?.trim() || row.unit_title || row.work_title;
+      const artistName = p.artistName?.trim() || row.artist_name || 'Unknown Artist';
+      const albumTitle = p.albumTitle?.trim() || (row.work_kind === 'album' ? row.work_title : row.album_title) || null;
+      const durationMs = p.durationMs ?? row.length_ms ?? p.listenedMs;
+      const parsedAt = p.playedAt ? Date.parse(p.playedAt) : NaN;
+      const atDate = Number.isFinite(parsedAt) && parsedAt >= minTs && parsedAt <= maxTs
+        ? new Date(parsedAt)
+        : new Date(now - (fallbackOffset++) * 1000);
+      const session = p.playId ? `muse:play:${p.playId}` : `muse:offline:${randomUUID()}`;
+      const ins = await db.query(
+        `insert into play_event (
+           server_id, session, item_key, account, account_name, media_type,
+           title, show_title, album_title, work_id, unit_id,
+           state, position_ms, duration_ms, watched_ms, decision, player, source, at
+         ) values (
+           null, $1, $2, $3, $4, 'track',
+           $5, $6, $7, $8, $9,
+           'stopped', $10, $11, $12, 'offline cache', $13::jsonb, 'muse_player', $14
+         )
+         on conflict (account, session) where source = 'muse_player' do nothing`,
+        [
+          session, `file:${row.file_id}`, account, accountName,
+          title, artistName, albumTitle, row.work_id, row.unit_id,
+          p.listenedMs, durationMs, p.listenedMs,
+          JSON.stringify({ title: 'Muse Offline PWA', product: 'MUSE' }),
+          atDate.toISOString(),
+        ],
+      );
+      if ((ins.rowCount ?? 0) > 0) recorded += 1;
+    }
+
+    if (matchedAny) {
+      await refreshPlays(db);
+      if (recorded > 0 && req.user) {
+        const lbCfg = await getSetting<{ scrobble?: boolean }>(db, `listenbrainz:${req.user.id}`).catch(() => null);
+        if (lbCfg?.scrobble) {
+          await enqueue(db, 'listenbrainz-scrobble', {}, { dedupeKey: 'listenbrainz-scrobble', runAfter: new Date(Date.now() + 5_000) }).catch(() => undefined);
+        }
+      }
+    }
+    return { recorded, skipped };
   });
 }

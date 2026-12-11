@@ -1788,6 +1788,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
       title?: string;
       artistName?: string;
       albumTitle?: string | null;
+      playId?: string;
     };
   }>('/api/music/scrobble-play', {
     schema: {
@@ -1802,6 +1803,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
           title: { type: 'string', maxLength: 300 },
           artistName: { type: 'string', maxLength: 300 },
           albumTitle: { type: ['string', 'null'], maxLength: 300 },
+          playId: { type: 'string', minLength: 8, maxLength: 80, pattern: '^[a-zA-Z0-9_-]+$' },
         },
       },
     },
@@ -1833,7 +1835,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     const albumTitle = row.album_title ?? req.body.albumTitle?.trim() ?? null;
     const account = req.user ? `muse:${req.user.id}` : 'muse:local';
     const accountName = req.user?.username ?? 'Muse Player';
-    const session = `muse:${randomUUID()}`;
+    const session = req.body.playId ? `muse:play:${req.body.playId}` : `muse:${randomUUID()}`;
 
     await db.query(
       `insert into play_event (
@@ -1844,7 +1846,8 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
          null, $1, $2, $3, $4, 'track',
          $5, $6, $7, $8, $9,
          'stopped', $10, $11, $12, 'direct play', $13::jsonb, 'muse_player'
-       )`,
+       )
+       on conflict (account, session) where source = 'muse_player' do nothing`,
       [
         session, `file:${row.file_id}`, account, accountName,
         title, artistName, albumTitle, row.work_id, row.unit_id,
