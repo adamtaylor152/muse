@@ -3229,11 +3229,14 @@ span.row-poster { display: block; }
 
   /* Compact, scrollable chip rails */
   .chips { gap: 6px; }
-  .chips button, .chips a { height: 33px; padding: 0 13px; font-size: 13px; white-space: nowrap; }
+  .chips button, .chips a { min-height: 33px; height: auto; padding: 6px 13px; font-size: 13px; max-width: 100%; }
+  .saved-view { max-width: 100%; min-width: 0; }
+  .saved-view button:first-child { min-width: 0; overflow-wrap: anywhere; text-align: left; }
   .chips-scroll {
     flex-wrap: nowrap; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain;
     scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 2px;
   }
+  .chips-scroll button, .chips-scroll a, .genre-row .chips a { height: 33px; padding: 0 13px; white-space: nowrap; }
   .chips-scroll > button, .chips-scroll > a, .chips-scroll > .chips { flex: 0 0 auto; }
   .cal-head-chips { width: 100%; align-items: center; }
   .cal-head-chips > .chips { flex-wrap: nowrap; }
