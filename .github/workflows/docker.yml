@@ -83,9 +83,12 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Upstream Sigstore Rekor transparency log intermittently returns 500;
+      # keep attestation best-effort so an already-pushed multi-arch image release stays green.
       - name: Generate build provenance attestation
         if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v3
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
