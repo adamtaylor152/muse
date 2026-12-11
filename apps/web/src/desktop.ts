@@ -6,7 +6,10 @@ export type MuseDesktopInfo = {
   arch: string;
   url: string | null;
   lanUrl: string | null;
+  activeLanUrl?: string | null;
   lanAccess: boolean;
+  lanAccessActive?: boolean;
+  lanRestartRequired?: boolean;
   startAtLogin: boolean;
   managedPostgres: boolean;
   dataDir: string;
@@ -20,7 +23,8 @@ export type MuseDesktopBridge = {
   openDataFolder: () => Promise<void>;
   openLogs: () => Promise<void>;
   getInfo: () => Promise<MuseDesktopInfo>;
-  restartServer: () => Promise<void>;
+  updateSettings?: (patch: { lanAccess?: boolean; startAtLogin?: boolean; applyRestart?: boolean; hash?: string }) => Promise<{ info: MuseDesktopInfo; restartRequired: boolean; restarting: boolean }>;
+  restartServer: (hash?: string) => Promise<void>;
   checkForUpdates: () => Promise<void>;
 };
 

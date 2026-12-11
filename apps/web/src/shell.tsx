@@ -122,14 +122,17 @@ export function Shell() {
             : path.startsWith('/music') ? 'music'
               : 'utility';
   const closeMore = () => more.current?.removeAttribute('open');
+  const isSetup = path === '/setup';
   useEffect(() => {
     closeMore();
     setSheetOpen(false);
-  }, [path]);
+    if (isSetup) setOpen(false);
+  }, [path, isSetup]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (isSetup) return;
         e.preventDefault();
         setSheetOpen(false);
         setOpen(true);
@@ -149,7 +152,18 @@ export function Shell() {
       window.removeEventListener('click', onClick);
       window.removeEventListener('scroll', onScroll);
     };
-  }, []);
+  }, [isSetup]);
+
+  if (isSetup) {
+    return (
+      <>
+        <main id="main" data-section="setup">
+          <Outlet />
+        </main>
+        <Toaster />
+      </>
+    );
+  }
 
   const isPrimaryMobile = (tabPath: string) =>
     tabPath === '/' ? path === '/'
@@ -415,6 +429,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const discoverMusic = needle && !needle.startsWith('#') ? remoteMusic.filter((r) => !local.some((l) => l.id === r.id)).slice(0, 5) : [];
 
   const settingsDeepLinks: PaletteEntry[] = admin ? [
+    { kind: 'page', id: 's-setup', label: 'First-time setup wizard', sub: 'Guided onboarding', path: '/setup' },
     { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
     { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=quality' },
     { kind: 'page', id: 's-files', label: 'Naming studio & subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },

@@ -11,6 +11,7 @@ import { notifyHook } from './acquire.ts';
 import { accountToken, plexClientId, setAccountToken } from './identity.ts';
 import { SECRET_KEYS, sealFields } from './secrets.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
+import { isAbsoluteCrossPlatform } from './paths.ts';
 import { pokeActivity } from './plays.ts';
 
 /** "MUSE sees /mnt/media/movies, the media server sees /data/movies." */
@@ -56,17 +57,24 @@ export async function withPlex<T>(db: pg.Pool, row: ServerRow, fetchImpl: Fetch 
 /** A MUSE path as the media server sees it: the longest matching folder mapping wins. Windows servers get backslashes. */
 export function toServerPath(path: string, maps: FolderMapping[] = []) {
   const trim = (p: string) => p.replace(/[\\/]+$/, '');
-  const m = maps.filter((x) => path === trim(x.from) || path.startsWith(`${trim(x.from)}/`)).sort((a, b) => b.from.length - a.from.length)[0];
+  const m = maps
+    .filter((x) => {
+      const f = trim(x.from);
+      return path === f || path.startsWith(`${f}/`) || path.startsWith(`${f}\\`);
+    })
+    .sort((a, b) => b.from.length - a.from.length)[0];
   if (!m) return path;
   const out = trim(m.to) + path.slice(trim(m.from).length);
-  return m.to.includes('\\') ? out.replace(/\//g, '\\') : out;
+  return m.to.includes('\\') ? out.replace(/\//g, '\\') : out.replace(/\\/g, '/');
 }
 
 /** A media server path as MUSE sees it: toServerPath backwards. Unmapped paths come back as they are. */
 export function fromServerPath(path: string, maps: FolderMapping[] = []) {
   const trim = (p: string) => p.replace(/[\\/]+$/, '');
   const m = maps.filter((x) => path === trim(x.to) || path.startsWith(`${trim(x.to)}/`) || path.startsWith(`${trim(x.to)}\\`)).sort((a, b) => b.to.length - a.to.length)[0];
-  return m ? trim(m.from) + path.slice(trim(m.to).length).replace(/\\/g, '/') : path;
+  if (!m) return path;
+  const out = trim(m.from) + path.slice(trim(m.to).length);
+  return m.from.includes('\\') ? out.replace(/\//g, '\\') : out.replace(/\\/g, '/');
 }
 
 /** The library folder that holds a server path, if any. */
@@ -563,6 +571,29 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return { done: true, user: { username: user.username, email: user.email, thumb: user.thumb }, servers: servers.map((s) => ({ name: s.name, machineId: s.clientIdentifier, owned: s.owned, connections: s.connections.map((c) => ({ uri: c.uri, local: c.local, relay: c.relay })) })) };
   });
 
+  /** Admin: lists Plex servers using the already-saved owner Plex token (avoids a redundant second OAuth login). */
+  app.get('/api/plex/servers', async (req, reply) => {
+    if (req.user && !req.user.roles.includes('admin')) return reply.code(403).send({ error: 'Only admins can list Plex servers' });
+    const token = await accountToken(db);
+    if (!token) return { connected: false, user: null, servers: [] };
+    try {
+      const [user, servers] = await Promise.all([plexUser(token, { fetch: fetchImpl }), plexResources(token, { fetch: fetchImpl })]);
+      return {
+        connected: true,
+        user: { username: user.username, email: user.email, thumb: user.thumb },
+        servers: servers.map((s) => ({
+          name: s.name,
+          machineId: s.clientIdentifier,
+          owned: s.owned,
+          connections: s.connections.map((c) => ({ uri: c.uri, local: c.local, relay: c.relay })),
+        })),
+      };
+    } catch (err) {
+      app.log.warn(err, 'Failed to load Plex servers');
+      return { connected: false, user: null, servers: [], error: 'Could not load Plex servers.' };
+    }
+  });
+
   // "Play on Plex" / "Play on Jellyfin": a link into each server's own app for a title it has.
   const machineIds = new Map<string, string>();
   app.get<{ Params: { id: string } }>('/api/works/:id/play', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => {
@@ -625,11 +656,17 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.id]);
     if (!row) return reply.code(404).send({ error: 'Media server not found' });
     const roots = (await db.query<{ path: string }>(`select path from root_folder order by path`)).rows.map((r) => r.path);
+    const plexLibKind = (t?: string): 'movie' | 'series' | 'music' | null =>
+      t === 'movie' ? 'movie' : t === 'show' ? 'series' : t === 'artist' ? 'music' : null;
+    const jfLibKind = (t?: string): 'movie' | 'series' | 'music' | null => {
+      const low = (t ?? '').toLowerCase();
+      return low === 'movies' ? 'movie' : low === 'tvshows' ? 'series' : low === 'music' ? 'music' : null;
+    };
     const libraries = row.kind === 'plex'
-      ? (await withPlex(db, row, fetchImpl, (p) => p.sections())).map((s) => ({ name: s.title, locations: s.locations }))
+      ? (await withPlex(db, row, fetchImpl, (p) => p.sections())).map((s) => ({ name: s.title, kind: plexLibKind(s.type), locations: s.locations }))
       : row.kind === 'subsonic'
-        ? (await (connect(row, fetchImpl) as SubsonicServer).musicFolders()).map((f) => ({ name: f.name, locations: [] as string[] }))
-        : (await (connect(row, fetchImpl) as JellyfinServer).libraries()).map((l) => ({ name: l.name, locations: l.locations }));
+        ? (await (connect(row, fetchImpl) as SubsonicServer).musicFolders()).map((f) => ({ name: f.name, kind: 'music' as const, locations: [] as string[] }))
+        : (await (connect(row, fetchImpl) as JellyfinServer).libraries()).map((l) => ({ name: l.name, kind: jfLibKind(l.collectionType), locations: l.locations }));
     const locations = libraries.flatMap((l) => l.locations);
     const maps = row.settings.folders ?? [];
     return {
@@ -638,9 +675,12 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     };
   });
   app.put<{ Params: { id: string }; Body: FolderMapping[] }>('/api/media-servers/:id/folders', {
-    schema: { body: { type: 'array', maxItems: 50, items: { type: 'object', required: ['from', 'to'], additionalProperties: false, properties: { from: { type: 'string', minLength: 1, pattern: '^/' }, to: { type: 'string', minLength: 1 } } } } },
+    schema: { body: { type: 'array', maxItems: 50, items: { type: 'object', required: ['from', 'to'], additionalProperties: false, properties: { from: { type: 'string', minLength: 1 }, to: { type: 'string', minLength: 1 } } } } },
   }, async (req, reply) => {
-    const r = await db.query(`update media_server set settings = settings || jsonb_build_object('folders', $2::jsonb) where id = $1`, [req.params.id, JSON.stringify(req.body)]);
+    const normalized = req.body.map((m) => ({ from: m.from.trim(), to: m.to.trim() }));
+    const invalid = normalized.find((m) => !isAbsoluteCrossPlatform(m.from) || !m.to);
+    if (invalid) return reply.code(400).send({ error: `Mapping source must be an absolute path: ${invalid.from || '(empty)'}` });
+    const r = await db.query(`update media_server set settings = settings || jsonb_build_object('folders', $2::jsonb) where id = $1`, [req.params.id, JSON.stringify(normalized)]);
     return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'Media server not found' });
   });
 

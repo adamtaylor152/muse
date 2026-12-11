@@ -165,10 +165,24 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       await client.query('begin');
       if (b.isDefault) await client.query(`update quality_target set is_default = false where is_default`);
       const { rows: [row] } = id
-        ? await client.query(`update quality_target set name = $2, config = $3, is_default = coalesce($4, is_default) where id = $1 returning id`, [id, b.name, { ...b.config, name: b.name }, b.isDefault ?? null])
-        : await client.query(`insert into quality_target (name, config, is_default) values ($1, $2, coalesce($3, not exists (select 1 from quality_target))) returning id`, [b.name, { ...b.config, name: b.name }, b.isDefault ?? null]);
+        ? await client.query<{ id: string; is_default: boolean; kind: string | null }>(`update quality_target set name = $2, config = $3, is_default = coalesce($4, is_default) where id = $1 returning id, is_default, config->>'kind' as kind`, [id, b.name, { ...b.config, name: b.name }, b.isDefault ?? null])
+        : await client.query<{ id: string; is_default: boolean; kind: string | null }>(`insert into quality_target (name, config, is_default) values ($1, $2, coalesce($3, not exists (select 1 from quality_target))) returning id, is_default, config->>'kind' as kind`, [b.name, { ...b.config, name: b.name }, b.isDefault ?? null]);
+      if (row) {
+        if (row.kind === 'music' && row.is_default) {
+          await client.query(
+            `insert into setting (key, value) values ('quality.defaultMusicTargetId', to_jsonb($1::text))
+             on conflict (key) do update set value = excluded.value`,
+            [row.id],
+          );
+        } else if (id && (row.kind !== 'music' || b.isDefault === false)) {
+          await client.query(
+            `delete from setting where key = 'quality.defaultMusicTargetId' and (value #>> '{}') = $1`,
+            [row.id],
+          );
+        }
+      }
       await client.query('commit');
-      return row;
+      return row ? { id: row.id } : undefined;
     } catch (err) {
       await client.query('rollback');
       throw err;
@@ -178,9 +192,34 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   };
   app.post<{ Body: { name: string; config: QualityTarget; isDefault?: boolean } }>('/api/quality/targets', { schema: { body: targetSchema } }, async (req, reply) => reply.code(201).send(await saveTarget(null, req.body)));
   app.put<{ Params: { id: string }; Body: { name: string; config: QualityTarget; isDefault?: boolean } }>('/api/quality/targets/:id', { schema: { params: uuidParam, body: targetSchema } }, async (req, reply) => (await saveTarget(req.params.id, req.body)) ?? reply.code(404).send({ error: 'Not found' }));
+  /** Sets an existing target as the default for its media kind (video vs music) without overwriting its saved config. */
+  app.post<{ Params: { id: string } }>('/api/quality/targets/:id/make-default', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can change default targets' });
+    const { rows: [t] } = await db.query<{ id: string; kind: string | null }>(`select id, config->>'kind' as kind from quality_target where id = $1`, [req.params.id]);
+    if (!t) return reply.code(404).send({ error: 'Not found' });
+    if (t.kind === 'music') {
+      await setSetting(db, 'quality.defaultMusicTargetId', t.id);
+      return { id: t.id, kind: 'music' };
+    }
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      await client.query(`update quality_target set is_default = false where is_default`);
+      await client.query(`update quality_target set is_default = true where id = $1`, [t.id]);
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return { id: t.id, kind: 'video' };
+  });
   app.delete<{ Params: { id: string } }>('/api/quality/targets/:id', { schema: { params: uuidParam } }, async (req, reply) => {
     const r = await db.query(`delete from quality_target where id = $1 and not is_default`, [req.params.id]);
-    return r.rowCount ? reply.code(204).send() : reply.code(400).send({ error: 'Pick another default before deleting this one' });
+    if (!r.rowCount) return reply.code(400).send({ error: 'Pick another default before deleting this one' });
+    await db.query(`delete from setting where key = 'quality.defaultMusicTargetId' and (value #>> '{}') = $1`, [req.params.id]);
+    return reply.code(204).send();
   });
 
   /** "Test this target": replays recently seen releases, the current library, and any pasted sample titles against an unsaved target. */
