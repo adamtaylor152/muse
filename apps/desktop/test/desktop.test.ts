@@ -153,9 +153,9 @@ describe('release update manifest generator', () => {
       await writeFile(join(dir, 'Muse360-0.2.0-mac-x64.zip'), 'mac-x64-zip');
       await writeFile(join(dir, 'Muse360-0.2.0-mac-arm64.dmg'), 'mac-arm64-dmg');
       await writeFile(join(dir, 'Muse360-0.2.0-win-x64.exe'), 'win-installer');
-      await writeFile(join(dir, 'Muse360-0.2.0-linux-x64.AppImage'), 'linux-x64-appimage');
+      await writeFile(join(dir, 'Muse360-0.2.0-linux-x86_64.AppImage'), 'linux-x64-appimage');
       await writeFile(join(dir, 'Muse360-0.2.0-linux-arm64.AppImage'), 'linux-arm64-appimage');
-      await writeFile(join(dir, 'Muse360-0.2.0-linux-x64.deb'), 'linux-deb');
+      await writeFile(join(dir, 'Muse360-0.2.0-linux-amd64.deb'), 'linux-deb');
 
       const written = await generateReleaseManifests(dir, '0.2.0', '2026-12-10T22:00:00.000Z');
       assert.deepEqual(written.sort(), ['SHA256SUMS.txt', 'latest-linux-arm64.yml', 'latest-linux.yml', 'latest-mac.yml', 'latest.yml']);
@@ -167,6 +167,9 @@ describe('release update manifest generator', () => {
 
       const winYml = await readFile(join(dir, 'latest.yml'), 'utf8');
       assert.match(winYml, /path: Muse360-0\.2\.0-win-x64\.exe/);
+
+      const linuxX64Yml = await readFile(join(dir, 'latest-linux.yml'), 'utf8');
+      assert.match(linuxX64Yml, /path: Muse360-0\.2\.0-linux-x86_64\.AppImage/);
 
       const linuxArmYml = await readFile(join(dir, 'latest-linux-arm64.yml'), 'utf8');
       assert.match(linuxArmYml, /path: Muse360-0\.2\.0-linux-arm64\.AppImage/);

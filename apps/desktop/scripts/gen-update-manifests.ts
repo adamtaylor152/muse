@@ -63,11 +63,11 @@ export async function generateReleaseManifests(
   const winFiles = artifacts.filter((a) => /-win-x64\.exe$/i.test(a.name));
   await writeYaml('latest.yml', winFiles);
 
-  // Linux x64 & arm64: AppImage in latest-linux.yml and latest-linux-arm64.yml.
-  const linuxX64 = artifacts.filter((a) => /-linux-x64\.AppImage$/i.test(a.name));
+  // Linux x64/x86_64 & arm64/aarch64: AppImage in latest-linux.yml and latest-linux-arm64.yml.
+  const linuxX64 = artifacts.filter((a) => /-linux-(x64|x86_64|amd64)\.AppImage$/i.test(a.name));
   await writeYaml('latest-linux.yml', linuxX64);
 
-  const linuxArm64 = artifacts.filter((a) => /-linux-arm64\.AppImage$/i.test(a.name));
+  const linuxArm64 = artifacts.filter((a) => /-linux-(arm64|aarch64)\.AppImage$/i.test(a.name));
   await writeYaml('latest-linux-arm64.yml', linuxArm64);
 
   if (artifacts.length) {
