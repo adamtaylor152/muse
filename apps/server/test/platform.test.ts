@@ -67,6 +67,16 @@ describe('cross-platform paths', () => {
       keyFile({ MUSE_CONFIG_DIR: '/config' }, 'darwin', '/Users/alice', (p) => p === legacyMac),
       '/config/secret.key',
     );
+    // Desktop-generated implicit default dirs still preserve legacy key when no primary key exists
+    assert.equal(
+      keyFile(
+        { MUSE_CONFIG_DIR: '/Users/alice/Library/Application Support/Muse 360', MUSE_CONFIG_DIR_IMPLICIT: '1' },
+        'darwin',
+        '/Users/alice',
+        (p) => p === legacyMac,
+      ),
+      legacyMac,
+    );
     // Linux with XDG_CONFIG_HOME preserves legacy ~/.config/muse/secret.key
     const legacyLinux = '/home/alice/.config/muse/secret.key';
     assert.equal(

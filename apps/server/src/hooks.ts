@@ -116,10 +116,19 @@ const defaultScriptRunner: ScriptRunner = (scriptPath, args, env, timeoutMs) =>
         }
       },
     );
+    const killWindowsTree = () => {
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, () => undefined);
+        } catch { /* ignore */ }
+      }
+    };
     const termTimer = setTimeout(() => {
       timedOut = true;
+      killWindowsTree();
       try { child.kill(process.platform === 'win32' ? undefined : 'SIGTERM'); } catch { /* already exited */ }
       killTimer = setTimeout(() => {
+        killWindowsTree();
         try { child.kill(process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* already exited */ }
         if (!settled) {
           settled = true;

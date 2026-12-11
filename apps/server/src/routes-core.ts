@@ -735,14 +735,17 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   });
 
   // Server-sent events: activity, attention, queue progress. No refresh buttons.
+  let sseClosing = false;
   const activeSse = new Set<() => void>();
   app.addHook('preClose', (done) => {
+    sseClosing = true;
     for (const closeStream of [...activeSse]) closeStream();
     activeSse.clear();
     done();
   });
 
   app.get('/api/events', (req, reply) => {
+    if (sseClosing) return reply.code(503).send({ error: 'Server is shutting down' });
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     reply.raw.write(': connected\n\n');
     const isAdmin = !req.user || can(req.user, 'admin');

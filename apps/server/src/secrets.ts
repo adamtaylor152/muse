@@ -22,7 +22,8 @@ export const keyFile = (
 ) => {
   const p = platform === 'win32' ? win32 : posix;
   const primary = p.join(configDir(env, platform, home), 'secret.key');
-  if (env.MUSE_CONFIG_DIR || env.MUSE_DATA_DIR || exists(primary)) return primary;
+  const explicitOverride = Boolean((env.MUSE_CONFIG_DIR || env.MUSE_DATA_DIR) && env.MUSE_CONFIG_DIR_IMPLICIT !== '1');
+  if (explicitOverride || exists(primary)) return primary;
   const legacy = p.join(home, '.config', 'muse', 'secret.key');
   if (legacy !== primary && exists(legacy)) return legacy;
   return primary;
