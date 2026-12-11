@@ -22,7 +22,8 @@ import {
 
 const HERE = import.meta.dirname;
 const ROOT = resolve(HERE, '../../.tour-demo');
-const DOWNLOADS = join(ROOT, 'downloads');
+// Same media root as seed.ts, so download paths shown in the app are camera-safe.
+const DOWNLOADS = join(resolve(process.env.TOUR_MEDIA_ROOT ?? '/Users/Shared/Media'), 'downloads');
 const STATE = join(ROOT, 'fakes.json');
 const ARTWORK_DIR = join(HERE, 'assets', 'artwork');
 const GENERATED_DIR = join(HERE, 'assets', 'generated');
@@ -1038,8 +1039,10 @@ function feed(items: Item[], torrent: boolean) {
 }
 
 // ---------- Downloads (SABnzbd & qBittorrent) ----------
-type Download = { id: string; client: 'sab' | 'qbt'; name: string; size: number; start: number; ms: number; stall?: boolean; removed?: boolean };
+type Download = { id: string; client: 'sab' | 'qbt'; name: string; size: number; start: number; ms: number; stall?: boolean; stuckAt?: number; removed?: boolean };
 mkdirSync(DOWNLOADS, { recursive: true });
+// Marks the media root as the tour demo's own, so seed.ts may wipe it on a reseed.
+writeFileSync(join(DOWNLOADS, '..', '.muse-tour-demo'), 'Created by scripts/tour-demo; wiped on every reseed.\n');
 const state: { downloads: Download[] } = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : { downloads: [] };
 const save = () => writeFileSync(STATE, JSON.stringify(state, null, 1));
 
@@ -1056,7 +1059,16 @@ function addDownload(client: Download['client'], id: string, name: string) {
   save();
 }
 
-const progress = (d: Download) => (d.stall ? 0.18 : Math.min(1, (Date.now() - d.start) / d.ms));
+const progress = (d: Download) => (d.stall ? (d.stuckAt ?? 0.18) : Math.min(1, (Date.now() - d.start) / d.ms));
+
+/** Seed hook: replace every download with the tour's queue (progress 0–1, length in minutes, stall freezes it). */
+function loadTourDownloads(items: { id: string; client: Download['client']; name: string; size: number; progress: number; minutes: number; stall?: boolean }[]) {
+  state.downloads = items.map((i) => {
+    const ms = i.minutes * 60_000;
+    return { id: i.id, client: i.client, name: i.name, size: i.size, ms, start: Date.now() - i.progress * ms, stall: !!i.stall, stuckAt: i.progress };
+  });
+  save();
+}
 
 function finish(d: Download) {
   const dir = join(DOWNLOADS, d.name);
@@ -1259,6 +1271,7 @@ createServer(async (req, res) => {
   try {
     // Health check
     if (url.pathname === '/health') return json(res, { ok: true, mode: 'tour-demo', movies: MOVIES.length, shows: SHOWS.length, albums: ALBUMS.length });
+    if (url.pathname === '/tour/downloads' && req.method === 'POST') { loadTourDownloads(JSON.parse(bodyStr)); return json(res, { ok: true, downloads: state.downloads.length }); }
 
     // ---------- Fake Muse Aggregator (/v1/*) ----------
     if (url.pathname === '/v1/register' && req.method === 'POST') {
