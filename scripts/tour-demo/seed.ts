@@ -11,12 +11,14 @@
 // Prerequisites: start `scripts/tour-demo/fakes.ts` on port 4185 first (or run `scripts/tour-demo/start.sh`).
 // Usage: node --env-file=.env scripts/tour-demo/seed.ts
 
-import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { aggregator } from '../../packages/cache/src/index.ts';
 import { MusicBrainz, Tmdb } from '../../packages/metadata/src/index.ts';
 import { parse } from '../../packages/parser/src/index.ts';
+import { preset, type PresetId, type QualityTarget } from '../../packages/quality/src/index.ts';
 import { hashPassword } from '../../apps/server/src/auth.ts';
 import { plannedPath } from '../../apps/server/src/acquire.ts';
 import { setConfig } from '../../apps/server/src/config.ts';
@@ -36,6 +38,10 @@ const pg = createRequire(new URL('../../apps/server/package.json', import.meta.u
 if (!process.env.DATABASE_URL) throw new Error('Run with --env-file=.env');
 
 const ROOT = resolve(import.meta.dirname, '../../.tour-demo');
+// Media lives outside the repo so no personal path (e.g. /Users/<you>/Github/...) shows on camera.
+// fakes.ts reads the same variable for its downloads folder.
+const MEDIA = resolve(process.env.TOUR_MEDIA_ROOT ?? '/Users/Shared/Media');
+const MEDIA_MARKER = join(MEDIA, '.muse-tour-demo');
 const FAKES_PORT = Number(process.env.TOUR_FAKES_PORT ?? 4185);
 const FAKES = `http://127.0.0.1:${FAKES_PORT}`;
 const GB = 1024 ** 3;
@@ -47,6 +53,11 @@ try {
   if (!res.ok) throw new Error(`status ${res.status}`);
 } catch {
   throw new Error(`Tour Demo fakes server is not running on ${FAKES}. Start it first: node scripts/tour-demo/fakes.ts`);
+}
+
+// Never wipe a real media folder: only one we created (marker file) or an empty one.
+if (existsSync(MEDIA) && !existsSync(MEDIA_MARKER) && readdirSync(MEDIA).length) {
+  throw new Error(`${MEDIA} has files but wasn't made by the tour demo. Point TOUR_MEDIA_ROOT at an empty folder.`);
 }
 
 // ---------- Fresh database (`muse_tour`) and sparse folders (`.tour-demo/`) ----------
@@ -64,10 +75,13 @@ await migrate(conn);
 conn.release();
 
 rmSync(ROOT, { recursive: true, force: true });
-const MOVIES_DIR = join(ROOT, 'library/Movies');
-const TV_DIR = join(ROOT, 'library/TV');
-const MUSIC_DIR = join(ROOT, 'library/Music');
-for (const d of [MOVIES_DIR, TV_DIR, MUSIC_DIR, join(ROOT, 'downloads'), join(ROOT, 'incoming'), join(ROOT, 'cache')]) {
+rmSync(MEDIA, { recursive: true, force: true });
+mkdirSync(MEDIA, { recursive: true });
+writeFileSync(MEDIA_MARKER, 'Created by scripts/tour-demo/seed.ts; wiped on every reseed.\n');
+const MOVIES_DIR = join(MEDIA, 'Movies');
+const TV_DIR = join(MEDIA, 'TV');
+const MUSIC_DIR = join(MEDIA, 'Music');
+for (const d of [MOVIES_DIR, TV_DIR, MUSIC_DIR, join(MEDIA, 'downloads'), join(MEDIA, 'incoming'), join(ROOT, 'cache')]) {
   mkdirSync(d, { recursive: true });
 }
 
@@ -135,6 +149,25 @@ await db.query(
   [{ url: `${FAKES}/sab`, apiKey: 'tour-demo' }, { url: `${FAKES}/qbt`, username: 'tour', password: 'tour' }],
 );
 await setConfig(db, 'indexing', { backgroundSearchesPerRun: 0 });
+// A stalled download waits for the on-camera "Try another release" click instead of failing on its own.
+await setConfig(db, 'downloads', { stallMinutes: 0 });
+
+// ---------- Quality Targets (named for the tour; Must / Prefer / Avoid / Never) ----------
+const TARGETS: { key: string; preset: PresetId; name: string; isDefault?: boolean; extra?: Partial<QualityTarget> }[] = [
+  { key: '4k', preset: 'best4kHdr', name: '4K Cinema', isDefault: true, extra: { groups: { trusted: ['MERIDIAN', 'LUMEN'], blocked: ['KESTREL'] } } },
+  { key: '1080p', preset: 'balanced1080p', name: '1080p Travel', extra: { groups: { trusted: ['NORTHWIND', 'QUILL'] } } },
+  { key: 'anime', preset: 'anime', name: 'Anime' },
+  { key: 'lossless', preset: 'losslessMusic', name: 'Lossless Music' },
+];
+const targetIds = new Map<string, string>();
+for (const t of TARGETS) {
+  const config = { ...preset(t.preset), ...t.extra, name: t.name };
+  const { rows: [row] } = await db.query<{ id: string }>(
+    `insert into quality_target (name, config, is_default) values ($1, $2, $3) returning id`,
+    [t.name, config, t.isDefault ?? false],
+  );
+  targetIds.set(t.key, row!.id);
+}
 
 // ---------- Seed Movies (65 in Library + 6 Plex-only unmatched + 1 discover-only requested) ----------
 console.log('Seeding Movies...');
@@ -356,7 +389,7 @@ const { rows: [plex] } = await db.query<{ id: string }>(
 // Old Plex-only duplicate rip of Solaris Drift
 const solarisFile = await fileOf(900001);
 if (solarisFile) {
-  const old = join(ROOT, 'library/Old Rips/Solaris Drift 2025 720p Rip.avi');
+  const old = join(MEDIA, 'Old Rips/Solaris Drift 2025 720p Rip.avi');
   fakeFile(old, 1.8 * GB);
   await db.query(
     `insert into media_item (server_id, key, section_key, type, title, year, files, work_id, match)
@@ -830,14 +863,62 @@ for (const id of downloadsToQueue) {
   await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
 }
 
-fakeFile(join(ROOT, 'incoming/Cinder.Protocol.2025.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN/Cinder.Protocol.2025.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN.mkv'), 15.4 * GB);
-fakeFile(join(ROOT, 'incoming/Glass.Harbor.S02E07.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN.mkv'), 5.1 * GB);
+fakeFile(join(MEDIA, 'incoming/Cinder.Protocol.2025.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN/Cinder.Protocol.2025.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN.mkv'), 15.4 * GB);
+fakeFile(join(MEDIA, 'incoming/Glass.Harbor.S02E07.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN.mkv'), 5.1 * GB);
+
+// ---------- Quality Targets on every title (1080p-only films get "1080p Travel") ----------
+await db.query(`update work set target_id = $1 where kind in ('movie', 'series')`, [targetIds.get('4k')]);
+await db.query(
+  `update work w set target_id = $1 where kind = 'movie'
+     and exists (select 1 from file f where f.work_id = w.id)
+     and not exists (select 1 from file f where f.work_id = w.id and f.facts->>'resolution' = '2160p')`,
+  [targetIds.get('1080p')],
+);
+await db.query(`update work set target_id = $1 where kind in ('artist', 'album')`, [targetIds.get('lossless')]);
+
+// ---------- A full Downloads queue for filming: mid-progress items + one stalled torrent ----------
+// Long durations so nothing finishes (and leaves the queue) while you film.
+const { rows: clients } = await db.query<{ id: string; name: string }>(`select id, name from download_client`);
+const clientId = (name: string) => clients.find((c) => c.name === name)!.id;
+const QUEUE = [
+  { title: 'Aether Station', kind: 'movie', client: 'sab', release: 'Aether.Station.2026.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN', gb: 18.6, progress: 0.64, minutes: 240, verdict: 'Chosen: 2160p, WEB-DL, Dolby Vision, Atmos, trusted group LUMEN' },
+  { title: 'Glass Harbor', kind: 'series', episode: true, client: 'qbt', release: 'Glass.Harbor.S02E08.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN', gb: 5.3, progress: 0.38, minutes: 180, verdict: 'Chosen: 2160p, WEB-DL, Dolby Vision, original language' },
+  { title: 'Golden Ratio', kind: 'album', client: 'sab', release: 'Solstice.Engine-Golden.Ratio-24BIT-96KHZ-WEB-FLAC-2026-AURORA', gb: 1.9, progress: 0.81, minutes: 300, verdict: 'Chosen: FLAC 24-bit / 96 kHz, lossless' },
+  { title: 'Orbital Nine', kind: 'series', episode: true, client: 'sab', release: 'Orbital.Nine.S03E04.1080p.WEB-DL.DDP5.1.H.264-QUILL', gb: 2.4, progress: 0.22, minutes: 200, verdict: 'Chosen: 1080p, WEB-DL, trusted group QUILL' },
+  { title: 'Whiteout Protocol', kind: 'movie', client: 'qbt', release: 'Whiteout.Protocol.2026.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.7.1.Atmos-MERIDIAN', gb: 58.4, progress: 0.18, minutes: 240, stall: true, verdict: 'Chosen: 2160p, Remux, Dolby Vision, TrueHD Atmos' },
+] as const;
+const fakeDownloads: { id: string; client: string; name: string; size: number; progress: number; minutes: number; stall: boolean }[] = [];
+for (const q of QUEUE) {
+  const { rows: [w] } = await db.query<{ id: string }>(`select id from work where kind = $1 and title = $2 order by added_at limit 1`, [q.kind, q.title]);
+  if (!w) { console.warn(`  Queue: skipped ${q.title} (not in the library)`); continue; }
+  // An episode download is tied to the show's latest episode, so the queue reads "S02E08" style.
+  const unitIds = 'episode' in q
+    ? (await db.query<{ id: string }>(`select id from unit where work_id = $1 and kind = 'episode' order by air_date desc nulls last limit 1`, [w.id])).rows.map((r) => r.id)
+    : [];
+  const torrent = q.client === 'qbt';
+  const itemId = torrent
+    ? createHash('sha1').update(q.release).digest('hex')
+    : `SABnzbd_nzo_${createHash('sha1').update(q.release).digest('hex').slice(0, 10)}`;
+  const size = Math.round(q.gb * GB);
+  const release = {
+    title: q.release, guid: itemId, indexer: torrent ? 'Meridian Tracker' : 'Usenet Central', protocol: torrent ? 'torrent' : 'usenet',
+    sizeBytes: size, publishedAt: ago(0.2).toISOString(), ...(torrent ? { infoHash: itemId, seeders: 'stall' in q ? 0 : 140, peers: 'stall' in q ? 0 : 220 } : {}),
+  };
+  await db.query(
+    `insert into grab (work_id, unit_ids, release, verdict, client_id, client_item_id, status, grabbed_at, updated_at) values ($1, $2, $3, $4, $5, $6, 'downloading', $7, now())`,
+    [w.id, unitIds, release, q.verdict, clientId(torrent ? 'qBittorrent' : 'SABnzbd'), itemId, ago(0.1)],
+  );
+  await db.query(`insert into activity (at, kind, work_id, message) values ($1, 'grabbed', $2, $3)`, [ago(0.1), w.id, `Sent ${q.release} to ${torrent ? 'qBittorrent' : 'SABnzbd'}`]);
+  fakeDownloads.push({ id: itemId, client: q.client, name: q.release, size, progress: q.progress, minutes: q.minutes, stall: 'stall' in q });
+}
+const queued = await fetch(`${FAKES}/tour/downloads`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fakeDownloads) });
+if (!queued.ok) throw new Error(`Couldn't load the Downloads queue into the fakes (status ${queued.status}). Restart tour-fakes so it has /tour/downloads.`);
 
 await db.end();
 console.log(`
 Muse 360 Tour Demo seeded successfully!
   Database : muse_tour
-  Files    : ${ROOT}
+  Files    : ${MEDIA}
   Library  : ${seededMovies} Movies (+ ${PLEX_ONLY.length} Plex-only), ${seededShows} TV Shows, ${ARTISTS.length} Artists / ${seededAlbums} Collected Albums (${seededTracks} tracks)
   Users    : 6 household accounts with photorealistic avatars (${ownerUsername}, maya, sam, jordan, riley, noah)
   History  : ${events.length / 2} video plays + ${musicEvents.length / 2} Plexamp music plays + live Playing Now stream
