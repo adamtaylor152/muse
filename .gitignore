@@ -14,3 +14,8 @@ e2e/test-results/
 scripts/tour-demo/assets/generated/
 apps/desktop/resources/
 apps/desktop/release/
+apps/mobile-ios/MuseMusic.xcodeproj/
+apps/mobile-ios/DerivedData/
+**/.build/
+**/.swiftpm/
+*.xcuserdata
