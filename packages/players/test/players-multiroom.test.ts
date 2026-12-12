@@ -251,4 +251,17 @@ test('PlayerManager Whole House groupAll, setGroupMembers, Master Group Volume/M
   assert.deepEqual(log.filter((l) => l.op === 'leave').map((l) => l.ep), ['RINCON_BEDROOM']);
   assert.equal(mgr.getPlayer(living.id)?.groupCoordinatorId, null);
   assert.equal(mgr.getPlayer(bedroom.id)?.groupCoordinatorId, null);
+
+  // Moving a former coordinator (Kitchen, leading Bedroom) into Living Room's group preserves Kitchen's new coordinator
+  // and cleanly dissolves Bedroom's stale association with Kitchen.
+  await mgr.joinGroup(bedroom.id, kitchen.id);
+  assert.equal(mgr.getPlayer(bedroom.id)?.groupCoordinatorId, kitchen.id);
+  await mgr.joinGroup(kitchen.id, living.id);
+  assert.equal(mgr.getPlayer(kitchen.id)?.groupCoordinatorId, living.id);
+  assert.deepEqual(new Set(mgr.getPlayer(living.id)?.groupMemberIds), new Set([living.id, kitchen.id]));
+  assert.equal(mgr.getPlayer(bedroom.id)?.groupCoordinatorId, null);
+
+  // Reject non-groupable coordinator in setGroupMembers
+  const castSpeaker = mgr.listPlayers().find((p) => p.name === 'Office Nest')!;
+  await assert.rejects(() => mgr.setGroupMembers(castSpeaker.id, [castSpeaker.id]), /does not support/);
 });

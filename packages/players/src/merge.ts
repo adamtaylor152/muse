@@ -341,10 +341,13 @@ export function mergePhysicalEndpoints(
   // Apply reconciled membership sets
   for (const [coordId, set] of membersByCoord.entries()) {
     const coordRt = opts.runtime?.get(coordId);
+    const coordMovedElsewhere = Boolean(coordRt?.groupCoordinatorId && coordRt.groupCoordinatorId !== coordId);
     const hasRuntimeFollower = [...set].some((mId) => mId !== coordId && opts.runtime?.get(mId)?.groupCoordinatorId === coordId);
-    if (coordRt?.groupCoordinatorId === null && !hasRuntimeFollower) {
-      // Coordinator explicitly left its discovered group; dissolve stale discovered followers too.
+    if (coordMovedElsewhere || (coordRt?.groupCoordinatorId === null && !hasRuntimeFollower)) {
+      // Coordinator explicitly left its group or joined another coordinator; dissolve stale followers cleanly
+      // without overwriting the moved coordinator's new groupCoordinatorId.
       for (const mId of set) {
+        if (mId === coordId && coordMovedElsewhere) continue;
         const m = playerById.get(mId);
         if (m && m.groupCoordinatorId === coordId) {
           m.groupCoordinatorId = null;

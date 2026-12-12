@@ -1599,6 +1599,10 @@ export function PlayerConnectDrawer({
                                 }));
                               }}
                               onPointerUp={(e) => void commitGroupVolume(coord.id, Number((e.target as HTMLInputElement).value), 'proportional')}
+                              onPointerCancel={() => {
+                                groupDragBaseRef.current.delete(coord.id);
+                                void loadPlayers();
+                              }}
                               onKeyUp={(e) => {
                                 if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
                                   void commitGroupVolume(coord.id, Number((e.target as HTMLInputElement).value), 'proportional');

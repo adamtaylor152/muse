@@ -619,6 +619,16 @@ export class PlayerManager {
   ): Promise<SetGroupMembersResult> {
     const coord = this.getPlayer(coordinatorPlayerId);
     if (!coord) throw new Error('Coordinator player not found');
+    const coordCanGroup = coord.endpoints.some(
+      (ep) => (!preferredProtocol || ep.protocol === preferredProtocol) && Boolean(this.providers.get(ep.protocol)?.joinGroup),
+    );
+    if (!coordCanGroup) {
+      throw new Error(
+        preferredProtocol
+          ? `Player "${coord.name}" does not support grouping via ${preferredProtocol}`
+          : `Player "${coord.name}" does not support multi-room grouping`,
+      );
+    }
 
     const desiredSet = new Set<string>([coordinatorPlayerId, ...memberPlayerIds]);
     const joined: string[] = [];
