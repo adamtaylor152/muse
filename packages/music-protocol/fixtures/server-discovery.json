@@ -1,0 +1,15 @@
+{
+  "protocolVersion": 1,
+  "serverId": "muse-srv-0194b1e0",
+  "serverName": "Home Muse Server",
+  "version": "0.1.255",
+  "lanUrl": "http://192.168.1.50:4000",
+  "publicUrl": "https://music.example.com",
+  "authRequired": true,
+  "authMethods": {
+    "local": true,
+    "plex": true,
+    "jellyfin": false,
+    "oidc": false
+  }
+}

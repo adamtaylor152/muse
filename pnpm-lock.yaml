@@ -35,6 +35,9 @@ importers:
       '@muse/metadata':
         specifier: workspace:*
         version: link:../../packages/metadata
+      '@muse/music-protocol':
+        specifier: workspace:*
+        version: link:../../packages/music-protocol
       '@muse/notify':
         specifier: workspace:*
         version: link:../../packages/notify
@@ -60,6 +63,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@muse/music-protocol':
+        specifier: workspace:*
+        version: link:../../packages/music-protocol
       '@tanstack/react-router':
         specifier: ^1.171.0
         version: 1.171.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -96,6 +102,8 @@ importers:
   packages/mediaserver: {}
 
   packages/metadata: {}
+
+  packages/music-protocol: {}
 
   packages/notify: {}
 

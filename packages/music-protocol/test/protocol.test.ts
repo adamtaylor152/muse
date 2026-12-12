@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  buildMobilePairingUri,
+  encodeQrMatrix,
+  MOBILE_PLATFORMS,
+  MUSIC_PROTOCOL_VERSION,
+  parseMobilePairingUri,
+  type AutomotiveTreeResponse,
+  type BatchOfflineManifestResponse,
+  type MobileAuthSessionResponse,
+  type MusicDeltaSyncResponse,
+  type ServerDiscoveryInfo,
+} from '../src/index.ts';
+
+const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures');
+
+function readFixture<T>(name: string): T {
+  return JSON.parse(readFileSync(join(fixturesDir, name), 'utf8')) as T;
+}
+
+test('buildMobilePairingUri and parseMobilePairingUri round-trip cleanly and reject invalid inputs', () => {
+  const uri = buildMobilePairingUri({
+    code: 'abc-1234',
+    lanUrl: 'http://192.168.1.50:4000/',
+    publicUrl: 'https://music.example.com/',
+    serverName: 'Home Muse Server',
+    serverId: 'muse-srv-01',
+  });
+  assert.ok(uri.startsWith('musemusic://pair?'));
+  const parsed = parseMobilePairingUri(uri);
+  assert.deepEqual(parsed, {
+    code: 'ABC-1234',
+    lanUrl: 'http://192.168.1.50:4000',
+    publicUrl: 'https://music.example.com',
+    serverName: 'Home Muse Server',
+    serverId: 'muse-srv-01',
+  });
+
+  // Duplicate LAN/public omits redundant public param
+  const lanOnly = buildMobilePairingUri({
+    code: 'ZXCVBN12',
+    lanUrl: 'http://192.168.1.50:4000',
+    publicUrl: 'http://192.168.1.50:4000',
+    serverName: null,
+    serverId: null,
+  });
+  assert.ok(!lanOnly.includes('public='));
+
+  // Rejects non-http(s), embedded credentials, and bad codes
+  assert.throws(() => buildMobilePairingUri({ code: 'bad', lanUrl: 'http://192.168.1.50:4000', publicUrl: null, serverName: null, serverId: null }));
+  assert.throws(() => buildMobilePairingUri({ code: 'ABCDEF12', lanUrl: 'javascript:alert(1)', publicUrl: null, serverName: null, serverId: null }));
+  assert.throws(() => buildMobilePairingUri({ code: 'ABCDEF12', lanUrl: 'http://user:pass@192.168.1.50:4000', publicUrl: null, serverName: null, serverId: null }));
+  assert.equal(parseMobilePairingUri('https://example.com/pair?code=ABCDEF12&lan=http://192.168.1.50:4000'), null);
+  assert.equal(parseMobilePairingUri('musemusic://pair?code=SHORT&lan=http://192.168.1.50:4000'), null);
+});
+
+test('golden JSON fixtures match protocol v1 contracts for Server, Swift, and Kotlin clients', () => {
+  const discovery = readFixture<ServerDiscoveryInfo>('server-discovery.json');
+  assert.equal(discovery.protocolVersion, MUSIC_PROTOCOL_VERSION);
+  assert.ok(discovery.serverId.length > 0);
+  assert.equal(typeof discovery.authMethods.local, 'boolean');
+
+  const session = readFixture<MobileAuthSessionResponse>('mobile-auth-session.json');
+  assert.equal(session.protocolVersion, MUSIC_PROTOCOL_VERSION);
+  assert.ok(MOBILE_PLATFORMS.includes(session.platform));
+  assert.ok(session.accessToken.length > 16);
+  assert.ok(session.refreshToken.length > 16);
+
+  const sync = readFixture<MusicDeltaSyncResponse>('delta-sync-page.json');
+  assert.equal(sync.protocolVersion, MUSIC_PROTOCOL_VERSION);
+  assert.equal(sync.tracks.length, 1);
+  assert.equal(sync.tracks[0]?.analysis?.introEndSec, 8.4);
+  assert.equal(sync.tombstones[0]?.entityType, 'like');
+
+  const manifest = readFixture<BatchOfflineManifestResponse>('batch-offline-manifest.json');
+  assert.equal(manifest.protocolVersion, MUSIC_PROTOCOL_VERSION);
+  assert.equal(manifest.totalUniqueTracks, manifest.uniqueTracks.length);
+  assert.ok(manifest.uniqueTracks[0]?.streamUrl.includes('format=aac'));
+
+  const tree = readFixture<AutomotiveTreeResponse>('automotive-tree.json');
+  assert.equal(tree.protocolVersion, MUSIC_PROTOCOL_VERSION);
+  assert.equal(tree.parentId, 'root');
+  assert.ok(tree.nodes.length >= 4);
+});
+
+test('encodeQrMatrix produces valid ISO/IEC 18004 finder, timing, and dark-module geometry for pairing URIs', () => {
+  const uri = buildMobilePairingUri({
+    code: 'ABCD-2345',
+    lanUrl: 'http://192.168.1.50:4000',
+    publicUrl: 'https://music.example.com',
+    serverName: 'Home Muse',
+    serverId: 'muse-srv-01',
+  });
+  const m = encodeQrMatrix(uri);
+  const n = m.length;
+  assert.ok(n >= 25 && (n - 17) % 4 === 0, `QR size ${n} must be 21 + 4*(v-1)`);
+  assert.ok(m.every((row) => row.length === n));
+  // Top-left 7x7 finder outer border is dark, inner ring white, 3x3 center dark
+  assert.equal(m[0]![0], true);
+  assert.equal(m[0]![6], true);
+  assert.equal(m[1]![1], false);
+  assert.equal(m[3]![3], true);
+  // Top-right and bottom-left finder centers are dark
+  assert.equal(m[3]![n - 4], true);
+  assert.equal(m[n - 4]![3], true);
+  // Dark module at (n - 8, 8)
+  assert.equal(m[n - 8]![8], true);
+  // Rejects oversized payloads cleanly
+  assert.throws(() => encodeQrMatrix('x'.repeat(300)), /too long/i);
+});

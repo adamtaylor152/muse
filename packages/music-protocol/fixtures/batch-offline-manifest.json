@@ -1,0 +1,40 @@
+{
+  "protocolVersion": 1,
+  "profile": "high",
+  "format": "aac",
+  "bundles": [
+    {
+      "bundleKey": "liked",
+      "kind": "liked",
+      "title": "Liked Songs",
+      "subtitle": "Your hearted tracks",
+      "coverUrl": "https://coverartarchive.org/release-group/rg-mbid-001/front-500",
+      "totalTracks": 1,
+      "totalBytesEstimate": 7776000,
+      "fileIds": ["aaaaaaaa-1111-4111-8111-111111111111"]
+    }
+  ],
+  "missingBundles": [],
+  "uniqueTracks": [
+    {
+      "fileId": "aaaaaaaa-1111-4111-8111-111111111111",
+      "workId": "bbbbbbbb-2222-4222-8222-222222222222",
+      "title": "Midnight City",
+      "artist": "M83",
+      "album": "Hurry Up, We're Dreaming",
+      "coverUrl": "https://coverartarchive.org/release-group/rg-mbid-001/front-500",
+      "durationMs": 243000,
+      "sizeBytes": 7776000,
+      "etag": "aaaaaaaa-1111-4111-8111-111111111111:high:aac:34218944",
+      "audioFormat": "FLAC",
+      "bitDepth": 24,
+      "sampleRateKhz": 96,
+      "bitrateKbps": 2840,
+      "streamUrl": "/api/music/stream/aaaaaaaa-1111-4111-8111-111111111111?profile=high&format=aac",
+      "audioMetaUrl": "/api/music/tracks/aaaaaaaa-1111-4111-8111-111111111111/audio-meta",
+      "lyricsUrl": "/api/music/lyrics?artist=M83&title=Midnight+City&fileId=aaaaaaaa-1111-4111-8111-111111111111"
+    }
+  ],
+  "totalUniqueTracks": 1,
+  "totalUniqueBytesEstimate": 7776000
+}

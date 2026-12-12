@@ -35,6 +35,7 @@ import {
 } from './music-offline.ts';
 import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
 import { LiveRadioView } from './music-radio.tsx';
+import { MobilePairingCard } from './music-mobile-pair.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
 
@@ -1746,7 +1747,12 @@ export function MusicStudio({
           {section === 'albums' && albumsNode}
           {section === 'songs' && songsNode}
           {section === 'lists' && listsNode}
-          {section === 'health' && healthNode}
+          {section === 'health' && (
+            <>
+              <MobilePairingCard />
+              {healthNode}
+            </>
+          )}
         </div>
       </div>
 
