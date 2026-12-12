@@ -58,6 +58,10 @@ test('Aggregator client enhancements: Radio Browser path mapping & music intelli
     musicAggregatorPath(new URL('https://de1.api.radio-browser.info/json/stations/search?name=jazz')),
     '/v1/music/radio-browser/stations/search?name=jazz',
   );
+  assert.equal(
+    musicAggregatorPath(new URL('https://nl1.api.radio-browser.info/json/stations/search?name=jazz')),
+    '/v1/music/radio-browser/stations/search?name=jazz',
+  );
 
   const calls: string[] = [];
   const mockFetch: typeof fetch = async (input) => {
@@ -105,10 +109,10 @@ test('Milestone M5 pure algorithms: Sonic Adventure, Vibe Search, 5 Guest DJs, S
   assert.equal(adventure[0]!.fileId, 't1');
   assert.equal(adventure[3]!.fileId, 't4');
 
-  // Vibe search distinguishes moody rainy vs high energy workout
+  // Vibe search distinguishes moody rainy vs high energy workout using symmetric prompts
   const moodyScore = scoreVibeQuery('moody rainy ambient', pool[0]!);
   const workoutOnMoody = scoreVibeQuery('high energy workout', pool[0]!);
-  const workoutOnTurbo = scoreVibeQuery('high energy workout hi-res', pool[3]!);
+  const workoutOnTurbo = scoreVibeQuery('high energy workout', pool[3]!);
   assert.ok(moodyScore.score > workoutOnMoody.score);
   assert.ok(workoutOnTurbo.score > workoutOnMoody.score);
 

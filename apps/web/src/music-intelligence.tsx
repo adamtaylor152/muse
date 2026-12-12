@@ -3,7 +3,7 @@
 // Smart Shuffle + 1-click Acquire FLAC Discovery Injections,
 // Infinite Entity/Mood/Decade Radio, Sonic Adventures (Track A → Track B),
 // Natural-Language Vibe Search, Sonic AI Sidecar Config, Expanded Mixes, and Muse Wrapped.
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
@@ -175,15 +175,18 @@ export function RadioAndDjsView() {
   const [radioQuery, setRadioQuery] = useState('');
 
   const [sidecarInput, setSidecarInput] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const trackOptions = useMemo(() => libSample?.items ?? [], [libSample]);
 
   const runGuestDj = async (mode: GuestDjMode, autoPlay = true) => {
+    const seq = ++reqSeqRef.current;
     setBusy(`dj:${mode}`);
     try {
       const res = await api<{ label: string; tracks: IntelligenceTrackDto[] }>('/music/dj/session', {
         json: { mode, seedTrackId: cur?.fileId ?? undefined, limit: 24 },
       });
+      if (seq !== reqSeqRef.current) return;
       setActiveTitle(res.label);
       setResults(res.tracks);
       if (autoPlay && res.tracks.length > 0) {
@@ -191,18 +194,20 @@ export function RadioAndDjsView() {
         toast(`Started ${res.label} (${res.tracks.length} tracks)`);
       }
     } catch (e) {
-      toast((e as Error).message);
+      if (seq === reqSeqRef.current) toast((e as Error).message);
     } finally {
-      setBusy(null);
+      if (seq === reqSeqRef.current) setBusy(null);
     }
   };
 
   const runSmartShuffle = async () => {
+    const seq = ++reqSeqRef.current;
     setBusy('smart-shuffle');
     try {
       const res = await api<{ injectedCount: number; tracks: IntelligenceTrackDto[] }>('/music/dj/smart-shuffle', {
         json: { injectDiscovery, limit: 25 },
       });
+      if (seq !== reqSeqRef.current) return;
       setActiveTitle(`Smart Shuffle${res.injectedCount > 0 ? ` (+${res.injectedCount} Discovery Injections)` : ''}`);
       setResults(res.tracks);
       if (res.tracks.length > 0) {
@@ -210,28 +215,30 @@ export function RadioAndDjsView() {
         toast(`Smart Shuffle ready — ${res.tracks.length} tracks`);
       }
     } catch (e) {
-      toast((e as Error).message);
+      if (seq === reqSeqRef.current) toast((e as Error).message);
     } finally {
-      setBusy(null);
+      if (seq === reqSeqRef.current) setBusy(null);
     }
   };
 
   const runVibeSearch = async (queryText: string) => {
     const q = queryText.trim();
     if (!q) return;
+    const seq = ++reqSeqRef.current;
     setVibeQuery(q);
     setBusy('vibe');
     try {
       const res = await api<{ query: string; tier: 'builtin' | 'sidecar'; tracks: IntelligenceTrackDto[] }>('/music/sonic/vibe', {
         json: { query: q, limit: 20 },
       });
+      if (seq !== reqSeqRef.current) return;
       setVibeTier(res.tier);
       setActiveTitle(`Vibe: “${res.query}”`);
       setResults(res.tracks);
     } catch (e) {
-      toast((e as Error).message);
+      if (seq === reqSeqRef.current) toast((e as Error).message);
     } finally {
-      setBusy(null);
+      if (seq === reqSeqRef.current) setBusy(null);
     }
   };
 
@@ -241,11 +248,13 @@ export function RadioAndDjsView() {
       toast('Pick both a Start Track and Destination Track.');
       return;
     }
+    const seq = ++reqSeqRef.current;
     setBusy('adventure');
     try {
       const res = await api<{ steps: number; tracks: IntelligenceTrackDto[] }>('/music/sonic/adventure', {
         json: { startFileId: advStart, endFileId: advEnd, steps: advSteps },
       });
+      if (seq !== reqSeqRef.current) return;
       setActiveTitle(`Sonic Adventure (${res.steps} steps)`);
       setResults(res.tracks);
       if (res.tracks.length > 0) {
@@ -253,14 +262,15 @@ export function RadioAndDjsView() {
         toast(`Charted ${res.steps}-track Sonic Adventure!`);
       }
     } catch (e2) {
-      toast((e2 as Error).message);
+      if (seq === reqSeqRef.current) toast((e2 as Error).message);
     } finally {
-      setBusy(null);
+      if (seq === reqSeqRef.current) setBusy(null);
     }
   };
 
   const runSeedRadio = async (e: FormEvent) => {
     e.preventDefault();
+    const seq = ++reqSeqRef.current;
     setBusy('seed-radio');
     try {
       const res = await api<{ label: string; tracks: IntelligenceTrackDto[] }>('/music/radio/seed', {
@@ -271,6 +281,7 @@ export function RadioAndDjsView() {
           limit: 24,
         },
       });
+      if (seq !== reqSeqRef.current) return;
       setActiveTitle(res.label);
       setResults(res.tracks);
       if (res.tracks.length > 0) {
@@ -278,9 +289,9 @@ export function RadioAndDjsView() {
         toast(`Playing ${res.label}`);
       }
     } catch (e2) {
-      toast((e2 as Error).message);
+      if (seq === reqSeqRef.current) toast((e2 as Error).message);
     } finally {
-      setBusy(null);
+      if (seq === reqSeqRef.current) setBusy(null);
     }
   };
 
@@ -288,16 +299,16 @@ export function RadioAndDjsView() {
     setAcquiringArtist(t.key);
     try {
       if (t.artistMbid) {
-        await api('/music/artists/add', {
-          json: { mbid: t.artistMbid, wanted: true },
+        await api('/music/artists', {
+          json: { mbid: t.artistMbid },
         });
         toast(`Added ${t.artist} to your Wanted FLAC acquisition queue!`);
       } else {
-        const search = await api<{ artists?: { id: string; name: string }[] }>(`/music/search?q=${encodeURIComponent(t.artist)}&kind=artist`);
-        const first = search.artists?.[0];
-        if (first?.id) {
-          await api('/music/artists/add', {
-            json: { mbid: first.id, wanted: true },
+        const search = await api<{ mbid: string; name: string }[]>(`/music/search?q=${encodeURIComponent(t.artist)}&type=artist`);
+        const first = Array.isArray(search) ? search[0] : undefined;
+        if (first?.mbid) {
+          await api('/music/artists', {
+            json: { mbid: first.mbid },
           });
           toast(`Added ${first.name} to Wanted FLAC acquisition queue!`);
         } else {
@@ -611,7 +622,7 @@ type WrappedResponse = {
     uniqueTracks: number;
     activeDays: number;
     longestStreakDays: number;
-    peakHour: number;
+    peakHour: number | null;
   };
   audioPride: {
     totalFiles: number;
@@ -629,12 +640,15 @@ type WrappedResponse = {
 
 export function MuseWrappedView() {
   const [period, setPeriod] = useState<'month' | 'year' | 'all'>('year');
-  const { data } = useApi<WrappedResponse>(`/music/wrapped?period=${period}`, ['activity']);
+  const { data: rawData, error } = useApi<WrappedResponse>(`/music/wrapped?period=${period}`, ['activity']);
+  const data = rawData?.period === period ? rawData : undefined;
 
   const maxHourPlays = useMemo(
     () => Math.max(1, ...(data?.listeningClock.map((h) => h.plays) ?? [1])),
     [data],
   );
+
+  const shareCardHref = data ? data.cardSvgUrl.replace(/^\/api\//, 'api/') : '';
 
   return (
     <div className="studio-section" style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
@@ -657,7 +671,7 @@ export function MuseWrappedView() {
           ))}
           {data && (
             <a
-              href={data.cardSvgUrl}
+              href={shareCardHref}
               download={`muse-wrapped-${data.period}.svg`}
               target="_blank"
               rel="noreferrer"
@@ -669,7 +683,9 @@ export function MuseWrappedView() {
         </div>
       </div>
 
-      {!data ? (
+      {error ? (
+        <p className="muted">Could not load Muse Wrapped: {error}</p>
+      ) : !data ? (
         <p className="muted">Compiling your listening story…</p>
       ) : (
         <>
@@ -679,7 +695,7 @@ export function MuseWrappedView() {
               ['Minutes Listened', data.summary.totalMinutes.toLocaleString(), `${data.summary.totalHours} hours`],
               ['Tracks Played', data.summary.totalPlays.toLocaleString(), `${data.summary.uniqueTracks} unique songs`],
               ['Unique Artists', data.summary.uniqueArtists.toLocaleString(), `${data.summary.activeDays} active days`],
-              ['Longest Streak', `${data.summary.longestStreakDays}d`, `Peak hour ${data.summary.peakHour}:00`],
+              ['Longest Streak', `${data.summary.longestStreakDays}d`, data.summary.peakHour !== null ? `Peak hour ${data.summary.peakHour}:00` : 'No plays yet'],
               ['Audio Quality Pride', `${data.audioPride.losslessPct}% FLAC`, `${data.audioPride.hiResPct}% Hi-Res 24-bit`],
             ].map(([label, val, sub]) => (
               <div
@@ -698,7 +714,7 @@ export function MuseWrappedView() {
           <section className="card" style={{ padding: '1rem', borderRadius: 14, border: '1px solid rgba(255,255,255,0.08)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
               <strong>24-Hour Listening Clock</strong>
-              <small className="muted">Peak listening hour: {data.summary.peakHour}:00</small>
+              <small className="muted">{data.summary.peakHour !== null ? `Peak listening hour: ${data.summary.peakHour}:00` : 'No plays yet'}</small>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(24, 1fr)', gap: 4, alignItems: 'end', height: 96 }}>
               {data.listeningClock.map((h) => {

@@ -214,6 +214,7 @@ export type TokenStore = { get(): Promise<string | null | undefined>; set(token:
 
 const RADIO_BROWSER_HOSTS = new Set([
   'de1.api.radio-browser.info',
+  'nl1.api.radio-browser.info',
   'fi1.api.radio-browser.info',
   'at1.api.radio-browser.info',
   'all.api.radio-browser.info',
@@ -564,7 +565,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return undefined;
       }
       if (!res.ok) return undefined;
-      return (await res.json()) as { artistMbid: string; similar: { mbid: string; name: string; score: number; comment?: string | null }[] };
+      try {
+        const parsed = (await res.json()) as { artistMbid?: unknown; similar?: unknown };
+        if (!parsed || !Array.isArray(parsed.similar)) return undefined;
+        return parsed as { artistMbid: string; similar: { mbid: string; name: string; score: number; comment?: string | null }[] };
+      } catch {
+        return undefined;
+      }
     },
     /** Fetches collaborative similar recordings cached on the shared aggregator. */
     async musicSimilarRecordings(
@@ -580,7 +587,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return undefined;
       }
       if (!res.ok) return undefined;
-      return (await res.json()) as { recordingMbid: string; similar: { mbid: string; title: string; artist: string; artistMbid?: string | null; score: number }[] };
+      try {
+        const parsed = (await res.json()) as { recordingMbid?: unknown; similar?: unknown };
+        if (!parsed || !Array.isArray(parsed.similar)) return undefined;
+        return parsed as { recordingMbid: string; similar: { mbid: string; title: string; artist: string; artistMbid?: string | null; score: number }[] };
+      } catch {
+        return undefined;
+      }
     },
     /** Searches the live Internet Radio directory through the shared aggregator cache. */
     async musicRadioDirectory<T = { stations: Record<string, unknown>[] }>(params: {
@@ -603,7 +616,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return undefined;
       }
       if (!res.ok) return undefined;
-      return (await res.json()) as T;
+      try {
+        const parsed = (await res.json()) as { stations?: unknown };
+        if (!parsed || !Array.isArray(parsed.stations)) return undefined;
+        return parsed as T;
+      } catch {
+        return undefined;
+      }
     },
     /** Fetches synced/plain lyrics through the shared aggregator LRCLIB cache. */
     async musicLyrics(params: {
@@ -624,7 +643,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return undefined;
       }
       if (!res.ok) return undefined;
-      return (await res.json()) as { syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean };
+      try {
+        const parsed = (await res.json()) as { syncedLyrics?: unknown; plainLyrics?: unknown };
+        if (!parsed || typeof parsed !== 'object') return undefined;
+        return parsed as { syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean };
+      } catch {
+        return undefined;
+      }
     },
     /** Lists available subtitle providers from the aggregator; returns undefined if unavailable or not deployed yet. */
     async subtitlesProviders(): Promise<{ providers: { name: string; configured: boolean; available: boolean; cooldownRemainingSec: number }[] } | undefined> {
@@ -875,6 +900,7 @@ export const PROVIDER_RATES: Record<string, number> = {
   'assets.fanart.tv': 10,
   's4.anilist.co': 10,
   'de1.api.radio-browser.info': 5,
+  'nl1.api.radio-browser.info': 5,
   'fi1.api.radio-browser.info': 5,
   'at1.api.radio-browser.info': 5,
   'all.api.radio-browser.info': 5,

@@ -338,17 +338,27 @@ export function musicRadioRoutes(
     const limit = Math.max(1, Math.min(50, Number(req.query.limit || 24)));
     // Prefer the shared Muse Aggregator Radio Browser cache when available
     if (agg) {
-      const fromAgg = await agg.musicRadioDirectory<{ stations?: Record<string, unknown>[] }>({
-        q: req.query.q?.trim(),
-        tag: req.query.tag?.trim().toLowerCase(),
-        country: req.query.country?.trim(),
-        limit,
-      });
-      if (fromAgg?.stations?.length) {
-        const stations = fromAgg.stations
-          .map((s) => normalizeRadioBrowserStation(s))
-          .filter((x): x is RadioBrowserStation => Boolean(x));
-        if (stations.length) return { stations };
+      try {
+        const fromAgg = await agg.musicRadioDirectory<{ stations?: unknown[] }>({
+          q: req.query.q?.trim(),
+          tag: req.query.tag?.trim().toLowerCase(),
+          country: req.query.country?.trim(),
+          limit,
+        });
+        if (Array.isArray(fromAgg?.stations) && fromAgg.stations.length > 0) {
+          const seen = new Set<string>();
+          const stations: RadioBrowserStation[] = [];
+          for (const raw of fromAgg.stations) {
+            if (!raw || typeof raw !== 'object') continue;
+            const st = normalizeRadioBrowserStation(raw as Record<string, unknown>);
+            if (!st || seen.has(st.streamUrl)) continue;
+            seen.add(st.streamUrl);
+            stations.push(st);
+          }
+          if (stations.length) return { stations };
+        }
+      } catch {
+        // Fall through to direct Radio Browser mirrors on aggregator failure or malformed payload
       }
     }
     const qs = new URLSearchParams({

@@ -8,7 +8,7 @@
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import type { Aggregator } from '@muse/cache';
-import { assertSafeSpeakerUrl } from '@muse/players';
+import { assertSafeSpeakerUrl, safeSpeakerFetch } from '@muse/players';
 import { can, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { streamableAudioSql } from './music.ts';
@@ -250,7 +250,7 @@ const VIBE_PROFILES: Record<string, { energy?: number; valence?: number; danceab
 export function scoreVibeQuery(query: string, track: IntelligenceTrack): { score: number; matchedHints: string[] } {
   const q = query.toLowerCase().trim();
   if (!q) return { score: 0, matchedHints: [] };
-  const tokens = q.split(/[^a-z0-9+&-]+/).filter((w) => w.length >= 2);
+  const tokens = [...new Set(q.split(/[^\p{L}\p{N}+&-]+/u).filter((w) => w.length >= 2))];
   const feats = deriveAcousticFeatures(track);
   const matchedHints: string[] = [];
   let score = 0;
@@ -263,8 +263,8 @@ export function scoreVibeQuery(query: string, track: IntelligenceTrack): { score
   const preferredGenres = new Set<string>();
 
   for (const tok of tokens) {
-    const prof = VIBE_PROFILES[tok];
-    if (prof) {
+    if (Object.hasOwn(VIBE_PROFILES, tok)) {
+      const prof = VIBE_PROFILES[tok]!;
       matchedHints.push(tok);
       if (prof.energy !== undefined) targetEnergy.push(prof.energy);
       if (prof.valence !== undefined) targetValence.push(prof.valence);
@@ -378,12 +378,10 @@ export function applyGuestDjMode(
         });
       const out: IntelligenceTrack[] = [];
       for (const tracks of eligible) {
-        if (out.length >= limit) break;
+        if (out.length + 2 > limit) break;
         const sorted = [...tracks].sort((a, b) => (b.liked ? 1 : 0) - (a.liked ? 1 : 0) || b.plays - a.plays);
         out.push({ ...sorted[0]!, reason: `DJ Twofer · 1/2 by ${sorted[0]!.artist}` });
-        if (out.length < limit) {
-          out.push({ ...sorted[1]!, reason: `DJ Twofer · 2/2 by ${sorted[1]!.artist}` });
-        }
+        out.push({ ...sorted[1]!, reason: `DJ Twofer · 2/2 by ${sorted[1]!.artist}` });
       }
       if (out.length === 0) return pool.slice(0, limit).map((t) => ({ ...t, reason: 'DJ Twofer' }));
       return out.slice(0, limit);
@@ -489,7 +487,7 @@ export function buildSmartShuffleQueue(
     if (rest[i]) interleaved.push({ ...rest[i]!, reason: 'Smart Shuffle · Library Gem' });
   }
   const spaced = spaceByArtist(interleaved, limit);
-  const injections = opts.discoveryInjections ?? [];
+  const injections = (opts.discoveryInjections ?? []).filter((c) => Boolean(c.previewUrl && c.previewUrl.trim()));
   if (injections.length === 0) return spaced;
 
   const out: IntelligenceTrack[] = [];
@@ -543,14 +541,14 @@ export function buildSmartShuffleQueue(
 export function buildListeningPersona(input: {
   losslessPct: number;
   hiResPct: number;
-  peakHour: number;
+  peakHour: number | null;
   uniqueArtists: number;
   totalPlays: number;
 }): { title: string; tagline: string } {
   if (input.hiResPct >= 35) {
     return { title: 'Hi-Res Studio Purist', tagline: 'Bit-perfect 24-bit masters are your non-negotiable baseline.' };
   }
-  if (input.peakHour >= 22 || input.peakHour <= 3) {
+  if (input.peakHour !== null && (input.peakHour >= 22 || input.peakHour <= 3)) {
     return { title: 'Midnight Audiophile', tagline: 'Your best listening sessions happen long after the house goes quiet.' };
   }
   if (input.totalPlays > 0 && input.uniqueArtists / Math.max(1, input.totalPlays) >= 0.45) {
@@ -559,7 +557,7 @@ export function buildListeningPersona(input: {
   if (input.losslessPct >= 70) {
     return { title: 'Lossless Archivist', tagline: 'You curate an heirloom FLAC collection built to outlast streaming.' };
   }
-  if (input.peakHour >= 6 && input.peakHour <= 11) {
+  if (input.peakHour !== null && input.peakHour >= 6 && input.peakHour <= 11) {
     return { title: 'Morning Groove Curator', tagline: 'Coffee and your home library kickstart every single day.' };
   }
   return { title: 'Dedicated Home Listener', tagline: 'Your personal music server is the heartbeat of every room.' };
@@ -638,134 +636,163 @@ export function musicIntelligenceRoutes(
 ) {
   const fx = fetchImpl ?? fetch;
 
-  async function loadLibraryTracks(ownerKey: string, viewerId: string | null, limit = 800): Promise<IntelligenceTrack[]> {
-    const { rows } = await db.query<{
-      file_id: string;
-      work_id: string;
-      unit_id: string | null;
-      mbid: string | null;
-      album_mbid: string | null;
-      artist_mbid: string | null;
-      title: string;
-      artist_name: string;
-      album_title: string | null;
-      year: number | null;
-      disc_number: number | null;
-      track_number: number | null;
-      cover_url: string | null;
-      duration_ms: number | null;
-      audio_format: string | null;
-      bit_depth: number | null;
-      sample_rate_khz: number | null;
-      bitrate_kbps: number | null;
-      lossless: boolean;
-      hi_res: boolean;
-      genres: string[] | null;
-      plays: number;
-      last_played_at: string | null;
-      liked: boolean;
-      track_lufs: number | null;
-      bpm: number | null;
-      energy: number | null;
-      danceability: number | null;
-      valence: number | null;
-      sonic_embedding: number[] | null;
-    }>(
-      `select f.id as file_id,
-              w.id as work_id,
-              f.unit_ids[1] as unit_id,
-              coalesce(u.metadata->>'recordingMbid', u.metadata->>'mbid', ext_t.value) as mbid,
-              ext_a.value as album_mbid,
-              coalesce(w.metadata->>'artistMbid', ext_ar.value) as artist_mbid,
-              coalesce(nullif(u.title, ''), nullif(f.facts->'mediaInfo'->>'title', ''), w.title) as title,
-              coalesce(nullif(w.metadata->>'artistName', ''), nullif(f.facts->'mediaInfo'->>'artist', ''), 'Unknown Artist') as artist_name,
-              case when w.kind = 'album' then w.title else coalesce(nullif(w.metadata->>'albumTitle', ''), nullif(f.facts->'mediaInfo'->>'album', '')) end as album_title,
-              w.year,
-              case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int end as disc_number,
-              case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end as track_number,
-              coalesce(w.metadata->>'poster_path', case when ext_a.value is not null then 'https://coverartarchive.org/release-group/' || ext_a.value || '/front-500' end) as cover_url,
-              coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int, round(aa.duration_sec * 1000)::int) as duration_ms,
-              coalesce(nullif(f.facts->'mediaInfo'->>'musicFormat', ''), substring(lower(f.path) from '\\.([a-z0-9]+)$')) as audio_format,
-              ${BIT_DEPTH_SQL} as bit_depth,
-              ${SAMPLE_RATE_SQL} as sample_rate_khz,
-              ${BITRATE_SQL} as bitrate_kbps,
-              ${LOSSLESS_SQL} as lossless,
-              ${HIRES_SQL} as hi_res,
-              coalesce(array(select jsonb_array_elements_text(coalesce(w.metadata->'genres', '[]'::jsonb))), '{}'::text[]) as genres,
-              coalesce(pl.plays, 0)::int as plays,
-              pl.last_played_at::text as last_played_at,
-              (ml.target_id is not null) as liked,
-              aa.track_lufs,
-              aa.bpm,
-              aa.energy,
-              aa.danceability,
-              aa.valence,
-              aa.sonic_embedding
-         from file f
-         join work w on w.id = f.work_id and w.status = 'active' and w.kind in ('album', 'track')
-         left join unit u on u.id = f.unit_ids[1]
-         left join audio_analysis aa on aa.file_id = f.id
-         left join external_id ext_a on ext_a.work_id = w.id and ext_a.provider = 'musicbrainz' and ext_a.namespace = 'release_group' and ext_a.status = 'current'
-         left join external_id ext_t on ext_t.work_id = w.id and ext_t.provider = 'musicbrainz' and ext_t.namespace = 'recording' and ext_t.status = 'current'
-         left join external_id ext_ar on ext_ar.work_id = w.id and ext_ar.provider = 'musicbrainz' and ext_ar.namespace = 'artist' and ext_ar.status = 'current'
-         left join music_like ml on ml.owner_key = $1 and ml.kind = 'track' and (ml.file_id = f.id or ml.target_id = f.id::text)
-         left join lateral (
-           select count(*)::int as plays, max(h.started_at) as last_played_at
-             from play_history h
-            where h.media_type = 'track'
-              and ${visibleTo(2)}
-              and ((f.unit_ids[1] is not null and h.unit_id = f.unit_ids[1]) or (f.unit_ids[1] is null and h.work_id = w.id))
-         ) pl on true
-        where ${streamableAudioSql('f')}
-        order by (ml.target_id is not null) desc, coalesce(pl.plays, 0) desc, f.id
-        limit $3`,
-      [ownerKey, viewerId, limit],
-    );
-
-    return rows.map((r) => {
-      const feats = deriveAcousticFeatures({
-        trackLufs: r.track_lufs,
-        bpm: r.bpm,
-        energy: r.energy,
-        danceability: r.danceability,
-        valence: r.valence,
-        genres: r.genres ?? [],
+  async function loadLibraryTracks(
+    ownerKey: string,
+    viewerId: string | null,
+    limit = 800,
+    extraOpts: { includeIds?: string[]; onlyMissingFeatures?: boolean } = {},
+  ): Promise<IntelligenceTrack[]> {
+    const queryRows = async (whereExtra: string, params: unknown[], rowLimit: number) => {
+      const { rows } = await db.query<{
+        file_id: string;
+        work_id: string;
+        unit_id: string | null;
+        mbid: string | null;
+        album_mbid: string | null;
+        artist_mbid: string | null;
+        title: string;
+        artist_name: string;
+        album_title: string | null;
+        year: number | null;
+        disc_number: number | null;
+        track_number: number | null;
+        cover_url: string | null;
+        duration_ms: number | null;
+        audio_format: string | null;
+        bit_depth: number | null;
+        sample_rate_khz: number | null;
+        bitrate_kbps: number | null;
+        lossless: boolean;
+        hi_res: boolean;
+        genres: string[] | null;
+        plays: number;
+        last_played_at: string | null;
+        liked: boolean;
+        track_lufs: number | null;
+        bpm: number | null;
+        energy: number | null;
+        danceability: number | null;
+        valence: number | null;
+        sonic_embedding: number[] | null;
+      }>(
+        `select f.id as file_id,
+                w.id as work_id,
+                f.unit_ids[1] as unit_id,
+                coalesce(u.metadata->>'recordingMbid', u.metadata->>'mbid', ext_t.value) as mbid,
+                ext_a.value as album_mbid,
+                coalesce(w.metadata->>'artistMbid', ext_ar.value) as artist_mbid,
+                coalesce(nullif(u.title, ''), nullif(f.facts->'mediaInfo'->>'title', ''), w.title) as title,
+                coalesce(nullif(w.metadata->>'artistName', ''), nullif(f.facts->'mediaInfo'->>'artist', ''), 'Unknown Artist') as artist_name,
+                case when w.kind = 'album' then w.title else coalesce(nullif(w.metadata->>'albumTitle', ''), nullif(f.facts->'mediaInfo'->>'album', '')) end as album_title,
+                w.year,
+                case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int end as disc_number,
+                case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end as track_number,
+                coalesce(w.metadata->>'poster_path', case when ext_a.value is not null then 'https://coverartarchive.org/release-group/' || ext_a.value || '/front-500' end) as cover_url,
+                coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int, round(aa.duration_sec * 1000)::int) as duration_ms,
+                coalesce(nullif(f.facts->'mediaInfo'->>'musicFormat', ''), substring(lower(f.path) from '\\.([a-z0-9]+)$')) as audio_format,
+                ${BIT_DEPTH_SQL} as bit_depth,
+                ${SAMPLE_RATE_SQL} as sample_rate_khz,
+                ${BITRATE_SQL} as bitrate_kbps,
+                ${LOSSLESS_SQL} as lossless,
+                ${HIRES_SQL} as hi_res,
+                coalesce(array(select jsonb_array_elements_text(coalesce(w.metadata->'genres', '[]'::jsonb))), '{}'::text[]) as genres,
+                coalesce(pl.plays, 0)::int as plays,
+                pl.last_played_at::text as last_played_at,
+                exists (
+                  select 1 from music_like ml
+                   where ml.owner_key = $1 and ml.kind = 'track' and (ml.file_id = f.id or ml.target_id = f.id::text)
+                ) as liked,
+                aa.track_lufs,
+                aa.bpm,
+                aa.energy,
+                aa.danceability,
+                aa.valence,
+                aa.sonic_embedding
+           from file f
+           join work w on w.id = f.work_id and w.status = 'active' and w.added_at is not null and w.kind in ('album', 'track')
+           left join unit u on u.id = f.unit_ids[1]
+           left join audio_analysis aa on aa.file_id = f.id
+           left join external_id ext_a on ext_a.work_id = w.id and ext_a.provider = 'musicbrainz' and ext_a.namespace = 'release_group' and ext_a.status = 'current'
+           left join external_id ext_t on ext_t.work_id = w.id and ext_t.provider = 'musicbrainz' and ext_t.namespace = 'recording' and ext_t.status = 'current'
+           left join external_id ext_ar on ext_ar.work_id = w.id and ext_ar.provider = 'musicbrainz' and ext_ar.namespace = 'artist' and ext_ar.status = 'current'
+           left join lateral (
+             select count(*)::int as plays, max(h.started_at) as last_played_at
+               from play_history h
+              where h.media_type = 'track'
+                and ${visibleTo(2)}
+                and ((f.unit_ids[1] is not null and h.unit_id = f.unit_ids[1]) or (f.unit_ids[1] is null and h.work_id = w.id))
+           ) pl on true
+          where ${streamableAudioSql('f')} ${whereExtra}
+          order by liked desc, coalesce(pl.plays, 0) desc, f.id
+          limit $${params.length + 1}`,
+        [...params, rowLimit],
+      );
+      return rows.map((r) => {
+        const feats = deriveAcousticFeatures({
+          trackLufs: r.track_lufs,
+          bpm: r.bpm,
+          energy: r.energy,
+          danceability: r.danceability,
+          valence: r.valence,
+          genres: r.genres ?? [],
+        });
+        return {
+          key: `file:${r.file_id}`,
+          fileId: r.file_id,
+          workId: r.work_id,
+          unitId: r.unit_id,
+          mbid: r.mbid,
+          albumMbid: r.album_mbid,
+          artistMbid: r.artist_mbid,
+          title: r.title,
+          artist: r.artist_name,
+          album: r.album_title,
+          year: r.year,
+          discNumber: r.disc_number,
+          trackNumber: r.track_number,
+          coverUrl: r.cover_url,
+          durationMs: r.duration_ms,
+          audioFormat: r.audio_format,
+          bitDepth: r.bit_depth,
+          sampleRateKhz: r.sample_rate_khz,
+          bitrateKbps: r.bitrate_kbps,
+          lossless: r.lossless,
+          hiRes: r.hi_res,
+          genres: r.genres ?? [],
+          plays: r.plays,
+          lastPlayedAt: r.last_played_at,
+          liked: r.liked,
+          trackLufs: r.track_lufs,
+          bpm: r.bpm,
+          energy: r.energy ?? feats.energy,
+          danceability: r.danceability ?? feats.danceability,
+          valence: r.valence ?? feats.valence,
+          sonicEmbedding: r.sonic_embedding,
+          streamUrl: `/api/music/stream/${encodeURIComponent(r.file_id)}`,
+        };
       });
-      return {
-        key: `file:${r.file_id}`,
-        fileId: r.file_id,
-        workId: r.work_id,
-        unitId: r.unit_id,
-        mbid: r.mbid,
-        albumMbid: r.album_mbid,
-        artistMbid: r.artist_mbid,
-        title: r.title,
-        artist: r.artist_name,
-        album: r.album_title,
-        year: r.year,
-        discNumber: r.disc_number,
-        trackNumber: r.track_number,
-        coverUrl: r.cover_url,
-        durationMs: r.duration_ms,
-        audioFormat: r.audio_format,
-        bitDepth: r.bit_depth,
-        sampleRateKhz: r.sample_rate_khz,
-        bitrateKbps: r.bitrate_kbps,
-        lossless: r.lossless,
-        hiRes: r.hi_res,
-        genres: r.genres ?? [],
-        plays: r.plays,
-        lastPlayedAt: r.last_played_at,
-        liked: r.liked,
-        trackLufs: r.track_lufs,
-        bpm: r.bpm,
-        energy: r.energy ?? feats.energy,
-        danceability: r.danceability ?? feats.danceability,
-        valence: r.valence ?? feats.valence,
-        sonicEmbedding: r.sonic_embedding,
-        streamUrl: `/api/music/stream/${encodeURIComponent(r.file_id)}`,
-      };
-    });
+    };
+
+    const missingClause = extraOpts.onlyMissingFeatures
+      ? `and aa.file_id is not null and (aa.energy is null or aa.danceability is null or aa.valence is null)`
+      : '';
+    const base = await queryRows(missingClause, [ownerKey, viewerId], limit);
+
+    const explicitIds = [...new Set((extraOpts.includeIds ?? []).filter((id) => /^[0-9a-f-]{36}$/i.test(id)))];
+    if (explicitIds.length > 0) {
+      const present = new Set(base.map((t) => t.fileId));
+      const missingIds = explicitIds.filter((id) => !present.has(id));
+      if (missingIds.length > 0) {
+        const extra = await queryRows(`and (f.id = any($3::uuid[]) or w.id = any($3::uuid[]))`, [ownerKey, viewerId, missingIds], missingIds.length * 4);
+        for (const t of extra) {
+          if (!present.has(t.fileId)) {
+            present.add(t.fileId);
+            base.push(t);
+          }
+        }
+      }
+    }
+    return base;
   }
 
   async function fetchSimilarArtistNames(artistMbid: string | null): Promise<Set<string>> {
@@ -847,6 +874,7 @@ export function musicIntelligenceRoutes(
           } catch {
             // Skip preview lookup failure
           }
+          if (!previewUrl) continue; // Only inject discovery items with a playable 30s preview into queues
           candidates.push({
             title: trackTitle,
             artist: sim.name,
@@ -893,7 +921,9 @@ export function musicIntelligenceRoutes(
     const limit = req.body.limit ?? 20;
     const exclude = new Set(req.body.excludeFileIds ?? []);
     const kind = req.body.kind ?? 'track';
-    const pool = await loadLibraryTracks(ownerKey, viewerId, 800);
+    const pool = await loadLibraryTracks(ownerKey, viewerId, 800, {
+      includeIds: req.body.seedId ? [req.body.seedId] : undefined,
+    });
     const eligible = pool.filter((t) => !exclude.has(t.fileId));
 
     let seedTrack: IntelligenceTrack | undefined;
@@ -985,13 +1015,15 @@ export function musicIntelligenceRoutes(
     const viewerId = req.user?.id ?? null;
     const limit = req.body.limit ?? 8;
     const exclude = new Set(req.body.recentFileIds ?? []);
-    const pool = await loadLibraryTracks(ownerKey, viewerId, 600);
+    const pool = await loadLibraryTracks(ownerKey, viewerId, 600, {
+      includeIds: req.body.seedFileId ? [req.body.seedFileId] : undefined,
+    });
     const anchor = (req.body.seedFileId ? pool.find((t) => t.fileId === req.body.seedFileId) : null)
       ?? pool.find((t) => exclude.has(t.fileId))
       ?? pool[0];
     if (!anchor) return { tracks: [] };
 
-    const eligible = pool.filter((t) => !exclude.has(t.fileId));
+    const eligible = pool.filter((t) => t.fileId !== anchor.fileId && !exclude.has(t.fileId));
     const similarArtists = await fetchSimilarArtistNames(anchor.artistMbid);
     const ranked = eligible
       .map((t) => ({
@@ -1027,7 +1059,9 @@ export function musicIntelligenceRoutes(
   }, async (req) => {
     const ownerKey = ownerKeyOf(req.user);
     const viewerId = req.user?.id ?? null;
-    let pool = await loadLibraryTracks(ownerKey, viewerId, 800);
+    let pool = await loadLibraryTracks(ownerKey, viewerId, 800, {
+      includeIds: req.body.seedTrackId ? [req.body.seedTrackId] : undefined,
+    });
     if (req.body.genre?.trim()) {
       const g = req.body.genre.trim().toLowerCase();
       const filtered = pool.filter((t) => t.genres.some((x) => x.toLowerCase().includes(g)));
@@ -1103,7 +1137,9 @@ export function musicIntelligenceRoutes(
   }, async (req, reply) => {
     const ownerKey = ownerKeyOf(req.user);
     const viewerId = req.user?.id ?? null;
-    const pool = await loadLibraryTracks(ownerKey, viewerId, 800);
+    const pool = await loadLibraryTracks(ownerKey, viewerId, 800, {
+      includeIds: [req.body.startFileId, req.body.endFileId],
+    });
     const path = computeSonicAdventurePath(pool, req.body.startFileId, req.body.endFileId, req.body.steps ?? 8);
     if (path.length === 0) {
       return reply.code(404).send({ error: 'Start or destination track was not found in your library.' });
@@ -1135,23 +1171,22 @@ export function musicIntelligenceRoutes(
     const pool = await loadLibraryTracks(ownerKey, viewerId, 800);
     const sidecarCfg = await getSetting<{ url?: string; provider?: string }>(db, 'music.sonic.sidecar');
     let sidecarVector: number[] | null = null;
-    let tier: 'builtin' | 'sidecar' = 'builtin';
+    let sidecarMatchedCount = 0;
 
-    if (sidecarCfg?.url) {
+    if (sidecarCfg?.provider !== 'builtin' && sidecarCfg?.url) {
       try {
         const safeUrl = await assertSafeSpeakerUrl(sidecarCfg.url);
         const embedUrl = new URL('/embed-text', safeUrl);
-        const res = await fx(embedUrl.href, {
+        const { res } = await safeSpeakerFetch(embedUrl.href, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ text: req.body.query }),
-          signal: AbortSignal.timeout(4000),
+          timeoutMs: 4000,
         });
         if (res.ok) {
           const j = (await res.json()) as { embedding?: number[] };
           if (Array.isArray(j.embedding) && j.embedding.length >= 16) {
             sidecarVector = j.embedding.map(Number).filter(Number.isFinite);
-            tier = 'sidecar';
           }
         }
       } catch {
@@ -1173,6 +1208,7 @@ export function musicIntelligenceRoutes(
         }
         const cos = na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
         finalScore = Math.round(Math.max(0, Math.min(100, ((cos + 1) / 2) * 75 + base.score * 0.25)));
+        sidecarMatchedCount += 1;
       }
       return {
         track: {
@@ -1185,6 +1221,8 @@ export function musicIntelligenceRoutes(
       };
     }).sort((a, b) => b.score - a.score);
 
+    const tier: 'builtin' | 'sidecar' = sidecarMatchedCount > 0 ? 'sidecar' : 'builtin';
+
     return {
       query: req.body.query,
       tier,
@@ -1192,13 +1230,25 @@ export function musicIntelligenceRoutes(
     };
   });
 
-  app.get('/api/music/sonic/config', async () => {
+  app.get('/api/music/sonic/config', async (req) => {
     const cfg = (await getSetting<{ url?: string; provider?: string }>(db, 'music.sonic.sidecar')) ?? {};
     const { rows: [counts] } = await db.query<{ analyzed: number; embedded: number }>(
       `select count(*)::int as analyzed, count(sonic_embedding)::int as embedded from audio_analysis`,
     );
+    let safeDisplayedUrl = '';
+    if (isAdminUser(req.user) && cfg.url) {
+      try {
+        const u = new URL(cfg.url);
+        u.username = '';
+        u.password = '';
+        safeDisplayedUrl = u.href;
+      } catch {
+        safeDisplayedUrl = '';
+      }
+    }
     return {
-      sidecarUrl: cfg.url ?? '',
+      sidecarUrl: safeDisplayedUrl,
+      configured: Boolean(cfg.url),
       provider: cfg.provider ?? 'builtin',
       analyzedTracks: counts?.analyzed ?? 0,
       embeddedTracks: counts?.embedded ?? 0,
@@ -1221,17 +1271,16 @@ export function musicIntelligenceRoutes(
   }, async (req, reply) => {
     if (!isAdminUser(req.user)) return reply.code(403).send({ error: 'Only admins can configure the Sonic AI sidecar' });
     const rawUrl = (req.body.sidecarUrl ?? '').trim();
+    let normalizedUrl = '';
     if (rawUrl) {
       try {
-        const u = new URL(rawUrl);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-          return reply.code(400).send({ error: 'Sidecar URL must use http:// or https://' });
-        }
-      } catch {
-        return reply.code(400).send({ error: 'Invalid sidecar URL' });
+        const checked = await assertSafeSpeakerUrl(rawUrl);
+        normalizedUrl = checked.href;
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message || 'Invalid sidecar URL' });
       }
     }
-    const next = { url: rawUrl, provider: rawUrl ? (req.body.provider ?? 'sidecar') : 'builtin' };
+    const next = { url: normalizedUrl, provider: normalizedUrl ? (req.body.provider ?? 'sidecar') : 'builtin' };
     await setSetting(db, 'music.sonic.sidecar', next);
     return { ok: true, sidecarUrl: next.url, provider: next.provider };
   });
@@ -1239,10 +1288,14 @@ export function musicIntelligenceRoutes(
   app.post('/api/music/sonic/backfill', async (req, reply) => {
     if (!isAdminUser(req.user)) return reply.code(403).send({ error: 'Only admins can run sonic backfill' });
     const ownerKey = ownerKeyOf(req.user);
-    const pool = await loadLibraryTracks(ownerKey, req.user?.id ?? null, 1000);
+    const pool = await loadLibraryTracks(ownerKey, req.user?.id ?? null, 1000, { onlyMissingFeatures: true });
     let updated = 0;
     for (const t of pool) {
-      const feats = deriveAcousticFeatures(t);
+      const feats = deriveAcousticFeatures({
+        trackLufs: t.trackLufs,
+        bpm: t.bpm,
+        genres: t.genres,
+      });
       const res = await db.query(
         `update audio_analysis
             set energy = coalesce(energy, $2),
@@ -1400,7 +1453,8 @@ export function musicIntelligenceRoutes(
       periodLabel = `${targetYear}`;
     }
 
-    const visibleSql = visibleTo(3);
+    // Personal Wrapped filters strictly to the signed-in listener's own linked accounts (never another user's shared activity)
+    const visibleSql = `($3::uuid is null or h.account in (select a from app_user, unnest(array[plex_id, jellyfin_id, 'muse:' || id::text]) a where a is not null and id = $3::uuid))`;
 
     const [summaryRes, topArtistsRes, topAlbumsRes, topTracksRes, hoursRes, daysRes, qualityRes] = await Promise.all([
       db.query<{ plays: number; minutes: number; unique_artists: number; unique_tracks: number }>(
@@ -1429,7 +1483,10 @@ export function musicIntelligenceRoutes(
            from play_history h
            left join work w on w.id = h.work_id
           where h.media_type = 'track' and h.started_at >= $1 and h.started_at < $2 and ${visibleSql}
-          group by coalesce(w.id::text, lower(coalesce(h.show_title, '')) || '::' || lower(coalesce(h.album_title, 'singles')))
+          group by case
+            when w.kind = 'album' then 'work:' || w.id::text
+            else 'meta:' || lower(coalesce(nullif(trim(h.show_title), ''), '')) || '::' || lower(coalesce(nullif(trim(h.album_title), ''), 'singles'))
+          end
           order by plays desc, minutes desc limit 10`,
         [since.toISOString(), until.toISOString(), viewerId],
       ),
@@ -1466,7 +1523,7 @@ export function musicIntelligenceRoutes(
                 count(*) filter (where ${LOSSLESS_SQL})::int as lossless,
                 count(*) filter (where ${HIRES_SQL})::int as hires
            from file f
-           join work w on w.id = f.work_id and w.status = 'active' and w.kind in ('album', 'track')
+           join work w on w.id = f.work_id and w.status = 'active' and w.added_at is not null and w.kind in ('album', 'track')
           where ${streamableAudioSql('f')}`,
       ),
     ]);
@@ -1474,7 +1531,9 @@ export function musicIntelligenceRoutes(
     const summary = summaryRes.rows[0] ?? { plays: 0, minutes: 0, unique_artists: 0, unique_tracks: 0 };
     const hourlyMap = new Map(hoursRes.rows.map((r) => [r.hour, r.plays]));
     const listeningClock = Array.from({ length: 24 }, (_, hour) => ({ hour, plays: hourlyMap.get(hour) ?? 0 }));
-    const peakHour = listeningClock.reduce((best, cur) => (cur.plays > best.plays ? cur : best), { hour: 20, plays: -1 }).hour;
+    const peakHour: number | null = summary.plays > 0
+      ? listeningClock.reduce((best, cur) => (cur.plays > best.plays ? cur : best), { hour: 0, plays: -1 }).hour
+      : null;
 
     // Compute longest consecutive listening streak (in days)
     let longestStreakDays = 0;

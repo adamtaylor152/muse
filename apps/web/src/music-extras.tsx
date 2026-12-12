@@ -1004,14 +1004,18 @@ function attachAudioListeners(el: HTMLAudioElement) {
       });
     } else if (isAutoplayEnabled() && previewState.fileId && !previewState.isLiveRadio) {
       const finishedState = previewState;
+      const finishedSeq = previewSeq;
       setPreview({ ...finishedState, playing: false, progress: 1 });
       const recentIds = finishedState.queue.map((t) => t.fileId).filter((id): id is string => Boolean(id)).slice(-60);
       void api<{ tracks: PlayableTrack[] }>('/music/autoplay/next', {
         json: { seedFileId: finishedState.fileId, recentFileIds: recentIds, limit: 8 },
       }).then((res) => {
-        if (!res.tracks?.length || !previewState || previewState.key !== finishedState.key) return;
-        const extended = [...finishedState.queue, ...res.tracks];
-        void startQueueIndex(extended, finishedState.queue.length, {
+        if (!isAutoplayEnabled() || !res.tracks?.length || !previewState) return;
+        if (previewSeq !== finishedSeq || previewState.key !== finishedState.key || previewState.playing) return;
+        const currentQueue = previewState.queue;
+        const startAt = currentQueue.length;
+        const extended = [...currentQueue, ...res.tracks];
+        void startQueueIndex(extended, startAt, {
           lyricsOpen: previewState.lyricsOpen,
           queueOpen: previewState.queueOpen,
         });
