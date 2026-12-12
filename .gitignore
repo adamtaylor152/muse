@@ -19,3 +19,8 @@ apps/mobile-ios/DerivedData/
 **/.build/
 **/.swiftpm/
 *.xcuserdata
+apps/mobile-android/local.properties
+apps/mobile-android/.gradle/
+apps/mobile-android/.idea/
+apps/mobile-android/**/build/
+apps/mobile-android/*.iml
