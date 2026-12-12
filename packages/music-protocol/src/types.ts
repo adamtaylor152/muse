@@ -9,6 +9,12 @@ export type MobilePlatform = 'ios' | 'ipados' | 'watchos' | 'android' | 'wearos'
 export type MobileStreamProfile = 'original' | 'high' | 'medium' | 'low';
 export type MobileAudioFormat = 'aac' | 'opus' | 'mp3' | 'flac';
 
+export type MobileImageCdnConfig = {
+  enabled: boolean;
+  aggregatorUrl: string | null;
+  webpSupported?: boolean;
+};
+
 export type ServerDiscoveryInfo = {
   protocolVersion: number;
   serverId: string;
@@ -23,6 +29,7 @@ export type ServerDiscoveryInfo = {
     jellyfin: boolean;
     oidc: boolean;
   };
+  imageCdn?: MobileImageCdnConfig;
 };
 
 export type MobileUserInfo = {
@@ -343,4 +350,62 @@ export type AutomotiveSearchResponse = {
   protocolVersion: number;
   query: string;
   nodes: AutomotiveBrowseNode[];
+};
+
+export type DailyMixTrackDto = {
+  key: string;
+  fileId: string;
+  workId: string;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl: string | null;
+  durationMs: number | null;
+  year: number | null;
+};
+
+export type DailyMixDto = {
+  id: string;
+  title: string;
+  subtitle: string;
+  reason: string;
+  accent: string;
+  covers: string[];
+  tracks: DailyMixTrackDto[];
+};
+
+export type DailyMixesResponse = {
+  mixes: DailyMixDto[];
+};
+
+export type DailyMixSaveResponse = {
+  ok: boolean;
+  playlistId: string;
+  title: string;
+  trackCount: number;
+};
+
+export type SmartHomePresetSourceKind = 'resume' | 'daily_mix' | 'playlist';
+
+export type SmartHomePresetDto = {
+  id: string;
+  name: string;
+  playerIds: string[];
+  volume: number | null;
+  sourceKind: SmartHomePresetSourceKind;
+  sourceId: string | null;
+  webhookToken: string;
+  createdAt: string;
+};
+
+export type SmartHomePresetsResponse = {
+  presets: SmartHomePresetDto[];
+};
+
+export type SmartHomePresetRunResponse = {
+  ok: boolean;
+  preset: string;
+  groupedPlayers?: number;
+  appliedVolume?: number | null;
+  sourceKind?: string;
 };

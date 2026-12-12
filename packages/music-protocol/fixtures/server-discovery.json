@@ -2,7 +2,7 @@
   "protocolVersion": 1,
   "serverId": "muse-srv-0194b1e0",
   "serverName": "Home Muse Server",
-  "version": "0.1.255",
+  "version": "0.5.0",
   "lanUrl": "http://192.168.1.50:4000",
   "publicUrl": "https://music.example.com",
   "authRequired": true,
@@ -11,5 +11,10 @@
     "plex": true,
     "jellyfin": false,
     "oidc": false
+  },
+  "imageCdn": {
+    "enabled": true,
+    "aggregatorUrl": "https://api.ajtaylor.net",
+    "webpSupported": true
   }
 }
