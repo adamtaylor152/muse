@@ -170,6 +170,7 @@ First-class album and artist management lives right alongside Movies & TV — no
 - **MusicBrainz & Cover Art Archive:** Follow complete artist discographies, monitor upcoming album drops, and choose preferred editions (Studio LP, 24-bit Deluxe Master, Live Sessions) with high-res square artwork.
 - **AcoustID audio fingerprinting:** Uses Chromaprint (`fpcalc`) to verify raw audio waveforms before writing clean tags and organizing `/Artist/Album (Year)/` folders.
 - **Lossless-first Quality Targets:** Require FLAC 24-bit/96kHz, FLAC 16-bit, or ALAC while automatically rejecting lossy transcodes.
+- **Floating Mini Player & Chrome Auto Picture-in-Picture:** Automatically pops out an interactive Document Picture-in-Picture mini player when you switch away from the Muse Music tab in Chrome (with canvas Video PiP fallback and `P` shortcut), and floats an always-on-top native mini player when Muse 360 Desktop is minimized.
 - **Plexamp & Jellyfin Music:** Household members can request albums next to movies, with listening plays rolled into analytics and Year in Rewind.
 
 ---
