@@ -148,6 +148,11 @@ The API hides indexer and client secrets; reading the database or a backup fills
 - **iCalendar feed**: `GET /api/calendar.ics?key=…`.
 - **Live events**: `GET /api/events` (Server-Sent Events).
 - **OpenAPI**: `GET /api/openapi.json`.
+- **OpenSubsonic API (`/rest/*`)** (`apps/server/src/opensubsonic.ts`): Full OpenSubsonic 1.16.1 server supporting Symfonium, Amperfy, Substreamer, DSub, and Feishin with per-user Subsonic app passwords, salted MD5 token auth, direct/transcoded streaming, cover art, synced lyrics, playlists, starring, and scrobbling.
+- **Two-Way Scrobbling (ListenBrainz & Last.fm)** (`apps/server/src/opensubsonic.ts`): Per-user "Now Playing" broadcasts, play scrobbling, and two-way Loved/Liked track synchronization with ListenBrainz and Last.fm.
+- **Home Assistant MQTT Auto-Discovery & Smart Home Room Presets** (`apps/server/src/smart-home.ts`): Connects to your MQTT broker to publish Home Assistant auto-discovery entities for speakers and household sensors, exports ready-to-paste `configuration.yaml` blocks, and exposes token-secured Room Preset webhooks (`/api/smart-home/webhook/:token`) for Siri Shortcuts, Stream Deck, NFC tags, and Home Assistant automations.
+- **Household Webhooks & Personal `.ics` Release Calendars** (`apps/server/src/household-notify.ts`): Push formatted notifications to Discord, Telegram, ntfy, or custom JSON webhooks for requests, imports, upgrades, and system health, plus tokenized `.ics` / `webcal://` calendar feeds for Apple Calendar, Google Calendar, and Outlook.
+- **Direct Edge Image Delivery (Cloudflare R2 CDN)** (`apps/server/src/app.ts`, `apps/server/src/auth.ts`): Optional `MUSE_DIRECT_IMAGES=1` (or in-app toggle) lets browsers load cached posters, backdrops, and album art directly from the Aggregator's Cloudflare R2 edge CDN (`img.ajtaylor.net` / `api.ajtaylor.net/v1/img`) for instant zero-origin artwork rendering.
 - **Self-Hosted Remote Access & Music-Only Remote Mode** (`apps/server/src/music-remote.ts`): Direct HTTPS streaming over Cloudflare Tunnel (`cloudflared`), Tailscale Funnel, or a custom reverse proxy with zero third-party media relays. Enabling Music-Only Remote Mode restricts external internet requests strictly to music playback, OpenSubsonic, mobile sync, and Alexa audio streaming while keeping admin settings and Movies/TV management LAN-only.
 - **Amazon Alexa Custom Skill (`AudioPlayer` & `PlaybackController`)** (`apps/server/src/music-alexa.ts`): Self-hosted Echo voice streaming over your Remote Access HTTPS URL. Supports 19 custom intents (songs, artists, albums, playlists, genres, decades, liked songs, recently added, most played, saved/library radio, similar mixes, queue next, like/unlike, add to playlist, what's playing, library stats), gapless `PlaybackNearlyFinished` queueing, automatic `play_event` / ListenBrainz scrobbling, Echo Show cover art, dynamic library-seeded Interaction Model JSON export, full Amazon RSA signature + cert chain verification, and a built-in Voice Command Simulator.
 
@@ -160,6 +165,8 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `OPENSUBTITLES_API_KEY` | Provider keys (optional with the aggregator; settings override) |
 | `ACOUSTID_KEY`, `FPCALC` | Audio fingerprinting |
 | `MUSE_AGGREGATOR_URL`, `MUSE_AGGREGATOR_TOKEN` | Shared cache (`off` to skip); the token replaces the registered one |
+| `MUSE_AGGREGATOR_ADMIN_TOKEN` | Optional operator admin token for triggering Aggregator refreshes, managing installs, and sending digests from System Health |
+| `MUSE_DIRECT_IMAGES` | Set to `1` to default Direct Edge CDN image URLs (`img.ajtaylor.net`) on; can also be toggled in System Health settings |
 | `FEED_URL` | Change feed, defaults to the aggregator's `/v1` |
 | `MUSE_CACHE_DIR` | Downloaded posters and photos (defaults to OS cache dir: `~/Library/Caches/Muse 360`, `%LOCALAPPDATA%\Muse360\cache`, or `~/.cache/muse`) |
 | `MUSE_DATA_DIR`, `MUSE_LOG_DIR` | Persistent desktop data/embedded Postgres directory and log directory (OS-standard defaults) |
