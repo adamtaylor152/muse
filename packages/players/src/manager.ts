@@ -6,6 +6,7 @@ import {
   type PlayerRuntimeOverlay,
 } from './merge.ts';
 import type {
+  AnnounceRequest,
   DiscoveredEndpoint,
   MergedPlayer,
   PlayerProtocol,
@@ -38,6 +39,7 @@ export class PlayerManager {
   private readonly runtime = new Map<string, PlayerRuntimeOverlay>();
   private readonly knownIds = new Map<string, string>();
   private readonly cmdSeq = new Map<string, number>();
+  private readonly announceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly connectExpiryMs = 90_000;
   private onChanged?: (players: MergedPlayer[]) => void;
 
@@ -45,10 +47,24 @@ export class PlayerManager {
     this.onChanged = opts.onChanged;
   }
 
+  private clearAnnounceTimer(playerId: string) {
+    const t = this.announceTimers.get(playerId);
+    if (t) {
+      clearTimeout(t);
+      this.announceTimers.delete(playerId);
+    }
+  }
+
   private nextSeq(playerId: string): number {
+    this.clearAnnounceTimer(playerId);
     const n = (this.cmdSeq.get(playerId) ?? 0) + 1;
     this.cmdSeq.set(playerId, n);
     return n;
+  }
+
+  dispose() {
+    for (const t of this.announceTimers.values()) clearTimeout(t);
+    this.announceTimers.clear();
   }
 
   registerProvider(provider: PlayerProvider) {
@@ -347,6 +363,141 @@ export class PlayerManager {
       }
     }
     throw new Error(`Player "${member.name}" does not support ungrouping`);
+  }
+
+  /**
+   * Plays a TTS / chime / audio announcement on a hardware speaker with automatic volume ducking
+   * and seamless playback resume once the announcement completes (cancelled cleanly if superseded).
+   */
+  async announce(
+    playerId: string,
+    req: AnnounceRequest & {
+      /** Called after the announcement ends to resume the interrupted track at its previous position. */
+      resumePlayback?: (resumePosSec: number) => Promise<void>;
+      /** Called when an announcement finishes or is superseded so temporary tokens/files can be released. */
+      onDone?: () => void;
+      /** When true, waits for the full restore/resume cycle before resolving (useful for deterministic tests). */
+      waitForRestore?: boolean;
+    },
+  ): Promise<{ ducked: boolean; nativeAnnounce: boolean; restoreScheduledMs: number }> {
+    const player = this.getPlayer(playerId);
+    if (!player) throw new Error('Player not found');
+    const { ep, provider } = this.pickEndpoint(player);
+    const seq = this.nextSeq(playerId);
+
+    const wasPlaying = player.state === 'playing';
+    const prevVolume = player.volume;
+    const prevMuted = player.muted;
+    const prevPositionSec = player.positionSec;
+    const announceVol = typeof req.volume === 'number' && Number.isFinite(req.volume)
+      ? Math.max(0, Math.min(1, req.volume))
+      : undefined;
+    const durationMs = Math.max(500, Math.min(60_000, Math.round((req.durationSec ?? 5) * 1000)));
+
+    // 1. Native provider announcement path (e.g. Home Assistant `announce: true` / TTS service)
+    if (provider.announce) {
+      if (prevMuted && provider.setMute) await provider.setMute(ep, false).catch(() => undefined);
+      if (announceVol !== undefined) await provider.setVolume(ep, announceVol).catch(() => undefined);
+      try {
+        await provider.announce(ep, req);
+      } catch (err) {
+        if (announceVol !== undefined) await provider.setVolume(ep, prevVolume).catch(() => undefined);
+        if (prevMuted && provider.setMute) await provider.setMute(ep, true).catch(() => undefined);
+        req.onDone?.();
+        throw err;
+      }
+      const restoreNative = async () => {
+        try {
+          if (this.cmdSeq.get(playerId) !== seq) return;
+          if (announceVol !== undefined) await provider.setVolume(ep, prevVolume).catch(() => undefined);
+          if (prevMuted && provider.setMute) await provider.setMute(ep, true).catch(() => undefined);
+        } finally {
+          req.onDone?.();
+        }
+      };
+      if (req.waitForRestore) {
+        await new Promise((r) => setTimeout(r, durationMs));
+        await restoreNative();
+      } else {
+        const t = setTimeout(() => {
+          this.announceTimers.delete(playerId);
+          void restoreNative();
+        }, durationMs);
+        t.unref?.();
+        this.announceTimers.set(playerId, t);
+      }
+      return { ducked: wasPlaying, nativeAnnounce: true, restoreScheduledMs: durationMs };
+    }
+
+    // 2. Universal Duck -> Announce -> Restore & Auto-Resume path for Sonos, Cast, AirPlay, WiiM, DLNA, Jukebox, etc.
+    if (!req.streamUrl) {
+      req.onDone?.();
+      throw new Error(`Player "${player.name}" requires an audio streamUrl for announcements`);
+    }
+
+    if (wasPlaying) {
+      await provider.pause(ep).catch(() => undefined);
+    }
+    if (prevMuted && provider.setMute) {
+      await provider.setMute(ep, false).catch(() => undefined);
+    }
+    if (announceVol !== undefined) {
+      await provider.setVolume(ep, announceVol).catch(() => undefined);
+    }
+
+    try {
+      await provider.playStream(ep, {
+        streamUrl: req.streamUrl,
+        contentType: req.contentType ?? 'audio/mpeg',
+        track: {
+          key: `announce-${Date.now()}`,
+          title: req.title ?? 'Announcement',
+          artist: 'Muse',
+        },
+        startSec: 0,
+        volume: announceVol ?? prevVolume,
+      });
+    } catch (err) {
+      // Roll back volume/mute and attempt resume if playStream failed.
+      if (announceVol !== undefined) await provider.setVolume(ep, prevVolume).catch(() => undefined);
+      if (prevMuted && provider.setMute) await provider.setMute(ep, true).catch(() => undefined);
+      if (wasPlaying && req.resumePlayback && this.cmdSeq.get(playerId) === seq) {
+        await req.resumePlayback(prevPositionSec).catch(() => undefined);
+      }
+      req.onDone?.();
+      throw err;
+    }
+
+    const restoreAfterAnnounce = async () => {
+      try {
+        if (this.cmdSeq.get(playerId) !== seq) return;
+        if (announceVol !== undefined) await provider.setVolume(ep, prevVolume).catch(() => undefined);
+        if (prevMuted && provider.setMute) await provider.setMute(ep, true).catch(() => undefined);
+        if (wasPlaying && req.resumePlayback) {
+          await req.resumePlayback(prevPositionSec).catch(() => undefined);
+        } else if (!wasPlaying) {
+          await provider.stop(ep).catch(() => undefined);
+          if (this.cmdSeq.get(playerId) === seq) {
+            this.updateRuntime(playerId, { state: 'idle', positionSec: 0 });
+          }
+        }
+      } finally {
+        req.onDone?.();
+      }
+    };
+
+    if (req.waitForRestore) {
+      await new Promise((r) => setTimeout(r, durationMs));
+      await restoreAfterAnnounce();
+    } else {
+      const t = setTimeout(() => {
+        this.announceTimers.delete(playerId);
+        void restoreAfterAnnounce();
+      }, durationMs);
+      t.unref?.();
+      this.announceTimers.set(playerId, t);
+    }
+    return { ducked: wasPlaying, nativeAnnounce: false, restoreScheduledMs: durationMs };
   }
 
   private notify(players?: MergedPlayer[]) {

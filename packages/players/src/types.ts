@@ -100,11 +100,21 @@ export type PlayStreamRequest = {
   volume?: number;
 };
 
+export type AnnounceRequest = {
+  streamUrl?: string;
+  contentType?: string;
+  text?: string;
+  title?: string;
+  volume?: number;
+  durationSec?: number;
+};
+
 export interface PlayerProvider {
   readonly protocol: PlayerProtocol;
   readonly label: string;
   discover(timeoutMs?: number): Promise<DiscoveredEndpoint[]>;
   playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<{ positionSec?: number } | void>;
+  announce?(ep: DiscoveredEndpoint, req: AnnounceRequest): Promise<void>;
   pause(ep: DiscoveredEndpoint): Promise<void>;
   resume?(ep: DiscoveredEndpoint): Promise<void>;
   stop(ep: DiscoveredEndpoint): Promise<void>;

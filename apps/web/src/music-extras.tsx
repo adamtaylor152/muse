@@ -12,6 +12,7 @@ import {
   PlayerConnectDrawer,
   useMuseConnectClient,
   useMuseJamController,
+  type ConnectAnnounceEvent,
   type ConnectCommand,
   type JamControlApplyOpts,
   type JamSessionDto,
@@ -38,6 +39,8 @@ export type PlayableTrack = {
   sampleRateKhz?: number | null;
   bitrateKbps?: number | null;
   offlineStreamUrl?: string | null;
+  streamUrl?: string | null;
+  isLiveRadio?: boolean;
 };
 
 export type AudioAnalysis = {
@@ -1075,7 +1078,7 @@ async function startQueueIndex(
   const seq = ++previewSeq;
   cancelCrossfade();
   if (audioEl) audioEl.pause();
-  const isFullTrack = Boolean(track.fileId);
+  const isFullTrack = Boolean(track.fileId || track.streamUrl);
   const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
   const lyricsOpen = Boolean(drawers.lyricsOpen);
   const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
@@ -1144,6 +1147,8 @@ async function startQueueIndex(
     let streamUrl: string | null = null;
     if (track.fileId) {
       streamUrl = track.offlineStreamUrl || musicStreamUrl(track.fileId);
+    } else if (track.streamUrl) {
+      streamUrl = track.streamUrl;
     } else {
       const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`);
       if (seq !== previewSeq) return false;
@@ -1165,12 +1170,13 @@ async function startQueueIndex(
     } else {
       clearPreloadDeck();
       el = ensureAudioEl();
-      if (isFullTrack) el.crossOrigin = 'anonymous';
+      const useCors = Boolean(track.fileId);
+      if (useCors) el.crossOrigin = 'anonymous';
       else el.removeAttribute('crossorigin');
       el.src = streamUrl;
     }
     el.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
-    if (isFullTrack) connectAudioEq(el);
+    if (track.fileId) connectAudioEq(el);
     await el.play();
     if (seq !== previewSeq) {
       if (el.getAttribute('src') === streamUrl) el.pause();
@@ -2776,7 +2782,43 @@ export function MusicPreviewBar() {
     }
   };
 
-  const { playerId: selfPlayerId } = useMuseConnectClient(cur, handleRemoteConnectCommand);
+  const handleRemoteAnnounce = (ev: ConnectAnnounceEvent) => {
+    const duckAudio = () => {
+      if (!audioEl || playerPrefs.muted) return () => undefined;
+      const orig = audioEl.volume;
+      audioEl.volume = Math.min(orig, Math.max(0.05, orig * 0.2));
+      return () => {
+        if (audioEl) audioEl.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
+      };
+    };
+
+    const label = ev.text?.trim() || ev.title || 'Announcement';
+    toast(`📢 ${ev.fromUser ? `${ev.fromUser}: ` : ''}${label}`);
+    const restore = duckAudio();
+
+    if (ev.audioUrl) {
+      const clip = new Audio(ev.audioUrl);
+      clip.volume = typeof ev.volume === 'number' ? Math.max(0, Math.min(1, ev.volume)) : 0.85;
+      const done = () => restore();
+      clip.addEventListener('ended', done, { once: true });
+      clip.addEventListener('error', done, { once: true });
+      void clip.play().catch(done);
+      return;
+    }
+    if (ev.text?.trim() && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        const utter = new SpeechSynthesisUtterance(ev.text.trim());
+        utter.volume = typeof ev.volume === 'number' ? Math.max(0, Math.min(1, ev.volume)) : 0.9;
+        utter.onend = () => restore();
+        utter.onerror = () => restore();
+        window.speechSynthesis.speak(utter);
+        return;
+      } catch { /* fall through to restore */ }
+    }
+    setTimeout(restore, 1500);
+  };
+
+  const { playerId: selfPlayerId } = useMuseConnectClient(cur, handleRemoteConnectCommand, handleRemoteAnnounce);
 
   const jam = useMuseJamController({
     cur,

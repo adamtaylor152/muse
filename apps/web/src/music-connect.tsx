@@ -8,6 +8,7 @@ import { toast } from './library.ts';
 export type ConnectTrack = {
   key: string;
   fileId?: string | null;
+  streamUrl?: string | null;
   title: string;
   artist: string;
   album?: string | null;
@@ -76,6 +77,7 @@ export type LocalPlayerSnapshot = {
   album?: string | null;
   coverUrl?: string | null;
   fileId?: string | null;
+  streamUrl?: string | null;
   durationMs?: number | null;
   playing: boolean;
   loading: boolean;
@@ -94,6 +96,15 @@ export type ConnectCommand = {
   positionSec?: number;
   volume?: number;
   muted?: boolean;
+};
+
+export type ConnectAnnounceEvent = {
+  audioUrl?: string;
+  text?: string;
+  title?: string;
+  volume?: number;
+  chime?: boolean;
+  fromUser?: string;
 };
 
 export type JamControlApplyOpts = {
@@ -242,11 +253,14 @@ function extractInviteCodeFromHash(): string | null {
 export function useMuseConnectClient(
   cur: LocalPlayerSnapshot | null,
   onRemoteCommand: (cmd: ConnectCommand, fromUser?: string) => void,
+  onRemoteAnnounce?: (ev: ConnectAnnounceEvent) => void,
 ) {
   const clientId = useMemo(() => getConnectClientId(), []);
   const deviceInfo = useMemo(() => detectDeviceName(), []);
   const cmdRef = useRef(onRemoteCommand);
   cmdRef.current = onRemoteCommand;
+  const announceRef = useRef(onRemoteAnnounce);
+  announceRef.current = onRemoteAnnounce;
   const curRef = useRef(cur);
   curRef.current = cur;
 
@@ -296,13 +310,33 @@ export function useMuseConnectClient(
     }).catch(() => undefined);
   }, [clientId, deviceInfo.name, deviceInfo.deviceType]);
 
-  // Listen for targeted Muse Connect remote commands over the existing SSE stream.
+  // Listen for targeted Muse Connect remote commands & announcements over the existing SSE stream.
   useEffect(() => {
     const off = onLive((type, data) => {
       if (type !== 'music-connect' || !data || typeof data !== 'object') return;
-      const msg = data as { kind?: string; targetClientId?: string; command?: ConnectCommand; fromUser?: string };
-      if (msg.kind === 'command' && msg.targetClientId === clientId && msg.command) {
+      const msg = data as {
+        kind?: string;
+        targetClientId?: string;
+        command?: ConnectCommand;
+        audioUrl?: string;
+        text?: string;
+        title?: string;
+        volume?: number;
+        chime?: boolean;
+        fromUser?: string;
+      };
+      if (msg.targetClientId !== clientId) return;
+      if (msg.kind === 'command' && msg.command) {
         cmdRef.current(msg.command, msg.fromUser);
+      } else if (msg.kind === 'announce') {
+        announceRef.current?.({
+          audioUrl: msg.audioUrl,
+          text: msg.text,
+          title: msg.title,
+          volume: msg.volume,
+          chime: msg.chime,
+          fromUser: msg.fromUser,
+        });
       }
     });
     return off;
@@ -665,6 +699,19 @@ export function PlayerConnectDrawer({
   const [staticPort, setStaticPort] = useState('1400');
   const [joinCode, setJoinCode] = useState('');
 
+  // Home Assistant bridge admin config
+  const [showHaConfig, setShowHaConfig] = useState(false);
+  const [haEnabled, setHaEnabled] = useState(false);
+  const [haUrl, setHaUrl] = useState('');
+  const [haToken, setHaToken] = useState('');
+  const [haHasToken, setHaHasToken] = useState(false);
+  const [haTtsEntity, setHaTtsEntity] = useState('');
+
+  // TTS Announcement quick bar
+  const [announceTarget, setAnnounceTarget] = useState<MergedPlayerDto | null>(null);
+  const [announceText, setAnnounceText] = useState('');
+  const [announceVol, setAnnounceVol] = useState('0.7');
+
   useEffect(() => {
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
@@ -723,8 +770,8 @@ export function PlayerConnectDrawer({
       toast('Start playing a track first to transfer it to a speaker.');
       return;
     }
-    if (p.primaryProtocol !== 'connect' && !cur.fileId) {
-      toast('Hardware speakers require an owned local track (30s previews play in-browser only).');
+    if (p.primaryProtocol !== 'connect' && !cur.fileId && !cur.streamUrl) {
+      toast('Hardware speakers require an owned local track or live radio stream (30s previews play in-browser only).');
       return;
     }
     const windowed = sliceQueueWindow(cur.queue, cur.queueIndex, 150);
@@ -782,6 +829,87 @@ export function PlayerConnectDrawer({
     }
   };
 
+  const openHaConfig = async () => {
+    const next = !showHaConfig;
+    setShowHaConfig(next);
+    if (next && admin) {
+      try {
+        const cfg = await api<{ enabled: boolean; url: string; ttsEntityId: string; hasToken: boolean }>('/music/players/homeassistant');
+        setHaEnabled(cfg.enabled);
+        setHaUrl(cfg.url);
+        setHaTtsEntity(cfg.ttsEntityId);
+        setHaHasToken(cfg.hasToken);
+        setHaToken('');
+      } catch { /* ignore */ }
+    }
+  };
+
+  const testHaBridge = async () => {
+    setBusyId('ha-test');
+    try {
+      const res = await api<{ ok: true; entityCount: number }>('/music/players/homeassistant/test', {
+        json: {
+          url: haUrl.trim(),
+          ...(haToken.trim() ? { token: haToken.trim() } : {}),
+          ttsEntityId: haTtsEntity.trim() || null,
+        },
+      });
+      toast(`Connected to Home Assistant — found ${res.entityCount} media_player ${res.entityCount === 1 ? 'entity' : 'entities'}.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const saveHaBridge = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyId('ha-save');
+    try {
+      const res = await api<{ players: MergedPlayerDto[]; hasToken: boolean }>('/music/players/homeassistant', {
+        method: 'PUT',
+        json: {
+          enabled: haEnabled,
+          url: haUrl.trim(),
+          ...(haToken.trim() ? { token: haToken.trim() } : {}),
+          ttsEntityId: haTtsEntity.trim() || null,
+        },
+      });
+      setPlayers(res.players);
+      setHaHasToken(res.hasToken);
+      setHaToken('');
+      setShowHaConfig(false);
+      toast(haEnabled ? 'Saved Home Assistant bridge and synced speakers.' : 'Disabled Home Assistant bridge.');
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const sendAnnouncement = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!announceTarget) return;
+    const text = announceText.trim();
+    const vol = Number(announceVol);
+    setBusyId(`announce:${announceTarget.id}`);
+    try {
+      await api(`/music/players/${encodeURIComponent(announceTarget.id)}/announce`, {
+        json: {
+          ...(text ? { text } : { chime: true }),
+          ...(Number.isFinite(vol) ? { volume: Math.max(0, Math.min(1, vol)) } : {}),
+        },
+      });
+      toast(`Announcement sent to ${announceTarget.name}.`);
+      setAnnounceText('');
+      setAnnounceTarget(null);
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const copyJamLink = async (code: string) => {
     const base = window.location.href.split('#')[0];
     const url = `${base}#/music?jam=${encodeURIComponent(code)}`;
@@ -815,6 +943,11 @@ export function PlayerConnectDrawer({
           {tab === 'devices' && admin && (
             <button type="button" className="link-btn" onClick={() => setAddingStatic((v) => !v)}>
               {addingStatic ? 'Cancel' : '+ Add IP'}
+            </button>
+          )}
+          {tab === 'devices' && admin && (
+            <button type="button" className="link-btn" onClick={() => void openHaConfig()}>
+              {showHaConfig ? 'Hide HA' : 'HA Bridge'}
             </button>
           )}
           {!inline && onClose && <button type="button" className="link-btn" onClick={onClose}>Hide</button>}
@@ -866,6 +999,69 @@ export function PlayerConnectDrawer({
               <button type="submit" className="pill pill-white pill-sm" disabled={busyId === 'static-add'}>
                 Add
               </button>
+            </form>
+          )}
+
+          {showHaConfig && admin && (
+            <form className="connect-static-form" style={{ marginBottom: 8 }} onSubmit={(e) => void saveHaBridge(e)}>
+              <label className="toolbar" style={{ gap: 6, fontSize: 12.5 }}>
+                <input type="checkbox" checked={haEnabled} onChange={(e) => setHaEnabled(e.target.checked)} />
+                Home Assistant
+              </label>
+              <input
+                type="url"
+                placeholder="http://homeassistant.local:8123"
+                value={haUrl}
+                onChange={(e) => setHaUrl(e.target.value)}
+                style={{ minWidth: 200 }}
+              />
+              <input
+                type="password"
+                placeholder={haHasToken ? 'Saved token (leave blank to keep)' : 'Long-Lived Access Token'}
+                value={haToken}
+                onChange={(e) => setHaToken(e.target.value)}
+                style={{ minWidth: 180 }}
+              />
+              <input
+                type="text"
+                placeholder="TTS entity (optional, e.g. tts.piper)"
+                value={haTtsEntity}
+                onChange={(e) => setHaTtsEntity(e.target.value)}
+                style={{ minWidth: 160 }}
+              />
+              <button type="button" className="pill pill-glass pill-sm" disabled={busyId === 'ha-test'} onClick={() => void testHaBridge()}>
+                {busyId === 'ha-test' ? 'Testing…' : 'Test'}
+              </button>
+              <button type="submit" className="pill pill-white pill-sm" disabled={busyId === 'ha-save'}>
+                Save
+              </button>
+            </form>
+          )}
+
+          {announceTarget && (
+            <form className="connect-static-form" style={{ marginBottom: 8 }} onSubmit={(e) => void sendAnnouncement(e)}>
+              <strong style={{ fontSize: 12.5 }}>Announce → {announceTarget.name}</strong>
+              <input
+                type="text"
+                placeholder="Dinner is ready! (blank = chime)"
+                value={announceText}
+                onChange={(e) => setAnnounceText(e.target.value)}
+                style={{ flex: '1 1 200px' }}
+              />
+              <input
+                type="number"
+                min={0.1}
+                max={1}
+                step={0.05}
+                style={{ width: 72 }}
+                title="Announcement volume (0.1–1.0)"
+                value={announceVol}
+                onChange={(e) => setAnnounceVol(e.target.value)}
+              />
+              <button type="submit" className="pill pill-brand pill-sm" disabled={busyId === `announce:${announceTarget.id}`}>
+                Send
+              </button>
+              <button type="button" className="link-btn" onClick={() => setAnnounceTarget(null)}>Cancel</button>
             </form>
           )}
 
@@ -960,6 +1156,17 @@ export function PlayerConnectDrawer({
                               Group w/ {groupPeer.name}
                             </button>
                           )
+                        )}
+                        {(p.capabilities.includes('announce') || p.primaryProtocol === 'connect') && (
+                          <button
+                            type="button"
+                            className="pill pill-glass pill-sm"
+                            title="Send TTS or chime announcement (ducks & resumes playback)"
+                            disabled={busyId === `announce:${p.id}`}
+                            onClick={() => setAnnounceTarget(announceTarget?.id === p.id ? null : p)}
+                          >
+                            Announce
+                          </button>
                         )}
                         {staticId && admin && (
                           <button

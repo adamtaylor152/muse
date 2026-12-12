@@ -3,8 +3,9 @@
 // Scoped Hardware Audio Stream Pipeline, and Muse Jam Collaborative LAN Queues.
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
-import { extname } from 'node:path';
+import { unlink, writeFile } from 'node:fs/promises';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { extname, join } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import {
@@ -14,6 +15,7 @@ import {
   CastPlayerProvider,
   DlnaPlayerProvider,
   HeosPlayerProvider,
+  HomeAssistantPlayerProvider,
   JukeboxPlayerProvider,
   MpdPlayerProvider,
   MusicCastPlayerProvider,
@@ -23,14 +25,16 @@ import {
   SonosPlayerProvider,
   SqueezelitePlayerProvider,
   WiiMPlayerProvider,
+  type HomeAssistantConfig,
   type PlayerProtocol,
   type QueueTrack,
 } from '@muse/players';
 import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
-import { publish } from './jobs.ts';
+import { getSetting, publish, setSetting } from './jobs.ts';
 import { AUDIO_MIME } from './music.ts';
-import { streamAudioWithProfile, type TranscodeFormat } from './music-audio.ts';
+import { sendAudioFileWithRange, streamAudioWithProfile, type TranscodeFormat } from './music-audio.ts';
+import { sealFields } from './secrets.ts';
 
 const JAM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const STREAM_TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
@@ -40,12 +44,101 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 type HardwareStreamToken = {
   token: string;
-  fileId: string;
+  fileId?: string;
+  tempFilePath?: string;
+  contentType?: string;
   playerId: string;
   format?: TranscodeFormat;
   bitrate?: number;
   expiresAt: number;
 };
+
+/** Generates a pleasant two-tone 44.1kHz 16-bit mono WAV announcement chime with zero external dependencies. */
+function buildChimeWavBuffer(): Buffer {
+  const sampleRate = 44100;
+  const durationSec = 1.1;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const dataBytes = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    // Two soft bell notes: A5 (880 Hz) then D6 (1174.66 Hz) with exponential decay
+    const n1 = Math.sin(2 * Math.PI * 880 * t) * Math.exp(-5.5 * t) * (t < 0.01 ? t / 0.01 : 1);
+    const t2 = t - 0.28;
+    const n2 = t2 >= 0 ? Math.sin(2 * Math.PI * 1174.66 * t2) * Math.exp(-4.2 * t2) * (t2 < 0.01 ? t2 / 0.01 : 1) : 0;
+    const sample = Math.max(-1, Math.min(1, (n1 + n2) * 0.45));
+    buf.writeInt16LE(Math.round(sample * 32767), 44 + i * 2);
+  }
+  return buf;
+}
+
+function execFileAsync(bin: string, args: string[], timeoutMs = 8000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: timeoutMs }, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+async function synthesizeAnnouncementClip(opts: { text?: string; chime?: boolean }): Promise<{
+  filePath: string;
+  ext: string;
+  contentType: string;
+  durationSec: number;
+}> {
+  const id = randomBytes(10).toString('hex');
+  const wavPath = join(tmpdir(), `muse-announce-${id}.wav`);
+
+  if (opts.text?.trim()) {
+    const cleanText = opts.text.trim().slice(0, 400);
+    const estDuration = Math.max(2.5, Math.min(35, cleanText.split(/\s+/).length * 0.45 + 1.5));
+    // Best-effort local OS TTS synthesis (macOS `say`, Linux `espeak-ng`/`espeak`).
+    if (process.platform === 'darwin') {
+      const aiffPath = join(tmpdir(), `muse-announce-${id}.aiff`);
+      try {
+        await execFileAsync('say', ['-o', aiffPath, '--', cleanText], 8000);
+        try {
+          const mp3Path = join(tmpdir(), `muse-announce-${id}.mp3`);
+          await execFileAsync(resolveBin('ffmpeg'), ['-y', '-v', 'error', '-i', aiffPath, '-c:a', 'libmp3lame', '-b:a', '128k', mp3Path], 8000);
+          await unlink(aiffPath).catch(() => undefined);
+          return { filePath: mp3Path, ext: 'mp3', contentType: 'audio/mpeg', durationSec: estDuration };
+        } catch {
+          await execFileAsync(resolveBin('ffmpeg'), ['-y', '-v', 'error', '-i', aiffPath, wavPath], 8000);
+          await unlink(aiffPath).catch(() => undefined);
+          return { filePath: wavPath, ext: 'wav', contentType: 'audio/wav', durationSec: estDuration };
+        }
+      } catch {
+        await unlink(aiffPath).catch(() => undefined);
+      }
+    } else if (process.platform === 'linux') {
+      for (const bin of ['espeak-ng', 'espeak']) {
+        try {
+          await execFileAsync(bin, ['-w', wavPath, '--', cleanText], 8000);
+          return { filePath: wavPath, ext: 'wav', contentType: 'audio/wav', durationSec: estDuration };
+        } catch { /* try next */ }
+      }
+    }
+  }
+
+  // Fallback: pure-Node pleasant two-tone WAV chime (always succeeds with zero external dependencies).
+  await writeFile(wavPath, buildChimeWavBuffer());
+  return { filePath: wavPath, ext: 'wav', contentType: 'audio/wav', durationSec: 2 };
+}
 
 type JamRow = {
   id: string;
@@ -223,6 +316,11 @@ export function musicConnectRoutes(
     },
   });
 
+  const haProvider = new HomeAssistantPlayerProvider({
+    allowLoopback: allowLoopbackSpeakers,
+    getConfig: async () => (await getSetting<HomeAssistantConfig>(db, 'music.homeassistant')) ?? null,
+  });
+
   manager.registerProvider(new SonosPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new SendspinPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new AirPlayPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
@@ -238,6 +336,7 @@ export function musicConnectRoutes(
   manager.registerProvider(new MusicCastPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new DlnaPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
   manager.registerProvider(new MpdPlayerProvider({ allowLoopback: allowLoopbackSpeakers }));
+  manager.registerProvider(haProvider);
   manager.registerProvider(new JukeboxPlayerProvider({
     resolveFfplay: detectFfplayBinaryAsync,
     onTrackEnded: (endpointId) => {
@@ -247,11 +346,22 @@ export function musicConnectRoutes(
         return;
       }
       for (const [k, v] of streamTokens.entries()) {
-        if (v.playerId === playerId) streamTokens.delete(k);
+        if (v.playerId === playerId) {
+          streamTokens.delete(k);
+          if (v.tempFilePath) void unlink(v.tempFilePath).catch(() => undefined);
+        }
       }
       manager.markTrackEnded(playerId, expectedSeq);
     },
   }));
+
+  app.addHook('onClose', async () => {
+    manager.dispose();
+    for (const v of streamTokens.values()) {
+      if (v.tempFilePath) await unlink(v.tempFilePath).catch(() => undefined);
+    }
+    streamTokens.clear();
+  });
 
   async function ensureConfigLoaded(): Promise<void> {
     if (configLoaded) return;
@@ -300,7 +410,10 @@ export function musicConnectRoutes(
   function pruneExpiredTokens() {
     const now = Date.now();
     for (const [k, v] of streamTokens.entries()) {
-      if (v.expiresAt <= now) streamTokens.delete(k);
+      if (v.expiresAt <= now) {
+        streamTokens.delete(k);
+        if (v.tempFilePath) void unlink(v.tempFilePath).catch(() => undefined);
+      }
     }
   }
 
@@ -383,8 +496,28 @@ export function musicConnectRoutes(
     startSec = 0,
     queueState?: { queue: QueueTrack[]; queueIndex: number },
   ) {
+    const player = manager.getPlayer(playerId);
+    if (!player) throw new Error('Player not found');
+
+    // Support direct Live Internet Radio streams on hardware speakers (SSRF-validated).
+    if ((!track.fileId || !UUID_RE.test(track.fileId)) && typeof track.streamUrl === 'string' && track.streamUrl.trim()) {
+      const safeRadio = await assertSafeSpeakerUrl(track.streamUrl.trim(), { allowLoopback: allowLoopbackSpeakers });
+      await manager.playStream(
+        playerId,
+        {
+          streamUrl: safeRadio.href,
+          contentType: 'audio/mpeg',
+          track,
+          startSec: 0,
+          volume: player.volume,
+        },
+        queueState,
+      );
+      return;
+    }
+
     if (!track.fileId || !UUID_RE.test(track.fileId)) {
-      throw new Error('Hardware speakers require an owned local track with a valid fileId');
+      throw new Error('Hardware speakers require an owned local track with a valid fileId or a live radio streamUrl');
     }
     const { rows: [fileRow] } = await db.query<{ id: string; path: string }>(
       `select f.id, f.path from file f join work w on w.id = f.work_id
@@ -392,8 +525,6 @@ export function musicConnectRoutes(
       [track.fileId],
     );
     if (!fileRow) throw new Error('Audio file not found in library');
-    const player = manager.getPlayer(playerId);
-    if (!player) throw new Error('Player not found');
     const minted = mintProvisionalStreamToken({
       fileId: fileRow.id,
       playerId,
@@ -760,6 +891,256 @@ export function musicConnectRoutes(
     }
   });
 
+  // ---------- 2b. Home Assistant `media_player` Bridge Configuration (Admin) ----------
+  app.get('/api/music/players/homeassistant', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) {
+      return reply.code(403).send({ error: 'Only admins can view Home Assistant bridge settings' });
+    }
+    const cfg = await getSetting<HomeAssistantConfig>(db, 'music.homeassistant');
+    return {
+      enabled: Boolean(cfg?.enabled),
+      url: cfg?.url ?? '',
+      ttsEntityId: cfg?.ttsEntityId ?? '',
+      hasToken: Boolean(cfg?.token),
+    };
+  });
+
+  app.put<{
+    Body: { enabled: boolean; url: string; token?: string; ttsEntityId?: string | null };
+  }>('/api/music/players/homeassistant', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['enabled', 'url'],
+        additionalProperties: false,
+        properties: {
+          enabled: { type: 'boolean' },
+          url: { type: 'string', maxLength: 500 },
+          token: { type: 'string', maxLength: 1024 },
+          ttsEntityId: { type: ['string', 'null'], maxLength: 120 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) {
+      return reply.code(403).send({ error: 'Only admins can configure Home Assistant bridge' });
+    }
+    const prev = await getSetting<HomeAssistantConfig>(db, 'music.homeassistant');
+    const rawUrl = req.body.url.trim().replace(/\/+$/, '');
+    const token = req.body.token?.trim() || prev?.token || '';
+    if (req.body.enabled) {
+      if (!rawUrl) return reply.code(400).send({ error: 'Home Assistant URL is required when enabled' });
+      if (!token) return reply.code(400).send({ error: 'Home Assistant Long-Lived Access Token is required' });
+      try {
+        await assertSafeSpeakerUrl(rawUrl, { allowLoopback: allowLoopbackSpeakers });
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+      }
+    } else if (rawUrl) {
+      try {
+        await assertSafeSpeakerUrl(rawUrl, { allowLoopback: allowLoopbackSpeakers });
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+      }
+    }
+    const nextCfg: HomeAssistantConfig = {
+      enabled: req.body.enabled,
+      url: rawUrl,
+      token,
+      ttsEntityId: req.body.ttsEntityId?.trim() || null,
+    };
+    await setSetting(db, 'music.homeassistant', sealFields(nextCfg));
+    if (nextCfg.enabled) {
+      await manager.discoverAll(2500).catch(() => undefined);
+    }
+    return {
+      ok: true,
+      enabled: nextCfg.enabled,
+      url: nextCfg.url,
+      ttsEntityId: nextCfg.ttsEntityId ?? '',
+      hasToken: Boolean(nextCfg.token),
+      players: visiblePlayersFor(req),
+    };
+  });
+
+  app.post<{
+    Body?: { url?: string; token?: string; ttsEntityId?: string | null };
+  }>('/api/music/players/homeassistant/test', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string', maxLength: 500 },
+          token: { type: 'string', maxLength: 1024 },
+          ttsEntityId: { type: ['string', 'null'], maxLength: 120 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) {
+      return reply.code(403).send({ error: 'Only admins can test Home Assistant connectivity' });
+    }
+    const prev = await getSetting<HomeAssistantConfig>(db, 'music.homeassistant');
+    const url = (req.body?.url?.trim() || prev?.url || '').replace(/\/+$/, '');
+    const token = req.body?.token?.trim() || prev?.token || '';
+    if (!url || !token) {
+      return reply.code(400).send({ error: 'Provide both Home Assistant URL and Long-Lived Access Token' });
+    }
+    try {
+      await assertSafeSpeakerUrl(url, { allowLoopback: allowLoopbackSpeakers });
+      return await haProvider.testConnection({
+        enabled: true,
+        url,
+        token,
+        ttsEntityId: req.body?.ttsEntityId ?? prev?.ttsEntityId ?? null,
+      });
+    } catch (err) {
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
+  // ---------- 2c. TTS / Audio Announcement Ducking & Auto-Resume ----------
+  app.post<{
+    Params: { id: string };
+    Body: {
+      audioUrl?: string;
+      text?: string;
+      title?: string;
+      volume?: number;
+      durationSec?: number;
+      chime?: boolean;
+      waitForRestore?: boolean;
+    };
+  }>('/api/music/players/:id/announce', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', minLength: 2, maxLength: 120 } } },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          audioUrl: { type: 'string', maxLength: 1024 },
+          text: { type: 'string', maxLength: 400 },
+          title: { type: 'string', maxLength: 120 },
+          volume: { type: 'number', minimum: 0, maximum: 1 },
+          durationSec: { type: 'number', minimum: 0.5, maximum: 60 },
+          chime: { type: 'boolean' },
+          waitForRestore: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    await ensureConfigLoaded();
+    const player = manager.getPlayer(req.params.id);
+    if (!player) return reply.code(404).send({ error: 'Player not found' });
+
+    const rawAudioUrl = req.body.audioUrl?.trim();
+    const text = req.body.text?.trim();
+    const chime = Boolean(req.body.chime);
+    if (!rawAudioUrl && !text && !chime) {
+      return reply.code(400).send({ error: 'Provide audioUrl, text, or chime: true for an announcement' });
+    }
+
+    let validatedAudioUrl: string | undefined;
+    if (rawAudioUrl) {
+      try {
+        validatedAudioUrl = (await assertSafeSpeakerUrl(rawAudioUrl, { allowLoopback: allowLoopbackSpeakers })).href;
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+      }
+    }
+
+    // 1. Muse Connect browser target -> push announce event over SSE (ducks browser audio, plays clip/speechSynthesis, restores!)
+    if (player.primaryProtocol === 'connect') {
+      const clientId = player.id.replace(/^connect:/, '');
+      if (!(await canControlConnectPlayer(req, clientId))) {
+        return reply.code(403).send({ error: 'Not allowed to announce on another user’s private device' });
+      }
+      const ownerKey = connectOwners.get(clientId) ?? 'local';
+      publish('music-connect', {
+        kind: 'announce',
+        targetClientId: clientId,
+        ownerKey,
+        audioUrl: validatedAudioUrl,
+        text,
+        title: req.body.title?.trim() || 'Announcement',
+        volume: req.body.volume,
+        chime,
+        fromUser: req.user?.username ?? 'Muse',
+      });
+      return { ok: true, routed: 'connect', ducked: player.state === 'playing' };
+    }
+
+    // 2. Hardware speaker target (duck -> announce -> restore volume & auto-resume previous track)
+    let tempToken: string | null = null;
+    let tempFilePath: string | null = null;
+    let streamUrl = validatedAudioUrl;
+    let contentType = 'audio/mpeg';
+    let durationSec = req.body.durationSec;
+
+    try {
+      // Synthesize a local TTS or chime clip if no audioUrl was provided (unless Home Assistant handles text natively).
+      if (!streamUrl && !(player.primaryProtocol === 'homeassistant' && text)) {
+        const clip = await synthesizeAnnouncementClip({ text, chime });
+        tempFilePath = clip.filePath;
+        contentType = clip.contentType;
+        durationSec = durationSec ?? clip.durationSec;
+        tempToken = randomBytes(32).toString('hex');
+        streamTokens.set(tempToken, {
+          token: tempToken,
+          tempFilePath: clip.filePath,
+          contentType: clip.contentType,
+          playerId: player.id,
+          expiresAt: Date.now() + 5 * 60 * 1000,
+        });
+        const baseUrl = player.primaryProtocol === 'jukebox'
+          ? `http://127.0.0.1:${(req.socket?.localPort || process.env.PORT || '4000')}`
+          : resolveLanBaseUrl(req);
+        streamUrl = `${baseUrl}/api/music/players/stream/${tempToken}.${clip.ext}`;
+      }
+
+      const prevTrack = player.currentTrack;
+      const prevQueue = player.queue;
+      const prevQueueIndex = player.queueIndex;
+
+      const cleanupTemp = () => {
+        if (tempToken) {
+          streamTokens.delete(tempToken);
+          tempToken = null;
+        }
+        if (tempFilePath) {
+          const p = tempFilePath;
+          tempFilePath = null;
+          void unlink(p).catch(() => undefined);
+        }
+      };
+
+      const result = await manager.announce(player.id, {
+        streamUrl,
+        contentType,
+        text,
+        title: req.body.title?.trim() || 'Announcement',
+        volume: req.body.volume,
+        durationSec,
+        waitForRestore: req.body.waitForRestore,
+        onDone: cleanupTemp,
+        resumePlayback: prevTrack
+          ? async (resumePosSec) => {
+              await startHardwareTrack(req, player.id, prevTrack, resumePosSec, {
+                queue: prevQueue,
+                queueIndex: prevQueueIndex,
+              });
+            }
+          : undefined,
+      });
+      return { ok: true, routed: player.primaryProtocol, ...result };
+    } catch (err) {
+      if (tempToken) streamTokens.delete(tempToken);
+      if (tempFilePath) void unlink(tempFilePath).catch(() => undefined);
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
   // ---------- 3. Scoped Capability Hardware Stream Endpoint (cookie-free for Sonos / Cast / DLNA) ----------
   app.get<{ Params: { token: string } }>('/api/music/players/stream/:token', async (req, reply) => {
     pruneExpiredTokens();
@@ -768,6 +1149,16 @@ export function musicConnectRoutes(
     if (!entry || entry.expiresAt <= Date.now()) {
       reply.header('cache-control', 'no-store');
       return reply.code(404).send({ error: 'Stream token expired or invalid' });
+    }
+    if (entry.tempFilePath) {
+      return sendAudioFileWithRange(req, reply, entry.tempFilePath, entry.contentType ?? 'audio/wav', {
+        cacheControl: 'no-store',
+        extraHeaders: { 'x-muse-stream-mode': 'announce' },
+      });
+    }
+    if (!entry.fileId) {
+      reply.header('cache-control', 'no-store');
+      return reply.code(404).send({ error: 'Stream token has no associated audio source' });
     }
     const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
       `select f.id, f.path from file f join work w on w.id = f.work_id
