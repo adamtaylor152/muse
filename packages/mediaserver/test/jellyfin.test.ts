@@ -303,3 +303,110 @@ test('Emby creditsAt uses Chapters MarkerType=CreditsStart, Jellyfin falls back 
   assert.equal(parseEmbyWebhook({ Event: 'item.markplayed', Item: { Id: '99', Type: 'Movie' } }).event, 'media.scrobble');
   assert.equal(parseEmbyWebhook({ Event: 'item.markunplayed', Item: { Id: '99', Type: 'Movie' } }).event, 'media.unscrobble');
 });
+
+test('Phase 2: websocketUrl, in-place replaceAudioPlaylist, Base64 uploadImage, remoteImages, updateMetadata, and activityLog', async () => {
+  const ops: string[] = [];
+  let failAdd = true;
+  let plGone = false;
+  let postedBody: string | undefined;
+  let updatedDto: Record<string, any> | undefined;
+
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    ops.push(`${method} ${u.pathname}`);
+    if (u.pathname === '/Users') return Response.json([{ Id: 'admin-1', Name: 'Admin', Policy: { IsAdministrator: true } }]);
+    if (u.pathname === '/Playlists' && method === 'POST') return Response.json({ Id: 'pl-new' });
+    if (u.pathname === '/Playlists/pl-1/Items' && method === 'GET') {
+      if (plGone) return new Response('Not Found', { status: 404 });
+      return Response.json({ Items: [{ Id: 't1', PlaylistItemId: 'e1' }, { Id: 't2', PlaylistItemId: 'e2' }] });
+    }
+    if (u.pathname === '/Playlists/pl-1/Items' && method === 'POST') {
+      if (failAdd) return new Response('Boom', { status: 500 });
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/Playlists/pl-1/Items' && method === 'DELETE') return new Response(null, { status: 204 });
+    if (u.pathname === '/Items/m1/Images/Primary' && method === 'GET') {
+      return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+    }
+    if (u.pathname === '/Items/m1/Images/Primary' && method === 'POST') {
+      postedBody = String(init?.body ?? '');
+      assert.equal(new Headers(init?.headers).get('content-type'), 'image/jpeg');
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/Items/m1/RemoteImages' && method === 'GET') {
+      return Response.json({ Images: [{ Url: 'https://img/p.jpg', ThumbnailUrl: 'https://img/p-sm.jpg', ProviderName: 'TheMovieDb' }] });
+    }
+    if (u.pathname === '/Items/m1/RemoteImages/Download' && method === 'POST') return new Response(null, { status: 204 });
+    if (u.pathname === '/Users/admin-1/Items/m1' && method === 'GET') {
+      return Response.json({ Id: 'm1', Name: 'Dune', Overview: 'Old', LockedFields: ['Genres'] });
+    }
+    if (u.pathname === '/Items/m1' && method === 'POST') {
+      updatedDto = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/ActivityLog/Entries') {
+      return Response.json({ Items: [{ Id: 7, Name: 'Played Dune', Type: 'VideoPlaybackStopped', ItemId: 'm1', UserId: 'u1', Date: '2026-12-01T12:00:00Z' }] });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const jf = new JellyfinServer({ url: 'https://jf.local:8920', apiKey: 'k1', deviceId: 'dev1', fetch: fetchImpl });
+  assert.equal(await jf.websocketUrl(), 'wss://jf.local:8920/socket?api_key=k1&deviceId=dev1');
+  const emby = new JellyfinServer({ url: 'http://emby:8096', apiKey: 'k2', flavor: 'emby', deviceId: 'dev2', fetch: fetchImpl });
+  assert.equal(await emby.websocketUrl(), 'ws://emby:8096/embywebsocket?api_key=k2&deviceId=dev2');
+
+  // Exact match is a no-op
+  ops.length = 0;
+  assert.equal(await jf.replaceAudioPlaylist('pl-1', ['t1', 't2'], { name: 'Mix' }), 'pl-1');
+  assert.ok(!ops.some((o) => o.startsWith('POST ') || o.startsWith('DELETE ')));
+
+  // Failed POST preserves old entries
+  ops.length = 0;
+  await assert.rejects(() => jf.replaceAudioPlaylist('pl-1', ['t3'], { name: 'Mix' }));
+  assert.ok(!ops.some((o) => o.startsWith('DELETE ')));
+
+  // Successful POST appends before DELETE
+  ops.length = 0;
+  failAdd = false;
+  assert.equal(await jf.replaceAudioPlaylist('pl-1', ['t3'], { name: 'Mix' }), 'pl-1');
+  assert.deepEqual(ops, ['GET /Playlists/pl-1/Items', 'POST /Playlists/pl-1/Items', 'DELETE /Playlists/pl-1/Items']);
+
+  // 404 recreates when name provided
+  plGone = true;
+  assert.equal(await jf.replaceAudioPlaylist('pl-1', ['t3'], { name: 'Mix' }), 'pl-new');
+
+  // Artwork & metadata
+  const dl = await jf.downloadImage('m1', 'Primary');
+  assert.deepEqual([...dl!.bytes], [1, 2, 3, 4]);
+  await jf.uploadImage('m1', 'Primary', new Uint8Array([10, 20, 30]), 'image/jpeg');
+  assert.equal(postedBody, Buffer.from([10, 20, 30]).toString('base64'));
+  const remote = await jf.remoteImages('m1', 'Primary');
+  assert.equal(remote[0]!.provider, 'TheMovieDb');
+  await jf.setRemoteImage('m1', 'Primary', 'https://img/p.jpg');
+  await jf.updateMetadata('m1', { sortName: 'Dune 01', overview: 'Spice' });
+  assert.equal(updatedDto?.ForcedSortName, 'Dune 01');
+  assert.equal(updatedDto?.Overview, 'Spice');
+  assert.ok(updatedDto?.LockedFields.includes('Genres') && updatedDto?.LockedFields.includes('Overview'));
+  assert.ok(!updatedDto?.LockedFields.includes('Name'), 'must not lock display Name when setting ForcedSortName');
+
+  // Reverse-order chunking for removeFromPlaylist (>50 entries keeps Jellyfin PlaylistItem{N} indices invariant)
+  const deletedChunks: string[] = [];
+  const chunkFetch = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    if (init?.method === 'DELETE' && u.pathname === '/Playlists/pl-big/Items') {
+      deletedChunks.push(u.searchParams.get('entryIds') ?? '');
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  const jfChunk = new JellyfinServer({ url: 'http://jf:8096', apiKey: 'k', fetch: chunkFetch });
+  const ids = Array.from({ length: 65 }, (_, i) => `PlaylistItem${i}`);
+  await jfChunk.removeFromPlaylist('pl-big', ids);
+  assert.equal(deletedChunks.length, 2);
+  assert.ok(deletedChunks[0]!.startsWith('PlaylistItem50,'), 'tail chunk must be deleted first');
+  assert.ok(deletedChunks[1]!.startsWith('PlaylistItem0,'), 'head chunk must be deleted last');
+
+  const log = await jf.activityLog();
+  assert.equal(log[0]!.itemId, 'm1');
+});

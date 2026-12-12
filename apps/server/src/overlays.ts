@@ -1,18 +1,19 @@
 // Kometa-grade non-destructive visual poster overlays (zero YAML):
 // 4K, Dolby Vision / HDR, Dolby Atmos, rating badges, and Leaving Soon ribbons via ffmpeg,
-// with automatic original-poster backup and one-click restore on Plex.
+// with automatic original-poster backup and one-click restore on Plex, Jellyfin, and Emby.
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import type { JellyfinServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { ffmpegAvailable } from './diagnostics.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
-import { withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -217,6 +218,14 @@ function sameTokens(a: string[] | null | undefined, b: string[]): boolean {
   return Boolean(a && a.length === b.length && a.every((v, i) => v === b[i]));
 }
 
+function sniffImageMime(bytes: Uint8Array): string {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  return 'image/jpeg';
+}
+
 async function restoreOverlayItem(
   db: pg.Pool,
   server: ServerRow,
@@ -234,13 +243,24 @@ async function restoreOverlayItem(
       );
       if (!cur) return 'missing';
       if (opts.onlyIfApplied && !cur.applied_badges?.length) return 'missing';
-      await withPlex(db, server, fetchFn, async (p) => {
-        if (cur.original_poster_b64) {
-          await p.uploadPoster(itemKey, new Uint8Array(Buffer.from(cur.original_poster_b64, 'base64')), 'image/jpeg');
+      const origBytes = cur.original_poster_b64 ? new Uint8Array(Buffer.from(cur.original_poster_b64, 'base64')) : null;
+      const mime = origBytes ? sniffImageMime(origBytes) : 'image/jpeg';
+      if (server.kind === 'jellyfin' || server.kind === 'emby') {
+        const jf = connect(server, fetchFn) as JellyfinServer;
+        if (origBytes) {
+          await jf.uploadImage(itemKey, 'Primary', origBytes, mime);
         } else if (cur.original_poster_url && /^https?:\/\//i.test(cur.original_poster_url)) {
-          await p.setPoster(itemKey, cur.original_poster_url);
+          await jf.setRemoteImage(itemKey, 'Primary', cur.original_poster_url);
         }
-      });
+      } else {
+        await withPlex(db, server, fetchFn, async (p) => {
+          if (origBytes) {
+            await p.uploadPoster(itemKey, origBytes, mime);
+          } else if (cur.original_poster_url && /^https?:\/\//i.test(cur.original_poster_url)) {
+            await p.setPoster(itemKey, cur.original_poster_url);
+          }
+        });
+      }
       await db.query(
         `delete from poster_overlay_backup where work_id = $1 and server_id = $2 and item_key = $3`,
         [workId, server.id, itemKey],
@@ -301,7 +321,7 @@ async function queryOverlayCandidates(db: pg.Pool, opts: { workIds?: string[]; l
      left join source_record s on s.provider = 'tmdb' and s.namespace = xt.namespace and s.value = xt.value
      left join file_facts ff on ff.work_id = w.id
      left join media_item mi on mi.work_id = w.id and mi.type in ('movie', 'show')
-     left join media_server m on m.id = mi.server_id and m.kind = 'plex'
+     left join media_server m on m.id = mi.server_id and m.kind in ('plex', 'jellyfin', 'emby')
      left join poster_overlay_backup pob on pob.work_id = w.id and pob.server_id = m.id and pob.item_key = mi.key
      where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
        and ($1::uuid[] is null or w.id = any ($1::uuid[]))
@@ -339,8 +359,8 @@ export async function applyOverlays(
 
       const server: ServerRow = {
         id: row.serverId,
-        kind: 'plex',
-        name: row.serverName ?? 'Plex',
+        kind: (row.serverKind === 'jellyfin' || row.serverKind === 'emby' ? row.serverKind : 'plex'),
+        name: row.serverName ?? 'Media Server',
         settings: row.serverSettings as ServerRow['settings'],
       };
 
@@ -378,14 +398,21 @@ export async function applyOverlays(
           let originalUrl: string | null = existing?.original_poster_url ?? null;
 
           if (!originalBytes) {
-            await withPlex(db, server, opts.fetch, async (p) => {
-              const info = await p.mediaInfo(row.itemKey!).catch(() => null);
-              if (info?.thumb) {
-                originalUrl = info.thumb;
-                const dl = await p.downloadThumb(info.thumb);
-                originalBytes = dl.bytes;
-              }
-            });
+            if (server.kind === 'jellyfin' || server.kind === 'emby') {
+              const jf = connect(server, opts.fetch) as JellyfinServer;
+              // downloadImage returns null on 404 (fall back to TMDB), and throws on 5xx/network errors so we never corrupt the backup.
+              const dl = await jf.downloadImage(row.itemKey!, 'Primary');
+              if (dl) originalBytes = dl.bytes;
+            } else {
+              await withPlex(db, server, opts.fetch, async (p) => {
+                const info = await p.mediaInfo(row.itemKey!).catch(() => null);
+                if (info?.thumb) {
+                  originalUrl = info.thumb;
+                  const dl = await p.downloadThumb(info.thumb);
+                  originalBytes = dl.bytes;
+                }
+              });
+            }
           }
 
           if (!originalBytes && row.posterPath) {
@@ -407,7 +434,11 @@ export async function applyOverlays(
             [row.workId, row.serverId, row.itemKey, originalUrl, Buffer.from(originalBytes).toString('base64')],
           );
 
-          await withPlex(db, server, opts.fetch, (p) => p.uploadPoster(row.itemKey!, rendered, 'image/jpeg'));
+          if (server.kind === 'jellyfin' || server.kind === 'emby') {
+            await (connect(server, opts.fetch) as JellyfinServer).uploadImage(row.itemKey!, 'Primary', rendered, 'image/jpeg');
+          } else {
+            await withPlex(db, server, opts.fetch, (p) => p.uploadPoster(row.itemKey!, rendered, 'image/jpeg'));
+          }
 
           await db.query(
             `update poster_overlay_backup set applied_badges = $4, applied_at = now()
@@ -435,7 +466,7 @@ export async function applyOverlays(
     const parts: string[] = [];
     if (applied > 0) parts.push(`Applied poster overlays to ${applied} ${applied === 1 ? 'title' : 'titles'}`);
     if (restored > 0) parts.push(`restored ${restored} ${restored === 1 ? 'poster' : 'posters'} with no remaining badges`);
-    await logActivity(db, { kind: 'overlays', message: `${parts.join(' and ')} on Plex` });
+    await logActivity(db, { kind: 'overlays', message: `${parts.join(' and ')}` });
   }
   return { applied, restored, skipped, failed, errors: errors.slice(0, 10) };
 }
@@ -447,10 +478,10 @@ export async function restoreOverlays(
 ): Promise<{ restored: number; failed: number; errors: string[] }> {
   const { rows } = await db.query<{
     work_id: string; server_id: string; item_key: string;
-    title: string; server_name: string; server_settings: ServerRow['settings'];
+    title: string; server_kind: ServerRow['kind']; server_name: string; server_settings: ServerRow['settings'];
   }>(
     `select b.work_id, b.server_id, b.item_key,
-            w.title, m.name as server_name, m.settings as server_settings
+            w.title, m.kind as server_kind, m.name as server_name, m.settings as server_settings
      from poster_overlay_backup b
      join work w on w.id = b.work_id
      join media_server m on m.id = b.server_id
@@ -462,7 +493,7 @@ export async function restoreOverlays(
   const errors: string[] = [];
 
   for (const r of rows) {
-    const server: ServerRow = { id: r.server_id, kind: 'plex', name: r.server_name, settings: r.server_settings };
+    const server: ServerRow = { id: r.server_id, kind: r.server_kind, name: r.server_name, settings: r.server_settings };
     const outcome = await restoreOverlayItem(db, server, r.work_id, r.item_key, r.title, opts.fetch);
     if (outcome === 'restored') restored++;
     else if (outcome !== 'missing') {
@@ -472,7 +503,7 @@ export async function restoreOverlays(
   }
 
   if (restored > 0) {
-    await logActivity(db, { kind: 'overlays', message: `Restored original posters for ${restored} ${restored === 1 ? 'title' : 'titles'} on Plex` });
+    await logActivity(db, { kind: 'overlays', message: `Restored original posters for ${restored} ${restored === 1 ? 'title' : 'titles'}` });
   }
   return { restored, failed, errors: errors.slice(0, 10) };
 }
@@ -526,7 +557,7 @@ export function overlayRoutes(app: FastifyInstance, { db, fetch: f, runner }: { 
   app.get('/api/overlays/preview', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const cfg = await getOverlayConfig(db);
-    const rows = await queryOverlayCandidates(db, { limit: 12 });
+    const rows = await queryOverlayCandidates(db, { limit: 48 });
     const seen = new Set<string>();
     const items = [];
     for (const r of rows) {

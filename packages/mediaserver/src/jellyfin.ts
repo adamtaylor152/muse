@@ -1,6 +1,6 @@
 import { HttpError, requestJson, query, trimSlash, type Fetch } from './http.ts';
 import { providerIdsToAliases, type Alias } from './guids.ts';
-import type { MediaServerEvent, PlexCollection, PlexMediaInfo, PlexMediaPart, PlexSession, PlexStreamInfo, PlexTrackStream } from './plex.ts';
+import type { MediaServerEvent, PlexArtwork, PlexCollection, PlexMediaInfo, PlexMediaPart, PlexSession, PlexStreamInfo, PlexTrackStream } from './plex.ts';
 
 export type JellyfinFlavor = 'jellyfin' | 'emby';
 
@@ -76,6 +76,21 @@ export interface JellyfinHealth {
   tasks: JellyfinTask[];
 }
 
+export interface JellyfinActivityEntry {
+  id: number;
+  name: string;
+  type: string;
+  itemId?: string;
+  userId?: string;
+  date: string;
+  severity?: string;
+}
+
+export interface JellyfinPlaylistItem {
+  itemId: string;
+  playlistItemId: string;
+}
+
 const BURN_IN_SUBS = /^(pgs|hdmv_pgs_subtitle|pgssub|vobsub|dvd_subtitle|dvdsub|dvb_subtitle|dvbsub|ass|ssa)$/i;
 
 function resolutionLabel(width?: number, height?: number): string | undefined {
@@ -145,6 +160,7 @@ export class JellyfinServer {
   readonly #o: JellyfinOptions;
   readonly #fetch: Fetch;
   #token?: string;
+  #adminUserId?: string;
   userId?: string;
 
   constructor(o: JellyfinOptions) {
@@ -192,8 +208,40 @@ export class JellyfinServer {
 
   async #req<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (!this.#token && this.#o.username !== undefined) await this.authenticateByName(this.#o.username, this.#o.password ?? '');
-    const headers: Record<string, string> = { ...this.#headers(), ...(init.body ? { 'content-type': 'application/json' } : {}) };
+    const merged = new Headers(this.#headers());
+    if (init.headers) new Headers(init.headers).forEach((v, k) => merged.set(k, v));
+    if (init.body && !merged.has('content-type')) merged.set('content-type', 'application/json');
+    const headers: Record<string, string> = {};
+    merged.forEach((v, k) => { headers[k] = v; });
     return requestJson<T>(this.#fetch, this.url + path, { ...init, headers });
+  }
+
+  /** Ensures we have a live access token (authenticating lazily when configured with username/password). */
+  async ensureToken(): Promise<string> {
+    if (!this.#token && this.#o.username !== undefined) {
+      await this.authenticateByName(this.#o.username, this.#o.password ?? '');
+    }
+    return this.#token ?? '';
+  }
+
+  /** WebSocket endpoint URL for live Sessions, LibraryChanged, and UserDataChanged notifications. */
+  async websocketUrl(): Promise<string> {
+    const token = await this.ensureToken();
+    const wsBase = this.url.replace(/^http/, 'ws');
+    const path = this.flavor === 'emby' ? '/embywebsocket' : '/socket';
+    const deviceId = this.#o.deviceId ?? 'muse';
+    return `${wsBase}${path}?api_key=${encodeURIComponent(token)}&deviceId=${encodeURIComponent(deviceId)}`;
+  }
+
+  /** Resolves an admin user ID for endpoints that require a UserId when authenticated via API key. */
+  async resolveUserId(explicit?: string): Promise<string | undefined> {
+    if (explicit) return explicit;
+    if (this.userId) return this.userId;
+    if (this.#adminUserId) return this.#adminUserId;
+    const list = await this.users().catch(() => []);
+    const picked = list.find((u) => u.isAdmin) ?? list[0];
+    if (picked) this.#adminUserId = picked.id;
+    return this.#adminUserId;
   }
 
   /** What's playing now, in the same shape as Plex sessions (Jellyfin times are in 100 ns ticks). */
@@ -309,8 +357,8 @@ export class JellyfinServer {
     return list.map((l) => ({ id: l.ItemId, name: l.Name, collectionType: l.CollectionType, locations: l.Locations ?? [] }));
   }
 
-  /** One page of items. Pass `userId` to get that user's played state. */
-  async items(o: { parentId?: string; includeItemTypes?: string[]; startIndex?: number; limit?: number; userId?: string } = {}): Promise<{
+  /** One page of items. Pass `userId` to get that user's played state; pass `isPlayed` to filter server-side. */
+  async items(o: { parentId?: string; includeItemTypes?: string[]; startIndex?: number; limit?: number; userId?: string; isPlayed?: boolean } = {}): Promise<{
     items: JellyfinItem[];
     total: number;
     startIndex: number;
@@ -320,6 +368,7 @@ export class JellyfinServer {
       ParentId: o.parentId,
       IncludeItemTypes: o.includeItemTypes?.join(','),
       Recursive: true,
+      IsPlayed: o.isPlayed,
       Fields: 'ProviderIds,Path,DateCreated,ParentId',
       StartIndex: startIndex,
       Limit: o.limit ?? 200,
@@ -327,6 +376,22 @@ export class JellyfinServer {
     const base = o.userId ? `/Users/${encodeURIComponent(o.userId)}/Items` : '/Items';
     const res = await this.#req<Record<string, any>>(base + params);
     return { items: ((res.Items ?? []) as Record<string, any>[]).map(toJellyfinItem), total: Number(res.TotalRecordCount ?? 0), startIndex };
+  }
+
+  /** Recent server activity log entries (playback, sign-ins, library scans). */
+  async activityLog(o: { minDate?: string; startIndex?: number; limit?: number; hasUserId?: boolean } = {}): Promise<JellyfinActivityEntry[]> {
+    const res = await this.#req<{ Items?: Record<string, any>[] }>(
+      `/ActivityLog/Entries${query({ MinDate: o.minDate, StartIndex: o.startIndex ?? 0, Limit: o.limit ?? 200, HasUserId: o.hasUserId })}`,
+    );
+    return (res.Items ?? []).map((e) => ({
+      id: Number(e.Id ?? 0),
+      name: String(e.Name ?? ''),
+      type: String(e.Type ?? ''),
+      itemId: e.ItemId ? String(e.ItemId) : undefined,
+      userId: e.UserId ? String(e.UserId) : undefined,
+      date: String(e.Date ?? ''),
+      severity: e.Severity ? String(e.Severity) : undefined,
+    }));
   }
 
   async users(): Promise<JellyfinUser[]> {
@@ -362,43 +427,213 @@ export class JellyfinServer {
     }));
   }
 
-  async collectionItems(collectionId: string): Promise<string[]> {
-    const res = await this.#req<{ Items?: Record<string, any>[] }>(`/Items?ParentId=${encodeURIComponent(collectionId)}&Recursive=true`);
+  async collectionItems(collectionId: string): Promise<string[] | null> {
+    const check = await this.#req<{ Items?: Record<string, any>[] }>(`/Items${query({ Ids: collectionId })}`);
+    if (!(check.Items ?? []).length) return null;
+    const res = await this.#req<{ Items?: Record<string, any>[] }>(`/Items${query({ ParentId: collectionId, Recursive: false })}`);
     return (res.Items ?? []).map((i) => String(i.Id));
   }
 
   async createCollection(name: string, itemIds: string[]): Promise<string> {
-    const res = await this.#req<{ Id: string }>(`/Collections${query({ Name: name, Ids: itemIds.join(',') })}`, { method: 'POST' });
-    return String(res.Id);
+    const CHUNK = 50;
+    const first = itemIds.slice(0, CHUNK);
+    const res = await this.#req<{ Id?: string }>(`/Collections${query({ Name: name, Ids: first.join(',') })}`, { method: 'POST' });
+    if (!res?.Id) throw new Error('Jellyfin/Emby did not return a collection ID');
+    const id = String(res.Id);
+    if (itemIds.length > CHUNK) await this.addToCollection(id, itemIds.slice(CHUNK));
+    return id;
   }
 
   async addToCollection(collectionId: string, itemIds: string[]): Promise<void> {
-    if (!itemIds.length) return;
-    await this.#req(`/Collections/${encodeURIComponent(collectionId)}/Items${query({ Ids: itemIds.join(',') })}`, { method: 'POST' });
+    const CHUNK = 50;
+    for (let i = 0; i < itemIds.length; i += CHUNK) {
+      const slice = itemIds.slice(i, i + CHUNK);
+      await this.#req(`/Collections/${encodeURIComponent(collectionId)}/Items${query({ Ids: slice.join(',') })}`, { method: 'POST' });
+    }
   }
 
   async removeFromCollection(collectionId: string, itemIds: string[]): Promise<void> {
-    if (!itemIds.length) return;
-    await this.#req(`/Collections/${encodeURIComponent(collectionId)}/Items${query({ Ids: itemIds.join(',') })}`, { method: 'DELETE' });
+    const CHUNK = 50;
+    for (let i = 0; i < itemIds.length; i += CHUNK) {
+      const slice = itemIds.slice(i, i + CHUNK);
+      await this.#req(`/Collections/${encodeURIComponent(collectionId)}/Items${query({ Ids: slice.join(',') })}`, { method: 'DELETE' });
+    }
   }
 
   async deleteCollection(collectionId: string): Promise<void> {
-    await this.#req(`/Items/${encodeURIComponent(collectionId)}`, { method: 'DELETE' });
+    try {
+      await this.#req(`/Items/${encodeURIComponent(collectionId)}`, { method: 'DELETE' });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
   }
 
   /** Creates an audio playlist in Jellyfin / Emby; returns its playlist ID. */
   async createAudioPlaylist(name: string, itemIds: string[], userId?: string): Promise<string> {
-    const uid = userId ?? this.userId;
-    const res = await this.#req<{ Id: string }>('/Playlists', {
+    const uid = await this.resolveUserId(userId);
+    const res = await this.#req<{ Id?: string }>('/Playlists', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ Name: name, Ids: itemIds, MediaType: 'Audio', IsPublic: true, ...(uid ? { UserId: uid } : {}) }),
     });
+    if (!res?.Id) throw new Error('Jellyfin/Emby did not return a playlist ID');
     return String(res.Id);
   }
 
+  /** Lists items in a Jellyfin/Emby playlist, returning null if the playlist was deleted (404). */
+  async playlistItems(playlistId: string, userId?: string): Promise<JellyfinPlaylistItem[] | null> {
+    const uid = await this.resolveUserId(userId);
+    try {
+      const res = await this.#req<{ Items?: Record<string, any>[] }>(
+        `/Playlists/${encodeURIComponent(playlistId)}/Items${query({ UserId: uid })}`,
+      );
+      return (res.Items ?? []).map((i) => ({
+        itemId: String(i.Id ?? ''),
+        playlistItemId: i.PlaylistItemId ? String(i.PlaylistItemId) : '',
+      }));
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async addToPlaylist(playlistId: string, itemIds: string[], userId?: string): Promise<void> {
+    if (!itemIds.length) return;
+    const uid = await this.resolveUserId(userId);
+    const CHUNK = 50;
+    for (let i = 0; i < itemIds.length; i += CHUNK) {
+      const slice = itemIds.slice(i, i + CHUNK);
+      await this.#req(`/Playlists/${encodeURIComponent(playlistId)}/Items${query({ ids: slice.join(','), userId: uid })}`, { method: 'POST' });
+    }
+  }
+
+  async removeFromPlaylist(playlistId: string, entryIds: string[]): Promise<void> {
+    if (!entryIds.length) return;
+    // Delete in reverse order so Jellyfin's positional PlaylistItem{N} re-indexing keeps earlier slice indices invariant.
+    const CHUNK = 50;
+    const slices: string[][] = [];
+    for (let i = 0; i < entryIds.length; i += CHUNK) slices.push(entryIds.slice(i, i + CHUNK));
+    for (let s = slices.length - 1; s >= 0; s--) {
+      await this.#req(`/Playlists/${encodeURIComponent(playlistId)}/Items${query({ entryIds: slices[s]!.join(',') })}`, { method: 'DELETE' });
+    }
+  }
+
+  /**
+   * Updates a Jellyfin/Emby audio playlist in-place without changing its ID or losing existing tracks if the add fails.
+   * Recreates the playlist if it returns 404 (or lacks PlaylistItemIds) and `opts.name` is provided.
+   */
+  async replaceAudioPlaylist(
+    playlistId: string,
+    itemIds: string[],
+    opts: { name?: string; userId?: string } = {},
+  ): Promise<string> {
+    const uid = await this.resolveUserId(opts.userId);
+    const existing = await this.playlistItems(playlistId, uid);
+    if (existing === null) {
+      if (!opts.name) throw new HttpError(404, `${this.url}/Playlists/${encodeURIComponent(playlistId)}/Items`, 'Playlist not found');
+      if (!itemIds.length) return playlistId;
+      return this.createAudioPlaylist(opts.name, itemIds, uid);
+    }
+    if (!itemIds.length) {
+      const oldEntries = existing.map((e) => e.playlistItemId).filter(Boolean);
+      if (oldEntries.length) await this.removeFromPlaylist(playlistId, oldEntries);
+      return playlistId;
+    }
+    if (existing.length === itemIds.length && existing.every((e, i) => e.itemId === itemIds[i])) {
+      return playlistId;
+    }
+    if (existing.some((e) => !e.playlistItemId) && opts.name) {
+      const nextId = await this.createAudioPlaylist(opts.name, itemIds, uid);
+      await this.deletePlaylist(playlistId).catch(() => undefined);
+      return nextId;
+    }
+    // Append replacement items before removing superseded entries so a failed POST preserves the old playlist.
+    await this.addToPlaylist(playlistId, itemIds, uid);
+    const oldEntries = existing.map((e) => e.playlistItemId).filter(Boolean);
+    if (oldEntries.length) {
+      await this.removeFromPlaylist(playlistId, oldEntries);
+    }
+    return playlistId;
+  }
+
   async deletePlaylist(playlistId: string): Promise<void> {
-    await this.#req(`/Items/${encodeURIComponent(playlistId)}`, { method: 'DELETE' });
+    try {
+      await this.#req(`/Items/${encodeURIComponent(playlistId)}`, { method: 'DELETE' });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  }
+
+  // ---------- Artwork & Metadata Curation ----------
+
+  /** Downloads an item's current Primary or Backdrop image bytes (null if not set / 404). */
+  async downloadImage(itemId: string, imageType: 'Primary' | 'Backdrop' = 'Primary'): Promise<{ bytes: Uint8Array; contentType: string } | null> {
+    await this.ensureToken();
+    const url = `${this.url}/Items/${encodeURIComponent(itemId)}/Images/${encodeURIComponent(imageType)}`;
+    const res = await this.#fetch(url, { headers: this.#headers() });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new HttpError(res.status, url, await res.text());
+    return {
+      bytes: new Uint8Array(await res.arrayBuffer()),
+      contentType: res.headers.get('content-type') || 'image/jpeg',
+    };
+  }
+
+  /** Uploads a Primary or Backdrop image directly (both Jellyfin and Emby expect a raw Base64 body with image/* Content-Type). */
+  async uploadImage(itemId: string, imageType: 'Primary' | 'Backdrop', bytes: Uint8Array, contentType = 'image/jpeg'): Promise<void> {
+    await this.ensureToken();
+    const url = `${this.url}/Items/${encodeURIComponent(itemId)}/Images/${encodeURIComponent(imageType)}`;
+    const base64Body = Buffer.from(bytes).toString('base64');
+    const res = await this.#fetch(url, {
+      method: 'POST',
+      headers: { ...this.#headers(), 'content-type': contentType },
+      body: base64Body,
+    });
+    if (!res.ok) throw new HttpError(res.status, url, await res.text());
+  }
+
+  /** Lists available remote artwork candidates from Jellyfin/Emby metadata providers. */
+  async remoteImages(itemId: string, imageType?: 'Primary' | 'Backdrop'): Promise<PlexArtwork[]> {
+    const res = await this.#req<{ Images?: Record<string, any>[] }>(
+      `/Items/${encodeURIComponent(itemId)}/RemoteImages${query({ Type: imageType, Limit: 20 })}`,
+    );
+    return (res.Images ?? []).map((img) => ({
+      key: String(img.Url ?? ''),
+      thumb: String(img.ThumbnailUrl ?? img.Url ?? ''),
+      provider: img.ProviderName ? String(img.ProviderName) : undefined,
+      selected: false,
+    }));
+  }
+
+  /** Asks Jellyfin/Emby to download and apply a remote image URL as Primary or Backdrop artwork. */
+  async setRemoteImage(itemId: string, imageType: 'Primary' | 'Backdrop', imageUrl: string): Promise<void> {
+    await this.#req(
+      `/Items/${encodeURIComponent(itemId)}/RemoteImages/Download${query({ type: imageType, imageUrl })}`,
+      { method: 'POST' },
+    );
+  }
+
+  /** Updates ForcedSortName and/or Overview on a Jellyfin/Emby item (fetches full DTO first as POST /Items/{id} replaces it). */
+  async updateMetadata(itemId: string, fields: { sortName?: string; overview?: string }, userId?: string): Promise<void> {
+    const uid = await this.resolveUserId(userId);
+    if (!uid) throw new Error('Could not resolve a Jellyfin/Emby user ID to edit item metadata');
+    const dto = await this.#req<Record<string, any>>(`/Users/${encodeURIComponent(uid)}/Items/${encodeURIComponent(itemId)}`);
+    const locked = new Set<string>(Array.isArray(dto.LockedFields) ? dto.LockedFields.map(String) : []);
+    if (fields.sortName !== undefined) {
+      dto.ForcedSortName = fields.sortName;
+      if (fields.sortName) dto.SortName = fields.sortName;
+      else delete dto.SortName;
+    }
+    if (fields.overview !== undefined) {
+      dto.Overview = fields.overview;
+      locked.add('Overview');
+    }
+    dto.LockedFields = [...locked];
+    await this.#req(`/Items/${encodeURIComponent(itemId)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(dto),
+    });
   }
 
   // ---------- Real stream inspection, item refresh & server health ----------
@@ -406,7 +641,7 @@ export class JellyfinServer {
   /** Reads analyzed MediaSources and MediaStreams for an item, mapped to the shared PlexMediaInfo shape. */
   async mediaInfo(itemId: string): Promise<PlexMediaInfo | undefined> {
     const res = await this.#req<{ Items?: Record<string, any>[] }>(
-      `/Items${query({ Ids: itemId, Fields: 'MediaSources,MediaStreams,Path,Overview,SortName' })}`,
+      `/Items${query({ Ids: itemId, Fields: 'MediaSources,MediaStreams,Path,Overview,SortName,ForcedSortName' })}`,
     );
     const it = res.Items?.[0];
     if (!it) return undefined;
@@ -457,7 +692,7 @@ export class JellyfinServer {
       ratingKey: String(it.Id),
       type: it.Type === 'Movie' ? 'movie' : it.Type === 'Series' ? 'show' : String(it.Type ?? '').toLowerCase(),
       title: String(it.Name ?? ''),
-      titleSort: it.SortName ? String(it.SortName) : undefined,
+      titleSort: it.ForcedSortName ? String(it.ForcedSortName) : it.SortName ? String(it.SortName) : undefined,
       summary: it.Overview ? String(it.Overview) : undefined,
       unavailable: false,
       analyzed: media.some((m) => m.streams.length > 0),

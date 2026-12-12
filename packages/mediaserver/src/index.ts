@@ -63,6 +63,8 @@ export {
   type JellyfinUser,
   type JellyfinTask,
   type JellyfinHealth,
+  type JellyfinActivityEntry,
+  type JellyfinPlaylistItem,
 } from './jellyfin.ts';
 export {
   SubsonicServer,

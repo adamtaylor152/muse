@@ -667,20 +667,6 @@ export async function syncListenBrainzScrobbles(db: pg.Pool, f?: Fetch, onlyUser
 // ---------- 5. Sync Music List → Media Server Playlists (Plex / Jellyfin / Navidrome) ----------
 const playlistCleanupKey = (subscriptionId: string, serverId: string) => `music.playlist.cleanup:${subscriptionId}:${serverId}`;
 
-async function recordStalePlaylistCleanup(db: pg.Pool, subscriptionId: string, serverId: string, playlistKey: string): Promise<void> {
-  const key = playlistCleanupKey(subscriptionId, serverId);
-  await db.query(
-    `insert into setting (key, value) values ($1, jsonb_build_array($2::text))
-     on conflict (key) do update set value = (
-       select coalesce(jsonb_agg(distinct v), '[]'::jsonb)
-       from jsonb_array_elements_text(
-         case when jsonb_typeof(setting.value) = 'array' then setting.value else '[]'::jsonb end || jsonb_build_array($2::text)
-       ) as t(v)
-     )`,
-    [key, playlistKey],
-  );
-}
-
 async function flushStaleJellyfinPlaylists(
   db: pg.Pool,
   subscriptionId: string,
@@ -856,26 +842,9 @@ export async function syncMusicListPlaylists(
       } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && hasJfAuth) {
         const jf = connect(serverRow, f) as JellyfinServer;
         await flushStaleJellyfinPlaylists(db, sub.id, srv.id, jf, playlistKey).catch(() => undefined);
-        const oldKey = playlistKey;
-        // Create and persist the replacement before deleting the previous playlist so a failed creation preserves it.
-        const newKey = await jf.createAudioPlaylist(sub.title, keys);
-        if (newKey) {
-          await db.query(
-            `insert into music_list_playlist (subscription_id, server_id, playlist_key, title, updated_at)
-             values ($1, $2, $3, $4, now())
-             on conflict (subscription_id, server_id) do update set playlist_key = excluded.playlist_key, title = excluded.title, updated_at = now()`,
-            [sub.id, srv.id, newKey, sub.title],
-          );
-          if (oldKey && oldKey !== newKey) {
-            try {
-              await jf.deletePlaylist(oldKey);
-            } catch {
-              await recordStalePlaylistCleanup(db, sub.id, srv.id, oldKey).catch(() => undefined);
-            }
-          }
-          syncedServers.push(srv.name);
-        }
-        continue;
+        playlistKey = playlistKey
+          ? await jf.replaceAudioPlaylist(playlistKey, keys, { name: sub.title })
+          : await jf.createAudioPlaylist(sub.title, keys);
       } else if (srv.kind === 'subsonic' && s.url && s.username && s.password) {
         const subSrv = connect(serverRow, f) as SubsonicServer;
         playlistKey = await subSrv.savePlaylist({ playlistId: playlistKey || null, name: sub.title, songIds: keys });
@@ -1581,22 +1550,10 @@ export async function syncSmartMusicMix(
         } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && hasJfAuth) {
           const jf = connect(serverRow, f) as JellyfinServer;
           const cleanupScope = `mix:${slug}`;
-          const oldKey = playlistKey;
-          const newKey = await jf.createAudioPlaylist(title, keys);
-          if (newKey) {
-            playlistKey = newKey;
-            await setSetting(db, settingKey, { playlistKey: newKey, title, updatedAt: new Date().toISOString() });
-            if (oldKey && oldKey !== newKey) {
-              try {
-                await jf.deletePlaylist(oldKey);
-              } catch {
-                await recordStalePlaylistCleanup(db, cleanupScope, srv.id, oldKey);
-              }
-            }
-            await flushStaleJellyfinPlaylists(db, cleanupScope, srv.id, jf, newKey);
-            syncedServers.push(srv.name);
-          }
-          return;
+          await flushStaleJellyfinPlaylists(db, cleanupScope, srv.id, jf, playlistKey).catch(() => undefined);
+          playlistKey = playlistKey
+            ? await jf.replaceAudioPlaylist(playlistKey, keys, { name: title })
+            : await jf.createAudioPlaylist(title, keys);
         } else if (srv.kind === 'subsonic' && s.url && s.username && s.password) {
           const subSrv = connect(serverRow, f) as SubsonicServer;
           playlistKey = await subSrv.savePlaylist({ playlistId: playlistKey || null, name: title, songIds: keys });
