@@ -23,3 +23,9 @@ export {
   mpdExec,
   type HeosReply,
 } from './providers/hifi.ts';
+export {
+  HomeAssistantPlayerProvider,
+  parseHaMediaPlayerState,
+  type HomeAssistantConfig,
+  type HomeAssistantProviderOptions,
+} from './providers/homeassistant.ts';

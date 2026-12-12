@@ -7,6 +7,8 @@ import net from 'node:net';
 export type SafeNetOptions = {
   /** Strictly for deterministic local mock-server tests; never enabled in production. */
   allowLoopback?: boolean;
+  /** When true, refuse redirects that leave the initial request's origin (protects Bearer tokens). */
+  sameOriginRedirects?: boolean;
 };
 
 const MAX_REDIRECTS = 3;
@@ -110,24 +112,50 @@ export function formatHostPort(host: string, port: number): string {
   return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
 }
 
-/** Performs an HTTP request to a hardware speaker with SSRF checks before request and on redirects. */
+/**
+ * Performs an HTTP request to a hardware speaker with SSRF checks before request and on redirects.
+ * Enforces `timeoutMs` as a connection/header deadline even when an external caller `signal` is passed,
+ * clearing the startup timer as soon as headers arrive so live streams stay open until `signal` aborts.
+ */
 export async function safeSpeakerFetch(
   rawUrl: string,
   init: RequestInit & { timeoutMs?: number } = {},
   opts: SafeNetOptions = {},
 ): Promise<{ res: Response; finalUrl: string }> {
-  const { timeoutMs = 4500, ...rest } = init;
+  const { timeoutMs = 4500, signal: callerSignal, ...rest } = init;
   const method = (rest.method ?? 'GET').toUpperCase();
   const allowRedirect = method === 'GET' || method === 'HEAD';
-  let current = await assertSafeSpeakerUrl(rawUrl, opts);
+  const initial = await assertSafeSpeakerUrl(rawUrl, opts);
+  let current = initial;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const res = await fetch(current.href, {
-      ...rest,
-      redirect: 'manual',
-      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
-    });
+    const hopCtrl = new AbortController();
+    const onCallerAbort = () => hopCtrl.abort(callerSignal?.reason);
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        hopCtrl.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    const connectTimer = setTimeout(() => hopCtrl.abort(new Error(`Speaker request timed out after ${timeoutMs}ms`)), timeoutMs);
+    connectTimer.unref?.();
+
+    let res: Response;
+    try {
+      res = await fetch(current.href, {
+        ...rest,
+        redirect: 'manual',
+        signal: hopCtrl.signal,
+      });
+    } finally {
+      clearTimeout(connectTimer);
+      // Note: keep callerSignal listener attached ONLY when returning the final streaming response;
+      // for redirects we detach it on the next hop below.
+    }
+
     if (res.status >= 300 && res.status < 400) {
+      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
       if (!allowRedirect) {
         throw new Error(`Speaker ${method} refused redirect (HTTP ${res.status})`);
       }
@@ -135,7 +163,11 @@ export async function safeSpeakerFetch(
       if (!loc || hop === MAX_REDIRECTS) {
         throw new Error(`Speaker redirect limit exceeded (${res.status})`);
       }
-      current = await assertSafeSpeakerUrl(new URL(loc, current.href).href, opts);
+      const next = await assertSafeSpeakerUrl(new URL(loc, current.href).href, opts);
+      if (opts.sameOriginRedirects && next.origin !== initial.origin) {
+        throw new Error(`Authenticated speaker request refused cross-origin redirect to ${next.origin}`);
+      }
+      current = next;
       continue;
     }
     return { res, finalUrl: current.href };

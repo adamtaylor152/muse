@@ -49,11 +49,12 @@ function stableMergedId(key: string): string {
 
 /**
  * Computes the physical-device merge key for an endpoint:
- * - `connect` clients and `jukebox` / loopback virtual endpoints NEVER merge across distinct IDs.
- * - Hardware LAN endpoints merge by normalized MAC first, else by LAN IP address (when non-loopback).
+ * - `connect`, `jukebox`, and `homeassistant` bridge entities NEVER merge across distinct IDs
+ *   (multiple Home Assistant entities share the bridge's IP/host and must remain distinct players).
+ * - Direct hardware LAN endpoints merge by normalized MAC first, else by LAN IP address (when non-loopback).
  */
 export function physicalMergeKey(ep: DiscoveredEndpoint): string {
-  if (ep.protocol === 'connect' || ep.protocol === 'jukebox') {
+  if (ep.protocol === 'connect' || ep.protocol === 'jukebox' || ep.protocol === 'homeassistant') {
     return `${ep.protocol}:${ep.endpointId}`;
   }
   const mac = normalizeMac(ep.mac);
@@ -64,7 +65,7 @@ export function physicalMergeKey(ep: DiscoveredEndpoint): string {
 }
 
 function endpointIdentityKeys(ep: DiscoveredEndpoint): string[] {
-  if (ep.protocol === 'connect' || ep.protocol === 'jukebox') {
+  if (ep.protocol === 'connect' || ep.protocol === 'jukebox' || ep.protocol === 'homeassistant') {
     return [`${ep.protocol}:${ep.endpointId}`];
   }
   const keys: string[] = [];
@@ -143,7 +144,7 @@ export function mergePhysicalEndpoints(
   // First pass: register known MAC -> IP associations so a protocol without MAC (e.g. DLNA/Cast)
   // on the same LAN IP merges into the MAC-identified Sonos/AirPlay bucket!
   for (const ep of endpoints) {
-    if (ep.protocol === 'connect' || ep.protocol === 'jukebox') continue;
+    if (ep.protocol === 'connect' || ep.protocol === 'jukebox' || ep.protocol === 'homeassistant') continue;
     const mac = normalizeMac(ep.mac);
     const host = normalizeHost(ep.host);
     if (mac && !isLoopbackHost(host)) {
@@ -246,8 +247,8 @@ export function mergePhysicalEndpoints(
       model: primary.model ?? list.find((e) => e.model)?.model ?? null,
       manufacturer: primary.manufacturer ?? list.find((e) => e.manufacturer)?.manufacturer ?? null,
       state: rt?.state ?? 'idle',
-      volume: rt?.volume ?? 0.65,
-      muted: rt?.muted ?? false,
+      volume: rt?.volume ?? primary.reportedVolume ?? 0.65,
+      muted: rt?.muted ?? primary.reportedMuted ?? false,
       currentTrack: rt?.currentTrack ?? null,
       positionSec: rt?.positionSec ?? 0,
       durationSec: rt?.durationSec ?? 0,

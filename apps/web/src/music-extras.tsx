@@ -12,6 +12,7 @@ import {
   PlayerConnectDrawer,
   useMuseConnectClient,
   useMuseJamController,
+  type ConnectAnnounceEvent,
   type ConnectCommand,
   type JamControlApplyOpts,
   type JamSessionDto,
@@ -38,6 +39,9 @@ export type PlayableTrack = {
   sampleRateKhz?: number | null;
   bitrateKbps?: number | null;
   offlineStreamUrl?: string | null;
+  streamUrl?: string | null;
+  browserStreamUrl?: string | null;
+  isLiveRadio?: boolean;
 };
 
 export type AudioAnalysis = {
@@ -345,8 +349,7 @@ let playerPrefs: PlayerPrefs = loadPrefs();
 function savePrefs(patch: Partial<PlayerPrefs>) {
   playerPrefs = { ...playerPrefs, ...patch };
   try { window.localStorage.setItem(PREFS_KEY, JSON.stringify(playerPrefs)); } catch { /* quota */ }
-  const effVol = playerPrefs.muted ? 0 : playerPrefs.volume;
-  if (audioEl && !crossfadeTimer) audioEl.volume = effVol;
+  syncDeckVolumes();
   if (previewState) setPreview({ ...previewState, ...playerPrefs });
 }
 
@@ -424,6 +427,9 @@ type PlayerState = {
   bitDepth?: number | null;
   sampleRateKhz?: number | null;
   bitrateKbps?: number | null;
+  streamUrl?: string | null;
+  browserStreamUrl?: string | null;
+  isLiveRadio?: boolean;
   audioMeta?: AudioMetaRes | null;
   isFullTrack: boolean;
   url?: string;
@@ -664,11 +670,14 @@ export function useArtAccent(coverUrl: string | null | undefined, seed: string):
 let previewState: PlayerState | null = restoreQueueSession();
 let lastSessionSaveAt = 0;
 let audioEl: HTMLAudioElement | null = null;
+let rawAudioEl: HTMLAudioElement | null = null;
+let activeDeckEl: HTMLAudioElement | null = null;
 let preloadEl: HTMLAudioElement | null = null;
 let preloadedNextIndex = -1;
 let preloadedNextUrl = '';
 let crossfadeTimer: ReturnType<typeof setInterval> | null = null;
 let crossfadingFromEl: HTMLAudioElement | null = null;
+let activeAnnounceCount = 0;
 let previewSeq = 0;
 let scrobbledSeq = -1;
 let lastPresenceAt = 0;
@@ -676,6 +685,51 @@ let lastPresenceSig = '';
 let mediaSessionBound = false;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
+
+function effectivePlayerVolume(): number {
+  const base = playerPrefs.muted ? 0 : playerPrefs.volume;
+  if (activeAnnounceCount <= 0 || base <= 0) return base;
+  return Math.min(base, Math.max(0.05, base * 0.2));
+}
+
+function syncDeckVolumes() {
+  const v = effectivePlayerVolume();
+  if (!crossfadeTimer) {
+    if (audioEl) audioEl.volume = v;
+    if (rawAudioEl) rawAudioEl.volume = v;
+  }
+}
+
+/** Synthesizes a pleasant two-tone bell chime via Web Audio oscillators for Connect browser announcements. */
+function playWebChime(volume = 0.75): number {
+  const durationMs = 1150;
+  if (typeof window === 'undefined') return durationMs;
+  const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return durationMs;
+  try {
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const gainLevel = Math.max(0.05, Math.min(1, volume)) * 0.35;
+    const scheduleTone = (freq: number, startOffset: number, decay: number) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      g.gain.setValueAtTime(0.0001, now + startOffset);
+      g.gain.linearRampToValueAtTime(gainLevel, now + startOffset + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + decay);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + decay + 0.05);
+    };
+    scheduleTone(880, 0, 0.55); // A5
+    scheduleTone(1174.66, 0.26, 0.75); // D6
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+    setTimeout(() => { void ctx.close().catch(() => undefined); }, durationMs + 150);
+  } catch { /* autoplay or audio context unavailable */ }
+  return durationMs;
+}
 
 function reportListeningPresence(state: PlayerState | null, force = false) {
   if (typeof window === 'undefined') return;
@@ -890,12 +944,12 @@ function maybePreloadNext(state: PlayerState) {
 
 function attachAudioListeners(el: HTMLAudioElement) {
   el.addEventListener('loadedmetadata', () => {
-    if (!previewState || audioEl !== el) return;
+    if (!previewState || activeDeckEl !== el) return;
     const dur = Number.isFinite(el.duration) ? el.duration : previewState.durationSec;
     setPreview({ ...previewState, durationSec: dur });
   });
   el.addEventListener('timeupdate', () => {
-    if (!previewState || audioEl !== el) return;
+    if (!previewState || activeDeckEl !== el) return;
     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : previewState.durationSec;
     const cur = el.currentTime;
     maybeScrobbleCurrent(cur, dur, false);
@@ -905,7 +959,7 @@ function attachAudioListeners(el: HTMLAudioElement) {
       : Math.max(10, playerPrefs.crossfadeSec + 4);
     if (remaining <= preloadWindow) maybePreloadNext(previewState);
     // Smooth dual-deck crossfade or Plexamp-style Sweet Fades when configured and next full track is ready.
-    if (!crossfadeTimer && previewState.playing && remaining > 0.35) {
+    if (!crossfadeTimer && previewState.playing && remaining > 0.35 && el === audioEl) {
       const nextIdx = resolveNextQueueIndex(previewState, false);
       const nextTrack = nextIdx >= 0 ? previewState.queue[nextIdx] : undefined;
       if (nextTrack?.fileId && nextIdx !== previewState.queueIndex) {
@@ -933,7 +987,7 @@ function attachAudioListeners(el: HTMLAudioElement) {
     });
   });
   el.addEventListener('ended', () => {
-    if (!previewState || audioEl !== el) return;
+    if (!previewState || activeDeckEl !== el) return;
     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : previewState.durationSec;
     maybeScrobbleCurrent(el.currentTime ?? dur, dur, true);
     if (playerPrefs.repeat === 'one') {
@@ -953,7 +1007,7 @@ function attachAudioListeners(el: HTMLAudioElement) {
     }
   });
   el.addEventListener('error', () => {
-    if (!previewState || audioEl !== el || !el.getAttribute('src')) return;
+    if (!previewState || activeDeckEl !== el || !el.getAttribute('src')) return;
     previewSeq += 1;
     const wasFull = previewState.isFullTrack;
     const errMsg = wasFull ? 'Couldn’t stream this audio file.' : 'Couldn’t play audio preview.';
@@ -979,9 +1033,18 @@ function attachAudioListeners(el: HTMLAudioElement) {
 function ensureAudioEl(): HTMLAudioElement {
   if (audioEl) return audioEl;
   audioEl = new Audio();
-  audioEl.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
+  audioEl.volume = effectivePlayerVolume();
   attachAudioListeners(audioEl);
   return audioEl;
+}
+
+/** Separate non-Web-Audio element for cross-origin live radio & 30s previews (avoids Web Audio CORS silence). */
+function ensureRawAudioEl(): HTMLAudioElement {
+  if (rawAudioEl) return rawAudioEl;
+  rawAudioEl = new Audio();
+  rawAudioEl.volume = effectivePlayerVolume();
+  attachAudioListeners(rawAudioEl);
+  return rawAudioEl;
 }
 
 async function crossfadeToIndex(
@@ -1005,7 +1068,6 @@ async function crossfadeToIndex(
     incoming.crossOrigin = 'anonymous';
     incoming.src = streamUrl;
   }
-  const targetVol = playerPrefs.muted ? 0 : playerPrefs.volume;
   incoming.volume = 0;
   attachAudioListeners(incoming);
   connectAudioEq(incoming);
@@ -1021,7 +1083,9 @@ async function crossfadeToIndex(
     return;
   }
 
+  if (rawAudioEl && !rawAudioEl.paused) rawAudioEl.pause();
   audioEl = incoming;
+  activeDeckEl = incoming;
   crossfadingFromEl = outgoing;
   const estDur = track.durationMs ? track.durationMs / 1000 : 0;
   const cachedMeta = audioMetaCache.get(track.fileId) ?? null;
@@ -1054,15 +1118,14 @@ async function crossfadeToIndex(
   const fadeMs = Math.max(500, fadeSec * 1000);
   crossfadeTimer = setInterval(() => {
     const t = Math.min(1, (Date.now() - startedAt) / fadeMs);
-    const v = playerPrefs.muted ? 0 : playerPrefs.volume;
+    const v = effectivePlayerVolume();
     outgoing.volume = Math.max(0, v * (1 - t));
     incoming.volume = Math.min(v, v * t);
     if (t >= 1) {
       cancelCrossfade();
-      incoming.volume = v;
+      incoming.volume = effectivePlayerVolume();
     }
   }, 80);
-  void targetVol;
 }
 
 async function startQueueIndex(
@@ -1075,7 +1138,8 @@ async function startQueueIndex(
   const seq = ++previewSeq;
   cancelCrossfade();
   if (audioEl) audioEl.pause();
-  const isFullTrack = Boolean(track.fileId);
+  if (rawAudioEl) rawAudioEl.pause();
+  const isFullTrack = Boolean(track.fileId || track.streamUrl || track.browserStreamUrl);
   const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
   const lyricsOpen = Boolean(drawers.lyricsOpen);
   const queueOpen = !lyricsOpen && Boolean(drawers.queueOpen);
@@ -1111,6 +1175,10 @@ async function startQueueIndex(
       audioEl.pause();
       audioEl.removeAttribute('src');
     }
+    if (rawAudioEl) {
+      rawAudioEl.pause();
+      rawAudioEl.removeAttribute('src');
+    }
     if (queue.length > 1) {
       setPreview({
         ...track,
@@ -1144,6 +1212,8 @@ async function startQueueIndex(
     let streamUrl: string | null = null;
     if (track.fileId) {
       streamUrl = track.offlineStreamUrl || musicStreamUrl(track.fileId);
+    } else if (track.browserStreamUrl || track.streamUrl) {
+      streamUrl = track.browserStreamUrl || track.streamUrl || null;
     } else {
       const res = await api<{ previewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`);
       if (seq !== previewSeq) return false;
@@ -1153,24 +1223,31 @@ async function startQueueIndex(
       handleFailure(`No 30-second preview available for “${track.title}”.`);
       return false;
     }
-    // Gapless cutover: reuse preloaded deck when ready for zero fetch latency.
+    // Gapless cutover for local EQ tracks; dedicated non-Web-Audio deck for cross-origin radio/previews.
     let el: HTMLAudioElement;
-    if (preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl) {
-      el = preloadEl;
-      preloadEl = null;
-      preloadedNextIndex = -1;
-      preloadedNextUrl = '';
-      audioEl = el;
-      attachAudioListeners(el);
+    if (track.fileId) {
+      if (preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl) {
+        el = preloadEl;
+        preloadEl = null;
+        preloadedNextIndex = -1;
+        preloadedNextUrl = '';
+        audioEl = el;
+        attachAudioListeners(el);
+      } else {
+        clearPreloadDeck();
+        el = ensureAudioEl();
+        el.crossOrigin = 'anonymous';
+        el.src = streamUrl;
+      }
+      connectAudioEq(el);
     } else {
       clearPreloadDeck();
-      el = ensureAudioEl();
-      if (isFullTrack) el.crossOrigin = 'anonymous';
-      else el.removeAttribute('crossorigin');
+      el = ensureRawAudioEl();
+      el.removeAttribute('crossorigin');
       el.src = streamUrl;
     }
-    el.volume = playerPrefs.muted ? 0 : playerPrefs.volume;
-    if (isFullTrack) connectAudioEq(el);
+    activeDeckEl = el;
+    el.volume = effectivePlayerVolume();
     await el.play();
     if (seq !== previewSeq) {
       if (el.getAttribute('src') === streamUrl) el.pause();
@@ -1204,8 +1281,10 @@ async function startQueueIndex(
       stageOpen: previewState?.stageOpen ?? stageOpen,
       sheetOpen: previewState?.sheetOpen ?? sheetOpen,
     });
-    applyEqNodes();
-    if (track.fileId) void fetchTrackAudioMeta(track.fileId, { analyze: true });
+    if (track.fileId) {
+      applyEqNodes();
+      void fetchTrackAudioMeta(track.fileId, { analyze: true });
+    }
     return true;
   } catch {
     if (seq !== previewSeq) return false;
@@ -1219,18 +1298,24 @@ export function stopMusicPreview() {
   cancelCrossfade();
   clearPreloadDeck();
   setPreview(null);
+  activeDeckEl = null;
   if (audioEl) {
     audioEl.pause();
     audioEl.removeAttribute('src');
     audioEl.load();
   }
+  if (rawAudioEl) {
+    rawAudioEl.pause();
+    rawAudioEl.removeAttribute('src');
+    rawAudioEl.load();
+  }
 }
 
 export function seekMusicPlayer(sec: number) {
-  if (!audioEl || !previewState) return;
-  const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : previewState.durationSec;
+  if (!activeDeckEl || !previewState) return;
+  const dur = Number.isFinite(activeDeckEl.duration) && activeDeckEl.duration > 0 ? activeDeckEl.duration : previewState.durationSec;
   const clamped = Math.max(0, Math.min(dur || sec, sec));
-  audioEl.currentTime = clamped;
+  activeDeckEl.currentTime = clamped;
   setPreview({ ...previewState, currentTimeSec: clamped, progress: dur > 0 ? clamped / dur : 0 });
 }
 
@@ -1246,7 +1331,7 @@ export function nextMusicTrack() {
 
 export function prevMusicTrack() {
   if (!previewState) return;
-  if (audioEl && audioEl.currentTime > 3) {
+  if (activeDeckEl && activeDeckEl.currentTime > 3) {
     seekMusicPlayer(0);
     return;
   }
@@ -1471,6 +1556,9 @@ export async function toggleCurrentPlayback() {
       album: previewState.album,
       coverUrl: previewState.coverUrl,
       fileId: previewState.fileId,
+      streamUrl: previewState.streamUrl,
+      browserStreamUrl: previewState.browserStreamUrl,
+      isLiveRadio: previewState.isLiveRadio,
       durationMs: previewState.durationMs,
     },
     previewState.queue,
@@ -1484,6 +1572,40 @@ export async function playMusicQueue(tracks: PlayableTrack[], startIndex = 0, op
     lyricsOpen: previewState?.lyricsOpen,
     queueOpen: previewState?.queueOpen,
     startSec: opts?.startSec,
+  });
+}
+
+/**
+ * Stages a track (such as a Live Internet Radio station) into the player and opens the
+ * Multi-Room Connect drawer immediately without requiring local browser decode/autoplay to succeed.
+ */
+export function stageTrackForCast(track: PlayableTrack) {
+  previewSeq += 1;
+  cancelCrossfade();
+  if (audioEl && !audioEl.paused) audioEl.pause();
+  if (rawAudioEl && !rawAudioEl.paused) rawAudioEl.pause();
+  const isFullTrack = Boolean(track.fileId || track.streamUrl || track.browserStreamUrl);
+  const estDur = track.durationMs ? track.durationMs / 1000 : isFullTrack ? 0 : 30;
+  setPreview({
+    ...track,
+    ...playerPrefs,
+    eq: eqConfig,
+    audioMeta: track.fileId ? (audioMetaCache.get(track.fileId) ?? null) : null,
+    isFullTrack,
+    loading: false,
+    playing: false,
+    error: null,
+    progress: 0,
+    currentTimeSec: 0,
+    durationSec: estDur,
+    queue: [track],
+    queueIndex: 0,
+    lyricsOpen: false,
+    queueOpen: false,
+    eqOpen: false,
+    connectOpen: true,
+    stageOpen: previewState?.stageOpen,
+    sheetOpen: previewState?.sheetOpen,
   });
 }
 
@@ -1539,6 +1661,9 @@ function pauseMusicPlayback() {
   cancelCrossfade();
   if (audioEl && !audioEl.paused) {
     audioEl.pause();
+  }
+  if (rawAudioEl && !rawAudioEl.paused) {
+    rawAudioEl.pause();
   }
   if (previewState && (previewState.playing || previewState.loading)) {
     setPreview({ ...previewState, loading: false, playing: false });
@@ -1610,19 +1735,20 @@ export function clearUpNextQueue() {
 export async function toggleMusicPreview(opts: PlayableTrack, queue?: PlayableTrack[]) {
   if (previewState?.key === opts.key) {
     if (previewState.loading) return;
-    if (previewState.error || !previewState.url || !audioEl?.getAttribute('src')) {
+    if (previewState.error || !previewState.url || !activeDeckEl?.getAttribute('src')) {
       await startQueueIndex(previewState.queue, previewState.queueIndex, {
         lyricsOpen: previewState.lyricsOpen,
         queueOpen: previewState.queueOpen,
       });
       return;
     }
-    if (audioEl) {
-      if (audioEl.paused) {
+    const el = activeDeckEl;
+    if (el) {
+      if (el.paused) {
         const seq = previewSeq;
         try {
-          await audioEl.play();
-          if (seq === previewSeq && previewState?.key === opts.key && !audioEl.paused) {
+          await el.play();
+          if (seq === previewSeq && previewState?.key === opts.key && !el.paused) {
             setPreview({ ...previewState, playing: true, error: null });
           }
         } catch {
@@ -1632,7 +1758,7 @@ export async function toggleMusicPreview(opts: PlayableTrack, queue?: PlayableTr
           }
         }
       } else {
-        audioEl.pause();
+        el.pause();
         setPreview({ ...previewState, playing: false });
       }
     }
@@ -1945,9 +2071,14 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
 export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { queue: PlayableTrack[]; currentIndex: number; inline?: boolean }) {
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
   const [savingPl, setSavingPl] = useState(false);
+  const playlistableTracks = queue.filter((t) => !t.isLiveRadio && (Boolean(t.fileId) || !t.streamUrl));
+  const skippedRadioCount = queue.length - playlistableTracks.length;
   const saveQueueAsPlaylist = async () => {
-    if (!queue.length) return;
-    const title = window.prompt('Save queue as playlist:', `${queue[0]?.artist ?? 'Muse'} Queue`);
+    if (!playlistableTracks.length) {
+      toast('Live radio stations are saved under Live Radio, not playlists.');
+      return;
+    }
+    const title = window.prompt('Save queue as playlist:', `${playlistableTracks[0]?.artist ?? 'Muse'} Queue`);
     if (!title?.trim()) return;
     setSavingPl(true);
     try {
@@ -1956,7 +2087,7 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
           title: title.trim(),
           collaborative: true,
           isShared: true,
-          tracks: queue.map((t) => ({
+          tracks: playlistableTracks.map((t) => ({
             fileId: t.fileId ?? null,
             title: t.title,
             artistName: t.artist,
@@ -1966,7 +2097,11 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
           })),
         },
       });
-      toast(`Saved ${queue.length} tracks as “${title.trim()}”.`);
+      toast(
+        skippedRadioCount > 0
+          ? `Saved ${playlistableTracks.length} tracks as “${title.trim()}” (skipped ${skippedRadioCount} live radio ${skippedRadioCount === 1 ? 'station' : 'stations'}).`
+          : `Saved ${playlistableTracks.length} tracks as “${title.trim()}”.`,
+      );
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -1982,7 +2117,13 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
           {queue.length > 0 && (
-            <button type="button" className="link-btn" disabled={savingPl} onClick={() => void saveQueueAsPlaylist()}>
+            <button
+              type="button"
+              className="link-btn"
+              disabled={savingPl || playlistableTracks.length === 0}
+              title={playlistableTracks.length === 0 ? 'Live radio stations are saved under Live Radio, not playlists' : undefined}
+              onClick={() => void saveQueueAsPlaylist()}
+            >
               {savingPl ? 'Saving…' : 'Save as playlist'}
             </button>
           )}
@@ -2707,7 +2848,7 @@ export function MusicPreviewBar() {
       previewState
       && previewState.key === target.key
       && (previewState.fileId ?? null) === (target.fileId ?? null)
-      && audioEl?.getAttribute('src'),
+      && activeDeckEl?.getAttribute('src'),
     );
     if (ctrl.action === 'play') {
       if (sameTrackLoaded && !ctrl.explicitIndexChange) {
@@ -2776,7 +2917,47 @@ export function MusicPreviewBar() {
     }
   };
 
-  const { playerId: selfPlayerId } = useMuseConnectClient(cur, handleRemoteConnectCommand);
+  const handleRemoteAnnounce = (ev: ConnectAnnounceEvent) => {
+    activeAnnounceCount += 1;
+    syncDeckVolumes();
+    let released = false;
+    const releaseDuck = () => {
+      if (released) return;
+      released = true;
+      activeAnnounceCount = Math.max(0, activeAnnounceCount - 1);
+      syncDeckVolumes();
+    };
+
+    const announceVol = typeof ev.volume === 'number' && Number.isFinite(ev.volume)
+      ? Math.max(0, Math.min(1, ev.volume))
+      : 0.85;
+    const label = ev.text?.trim() || ev.title || 'Announcement';
+    toast(`📢 ${ev.fromUser ? `${ev.fromUser}: ` : ''}${label}`);
+
+    if (ev.audioUrl) {
+      const clip = new Audio(ev.audioUrl);
+      clip.volume = announceVol;
+      clip.addEventListener('ended', releaseDuck, { once: true });
+      clip.addEventListener('error', releaseDuck, { once: true });
+      void clip.play().catch(releaseDuck);
+      return;
+    }
+    if (ev.text?.trim() && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        if (ev.chime) playWebChime(announceVol);
+        const utter = new SpeechSynthesisUtterance(ev.text.trim());
+        utter.volume = announceVol;
+        utter.onend = releaseDuck;
+        utter.onerror = releaseDuck;
+        window.speechSynthesis.speak(utter);
+        return;
+      } catch { /* fall through to chime/restore */ }
+    }
+    const chimeMs = playWebChime(announceVol);
+    setTimeout(releaseDuck, chimeMs);
+  };
+
+  const { playerId: selfPlayerId } = useMuseConnectClient(cur, handleRemoteConnectCommand, handleRemoteAnnounce);
 
   const jam = useMuseJamController({
     cur,
