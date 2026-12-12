@@ -6,6 +6,7 @@ import {
   isAnyBrowserPipSupported,
   isDocumentPipSupported,
   isVideoPipSupported,
+  normalizeAccentRgb,
   PIP_STYLES,
   shouldAutoCloseBrowserPipOnVisible,
   shouldAutoEnterBrowserPip,
@@ -36,7 +37,7 @@ function sampleSnap(overrides: Partial<MusicPipTrackSnapshot> = {}): MusicPipTra
     queueLength: 12,
     queueIndex: 2,
     isLiveRadio: false,
-    accentRgb: '100, 210, 255',
+    accentRgb: '100 210 255',
     ...overrides,
   };
 }
@@ -172,8 +173,14 @@ describe('Muse Music Picture-in-Picture & Desktop Mini Player helpers', () => {
     assert.equal(single.coverUrl, null);
   });
 
-  it('includes responsive expanded cover-art layout and accessible focus styles in Document PiP CSS', () => {
-    assert.match(PIP_STYLES, /--pip-accent:/);
+  it('normalizes both space-separated and comma-separated accent RGB channels and uses valid CSS Color 4 alpha syntax', () => {
+    assert.equal(normalizeAccentRgb('180 90 240'), '180 90 240');
+    assert.equal(normalizeAccentRgb('100, 210, 255'), '100 210 255');
+    assert.equal(normalizeAccentRgb('300 500 10'), '255 255 10');
+    assert.equal(normalizeAccentRgb('invalid'), '100 210 255');
+    assert.match(PIP_STYLES, /--pip-accent:\s*100 210 255;/);
+    assert.match(PIP_STYLES, /rgb\(var\(--pip-accent\) \/ 0\.34\)/);
+    assert.doesNotMatch(PIP_STYLES, /rgba\(var\(--pip-accent\)/);
     assert.match(PIP_STYLES, /@media \(min-height: 290px\)/);
     assert.match(PIP_STYLES, /:focus-visible/);
   });

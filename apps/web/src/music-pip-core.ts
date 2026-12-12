@@ -93,6 +93,19 @@ export function resolveCoverHref(coverUrl: string | null | undefined, width: num
   }
 }
 
+export const DEFAULT_ACCENT_RGB = '100 210 255';
+
+/** Normalizes either space-separated (`"100 210 255"`) or comma-separated (`"100, 210, 255"`) RGB channels to CSS Color 4 space-separated `"R G B"`. */
+export function normalizeAccentRgb(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return DEFAULT_ACCENT_RGB;
+  const match = /^\s*(\d{1,3})\s*(?:,|\s)\s*(\d{1,3})\s*(?:,|\s)\s*(\d{1,3})\s*$/.exec(raw);
+  if (!match) return DEFAULT_ACCENT_RGB;
+  const r = Math.min(255, Number(match[1]));
+  const g = Math.min(255, Number(match[2]));
+  const b = Math.min(255, Number(match[3]));
+  return `${r} ${g} ${b}`;
+}
+
 export function buildDesktopMusicPayload(
   snap: MusicPipTrackSnapshot | null,
   baseHref?: string,
@@ -112,7 +125,7 @@ export function buildDesktopMusicPayload(
     artist: snap.artist,
     album: snap.album ?? null,
     coverUrl: resolveCoverHref(snap.coverUrl, 250, baseHref),
-    accentRgb: snap.accentRgb || '100, 210, 255',
+    accentRgb: normalizeAccentRgb(snap.accentRgb),
     currentTimeSec,
     durationSec,
     progress,
@@ -132,7 +145,7 @@ export function buildDesktopMusicPayload(
 export const PIP_STYLES = `
 :root {
   color-scheme: dark;
-  --pip-accent: 100, 210, 255;
+  --pip-accent: 100 210 255;
   --pip-bg: #090910;
   --pip-surface: rgba(255, 255, 255, 0.08);
   --pip-surface-hover: rgba(255, 255, 255, 0.14);
@@ -163,7 +176,7 @@ html, body {
   height: 100%;
   padding: 12px 14px;
   background:
-    radial-gradient(120% 110% at 0% 0%, rgba(var(--pip-accent), 0.34), transparent 62%),
+    radial-gradient(120% 110% at 0% 0%, rgb(var(--pip-accent) / 0.34), transparent 62%),
     radial-gradient(90% 90% at 100% 100%, rgba(191, 90, 242, 0.18), transparent 65%),
     linear-gradient(180deg, #0d0e17 0%, #07070c 100%);
 }
@@ -183,7 +196,7 @@ html, body {
   padding: 0;
   overflow: hidden;
   cursor: pointer;
-  background: linear-gradient(135deg, rgba(var(--pip-accent), 0.45), rgba(125, 122, 255, 0.35));
+  background: linear-gradient(135deg, rgb(var(--pip-accent) / 0.45), rgba(125, 122, 255, 0.35));
   color: #fff;
   display: flex;
   align-items: center;
@@ -226,8 +239,8 @@ html, body {
   text-transform: uppercase;
   padding: 2px 5px;
   border-radius: 5px;
-  background: rgba(var(--pip-accent), 0.2);
-  border: 1px solid rgba(var(--pip-accent), 0.42);
+  background: rgb(var(--pip-accent) / 0.2);
+  border: 1px solid rgb(var(--pip-accent) / 0.42);
   color: #f5f5f7;
 }
 .pip-sub {
@@ -267,7 +280,7 @@ html, body {
 .pip-chip:focus-visible,
 .pip-art-btn:focus-visible,
 .pip-scrub-track:focus-visible {
-  outline: 2px solid rgba(var(--pip-accent), 0.9);
+  outline: 2px solid rgb(var(--pip-accent) / 0.9);
   outline-offset: 2px;
 }
 .pip-icon-btn:disabled {
@@ -276,8 +289,8 @@ html, body {
 }
 .pip-icon-btn.is-active {
   color: #fff;
-  background: rgba(var(--pip-accent), 0.24);
-  border-color: rgba(var(--pip-accent), 0.45);
+  background: rgb(var(--pip-accent) / 0.24);
+  border-color: rgb(var(--pip-accent) / 0.45);
 }
 .pip-icon-btn.is-liked {
   color: #ff4f79;
@@ -319,7 +332,7 @@ html, body {
 .pip-scrub-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(var(--pip-accent), 0.95), #ffffff);
+  background: linear-gradient(90deg, rgb(var(--pip-accent) / 0.95), #ffffff);
   transition: width 80ms linear;
 }
 .pip-controls {
@@ -384,8 +397,8 @@ html, body {
   color: var(--pip-text);
 }
 .pip-chip.is-active {
-  background: rgba(var(--pip-accent), 0.24);
-  border-color: rgba(var(--pip-accent), 0.5);
+  background: rgb(var(--pip-accent) / 0.24);
+  border-color: rgb(var(--pip-accent) / 0.5);
   color: #fff;
 }
 @media (min-height: 290px) {

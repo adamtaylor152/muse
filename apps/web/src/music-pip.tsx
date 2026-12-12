@@ -8,6 +8,7 @@ import {
   formatPipClock,
   isAnyBrowserPipSupported,
   isVideoPipSupported,
+  normalizeAccentRgb,
   PIP_STYLES,
   resolveCoverHref,
   shouldAutoCloseBrowserPipOnVisible,
@@ -58,6 +59,7 @@ export function renderCanvasPipFrame(
 ) {
   const w = ctx.canvas.width;
   const h = ctx.canvas.height;
+  const accent = normalizeAccentRgb(snap.accentRgb);
   ctx.clearRect(0, 0, w, h);
 
   // Adaptive ambient dark background
@@ -68,8 +70,8 @@ export function renderCanvasPipFrame(
   ctx.fillRect(0, 0, w, h);
 
   const glow = ctx.createRadialGradient(72, 72, 10, 72, 72, 260);
-  glow.addColorStop(0, `rgba(${snap.accentRgb || '100, 210, 255'}, 0.42)`);
-  glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  glow.addColorStop(0, `rgb(${accent} / 0.42)`);
+  glow.addColorStop(1, 'rgb(0 0 0 / 0)');
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, w, h);
 
@@ -84,7 +86,7 @@ export function renderCanvasPipFrame(
   if (artImg && artImg.complete && artImg.naturalWidth > 0) {
     ctx.drawImage(artImg, artX, artY, artSize, artSize);
   } else {
-    ctx.fillStyle = `rgba(${snap.accentRgb || '100, 210, 255'}, 0.28)`;
+    ctx.fillStyle = `rgb(${accent} / 0.28)`;
     ctx.fillRect(artX, artY, artSize, artSize);
     ctx.fillStyle = '#ffffff';
     ctx.font = '600 56px -apple-system, BlinkMacSystemFont, sans-serif';
@@ -100,7 +102,7 @@ export function renderCanvasPipFrame(
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
 
-  ctx.fillStyle = `rgba(${snap.accentRgb || '100, 210, 255'}, 0.95)`;
+  ctx.fillStyle = `rgb(${accent} / 0.95)`;
   ctx.font = '700 13px -apple-system, BlinkMacSystemFont, sans-serif';
   const statusTag = `${snap.playing ? 'NOW PLAYING' : 'PAUSED'} · ${snap.qualityLabel || 'MUSE MUSIC'}`;
   ctx.fillText(statusTag.slice(0, 34), textX, 38, textMaxW);
@@ -131,7 +133,7 @@ export function renderCanvasPipFrame(
 
   const pct = Math.max(0, Math.min(1, snap.progress || 0));
   if (pct > 0) {
-    ctx.fillStyle = `rgb(${snap.accentRgb || '100, 210, 255'})`;
+    ctx.fillStyle = `rgb(${accent})`;
     ctx.beginPath();
     ctx.roundRect(barX, barY, Math.max(6, barW * pct), barH, 3);
     ctx.fill();
@@ -174,7 +176,7 @@ function MusicPipPortalView({
       className="pip-shell"
       role="region"
       aria-label="Muse Music mini player"
-      style={{ ['--pip-accent' as string]: snap.accentRgb || '100, 210, 255' }}
+      style={{ ['--pip-accent' as string]: normalizeAccentRgb(snap.accentRgb) }}
     >
       <div className="pip-top">
         <button
@@ -524,6 +526,7 @@ export function useMusicMiniPlayer(
           if (e.metaKey || e.ctrlKey || e.altKey) return;
           const target = e.target as HTMLElement | null;
           if (target && /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName)) return;
+          if (e.defaultPrevented) return;
           if (e.code === 'Space') {
             e.preventDefault();
             actionsRef.current.onTogglePlay();
@@ -608,7 +611,7 @@ export function useMusicMiniPlayer(
       }
     };
 
-    if (!hasTrack || !autoPip || !browserSupported) {
+    if (!hasTrack || !browserSupported) {
       setEnterPipHandler(null);
       return;
     }
@@ -632,7 +635,7 @@ export function useMusicMiniPlayer(
     return () => {
       setEnterPipHandler(null);
     };
-  }, [isDesktop, hasTrack, autoPip, browserSupported, openBrowserPip]);
+  }, [isDesktop, hasTrack, browserSupported, openBrowserPip]);
 
   // Auto-close browser PiP when the user returns to the Muse Music tab (if opened automatically).
   useEffect(() => {
@@ -654,12 +657,21 @@ export function useMusicMiniPlayer(
     };
   }, [isDesktop, closeBrowserPip]);
 
-  // Desktop Mini Player state sync (throttled for pure progress ticks, immediate on metadata/control changes).
+  // Desktop Mini Player state sync (immediate on metadata/control changes, throttled with trailing flush for seeks/progress).
   const lastDesktopMetaSigRef = useRef<string>('');
   const lastDesktopPushAtRef = useRef<number>(0);
+  const desktopSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearDesktopSyncTimer = useCallback(() => {
+    if (desktopSyncTimerRef.current) {
+      clearTimeout(desktopSyncTimerRef.current);
+      desktopSyncTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     if (!isDesktop || !desktop?.syncMusicState) return;
     if (!snap) {
+      clearDesktopSyncTimer();
       if (lastDesktopMetaSigRef.current !== '') {
         lastDesktopMetaSigRef.current = '';
         lastDesktopPushAtRef.current = 0;
@@ -683,15 +695,26 @@ export function useMusicMiniPlayer(
       snap.qualityLabel,
     ].join('|');
     const now = Date.now();
-    if (metaSig === lastDesktopMetaSigRef.current && now - lastDesktopPushAtRef.current < 300) {
+    const elapsed = now - lastDesktopPushAtRef.current;
+    if (metaSig === lastDesktopMetaSigRef.current && elapsed < 300) {
+      if (!desktopSyncTimerRef.current) {
+        desktopSyncTimerRef.current = setTimeout(() => {
+          desktopSyncTimerRef.current = null;
+          if (!snapRef.current) return;
+          lastDesktopPushAtRef.current = Date.now();
+          desktop.syncMusicState?.(buildDesktopMusicPayload(snapRef.current));
+        }, Math.max(20, 300 - elapsed));
+      }
       return;
     }
+    clearDesktopSyncTimer();
     lastDesktopMetaSigRef.current = metaSig;
     lastDesktopPushAtRef.current = now;
     desktop.syncMusicState(buildDesktopMusicPayload(snap));
   }, [
     isDesktop,
     desktop,
+    clearDesktopSyncTimer,
     snap?.key,
     snap?.title,
     snap?.artist,
@@ -747,10 +770,11 @@ export function useMusicMiniPlayer(
   // Clear desktop state if component unmounts.
   useEffect(() => {
     return () => {
+      clearDesktopSyncTimer();
       if (isDesktop) desktop?.syncMusicState?.(null);
       else closeBrowserPip(true);
     };
-  }, [isDesktop, desktop, closeBrowserPip]);
+  }, [isDesktop, desktop, clearDesktopSyncTimer, closeBrowserPip]);
 
   const isOpen = isDesktop ? desktopMiniOpen : Boolean((pipWindow && !pipWindow.closed) || videoPipOpen);
 
