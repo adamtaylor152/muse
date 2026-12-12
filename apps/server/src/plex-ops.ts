@@ -1,10 +1,12 @@
 // Media server operations: real stream inspection & SRT subtitles, artwork/metadata curation, and server health/bandwidth/maintenance (Plex, Jellyfin & Emby).
+import { randomBytes } from 'node:crypto';
 import { cachedJson } from '@muse/cache';
-import { HttpError, type Fetch, type JellyfinServer, type PlexMediaInfo, type PlexType } from '@muse/mediaserver';
+import { HttpError, plexSetWebhooks, plexWebhooks, type Fetch, type JellyfinServer, type PlexMediaInfo, type PlexType } from '@muse/mediaserver';
 import { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import { accountToken } from './identity.ts';
 import { enqueue, getSetting, logActivity } from './jobs.ts';
 import { removeDeletedPlexItems } from './plays.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
@@ -362,12 +364,13 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
     return withPlex(db, row, f, async (plex) => {
       const bwSince = Math.floor(Date.now() / 1000) - 86_400;
-      const [id, update, resources, bandwidth, sections] = await Promise.all([
+      const [id, update, resources, bandwidth, sections, activities] = await Promise.all([
         plex.identity(),
         plex.checkUpdate().catch(() => ({ updateAvailable: false })),
         plex.resources(6).catch(() => []),
         plex.bandwidth(4, { since: bwSince }).catch(() => []),
         plex.sections().catch(() => []),
+        plex.activities().catch(() => []),
       ]);
       const unavailable: { ratingKey: string; title: string; sectionKey: string; sectionTitle: string; file?: string }[] = [];
       for (const s of sections.filter((x) => x.type === 'movie' || x.type === 'show')) {
@@ -393,6 +396,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         resources: resources.slice(-30),
         bandwidth: { lanBytes, wanBytes },
         unavailable: unavailable.slice(0, 50),
+        activities,
         sections: sections.map((s) => ({ key: s.key, title: s.title, type: s.type })),
       };
     });
@@ -665,6 +669,139 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       await enqueue(db, 'media-sync-quick', { serverId: row.id, forceDelta: true }, { dedupeKey: `media-sync-force:${row.id}`, runAfter: new Date(Date.now() + 10_000) });
       await logActivity(db, { kind: 'plex-merge', message: `Merged ${ids.length} item${ids.length === 1 ? '' : 's'} into ${req.params.key} on ${row.name}`, data: { serverId: row.id, key: req.params.key, ids } });
       return { ok: true };
+    },
+  );
+
+  // ---------- 6. Plex Labels Sync & One-Click Webhook Registration ----------
+
+  /** Admin: sync MUSE work tags (or explicit labels) onto Plex item labels (useful with Plex sharing filterMovies/filterTelevision). */
+  app.post<{ Params: { id: string }; Body: { serverId?: string; labels?: string[]; replace?: boolean } }>(
+    '/api/works/:id/plex-labels',
+    {
+      schema: {
+        params: uuidParam,
+        body: {
+          type: ['object', 'null'],
+          additionalProperties: false,
+          properties: {
+            serverId: { type: 'string', format: 'uuid' },
+            labels: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 80 } },
+            replace: { type: 'boolean' },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can update Plex labels' });
+      const { rows: [work] } = await db.query<{ id: string; title: string; tags: string[] }>(
+        `select id, title, tags from work where id = $1`,
+        [req.params.id],
+      );
+      if (!work) return reply.code(404).send({ error: 'Title not found' });
+      const labels = [...new Set((req.body?.labels ?? work.tags ?? []).map((t) => t.trim()).filter(Boolean))];
+      const items = (await mediaItemsForWork(db, req.params.id, ['plex']))
+        .filter((it) => !req.body?.serverId || it.id === req.body.serverId);
+      if (!items.length) return reply.code(404).send({ error: 'This title is not matched on any connected Plex server' });
+      const updated: string[] = [];
+      const errors: string[] = [];
+      for (const row of items) {
+        const type: PlexType = row.itemType === 'show' ? 'show' : row.itemType === 'album' ? 'album' : 'movie';
+        try {
+          let missingSection = false;
+          await withPlex(db, row, f, async (plex) => {
+            let sectionKey = row.sectionKey;
+            let existingLabels: string[] | undefined;
+            if (!sectionKey) {
+              const info = await plex.mediaInfo(row.key);
+              sectionKey = info?.librarySectionID ?? '';
+              existingLabels = info?.labels;
+            }
+            if (!sectionKey) {
+              missingSection = true;
+              return;
+            }
+            await plex.setLabels(sectionKey, row.key, type, labels, { replace: req.body?.replace ?? true, existingLabels });
+          });
+          if (missingSection) errors.push(`${row.name}: Could not determine Plex library section`);
+          else updated.push(row.name);
+        } catch (e) {
+          if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+          errors.push(`${row.name}: ${e.message}`);
+        }
+      }
+      if (!updated.length && errors.length) return reply.code(502).send({ error: errors.join('; ') });
+      await logActivity(db, { kind: 'plex-labels', workId: work.id, message: `Synced ${labels.length} Plex label${labels.length === 1 ? '' : 's'} for ${work.title} on ${updated.join(', ')}` });
+      return { ok: true, labels, updated, ...(errors.length ? { errors } : {}) };
+    },
+  );
+
+  /** Admin: one-click registration of MUSE's inbound webhook URL on plex.tv (preserves existing third-party webhooks). */
+  app.post<{ Body: { baseUrl?: string } }>(
+    '/api/plex/webhooks/register',
+    {
+      schema: {
+        body: {
+          type: ['object', 'null'],
+          additionalProperties: false,
+          properties: { baseUrl: { type: 'string', maxLength: 500, pattern: '^https?://' } },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can register Plex webhooks' });
+      const token = await accountToken(db);
+      if (!token) return reply.code(400).send({ error: 'Connect your Plex account first (Settings → Plex and Jellyfin).' });
+      const rawBase = (req.body?.baseUrl || (await getSetting<string>(db, 'publicUrl')) || '').trim();
+      if (!rawBase) return reply.code(400).send({ error: 'Set your MUSE Public URL in Settings → Auth first (or provide baseUrl).' });
+      let parsedBase: URL;
+      try {
+        parsedBase = new URL(rawBase);
+      } catch {
+        return reply.code(400).send({ error: 'Invalid Public URL' });
+      }
+      if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
+        return reply.code(400).send({ error: 'Public URL must start with http:// or https://' });
+      }
+      // Atomic insert-if-absent prevents racing with /api/webhooks/url on first initialization.
+      const candidateSecret = randomBytes(18).toString('base64url');
+      await db.query(
+        `insert into setting (key, value) values ('webhook.secret', $1::jsonb) on conflict (key) do nothing`,
+        [JSON.stringify(candidateSecret)],
+      );
+      const secret = (await getSetting<string>(db, 'webhook.secret')) ?? candidateSecret;
+      const basePath = parsedBase.pathname.replace(/\/+$/, '');
+      const targetPath = `${basePath}/api/webhooks/media`;
+      const targetUrl = `${parsedBase.origin}${targetPath}?secret=${encodeURIComponent(secret)}`;
+      try {
+        const existing = await plexWebhooks(token, { fetch: f });
+        // Replace any stale MUSE webhook pointing to the exact same origin + targetPath while preserving unrelated hooks.
+        const kept = existing.filter((u) => {
+          try {
+            const p = new URL(u);
+            return !(p.origin === parsedBase.origin && p.pathname === targetPath);
+          } catch {
+            return true;
+          }
+        });
+        const saved = await plexSetWebhooks(token, [...kept, targetUrl], { fetch: f });
+        await logActivity(db, { kind: 'plex-webhook', message: `Registered MUSE webhook on plex.tv (${parsedBase.origin}${targetPath})` });
+        return { ok: true, origin: parsedBase.origin, path: targetPath, totalWebhooks: saved.length };
+      } catch (e) {
+        // Never echo upstream error bodies here because they may include webhook URLs containing secrets/tokens.
+        if (e instanceof HttpError && e.status === 401) {
+          return reply.code(401).send({ error: 'Plex sign-in expired. Reconnect your Plex account in Settings → Plex and Jellyfin.' });
+        }
+        if (e instanceof HttpError && (e.status === 402 || e.status === 403)) {
+          return reply.code(403).send({ error: 'Plex refused webhook registration (a Plex Pass account is required for webhooks).' });
+        }
+        if (e instanceof HttpError) {
+          return reply.code(502).send({ error: `plex.tv refused webhook update (HTTP ${e.status}).` });
+        }
+        if (e instanceof TypeError) {
+          return reply.code(502).send({ error: 'Couldn’t reach plex.tv to update webhooks.' });
+        }
+        throw e;
+      }
     },
   );
 }

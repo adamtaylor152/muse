@@ -67,7 +67,13 @@ function streamSummary(s: PlexSession): string {
   if (st?.videoResolution || st?.videoCodec) {
     const src = [st.videoResolution, st.videoCodec?.toUpperCase()].filter(Boolean).join(' ');
     const dst = [st.transcodeResolution, st.transcodeVideoCodec?.toUpperCase()].filter(Boolean).join(' ');
-    parts.push(dst && st.videoDecision === 'transcode' ? `${src} → ${dst}${st.transcodeHw ? ' (HW)' : ''}` : src);
+    const speedParts: string[] = [];
+    if (typeof st.transcodeSpeed === 'number' && Number.isFinite(st.transcodeSpeed) && st.transcodeSpeed >= 0) {
+      speedParts.push(`${st.transcodeSpeed.toFixed(1)}x`);
+    }
+    if (st.transcodeThrottled) speedParts.push('throttled');
+    const speedTag = speedParts.length ? ` ${speedParts.join(' ')}` : '';
+    parts.push(dst && st.videoDecision === 'transcode' ? `${src} → ${dst}${st.transcodeHw ? ' (HW)' : ''}${speedTag}` : src);
   } else if (s.decision) {
     parts.push(s.decision);
   }
@@ -126,6 +132,8 @@ export class ServerActivity {
   #poke?: ReturnType<typeof setTimeout>;
   #retry?: ReturnType<typeof setTimeout>;
   #lastJfFingerprint = '';
+  #lastTranscodeFingerprint = '';
+  #lastTranscodePokeAt = 0;
   #backoff = 5_000;
   #stopped = false;
   #polling?: Promise<void>;
@@ -159,7 +167,10 @@ export class ServerActivity {
   /** Something happened (a notification or webhook): look again in a second. */
   poke() {
     clearTimeout(this.#poke);
-    this.#poke = setTimeout(() => void this.poll().catch(() => {}), 1_000);
+    this.#poke = setTimeout(() => {
+      this.#poke = undefined;
+      void this.poll().catch(() => {});
+    }, 1_000);
   }
 
   #listen() {
@@ -180,12 +191,31 @@ export class ServerActivity {
     ws.onmessage = (m) => {
       if (this.#stopped || this.#ws !== ws) return;
       const text = String(m.data);
-      if (!text.includes('"playing"') && !text.includes('"timeline"')) return;
+      if (!text.includes('"playing"') && !text.includes('"timeline"') && !text.includes('"transcodeSession.')) return;
       try {
         const n = (JSON.parse(text) as {
-          NotificationContainer?: { type?: string; TimelineEntry?: { state?: number; type?: number; itemID?: string | number }[] };
+          NotificationContainer?: {
+            type?: string;
+            TimelineEntry?: { state?: number; type?: number; itemID?: string | number }[];
+            TranscodeSession?: { key?: string; throttled?: boolean | number | string; speed?: number | string }[];
+          };
         }).NotificationContainer;
-        if (n?.type === 'playing') this.poke();
+        if (n?.type === 'playing' || n?.type === 'transcodeSession.end') {
+          this.poke();
+        } else if (n?.type === 'transcodeSession.update') {
+          // Plex emits transcodeSession.update every 1–2 s; avoid polling storms and never starve an already-pending poke.
+          const sessions = Array.isArray(n.TranscodeSession) ? n.TranscodeSession : [];
+          const fp = sessions
+            .map((t) => `${t.key ?? ''}:${t.throttled === true || t.throttled === 1 || t.throttled === '1' ? 'T' : 'A'}:${Number(t.speed ?? 1) < 1 ? 'S' : 'F'}`)
+            .sort()
+            .join('|');
+          const now = Date.now();
+          if ((fp !== this.#lastTranscodeFingerprint || now - this.#lastTranscodePokeAt >= 15_000) && !this.#poke) {
+            this.#lastTranscodeFingerprint = fp;
+            this.#lastTranscodePokeAt = now;
+            this.poke();
+          }
+        }
         if (n?.type === 'timeline' && Array.isArray(n.TimelineEntry)) {
           const mediaTypes = new Set([1, 2, 3, 4, 8, 9, 10]);
           const deletedIds = n.TimelineEntry

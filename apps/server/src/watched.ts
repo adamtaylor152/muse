@@ -227,6 +227,7 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
  */
 export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: string, opts: { jellyfinOnly?: boolean } = {}) {
   let changed = false;
+  const plexUnratedByUser = new Map<string, { serverId: string; key: string }[]>();
   if (!opts.jellyfinOnly) {
     const { rows: people } = await db.query<{ id: string; username: string; plexId: string; ratingsIn: boolean }>(
       `select u.id, u.username, u.plex_id as "plexId", u.plex_ratings_in as "ratingsIn" from app_user u join identity i on i.user_id = u.id and i.provider = 'plex' and i.token is not null
@@ -282,7 +283,10 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
         }
       }
       if (!failed) {
-        if (u.ratingsIn) await applyPlexRatings(db, u.id, rated, since); // only after every server was read, so a server that's away clears nothing
+        if (u.ratingsIn) {
+          await applyPlexRatings(db, u.id, rated, since); // only after every server was read, so a server that's away clears nothing
+          plexUnratedByUser.set(u.id, rated.filter((r) => r.rating === undefined).map((r) => ({ serverId: r.serverId, key: r.key })));
+        }
         await resolve(db, `plex-watched:${u.id}`);
       } else {
         const { server, err } = failed;
@@ -294,8 +298,8 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
   // Jellyfin & Emby two-way watched state sync (uses server admin API key / credentials, no per-user token required).
   const { rows: jfServers } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby')`);
   if (jfServers.length) {
-    const { rows: jfPeople } = await db.query<{ id: string; username: string; jellyfinId: string }>(
-      `select id, username, jellyfin_id as "jellyfinId" from app_user where jellyfin_id is not null and ($1::uuid is null or id = $1)`,
+    const { rows: jfPeople } = await db.query<{ id: string; username: string; jellyfinId: string; ratingsIn: boolean }>(
+      `select id, username, jellyfin_id as "jellyfinId", plex_ratings_in as "ratingsIn" from app_user where jellyfin_id is not null and ($1::uuid is null or id = $1)`,
       [onlyUserId ?? null],
     );
     for (const u of jfPeople) {
@@ -331,6 +335,51 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
             [row.id, u.id, keys],
           );
           changed ||= Boolean(added.rowCount || gone.rowCount);
+
+          // Inbound Jellyfin/Emby Favorites sync when the user opted into bringing server ratings into MUSE:
+          // seeds a 9/10 rating for favorited movies/shows that do not yet have an active rating in MUSE
+          // (re-checking plex_ratings_in atomically, respecting concurrent clears via jfSince, and skipping titles
+          // explicitly returned unrated by Plex in the same run to prevent cross-server ping-pong).
+          if (u.ratingsIn) {
+            const jfSince = (await db.query<{ now: Date }>(`select now()`)).rows[0]!.now;
+            const favKeys: string[] = [];
+            for (let start = 0; ; ) {
+              const page = await jf.items({ userId: u.jellyfinId, includeItemTypes: ['Movie', 'Series'], isFavorite: true, startIndex: start, limit: 500 });
+              for (const it of page.items) {
+                if (it.isFavorite === false) continue;
+                favKeys.push(it.id);
+              }
+              start += page.items.length;
+              if (page.items.length === 0 || (page.total > 0 && start >= page.total)) break;
+            }
+            if (favKeys.length) {
+              const plexUnrated = plexUnratedByUser.get(u.id) ?? [];
+              await db.query(
+                `with plex_unrated as (
+                   select mi.work_id
+                   from unnest($5::uuid[], $6::text[]) as x(server_id, key)
+                     join media_item mi on mi.server_id = x.server_id and mi.key = x.key and mi.work_id is not null
+                 )
+                 insert into user_rating (user_id, work_id, rating)
+                 select distinct $1::uuid, mi.work_id, 9
+                 from media_item mi
+                 where mi.server_id = $2 and mi.key = any ($3::text[]) and mi.type in ('movie', 'show') and mi.work_id is not null
+                   and exists (select 1 from app_user where id = $1::uuid and plex_ratings_in)
+                   and mi.work_id not in (select work_id from plex_unrated)
+                 on conflict (user_id, work_id) do update
+                   set rating = 9, rated_at = now()
+                   where user_rating.rating is null and user_rating.rated_at < $4`,
+                [
+                  u.id,
+                  row.id,
+                  favKeys,
+                  jfSince,
+                  plexUnrated.map((x) => x.serverId),
+                  plexUnrated.map((x) => x.key),
+                ],
+              );
+            }
+          }
         } catch (err) {
           // On multi-JF/Emby installs, a 404/400 for a user UUID simply means that account lives on another server.
           if (err instanceof HttpError && (err.status === 404 || err.status === 400) && jfServers.length > 1) continue;

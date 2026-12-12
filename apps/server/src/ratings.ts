@@ -1,19 +1,23 @@
-// Each person's star rating of a film or show: kept in MUSE and sent to their own Plex account, and (see
-// syncPlexWatched) what they rate on Plex comes in.
-import { HttpError, type Fetch } from '@muse/mediaserver';
+// Each person's star rating of a film or show: kept in MUSE and sent to their own Plex account (and Jellyfin/Emby
+// Favorites & Likes), and (see syncPlexWatched) what they rate/favorite on Plex/Jellyfin comes in.
+import { HttpError, type Fetch, type JellyfinServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
-import { withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { invalidateServerToken, serverToken, syncPlexWatched } from './watched.ts';
 
 const params = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
 export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
-  /** Whether your ratings on Plex come into MUSE (off until you turn it on). */
+  /** Whether your ratings/favorites on Plex or Jellyfin/Emby come into MUSE (off until you turn it on). */
   app.get('/api/me/plex-ratings', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    return (await db.query(`select plex_ratings_in as "in", plex_id is not null as plex from app_user where id = $1`, [req.user.id])).rows[0];
+    const { rows: [r] } = await db.query<{ in: boolean; plex: boolean; jellyfin: boolean }>(
+      `select plex_ratings_in as "in", plex_id is not null as plex, jellyfin_id is not null as jellyfin from app_user where id = $1`,
+      [req.user.id],
+    );
+    return r ? { in: r.in, plex: r.plex, ...(r.jellyfin ? { jellyfin: true } : {}) } : null;
   });
   app.put<{ Body: { in: boolean } }>('/api/me/plex-ratings', { schema: { body: { type: 'object', required: ['in'], additionalProperties: false, properties: { in: { type: 'boolean' } } } } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
@@ -40,32 +44,95 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     // A clear is kept as a row with no rating, so its time guards it from an older read of Plex (see applyPlexRatings).
     await db.query(`insert into user_rating (user_id, work_id, rating) values ($1, $2, $3) on conflict (user_id, work_id) do update set rating = $3, rated_at = now()`, [me.id, req.params.id, rating]);
 
-    const { rows: items } = await db.query<{ serverId: string; key: string }>(
-      `select mi.server_id as "serverId", mi.key from media_item mi join media_server s on s.id = mi.server_id and s.kind = 'plex'
+    const { rows: items } = await db.query<{ serverId: string; kind: ServerRow['kind']; key: string }>(
+      `select mi.server_id as "serverId", s.kind, mi.key from media_item mi join media_server s on s.id = mi.server_id and s.kind in ('plex', 'jellyfin', 'emby')
        where mi.work_id = $1 and mi.type in ('movie', 'show', 'artist', 'album')`, [req.params.id]);
+    const plexItems = items.filter((it) => it.kind === 'plex');
+    const jfItems = items.filter((it) => it.kind === 'jellyfin' || it.kind === 'emby');
     if (!items.length) return { rating, onPlex: false };
-    const token = await userPlexToken(db, me.id);
-    if (!token) return { rating, onPlex: false, note: 'Sign in with Plex once so MUSE can rate it on your Plex account too.' };
-    // Every server gets its turn: one that's away doesn't stop the others.
+
     const missed: string[] = [];
-    let sent = 0;
-    for (const [serverId, list] of Map.groupBy(items, (it) => it.serverId)) {
-      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
-      try {
-        const access = await serverToken(token, row!.settings.machineId, f);
-        if (!access) { missed.push(row!.settings.machineId ? `${row!.name} isn’t shared with your Plex account` : `MUSE can’t tell which Plex server ${row!.name} is (no machine ID; add it again from Plex)`); continue; }
-        await withPlex(db, { ...row!, settings: { ...row!.settings, token: access } }, f, async (plex) => {
-          for (const it of list) await plex.setRating(it.key, rating);
-        });
-        sent++;
-      } catch (e) {
-        if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
-        if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
-        missed.push(`${row!.name} didn’t take it: ${(e as Error).message}`);
+    let plexSent = 0;
+    let jfSent = 0;
+    let missingPlexToken = false;
+    let missingJfLink = false;
+
+    if (plexItems.length) {
+      const token = await userPlexToken(db, me.id);
+      if (!token) {
+        missingPlexToken = true;
+      } else {
+        // Every server gets its turn: one that's away doesn't stop the others.
+        for (const [serverId, list] of Map.groupBy(plexItems, (it) => it.serverId)) {
+          const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
+          try {
+            const access = await serverToken(token, row!.settings.machineId, f);
+            if (!access) { missed.push(row!.settings.machineId ? `${row!.name} isn’t shared with your Plex account` : `MUSE can’t tell which Plex server ${row!.name} is (no machine ID; add it again from Plex)`); continue; }
+            await withPlex(db, { ...row!, settings: { ...row!.settings, token: access } }, f, async (plex) => {
+              for (const it of list) await plex.setRating(it.key, rating);
+            });
+            plexSent++;
+          } catch (e) {
+            if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
+            if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+            missed.push(`${row!.name} didn’t take it: ${(e as Error).message}`);
+          }
+        }
       }
     }
-    if (!missed.length) return { rating, onPlex: true };
-    return { rating, onPlex: sent > 0, note: `Rated in MUSE${sent ? ' and on Plex' : ''}, but ${missed.join('; ')}.` };
+
+    if (jfItems.length) {
+      const { rows: [u] } = await db.query<{ jellyfinId: string | null }>(`select jellyfin_id as "jellyfinId" from app_user where id = $1`, [me.id]);
+      if (!u?.jellyfinId) {
+        missingJfLink = true;
+      } else {
+        const groupedJf = Map.groupBy(jfItems, (it) => it.serverId);
+        const isFav = rating !== null && rating >= 8;
+        const likeVal: boolean | null = rating === null ? null : rating >= 5;
+        for (const [serverId, list] of groupedJf) {
+          const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
+          if (!row) continue;
+          try {
+            const jf = connect(row, f) as JellyfinServer;
+            for (const it of list) {
+              await jf.setFavorite(u.jellyfinId, it.key, isFav);
+              await jf.setLike(u.jellyfinId, it.key, likeVal).catch((e) => {
+                if (!(e instanceof HttpError && (e.status === 404 || e.status === 405))) throw e;
+              });
+            }
+            jfSent++;
+          } catch (e) {
+            if (e instanceof HttpError && (e.status === 404 || e.status === 400) && groupedJf.size > 1) continue;
+            if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+            missed.push(`${row.name} didn’t take it: ${(e as Error).message}`);
+          }
+        }
+      }
+    }
+
+    const onPlex = plexSent > 0;
+    const onJellyfin = jfSent > 0;
+    const anySent = onPlex || onJellyfin;
+    if (!missed.length) {
+      let note: string | undefined;
+      if (!anySent) {
+        if (missingPlexToken && !jfItems.length) {
+          note = 'Sign in with Plex once so MUSE can rate it on your Plex account too.';
+        } else if (missingPlexToken && missingJfLink) {
+          note = 'Sign in with Plex or link your Jellyfin/Emby account so MUSE can sync your rating there too.';
+        } else if (missingJfLink && !plexItems.length) {
+          note = 'Link your Jellyfin/Emby account so MUSE can sync favorites there too.';
+        }
+      }
+      return { rating, onPlex, ...(jfItems.length ? { onJellyfin } : {}), ...(note ? { note } : {}) };
+    }
+    const targets = [onPlex ? 'Plex' : '', onJellyfin ? 'Jellyfin/Emby' : ''].filter(Boolean).join(' & ');
+    return {
+      rating,
+      onPlex,
+      ...(jfItems.length ? { onJellyfin } : {}),
+      note: `Rated in MUSE${anySent ? ` and on ${targets}` : ''}, but ${missed.join('; ')}.`,
+    };
   });
 }
 

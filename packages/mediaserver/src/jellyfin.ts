@@ -40,6 +40,8 @@ export interface JellyfinItem {
   played?: boolean;
   playCount?: number;
   lastPlayedAt?: string;
+  isFavorite?: boolean;
+  likes?: boolean;
 }
 
 export interface JellyfinLibrary {
@@ -188,6 +190,8 @@ export function toJellyfinItem(i: Record<string, any>): JellyfinItem {
     played: ud ? Boolean(ud.Played) : undefined,
     playCount: ud ? Number(ud.PlayCount ?? 0) : undefined,
     lastPlayedAt: ud?.LastPlayedDate,
+    ...(typeof ud?.IsFavorite === 'boolean' ? { isFavorite: ud.IsFavorite } : {}),
+    ...(typeof ud?.Likes === 'boolean' ? { likes: ud.Likes } : {}),
   };
 }
 
@@ -321,6 +325,8 @@ export class JellyfinServer {
           transcodeHw: Boolean(t.HardwareAccelerationType && String(t.HardwareAccelerationType).toLowerCase() !== 'none'),
         } : {}),
         ...(t && !t.IsAudioDirect && t.AudioCodec ? { transcodeAudioCodec: String(t.AudioCodec) } : {}),
+        ...(t && typeof t.CompletionPercentage === 'number' && Number.isFinite(t.CompletionPercentage) ? { transcodeProgress: Number(t.CompletionPercentage) } : {}),
+        ...(reasons.length > 0 ? { transcodeReasons: reasons.map(String) } : {}),
       };
       const type = i.Type === 'Movie' ? 'movie' : i.Type === 'Audio' ? 'track' : 'episode';
       return {
@@ -395,8 +401,8 @@ export class JellyfinServer {
     return list.map((l) => ({ id: l.ItemId, name: l.Name, collectionType: l.CollectionType, locations: l.Locations ?? [] }));
   }
 
-  /** One page of items. Pass `userId` to get that user's played state; pass `isPlayed` to filter server-side. */
-  async items(o: { parentId?: string; includeItemTypes?: string[]; startIndex?: number; limit?: number; userId?: string; isPlayed?: boolean } = {}): Promise<{
+  /** One page of items. Pass `userId` to get that user's played/favorite state; pass `isPlayed`/`isFavorite` to filter server-side. */
+  async items(o: { parentId?: string; includeItemTypes?: string[]; startIndex?: number; limit?: number; userId?: string; isPlayed?: boolean; isFavorite?: boolean } = {}): Promise<{
     items: JellyfinItem[];
     total: number;
     startIndex: number;
@@ -407,6 +413,7 @@ export class JellyfinServer {
       IncludeItemTypes: o.includeItemTypes?.join(','),
       Recursive: true,
       IsPlayed: o.isPlayed,
+      IsFavorite: o.isFavorite,
       Fields: 'ProviderIds,Path,DateCreated,ParentId',
       StartIndex: startIndex,
       Limit: o.limit ?? 200,
@@ -626,6 +633,23 @@ export class JellyfinServer {
 
   async markPlayed(userId: string, itemId: string, played = true): Promise<void> {
     await this.#req(`/Users/${encodeURIComponent(userId)}/PlayedItems/${encodeURIComponent(itemId)}`, { method: played ? 'POST' : 'DELETE' });
+  }
+
+  /** Marks or unmarks an item as Favorite for a Jellyfin/Emby user. */
+  async setFavorite(userId: string, itemId: string, favorite: boolean): Promise<void> {
+    await this.#req(`/Users/${encodeURIComponent(userId)}/FavoriteItems/${encodeURIComponent(itemId)}`, {
+      method: favorite ? 'POST' : 'DELETE',
+    });
+  }
+
+  /** Sets a user's thumbs-up/down rating on a Jellyfin/Emby item, or null to clear. */
+  async setLike(userId: string, itemId: string, like: boolean | null): Promise<void> {
+    const path = `/Users/${encodeURIComponent(userId)}/Items/${encodeURIComponent(itemId)}/Rating`;
+    if (like === null) {
+      await this.#req(path, { method: 'DELETE' });
+      return;
+    }
+    await this.#req(`${path}${query({ likes: like })}`, { method: 'POST' });
   }
 
   // ---------- Collections (BoxSets) ----------
@@ -850,13 +874,28 @@ export class JellyfinServer {
 
   // ---------- Real stream inspection, item refresh & server health ----------
 
-  /** Reads analyzed MediaSources and MediaStreams for an item, mapped to the shared PlexMediaInfo shape. */
+  /** Reads analyzed MediaSources, MediaStreams, and intro/credits markers for an item, mapped to PlexMediaInfo. */
   async mediaInfo(itemId: string): Promise<PlexMediaInfo | undefined> {
     const res = await this.#req<{ Items?: Record<string, any>[] }>(
-      `/Items${query({ Ids: itemId, Fields: 'MediaSources,MediaStreams,Path,Overview,SortName,ForcedSortName' })}`,
+      `/Items${query({ Ids: itemId, Fields: 'MediaSources,MediaStreams,Path,Overview,SortName,ForcedSortName,Chapters' })}`,
     );
     const it = res.Items?.[0];
     if (!it) return undefined;
+    const isLeafMedia = it.Type === 'Movie' || it.Type === 'Episode';
+    const chapters = (it.Chapters ?? []) as { MarkerType?: string }[];
+    let hasIntro = chapters.some((c) => c.MarkerType === 'IntroStart');
+    let hasCredits = chapters.some((c) => c.MarkerType === 'CreditsStart');
+    let markerCount = chapters.filter((c) => c.MarkerType === 'IntroStart' || c.MarkerType === 'CreditsStart').length;
+    if (this.flavor !== 'emby' && isLeafMedia) {
+      const segs = await this.#req<{ Items?: { Type?: string }[] }>(`/MediaSegments/${encodeURIComponent(itemId)}`).catch(() => undefined);
+      if (segs?.Items) {
+        const segIntro = segs.Items.some((s) => s.Type === 'Intro');
+        const segOutro = segs.Items.some((s) => s.Type === 'Outro');
+        hasIntro = hasIntro || segIntro;
+        hasCredits = hasCredits || segOutro;
+        markerCount = Math.max(markerCount, segs.Items.filter((s) => s.Type === 'Intro' || s.Type === 'Outro').length);
+      }
+    }
     const sources = (it.MediaSources ?? []) as Record<string, any>[];
     const media: PlexMediaPart[] = sources.map((src, idx) => {
       const rawStreams = (src.MediaStreams ?? it.MediaStreams ?? []) as Record<string, any>[];
@@ -908,6 +947,7 @@ export class JellyfinServer {
       summary: it.Overview ? String(it.Overview) : undefined,
       unavailable: false,
       analyzed: media.some((m) => m.streams.length > 0),
+      ...(isLeafMedia || markerCount > 0 ? { markers: { hasIntro, hasCredits, count: markerCount } } : {}),
       media,
     };
   }

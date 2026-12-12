@@ -661,9 +661,9 @@ async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null, sourceKind?
 export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { db: pg.Pool; fetch?: Fetch }) {
   const clientId = () => plexClientId(db);
   const webhookSecret = async () => {
-    let s = await getSetting<string>(db, 'webhook.secret');
-    if (!s) await setSetting(db, 'webhook.secret', (s = randomBytes(18).toString('base64url')));
-    return s;
+    const candidate = randomBytes(18).toString('base64url');
+    await db.query(`insert into setting (key, value) values ('webhook.secret', $1::jsonb) on conflict (key) do nothing`, [JSON.stringify(candidate)]);
+    return (await getSetting<string>(db, 'webhook.secret')) ?? candidate;
   };
 
   // Plex sign-in: the browser opens authUrl, then polls the pin until Plex hands over a token (kept server-side).

@@ -6,11 +6,13 @@ import {
   plexShare,
   plexShares,
   plexUnshare,
+  plexUpdateFriendSettings,
   plexUpdateShare,
   type Fetch,
   type JellyfinServer,
   type JellyfinUserPolicy,
   type PlexShare,
+  type PlexSharingSettings,
 } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -22,11 +24,17 @@ import { clearServerTokenCache } from './watched.ts';
 
 type Person = { plexId: string | null; email: string | null };
 
-/** The owner's Plex server: the first one connected that MUSE knows the machine ID of. */
-async function ownerServer(db: pg.Pool, f?: Fetch) {
+/** The owner's Plex server: the requested serverId or the first connected one with a machine ID. */
+async function ownerServer(db: pg.Pool, f?: Fetch, serverId?: string) {
   const token = await accountToken(db);
-  const { rows: [srv] } = await db.query<{ name: string; machineId: string }>(
-    `select name, settings->>'machineId' as "machineId" from media_server where kind = 'plex' and settings->>'machineId' is not null order by created_at limit 1`);
+  const { rows: [srv] } = serverId
+    ? await db.query<{ id: string; name: string; machineId: string }>(
+      `select id, name, settings->>'machineId' as "machineId" from media_server where id = $1 and kind = 'plex' and settings->>'machineId' is not null`,
+      [serverId],
+    )
+    : await db.query<{ id: string; name: string; machineId: string }>(
+      `select id, name, settings->>'machineId' as "machineId" from media_server where kind = 'plex' and settings->>'machineId' is not null order by created_at limit 1`,
+    );
   return token && srv ? { token, ...srv, o: { fetch: f } } : undefined;
 }
 
@@ -155,24 +163,55 @@ export async function removeJellyfinUser(
   return true;
 }
 
-/** Give someone exactly these libraries (section keys) on the owner's server; none takes their access away. */
-export async function setPlexLibraries(db: pg.Pool, f: Fetch | undefined, p: Person, keys: string[]) {
-  const srv = await ownerServer(db, f);
-  if (!srv) throw new SharingError(400, 'Connect your Plex server first (Settings → Plex and Jellyfin).');
+/** Give someone these libraries (and/or granular sharingSettings) on the owner's server; empty libraries takes access away. */
+export async function setPlexLibraries(
+  db: pg.Pool,
+  f: Fetch | undefined,
+  p: Person,
+  keys?: string[],
+  opts: { serverId?: string; sharingSettings?: PlexSharingSettings } = {},
+): Promise<string[]> {
+  const srv = await ownerServer(db, f, opts.serverId);
+  if (!srv) {
+    if (opts.serverId) throw new SharingError(404, 'Plex server not found');
+    throw new SharingError(400, 'Connect your Plex server first (Settings → Plex and Jellyfin).');
+  }
+  const hasSettings = Boolean(opts.sharingSettings && Object.keys(opts.sharingSettings).length > 0);
+  if (keys !== undefined && keys.length === 0 && hasSettings) {
+    throw new SharingError(400, 'Cannot apply sharing settings while removing all libraries.');
+  }
+  if (keys === undefined && !hasSettings) {
+    throw new SharingError(400, 'Provide libraries or sharingSettings to update.');
+  }
   try {
     const [libraries, shares] = await Promise.all([plexServerLibraries(srv.token, srv.machineId, srv.o), plexShares(srv.token, srv.machineId, srv.o)]);
-    const ids = keys.map((k) => libraries.find((l) => l.key === k)?.id);
-    if (ids.some((id) => !id)) throw new SharingError(400, 'One of those libraries isn’t on your Plex server any more. Reload and try again.');
     const share = shareOf(shares, p);
+    const effectiveKeys = keys ?? share?.libraryKeys;
+    if (!effectiveKeys) {
+      throw new SharingError(400, 'Select at least one library when sharing with someone for the first time.');
+    }
+    const ids = effectiveKeys.map((k) => libraries.find((l) => l.key === k)?.id);
+    if (ids.some((id) => !id)) throw new SharingError(400, 'One of those libraries isn’t on your Plex server any more. Reload and try again.');
     if (share) {
-      if (ids.length) await plexUpdateShare(srv.token, srv.machineId, share.id, ids as string[], srv.o);
-      else await plexUnshare(srv.token, srv.machineId, share.id, srv.o);
+      if (ids.length) {
+        if (keys !== undefined) await plexUpdateShare(srv.token, srv.machineId, share.id, ids as string[], srv.o);
+        if (hasSettings) {
+          if (!share.userId) {
+            throw new SharingError(400, 'Sharing settings can only be changed after they accept the Plex invite.');
+          }
+          await plexUpdateFriendSettings(srv.token, share.userId, opts.sharingSettings!, srv.o);
+        }
+      } else {
+        await plexUnshare(srv.token, srv.machineId, share.id, srv.o);
+      }
     } else if (ids.length) {
       if (!p.plexId && !p.email) throw new SharingError(400, 'Link their Plex account or add their email first, so Plex knows who to share with.');
-      await plexShare(srv.token, srv.machineId, p.plexId ? { userId: Number(p.plexId) } : { email: p.email! }, ids as string[], srv.o);
+      await plexShare(srv.token, srv.machineId, p.plexId ? { userId: Number(p.plexId) } : { email: p.email! }, ids as string[], { ...srv.o, sharingSettings: opts.sharingSettings });
     }
     clearServerTokenCache(f);
+    return effectiveKeys;
   } catch (e) {
+    if (e instanceof SharingError) throw e;
     throw plexSaidNo(e);
   }
 }
@@ -194,33 +233,63 @@ async function withExpiryLock<T>(key: string, fn: () => Promise<T>): Promise<T> 
   }
 }
 
-/** Take away their access to the owner's server, if they have any. Returns false if no owner Plex server is configured. */
-export async function unsharePlex(db: pg.Pool, f: Fetch | undefined, p: Person): Promise<boolean> {
-  const srv = await ownerServer(db, f);
-  if (!srv) return false;
-  try {
-    const share = shareOf(await plexShares(srv.token, srv.machineId, srv.o), p);
-    if (share) {
-      await plexUnshare(srv.token, srv.machineId, share.id, srv.o);
-      clearServerTokenCache(f);
+/** Take away their access to the owner's Plex server(s). Returns false if no owner Plex server is configured. */
+export async function unsharePlex(db: pg.Pool, f: Fetch | undefined, p: Person, serverId?: string): Promise<boolean> {
+  const token = await accountToken(db);
+  if (!token) return false;
+  const { rows: servers } = serverId
+    ? await db.query<{ id: string; name: string; machineId: string }>(
+      `select id, name, settings->>'machineId' as "machineId" from media_server where id = $1 and kind = 'plex' and settings->>'machineId' is not null`,
+      [serverId],
+    )
+    : await db.query<{ id: string; name: string; machineId: string }>(
+      `select id, name, settings->>'machineId' as "machineId" from media_server where kind = 'plex' and settings->>'machineId' is not null order by created_at`,
+    );
+  if (!servers.length) return false;
+  const o = { fetch: f };
+  const errors: string[] = [];
+  let unsharedAny = false;
+  for (const srv of servers) {
+    try {
+      const share = shareOf(await plexShares(token, srv.machineId, o), p);
+      if (share) {
+        await plexUnshare(token, srv.machineId, share.id, o);
+        unsharedAny = true;
+      }
+    } catch (e) {
+      // Across multi-server installs, ignore 403/404 for non-owned or removed servers on plex.tv.
+      if (!serverId && servers.length > 1 && e instanceof HttpError && (e.status === 403 || e.status === 404)) continue;
+      const err = plexSaidNo(e);
+      if (!(err instanceof SharingError)) throw err;
+      errors.push(err.message);
     }
-    return true;
-  } catch (e) {
-    throw plexSaidNo(e);
   }
+  if (unsharedAny) clearServerTokenCache(f);
+  if (errors.length > 0) throw new SharingError(502, errors.join('; '));
+  return true;
 }
 
 export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
-  /** The owner's server, its libraries, and who can see which: for the People screen. */
-  app.get('/api/plex/sharing', async (req, reply) => {
+  /** The owner's Plex server (or requested ?serverId=), its libraries, and who can see which: for the People screen. */
+  app.get<{ Querystring: { serverId?: string } }>('/api/plex/sharing', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { serverId: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see this' });
-    const srv = await ownerServer(db, f);
-    if (!srv) return { available: false };
+    const [srv, { rows: allPlex }] = await Promise.all([
+      ownerServer(db, f, req.query.serverId),
+      db.query<{ id: string; name: string }>(
+        `select id, name from media_server where kind = 'plex' and settings->>'machineId' is not null order by created_at`,
+      ),
+    ]);
+    if (!srv) {
+      if (req.query.serverId) return reply.code(404).send({ error: 'Plex server not found' });
+      return { available: false };
+    }
     try {
       const [libraries, shares] = await Promise.all([plexServerLibraries(srv.token, srv.machineId, srv.o), plexShares(srv.token, srv.machineId, srv.o)]);
       const users = (await db.query<{ id: string; plexId: string | null; email: string | null }>(`select id, plex_id as "plexId", email from app_user`)).rows;
       return {
-        available: true, server: srv.name,
+        available: true, serverId: srv.id, server: srv.name, servers: allPlex,
         libraries: libraries.map(({ key, title, type }) => ({ key, title, type })),
         shares: shares.map((s) => ({
           userId: users.find((u) => shareOf([s], u))?.id ?? null, plexId: s.userId ? String(s.userId) : null,
@@ -233,20 +302,45 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     }
   });
 
-  /** Which of the server's libraries this person can see (section keys). An empty list stops sharing with them. */
-  app.put<{ Params: { id: string }; Body: { libraries: string[] } }>('/api/users/:id/plex-libraries', {
-    schema: { body: { type: 'object', required: ['libraries'], additionalProperties: false, properties: { libraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 20 } } } } },
+  /** Which of the server's libraries (and optional granular sharingSettings) this person can see. An empty list stops sharing. */
+  app.put<{ Params: { id: string }; Body: { libraries?: string[]; serverId?: string; sharingSettings?: PlexSharingSettings } }>('/api/users/:id/plex-libraries', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          libraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 20 } },
+          serverId: { type: 'string', format: 'uuid' },
+          sharingSettings: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              allowSync: { type: 'boolean' },
+              allowChannels: { type: 'boolean' },
+              allowSubtitleAdmin: { type: 'boolean' },
+              allowCameraUpload: { type: 'boolean' },
+              filterMovies: { type: 'string', maxLength: 200 },
+              filterTelevision: { type: 'string', maxLength: 200 },
+              filterMusic: { type: 'string', maxLength: 200 },
+            },
+          },
+        },
+      },
+    },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change this' });
     const { rows: [u] } = await db.query<Person>(`select plex_id as "plexId", email from app_user where id = $1`, [req.params.id]);
     if (!u) return reply.code(404).send({ error: 'User not found' });
     try {
-      await setPlexLibraries(db, f, u, [...new Set(req.body.libraries)]);
+      const libs = await setPlexLibraries(db, f, u, req.body.libraries !== undefined ? [...new Set(req.body.libraries)] : undefined, {
+        serverId: req.body.serverId,
+        sharingSettings: req.body.sharingSettings,
+      });
+      return { libraries: libs };
     } catch (e) {
       if (e instanceof SharingError) return reply.code(e.code).send({ error: e.message });
       throw e;
     }
-    return { libraries: req.body.libraries };
   });
 
   /** Admin: Jellyfin/Emby server libraries and per-user access/policy state. */
