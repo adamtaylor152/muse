@@ -3,6 +3,7 @@
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import type { Aggregator } from '@muse/cache';
 import { assertSafeSpeakerUrl, safeSpeakerFetch } from '@muse/players';
 import { can } from './auth.ts';
 
@@ -269,9 +270,10 @@ function serializeSavedStation(r: SavedStationRow) {
 
 export function musicRadioRoutes(
   app: FastifyInstance,
-  { db, fetch: fetchImpl, allowLoopbackSpeakers = false }: {
+  { db, fetch: fetchImpl, agg, allowLoopbackSpeakers = false }: {
     db: pg.Pool;
     fetch?: typeof fetch;
+    agg?: Aggregator;
     allowLoopbackSpeakers?: boolean;
   },
 ) {
@@ -334,6 +336,31 @@ export function musicRadioRoutes(
     },
   }, async (req, reply) => {
     const limit = Math.max(1, Math.min(50, Number(req.query.limit || 24)));
+    // Prefer the shared Muse Aggregator Radio Browser cache when available
+    if (agg) {
+      try {
+        const fromAgg = await agg.musicRadioDirectory<{ stations?: unknown[] }>({
+          q: req.query.q?.trim(),
+          tag: req.query.tag?.trim().toLowerCase(),
+          country: req.query.country?.trim(),
+          limit,
+        });
+        if (Array.isArray(fromAgg?.stations) && fromAgg.stations.length > 0) {
+          const seen = new Set<string>();
+          const stations: RadioBrowserStation[] = [];
+          for (const raw of fromAgg.stations) {
+            if (!raw || typeof raw !== 'object') continue;
+            const st = normalizeRadioBrowserStation(raw as Record<string, unknown>);
+            if (!st || seen.has(st.streamUrl)) continue;
+            seen.add(st.streamUrl);
+            stations.push(st);
+          }
+          if (stations.length) return { stations };
+        }
+      } catch {
+        // Fall through to direct Radio Browser mirrors on aggregator failure or malformed payload
+      }
+    }
     const qs = new URLSearchParams({
       hidebroken: 'true',
       order: 'clickcount',

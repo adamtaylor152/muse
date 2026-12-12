@@ -214,7 +214,8 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
         || (/^\/api\/music\/playlists(\/|$)/.test(path) && path !== '/api/music/playlists/import')
         || (req.method === 'POST' && /^\/api\/music\/albums\/[^/]+\/upgrade-lossless$/.test(path) && can(req.user, 'request'))
-        || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'));
+        || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'))
+        || (req.method === 'POST' && /^\/api\/music\/(autoplay\/next|dj\/(session|smart-shuffle)|sonic\/(adventure|vibe))$/.test(path));
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
   });
