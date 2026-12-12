@@ -45,5 +45,5 @@ jobs:
         with: { node-version: 22, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: node --test "packages/*/test/*.test.ts" "apps/server/test/platform.test.ts" "apps/desktop/test/*.test.ts"
-      - run: pnpm desktop:build
+      - run: node --test "packages/*/test/*.test.ts" "apps/server/test/platform.test.ts"
+      - run: pnpm build && pnpm build:server

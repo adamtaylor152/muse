@@ -8,5 +8,4 @@ e2e
 test-results
 playwright-report
 docs
-apps/desktop
 .cache

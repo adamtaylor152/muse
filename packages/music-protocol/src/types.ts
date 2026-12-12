@@ -1,5 +1,5 @@
-// Shared Phase 2 Native Mobile protocol contract (TypeScript + JSON Schema + golden fixtures)
-// consumed by @muse/server, @muse/web, apps/mobile-ios (Swift), and apps/mobile-android (Kotlin).
+// Shared Mobile API v1 protocol contract (TypeScript + JSON Schema + golden fixtures)
+// consumed by @muse/server, @muse/web, and native mobile clients.
 
 export const MUSIC_PROTOCOL_VERSION = 1 as const;
 export const MOBILE_URL_SCHEME = 'musemusic' as const;
