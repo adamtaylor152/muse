@@ -1,0 +1,61 @@
+{
+  "protocolVersion": 1,
+  "parentId": "root",
+  "title": "Muse Music",
+  "nodes": [
+    {
+      "id": "tab:home",
+      "kind": "tab",
+      "title": "Home",
+      "subtitle": "Recently played & mixes",
+      "artworkUrl": null,
+      "playable": false,
+      "browsable": true,
+      "badge": null
+    },
+    {
+      "id": "tab:liked",
+      "kind": "playlist",
+      "title": "Liked Songs",
+      "subtitle": "42 songs",
+      "artworkUrl": null,
+      "playable": true,
+      "browsable": true,
+      "trackCount": 42,
+      "badge": "Liked"
+    },
+    {
+      "id": "tab:playlists",
+      "kind": "folder",
+      "title": "Playlists",
+      "subtitle": "Your playlists",
+      "artworkUrl": null,
+      "playable": false,
+      "browsable": true,
+      "trackCount": 8,
+      "badge": null
+    },
+    {
+      "id": "tab:albums",
+      "kind": "folder",
+      "title": "Albums",
+      "subtitle": "Library albums",
+      "artworkUrl": null,
+      "playable": false,
+      "browsable": true,
+      "trackCount": 120,
+      "badge": null
+    },
+    {
+      "id": "tab:radio",
+      "kind": "folder",
+      "title": "Live Radio",
+      "subtitle": "Saved stations",
+      "artworkUrl": null,
+      "playable": false,
+      "browsable": true,
+      "trackCount": 6,
+      "badge": "LIVE"
+    }
+  ]
+}
