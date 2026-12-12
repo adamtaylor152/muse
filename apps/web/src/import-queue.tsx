@@ -1322,6 +1322,15 @@ export function ImportQueueBanner({
     }
   }, [hasWork]);
 
+  useEffect(() => {
+    const onSignedIn = () => {
+      sawActiveRef.current = false;
+      setDismissedKey(null);
+    };
+    window.addEventListener('muse:signed-in', onSignedIn);
+    return () => { window.removeEventListener('muse:signed-in', onSignedIn); };
+  }, []);
+
   if (!admin || !queue || !summary) return null;
 
   // Show green live-completion banner when imports finished during this visit (next login auto-opens the modal instead).

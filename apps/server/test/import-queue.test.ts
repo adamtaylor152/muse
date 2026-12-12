@@ -235,6 +235,11 @@ test('fast probe, batch enqueue, reorder, sequential execution (with 600+ files 
   assert.equal(dismissRes.json().queue.celebration, null);
   assert.equal((await app.inject({ url: '/api/import/celebration' })).json().celebration, null);
 
+  // Removing a single completed history row must NOT re-trigger a dismissed celebration
+  const delOne = await app.inject({ method: 'DELETE', url: `/api/import/queue/${snap.items[0].id}` });
+  assert.equal(delOne.statusCode, 200);
+  assert.equal(delOne.json().celebration, null);
+
   // Verify database contents and side-by-side sync registration (Sonarr yes, Radarr no)
   const fileCount = (await db.query<{ n: number }>(`select count(*)::int as n from file`)).rows[0]!.n;
   assert.equal(fileCount, 1102);

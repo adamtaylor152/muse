@@ -1502,14 +1502,16 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
   app.delete<{ Params: { id: string } }>('/api/import/queue/:id', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     if (!UUID_RE.test(req.params.id)) return reply.code(400).send({ error: 'Invalid queue item ID' });
-    const { rows: [deleted] } = await db.query<{ source_config: StoredSourceConfig }>(
-      `delete from import_queue where id = $1 returning source_config`,
+    const { rows: [deleted] } = await db.query<{ status: ImportQueueStatus; source_config: StoredSourceConfig }>(
+      `delete from import_queue where id = $1 returning status, source_config`,
       [req.params.id],
     );
     if (!deleted) return reply.code(404).send({ error: 'Queue item not found' });
     activeControllers.get(req.params.id)?.abort();
     await cleanupStagedFile(deleted.source_config);
-    await maybeRecordImportCelebration(db).catch(() => undefined);
+    if (deleted.status === 'queued' || deleted.status === 'running' || deleted.status === 'paused' || deleted.status === 'failed') {
+      await maybeRecordImportCelebration(db).catch(() => undefined);
+    }
     return emitQueueSnapshot(db);
   });
 }
