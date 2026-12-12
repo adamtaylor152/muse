@@ -148,6 +148,8 @@ The API hides indexer and client secrets; reading the database or a backup fills
 - **iCalendar feed**: `GET /api/calendar.ics?key=…`.
 - **Live events**: `GET /api/events` (Server-Sent Events).
 - **OpenAPI**: `GET /api/openapi.json`.
+- **Self-Hosted Remote Access & Music-Only Remote Mode** (`apps/server/src/music-remote.ts`): Direct HTTPS streaming over Cloudflare Tunnel (`cloudflared`), Tailscale Funnel, or a custom reverse proxy with zero third-party media relays. Enabling Music-Only Remote Mode restricts external internet requests strictly to music playback, OpenSubsonic, mobile sync, and Alexa audio streaming while keeping admin settings and Movies/TV management LAN-only.
+- **Amazon Alexa Custom Skill (`AudioPlayer` & `PlaybackController`)** (`apps/server/src/music-alexa.ts`): Self-hosted Echo voice streaming over your Remote Access HTTPS URL. Supports 19 custom intents (songs, artists, albums, playlists, genres, decades, liked songs, recently added, most played, saved/library radio, similar mixes, queue next, like/unlike, add to playlist, what's playing, library stats), gapless `PlaybackNearlyFinished` queueing, automatic `play_event` / ListenBrainz scrobbling, Echo Show cover art, dynamic library-seeded Interaction Model JSON export, full Amazon RSA signature + cert chain verification, and a built-in Voice Command Simulator.
 
 ## Environment variables
 
