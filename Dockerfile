@@ -16,8 +16,8 @@ LABEL org.opencontainers.image.title="Muse 360" \
       org.opencontainers.image.url="https://muse360.tv" \
       org.opencontainers.image.source="https://github.com/adamtaylor152/muse" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
-# pg_dump/pg_restore matching Postgres 17 for backups; ffmpeg (ffprobe) for MediaInfo inspection; chromaprint (fpcalc) for music fingerprints; tzdata for TZ; 7zip for auto-unpacking RAR/7z downloads.
-RUN apk add --no-cache postgresql17-client ffmpeg chromaprint tzdata 7zip \
+# pg_dump/pg_restore matching Postgres 17 for backups; ffmpeg (ffprobe) for MediaInfo inspection; chromaprint (fpcalc) for music fingerprints; espeak-ng for TTS announcements; tzdata for TZ; 7zip for auto-unpacking RAR/7z downloads.
+RUN apk add --no-cache postgresql17-client ffmpeg chromaprint espeak-ng tzdata 7zip \
  && mkdir -p /config /cache \
  && chown -R node:node /config /cache
 WORKDIR /app

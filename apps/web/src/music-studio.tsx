@@ -34,6 +34,7 @@ import {
   type OfflineProfile,
 } from './music-offline.ts';
 import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
+import { LiveRadioView } from './music-radio.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
 
@@ -42,6 +43,7 @@ export type StudioSection =
   | 'focus'
   | 'liked'
   | 'offline'
+  | 'radio'
   | 'playlist'
   | 'discover'
   | 'artists'
@@ -1480,6 +1482,7 @@ export function MusicStudio({
             [
               ['home', '⌂', 'Home'],
               ['focus', '⊞', 'Focus Library'],
+              ['radio', '📻', 'Live Radio'],
               ['offline', '↓', offlineBundleCount > 0 ? `Offline (${offlineBundleCount})` : 'Offline'],
               ['discover', '✦', 'Discover'],
               ['artists', '🎤', 'Artists'],
@@ -1613,6 +1616,7 @@ export function MusicStudio({
             <button type="button" aria-pressed={section === 'home'} onClick={() => onSelectSection('home')}>Home</button>
             <button type="button" aria-pressed={section === 'focus'} onClick={() => onSelectSection('focus')}>Focus</button>
             <button type="button" aria-pressed={section === 'liked'} onClick={() => onSelectSection('liked')}>♥ Liked</button>
+            <button type="button" aria-pressed={section === 'radio'} onClick={() => onSelectSection('radio')}>📻 Radio</button>
             <button type="button" aria-pressed={section === 'offline'} onClick={() => onSelectSection('offline')}>
               ↓ Offline{offlineBundleCount > 0 ? ` (${offlineBundleCount})` : ''}
             </button>
@@ -1727,6 +1731,7 @@ export function MusicStudio({
 
           {section === 'focus' && <FocusTracksView />}
           {section === 'liked' && <LikedSongsView />}
+          {section === 'radio' && <LiveRadioView />}
           {section === 'offline' && <OfflineDownloadsView />}
           {section === 'playlist' && selectedPlaylistId && (
             <InlinePlaylistView

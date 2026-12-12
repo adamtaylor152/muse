@@ -62,6 +62,9 @@ export type DiscoveredEndpoint = {
   groupId?: string | null;
   groupCoordinatorId?: string | null;
   groupMemberIds?: string[];
+  /** Live volume/mute state reported directly by the device/bridge during discovery (if known). */
+  reportedVolume?: number | null;
+  reportedMuted?: boolean | null;
   staticConfigId?: string | null;
   lastSeenAt: string;
 };
@@ -100,11 +103,23 @@ export type PlayStreamRequest = {
   volume?: number;
 };
 
+export type AnnounceRequest = {
+  streamUrl?: string;
+  contentType?: string;
+  text?: string;
+  title?: string;
+  volume?: number;
+  durationSec?: number;
+};
+
 export interface PlayerProvider {
   readonly protocol: PlayerProtocol;
   readonly label: string;
   discover(timeoutMs?: number): Promise<DiscoveredEndpoint[]>;
   playStream(ep: DiscoveredEndpoint, req: PlayStreamRequest): Promise<{ positionSec?: number } | void>;
+  announce?(ep: DiscoveredEndpoint, req: AnnounceRequest): Promise<void>;
+  /** Optional check indicating whether this endpoint supports native provider announcements for `req`. */
+  supportsNativeAnnounce?(ep: DiscoveredEndpoint, req: AnnounceRequest): boolean;
   pause(ep: DiscoveredEndpoint): Promise<void>;
   resume?(ep: DiscoveredEndpoint): Promise<void>;
   stop(ep: DiscoveredEndpoint): Promise<void>;
