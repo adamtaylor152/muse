@@ -1,4 +1,4 @@
-import { requestJson, query, trimSlash, type Fetch } from './http.ts';
+import { HttpError, requestJson, query, trimSlash, type Fetch } from './http.ts';
 import { providerIdsToAliases, type Alias } from './guids.ts';
 import type { MediaServerEvent, PlexCollection, PlexMediaInfo, PlexMediaPart, PlexSession, PlexStreamInfo, PlexTrackStream } from './plex.ts';
 
@@ -26,8 +26,14 @@ export interface JellyfinItem {
   path?: string;
   parentId?: string;
   seriesId?: string;
+  seriesName?: string;
+  albumId?: string;
+  album?: string;
+  albumArtist?: string;
+  albumArtistId?: string;
   indexNumber?: number;
   parentIndexNumber?: number;
+  durationMs?: number;
   addedAt?: string;
   aliases: Alias[];
   /** Present when items are listed for a user. */
@@ -47,6 +53,8 @@ export interface JellyfinUser {
   id: string;
   name: string;
   isAdmin: boolean;
+  maxParentalRating?: number;
+  hasAvatar?: boolean;
 }
 
 export interface JellyfinTask {
@@ -98,8 +106,14 @@ function isLanAddress(ip?: string): boolean {
 
 const q = (s: string) => s.replace(/"/g, '');
 
+const MAX_INT4 = 2_147_483_647;
+
 export function toJellyfinItem(i: Record<string, any>): JellyfinItem {
   const ud = i.UserData as Record<string, any> | undefined;
+  const rawMs = typeof i.RunTimeTicks === 'number' && Number.isFinite(i.RunTimeTicks) && i.RunTimeTicks > 0
+    ? Math.round(i.RunTimeTicks / 10_000)
+    : undefined;
+  const durationMs = rawMs !== undefined && rawMs > 0 && rawMs <= MAX_INT4 ? rawMs : undefined;
   return {
     id: i.Id,
     type: i.Type,
@@ -108,8 +122,14 @@ export function toJellyfinItem(i: Record<string, any>): JellyfinItem {
     path: i.Path,
     parentId: i.ParentId,
     seriesId: i.SeriesId,
+    seriesName: i.SeriesName,
+    albumId: i.AlbumId,
+    album: i.Album,
+    albumArtist: i.AlbumArtist ?? i.Artists?.[0],
+    albumArtistId: i.AlbumArtists?.[0]?.Id ? String(i.AlbumArtists[0].Id) : undefined,
     indexNumber: i.IndexNumber,
     parentIndexNumber: i.ParentIndexNumber,
+    ...(durationMs !== undefined ? { durationMs } : {}),
     addedAt: i.DateCreated,
     aliases: providerIdsToAliases(i.ProviderIds, i.Type),
     played: ud ? Boolean(ud.Played) : undefined,
@@ -249,11 +269,34 @@ export class JellyfinServer {
     await this.#req(`/Sessions/${id}/Playing/Stop`, { method: 'POST' });
   }
 
-  /** Where an item's end credits start (ms), from its Outro media segment (Jellyfin 10.10+), if it has one. */
+  /**
+   * Where an item's end credits start (ms):
+   * - Jellyfin 10.10+: `/MediaSegments/{itemId}?includeSegmentTypes=Outro` (falls back to `Chapters` on older builds).
+   * - Emby: `GET /Items?Ids={itemId}&Fields=Chapters` with `MarkerType === 'CreditsStart'`.
+   */
   async creditsAt(itemId: string): Promise<number | undefined> {
-    const r = await this.#req<{ Items?: { Type?: string; StartTicks?: number }[] }>(`/MediaSegments/${encodeURIComponent(itemId)}?includeSegmentTypes=Outro`);
-    const outro = (r.Items ?? []).filter((s) => s.Type === 'Outro' && typeof s.StartTicks === 'number');
-    return outro.length ? Math.round(Math.min(...outro.map((s) => s.StartTicks!)) / 10_000) : undefined;
+    const fromChapters = async (): Promise<number | undefined> => {
+      const res = await this.#req<{ Items?: { Chapters?: { MarkerType?: string; StartPositionTicks?: number }[] }[] }>(
+        `/Items${query({ Ids: itemId, Fields: 'Chapters' })}`,
+      );
+      const credits = (res.Items?.[0]?.Chapters ?? []).filter(
+        (c) => c.MarkerType === 'CreditsStart' && typeof c.StartPositionTicks === 'number' && c.StartPositionTicks > 0,
+      );
+      return credits.length ? Math.round(Math.min(...credits.map((c) => c.StartPositionTicks!)) / 10_000) : undefined;
+    };
+
+    if (this.flavor === 'emby') return fromChapters();
+
+    try {
+      const r = await this.#req<{ Items?: { Type?: string; StartTicks?: number }[] }>(`/MediaSegments/${encodeURIComponent(itemId)}?includeSegmentTypes=Outro`);
+      const outro = (r.Items ?? []).filter((s) => s.Type === 'Outro' && typeof s.StartTicks === 'number' && s.StartTicks > 0);
+      return outro.length ? Math.round(Math.min(...outro.map((s) => s.StartTicks!)) / 10_000) : undefined;
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 404 || err.status === 405)) {
+        return fromChapters().catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   async system(): Promise<{ id: string; name: string; version: string }> {
@@ -277,7 +320,7 @@ export class JellyfinServer {
       ParentId: o.parentId,
       IncludeItemTypes: o.includeItemTypes?.join(','),
       Recursive: true,
-      Fields: 'ProviderIds,Path,DateCreated',
+      Fields: 'ProviderIds,Path,DateCreated,ParentId',
       StartIndex: startIndex,
       Limit: o.limit ?? 200,
     });
@@ -345,10 +388,11 @@ export class JellyfinServer {
 
   /** Creates an audio playlist in Jellyfin / Emby; returns its playlist ID. */
   async createAudioPlaylist(name: string, itemIds: string[], userId?: string): Promise<string> {
+    const uid = userId ?? this.userId;
     const res = await this.#req<{ Id: string }>('/Playlists', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ Name: name, Ids: itemIds, MediaType: 'Audio', ...(userId ? { UserId: userId } : {}) }),
+      body: JSON.stringify({ Name: name, Ids: itemIds, MediaType: 'Audio', IsPublic: true, ...(uid ? { UserId: uid } : {}) }),
     });
     return String(res.Id);
   }
@@ -456,13 +500,33 @@ export class JellyfinServer {
   }
 }
 
-const toUser = (u: Record<string, any>): JellyfinUser => ({ id: u.Id, name: u.Name, isAdmin: Boolean(u.Policy?.IsAdministrator) });
+const toUser = (u: Record<string, any>): JellyfinUser => {
+  const maxRating = u.Policy?.MaxParentalRating ?? u.Policy?.MaxParentalRatingScore?.Value;
+  return {
+    id: u.Id,
+    name: u.Name,
+    isAdmin: Boolean(u.Policy?.IsAdministrator),
+    ...(typeof maxRating === 'number' && Number.isFinite(maxRating) ? { maxParentalRating: maxRating } : {}),
+    ...(u.PrimaryImageTag ? { hasAvatar: true } : {}),
+  };
+};
 
 const JELLYFIN_EVENTS: Record<string, string> = {
   ItemAdded: 'library.new',
   PlaybackStart: 'media.play',
   PlaybackStop: 'media.stop',
   PlaybackProgress: 'media.progress',
+};
+
+const EMBY_EVENTS: Record<string, string> = {
+  'library.new': 'library.new',
+  'playback.start': 'media.play',
+  'playback.pause': 'media.pause',
+  'playback.unpause': 'media.resume',
+  'playback.stop': 'media.stop',
+  'item.markplayed': 'media.scrobble',
+  'item.markunplayed': 'media.unscrobble',
+  'item.rate': 'media.rate',
 };
 
 /** Parse the jellyfin-plugin-webhook "Generic" JSON (default template field names). */
@@ -485,5 +549,27 @@ export function parseJellyfinWebhook(payload: string | Record<string, any>): Med
     guids: providerIdsToAliases(providerIds, p.ItemType),
     user: p.UserId || p.NotificationUsername ? { id: p.UserId, title: p.NotificationUsername } : undefined,
     serverId: p.ServerId,
+  };
+}
+
+/** Parse Emby's native Webhook JSON payload (Emby 4.7.9+/4.8/4.9 `{ Event, Server, User, Item, PlaybackInfo }`). */
+export function parseEmbyWebhook(payload: string | Record<string, any>): MediaServerEvent {
+  const p: Record<string, any> = typeof payload === 'string' ? JSON.parse(payload) : payload;
+  const rawEvent = String(p.Event ?? '').toLowerCase();
+  let event = EMBY_EVENTS[rawEvent] ?? rawEvent;
+  if (rawEvent === 'playback.stop') {
+    const completed = p.PlaybackInfo?.PlayedToCompletion ?? p.PlayedToCompletion;
+    if (completed === true || completed === 'True' || completed === 'true') event = 'media.scrobble';
+  }
+  const item = (p.Item ?? {}) as Record<string, any>;
+  const user = p.User as Record<string, any> | undefined;
+  return {
+    event,
+    ratingKey: item.Id != null ? String(item.Id) : undefined,
+    type: item.Type,
+    title: item.Name,
+    guids: providerIdsToAliases(item.ProviderIds, item.Type),
+    user: user && (user.Id != null || user.Name) ? { id: user.Id != null ? String(user.Id) : undefined, title: user.Name } : undefined,
+    serverId: p.Server?.Id != null ? String(p.Server.Id) : undefined,
   };
 }

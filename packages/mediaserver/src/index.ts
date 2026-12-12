@@ -16,6 +16,7 @@ export {
   setPlexClientId,
   findPlexConnection,
   plexWatchlist,
+  plexWatchlistCheck,
   plexMatch,
   plexWatchlistSet,
   plexServerLibraries,
@@ -54,6 +55,7 @@ export {
 export {
   JellyfinServer,
   parseJellyfinWebhook,
+  parseEmbyWebhook,
   type JellyfinFlavor,
   type JellyfinOptions,
   type JellyfinItem,

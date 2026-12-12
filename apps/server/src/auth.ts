@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { sendMail, type MailOptions } from '@muse/notify';
 import { getSetting, setSetting } from './jobs.ts';
-import { accountToken, plexClientId as installClientId, savePlexToken, setAccountToken, userPlexToken } from './identity.ts';
+import { accountToken, plexClientId as installClientId, saveJellyfinToken, savePlexToken, setAccountToken, userPlexToken } from './identity.ts';
 import { connect } from './routes-mediaserver.ts';
 import { setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 
@@ -55,7 +55,7 @@ async function startSession(db: pg.Pool, reply: FastifyReply, userId: string) {
   reply.header('set-cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${process.env.COOKIE_SECURE === 'true' ? '; Secure' : ''}`);
 }
 
-const userCount = async (db: pg.Pool) => (await db.query<{ n: number }>(`select count(*)::int as n from app_user`)).rows[0]!.n;
+const userCount = async (db: Q) => (await db.query<{ n: number }>(`select count(*)::int as n from app_user`)).rows[0]!.n;
 
 type Q = Pick<pg.PoolClient, 'query'>;
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
@@ -123,6 +123,24 @@ async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { em
 
 /** A managed Plex Home profile's restriction, as MUSE's highest rating (Plex's presets: little kid, older kid, teen). Undefined for anything else. */
 export const plexRatingCap = (p: Partial<PlexHomeUser>) => ({ little_kid: 'G', older_kid: 'PG', teen: 'PG-13' } as Record<string, string>)[p.restrictionProfile ?? ''];
+
+/** Maps Jellyfin/Emby numeric `Policy.MaxParentalRating` (US scale) to MUSE's rating cap. `0` is strictest (G); TV-14 (8) stays PG-13. */
+export function jellyfinRatingCap(maxRating?: number): string | undefined {
+  if (typeof maxRating !== 'number' || !Number.isFinite(maxRating) || maxRating < 0) return undefined;
+  if (maxRating <= 1) return 'G';
+  if (maxRating <= 5) return 'PG';
+  if (maxRating <= 8) return 'PG-13';
+  if (maxRating <= 9) return 'R';
+  return undefined;
+}
+
+const CAP_RANK: Record<string, number> = { G: 1, PG: 2, 'PG-13': 3, R: 4 };
+/** Returns the stricter of an existing cap and a newly observed server cap (never silently loosens an admin cap). */
+function stricterCap(existing: string | null | undefined, incoming: string | undefined): string | null {
+  if (!existing) return incoming ?? null;
+  if (!incoming) return existing;
+  return (CAP_RANK[incoming] ?? 99) < (CAP_RANK[existing] ?? 99) ? incoming : existing;
+}
 
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
 
@@ -459,6 +477,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const { rows: [u] } = await db.query<{ other: boolean }>(`select (password_hash is not null or jellyfin_id is not null or oidc_sub is not null) as other from app_user where id = $1`, [req.user.id]);
     if (!u?.other) return reply.code(400).send({ error: 'Set a password first, so you can still sign in without Plex.' });
     await db.query(`update app_user set plex_id = null where id = $1`, [req.user.id]); // its identity row and token go with it
+    await db.query(`delete from setting where key = $1`, [`watchlist.etag:${req.user.id}`]);
     return { ok: true };
   });
   // ---------- Plex Home profiles ----------
@@ -549,10 +568,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (!srv) return reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
     let added = 0, linked = 0;
     for (const ju of await srv.client.users()) {
+      const cap = jellyfinRatingCap(ju.maxParentalRating);
       if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) continue;
-      const r = await db.query(`update app_user set jellyfin_id = $2 where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null limit 1)`, [ju.name, ju.id]);
+      const r = await db.query(`update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3) where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null limit 1)`, [ju.name, ju.id, cap ?? null]);
       if (r.rowCount) { linked++; continue; }
-      await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, roles: ['request', 'create_issues'] });
+      await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, roles: ['request', 'create_issues'], ratingCap: cap });
       added++;
     }
     return { added, linked, kind: srv.kind };
@@ -570,8 +590,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return { plex, jellyfin, jellyfinKind: srv?.kind ?? null };
   });
 
-  app.post<{ Body: { username: string; password: string } }>('/api/auth/jellyfin', async (req, reply) => {
-    const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(`select kind, settings from media_server where kind in ('jellyfin', 'emby') limit 1`);
+  app.post<{ Body: { username: string; password: string }; Querystring: { invite?: string } }>('/api/auth/jellyfin', {
+    schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string' } } } },
+  }, async (req, reply) => {
+    const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(`select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
     if (!srv) return reply.code(400).send({ error: 'No Jellyfin or Emby server is connected' });
     let auth;
     try {
@@ -579,11 +601,78 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     } catch {
       return reply.code(401).send({ error: 'Wrong username or password' });
     }
-    const { rows: [u] } = await db.query<{ id: string }>(
-      `insert into app_user (username, jellyfin_id, roles) values ($1, $2, '{request,create_issues}') on conflict (jellyfin_id) do update set username = app_user.username returning id`,
-      [req.body.username, auth.user.id],
-    );
-    await startSession(db, reply, u!.id);
+    if (!auth.user?.id) return reply.code(401).send({ error: 'Wrong username or password' });
+    const cap = jellyfinRatingCap(auth.user.maxParentalRating);
+    const existing = (await db.query<{ id: string; roles: string[]; rating_cap: string | null }>(
+      `select id, roles, rating_cap from app_user where jellyfin_id = $1`,
+      [auth.user.id],
+    )).rows[0];
+    let id = existing?.id;
+    let firstRunCreated = false;
+    if (!id) {
+      const displayName = auth.user.name || req.body.username;
+      const tryCreate = async (): Promise<string | 'forbidden-first-run' | 'invite-gone'> => {
+        // Serialize first-run setup with an advisory lock so concurrent requests cannot race into double admins.
+        const c = await db.connect();
+        try {
+          await c.query('begin');
+          await c.query(`select pg_advisory_xact_lock(72819401)`);
+          const found = (await c.query<{ id: string }>(`select id from app_user where jellyfin_id = $1`, [auth.user.id])).rows[0];
+          if (found) {
+            await c.query('commit');
+            return found.id;
+          }
+          const n = await userCount(c);
+          if (n === 0) {
+            if (!auth.user.isAdmin) {
+              await c.query('rollback');
+              return 'forbidden-first-run';
+            }
+            const created = await addUser(c, { username: displayName, email: null, jellyfinId: auth.user.id, roles: ['admin'], ratingCap: null });
+            await c.query('commit');
+            firstRunCreated = true;
+            return created;
+          }
+          await c.query('commit');
+        } catch (e) {
+          await c.query('rollback').catch(() => {});
+          throw e;
+        } finally {
+          c.release();
+        }
+        if (req.query.invite) {
+          const redeemed = await redeemInvite(db, req.query.invite, (c, inv) =>
+            addUser(c, { username: displayName, email: inv.email, jellyfinId: auth.user.id, roles: inv.roles, ratingCap: cap }));
+          return redeemed ?? 'invite-gone';
+        }
+        try {
+          return await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, roles: ['request', 'create_issues'], ratingCap: cap });
+        } catch (e) {
+          if ((e as { code?: string }).code === '23505') {
+            const race = (await db.query<{ id: string }>(`select id from app_user where jellyfin_id = $1`, [auth.user.id])).rows[0];
+            if (race) return race.id;
+          }
+          throw e;
+        }
+      };
+      const outcome = await tryCreate();
+      if (outcome === 'forbidden-first-run') {
+        return reply.code(403).send({ error: `Sign in with a ${srv.kind === 'emby' ? 'Emby' : 'Jellyfin'} administrator account to finish initial setup.` });
+      }
+      if (outcome === 'invite-gone') return reply.code(410).send({ error: INVITE_GONE });
+      id = outcome;
+      if (firstRunCreated) {
+        await initWizardIfNew();
+        authEvents.emit('setup-complete');
+      }
+    } else if (existing && !existing.roles.includes('admin') && cap) {
+      const nextCap = stricterCap(existing.rating_cap, cap);
+      if (nextCap !== existing.rating_cap) {
+        await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, nextCap]);
+      }
+    }
+    if (auth.token) await saveJellyfinToken(db, id, auth.token, { username: auth.user.name || req.body.username });
+    await startSession(db, reply, id);
     return { ok: true };
   });
 

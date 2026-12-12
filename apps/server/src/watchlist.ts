@@ -1,7 +1,8 @@
 // Watchlists: what each person means to watch. Added in MUSE or on Plex, kept in step both ways while Plex is linked,
 // and (for people who turn it on) turned into requests.
+import { createHash } from 'node:crypto';
 import type { Tmdb } from '@muse/metadata';
-import { HttpError, plexMatch, plexWatchlist, plexWatchlistSet, type Fetch } from '@muse/mediaserver';
+import { HttpError, plexMatch, plexWatchlistCheck, plexWatchlistSet, type Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { USER_COLS, type User } from './auth.ts';
@@ -31,13 +32,22 @@ async function details(db: pg.Pool, tmdb: Tmdb | undefined, type: TmdbType, tmdb
 /** One person's watchlist against their Plex watchlist: each side's adds and removals reach the other. */
 export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: string, tmdb?: Tmdb, f?: Fetch) {
   const o = { clientId: await plexClientId(db), fetch: f };
+  const rows = (await db.query<Row>(`select type, tmdb_id, title, plex_key, on_trakt, removed_at from watchlist_item where user_id = $1`, [userId])).rows;
+  const hasPendingLocalChanges = rows.some((r) => Boolean(r.removed_at) || !r.plex_key);
+  const etagKey = `watchlist.etag:${userId}`;
+  const tokenHash = createHash('sha256').update(token).digest('hex').slice(0, 16);
+  const savedEtag = hasPendingLocalChanges ? undefined : await getSetting<{ etag?: string; tokenHash?: string } | string>(db, etagKey);
+  const prevEtag = typeof savedEtag === 'object' && savedEtag && savedEtag.tokenHash === tokenHash ? savedEtag.etag : undefined;
+  const checked = await plexWatchlistCheck(token, { ...o, etag: prevEtag });
+  if (checked.notModified) return;
+
   const onPlex = new Map<string, { ratingKey: string; title: string; year?: number; type: TmdbType; tmdbId: number }>();
-  for (const it of await plexWatchlist(token, o)) {
+  for (const it of checked.items) {
     const tmdbId = Number(it.aliases.find((a) => a.provider === 'tmdb')?.value);
     const type = it.type === 'movie' ? 'movie' : it.type === 'show' ? 'tv' : undefined;
     if (type && tmdbId) onPlex.set(key(type, tmdbId), { ratingKey: it.ratingKey, title: it.title, year: it.year, type, tmdbId }); // ponytail: titles without a TMDB ID stay on Plex only
   }
-  const rows = (await db.query<Row>(`select type, tmdb_id, title, plex_key, on_trakt, removed_at from watchlist_item where user_id = $1`, [userId])).rows;
+  let mutatedPlex = false;
   const where = `user_id = $1 and type = $2 and tmdb_id = $3`;
   for (const r of rows) {
     const k = key(r.type, r.tmdb_id);
@@ -45,7 +55,10 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
     onPlex.delete(k);
     if (r.removed_at) {
       // Removed in MUSE: take it off Plex too, then forget it (once Trakt has let it go as well).
-      if (there) await plexWatchlistSet(token, there.ratingKey, false, o);
+      if (there) {
+        await plexWatchlistSet(token, there.ratingKey, false, o);
+        mutatedPlex = true;
+      }
       if (r.on_trakt) await db.query(`update watchlist_item set plex_key = null where ${where}`, [userId, r.type, r.tmdb_id]);
       else await db.query(`delete from watchlist_item where ${where}`, [userId, r.type, r.tmdb_id]);
     } else if (there) {
@@ -59,6 +72,7 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
       const rk = await plexMatch(token, r.type, r.tmdb_id, o);
       if (rk) {
         await plexWatchlistSet(token, rk, true, o);
+        mutatedPlex = true;
         await db.query(`update watchlist_item set plex_key = $4 where ${where}`, [userId, r.type, r.tmdb_id, rk]);
       }
     }
@@ -70,6 +84,12 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
       [userId, it.type, it.tmdbId, it.title, it.year ?? null, it.ratingKey],
     );
     await details(db, tmdb, it.type, it.tmdbId);
+  }
+  // Persist ETag only after full reconciliation succeeds, and drop it if we mutated Plex or Plex stopped sending a single-page ETag.
+  if (mutatedPlex || !checked.etag) {
+    await db.query(`delete from setting where key = $1`, [etagKey]);
+  } else {
+    await setSetting(db, etagKey, { etag: checked.etag, tokenHash });
   }
 }
 

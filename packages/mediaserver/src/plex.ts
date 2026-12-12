@@ -647,7 +647,7 @@ export class PlexServer {
   }
 
   /** A new (non-smart) collection in a library, with these items in it; returns its rating key. */
-  async createCollection(o: { machineId: string; sectionKey: string; type: 'movie' | 'show'; title: string; keys: string[] }): Promise<string> {
+  async createCollection(o: { machineId: string; sectionKey: string; type: 'movie' | 'show' | 'album'; title: string; keys: string[] }): Promise<string> {
     const body = await requestJson<{ MediaContainer?: { Metadata?: { ratingKey: string | number }[] } }>(this.#fetch,
       `${this.url}/library/collections${query({ type: PLEX_TYPE[o.type], title: o.title, smart: 0, sectionId: o.sectionKey, uri: this.#uri(o.machineId, o.keys) })}`,
       { method: 'POST', headers: this.#headers() });
@@ -929,16 +929,41 @@ export class PlexServer {
     await requestJson(this.#fetch, `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/refresh`, { method: 'PUT', headers: this.#headers() });
   }
 
-  /** Items in a library section whose files Plex reports as unavailable/missing on disk. */
-  async unavailableItems(sectionKey: string, sectionType?: string): Promise<PlexItem[]> {
+  /** Items in a library section whose files Plex reports as unavailable/missing on disk (paged to avoid OOM on large TV libraries). */
+  async unavailableItems(sectionKey: string, sectionType?: string, opts: { limit?: number; pageSize?: number; maxPages?: number } = {}): Promise<PlexItem[]> {
+    const limit = opts.limit ?? 100;
+    if (limit <= 0) return [];
+    const pageSize = Math.max(1, opts.pageSize ?? 200);
+    const maxPages = Math.max(1, opts.maxPages ?? 25);
     const endpoint = sectionType === 'show' ? 'allLeaves' : 'all';
-    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/${endpoint}?checkFiles=1`);
-    const rows = (mc.Metadata ?? []) as Record<string, any>[];
     const isPresent = (v: unknown) => v === true || v === 1 || v === '1';
-    return rows
-      .filter((m) => ((m.Media ?? []) as Record<string, any>[]).some((med) =>
-        ((med.Part ?? []) as Record<string, any>[]).some((p) => !isPresent(p.accessible) || !isPresent(p.exists))))
-      .map(toPlexItem);
+    const out: PlexItem[] = [];
+    for (let offset = 0, pages = 0; pages < maxPages; pages++) {
+      const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/${endpoint}?checkFiles=1`, {
+        'X-Plex-Container-Start': String(offset),
+        'X-Plex-Container-Size': String(pageSize),
+      });
+      const rows = (mc.Metadata ?? []) as Record<string, any>[];
+      for (const m of rows) {
+        const missing = ((m.Media ?? []) as Record<string, any>[]).some((med) =>
+          ((med.Part ?? []) as Record<string, any>[]).some((p) => !isPresent(p.accessible) || !isPresent(p.exists)));
+        if (missing) {
+          out.push(toPlexItem(m));
+          if (out.length >= limit) return out;
+        }
+      }
+      offset += rows.length;
+      const total = mc.totalSize !== undefined ? Number(mc.totalSize) : undefined;
+      const hasValidTotal = total !== undefined && Number.isFinite(total);
+      if (
+        rows.length === 0
+        || (hasValidTotal && offset >= total!)
+        || (!hasValidTotal && (rows.length < pageSize || rows.length > pageSize))
+      ) {
+        return out;
+      }
+    }
+    return out;
   }
 
   // --- Artwork & metadata curation ---
@@ -1069,30 +1094,54 @@ export interface PlexWatchlistItem {
   aliases: Alias[];
 }
 
-/** The token owner's watchlist from the Plex discover provider, all pages. */
-export async function plexWatchlist(token: string, o: TokenOpts & { pageSize?: number } = {}): Promise<PlexWatchlistItem[]> {
-  const size = o.pageSize ?? 100;
+/**
+ * Reads the token owner's Plex watchlist with optional conditional ETag (`If-None-Match`) support.
+ * Returns `{ notModified: true, items: [], etag }` on HTTP 304 so callers can skip unchanged sync work.
+ */
+export async function plexWatchlistCheck(
+  token: string,
+  o: TokenOpts & { pageSize?: number; etag?: string } = {},
+): Promise<{ items: PlexWatchlistItem[]; etag?: string; notModified: boolean }> {
+  const size = Math.max(1, o.pageSize ?? 100);
+  const f = o.fetch ?? fetch;
   const out: PlexWatchlistItem[] = [];
+  let responseEtag: string | undefined;
+  let pages = 0;
   for (let offset = 0; ; ) {
-    const body = await requestJson<{ MediaContainer?: Record<string, any> }>(
-      o.fetch ?? fetch,
-      `${DISCOVER}/library/sections/watchlist/all?includeGuids=1`,
-      {
-        headers: {
-          ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
-          'X-Plex-Container-Start': String(offset),
-          'X-Plex-Container-Size': String(size),
-        },
-      },
-    );
+    pages++;
+    const url = `${DISCOVER}/library/sections/watchlist/all?includeGuids=1`;
+    const headers: Record<string, string> = {
+      ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+      'X-Plex-Container-Start': String(offset),
+      'X-Plex-Container-Size': String(size),
+      ...(offset === 0 && o.etag ? { 'If-None-Match': o.etag } : {}),
+    };
+    const res = await f(url, { headers });
+    if (offset === 0 && res.status === 304) {
+      return { items: [], etag: res.headers.get('etag') ?? o.etag, notModified: true };
+    }
+    if (!res.ok) throw new HttpError(res.status, url, await res.text());
+    if (offset === 0) responseEtag = res.headers.get('etag') ?? undefined;
+    const text = await res.text();
+    const body = (text ? JSON.parse(text) : undefined) as { MediaContainer?: Record<string, any> } | undefined;
     const mc = body?.MediaContainer ?? {};
     const meta = (mc.Metadata ?? []) as Record<string, any>[];
     for (const m of meta) {
       out.push({ ratingKey: String(m.ratingKey), type: m.type, title: m.title, year: m.year, guid: m.guid, aliases: parseGuids(m) });
     }
     offset += meta.length;
-    if (meta.length === 0 || offset >= Number(mc.totalSize ?? 0)) return out;
+    const total = Number(mc.totalSize ?? 0);
+    if (meta.length === 0 || offset >= total) {
+      // Only expose page 0's ETag when the entire watchlist fit in a single page; multi-page lists cannot safely 304 on page 0 alone.
+      const singlePage = pages === 1 && total <= size;
+      return { items: out, etag: singlePage ? responseEtag : undefined, notModified: false };
+    }
   }
+}
+
+/** The token owner's watchlist from the Plex discover provider, all pages. */
+export async function plexWatchlist(token: string, o: TokenOpts & { pageSize?: number } = {}): Promise<PlexWatchlistItem[]> {
+  return (await plexWatchlistCheck(token, o)).items;
 }
 
 /** Plex's key for a title by its TMDB ID (Plex's discover provider), for adding it to a watchlist. Undefined when Plex doesn't know it. */

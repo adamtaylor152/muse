@@ -35,8 +35,12 @@ export function parseGuid(guid: string, itemType?: string): Alias | null {
   const rest = m[2]!;
   const ns = namespaceForPlexType(itemType);
 
-  // Modern agent ids: imdb://tt.., tmdb://.., tvdb://..
+  // Modern agent ids: imdb://tt.., tmdb://.., tvdb://.., mbid://..
   if (scheme === 'imdb' || scheme === 'tmdb' || scheme === 'tvdb') return { provider: scheme, namespace: ns, value: rest };
+  if (scheme === 'mbid') {
+    const mbNs = ns === 'artist' ? 'artist' : ns === 'track' ? 'recording' : ns === 'album' ? 'release' : ns;
+    return { provider: 'musicbrainz', namespace: mbNs, value: rest.toLowerCase() };
+  }
   // plex://movie/5d77..  plex://show/..  plex://episode/..
   if (scheme === 'plex') {
     const [kind, id] = rest.split('/');
@@ -100,13 +104,38 @@ const JELLYFIN_TYPE_NAMESPACE: Record<string, string> = {
 
 const JELLYFIN_PROVIDERS: Record<string, string> = { tmdb: 'tmdb', imdb: 'imdb', tvdb: 'tvdb', anidb: 'anidb' };
 
-/** Aliases from a Jellyfin/Emby `ProviderIds` map (keys are case-insensitive: Tmdb, Imdb, Tvdb, AniDB). */
+const JELLYFIN_MB_PROVIDERS: Record<string, { namespace: string; allowedTypes?: Set<string> }> = {
+  musicbrainzartist: { namespace: 'artist', allowedTypes: new Set(['MusicArtist']) },
+  musicbrainzalbumartist: { namespace: 'artist', allowedTypes: new Set(['MusicArtist']) },
+  musicbrainzreleasegroup: { namespace: 'release_group', allowedTypes: new Set(['MusicAlbum']) },
+  musicbrainzalbum: { namespace: 'release', allowedTypes: new Set(['MusicAlbum']) },
+  musicbrainztrack: { namespace: 'recording', allowedTypes: new Set(['Audio']) },
+  musicbrainzrecording: { namespace: 'recording', allowedTypes: new Set(['Audio']) },
+};
+
+/** Aliases from a Jellyfin/Emby `ProviderIds` map (keys are case-insensitive: Tmdb, Imdb, Tvdb, AniDB, MusicBrainz*). */
 export function providerIdsToAliases(providerIds: Record<string, string | null | undefined> | undefined, itemType?: string): Alias[] {
   const namespace = JELLYFIN_TYPE_NAMESPACE[itemType ?? ''] ?? itemType?.toLowerCase() ?? 'unknown';
   const out: Alias[] = [];
+  const seen = new Set<string>();
+  const add = (a: Alias) => {
+    const key = `${a.provider}|${a.namespace}|${a.value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(a);
+  };
   for (const [key, value] of Object.entries(providerIds ?? {})) {
-    const provider = JELLYFIN_PROVIDERS[key.toLowerCase()];
-    if (provider && value) out.push({ provider, namespace, value: String(value) });
+    if (!value) continue;
+    const low = key.toLowerCase();
+    const provider = JELLYFIN_PROVIDERS[low];
+    if (provider) {
+      add({ provider, namespace, value: String(value) });
+      continue;
+    }
+    const mb = JELLYFIN_MB_PROVIDERS[low];
+    if (mb && (!itemType || !mb.allowedTypes || mb.allowedTypes.has(itemType))) {
+      add({ provider: 'musicbrainz', namespace: mb.namespace, value: String(value).toLowerCase() });
+    }
   }
   return out;
 }

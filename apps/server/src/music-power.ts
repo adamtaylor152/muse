@@ -12,7 +12,7 @@ import { basename, dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { cachedJson, type Aggregator } from '@muse/cache';
 import { LrcLib, type Fetch } from '@muse/metadata';
-import { JellyfinServer, PlexServer, SubsonicServer } from '@muse/mediaserver';
+import { JellyfinServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
@@ -22,6 +22,7 @@ import { addAlbum, AUDIO_MIME, CAA_RELEASE_COVER, COVER, envFingerprinter, liste
 import { streamAudioWithProfile, type StreamProfile, type TranscodeFormat } from './music-audio.ts';
 import { annotateMusicCards, type MusicCard } from './music-discover.ts';
 import { refreshPlays, visibleTo } from './plays.ts';
+import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { openFields } from './secrets.ts';
 import { sendNotification } from './routes-people.ts';
 
@@ -816,19 +817,22 @@ export async function syncMusicListPlaylists(
       [sub.id, srv.id],
     );
 
+    const serverRow: ServerRow = { id: srv.id, kind: srv.kind, name: srv.name, settings: s as unknown as ServerRow['settings'] };
+    const hasJfAuth = Boolean(s.url && (s.apiKey || s.username));
+
     if (!keys.length) {
-      if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && s.url && s.apiKey) {
-        const jf = new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: srv.kind, fetch: f });
+      const jf = (srv.kind === 'jellyfin' || srv.kind === 'emby') && hasJfAuth ? (connect(serverRow, f) as JellyfinServer) : undefined;
+      if (jf) {
         await flushStaleJellyfinPlaylists(db, sub.id, srv.id, jf, existing?.playlist_key).catch(() => undefined);
       }
       if (!existing?.playlist_key) continue;
       try {
         if (srv.kind === 'plex' && s.url && s.token) {
-          await new PlexServer({ url: s.url, token: s.token, fetch: f }).deletePlaylist(existing.playlist_key);
-        } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && s.url && s.apiKey) {
-          await new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: srv.kind, fetch: f }).deletePlaylist(existing.playlist_key);
+          await withPlex(db, serverRow, f, (plex) => plex.deletePlaylist(existing.playlist_key));
+        } else if (jf) {
+          await jf.deletePlaylist(existing.playlist_key);
         } else if (srv.kind === 'subsonic' && s.url && s.username && s.password) {
-          await new SubsonicServer({ url: s.url, username: s.username, password: s.password, fetch: f }).deletePlaylist(existing.playlist_key);
+          await (connect(serverRow, f) as SubsonicServer).deletePlaylist(existing.playlist_key);
         } else {
           continue;
         }
@@ -842,15 +846,15 @@ export async function syncMusicListPlaylists(
 
     try {
       let playlistKey = existing?.playlist_key ?? '';
-      if (srv.kind === 'plex' && s.url && s.token && s.machineId) {
-        const plex = new PlexServer({ url: s.url, token: s.token, fetch: f });
-        if (playlistKey) {
-          playlistKey = await plex.replaceAudioPlaylist(playlistKey, s.machineId, keys, { title: sub.title });
-        } else {
-          playlistKey = await plex.createAudioPlaylist({ machineId: s.machineId, title: sub.title, keys });
-        }
-      } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && s.url && s.apiKey) {
-        const jf = new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: srv.kind, fetch: f });
+      if (srv.kind === 'plex' && s.url && s.token) {
+        playlistKey = await withPlex(db, serverRow, f, async (plex) => {
+          const machineId = serverRow.settings.machineId ?? (await plex.identity()).machineIdentifier;
+          return playlistKey
+            ? plex.replaceAudioPlaylist(playlistKey, machineId, keys, { title: sub.title })
+            : plex.createAudioPlaylist({ machineId, title: sub.title, keys });
+        });
+      } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && hasJfAuth) {
+        const jf = connect(serverRow, f) as JellyfinServer;
         await flushStaleJellyfinPlaylists(db, sub.id, srv.id, jf, playlistKey).catch(() => undefined);
         const oldKey = playlistKey;
         // Create and persist the replacement before deleting the previous playlist so a failed creation preserves it.
@@ -873,7 +877,7 @@ export async function syncMusicListPlaylists(
         }
         continue;
       } else if (srv.kind === 'subsonic' && s.url && s.username && s.password) {
-        const subSrv = new SubsonicServer({ url: s.url, username: s.username, password: s.password, fetch: f });
+        const subSrv = connect(serverRow, f) as SubsonicServer;
         playlistKey = await subSrv.savePlaylist({ playlistId: playlistKey || null, name: sub.title, songIds: keys });
       } else {
         continue;
@@ -895,18 +899,19 @@ export async function syncMusicListPlaylists(
 }
 
 export async function deleteMusicListPlaylists(db: pg.Pool, subscriptionId: string, f?: Fetch): Promise<void> {
-  const { rows } = await db.query<{ server_id: string; playlist_key: string; kind: string; settings: Record<string, string> }>(
-    `select p.server_id, p.playlist_key, m.kind, m.settings
+  const { rows } = await db.query<{ server_id: string; playlist_key: string; kind: string; name: string; settings: Record<string, string> }>(
+    `select p.server_id, p.playlist_key, m.kind, m.name, m.settings
      from music_list_playlist p join media_server m on m.id = p.server_id
      where p.subscription_id = $1`,
     [subscriptionId],
   );
   for (const r of rows) {
     const s = openFields(r.settings) as Record<string, string>;
+    const serverRow: ServerRow = { id: r.server_id, kind: r.kind as ServerRow['kind'], name: r.name, settings: s as unknown as ServerRow['settings'] };
     try {
-      if (r.kind === 'plex' && s.url && s.token) await new PlexServer({ url: s.url, token: s.token, fetch: f }).deletePlaylist(r.playlist_key);
-      else if ((r.kind === 'jellyfin' || r.kind === 'emby') && s.url && s.apiKey) await new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: r.kind, fetch: f }).deletePlaylist(r.playlist_key);
-      else if (r.kind === 'subsonic' && s.url && s.username && s.password) await new SubsonicServer({ url: s.url, username: s.username, password: s.password, fetch: f }).deletePlaylist(r.playlist_key);
+      if (r.kind === 'plex' && s.url && s.token) await withPlex(db, serverRow, f, (plex) => plex.deletePlaylist(r.playlist_key));
+      else if ((r.kind === 'jellyfin' || r.kind === 'emby') && s.url && (s.apiKey || s.username)) await (connect(serverRow, f) as JellyfinServer).deletePlaylist(r.playlist_key);
+      else if (r.kind === 'subsonic' && s.url && s.username && s.password) await (connect(serverRow, f) as SubsonicServer).deletePlaylist(r.playlist_key);
     } catch { /* best-effort cleanup */ }
   }
   const { rows: cleanupRows } = await db.query<{ key: string; value: unknown }>(
@@ -915,14 +920,15 @@ export async function deleteMusicListPlaylists(db: pg.Pool, subscriptionId: stri
   );
   for (const cr of cleanupRows) {
     const serverId = cr.key.slice(`music.playlist.cleanup:${subscriptionId}:`.length);
-    const { rows: [srv] } = await db.query<{ kind: string; settings: Record<string, string> }>(
-      `select kind, settings from media_server where id = $1`,
+    const { rows: [srv] } = await db.query<{ kind: string; name: string; settings: Record<string, string> }>(
+      `select kind, name, settings from media_server where id = $1`,
       [serverId],
     );
     if (srv && (srv.kind === 'jellyfin' || srv.kind === 'emby')) {
       const s = openFields(srv.settings) as Record<string, string>;
-      if (s.url && s.apiKey) {
-        const jf = new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: srv.kind, fetch: f });
+      if (s.url && (s.apiKey || s.username)) {
+        const serverRow: ServerRow = { id: serverId, kind: srv.kind as ServerRow['kind'], name: srv.name, settings: s as unknown as ServerRow['settings'] };
+        const jf = connect(serverRow, f) as JellyfinServer;
         for (const oldKey of Array.isArray(cr.value) ? (cr.value as string[]) : []) {
           await jf.deletePlaylist(oldKey).catch(() => undefined);
         }
@@ -1562,14 +1568,18 @@ export async function syncSmartMusicMix(
     await withSmartMixServerLock(settingKey, async () => {
       const saved = await getSetting<{ playlistKey?: string }>(db, settingKey);
       let playlistKey = saved?.playlistKey ?? '';
+      const serverRow: ServerRow = { id: srv.id, kind: srv.kind, name: srv.name, settings: s as unknown as ServerRow['settings'] };
+      const hasJfAuth = Boolean(s.url && (s.apiKey || s.username));
       try {
-        if (srv.kind === 'plex' && s.url && s.token && s.machineId) {
-          const plex = new PlexServer({ url: s.url, token: s.token, fetch: f });
-          playlistKey = playlistKey
-            ? await plex.replaceAudioPlaylist(playlistKey, s.machineId, keys, { title })
-            : await plex.createAudioPlaylist({ machineId: s.machineId, title, keys });
-        } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && s.url && s.apiKey) {
-          const jf = new JellyfinServer({ url: s.url, apiKey: s.apiKey, flavor: srv.kind, fetch: f });
+        if (srv.kind === 'plex' && s.url && s.token) {
+          playlistKey = await withPlex(db, serverRow, f, async (plex) => {
+            const machineId = serverRow.settings.machineId ?? (await plex.identity()).machineIdentifier;
+            return playlistKey
+              ? plex.replaceAudioPlaylist(playlistKey, machineId, keys, { title })
+              : plex.createAudioPlaylist({ machineId, title, keys });
+          });
+        } else if ((srv.kind === 'jellyfin' || srv.kind === 'emby') && hasJfAuth) {
+          const jf = connect(serverRow, f) as JellyfinServer;
           const cleanupScope = `mix:${slug}`;
           const oldKey = playlistKey;
           const newKey = await jf.createAudioPlaylist(title, keys);
@@ -1588,7 +1598,7 @@ export async function syncSmartMusicMix(
           }
           return;
         } else if (srv.kind === 'subsonic' && s.url && s.username && s.password) {
-          const subSrv = new SubsonicServer({ url: s.url, username: s.username, password: s.password, fetch: f });
+          const subSrv = connect(serverRow, f) as SubsonicServer;
           playlistKey = await subSrv.savePlaylist({ playlistId: playlistKey || null, name: title, songIds: keys });
         } else {
           return;
