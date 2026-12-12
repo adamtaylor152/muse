@@ -198,6 +198,8 @@ test('fast probe, batch enqueue, reorder, sequential execution (with 600+ files 
   assert.equal(snap.items[0].app, 'radarr');
   assert.equal(snap.items[0].progress.worksCreated, 2);
   assert.equal(snap.items[1].status, 'queued', 'Sonarr waits until Radarr completes');
+  assert.equal(snap.celebration, null, 'No celebration while items remain queued');
+  assert.deepEqual(snap.connectedServers, { plex: 0, jellyfin: 0, emby: 0, subsonic: 0 });
 
   // 5. Process second service: Sonarr (1,100 episode files across 2 shows)
   assert.equal(await processNextImportQueueItem(db, mock.fetch), true);
@@ -206,6 +208,37 @@ test('fast probe, batch enqueue, reorder, sequential execution (with 600+ files 
   assert.equal(snap.items[1].progress.worksCreated, 2);
   assert.equal(snap.items[1].progress.processedFiles, 1100);
   assert.equal(snap.summary.pct, 100);
+
+  // Celebration payload recorded automatically once all queued services complete
+  assert.ok(snap.celebration, 'Celebration should be recorded when last item finishes');
+  assert.equal(snap.celebration.dismissedAt, null);
+  assert.equal(snap.celebration.totals.services, 2);
+  assert.equal(snap.celebration.totals.movies, 2);
+  assert.equal(snap.celebration.totals.series, 2);
+  assert.equal(snap.celebration.totals.files, 1102);
+  assert.ok(snap.celebration.totals.totalSizeBytes > 0);
+  assert.equal(snap.celebration.services.length, 2);
+
+  // GET /api/import/celebration returns the same undismissed summary
+  const celRes = await app.inject({ url: '/api/import/celebration' });
+  assert.equal(celRes.statusCode, 200);
+  assert.equal(celRes.json().celebration.id, snap.celebration.id);
+
+  // Dismissing persists and clears the celebration until a future import completes
+  const dismissRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/celebration/dismiss',
+    payload: { id: snap.celebration.id },
+  });
+  assert.equal(dismissRes.statusCode, 200);
+  assert.equal(dismissRes.json().ok, true);
+  assert.equal(dismissRes.json().queue.celebration, null);
+  assert.equal((await app.inject({ url: '/api/import/celebration' })).json().celebration, null);
+
+  // Removing a single completed history row must NOT re-trigger a dismissed celebration
+  const delOne = await app.inject({ method: 'DELETE', url: `/api/import/queue/${snap.items[0].id}` });
+  assert.equal(delOne.statusCode, 200);
+  assert.equal(delOne.json().celebration, null);
 
   // Verify database contents and side-by-side sync registration (Sonarr yes, Radarr no)
   const fileCount = (await db.query<{ n: number }>(`select count(*)::int as n from file`)).rows[0]!.n;
@@ -342,9 +375,11 @@ test('seerr probe + staged tautulli upload queue sequentially and enforce admin 
     const guestLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'viewer_iq', password: 'password123' } });
     const guestCookie = guestLogin.headers['set-cookie']!.toString().split(';')[0]!;
 
-    // Non-admin blocked from probe & queue endpoints
+    // Non-admin blocked from probe, queue, and celebration endpoints
     assert.equal((await app.inject({ method: 'GET', url: '/api/import/queue', headers: { cookie: guestCookie } })).statusCode, 403);
     assert.equal((await app.inject({ method: 'POST', url: '/api/import/probe', headers: { cookie: guestCookie }, payload: { app: 'seerr', configDir: seerrDir } })).statusCode, 403);
+    assert.equal((await app.inject({ method: 'GET', url: '/api/import/celebration', headers: { cookie: guestCookie } })).statusCode, 403);
+    assert.equal((await app.inject({ method: 'POST', url: '/api/import/celebration/dismiss', headers: { cookie: guestCookie }, payload: {} })).statusCode, 403);
 
     // Admin probes Seerr fast
     const seerrProbe = await app.inject({
@@ -393,6 +428,20 @@ test('seerr probe + staged tautulli upload queue sequentially and enforce admin 
     assert.equal(seerrDone.progress.requests, 1);
     assert.equal(tautulliDone.status, 'completed');
     assert.equal(tautulliDone.progress.plays, 1);
+    assert.equal(finalSnap.connectedServers.plex, 1);
+    assert.ok(finalSnap.celebration);
+    assert.equal(finalSnap.celebration.totals.requests, 1);
+    assert.equal(finalSnap.celebration.totals.plays, 1);
+
+    // Queueing a new service clears any prior undismissed celebration until the new wave finishes
+    const enqNext = await app.inject({
+      method: 'POST',
+      url: '/api/import/queue',
+      headers: { cookie: adminCookie },
+      payload: { app: 'seerr', label: 'Seerr Wave 2', configDir: seerrDir, keepSyncing: false },
+    });
+    assert.equal(enqNext.statusCode, 201);
+    assert.equal(enqNext.json().queue.celebration, null);
 
     await app.close();
   } finally {

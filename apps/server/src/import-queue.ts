@@ -120,10 +120,55 @@ export type PublicImportQueueItem = {
   updatedAt: string;
 };
 
+export type ImportCelebrationService = {
+  id: string;
+  app: ImportApp;
+  label: string;
+  worksCreated: number;
+  worksMatched: number;
+  files: number;
+  plays: number;
+  requests: number;
+  indexers: number;
+  downloadClients: number;
+  elapsedSeconds: number;
+};
+
+export type ImportCelebration = {
+  id: string;
+  completedAt: string;
+  dismissedAt: string | null;
+  elapsedSeconds: number;
+  services: ImportCelebrationService[];
+  totals: {
+    services: number;
+    movies: number;
+    series: number;
+    artists: number;
+    albums: number;
+    files: number;
+    importedFiles: number;
+    plays: number;
+    requests: number;
+    indexers: number;
+    downloadClients: number;
+    totalSizeBytes: number;
+  };
+};
+
+export type ConnectedServersSummary = {
+  plex: number;
+  jellyfin: number;
+  emby: number;
+  subsonic: number;
+};
+
 export type ImportQueueSnapshot = {
   revision: number;
   paused: boolean;
   activeId: string | null;
+  celebration: ImportCelebration | null;
+  connectedServers: ConnectedServersSummary;
   summary: {
     total: number;
     queued: number;
@@ -172,6 +217,7 @@ const APP_DEFAULT_LABELS: Record<ImportApp, string> = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PAUSED_SETTING_KEY = 'importQueue.paused';
+const CELEBRATION_SETTING_KEY = 'importQueue.celebration';
 const ENQUEUE_LOCK_KEY = 'muse:import_queue:enqueue';
 
 const queueWake = new EventEmitter();
@@ -320,16 +366,127 @@ function sanitizeError(err: unknown, cfg?: StoredSourceConfig): string {
   return msg.slice(0, 400);
 }
 
+/** Builds and persists a celebration summary once every active/queued/paused/failed import in the wave has finished cleanly. */
+async function maybeRecordImportCelebration(db: pg.Pool): Promise<ImportCelebration | null> {
+  const { rows: remaining } = await db.query<{ n: number }>(
+    `select count(*)::int as n from import_queue where status in ('queued', 'running', 'paused', 'failed')`,
+  );
+  if ((remaining[0]?.n ?? 0) > 0) return null;
+
+  const { rows: completedRows } = await db.query<ImportQueueRow>(
+    `select id, position, app, label, source_config, keep_syncing, status, phase, progress, error, started_at, finished_at, created_at, updated_at
+     from import_queue
+     where status = 'completed'
+     order by position asc, created_at asc`,
+  );
+  if (!completedRows.length) return null;
+
+  const [worksRes, filesRes] = await Promise.all([
+    db.query<{ movies: number; series: number; artists: number; albums: number }>(
+      `select
+         count(*) filter (where kind = 'movie')::int as movies,
+         count(*) filter (where kind = 'series')::int as series,
+         count(*) filter (where kind = 'artist')::int as artists,
+         count(*) filter (where kind = 'album')::int as albums
+       from work
+       where added_at is not null and status = 'active'`,
+    ),
+    db.query<{ files: number; totalBytes: number }>(
+      `select count(*)::int as files, coalesce(sum(size), 0)::float8 as "totalBytes" from file`,
+    ),
+  ]);
+
+  let minStart = Infinity;
+  let maxFinish = -Infinity;
+  let importedFiles = 0;
+  let plays = 0;
+  let requests = 0;
+  let indexers = 0;
+  let downloadClients = 0;
+
+  const services: ImportCelebrationService[] = completedRows.map((row) => {
+    const p = defaultProgress(row.progress);
+    const sAt = row.started_at ? Date.parse(row.started_at) : NaN;
+    const fAt = row.finished_at ? Date.parse(row.finished_at) : NaN;
+    if (Number.isFinite(sAt) && sAt < minStart) minStart = sAt;
+    if (Number.isFinite(fAt) && fAt > maxFinish) maxFinish = fAt;
+    const elapsedSeconds = Number.isFinite(sAt) && Number.isFinite(fAt) && fAt >= sAt ? Math.max(1, Math.round((fAt - sAt) / 1000)) : 1;
+    importedFiles += p.processedFiles;
+    plays += p.plays;
+    requests += p.requests;
+    indexers += p.indexers;
+    downloadClients += p.downloadClients;
+    return {
+      id: row.id,
+      app: row.app,
+      label: row.label,
+      worksCreated: p.worksCreated,
+      worksMatched: p.worksMatched,
+      files: p.processedFiles,
+      plays: p.plays,
+      requests: p.requests,
+      indexers: p.indexers,
+      downloadClients: p.downloadClients,
+      elapsedSeconds,
+    };
+  });
+
+  const elapsedSeconds =
+    Number.isFinite(minStart) && Number.isFinite(maxFinish) && maxFinish >= minStart
+      ? Math.max(1, Math.round((maxFinish - minStart) / 1000))
+      : services.reduce((acc, s) => acc + s.elapsedSeconds, 0);
+
+  const w = worksRes.rows[0] ?? { movies: 0, series: 0, artists: 0, albums: 0 };
+  const f = filesRes.rows[0] ?? { files: 0, totalBytes: 0 };
+
+  const celebration: ImportCelebration = {
+    id: randomUUID(),
+    completedAt: new Date().toISOString(),
+    dismissedAt: null,
+    elapsedSeconds,
+    services,
+    totals: {
+      services: services.length,
+      movies: w.movies,
+      series: w.series,
+      artists: w.artists,
+      albums: w.albums,
+      files: Math.max(f.files, importedFiles),
+      importedFiles,
+      plays,
+      requests,
+      indexers,
+      downloadClients,
+      totalSizeBytes: Number(f.totalBytes) || 0,
+    },
+  };
+
+  await setSetting(db, CELEBRATION_SETTING_KEY, celebration);
+  return celebration;
+}
+
 /** Returns the sanitized sequential import queue snapshot (credentials are never included). */
 export async function getImportQueueSnapshot(db: pg.Pool): Promise<ImportQueueSnapshot> {
-  const [paused, { rows }] = await Promise.all([
+  const [paused, rawCelebration, { rows }, { rows: serverRows }] = await Promise.all([
     getSetting<boolean>(db, PAUSED_SETTING_KEY),
+    getSetting<ImportCelebration | null>(db, CELEBRATION_SETTING_KEY),
     db.query<ImportQueueRow>(
       `select id, position, app, label, source_config, keep_syncing, status, phase, progress, error, started_at, finished_at, created_at, updated_at
        from import_queue
        order by position asc, created_at asc`,
     ),
+    db.query<{ kind: string; n: number }>(`select kind, count(*)::int as n from media_server group by kind`),
   ]);
+
+  const connectedServers: ConnectedServersSummary = { plex: 0, jellyfin: 0, emby: 0, subsonic: 0 };
+  for (const s of serverRows) {
+    if (s.kind === 'plex') connectedServers.plex = s.n;
+    else if (s.kind === 'jellyfin') connectedServers.jellyfin = s.n;
+    else if (s.kind === 'emby') connectedServers.emby = s.n;
+    else if (s.kind === 'subsonic') connectedServers.subsonic = s.n;
+  }
+
+  const celebration = rawCelebration && !rawCelebration.dismissedAt ? rawCelebration : null;
 
   const items = rows.map(toPublicItem);
   let queued = 0;
@@ -381,6 +538,8 @@ export async function getImportQueueSnapshot(db: pg.Pool): Promise<ImportQueueSn
     revision: snapshotRevision,
     paused: Boolean(paused),
     activeId,
+    celebration,
+    connectedServers,
     summary: {
       total: items.length,
       queued,
@@ -553,6 +712,8 @@ export async function enqueueImportServices(
     if (startImmediately) {
       await setSetting(client, PAUSED_SETTING_KEY, false);
     }
+    // Clear any prior celebration so the new import wave generates a fresh summary once all services finish.
+    await setSetting(client, CELEBRATION_SETTING_KEY, null);
     await client.query('commit');
   } catch (err) {
     await client.query('rollback').catch(() => undefined);
@@ -876,6 +1037,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
           data: progress,
         });
       }
+      await maybeRecordImportCelebration(db);
     } catch { /* keep completed status intact */ }
 
     await emitQueueSnapshot(db).catch(() => undefined);
@@ -1256,6 +1418,7 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     );
     if (!rowCount) return reply.code(404).send({ error: 'Queue item not found or not paused' });
     await setSetting(db, PAUSED_SETTING_KEY, false);
+    await setSetting(db, CELEBRATION_SETTING_KEY, null);
     wakeImportQueue();
     return emitQueueSnapshot(db);
   });
@@ -1289,6 +1452,7 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
       [req.params.id, JSON.stringify(nextProgress)],
     );
     await setSetting(db, PAUSED_SETTING_KEY, false);
+    await setSetting(db, CELEBRATION_SETTING_KEY, null);
     wakeImportQueue();
     return emitQueueSnapshot(db);
   });
@@ -1304,20 +1468,50 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     );
     if (!rowCount) return reply.code(404).send({ error: 'Queue item not found or already finished' });
     activeControllers.get(req.params.id)?.abort();
+    await maybeRecordImportCelebration(db).catch(() => undefined);
     return emitQueueSnapshot(db);
+  });
+
+  /** Fetch the undismissed next-login import completion celebration summary, if any. */
+  app.get('/api/import/celebration', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const raw = await getSetting<ImportCelebration | null>(db, CELEBRATION_SETTING_KEY);
+    return { celebration: raw && !raw.dismissedAt ? raw : null };
+  });
+
+  /** Dismiss the import completion celebration so it does not show again until a future import completes. */
+  app.post<{ Body?: { id?: string } }>('/api/import/celebration/dismiss', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: { id: { type: 'string', maxLength: 64 } },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const raw = await getSetting<ImportCelebration | null>(db, CELEBRATION_SETTING_KEY);
+    if (raw && !raw.dismissedAt && (!req.body?.id || req.body.id === raw.id)) {
+      await setSetting(db, CELEBRATION_SETTING_KEY, { ...raw, dismissedAt: new Date().toISOString() });
+    }
+    const queue = await emitQueueSnapshot(db);
+    return { ok: true, queue };
   });
 
   /** Delete an item from the import queue (aborts if currently running and removes any staged Tautulli file). */
   app.delete<{ Params: { id: string } }>('/api/import/queue/:id', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     if (!UUID_RE.test(req.params.id)) return reply.code(400).send({ error: 'Invalid queue item ID' });
-    const { rows: [deleted] } = await db.query<{ source_config: StoredSourceConfig }>(
-      `delete from import_queue where id = $1 returning source_config`,
+    const { rows: [deleted] } = await db.query<{ status: ImportQueueStatus; source_config: StoredSourceConfig }>(
+      `delete from import_queue where id = $1 returning status, source_config`,
       [req.params.id],
     );
     if (!deleted) return reply.code(404).send({ error: 'Queue item not found' });
     activeControllers.get(req.params.id)?.abort();
     await cleanupStagedFile(deleted.source_config);
+    if (deleted.status === 'queued' || deleted.status === 'running' || deleted.status === 'paused' || deleted.status === 'failed') {
+      await maybeRecordImportCelebration(db).catch(() => undefined);
+    }
     return emitQueueSnapshot(db);
   });
 }

@@ -36,6 +36,7 @@ const useStatus = () => useSyncExternalStore((l) => (subs.add(l), () => subs.del
 export const useMe = () => useStatus()?.user ?? undefined;
 export const canDo = (me: Me | undefined, role: string) => !me || me.roles.includes('admin') || me.roles.includes(role);
 export const signOut = async () => {
+  try { sessionStorage.removeItem('muse.import.sawActive'); } catch { /* ignore storage restrictions */ }
   await clearSessionOfflineCaches();
   await api('/auth/logout', { method: 'POST' });
   resetLive();
@@ -110,9 +111,13 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
     setError(undefined);
     try {
       await fn();
+      if (!setup) {
+        try { sessionStorage.removeItem('muse.import.sawActive'); } catch { /* ignore storage restrictions */ }
+      }
       if (setup) location.hash = '#/setup';
       else if (invite) location.hash = '#/';
       await refresh();
+      if (!setup) window.dispatchEvent(new Event('muse:signed-in'));
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setError((e as Error).message);
     } finally {

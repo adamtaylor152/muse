@@ -419,13 +419,15 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | POST | `/api/import/probe` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId?, label? }`: fast connection verification and lightweight library counts (~1 s even for 300k+ episode libraries, never pulls per-series/per-artist file lists). |
 | POST | `/api/import/tautulli/stage` | Admin. `?serverId&filename`: upload a raw `tautulli.db` (`application/octet-stream`), stage it on persistent storage, and return a fast SQLite probe + `stageId` ready for the sequential import queue. |
 | DELETE | `/api/import/tautulli/stage/:stageId` | Admin. Dispose an unclaimed staged `tautulli.db` upload if the user cancels before queuing. |
-| GET | `/api/import/queue` | Admin. Current sequential background import queue snapshot (`{ paused, activeId, summary, items }`), updated live via SSE `import-queue` (credentials are never returned). |
+| GET | `/api/import/queue` | Admin. Current sequential background import queue snapshot (`{ revision, paused, activeId, celebration, connectedServers, summary, items }`), updated live via SSE `import-queue` (credentials are never returned). |
 | POST | `/api/import/queue` | Admin. Queue one service or a batch (`{ items: [...], startImmediately? }`) in PostgreSQL `import_queue` (credentials encrypted at rest). Services stream in bounded chunks strictly one after another in a dedicated background runner that never blocks the main job worker. |
 | POST | `/api/import/queue/pause`, `/resume` | Admin. Pause the sequential import queue at the next safe batch checkpoint or resume it. |
 | POST | `/api/import/queue/reorder` | Admin. `{ ids: uuid[] }`: reorder queued services so smaller or priority libraries import first. |
 | DELETE | `/api/import/queue/completed` | Admin. Clear finished (`completed`, `failed`, `cancelled`) entries from the queue view. |
 | POST | `/api/import/queue/:id/pause`, `/resume`, `/retry`, `/cancel` | Admin. Pause, resume, retry (preserving batch checkpoints after transient failures unless `{ resetProgress: true }`), or cancel an individual queued/running import. |
 | DELETE | `/api/import/queue/:id` | Admin. Remove an item from the import queue (aborts if running and deletes any staged Tautulli file). |
+| GET | `/api/import/celebration` | Admin. Returns `{ celebration }` — the undismissed next-login import completion summary (services imported, library totals, files, storage size, elapsed time), or `null` if none is pending. |
+| POST | `/api/import/celebration/dismiss` | Admin. `{ id? }`: marks the persisted import completion celebration as dismissed and broadcasts an updated `import-queue` snapshot. |
 | POST | `/api/import/preview` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId? }`: legacy full dry run, changes nothing. |
 | POST | `/api/import/tautulli/upload` | Admin. `?serverId`: upload a raw `tautulli.db` (`application/octet-stream`) for legacy dry-run preview. |
 | POST | `/api/import/:id/secrets` | Admin. `{ indexers?, downloadClients? }`: fill secrets the API hid. |
