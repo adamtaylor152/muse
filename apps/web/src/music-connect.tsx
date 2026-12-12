@@ -155,7 +155,46 @@ const STATIC_PROTOCOL_OPTIONS: ReadonlyArray<{ value: StaticSpeakerProtocol; lab
   { value: 'mpd', label: 'MPD', defaultPort: '6600' },
 ];
 
-const GROUPABLE_PROTOCOLS = new Set(['sonos', 'sendspin', 'snapcast', 'squeezelite', 'wiim', 'heos', 'bluos']);
+const GROUPABLE_PROTOCOLS = new Set(['sonos', 'sendspin', 'snapcast', 'squeezelite', 'wiim', 'heos', 'bluos', 'homeassistant']);
+
+function clampUnit(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, Math.round(v * 1000) / 1000));
+}
+
+function previewGroupVolumes(
+  members: ReadonlyArray<{ id: string; volume: number }>,
+  targetVolume: number,
+  mode: 'proportional' | 'absolute' = 'proportional',
+): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!members.length) return out;
+  const target = clampUnit(targetVolume);
+  if (mode === 'absolute' || target === 0 || target === 1) {
+    for (const m of members) out.set(m.id, target);
+    return out;
+  }
+  const avg = members.reduce((acc, m) => acc + clampUnit(m.volume), 0) / members.length;
+  if (avg <= 0.001 || (avg >= 0.999 && target >= avg)) {
+    for (const m of members) out.set(m.id, target);
+    return out;
+  }
+  if (Math.abs(target - avg) < 1e-6) {
+    for (const m of members) out.set(m.id, clampUnit(m.volume));
+    return out;
+  }
+  if (target < avg) {
+    const ratio = target / avg;
+    for (const m of members) out.set(m.id, clampUnit(clampUnit(m.volume) * ratio));
+    return out;
+  }
+  const ratio = (target - avg) / (1 - avg);
+  for (const m of members) {
+    const v = clampUnit(m.volume);
+    out.set(m.id, clampUnit(v + (1 - v) * ratio));
+  }
+  return out;
+}
 
 const PROTOCOL_BADGE: Record<string, string> = {
   connect: 'Muse Connect',
@@ -715,6 +754,15 @@ export function PlayerConnectDrawer({
   const [announceText, setAnnounceText] = useState('');
   const [announceVol, setAnnounceVol] = useState('0.7');
 
+  // Multi-room group checklist editor
+  const [groupEditor, setGroupEditor] = useState<{
+    coordinatorId: string;
+    protocol: string;
+    selectedIds: string[];
+  } | null>(null);
+  // Snapshot of member volumes when dragging a master group slider so proportional drag stays smooth
+  const groupDragBaseRef = useRef<Map<string, Array<{ id: string; volume: number }>>>(new Map());
+
   useEffect(() => {
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
@@ -756,9 +804,13 @@ export function PlayerConnectDrawer({
   const sendCommand = async (playerId: string, body: Record<string, unknown>, successMsg?: string): Promise<boolean> => {
     setBusyId(playerId);
     try {
-      await api(`/music/players/${encodeURIComponent(playerId)}/command`, { json: body });
+      const res = await api<{ players?: MergedPlayerDto[] }>(`/music/players/${encodeURIComponent(playerId)}/command`, { json: body });
+      if (Array.isArray(res?.players)) {
+        setPlayers(res.players);
+      } else {
+        void loadPlayers();
+      }
       if (successMsg) toast(successMsg);
-      void loadPlayers();
       return true;
     } catch (e) {
       toast((e as Error).message);
@@ -766,6 +818,181 @@ export function PlayerConnectDrawer({
     } finally {
       setBusyId(null);
     }
+  };
+
+  const playerById = useMemo(() => new Map(players.map((p) => [p.id, p])), [players]);
+
+  const groupableClusters = useMemo(() => {
+    const byProto = new Map<string, MergedPlayerDto[]>();
+    for (const p of players) {
+      if (!p.capabilities.includes('group')) continue;
+      for (const pr of p.protocols) {
+        if (!GROUPABLE_PROTOCOLS.has(pr)) continue;
+        const list = byProto.get(pr) ?? [];
+        if (!list.some((x) => x.id === p.id)) list.push(p);
+        byProto.set(pr, list);
+      }
+    }
+    return [...byProto.entries()]
+      .filter(([, speakers]) => speakers.length >= 2)
+      .map(([protocol, speakers]) => {
+        const coordIds = new Set(speakers.map((s) => s.groupCoordinatorId).filter((id): id is string => Boolean(id)));
+        const allGrouped = coordIds.size === 1 && speakers.every((s) => Boolean(s.groupCoordinatorId));
+        const anyGrouped = speakers.some((s) => Boolean(s.groupCoordinatorId));
+        const activeCoordId = allGrouped ? [...coordIds][0]! : null;
+        return {
+          protocol,
+          label: PROTOCOL_BADGE[protocol] ?? protocol,
+          speakers,
+          allGrouped,
+          anyGrouped,
+          activeCoordId,
+        };
+      })
+      .sort((a, b) => b.speakers.length - a.speakers.length);
+  }, [players]);
+
+  const activeGroups = useMemo(() => {
+    const byCoord = new Map<string, MergedPlayerDto[]>();
+    for (const p of players) {
+      const coordId = p.groupCoordinatorId;
+      if (!coordId || !playerById.has(coordId)) continue;
+      const list = byCoord.get(coordId) ?? [];
+      if (!list.some((x) => x.id === p.id)) list.push(p);
+      byCoord.set(coordId, list);
+    }
+    const groups: Array<{
+      coordinator: MergedPlayerDto;
+      members: MergedPlayerDto[];
+      protocol: string;
+      avgVolume: number;
+      allMuted: boolean;
+      isWholeHouse: boolean;
+    }> = [];
+    for (const [coordId, rawMembers] of byCoord.entries()) {
+      const coordinator = playerById.get(coordId);
+      if (!coordinator) continue;
+      const members = rawMembers.some((m) => m.id === coordId) ? rawMembers : [coordinator, ...rawMembers];
+      if (members.length < 2) continue;
+      members.sort((a, b) => {
+        if (a.id === coordId) return -1;
+        if (b.id === coordId) return 1;
+        return a.name.localeCompare(b.name);
+      });
+      const sharedProto = coordinator.protocols.find(
+        (pr) => GROUPABLE_PROTOCOLS.has(pr) && members.every((m) => m.protocols.includes(pr)),
+      ) ?? coordinator.primaryProtocol;
+      const volMembers = members.filter((m) => m.capabilities.includes('volume'));
+      const avgVolume = volMembers.length
+        ? clampUnit(volMembers.reduce((acc, m) => acc + m.volume, 0) / volMembers.length)
+        : coordinator.volume;
+      const allMuted = members.every((m) => m.muted);
+      const cluster = groupableClusters.find((c) => c.protocol === sharedProto);
+      const isWholeHouse = Boolean(cluster && cluster.speakers.length === members.length);
+      groups.push({ coordinator, members, protocol: sharedProto, avgVolume, allMuted, isWholeHouse });
+    }
+    return groups;
+  }, [players, playerById, groupableClusters]);
+
+  const openGroupEditor = (speaker: MergedPlayerDto, preferredProtocol?: string) => {
+    const knownCoord = speaker.groupCoordinatorId ? playerById.get(speaker.groupCoordinatorId) : undefined;
+    const coord = knownCoord ?? speaker;
+    const proto = preferredProtocol
+      ?? coord.protocols.find((pr) => GROUPABLE_PROTOCOLS.has(pr) && players.filter((x) => x.capabilities.includes('group') && x.protocols.includes(pr)).length >= 2)
+      ?? coord.protocols.find((pr) => GROUPABLE_PROTOCOLS.has(pr))
+      ?? coord.primaryProtocol;
+    const currentGroup = activeGroups.find((g) => g.coordinator.id === coord.id);
+    const selectedIds = currentGroup ? currentGroup.members.map((m) => m.id) : [coord.id];
+    setGroupEditor({ coordinatorId: coord.id, protocol: proto, selectedIds });
+  };
+
+  const runGroupAction = async (
+    busyKey: string,
+    payload: { action: 'set' | 'whole-house' | 'ungroup-all'; coordinatorId?: string; memberIds?: string[]; protocol?: string },
+    successFormatter: (res: { result?: { memberIds?: string[]; joined?: string[]; left?: string[]; ungrouped?: string[]; failed?: Array<{ name?: string; playerId: string; error: string }> } }) => string,
+  ) => {
+    setBusyId(busyKey);
+    try {
+      const res = await api<{
+        players: MergedPlayerDto[];
+        result?: { memberIds?: string[]; joined?: string[]; left?: string[]; ungrouped?: string[]; failed?: Array<{ name?: string; playerId: string; error: string }> };
+      }>('/music/players/group', { json: payload });
+      if (Array.isArray(res.players)) setPlayers(res.players);
+      else void loadPlayers();
+      const msg = successFormatter(res);
+      const failedCount = res.result?.failed?.length ?? 0;
+      if (failedCount > 0) {
+        const failedNames = res.result!.failed!.map((f) => f.name ?? f.playerId).join(', ');
+        toast(`${msg} (${failedCount} failed: ${failedNames})`);
+      } else {
+        toast(msg);
+      }
+      return true;
+    } catch (e) {
+      toast((e as Error).message);
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const applyGroupEditor = async () => {
+    if (!groupEditor) return;
+    const coordName = playerById.get(groupEditor.coordinatorId)?.name ?? 'Lead room';
+    const ok = await runGroupAction(
+      'group-apply',
+      {
+        action: 'set',
+        coordinatorId: groupEditor.coordinatorId,
+        memberIds: groupEditor.selectedIds,
+        protocol: groupEditor.protocol,
+      },
+      (res) => {
+        const count = res.result?.memberIds?.length ?? groupEditor.selectedIds.length;
+        return count > 1
+          ? `Grouped ${count} rooms with ${coordName}.`
+          : `Ungrouped all rooms from ${coordName}.`;
+      },
+    );
+    if (ok) setGroupEditor(null);
+  };
+
+  const commitGroupVolume = async (
+    coordinatorId: string,
+    volume: number,
+    mode: 'proportional' | 'absolute' = 'proportional',
+  ) => {
+    groupDragBaseRef.current.delete(coordinatorId);
+    setBusyId(`gvol:${coordinatorId}`);
+    try {
+      const res = await api<{
+        players?: MergedPlayerDto[];
+        groupVolume?: { failed?: Array<{ name?: string; playerId: string; error: string }> };
+      }>(`/music/players/${encodeURIComponent(coordinatorId)}/command`, {
+        json: { action: 'group-volume', volume, volumeMode: mode },
+      });
+      if (Array.isArray(res.players)) setPlayers(res.players);
+      else void loadPlayers();
+      if (mode === 'absolute') toast(`Synced all rooms in group to ${Math.round(volume * 100)}%.`);
+      const failed = res.groupVolume?.failed ?? [];
+      if (failed.length > 0) {
+        toast(`Group volume partially failed (${failed.map((f) => f.name ?? f.playerId).join(', ')}).`);
+      }
+    } catch (e) {
+      toast((e as Error).message);
+      void loadPlayers();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleGroupMute = async (group: (typeof activeGroups)[number]) => {
+    const nextMuted = !group.allMuted;
+    await sendCommand(
+      group.coordinator.id,
+      { action: 'group-mute', muted: nextMuted },
+      nextMuted ? `Muted all ${group.members.length} rooms.` : `Unmuted all ${group.members.length} rooms.`,
+    );
   };
 
   const transferToPlayer = async (p: MergedPlayerDto) => {
@@ -1118,67 +1345,369 @@ export function PlayerConnectDrawer({
               </button>
             </div>
           ) : (
-            <div className="connect-device-list">
-              {players.map((p) => {
-                const isSelf = p.id === selfPlayerId;
-                const staticId = p.endpoints?.find((e) => e.staticConfigId)?.staticConfigId;
-                const groupProtos = p.protocols.filter((pr) => GROUPABLE_PROTOCOLS.has(pr));
-                const groupPeer = p.capabilities.includes('group')
-                  ? players.find((other) => other.id !== p.id && other.protocols.some((pr) => groupProtos.includes(pr)))
-                  : undefined;
-                return (
-                  <div key={p.id} className={`connect-device-card${isSelf ? ' is-self' : ''}${p.state === 'playing' ? ' is-playing' : ''}`}>
-                    <div className="connect-device-top">
-                      <div className="connect-device-meta">
-                        <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
-                          <strong>{p.name}{isSelf ? ' (This device)' : ''}</strong>
-                          <span className="connect-protocol-pills">
-                            {p.protocols.map((pr) => (
-                              <span key={pr} className="tag" style={{ fontSize: 10 }}>
-                                {PROTOCOL_BADGE[pr] ?? pr}
-                              </span>
-                            ))}
-                          </span>
+            <>
+              {groupableClusters.length > 0 && (
+                <div className="connect-wholehouse-bar" role="region" aria-label="Whole house multi-room controls">
+                  {groupableClusters.map((cluster) => {
+                    const busy = busyId === `whole-house:${cluster.protocol}` || busyId === `ungroup-all:${cluster.protocol}`;
+                    const defaultLead = cluster.speakers.find((s) => s.state === 'playing')
+                      ?? cluster.speakers.find((s) => s.state === 'paused')
+                      ?? cluster.speakers[0]!;
+                    return (
+                      <div key={cluster.protocol} className="connect-wholehouse-row">
+                        <div className="connect-wholehouse-info">
+                          <strong>Whole House</strong>
+                          <span className="tag" style={{ fontSize: 10 }}>{cluster.label}</span>
+                          <small className="muted">
+                            {cluster.allGrouped
+                              ? `All ${cluster.speakers.length} rooms synced`
+                              : `${cluster.speakers.length} compatible rooms`}
+                          </small>
                         </div>
-                        <small className="muted">
-                          {p.currentTrack
-                            ? `${p.state === 'playing' ? '▶' : '❚❚'} ${p.currentTrack.title} · ${p.currentTrack.artist}`
-                            : p.model || p.host}
-                        </small>
+                        <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          {!cluster.allGrouped ? (
+                            <button
+                              type="button"
+                              className="pill pill-brand pill-sm"
+                              disabled={busy}
+                              onClick={() => void runGroupAction(
+                                `whole-house:${cluster.protocol}`,
+                                { action: 'whole-house', protocol: cluster.protocol },
+                                (res) => `Whole House active — ${res.result?.memberIds?.length ?? cluster.speakers.length} ${cluster.label} rooms synced.`,
+                              )}
+                            >
+                              {busyId === `whole-house:${cluster.protocol}` ? 'Grouping…' : `Group All (${cluster.speakers.length})`}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={busy}
+                              onClick={() => void runGroupAction(
+                                `ungroup-all:${cluster.protocol}`,
+                                { action: 'ungroup-all', protocol: cluster.protocol },
+                                () => `Ungrouped all ${cluster.label} rooms.`,
+                              )}
+                            >
+                              {busyId === `ungroup-all:${cluster.protocol}` ? 'Ungrouping…' : 'Ungroup All'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="pill pill-glass pill-sm"
+                            onClick={() => openGroupEditor(defaultLead, cluster.protocol)}
+                          >
+                            Choose Rooms…
+                          </button>
+                        </div>
                       </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {groupEditor && (() => {
+                const eligibleRooms = players.filter(
+                  (p) => p.capabilities.includes('group') && p.protocols.includes(groupEditor.protocol),
+                );
+                const selectedSet = new Set([groupEditor.coordinatorId, ...groupEditor.selectedIds]);
+                const allSelected = eligibleRooms.length > 0 && eligibleRooms.every((r) => selectedSet.has(r.id));
+                const coordPlayer = playerById.get(groupEditor.coordinatorId) ?? eligibleRooms[0];
+                return (
+                  <div className="connect-group-editor" role="dialog" aria-label="Multi-room speaker group editor">
+                    <div className="connect-device-top">
                       <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
-                        {!isSelf && (
-                          <button
-                            type="button"
-                            className="pill pill-brand pill-sm"
-                            disabled={busyId === p.id || !cur}
-                            onClick={() => void transferToPlayer(p)}
-                          >
-                            {p.primaryProtocol === 'connect' ? 'Transfer' : 'Cast here'}
-                          </button>
+                        <strong>Multi-Room Group</strong>
+                        <span className="tag" style={{ fontSize: 10 }}>
+                          {PROTOCOL_BADGE[groupEditor.protocol] ?? groupEditor.protocol}
+                        </span>
+                      </div>
+                      <button type="button" className="link-btn" onClick={() => setGroupEditor(null)}>Close</button>
+                    </div>
+                    <div className="connect-group-editor-lead">
+                      <label htmlFor="muse-group-coord-select">
+                        <small className="muted">Lead speaker (audio source):</small>
+                      </label>
+                      <select
+                        id="muse-group-coord-select"
+                        className="player-xfade-select"
+                        value={groupEditor.coordinatorId}
+                        onChange={(e) => {
+                          const nextCoord = e.target.value;
+                          setGroupEditor((prev) => prev
+                            ? { ...prev, coordinatorId: nextCoord, selectedIds: [...new Set([nextCoord, ...prev.selectedIds])] }
+                            : null);
+                        }}
+                      >
+                        {eligibleRooms.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}{r.state === 'playing' ? ' (Playing)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setGroupEditor((prev) => prev
+                          ? { ...prev, selectedIds: allSelected ? [prev.coordinatorId] : eligibleRooms.map((r) => r.id) }
+                          : null)}
+                      >
+                        {allSelected ? 'Only Lead' : 'Select All (Whole House)'}
+                      </button>
+                    </div>
+                    <div className="connect-room-checklist" role="group" aria-label="Select rooms to group">
+                      {eligibleRooms.map((room) => {
+                        const isLead = room.id === groupEditor.coordinatorId;
+                        const checked = selectedSet.has(room.id);
+                        return (
+                          <label key={room.id} className={`connect-room-option${checked ? ' is-checked' : ''}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={isLead}
+                              onChange={(e) => {
+                                const on = e.target.checked;
+                                setGroupEditor((prev) => {
+                                  if (!prev) return null;
+                                  const next = new Set([prev.coordinatorId, ...prev.selectedIds]);
+                                  if (on) next.add(room.id);
+                                  else if (room.id !== prev.coordinatorId) next.delete(room.id);
+                                  return { ...prev, selectedIds: [...next] };
+                                });
+                              }}
+                            />
+                            <span className="connect-room-option-name">
+                              {room.name}
+                              {isLead && <span className="tag" style={{ fontSize: 9.5, marginLeft: 6 }}>Lead</span>}
+                            </span>
+                            <small className="muted">
+                              {room.state === 'playing' ? '▶ ' : ''}{Math.round(room.volume * 100)}%
+                            </small>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <div className="connect-group-editor-foot">
+                      <small className="muted">
+                        {selectedSet.size} of {eligibleRooms.length} rooms selected
+                        {coordPlayer ? ` · Lead: ${coordPlayer.name}` : ''}
+                      </small>
+                      <div className="toolbar" style={{ gap: 6 }}>
+                        <button type="button" className="pill pill-glass pill-sm" onClick={() => setGroupEditor(null)}>
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="pill pill-brand pill-sm"
+                          disabled={busyId === 'group-apply'}
+                          onClick={() => void applyGroupEditor()}
+                        >
+                          {busyId === 'group-apply' ? 'Applying…' : 'Apply Group'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {activeGroups.length > 0 && (
+                <div className="connect-groups-section">
+                  {activeGroups.map((group) => {
+                    const coord = group.coordinator;
+                    const volMembers = group.members.filter((m) => m.capabilities.includes('volume'));
+                    const groupBusy = busyId === `gvol:${coord.id}` || busyId === `ungroup:${coord.id}` || busyId === coord.id;
+                    return (
+                      <div key={coord.id} className="connect-group-card">
+                        <div className="connect-device-top">
+                          <div className="connect-device-meta">
+                            <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
+                              <strong>
+                                {group.isWholeHouse
+                                  ? `Whole House · ${group.members.length} rooms`
+                                  : `${coord.name} + ${group.members.length - 1} ${group.members.length - 1 === 1 ? 'room' : 'rooms'}`}
+                              </strong>
+                              <span className="tag" style={{ fontSize: 10 }}>
+                                {PROTOCOL_BADGE[group.protocol] ?? group.protocol}
+                              </span>
+                            </div>
+                            <small className="muted">
+                              {group.members.map((m) => (m.id === coord.id ? `${m.name} (Lead)` : m.name)).join(' · ')}
+                            </small>
+                          </div>
+                          <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="pill pill-brand pill-sm"
+                              disabled={groupBusy || !cur}
+                              onClick={() => void transferToPlayer(coord)}
+                            >
+                              Cast to Group
+                            </button>
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              onClick={() => openGroupEditor(coord, group.protocol)}
+                            >
+                              Edit Rooms
+                            </button>
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={groupBusy}
+                              onClick={() => void runGroupAction(
+                                `ungroup:${coord.id}`,
+                                { action: 'ungroup-all', coordinatorId: coord.id },
+                                () => `Ungrouped ${group.members.length} rooms.`,
+                              )}
+                            >
+                              Ungroup All
+                            </button>
+                          </div>
+                        </div>
+                        {volMembers.length > 0 && (
+                          <div className="connect-device-vol connect-group-master-vol">
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={groupBusy}
+                              onClick={() => void toggleGroupMute(group)}
+                              title={group.allMuted ? 'Unmute all rooms in group' : 'Mute all rooms in group'}
+                            >
+                              {group.allMuted ? 'Unmute' : 'Mute'}
+                            </button>
+                            <small className="muted" style={{ minWidth: 82 }}>
+                              Group {Math.round(group.avgVolume * 100)}%
+                            </small>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.02}
+                              value={group.avgVolume}
+                              aria-label={`${group.isWholeHouse ? 'Whole House' : coord.name} master group volume`}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                let base = groupDragBaseRef.current.get(coord.id);
+                                if (!base) {
+                                  base = volMembers.map((m) => ({ id: m.id, volume: m.volume }));
+                                  groupDragBaseRef.current.set(coord.id, base);
+                                }
+                                const nextMap = previewGroupVolumes(base, v, 'proportional');
+                                setPlayers((prev) => prev.map((x) => {
+                                  const nv = nextMap.get(x.id);
+                                  return nv !== undefined ? { ...x, volume: nv } : x;
+                                }));
+                              }}
+                              onPointerUp={(e) => void commitGroupVolume(coord.id, Number((e.target as HTMLInputElement).value), 'proportional')}
+                              onPointerCancel={() => {
+                                groupDragBaseRef.current.delete(coord.id);
+                                void loadPlayers();
+                              }}
+                              onKeyUp={(e) => {
+                                if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+                                  void commitGroupVolume(coord.id, Number((e.target as HTMLInputElement).value), 'proportional');
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={groupBusy}
+                              title="Set every room in this group to the same volume level"
+                              onClick={() => void commitGroupVolume(coord.id, group.avgVolume, 'absolute')}
+                            >
+                              Sync Levels
+                            </button>
+                          </div>
                         )}
-                        {!isSelf && (p.state === 'playing' || p.state === 'paused') && (
-                          <button
-                            type="button"
-                            className="pill pill-glass pill-sm"
-                            disabled={busyId === p.id}
-                            onClick={() => void sendCommand(p.id, { action: p.state === 'playing' ? 'pause' : 'resume' })}
-                          >
-                            {p.state === 'playing' ? 'Pause' : 'Resume'}
-                          </button>
-                        )}
-                        {!isSelf && p.primaryProtocol !== 'connect' && p.state !== 'idle' && (
-                          <button
-                            type="button"
-                            className="pill pill-glass pill-sm"
-                            disabled={busyId === p.id}
-                            onClick={() => void sendCommand(p.id, { action: 'stop' })}
-                          >
-                            Stop
-                          </button>
-                        )}
-                        {groupPeer && (
-                          p.groupCoordinatorId ? (
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="connect-device-list">
+                {players.map((p) => {
+                  const isSelf = p.id === selfPlayerId;
+                  const staticId = p.endpoints?.find((e) => e.staticConfigId)?.staticConfigId;
+                  const groupProtos = p.protocols.filter((pr) => GROUPABLE_PROTOCOLS.has(pr));
+                  const hasGroupPeer = p.capabilities.includes('group')
+                    && players.some((other) => other.id !== p.id && other.capabilities.includes('group') && other.protocols.some((pr) => groupProtos.includes(pr)));
+                  const coordObj = p.groupCoordinatorId ? playerById.get(p.groupCoordinatorId) : undefined;
+                  const isGroupLead = Boolean(p.groupCoordinatorId === p.id && (p.groupMemberIds?.length ?? 0) > 1);
+                  const isGroupFollower = Boolean(p.groupCoordinatorId && p.groupCoordinatorId !== p.id);
+                  return (
+                    <div key={p.id} className={`connect-device-card${isSelf ? ' is-self' : ''}${p.state === 'playing' ? ' is-playing' : ''}${p.groupCoordinatorId ? ' is-grouped' : ''}`}>
+                      <div className="connect-device-top">
+                        <div className="connect-device-meta">
+                          <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
+                            <strong>{p.name}{isSelf ? ' (This device)' : ''}</strong>
+                            <span className="connect-protocol-pills">
+                              {p.protocols.map((pr) => (
+                                <span key={pr} className="tag" style={{ fontSize: 10 }}>
+                                  {PROTOCOL_BADGE[pr] ?? pr}
+                                </span>
+                              ))}
+                              {isGroupLead && (
+                                <span className="tag connect-group-tag" style={{ fontSize: 10 }}>
+                                  Group Lead · {p.groupMemberIds?.length} rooms
+                                </span>
+                              )}
+                              {isGroupFollower && (
+                                <span className="tag connect-group-tag" style={{ fontSize: 10 }}>
+                                  Grouped w/ {coordObj?.name ?? 'Lead'}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          <small className="muted">
+                            {p.currentTrack
+                              ? `${p.state === 'playing' ? '▶' : '❚❚'} ${p.currentTrack.title} · ${p.currentTrack.artist}`
+                              : p.model || p.host}
+                          </small>
+                        </div>
+                        <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          {!isSelf && (
+                            <button
+                              type="button"
+                              className="pill pill-brand pill-sm"
+                              disabled={busyId === p.id || !cur}
+                              onClick={() => void transferToPlayer(p)}
+                            >
+                              {p.primaryProtocol === 'connect' ? 'Transfer' : 'Cast here'}
+                            </button>
+                          )}
+                          {!isSelf && (p.state === 'playing' || p.state === 'paused') && (
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={busyId === p.id}
+                              onClick={() => void sendCommand(p.id, { action: p.state === 'playing' ? 'pause' : 'resume' })}
+                            >
+                              {p.state === 'playing' ? 'Pause' : 'Resume'}
+                            </button>
+                          )}
+                          {!isSelf && p.primaryProtocol !== 'connect' && p.state !== 'idle' && (
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={busyId === p.id}
+                              onClick={() => void sendCommand(p.id, { action: 'stop' })}
+                            >
+                              Stop
+                            </button>
+                          )}
+                          {hasGroupPeer && (
+                            <button
+                              type="button"
+                              className="pill pill-glass pill-sm"
+                              disabled={busyId === p.id}
+                              onClick={() => openGroupEditor(p)}
+                            >
+                              {p.groupCoordinatorId ? 'Rooms…' : 'Group…'}
+                            </button>
+                          )}
+                          {isGroupFollower && (
                             <button
                               type="button"
                               className="pill pill-glass pill-sm"
@@ -1187,66 +1716,70 @@ export function PlayerConnectDrawer({
                             >
                               Ungroup
                             </button>
-                          ) : (
+                          )}
+                          {(p.capabilities.includes('announce') || p.primaryProtocol === 'connect') && (
                             <button
                               type="button"
                               className="pill pill-glass pill-sm"
-                              disabled={busyId === p.id}
-                              onClick={() => void sendCommand(p.id, { action: 'group', coordinatorId: groupPeer.id }, `Grouped ${p.name} with ${groupPeer.name}.`)}
+                              title="Send TTS or chime announcement (ducks & resumes playback)"
+                              disabled={busyId === `announce:${p.id}`}
+                              onClick={() => setAnnounceTarget(announceTarget?.id === p.id ? null : p)}
                             >
-                              Group w/ {groupPeer.name}
+                              Announce
                             </button>
-                          )
-                        )}
-                        {(p.capabilities.includes('announce') || p.primaryProtocol === 'connect') && (
-                          <button
-                            type="button"
-                            className="pill pill-glass pill-sm"
-                            title="Send TTS or chime announcement (ducks & resumes playback)"
-                            disabled={busyId === `announce:${p.id}`}
-                            onClick={() => setAnnounceTarget(announceTarget?.id === p.id ? null : p)}
-                          >
-                            Announce
-                          </button>
-                        )}
-                        {staticId && admin && (
-                          <button
-                            type="button"
-                            className="queue-icon-btn"
-                            title="Remove static speaker"
-                            aria-label={`Remove ${p.name}`}
-                            disabled={busyId === staticId}
-                            onClick={() => void removeStaticSpeaker(staticId, p.name)}
-                          >
-                            ×
-                          </button>
-                        )}
+                          )}
+                          {staticId && admin && (
+                            <button
+                              type="button"
+                              className="queue-icon-btn"
+                              title="Remove static speaker"
+                              aria-label={`Remove ${p.name}`}
+                              disabled={busyId === staticId}
+                              onClick={() => void removeStaticSpeaker(staticId, p.name)}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      {!isSelf && p.capabilities.includes('volume') && (
+                        <div className="connect-device-vol">
+                          <small className="muted" style={{ minWidth: 64 }}>
+                            {p.muted ? 'Muted' : `Vol ${Math.round(p.volume * 100)}%`}
+                          </small>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={p.volume}
+                            aria-label={`${p.name} volume`}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              setPlayers((prev) => prev.map((x) => (x.id === p.id ? { ...x, volume: v } : x)));
+                            }}
+                            onMouseUp={(e) => void sendCommand(p.id, { action: 'volume', volume: Number((e.target as HTMLInputElement).value) })}
+                            onTouchEnd={(e) => void sendCommand(p.id, { action: 'volume', volume: Number((e.target as HTMLInputElement).value) })}
+                            onKeyUp={(e) => void sendCommand(p.id, { action: 'volume', volume: Number((e.target as HTMLInputElement).value) })}
+                          />
+                          {p.capabilities.includes('mute') && (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              style={{ fontSize: 11.5 }}
+                              disabled={busyId === p.id}
+                              onClick={() => void sendCommand(p.id, { action: 'mute', muted: !p.muted })}
+                            >
+                              {p.muted ? 'Unmute' : 'Mute'}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    {!isSelf && p.capabilities.includes('volume') && (
-                      <div className="connect-device-vol">
-                        <small className="muted">Vol {Math.round(p.volume * 100)}%</small>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={p.volume}
-                          aria-label={`${p.name} volume`}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            setPlayers((prev) => prev.map((x) => (x.id === p.id ? { ...x, volume: v } : x)));
-                          }}
-                          onMouseUp={(e) => void sendCommand(p.id, { action: 'volume', volume: Number((e.target as HTMLInputElement).value) })}
-                          onTouchEnd={(e) => void sendCommand(p.id, { action: 'volume', volume: Number((e.target as HTMLInputElement).value) })}
-                          onKeyUp={(e) => void sendCommand(p.id, { action: 'volume', volume: Number((e.target as HTMLInputElement).value) })}
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            </>
           )}
         </>
       )}
