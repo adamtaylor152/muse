@@ -11,15 +11,21 @@ import com.muse360.music.database.OfflineDownloadProgress
 import com.muse360.music.database.SQLiteLibraryStore
 import com.muse360.music.database.TrackQualityFilter
 import com.muse360.music.model.BatchOfflineManifestItemRequest
+import com.muse360.music.model.ConnectCommandPayload
+import com.muse360.music.model.ConnectTrackDto
 import com.muse360.music.model.ConnectionRoute
+import com.muse360.music.model.JamSessionDto
 import com.muse360.music.model.LibraryStatsSnapshot
 import com.muse360.music.model.LyricsApiResponse
+import com.muse360.music.model.MergedPlayerDto
 import com.muse360.music.model.MobileAudioFormat
 import com.muse360.music.model.MobilePairingPayload
 import com.muse360.music.model.MobilePlatform
 import com.muse360.music.model.MobileStreamProfile
+import com.muse360.music.model.MuseSseMessage
 import com.muse360.music.model.OfflineScrobbleEntry
 import com.muse360.music.model.PairingUriParser
+import com.muse360.music.model.PlayableItem
 import com.muse360.music.model.RadioDirectoryStationDto
 import com.muse360.music.model.StoredServerSession
 import com.muse360.music.model.SyncAlbumDto
@@ -28,14 +34,19 @@ import com.muse360.music.model.SyncPlaylistDto
 import com.muse360.music.model.SyncRadioStationDto
 import com.muse360.music.model.SyncTrackDto
 import com.muse360.music.network.MuseApiClient
+import com.muse360.music.network.MuseEventStream
+import com.muse360.music.sync.MuseSyncWorker
+import com.muse360.music.widget.MuseWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -60,6 +71,9 @@ data class MuseUiState(
     val downloadFormat: MobileAudioFormat = MobileAudioFormat.OPUS,
     val downloadWifiOnly: Boolean = true,
     val maxOfflineGb: Int = 4,
+    val players: List<MergedPlayerDto> = emptyList(),
+    val jams: List<JamSessionDto> = emptyList(),
+    val activeJam: JamSessionDto? = null,
     val toastMessage: String? = null,
 ) {
     val isSignedIn: Boolean get() = session != null
@@ -82,6 +96,7 @@ class MuseAppState(private val app: Application) {
     val apiClient = MuseApiClient(sessionStore)
     val player = MuseAudioController(app, apiClient)
     val lanDiscovery = LanServerDiscovery(app)
+    private val eventStream = MuseEventStream(apiClient)
 
     private val _uiState = MutableStateFlow(MuseUiState())
     val uiState: StateFlow<MuseUiState> = _uiState.asStateFlow()
@@ -89,12 +104,23 @@ class MuseAppState(private val app: Application) {
     private var store: SQLiteLibraryStore? = null
     private var syncEngine: DeltaSyncEngine? = null
     private var offlineManager: OfflineDownloadManager? = null
+    private var connectHeartbeatJob: Job? = null
+    private var lastConnectSyncMs: Long = 0L
 
     val clientDeviceId: String = loadOrCreateClientDeviceId()
+    val selfConnectPlayerId: String get() = "connect:$clientDeviceId"
 
     init {
         player.localFileResolver = { fileId -> offlineManager?.localAudioFile(fileId) }
         player.onScrobbleReady = { entry -> scope.launch { handleCompletedPlay(entry) } }
+        player.onStateChanged = {
+            MuseWidgetProvider.updateAllWidgets(app)
+            val now = System.currentTimeMillis()
+            if (now - lastConnectSyncMs >= 2000L && _uiState.value.isSignedIn) {
+                lastConnectSyncMs = now
+                scope.launch { registerSelfOnConnect() }
+            }
+        }
     }
 
     fun bootstrap() {
@@ -144,7 +170,13 @@ class MuseAppState(private val app: Application) {
 
     fun signOut() {
         scope.launch {
+            connectHeartbeatJob?.cancel()
+            connectHeartbeatJob = null
+            eventStream.stop()
+            apiClient.unregisterConnectClient(clientDeviceId)
+            MuseSyncWorker.cancel(app)
             player.stop()
+            MuseWidgetProvider.updateAllWidgets(app)
             apiClient.signOut()
             store?.close()
             store = null
@@ -167,24 +199,254 @@ class MuseAppState(private val app: Application) {
         val route = apiClient.refreshRoute()
         _uiState.update { it.copy(activeRoute = route) }
         player.setActiveRoute(route)
+        MuseSyncWorker.schedule(app, wifiOnly = _uiState.value.downloadWifiOnly)
+        startRealtimeServices()
     }
 
-    fun syncNow() {
-        val engine = syncEngine ?: return
-        if (_uiState.value.isSyncing) return
-        scope.launch {
-            _uiState.update { it.copy(isSyncing = true, lastSyncError = null) }
-            val route = apiClient.refreshRoute()
-            _uiState.update { it.copy(activeRoute = route) }
-            player.setActiveRoute(route)
-            runCatching {
-                engine.syncNow()
-                reloadLocalCache()
-            }.onFailure { err ->
-                _uiState.update { it.copy(lastSyncError = err.message ?: "Sync failed") }
-            }
-            _uiState.update { it.copy(isSyncing = false) }
+    private fun startRealtimeServices() {
+        connectHeartbeatJob?.cancel()
+        eventStream.start(scope) { msg ->
+            scope.launch { handleSseMessage(msg) }
         }
+        connectHeartbeatJob = scope.launch {
+            while (isActive) {
+                registerSelfOnConnect()
+                refreshPlayersAndJams()
+                delay(12_000L)
+            }
+        }
+    }
+
+    fun refreshPlayersAndJams() {
+        if (!_uiState.value.isSignedIn) return
+        scope.launch {
+            runCatching { apiClient.fetchPlayers() }.getOrNull()?.let { list ->
+                _uiState.update { it.copy(players = list) }
+            }
+            runCatching { apiClient.fetchJams() }.getOrNull()?.let { jamList ->
+                _uiState.update { cur ->
+                    val active = cur.activeJam?.let { a -> jamList.firstOrNull { it.code == a.code } }
+                    cur.copy(jams = jamList, activeJam = active)
+                }
+            }
+        }
+    }
+
+    fun discoverPlayers() {
+        scope.launch {
+            runCatching { apiClient.discoverPlayers(2500) }
+                .onSuccess { list ->
+                    _uiState.update { it.copy(players = list) }
+                    showToast("Found ${list.size} speaker${if (list.size == 1) "" else "s"}")
+                }
+                .onFailure { showToast(it.message ?: "Speaker scan failed") }
+        }
+    }
+
+    fun transferPlayback(target: MergedPlayerDto) {
+        val queueDtos = currentQueueAsConnectTracks()
+        if (queueDtos.isEmpty()) return
+        val audio = player.state.value
+        scope.launch {
+            runCatching {
+                apiClient.sendPlayerCommand(
+                    target.id,
+                    ConnectCommandPayload(
+                        action = "play",
+                        queue = queueDtos,
+                        queueIndex = audio.queueState.currentIndex,
+                        positionSec = audio.currentTimeSec,
+                    ),
+                )
+                player.pause()
+                showToast("Transferred playback to ${target.name}")
+                refreshPlayersAndJams()
+            }.onFailure { showToast(it.message ?: "Transfer failed") }
+        }
+    }
+
+    fun sendSpeakerAction(playerId: String, command: ConnectCommandPayload) {
+        scope.launch {
+            runCatching {
+                apiClient.sendPlayerCommand(playerId, command)
+                refreshPlayersAndJams()
+            }.onFailure { showToast(it.message ?: "Speaker command failed") }
+        }
+    }
+
+    fun sendAnnouncement(playerId: String, text: String, volume: Double = 0.75) {
+        scope.launch {
+            val clean = text.trim()
+            runCatching {
+                apiClient.sendPlayerAnnouncement(playerId, clean.ifEmpty { null }, clean.isEmpty(), volume)
+                showToast(if (clean.isEmpty()) "Chime sent!" else "Announcement sent!")
+            }.onFailure { showToast(it.message ?: "Announcement failed") }
+        }
+    }
+
+    fun startJam() {
+        val audio = player.state.value
+        scope.launch {
+            runCatching {
+                val created = apiClient.createJam(
+                    title = "${Build.MODEL ?: "Android"} Jam",
+                    targetPlayerId = selfConnectPlayerId,
+                    queue = currentQueueAsConnectTracks(),
+                    queueIndex = audio.queueState.currentIndex,
+                    playing = audio.isPlaying,
+                    positionSec = audio.currentTimeSec,
+                )
+                _uiState.update { it.copy(activeJam = created) }
+                refreshPlayersAndJams()
+                showToast("Muse Jam started — Code ${created.code}")
+            }.onFailure { showToast(it.message ?: "Could not start Jam") }
+        }
+    }
+
+    fun joinJam(code: String) {
+        scope.launch {
+            runCatching {
+                val joined = apiClient.joinJam(code)
+                _uiState.update { it.copy(activeJam = joined) }
+                refreshPlayersAndJams()
+                showToast("Joined Jam ${joined.code}")
+            }.onFailure { showToast(it.message ?: "Could not join Jam") }
+        }
+    }
+
+    fun leaveOrEndJam() {
+        val jam = _uiState.value.activeJam ?: return
+        scope.launch {
+            runCatching { apiClient.endJam(jam.code) }
+            _uiState.update { it.copy(activeJam = null) }
+            refreshPlayersAndJams()
+            showToast("Left Muse Jam")
+        }
+    }
+
+    private suspend fun registerSelfOnConnect() {
+        if (!_uiState.value.isSignedIn) return
+        val audio = player.state.value
+        val queueDtos = currentQueueAsConnectTracks()
+        val curDto = queueDtos.getOrNull(audio.queueState.currentIndex)
+        val stateStr = if (audio.currentItem == null) "idle" else if (audio.isPlaying) "playing" else "paused"
+        runCatching {
+            apiClient.registerConnectClient(
+                clientId = clientDeviceId,
+                name = Build.MODEL ?: "Android Device",
+                deviceType = "mobile",
+                state = stateStr,
+                volume = audio.volume,
+                muted = audio.muted,
+                currentTrack = curDto,
+                positionSec = audio.currentTimeSec,
+                durationSec = audio.durationSec,
+                queue = queueDtos,
+                queueIndex = audio.queueState.currentIndex,
+            )
+            lastConnectSyncMs = System.currentTimeMillis()
+        }
+    }
+
+    private suspend fun handleSseMessage(msg: MuseSseMessage) {
+        when (msg) {
+            MuseSseMessage.PlayersUpdated -> refreshPlayersAndJams()
+            is MuseSseMessage.JamUpdated -> refreshPlayersAndJams()
+            is MuseSseMessage.ConnectAnnounce -> {
+                if (msg.targetClientId != clientDeviceId) return
+                player.handleRemoteAnnouncement(msg.announce)
+                showToast(msg.announce.text?.takeIf { it.isNotBlank() }?.let { "Announcement: $it" } ?: "Home Chime Announcement")
+            }
+            is MuseSseMessage.ConnectCommand -> {
+                if (msg.targetClientId != clientDeviceId) return
+                executeRemoteConnectCommand(msg.command, msg.fromUser)
+            }
+        }
+    }
+
+    private suspend fun executeRemoteConnectCommand(cmd: ConnectCommandPayload, fromUser: String?) {
+        when (cmd.action.lowercase()) {
+            "pause" -> player.pause()
+            "resume" -> if (!player.state.value.isPlaying) player.togglePlayPause()
+            "stop" -> player.stop()
+            "next" -> player.nextTrack(manual = true)
+            "prev", "previous" -> player.previousTrack()
+            "seek" -> cmd.positionSec?.let { player.seekTo(it) }
+            "volume" -> cmd.volume?.let { player.setVolume(it) }
+            "mute" -> cmd.muted?.let { player.setMuted(it) }
+            "play", "transfer" -> {
+                val remoteQueue = cmd.queue
+                if (!remoteQueue.isNullOrEmpty()) {
+                    val resolved = remoteQueue.mapNotNull { it.fileId?.let { fid -> store?.fetchTrack(fid) } }
+                    if (resolved.isNotEmpty()) {
+                        val idx = (cmd.queueIndex ?: 0).coerceIn(0, resolved.lastIndex)
+                        player.playTracks(resolved, idx)
+                        cmd.positionSec?.takeIf { it > 1.0 }?.let { pos ->
+                            scope.launch {
+                                delay(400L)
+                                player.seekTo(pos)
+                            }
+                        }
+                        if (!fromUser.isNullOrBlank()) showToast("Playback transferred by $fromUser")
+                    }
+                } else if (!player.state.value.isPlaying) {
+                    player.togglePlayPause()
+                }
+            }
+        }
+        registerSelfOnConnect()
+    }
+
+    private fun currentQueueAsConnectTracks(): List<ConnectTrackDto> =
+        player.state.value.queueState.items.map { item ->
+            when (item) {
+                is PlayableItem.Track -> ConnectTrackDto(
+                    key = "file:${item.track.fileId}",
+                    fileId = item.track.fileId,
+                    streamUrl = item.track.streamPath,
+                    title = item.track.title,
+                    artist = item.track.artistName,
+                    album = item.track.albumTitle,
+                    coverUrl = item.track.coverUrl,
+                    durationMs = item.track.durationMs,
+                )
+                is PlayableItem.Radio -> ConnectTrackDto(
+                    key = "radio:${item.station.id}",
+                    fileId = null,
+                    streamUrl = item.station.proxyUrl,
+                    title = item.station.name,
+                    artist = item.station.country ?: "Live Radio",
+                    album = "Internet Radio",
+                    coverUrl = item.station.favicon,
+                    durationMs = null,
+                )
+            }
+        }
+
+    fun syncNow() {
+        if (syncEngine == null || _uiState.value.isSyncing) return
+        scope.launch { syncNowSuspending() }
+    }
+
+    suspend fun syncNowSuspending(): Boolean {
+        if (syncEngine == null) {
+            val saved = apiClient.currentSession() ?: return true
+            attachSession(saved)
+        }
+        val engine = syncEngine ?: return true
+        if (_uiState.value.isSyncing) return true
+        _uiState.update { it.copy(isSyncing = true, lastSyncError = null) }
+        val route = apiClient.refreshRoute()
+        _uiState.update { it.copy(activeRoute = route) }
+        player.setActiveRoute(route)
+        val ok = runCatching {
+            engine.syncNow()
+            reloadLocalCache()
+        }.onFailure { err ->
+            _uiState.update { it.copy(lastSyncError = err.message ?: "Sync failed") }
+        }.isSuccess
+        _uiState.update { it.copy(isSyncing = false) }
+        return ok
     }
 
     suspend fun reloadLocalCache() {
