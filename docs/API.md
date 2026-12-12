@@ -268,7 +268,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/works/:id/grab` | `{ release, unitIds? \| season+episodes?, verdict?, version? }`: download a release. |
 | POST | `/api/works/:id/blocklist` | Admin. `{ title, indexer? }`: blocklist a release directly from Interactive Search without grabbing it. |
 | POST | `/api/works/:id/season/:season/search` | Admin. Queue an automatic search and grab for a single TV season. |
-| GET | `/api/queue` | Downloads in progress (including plain-English `verdict` explaining why each release was chosen). |
+| GET | `/api/queue` | Downloads in progress (respects viewer rating cap; admins see plain-English `verdict`, `release`, `error`, and `client` details while non-admins receive progress state with internal fields redacted). |
 | DELETE | `/api/queue/:id` | `?deleteData&blocklist`: cancel a download. |
 | POST | `/api/queue/:id/import` | Import a finished download now. |
 | POST | `/api/queue/:id/retry` | Admin. Blocklist a download's release, remove it from the queue, and immediately search for another release. |
@@ -286,7 +286,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/wanted` | `?tab=missing\|upgrades&type=all\|movie\|tv\|music&q&limit&offset`. |
 | GET | `/api/audit` | Admin. Unified Quality & Media Audit (`belowTarget`, `missingSrt4k`, `duplicates`, `unidentified`, and `summary`). |
 | POST | `/api/search/missing` | Search for everything missing. |
-| GET, POST, DELETE | `/api/search/bulk` | Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
+| GET, POST, DELETE | `/api/search/bulk` | Admin. Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
 | GET | `/api/blocklist` | `?limit&offset&q`. |
 | POST | `/api/blocklist/remove` | `{ ids? \| all?, search? }`. |
 | GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }`. |
@@ -436,8 +436,8 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 ### Settings, retention and backups
 | Method | Path | What it does |
 |---|---|---|
-| GET, PUT | `/api/settings/media` | `{ naming?, hardlinkOnly?, shareRuleTags? }`. |
-| GET, PUT | `/api/settings/config/:section` | One config section (see `config.ts` for sections and defaults). |
+| GET, PUT | `/api/settings/media` | Admin. `{ naming?, hardlinkOnly?, shareRuleTags? }`. |
+| GET, PUT | `/api/settings/config/:section` | Admin. One config section (see `config.ts` for sections and defaults). |
 | GET, PUT | `/api/settings/metadata-keys` | `{ tmdb?, tvdb?, omdb?, opensubtitles? }`: your own provider keys. GET only says which are set, never the values. |
 | GET, PUT | `/api/settings/retention` | `{ keepDaysAfterWatched, graceDays, collectionName, pinToHome, rescueOnPlay, autoRecycle }`. |
 | GET | `/api/retention/queue` | Current retention config plus queued (`Leaving Soon`) and `kept` titles with reclaimable bytes and days left. |
@@ -497,8 +497,8 @@ Authenticates via `X-Api-Key` header or `?apikey=` query parameter (admin key). 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/seeding/audit` | Admin. Audit all enabled torrent clients for orphaned torrents, unregistered/failing trackers, and Hit-and-Run (H&R) protected seeds (`hnrProtected`, `hnrRemainingMinutes`, `hnrRemainingRatio`). |
-| POST | `/api/seeding/enforce` | Admin. Remove completed/imported torrents that have reached their indexer's `seedRatioLimit` or `seedTimeMinutes` goal while respecting H&R minimums (`minSeedRatio`, `minSeedTimeMinutes`) and preserving hardlinked library files. |
-| DELETE | `/api/seeding/torrents/:clientId/:hash` | Admin. `?deleteData=true\|false`: remove a specific torrent from a client. |
+| POST | `/api/seeding/enforce` | Admin. Remove completed/imported torrents that have reached their indexer's `seedRatioLimit` or `seedTimeMinutes` goal while respecting H&R minimums (`minSeedRatio`, `minSeedTimeMinutes`) and preserving hardlinked library files (returns `removedItems`, non-fatal `warnings`, and `errors`). |
+| DELETE | `/api/seeding/torrents/:clientId/:hash` | Admin. `?deleteData=true\|false`: remove a specific torrent from a client (`409` if `deleteData=true` would delete files overlapping the media library). |
 | POST | `/api/seeding/cross-seed/search` | Admin. `{ workId }`: search other enabled Torznab indexers for exact/near file-size or release-name cross-seed matches. |
 | POST | `/api/seeding/cross-seed/add` | Admin. `{ downloadUrl, title, clientId?, savePath? }`: add a matching cross-seed torrent paused for data verification. |
 | GET | `/api/indexers/health` | Admin. Per-indexer daily API/grab budget usage, rolling latency, consecutive failures, and exponential cooldown status. |

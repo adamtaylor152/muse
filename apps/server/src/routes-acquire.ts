@@ -4,7 +4,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
 import { auditDownloadClient } from './integration-health.ts';
@@ -12,7 +12,7 @@ import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
-import { sealFields, sealRecord, unsealRecord } from './secrets.ts';
+import { normalizeSettingsUrlSecrets, redactUrlCredentials, sealFields, sealRecord, unsealRecord } from './secrets.ts';
 import { visibleWorks } from './library.ts';
 import { allowedRatings, certification, withinCap } from './routes-people.ts';
 
@@ -86,9 +86,22 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
   const selectRowCols = table === 'indexer' ? 'id, name, implementation, settings, options, enabled, priority' : 'id, name, implementation, settings, options, enabled, category';
   const defaults = table === 'indexer' ? INDEXER_OPTIONS : CLIENT_OPTIONS;
 
+  const redactIntegrationUrls = (obj: Record<string, unknown> | null | undefined) => {
+    if (!obj) return {};
+    const out = { ...obj };
+    for (const k of ['url', 'proxyUrl', 'flaresolverrUrl']) {
+      if (typeof out[k] === 'string' && out[k]) out[k] = redactUrlCredentials(out[k] as string);
+    }
+    return out;
+  };
+
   app.get(base, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view integrations' });
-    return (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings), options: { ...defaults, ...r.options } }));
+    return (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({
+      ...r,
+      settings: redactIntegrationUrls(redact(r.settings) as Record<string, unknown>),
+      options: redactIntegrationUrls({ ...defaults, ...r.options }),
+    }));
   });
 
   app.post<{ Body: { name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(base, {
@@ -97,7 +110,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     if (table === 'download_client' && req.body.implementation.toLowerCase() === 'slskd' && req.body.options?.addPaused === true) {
       return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
     }
-    const cleanSettings = stripClientCategory(req.body.settings);
+    const cleanSettings = normalizeSettingsUrlSecrets(stripClientCategory(req.body.settings));
     const category = table === 'download_client'
       ? (req.body.category?.trim() || (typeof req.body.settings.category === 'string' && req.body.settings.category.trim()) || 'muse')
       : undefined;
@@ -109,9 +122,10 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       return reply.code(400).send({ error: (err as Error).message });
     }
     if (!result.ok) return reply.code(400).send({ error: result.error });
+    const sealedOptions = sealFields(req.body.options ?? {});
     const { rows: [row] } = table === 'indexer'
-      ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), req.body.options ?? {}, r.enabled, req.body.priority ?? 25])
-      : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), req.body.options ?? {}, r.enabled, category]);
+      ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, req.body.priority ?? 25])
+      : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, category]);
     return reply.code(201).send({ id: row.id, ...result });
   });
 
@@ -138,15 +152,26 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     if (table === 'download_client' && cur.implementation.toLowerCase() === 'slskd' && req.body.options?.addPaused === true) {
       return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
     }
-    const incoming = stripClientCategory(
+    const rawIncoming = stripClientCategory(
       Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null))))),
     );
-    const nextOptions = { ...(cur.options ?? {}), ...(req.body.options ?? {}) };
+    // Preserve stored credentialed URL if caller echoed back its redacted placeholder.
+    if (typeof rawIncoming.url === 'string' && typeof cur.settings.url === 'string' && rawIncoming.url === redactUrlCredentials(cur.settings.url)) {
+      rawIncoming.url = cur.settings.url;
+    }
+    const mergedSettings = normalizeSettingsUrlSecrets(stripClientCategory({ ...cur.settings, ...rawIncoming }));
+    const incomingOpts: Record<string, unknown> = { ...(req.body.options ?? {}) };
+    for (const k of ['proxyUrl', 'flaresolverrUrl']) {
+      if (typeof incomingOpts[k] === 'string' && typeof cur.options?.[k] === 'string' && incomingOpts[k] === redactUrlCredentials(cur.options[k] as string)) {
+        incomingOpts[k] = cur.options[k];
+      }
+    }
+    const nextOptions = { ...(cur.options ?? {}), ...incomingOpts };
     const nextCategory = req.body.category !== undefined ? req.body.category.trim() : cur.category;
     const next: IntegrationRow = {
       ...cur,
       ...req.body,
-      settings: stripClientCategory({ ...cur.settings, ...incoming }),
+      settings: mergedSettings,
       options: nextOptions,
       ...(table === 'download_client' ? { category: nextCategory } : {}),
     };
@@ -155,7 +180,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       req.body.settings
       || req.body.enabled === true
       || (table === 'download_client' && req.body.category !== undefined && next.enabled)
-      || (table === 'indexer' && req.body.options?.flaresolverrUrl !== undefined && next.enabled),
+      || (table === 'indexer' && (req.body.options?.flaresolverrUrl !== undefined || req.body.options?.proxyUrl !== undefined) && next.enabled),
     );
     if (needsTest) {
       testResult = await test(next);
@@ -165,7 +190,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       table === 'indexer'
         ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), options = options || $6, failures = 0, disabled_until = null where id = $1`
         : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category), options = options || $6 where id = $1`,
-      [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : (req.body.category !== undefined ? nextCategory : null), req.body.options ?? {}],
+      [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : (req.body.category !== undefined ? nextCategory : null), sealFields(incomingOpts)],
     );
     if (table === 'indexer' && next.name !== cur.name) {
       await db.query(
@@ -208,13 +233,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
+    const { rows: existingRows } = await db.query<{ settings: { url?: string } }>(`select settings from indexer`);
+    const existingUrls = new Set(existingRows.map((r) => String(normalizeSettingsUrlSecrets(r.settings ?? {}).url ?? '').toLowerCase()).filter(Boolean));
     let added = 0;
     for (const i of insp.indexers) {
-      const exists = await db.query(`select 1 from indexer where settings->>'url' = $1`, [i.url]);
-      if (exists.rowCount) continue;
+      const normSettings = normalizeSettingsUrlSecrets({ url: i.url, apiKey: i.apiKey });
+      const normUrl = String(normSettings.url ?? i.url).toLowerCase();
+      if (existingUrls.has(normUrl)) continue;
+      existingUrls.add(normUrl);
       await db.query(
         `insert into indexer (name, implementation, settings, options, priority) values ($1, $2, $3, $4, $5)`,
-        [i.name, i.kind, sealFields({ url: i.url, apiKey: i.apiKey }), { ...(i.options ?? {}), managedBy: 'prowlarr' }, i.priority ?? 25],
+        [i.name, i.kind, sealFields(normSettings), sealFields({ ...(i.options ?? {}), managedBy: 'prowlarr' }), i.priority ?? 25],
       );
       added++;
     }
@@ -237,13 +266,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
+    const { rows: existingRows } = await db.query<{ settings: { url?: string } }>(`select settings from indexer`);
+    const existingUrls = new Set(existingRows.map((r) => String(normalizeSettingsUrlSecrets(r.settings ?? {}).url ?? '').toLowerCase()).filter(Boolean));
     let added = 0;
     for (const i of list) {
-      const exists = await db.query(`select 1 from indexer where settings->>'url' = $1`, [i.url]);
-      if (exists.rowCount) continue;
+      const normSettings = normalizeSettingsUrlSecrets({ url: i.url, apiKey: i.apiKey });
+      const normUrl = String(normSettings.url ?? i.url).toLowerCase();
+      if (existingUrls.has(normUrl)) continue;
+      existingUrls.add(normUrl);
       await db.query(
         `insert into indexer (name, implementation, settings, options) values ($1, $2, $3, $4)`,
-        [i.name, i.kind, sealFields({ url: i.url, apiKey: i.apiKey }), { managedBy: 'jackett', minimumSeeders: i.privacy === 'private' ? 1 : 2 }],
+        [i.name, i.kind, sealFields(normSettings), sealFields({ managedBy: 'jackett', minimumSeeders: i.privacy === 'private' ? 1 : 2 })],
       );
       added++;
     }
@@ -347,7 +380,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   const unitsFor = (workId: string, season?: number, episodes?: number[]) => unitsForSeason(db, workId, season, episodes);
 
   app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string; q?: string; fresh?: string } }>('/api/works/:id/releases', {
-    schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string' }, episode: { type: 'string' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' } } } },
+    schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string', pattern: '^\\d+$' }, episode: { type: 'string', pattern: '^\\d+$' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search indexers' });
     const key = JSON.stringify([req.params.id, req.query.season, req.query.episode, req.query.version, req.query.q?.trim()]);
@@ -417,35 +450,119 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   /** Grabs a release. `season`/`episodes` say which episodes it covers when the name doesn't (or says it wrong). */
-  app.post<{ Params: { id: string }; Body: { release: IndexerRelease; unitIds?: string[]; season?: number; episodes?: number[]; verdict?: string; version?: string | null } }>('/api/works/:id/grab', { schema: { params: uuidParam } }, async (req, reply) => {
+  app.post<{ Params: { id: string }; Body: { release: IndexerRelease; unitIds?: string[]; season?: number; episodes?: number[]; verdict?: string; version?: string | null } }>('/api/works/:id/grab', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        required: ['release'],
+        additionalProperties: false,
+        properties: {
+          release: {
+            type: 'object',
+            required: ['title', 'downloadUrl', 'protocol'],
+            properties: {
+              title: { type: 'string', minLength: 1, maxLength: 500 },
+              downloadUrl: { type: 'string', minLength: 1, maxLength: 4000, pattern: '^(https?://|magnet:|slskd://)' },
+              protocol: { enum: ['torrent', 'usenet', 'soulseek'] },
+            },
+          },
+          unitIds: { type: 'array', maxItems: 500, items: { type: 'string', format: 'uuid' } },
+          season: { type: 'integer', minimum: 0, maximum: 500 },
+          episodes: { type: 'array', maxItems: 500, items: { type: 'integer', minimum: 0, maximum: 5000 } },
+          verdict: { type: 'string', maxLength: 500 },
+          version: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] },
+        },
+      },
+    },
+  }, async (req, reply) => {
     if (req.body.version) {
       const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
       if (wk && (wk.kind === 'album' || wk.kind === 'track' || wk.kind === 'artist')) {
         return reply.code(400).send({ error: 'Extra versions are not supported for music' });
       }
     }
-    const unitIds = req.body.season !== undefined ? await unitsFor(req.params.id, req.body.season, req.body.episodes) : req.body.unitIds ?? [];
+    let unitIds: string[];
+    if (req.body.season !== undefined) {
+      unitIds = await unitsFor(req.params.id, req.body.season, req.body.episodes);
+    } else if (req.body.unitIds?.length) {
+      const uniqueIds = [...new Set(req.body.unitIds)];
+      const { rows: owned } = await db.query<{ id: string }>(
+        `select id from unit where work_id = $1 and id = any ($2::uuid[])`,
+        [req.params.id, uniqueIds],
+      );
+      if (owned.length !== uniqueIds.length) {
+        return reply.code(400).send({ error: 'One or more unitIds do not belong to this work' });
+      }
+      unitIds = uniqueIds;
+    } else {
+      unitIds = [];
+    }
     const id = await grab(db, req.params.id, unitIds, { release: req.body.release, verdict: req.body.verdict }, f, req.body.version ?? null);
     return id ? reply.code(201).send({ grabId: id }) : reply.code(409).send({ error: 'No download client for this kind of release. Add one in Settings.' });
   });
 
   // ---------- Queue ----------
-  app.get('/api/queue', async () => {
+  app.get('/api/queue', async (req) => {
+    const isAdmin = can(req.user, 'admin');
     const live = new Map(queueSnapshot().map((q) => [q.grabId, q]));
-    const { rows } = await db.query(
+    const { rows } = await db.query<{
+      id: string;
+      workId: string;
+      unitIds: string[];
+      title: string;
+      release: string | null;
+      status: string;
+      error: string | null;
+      verdict: string | null;
+      grabbedAt: Date;
+      client: string | null;
+    }>(
       `select g.id, g.work_id as "workId", g.unit_ids as "unitIds", w.title, g.release->>'title' as release, g.status, g.error, g.verdict, g.grabbed_at as "grabbedAt", c.name as client
        from grab g join work w on w.id = g.work_id left join download_client c on c.id = g.client_id
        where g.status in ('grabbed', 'downloading', 'importing') or g.updated_at > now() - interval '1 day' order by g.grabbed_at desc`,
     );
-    return rows.map((r) => ({ ...r, progress: live.get(r.id)?.progress ?? (r.status === 'imported' ? 1 : 0), etaSeconds: live.get(r.id)?.etaSeconds, state: live.get(r.id)?.state, sizeBytes: live.get(r.id)?.sizeBytes }));
+    const visible = req.user?.ratingCap
+      ? await visibleWorks(db, [...new Set(rows.map((r) => r.workId))], allowedRatings(req.user.ratingCap))
+      : null;
+    return rows
+      .filter((r) => !visible || visible.has(r.workId))
+      .map((r) => ({
+        ...r,
+        ...(isAdmin ? {} : { release: null, error: null, verdict: null, client: null }),
+        progress: live.get(r.id)?.progress ?? (r.status === 'imported' ? 1 : 0),
+        etaSeconds: live.get(r.id)?.etaSeconds,
+        state: live.get(r.id)?.state,
+        sizeBytes: live.get(r.id)?.sizeBytes,
+      }));
   });
 
   app.delete<{ Params: { id: string }; Querystring: { deleteData?: string; blocklist?: string } }>('/api/queue/:id', { schema: { params: uuidParam } }, async (req, reply) => {
-    const { rows: [g] } = await db.query(`select g.client_item_id, g.work_id, g.release, c.id as cid, c.name, c.implementation, c.settings, c.enabled from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [req.params.id]);
+    const { rows: [g] } = await db.query(`select g.status, g.client_item_id, g.work_id, g.release, c.id as cid, c.name, c.implementation, c.settings, c.enabled from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [req.params.id]);
     if (!g) return reply.code(404).send({ error: 'Not in the queue' });
+    const wantDeleteData = req.query.deleteData === 'true';
+    if (wantDeleteData && g.status === 'imported') {
+      return reply.code(409).send({ error: 'Refused to delete download data for an already imported grab' });
+    }
     if (g.cid && g.client_item_id) {
+      const cli = clientFor({ id: g.cid, name: g.name, implementation: g.implementation, settings: g.settings, enabled: g.enabled }, f);
+      let deleteData = wantDeleteData;
+      if (wantDeleteData) {
+        const [items, mappings, filesRes, rootsRes] = await Promise.all([
+          cli.list().catch(() => []),
+          pathMappings(db),
+          db.query<{ path: string }>(`select path from file`),
+          db.query<{ path: string }>(`select path from root_folder`),
+        ]);
+        const hit = items.find((i) => i.id.toLowerCase() === String(g.client_item_id).toLowerCase());
+        const libPaths = [...filesRes.rows.map((r) => r.path), ...rootsRes.rows.map((r) => r.path)];
+        if (!hit || !canSafelyDeleteDownloadData(mappings, g.cid, hit, libPaths)) {
+          return reply.code(409).send({ error: 'Refused to delete download data because its folder overlaps a library folder' });
+        }
+        deleteData = true;
+      }
       try {
-        await clientFor({ id: g.cid, name: g.name, implementation: g.implementation, settings: g.settings, enabled: g.enabled }, f).remove(g.client_item_id, req.query.deleteData === 'true');
+        await cli.remove(g.client_item_id, deleteData);
       } catch (err) {
         return reply.code(502).send({ error: `Could not cancel download in ${g.name}: ${(err as Error).message}` });
       }
@@ -459,24 +576,38 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.post<{ Params: { id: string } }>('/api/queue/:id/import', { schema: { params: uuidParam } }, async (req, reply) => {
     const item = queueSnapshot().find((q) => q.grabId === req.params.id);
     if (!item || !['completed', 'seeding'].includes(item.state)) return reply.code(409).send({ error: 'That download hasn’t finished yet' });
-    await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [req.params.id]);
-    const { rows: [g] } = await db.query<{ client_id: string }>(`select client_id from grab where id = $1`, [req.params.id]);
+    const { rows: [g] } = await db.query<{ client_id: string }>(
+      `update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported' returning client_id`,
+      [req.params.id],
+    );
+    if (!g) return reply.code(409).send({ error: 'This download has already been imported' });
     const remote = downloadRemotePath(item);
-    await enqueue(db, 'import-download', { grabId: req.params.id, path: remote && g ? await localPath(db, g.client_id, remote) : remote, remote }, { dedupeKey: `import-download:${req.params.id}` });
+    await enqueue(db, 'import-download', { grabId: req.params.id, path: remote ? await localPath(db, g.client_id, remote) : remote, remote }, { dedupeKey: `import-download:${req.params.id}` });
     return reply.code(202).send({ queued: true });
   });
 
   /** Admin: blocklist one failed/stalled grab and immediately queue a search for a replacement release. */
   app.post<{ Params: { id: string } }>('/api/queue/:id/retry', { schema: { params: uuidParam } }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can retry downloads' });
-    const { rows: [g] } = await db.query<{ work_id: string; release: { title?: string; guid?: string }; client_item_id: string | null; cid: string | null; name: string | null; implementation: string | null; settings: Record<string, unknown> | null; enabled: boolean | null }>(
-      `select g.work_id, g.release, g.client_item_id, c.id as cid, c.name, c.implementation, c.settings, c.enabled
+    const { rows: [g] } = await db.query<{ status: string; work_id: string; release: { title?: string; guid?: string }; client_item_id: string | null; cid: string | null; name: string | null; implementation: string | null; settings: Record<string, unknown> | null; enabled: boolean | null }>(
+      `select g.status, g.work_id, g.release, g.client_item_id, c.id as cid, c.name, c.implementation, c.settings, c.enabled
        from grab g left join download_client c on c.id = g.client_id where g.id = $1`,
       [req.params.id],
     );
     if (!g) return reply.code(404).send({ error: 'Not in the queue' });
+    if (g.status === 'imported') return reply.code(409).send({ error: 'Cannot retry an already imported download' });
     if (g.cid && g.client_item_id) {
-      await clientFor({ id: g.cid, name: g.name!, implementation: g.implementation!, settings: g.settings!, enabled: Boolean(g.enabled) }, f).remove(g.client_item_id, true).catch(() => undefined);
+      const cli = clientFor({ id: g.cid, name: g.name!, implementation: g.implementation!, settings: g.settings!, enabled: Boolean(g.enabled) }, f);
+      const [items, mappings, allFiles, rootsRes] = await Promise.all([
+        cli.list().catch(() => []),
+        pathMappings(db),
+        db.query<{ path: string }>(`select path from file`),
+        db.query<{ path: string }>(`select path from root_folder`),
+      ]);
+      const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
+      const libPaths = [...allFiles.rows.map((wf) => wf.path), ...rootsRes.rows.map((r) => r.path)];
+      const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, libPaths) : false;
+      await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
     }
     if (g.release?.title) {
       await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Retried from download queue')`, [g.work_id, g.release.title, g.release.guid ?? null]);
@@ -639,7 +770,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         additionalProperties: false,
         properties: {
           title: { type: 'string', minLength: 1, maxLength: 500 },
-          downloadUrl: { type: 'string', minLength: 1, maxLength: 2000 },
+          downloadUrl: { type: 'string', minLength: 1, maxLength: 2000, pattern: '^(https?://|magnet:)' },
           protocol: { enum: ['torrent', 'usenet'] },
           indexer: { type: 'string', maxLength: 200 },
           sizeBytes: { type: 'number', minimum: 0 },
@@ -884,7 +1015,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   }, async (req, reply) => {
     const { type, monitored, mine } = req.query;
     const d = (n: number) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
-    const esc = (t: string) => t.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, '\\n');
+    const esc = (t: string) => t.replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\r?\n|\r/g, '\\n');
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
     const from = d(-30);
     const to = d(180);
@@ -903,7 +1034,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   // ---------- Acquisition settings ----------
-  app.get('/api/settings/media', async () => ({ naming: { ...DEFAULT_NAMING, ...(await getSetting<Record<string, string>>(db, 'naming')) }, hardlinkOnly: Boolean(await getSetting(db, 'hardlinkOnly')), shareRuleTags: Boolean(await getSetting(db, 'shareRuleTags')) }));
+  app.get('/api/settings/media', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view media settings' });
+    return { naming: { ...DEFAULT_NAMING, ...(await getSetting<Record<string, string>>(db, 'naming')) }, hardlinkOnly: Boolean(await getSetting(db, 'hardlinkOnly')), shareRuleTags: Boolean(await getSetting(db, 'shareRuleTags')) };
+  });
   app.put<{ Body: { naming?: Record<string, string>; hardlinkOnly?: boolean; shareRuleTags?: boolean } }>('/api/settings/media', async (req) => {
     if (req.body.naming) await setSetting(db, 'naming', req.body.naming);
     if (req.body.hardlinkOnly !== undefined) await setSetting(db, 'hardlinkOnly', req.body.hardlinkOnly);
@@ -914,7 +1048,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // Behaviour settings by section (Files and import, Download handling, Release searching).
   app.get<{ Params: { section: Section } }>('/api/settings/config/:section', {
     schema: { params: { type: 'object', properties: { section: { enum: Object.keys(CONFIG) } } } },
-  }, async (req) => ({ values: await getConfig(db, req.params.section), defaults: CONFIG[req.params.section] }));
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view configuration settings' });
+    return { values: await getConfig(db, req.params.section), defaults: CONFIG[req.params.section] };
+  });
   for (const section of Object.keys(CONFIG) as Section[]) {
     app.put<{ Body: Partial<Config[typeof section]> }>(`/api/settings/config/${section}`, { schema: { body: sectionSchema(section) } },
       async (req) => ({ values: await setConfig(db, section, req.body), defaults: CONFIG[section] }));

@@ -283,7 +283,10 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return { ...b, done: n('done') + n('failed'), left, running: left > 0 };
   };
 
-  app.get('/api/search/bulk', async () => progress());
+  app.get('/api/search/bulk', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view bulk search status' });
+    return progress();
+  });
 
   /** Search many titles: the ones picked, or every title on a Wanted tab (movies not out yet are left out). */
   app.post<{ Body: { workIds?: string[]; tab?: 'missing' | 'upgrades'; type?: string; q?: string } }>('/api/search/bulk', {
@@ -446,7 +449,7 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   // A POST, so only admins can look around the server's folders.
   app.post<{ Body: { path: string } }>('/api/import-files/scan', {
-    schema: { body: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^/' } } } },
+    schema: { body: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^(/|[a-zA-Z]:[\\\\/]|\\\\\\\\)' } } } },
   }, async (req, reply) => {
     try {
       return await proposeImports(db, req.body.path);
@@ -459,7 +462,7 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     schema: { body: { type: 'object', required: ['mode', 'items'], additionalProperties: false, properties: {
       mode: { enum: ['keep', 'move'] },
       items: { type: 'array', minItems: 1, maxItems: 1000, items: { type: 'object', required: ['path', 'workId'], additionalProperties: false, properties: {
-        path: { type: 'string', pattern: '^/' }, workId: { type: 'string', format: 'uuid' }, season: { type: 'integer', minimum: 0 }, episodes: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 50 } } } },
+        path: { type: 'string', pattern: '^(/|[a-zA-Z]:[\\\\/]|\\\\\\\\)' }, workId: { type: 'string', format: 'uuid' }, season: { type: 'integer', minimum: 0 }, episodes: { type: 'array', items: { type: 'integer', minimum: 0 }, maxItems: 50 } } } },
     } } },
   }, async (req, reply) => {
     await enqueue(db, 'import-files', { items: req.body.items, mode: req.body.mode }, { priority: 10 });

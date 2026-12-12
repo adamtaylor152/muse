@@ -108,7 +108,7 @@ test('Transmission: session-id 409 retry, basic auth, add/list/remove', async ()
   assert.deepEqual(await tr.test(), { ok: true, version: '4.0.6 (38c164933e)' });
   assert.equal(stub.calls.length, 2, 'one 409 then the real call');
   assert.deepEqual(await tr.add({ url: MAGNET, category: 'tv', paused: true, savePath: '/dl' }), { id: MAGNET_HASH });
-  assert.deepEqual(bodies[1]!.arguments, { filename: MAGNET, 'download-dir': '/dl', paused: true, labels: ['tv'] });
+  assert.deepEqual(bodies.find((b) => b.method === 'torrent-add')!.arguments, { filename: MAGNET, 'download-dir': '/dl', paused: true, labels: ['tv'] });
   const items = await tr.list('tv');
   assert.deepEqual(items.map((i) => [i.id, i.state]), [['h1', 'downloading'], ['h2', 'stalled'], ['h3', 'failed']]);
   assert.deepEqual(items[0], { id: 'h1', name: 'one', sizeBytes: 100, downloadedBytes: 60, progress: 0.6, etaSeconds: 30, state: 'downloading', savePath: '/dl', category: 'tv', ratio: 0.1 });
@@ -150,7 +150,7 @@ test('Deluge: auth.login cookie, connects daemon, add with label, update_ui list
       case 'daemon.info': return ok('2.1.1');
       case 'core.add_torrent_file':
         assert.equal(params[1], Buffer.from(TORRENT).toString('base64'));
-        assert.deepEqual(params[2], { add_paused: false, download_location: '/dl' });
+        assert.deepEqual(params[2], { add_paused: false, download_location: '/dl', move_completed: false });
         return ok(TORRENT_HASH);
       case 'label.add': return json({ id, result: null, error: { message: 'Label already exists', code: 4 } });
       case 'label.set_torrent': assert.deepEqual(params, [TORRENT_HASH, 'tv']); return ok(null);
@@ -196,18 +196,35 @@ test('Deluge: re-logs in when the session expires (error code 1)', async () => {
 
 const rpcString = (s: string) => `<?xml version="1.0"?><methodResponse><params><param><value><string>${s}</string></value></param></params></methodResponse>`;
 
-test('rTorrent: XML-RPC requests, raw load with commands, multicall list', async () => {
+test('rTorrent: XML-RPC requests, safe typed add calls, multicall list', async () => {
+  const seenCalls: { method: string; body: string }[] = [];
   const stub = stubFetch(async (req) => {
     assert.equal(new URL(req.url).pathname, '/RPC2');
     assert.equal(req.headers.get('content-type'), 'text/xml');
     assert.equal(req.headers.get('authorization'), `Basic ${Buffer.from('rt:pw').toString('base64')}`);
     const body = await req.text();
-    const method = /<methodName>([^<]+)<\/methodName>/.exec(body)![1];
+    const method = /<methodName>([^<]+)<\/methodName>/.exec(body)![1]!;
+    seenCalls.push({ method, body });
     if (method === 'system.client_version') return xml(rpcString('0.9.8'));
-    if (method === 'load.raw_start') {
+    if (method === 'load.raw') {
       assert.match(body, new RegExp(`<base64>${Buffer.from(TORRENT).toString('base64')}</base64>`));
-      assert.match(body, /<string>d\.custom1\.set=tv%20shows<\/string>/);
-      assert.match(body, /<string>d\.directory\.set=&quot;\/dl\/tv&quot;<\/string>/);
+      // Must NOT interpolate untrusted commands into load.raw
+      assert.doesNotMatch(body, /d\.directory\.set=/);
+      assert.doesNotMatch(body, /d\.custom1\.set=/);
+      return xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
+    }
+    if (method === 'd.custom1.set') {
+      assert.match(body, new RegExp(`<string>${TORRENT_HASH.toUpperCase()}</string>`));
+      assert.match(body, /<string>tv%20shows<\/string>/);
+      return xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
+    }
+    if (method === 'd.directory.set') {
+      assert.match(body, new RegExp(`<string>${TORRENT_HASH.toUpperCase()}</string>`));
+      assert.match(body, /<string>\/dl\/tv<\/string>/);
+      return xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
+    }
+    if (method === 'd.start') {
+      assert.match(body, new RegExp(`<string>${TORRENT_HASH.toUpperCase()}</string>`));
       return xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
     }
     if (method === 'd.multicall2') {
@@ -230,6 +247,7 @@ test('rTorrent: XML-RPC requests, raw load with commands, multicall list', async
   const rt = new RTorrentClient({ url: 'http://rt:8000', username: 'rt', password: 'pw', fetch: stub.fetch });
   assert.deepEqual(await rt.test(), { ok: true, version: '0.9.8' });
   assert.deepEqual(await rt.add({ torrentFile: TORRENT, category: 'tv shows', savePath: '/dl/tv' }), { id: TORRENT_HASH });
+  assert.deepEqual(seenCalls.slice(1, 5).map((c) => c.method), ['load.raw', 'd.custom1.set', 'd.directory.set', 'd.start']);
   const items = await rt.list('tv shows');
   assert.deepEqual(items[0], { id: 'ab12', name: 'dl', sizeBytes: 1000, downloadedBytes: 250, progress: 0.25, state: 'downloading', ratio: 0, etaSeconds: 15, savePath: '/dl/tv', category: 'tv shows' });
   assert.deepEqual(items.map((i) => i.state), ['downloading', 'stalled', 'seeding']);

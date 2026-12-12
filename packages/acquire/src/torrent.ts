@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { send, type FetchFn } from './http.ts';
 import type { AddRequest } from './types.ts';
 
@@ -6,9 +8,11 @@ export type TorrentSource = { kind: 'magnet'; uri: string; hash: string } | { ki
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-/** Lowercase hex info hash from a magnet URI (hex or base32 btih), or undefined. */
+const MAX_TORRENT_BYTES = 10 * 1024 * 1024;
+
+/** Lowercase hex info hash from a magnet URI (hex or base32 btih, raw or percent-encoded), or undefined. */
 export function magnetInfoHash(uri: string): string | undefined {
-  const m = /xt=urn:btih:([a-z0-9]+)/i.exec(uri);
+  const m = /xt=urn(?::|%3a)btih(?::|%3a)([a-z0-9]+)/i.exec(uri);
   const v = m?.[1];
   if (!v) return undefined;
   if (/^[0-9a-f]{40}$/i.test(v)) return v.toLowerCase();
@@ -20,6 +24,108 @@ export function magnetInfoHash(uri: string): string | undefined {
     bits += idx.toString(2).padStart(5, '0');
   }
   return bits.match(/.{4}/g)!.map((b) => parseInt(b, 2).toString(16)).join('');
+}
+
+function isBlockedMetadataIp(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  // IPv4 cloud metadata & link-local (169.254.0.0/16) and Alibaba Cloud metadata (100.100.100.200).
+  if (ip.startsWith('169.254.') || ip === '100.100.100.200') return true;
+  // IPv6 cloud metadata (AWS IMDSv2) and link-local fe80::/10 (fe80..febf).
+  if (ip === 'fd00:ec2::254' || /^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+  // IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254 or WHATWG canonical ::ffff:a9fe:a9fe).
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice('::ffff:'.length);
+    if (mapped.startsWith('169.254.') || mapped === '100.100.100.200') return true;
+    const hexParts = mapped.split(':');
+    if (hexParts.length === 2) {
+      const hi = parseInt(hexParts[0]!, 16);
+      const lo = parseInt(hexParts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        if (ipv4.startsWith('169.254.') || ipv4 === '100.100.100.200') return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function assertSafeTorrentUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error('Invalid torrent URL');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`Unsupported torrent URL scheme: ${u.protocol}`);
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  // Block cloud metadata & link-local addresses while keeping LAN/Docker indexers working.
+  if (
+    isBlockedMetadataIp(host)
+    || host === 'metadata.google.internal'
+    || host === 'metadata.goog'
+    || host === 'metadata'
+    || host === 'instance-data'
+  ) {
+    throw new Error(`Blocked link-local or metadata host: ${host}`);
+  }
+  return u;
+}
+
+async function assertResolvedHostSafe(u: URL): Promise<void> {
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host || isIP(host) !== 0) return;
+  let addrs: { address: string }[];
+  try {
+    addrs = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    return; // Let fetch surface standard DNS failure.
+  }
+  for (const a of addrs) {
+    if (isBlockedMetadataIp(a.address)) {
+      throw new Error(`Blocked link-local or metadata host: ${host} (${a.address})`);
+    }
+  }
+}
+
+async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const len = Number(res.headers.get('content-length') ?? '');
+  if (Number.isFinite(len) && len > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`Torrent file exceeds maximum size (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+  }
+  if (!res.body) {
+    const data = new Uint8Array(await res.arrayBuffer());
+    if (data.byteLength > maxBytes) {
+      throw new Error(`Torrent file exceeds maximum size (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+    }
+    return data;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`Torrent file exceeds maximum size (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /** SHA-1 of the bencoded `info` dictionary, as lowercase hex. */
@@ -85,14 +191,20 @@ export async function resolveTorrent(req: AddRequest, fetchFn: FetchFn): Promise
       if (!hash) throw new Error("The magnet link doesn't contain an info hash");
       return { kind: 'magnet', uri: url, hash };
     }
-    const res = await send(fetchFn, url, { redirect: 'manual' });
+    const safeUrl = assertSafeTorrentUrl(url);
+    if (fetchFn === fetch) await assertResolvedHostSafe(safeUrl);
+    const res = await send(fetchFn, safeUrl.toString(), { redirect: 'manual' });
     const location = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && location) {
-      url = new URL(location, url).toString();
+      await res.body?.cancel().catch(() => undefined);
+      url = location.startsWith('magnet:') ? location : new URL(location, safeUrl).toString();
       continue;
     }
-    if (!res.ok) throw new Error(`Downloading the torrent failed with HTTP ${res.status}`);
-    const data = new Uint8Array(await res.arrayBuffer());
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`Downloading the torrent failed with HTTP ${res.status}`);
+    }
+    const data = await readBoundedBytes(res, MAX_TORRENT_BYTES);
     return { kind: 'file', data, hash: torrentInfoHash(data) };
   }
   throw new Error('The torrent link redirected too many times');

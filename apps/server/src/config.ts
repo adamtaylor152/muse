@@ -138,8 +138,8 @@ export const optionsSchema = (table: 'indexer' | 'download_client') => ({
       minSeedTimeMinutes: { type: 'integer', minimum: 0, maximum: 10_000_000 },
       dailyApiLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
       dailyGrabLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
-      proxyUrl: { type: 'string', maxLength: 500 },
-      flaresolverrUrl: { type: 'string', maxLength: 500 },
+      proxyUrl: { type: 'string', maxLength: 500, pattern: '^(|https?://.+)$' },
+      flaresolverrUrl: { type: 'string', maxLength: 500, pattern: '^(|https?://.+)$' },
       managedBy: { type: 'string', maxLength: 40 },
     }
     : { priority: { type: 'integer', minimum: 1, maximum: 50 }, addPaused: { type: 'boolean' }, removeCompleted: { type: 'boolean' } },

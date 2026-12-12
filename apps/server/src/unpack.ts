@@ -1,19 +1,51 @@
 // Automatic archive unpacker for scene downloads (.zip built-in via Node zlib; .rar / .7z via unrar / 7z / bsdtar).
 // Extracts safely into an isolated staging directory with strict zip-slip, symlink, CRC-32, and byte caps, cleaned up after import.
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { resolve7zCandidates, resolveBin } from './bins.ts';
 
-const execFileP = promisify(execFile);
-
-const MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MB cap for in-memory built-in zip fallback
+const MAX_ZIP_ARCHIVE_BYTES = 512 * 1024 * 1024; // 512 MB cap before reading ZIP into memory
+const MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MB cap for in-memory built-in zip extractor
+const MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GB cumulative cap across built-in ZIP entries (zip-bomb protection)
+const MAX_EXTERNAL_TOTAL_BYTES = 25 * 1024 * 1024 * 1024; // 25 GB cumulative cap for external extractors (handles 4K remux RAR sets, blocks TB bombs)
 const ARCHIVE_RE = /\.(rar|zip|7z)$/i;
 const MULTIPART_RAR_SKIP = /\.part(?!0*1\.rar$)\d+\.rar$/i;
 const STALE_UNPACK_MS = 60 * 60_000;
+
+/** Runs an external CLI with stdin closed (`ignore`) so interactive password prompts fail immediately instead of hanging. */
+function runBin(bin: string, args: string[], timeoutMs = 10 * 60_000, maxBuffer = 4 * 1024 * 1024): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise({ stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(Object.assign(new Error(`${bin} timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxBuffer) stdout += chunk.toString('utf8').slice(0, maxBuffer - stdout.length);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < maxBuffer) stderr += chunk.toString('utf8').slice(0, maxBuffer - stderr.length);
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => {
+      if (code === 0) finish();
+      else finish(Object.assign(new Error(`${bin} exited with code ${code}: ${stderr.trim().slice(0, 200)}`), { exitCode: code }));
+    });
+  });
+}
 
 /** Recursively chmods directories to 0o700 so mode-000 archive directories can always be inspected or removed cleanly. */
 async function ensureWritableTree(dir: string): Promise<void> {
@@ -84,8 +116,12 @@ export async function findArchives(root: string): Promise<string[]> {
   return out.sort();
 }
 
-/** Pure-Node built-in ZIP extractor (Store + Deflate) with zip-slip, symlink, length, and CRC-32 verification. */
+/** Pure-Node built-in ZIP extractor (Store + Deflate) with zip-slip, symlink, length, zip-bomb, and CRC-32 verification. */
 async function extractZipBuiltin(archivePath: string, destDir: string): Promise<number> {
+  const archiveStat = await stat(archivePath);
+  if (archiveStat.size > MAX_ZIP_ARCHIVE_BYTES) {
+    throw new Error(`ZIP archive exceeds built-in ${Math.round(MAX_ZIP_ARCHIVE_BYTES / (1024 * 1024))} MB limit`);
+  }
   const buf = await readFile(archivePath);
   if (buf.length < 22) return 0;
   let eocd = -1;
@@ -103,6 +139,7 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
   const resolvedDest = resolve(destDir);
   const realDest = await realpath(resolvedDest);
   let extracted = 0;
+  let totalExtractedBytes = 0;
   let pos = cdOffset;
   for (let n = 0; n < totalEntries && pos + 46 <= cdOffset + cdSize; n++) {
     if (buf.readUInt32LE(pos) !== 0x02014b50) break;
@@ -122,9 +159,12 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
     if (((extAttr >>> 16) & 0o170000) === 0o120000) continue;
     if (method !== 0 && method !== 8) continue;
     if (uncompSize > MAX_ZIP_ENTRY_BYTES) continue;
+    if (totalExtractedBytes + uncompSize > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error('ZIP archive exceeds maximum cumulative extracted size');
+    }
 
     const target = resolve(resolvedDest, name);
-    if (target !== resolvedDest && !target.startsWith(resolvedDest + sep)) continue; // block zip-slip
+    if (!target.startsWith(resolvedDest + sep)) continue; // block zip-slip and "." directory overwrite
 
     if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) continue;
     const lNameLen = buf.readUInt16LE(localOffset + 26);
@@ -135,6 +175,10 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
     const out = method === 0 ? raw : inflateRawSync(raw, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
     if (out.length !== uncompSize) {
       throw new Error(`Corrupt ZIP entry ${name}: expected ${uncompSize} bytes, got ${out.length}`);
+    }
+    totalExtractedBytes += out.length;
+    if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error('ZIP archive exceeds maximum cumulative extracted size');
     }
     if ((crc32(out) >>> 0) !== expectedCrc) {
       throw new Error(`Corrupt ZIP entry ${name}: CRC-32 mismatch`);
@@ -149,16 +193,59 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
   return extracted;
 }
 
-async function tryExternalExtract(archivePath: string, destDir: string): Promise<{ ok: boolean; missingAllTools: boolean }> {
+/** Pre-inspects an archive with external listing tools to reject path traversal, symlinks, or oversized zip bombs before extraction. */
+async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: boolean; reason?: string }> {
+  const sevenZ = resolve7zCandidates();
+  for (const bin of sevenZ) {
+    try {
+      const { stdout } = await runBin(bin, ['l', '-slt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
+      let totalSize = 0;
+      for (const block of stdout.split(/\r?\n\r?\n+/)) {
+        const pathMatch = /^Path\s*=\s*(.+)$/m.exec(block);
+        if (!pathMatch) continue;
+        const entryPath = pathMatch[1]!.trim();
+        if (entryPath === archivePath) continue;
+        if (entryPath.startsWith('/') || entryPath.startsWith('\\') || /(^|[\\/])\.\.([\\/]|$)/.test(entryPath)) {
+          return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
+        }
+        const modeMatch = /^Mode\s*=\s*(.+)$/m.exec(block);
+        const attrMatch = /^Attributes\s*=\s*(.+)$/m.exec(block);
+        const symMatch = /^Symbolic Link\s*=\s*(.+)$/m.exec(block);
+        if (symMatch || modeMatch?.[1]?.trim().startsWith('l') || /\bL\b/.test(attrMatch?.[1] ?? '')) {
+          return { unsafe: true, reason: `Blocked symlink entry: ${entryPath}` };
+        }
+        const sizeMatch = /^Size\s*=\s*(\d+)$/m.exec(block);
+        if (sizeMatch) {
+          totalSize += Number(sizeMatch[1]);
+          if (totalSize > MAX_EXTERNAL_TOTAL_BYTES) {
+            return { unsafe: true, reason: 'Archive exceeds maximum safe uncompressed size' };
+          }
+        }
+      }
+      return { unsafe: false };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      // Password-protected or unreadable archive; let extraction fallback decide or reject.
+      return { unsafe: false };
+    }
+  }
+  return { unsafe: false };
+}
+
+async function tryExternalExtract(archivePath: string, destDir: string): Promise<{ ok: boolean; missingAllTools: boolean; rejected?: boolean }> {
+  const pre = await preflightExternalArchive(archivePath);
+  if (pre.unsafe) return { ok: false, missingAllTools: false, rejected: true };
+
   const ext = extname(archivePath).toLowerCase();
   const sevenZ = resolve7zCandidates();
   const unrar = resolveBin('unrar');
   const bsdtar = resolveBin('bsdtar');
   const unzip = resolveBin('unzip');
-  const sevenZAttempts: [string, string[]][] = sevenZ.map((bin) => [bin, ['x', '-y', `-o${destDir}`, archivePath]]);
+  // Pass non-interactive password-fail flags (-p- / -P "") and disable unrar symlink extraction (-ol-).
+  const sevenZAttempts: [string, string[]][] = sevenZ.map((bin) => [bin, ['x', '-y', '-p-', `-o${destDir}`, archivePath]]);
   const attempts: [string, string[]][] = ext === '.rar'
     ? [
-        [unrar, ['x', '-o+', '-y', archivePath, `${destDir}${sep}`]],
+        [unrar, ['x', '-o+', '-y', '-p-', '-ol-', archivePath, `${destDir}${sep}`]],
         ...sevenZAttempts,
         [bsdtar, ['-xf', archivePath, '-C', destDir]],
       ]
@@ -168,7 +255,7 @@ async function tryExternalExtract(archivePath: string, destDir: string): Promise
           [bsdtar, ['-xf', archivePath, '-C', destDir]],
         ]
       : [
-          [unzip, ['-o', '-q', archivePath, '-d', destDir]],
+          [unzip, ['-o', '-q', '-P', '', archivePath, '-d', destDir]],
           ...sevenZAttempts,
         ];
 
@@ -177,7 +264,7 @@ async function tryExternalExtract(archivePath: string, destDir: string): Promise
     await removeTree(destDir);
     await mkdir(destDir, { recursive: true });
     try {
-      await execFileP(bin, args, { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024 });
+      await runBin(bin, args, 10 * 60_000, 4 * 1024 * 1024);
       await sanitizeExtractedTree(destDir);
       return { ok: true, missingAllTools: false };
     } catch (err) {
@@ -212,17 +299,31 @@ export async function unpackDownloadArchives(downloadPath: string): Promise<{ st
     const ext = extname(archive).toLowerCase();
     const archiveDest = join(stagingDir, String(i));
     try {
+      if (ext === '.zip') {
+        const archiveStat = await stat(archive).catch(() => null);
+        // Prefer the built-in ZIP extractor for archives <= 512 MB so zip-bomb, CRC-32, symlink, and zip-slip guards always run first.
+        if (archiveStat && archiveStat.size <= MAX_ZIP_ARCHIVE_BYTES) {
+          await mkdir(archiveDest, { recursive: true });
+          try {
+            const count = await extractZipBuiltin(archive, archiveDest);
+            if (count > 0) {
+              unpacked++;
+              continue;
+            }
+            await removeTree(archiveDest);
+          } catch (err) {
+            await removeTree(archiveDest);
+            // If built-in ZIP rejected an archive as a zip-bomb or corrupt CRC/size, do NOT fall back to external tools.
+            const msg = err instanceof Error ? err.message : '';
+            if (/exceeds maximum|corrupt zip/i.test(msg)) continue;
+          }
+        }
+      }
       const extRes = await tryExternalExtract(archive, archiveDest);
       if (extRes.ok) {
         unpacked++;
-      } else if (ext === '.zip') {
-        await removeTree(archiveDest);
-        await mkdir(archiveDest, { recursive: true });
-        const count = await extractZipBuiltin(archive, archiveDest);
-        if (count > 0) unpacked++;
-        else await removeTree(archiveDest);
       } else {
-        if (extRes.missingAllTools) sawMissingNonZipTool = true;
+        if (ext !== '.zip' && extRes.missingAllTools) sawMissingNonZipTool = true;
         await removeTree(archiveDest);
       }
     } catch {

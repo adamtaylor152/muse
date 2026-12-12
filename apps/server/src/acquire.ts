@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { isIP } from 'node:net';
 import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
-import { createDownloadClient, createIndexer, joinRemotePath, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
+import tls from 'node:tls';
+import { createDownloadClient, createIndexer, joinRemotePath, resolveTorrent, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
@@ -20,29 +24,285 @@ import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMapping
 type Fetch = typeof fetch;
 export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
 
+const CF_CLEARANCE_TTL_MS = 15 * 60_000;
+const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+const cfClearanceCache = new Map<string, { cookie: string; userAgent?: string; expiresAt: number }>();
+
+function normalizeFlareSolverrUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  try {
+    const u = new URL(trimmed);
+    if (u.pathname === '/' || u.pathname === '') {
+      u.pathname = '/v1';
+      return u.toString();
+    }
+    return trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
+/** Unwraps Chromium's HTML-wrapped XML response returned by FlareSolverr (e.g. `<pre>` or `#webkit-xml-viewer-source-xml`). */
+export function unwrapFlareSolverrBody(body: string): string {
+  const trimmed = body.trim();
+  if (/^<\?xml\b|^<rss\b|^<caps\b|^<error\b/i.test(trimmed)) return body;
+  const xmlViewerStart = /<div[^>]+id=["']webkit-xml-viewer-source-xml["'][^>]*>/i.exec(body);
+  if (xmlViewerStart) {
+    const rest = body.slice(xmlViewerStart.index + xmlViewerStart[0].length);
+    const rootEnd = /<\/(?:rss|caps|error)\s*>/i.exec(rest);
+    if (rootEnd) return rest.slice(0, rootEnd.index + rootEnd[0].length).trim();
+    const lastDiv = rest.lastIndexOf('</div>');
+    if (lastDiv > 0) return rest.slice(0, lastDiv).trim();
+  }
+  const pre = /<pre(?:\s[^>]*)?>([\s\S]*?)<\/pre>/i.exec(body);
+  if (pre?.[1]) {
+    const decoded = pre[1]
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&')
+      .trim();
+    if (/^<\?xml\b|^<rss\b|^<caps\b|^<error\b/i.test(decoded)) return decoded;
+  }
+  return body;
+}
+
+function stripIpv6Brackets(host: string): string {
+  return host.replace(/^\[|\]$/g, '');
+}
+
+function bodyToBuffer(body: RequestInit['body']): Buffer | undefined {
+  if (body == null) return undefined;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  return undefined;
+}
+
+/** Single-hop HTTP/HTTPS request routed through an HTTP or HTTPS proxy (using CONNECT tunnel for HTTPS targets). */
+function proxyHttpFetchOnce(proxyRaw: string, urlStr: string, init?: RequestInit, maxBytes = MAX_PROXY_RESPONSE_BYTES): Promise<Response> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const ok = (r: Response) => { if (!settled) { settled = true; resolvePromise(r); } };
+    const fail = (err: unknown) => { if (!settled) { settled = true; rejectPromise(err); } };
+
+    let proxy: URL;
+    let target: URL;
+    try {
+      proxy = new URL(proxyRaw);
+      target = new URL(urlStr);
+    } catch (err) {
+      fail(err);
+      return;
+    }
+    if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
+      fail(new Error(`Unsupported proxy scheme: ${proxy.protocol}`));
+      return;
+    }
+    const proxyHost = stripIpv6Brackets(proxy.hostname);
+    const proxyPort = Number(proxy.port || (proxy.protocol === 'https:' ? 443 : 80));
+    const proxyReqFn = proxy.protocol === 'https:' ? https.request : http.request;
+    const proxyAuth = (proxy.username || proxy.password)
+      ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}`
+      : undefined;
+    const headers: Record<string, string> = {};
+    if (init?.headers) {
+      new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
+    }
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const signal = init?.signal;
+    const reqBody = bodyToBuffer(init?.body);
+    if (reqBody && !headers['content-length']) headers['content-length'] = String(reqBody.byteLength);
+
+    const handleIncoming = (res: http.IncomingMessage) => {
+      const contentLength = Number(res.headers['content-length'] ?? '');
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        res.destroy();
+        fail(new Error(`Proxied response exceeds maximum size (${Math.round(maxBytes / (1024 * 1024))} MB)`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (c: Buffer) => {
+        total += c.length;
+        if (total > maxBytes) {
+          res.destroy();
+          fail(new Error(`Proxied response exceeds maximum size (${Math.round(maxBytes / (1024 * 1024))} MB)`));
+          return;
+        }
+        chunks.push(c);
+      });
+      res.on('error', fail);
+      res.on('end', () => {
+        try {
+          const status = res.statusCode ?? 502;
+          const resHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, item);
+            } else if (v !== undefined) {
+              resHeaders.set(k, v);
+            }
+          }
+          const body = NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks);
+          ok(new Response(body, { status, headers: resHeaders }));
+        } catch (err) {
+          fail(err);
+        }
+      });
+    };
+
+    if (target.protocol === 'http:') {
+      const req = proxyReqFn({
+        host: proxyHost,
+        port: proxyPort,
+        ...(proxy.protocol === 'https:' && isIP(proxyHost) === 0 ? { servername: proxyHost } : {}),
+        method,
+        path: target.href,
+        headers: { ...headers, host: target.host, ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}) },
+        signal: signal ?? undefined,
+      }, handleIncoming);
+      req.on('error', fail);
+      if (reqBody) req.write(reqBody);
+      req.end();
+      return;
+    }
+
+    const targetHost = stripIpv6Brackets(target.hostname);
+    const targetPort = Number(target.port || 443);
+    const connectAuthority = isIP(targetHost) === 6 ? `[${targetHost}]:${targetPort}` : `${targetHost}:${targetPort}`;
+    const connectReq = proxyReqFn({
+      host: proxyHost,
+      port: proxyPort,
+      ...(proxy.protocol === 'https:' && isIP(proxyHost) === 0 ? { servername: proxyHost } : {}),
+      method: 'CONNECT',
+      path: connectAuthority,
+      headers: { host: connectAuthority, ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}) },
+      signal: signal ?? undefined,
+    });
+    connectReq.on('error', fail);
+    connectReq.on('connect', (connectRes, socket) => {
+      if (connectRes.statusCode !== 200) {
+        socket.destroy();
+        fail(new Error(`HTTP proxy CONNECT failed (${connectRes.statusCode})`));
+        return;
+      }
+      const tlsSocket = tls.connect({
+        socket,
+        ...(isIP(targetHost) === 0 ? { servername: targetHost } : {}),
+      });
+      tlsSocket.on('error', fail);
+      const innerReq = https.request({
+        host: targetHost,
+        port: targetPort,
+        method,
+        path: `${target.pathname}${target.search}`,
+        headers: { ...headers, host: target.host },
+        createConnection: () => tlsSocket,
+        signal: signal ?? undefined,
+      }, handleIncoming);
+      innerReq.on('error', (err) => {
+        tlsSocket.destroy();
+        fail(err);
+      });
+      if (reqBody) innerReq.write(reqBody);
+      innerReq.end();
+    });
+    connectReq.end();
+  });
+}
+
+/** Routes an HTTP/HTTPS request through an HTTP(S) proxy with bounded redirect following and response size limits. */
+export async function proxyHttpFetch(proxyRaw: string, urlStr: string, init?: RequestInit, maxBytes = MAX_PROXY_RESPONSE_BYTES): Promise<Response> {
+  const redirectMode = init?.redirect ?? 'follow';
+  let currentUrl = urlStr;
+  let currentInit = init;
+  for (let hop = 0; hop < 6; hop++) {
+    const res = await proxyHttpFetchOnce(proxyRaw, currentUrl, currentInit, maxBytes);
+    if (redirectMode === 'manual') return res;
+    if (res.status < 300 || res.status >= 400) return res;
+    const loc = res.headers.get('location');
+    if (!loc) return res;
+    if (redirectMode === 'error') throw new Error(`Proxied request redirected (${res.status})`);
+    const prev = new URL(currentUrl);
+    const next = new URL(loc, prev);
+    const nextHeaders = new Headers(currentInit?.headers);
+    if (next.origin !== prev.origin) {
+      nextHeaders.delete('authorization');
+      nextHeaders.delete('cookie');
+    }
+    const method = (currentInit?.method ?? 'GET').toUpperCase();
+    const dropBody = res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST');
+    currentUrl = next.toString();
+    currentInit = {
+      ...currentInit,
+      headers: nextHeaders,
+      ...(dropBody ? { method: 'GET', body: undefined } : {}),
+    };
+  }
+  throw new Error('Proxied request redirected too many times');
+}
+
 /**
- * Wraps fetch with FlareSolverr fallback for Cloudflare-protected Torznab/Newznab endpoints.
- * When a direct GET returns HTTP 403/503 with a Cloudflare challenge, forwards it through the configured
- * FlareSolverr v1 endpoint and returns the solved response body.
+ * Wraps fetch with direct HTTP(S) proxy support and FlareSolverr fallback for Cloudflare-protected Torznab/Newznab endpoints.
+ * Caches solved `cf_clearance` cookies per (origin, proxy) and unwraps Chromium's HTML-wrapped XML responses.
  */
 export function wrapIndexerFetch(
   baseFetch: Fetch = fetch,
   opts: { flaresolverrUrl?: string; proxyUrl?: string } = {},
 ): Fetch {
-  const solver = opts.flaresolverrUrl?.trim();
+  const rawSolver = opts.flaresolverrUrl?.trim();
+  const solver = rawSolver ? normalizeFlareSolverrUrl(rawSolver) : '';
   const proxy = opts.proxyUrl?.trim();
-  if (!solver) return baseFetch;
+  if (!solver && !proxy) return baseFetch;
+
+  const directFetch = (urlStr: string, input: string | URL | Request, init?: RequestInit) => {
+    if (proxy && baseFetch === fetch && /^https?:\/\//i.test(urlStr)) {
+      const mergedInit: RequestInit = input instanceof Request
+        ? {
+            method: init?.method ?? input.method,
+            headers: init?.headers ?? input.headers,
+            signal: init?.signal ?? input.signal,
+            redirect: init?.redirect ?? input.redirect,
+            body: init?.body,
+          }
+        : (init ?? {});
+      return proxyHttpFetch(proxy, urlStr, mergedInit);
+    }
+    return baseFetch(input, init);
+  };
 
   return (async (input: string | URL | Request, init?: RequestInit) => {
-    const direct = await baseFetch(input, init);
     const urlStr = input instanceof Request ? input.url : String(input);
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    if (method !== 'GET' || (direct.status !== 403 && direct.status !== 503)) return direct;
+    let origin = '';
+    try { origin = new URL(urlStr).origin; } catch { origin = ''; }
+    const cacheKey = origin ? `${origin}\0${proxy ?? ''}` : '';
+
+    // Inject cached Cloudflare clearance cookie + User-Agent when available for this (origin, proxy).
+    const cached = cacheKey ? cfClearanceCache.get(cacheKey) : undefined;
+    let nextInit = init;
+    if (cached && cached.expiresAt > Date.now()) {
+      const merged = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (!merged.has('cookie') && cached.cookie) merged.set('cookie', cached.cookie);
+      if (cached.userAgent) merged.set('user-agent', cached.userAgent);
+      nextInit = { ...init, headers: merged };
+    } else if (cached && cacheKey) {
+      cfClearanceCache.delete(cacheKey);
+    }
+
+    const direct = await directFetch(urlStr, input, nextInit);
+    if (!solver || method !== 'GET' || (direct.status !== 403 && direct.status !== 503)) return direct;
 
     const cfMitigated = direct.headers.get('cf-mitigated')?.toLowerCase() === 'challenge';
     const text = await direct.clone().text().catch(() => '');
     const looksCloudflare = cfMitigated || /just a moment|cf-challenge|challenge-platform|cloudflare/i.test(text);
     if (!looksCloudflare) return direct;
+
+    // Cached clearance cookie is stale if Cloudflare still challenged us.
+    if (cacheKey) cfClearanceCache.delete(cacheKey);
 
     const payload: Record<string, unknown> = {
       cmd: 'request.get',
@@ -55,23 +315,63 @@ export function wrapIndexerFetch(
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(35_000),
-    });
-    if (!solved.ok) return direct;
+    }).catch(() => null);
+    if (!solved || !solved.ok) return direct;
     const json = (await solved.json().catch(() => null)) as {
       status?: string;
-      solution?: { status?: number; response?: string; headers?: Record<string, string> };
+      solution?: {
+        status?: number;
+        response?: string;
+        headers?: Record<string, string>;
+        cookies?: { name?: string; value?: string }[];
+        userAgent?: string;
+      };
     } | null;
     if (json?.status !== 'ok' || typeof json.solution?.response !== 'string') return direct;
-    return new Response(json.solution.response, {
-      status: json.solution.status ?? 200,
-      headers: { 'content-type': json.solution.headers?.['content-type'] ?? 'application/xml; charset=utf-8' },
+
+    let solvedCookieStr = '';
+    if (Array.isArray(json.solution.cookies) && json.solution.cookies.length) {
+      solvedCookieStr = json.solution.cookies
+        .filter((c) => c.name && c.value !== undefined)
+        .map((c) => `${c.name}=${c.value}`)
+        .join('; ');
+      if (cacheKey && solvedCookieStr) {
+        cfClearanceCache.set(cacheKey, {
+          cookie: solvedCookieStr,
+          userAgent: json.solution.userAgent,
+          expiresAt: Date.now() + CF_CLEARANCE_TTL_MS,
+        });
+      }
+    }
+
+    // For binary/redirect-manual requests (e.g. .torrent file fetches in resolveTorrent), replay directFetch
+    // with the freshly solved cookie + UA so raw binary bytes and `302 -> magnet:` redirects stay intact.
+    const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
+    if (redirectMode === 'manual' && solvedCookieStr) {
+      const retryHeaders = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      retryHeaders.set('cookie', solvedCookieStr);
+      if (json.solution.userAgent) retryHeaders.set('user-agent', json.solution.userAgent);
+      return directFetch(urlStr, input, { ...init, headers: retryHeaders });
+    }
+
+    const unwrapped = unwrapFlareSolverrBody(json.solution.response);
+    const solHeaders = json.solution.headers ?? {};
+    const solContentType = Object.entries(solHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+    const looksXml = unwrapped !== json.solution.response || /^<\?xml\b|^<rss\b|^<caps\b|^<error\b/i.test(unwrapped.trim());
+    const contentType = looksXml ? 'application/xml; charset=utf-8' : (solContentType ?? 'application/xml; charset=utf-8');
+    const status = json.solution.status ?? 200;
+    return new Response(NULL_BODY_STATUSES.has(status) ? null : unwrapped, {
+      status,
+      headers: { 'content-type': contentType },
     });
   }) as Fetch;
 }
 
 export const indexerFor = (r: IntegrationRow, f?: Fetch) => {
   const opts = indexerOptions(r);
-  const wrapped = opts.flaresolverrUrl ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: opts.flaresolverrUrl, proxyUrl: opts.proxyUrl }) : f;
+  const wrapped = (opts.flaresolverrUrl || opts.proxyUrl)
+    ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: opts.flaresolverrUrl, proxyUrl: opts.proxyUrl })
+    : f;
   return createIndexer(r.implementation, { ...(r.settings as { url: string; apiKey: string }), name: r.name, fetch: wrapped });
 };
 export const indexerOptions = (r: IntegrationRow): IndexerOptions => ({ ...INDEXER_OPTIONS, ...r.options });
@@ -350,7 +650,15 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
       const msg = (err as Error).message;
       await recordIndexerOutcome(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: msg }).catch(() => undefined);
       const { rows: [r] } = await db.query<{ failures: number }>(
-        `update indexer set failures = failures + 1, last_error = $2, disabled_until = now() + make_interval(hours => least(power(2, failures)::int, 24)) where id = $1 returning failures`,
+        `update indexer
+         set failures = failures + 1,
+             last_error = $2,
+             disabled_until = case
+               when failures + 1 >= 2 then now() + make_interval(hours => least(power(2, least(failures, 5))::int, 24))
+               else disabled_until
+             end
+         where id = $1
+         returning failures`,
         [row.id, msg],
       );
       await raise(db, { kind: 'indexer-failing', title: `${row.name} isn’t answering`, detail: `${msg}. MUSE will try it again later (${r?.failures ?? 1} failures in a row).`, actions: [{ label: 'Try now', action: 'indexer-retry', payload: { id: row.id } }, { label: 'Dismiss', action: 'dismiss' }], dedupeKey: `indexer:${row.id}` });
@@ -767,9 +1075,10 @@ async function scheduleAfterDelay(
   const waitMin = Math.max(1, Math.ceil(target.delay!.minutes - ageMinutes));
   const grabAfter = new Date(Date.now() + waitMin * 60000);
   if (held) {
+    const pubDate = held.release.publishedAt ? new Date(held.release.publishedAt) : null;
     const serialized = {
       ...held.release,
-      publishedAt: held.release.publishedAt ? new Date(held.release.publishedAt).toISOString() : undefined,
+      publishedAt: pubDate && !Number.isNaN(pubDate.getTime()) ? pubDate.toISOString() : undefined,
     };
     const existing = await db.query<{ id: string; release: IndexerRelease }>(
       `select id, release from pending_release where work_id = $1 and want_label = $2 and coalesce(version, '') = coalesce($3, '') and status = 'pending' limit 1`,
@@ -826,10 +1135,11 @@ async function revalidatePendingRow(
   const target = await targetFor(db, row.work_id, row.version);
   const ws = await wants(db, w, row.version, target);
   if (!ws.length) return { eligible: false };
+  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
   const parsed = parse(row.release.title);
   const want = ws.find((x) => {
     if (row.unit_ids.length > 0 && x.unitIds.length > 0 && !x.unitIds.some((u) => row.unit_ids.includes(u))) return false;
-    return matches(w, x, parsed, row.release.title);
+    return matches(w, x, parsed, row.release.title, sceneRules);
   });
   if (!want) return { eligible: false };
   if (await activeGrab(db, row.work_id, want.unitIds, row.version)) return { eligible: false };
@@ -1056,7 +1366,28 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
       throw Object.assign(new Error(slot.reason ?? `Indexer ${d.release.indexer} daily grab limit reached`), { statusCode: 429 });
     }
   }
-  const { id } = await clientFor(row, f).add({ url: d.release.downloadUrl, category: row.category, ...(clientOptions(row).addPaused ? { paused: true } : {}) });
+  const addReq: { url?: string; torrentFile?: Uint8Array; name?: string; category?: string; paused?: boolean } = {
+    url: d.release.downloadUrl,
+    name: d.release.title,
+    category: row.category,
+    ...(clientOptions(row).addPaused ? { paused: true } : {}),
+  };
+  // When the source indexer uses FlareSolverr or a proxy, fetch .torrent links through its wrapped fetch before handing to the client.
+  if (ix && d.release.protocol === 'torrent' && /^https?:\/\//i.test(d.release.downloadUrl)) {
+    const ixOpts = indexerOptions(ix);
+    if (ixOpts.flaresolverrUrl || ixOpts.proxyUrl) {
+      const ixFetch = wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: ixOpts.flaresolverrUrl, proxyUrl: ixOpts.proxyUrl });
+      const resolved = await resolveTorrent({ url: d.release.downloadUrl }, ixFetch);
+      if (resolved.kind === 'file') {
+        delete addReq.url;
+        addReq.torrentFile = resolved.data;
+      } else {
+        addReq.url = resolved.uri;
+      }
+    }
+  }
+  const { id } = await clientFor(row, f).add(addReq);
+  const pubDate = d.release.publishedAt ? new Date(d.release.publishedAt) : null;
   const { rows: [g] } = await db.query<{ id: string }>(
     `insert into grab (work_id, unit_ids, release, verdict, client_id, client_item_id) values ($1, $2, $3, $4, $5, $6) returning id`,
     [
@@ -1065,7 +1396,7 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
       {
         ...d.release,
         ...(ix ? { indexerId: ix.id, indexer: ix.name || d.release.indexer } : {}),
-        publishedAt: d.release.publishedAt ? new Date(d.release.publishedAt).toISOString() : undefined,
+        publishedAt: pubDate && !Number.isNaN(pubDate.getTime()) ? pubDate.toISOString() : undefined,
         ...(version ? { version } : {}),
       },
       d.verdict ?? null,
@@ -1158,14 +1489,14 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
       await raise(db, { kind: 'client-down', title: `Can’t reach ${row.name}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `client:${row.id}` });
       continue;
     }
-    let unfilteredItems: QueueItem[] | null = null;
-    const loadUnfiltered = async (): Promise<QueueItem[]> => {
-      if (unfilteredItems !== null) return unfilteredItems;
+    let unfilteredItems: QueueItem[] | null | undefined = undefined;
+    const loadUnfiltered = async (): Promise<QueueItem[] | null> => {
+      if (unfilteredItems !== undefined) return unfilteredItems;
       if (!row.category) {
         unfilteredItems = items;
         return unfilteredItems;
       }
-      unfilteredItems = await cli.list().catch(() => items);
+      unfilteredItems = await cli.list().catch(() => null);
       return unfilteredItems;
     };
 
@@ -1175,6 +1506,7 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
         if (g.status === 'imported') continue;
         // Check unfiltered list to detect category mismatches (e.g. missing SABnzbd/NZBGet category or manually moved torrent).
         const allItems = await loadUnfiltered();
+        if (allItems === null) continue; // transient client error — do not falsely fail the grab on this poll
         const moved = allItems.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
         if (moved) {
           item = moved;
@@ -1614,7 +1946,9 @@ export async function recycle(db: pg.Pool, path: string, root: string | null) {
   try {
     await rename(path, bin);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') return bin; // already gone: nothing to move
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return bin; // already gone: nothing to move
+    if (code !== 'EXDEV') throw err;
     await copyFile(path, bin);
     await unlink(path);
   }
@@ -1651,6 +1985,8 @@ export async function emptyRecycleBin(db: pg.Pool) {
   return removed;
 }
 
+const SAMPLE_FILE_RE = /(^|[ ._-])sample([ ._-]|$)/i;
+
 async function mediaFiles(p: string, media = VIDEO, rootReal?: string): Promise<string[]> {
   const s = await lstat(p).catch(() => undefined);
   if (!s || s.isSymbolicLink()) return [];
@@ -1666,7 +2002,7 @@ async function mediaFiles(p: string, media = VIDEO, rootReal?: string): Promise<
     if (e.isSymbolicLink()) continue;
     const full = join(p, e.name);
     if (e.isDirectory()) out.push(...(await mediaFiles(full, media, baseReal)));
-    else if (e.isFile() && media.test(e.name) && !/sample/i.test(e.name)) {
+    else if (e.isFile() && media.test(e.name) && (media !== VIDEO || !SAMPLE_FILE_RE.test(basename(e.name, extname(e.name))))) {
       const realFile = await realpath(full).catch(() => null);
       if (realFile && (realFile === baseReal || realFile.startsWith(baseReal + sep))) out.push(full);
     }
@@ -1731,10 +2067,17 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   const { rows: [g] } = await db.query<{ work_id: string; status: string; release: IndexerRelease & { version?: string }; unit_ids: string[]; client_id: string | null; client: string | null }>(
     `select g.work_id, g.status, g.release, g.unit_ids, g.client_id, c.name as client from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [grabId]);
   if (!g || g.status === 'imported') return;
+  const w = await workInfo(db, g.work_id);
+  if (!w) return;
+  if (!path) {
+    await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status <> 'imported'`, [
+      grabId,
+      'Download client did not report a file path for this completed download',
+    ]);
+    return;
+  }
   const claimed = await db.query(`update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported'`, [grabId]);
   if (!claimed.rowCount) return;
-  const w = await workInfo(db, g.work_id);
-  if (!w || !path) return;
   if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
   const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
   let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
@@ -1785,15 +2128,44 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
     : [];
   const releaseFacts = parse(g.release.title);
+  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
   const imported: string[] = [];
   for (const file of files) {
     // Facts come from the release name (richest), with the file name filling episode numbers for season packs.
     const own = parse(basename(file, extname(file)));
-    const facts = { ...releaseFacts, ...(own.episodes ? { season: own.season, episodes: own.episodes } : {}), ...(isMusicKind(w.kind) ? { file: basename(file, extname(file)) } : {}), ...(g.release.version ? { version: g.release.version } : {}) };
+    let mappedSeason = own.season ?? releaseFacts.season;
+    let mappedEpisodes = own.episodes ?? releaseFacts.episodes;
+    if (sceneRules.length) {
+      if (mappedSeason !== undefined && mappedEpisodes?.length) {
+        const pairs = mappedEpisodes.map((ep) => sceneToCanonical(sceneRules, { season: mappedSeason!, episode: ep }) ?? { season: mappedSeason!, episode: ep });
+        const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
+        if (distinctSeasons.length === 1) {
+          mappedSeason = distinctSeasons[0]!;
+          mappedEpisodes = pairs.map((p) => p.episode);
+        }
+      } else if (own.absoluteEpisodes?.length || releaseFacts.absoluteEpisodes?.length) {
+        const absList = own.absoluteEpisodes?.length ? own.absoluteEpisodes : releaseFacts.absoluteEpisodes!;
+        const pairs = absList
+          .map((abs) => sceneToCanonical(sceneRules, { absolute: abs }))
+          .filter((p): p is NonNullable<typeof p> => Boolean(p));
+        const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
+        if (pairs.length && distinctSeasons.length === 1) {
+          mappedSeason = distinctSeasons[0]!;
+          mappedEpisodes = pairs.map((p) => p.episode);
+        }
+      }
+    }
+    const facts = {
+      ...releaseFacts,
+      ...(mappedEpisodes ? { season: mappedSeason, episodes: mappedEpisodes } : {}),
+      ...(isMusicKind(w.kind) ? { file: basename(file, extname(file)) } : {}),
+      ...(g.release.version ? { version: g.release.version } : {}),
+    };
     try {
       imported.push(await importFile(db, w, file, g.release.title, facts));
     } catch (err) {
       if ((err as { code?: string }).code === 'no-root') {
+        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, (err as Error).message]);
         await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
         return;
       }
@@ -2011,6 +2383,8 @@ export type PushReleaseResult = {
  */
 export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetch): Promise<PushReleaseResult> {
   const parsed = parse(input.title);
+  const parsedPubDate = input.publishDate ? new Date(input.publishDate) : new Date();
+  const safePubDate = Number.isNaN(parsedPubDate.getTime()) ? new Date() : parsedPubDate;
   const release: IndexerRelease = {
     guid: input.guid || input.infoHash || `push:${input.title}`,
     title: input.title,
@@ -2021,7 +2395,7 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
     sizeBytes: input.sizeBytes,
     seeders: input.seeders,
     infoHash: input.infoHash,
-    publishedAt: input.publishDate ? new Date(input.publishDate) : new Date(),
+    publishedAt: safePubDate,
     flags: input.flags,
   };
 
@@ -2053,9 +2427,10 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
       bestRejection = { matched: true, workId: w.id, workTitle: w.title, decision: 'rejected', verdict: 'Rejected: this release is blocklisted.', rejections: ['Blocklisted'] };
       continue;
     }
+    const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
     for (const version of isMusicKind(w.kind) ? [null] : [null, ...await versionsOf(db, w.id)]) {
       const target = await targetFor(db, w.id, version);
-      const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, release.title));
+      const want = (await wants(db, w, version, target)).find((x) => matches(w, x, parsed, release.title, sceneRules));
       if (!want) {
         bestRejection ??= { matched: true, workId: w.id, workTitle: w.title, decision: 'ignored', verdict: `${w.title} does not currently need this release (already met or not matching episode/year).`, rejections: [] };
         continue;

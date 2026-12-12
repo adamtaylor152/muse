@@ -323,8 +323,10 @@ export class NzbgetClient implements DownloadClient {
   }
 
   async remove(id: string, deleteData: boolean): Promise<void> {
-    const ids = [Number(id)];
-    const inQueue = (await this.rpc<NgGroup[]>('listgroups', [0])).some((g) => g.NZBID === ids[0]);
+    const nzbId = Number(id);
+    if (!Number.isInteger(nzbId) || nzbId <= 0) throw new Error(`Invalid NZBGet download ID: ${id}`);
+    const ids = [nzbId];
+    const inQueue = (await this.rpc<NgGroup[]>('listgroups', [0])).some((g) => g.NZBID === nzbId);
     const command = inQueue ? (deleteData ? 'GroupFinalDelete' : 'GroupDelete') : deleteData ? 'HistoryFinalDelete' : 'HistoryDelete';
     if (!(await this.rpc<boolean>('editqueue', [command, '', ids]))) throw new Error('NZBGet could not remove the download');
   }

@@ -177,15 +177,22 @@ function parseItem(item: XmlElement, protocol: Protocol, indexer: string): Index
     attrs.set(key, [...(attrs.get(key) ?? []), a.attrs.value ?? '']);
   }
   const attr = (k: string): string | undefined => attrs.get(k)?.[0];
-  const enclosure = child(item, 'enclosure');
+  const enclosures = children(item, 'enclosure');
+  const wantedMime = protocol === 'torrent' ? 'application/x-bittorrent' : 'application/x-nzb';
+  const enclosure = enclosures.find((e) => e.attrs.type?.toLowerCase().includes(wantedMime))
+    ?? enclosures.find((e) => Boolean(e.attrs.url) && !/^(image|text|video|audio)\//i.test(e.attrs.type ?? ''));
   const title = textOf(item, 'title');
   const link = textOf(item, 'link');
-  const downloadUrl = enclosure?.attrs.url || link || attr('magneturl') || '';
-  if (!title || !downloadUrl) return undefined;
-
   const guidEl = child(item, 'guid');
   const guidText = textOf(guidEl);
   const comments = textOf(item, 'comments');
+  const magnetUrl = attr('magneturl');
+  const linkLooksLikeInfoPage = Boolean(link && (link === comments || link === guidText));
+  const downloadUrl = protocol === 'torrent'
+    ? (enclosure?.attrs.url || (linkLooksLikeInfoPage ? (magnetUrl || link) : (link || magnetUrl)) || '')
+    : (enclosure?.attrs.url || link || '');
+  if (!title || !downloadUrl) return undefined;
+
   const infoUrl = comments || (guidEl?.attrs.isPermaLink !== 'false' && /^https?:/.test(guidText) ? guidText : undefined);
   const usenetDateRaw = attr('usenetdate');
   const pubRaw = textOf(item, 'pubDate');
@@ -264,7 +271,7 @@ function normalizeIndexerEndpoint(rawUrl: string, apiKey: string): { endpointUrl
   parsed.searchParams.delete('apikey');
   parsed.searchParams.delete('t');
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
-  parsed.pathname = /\/api$/i.test(cleanPath) ? cleanPath : `${cleanPath}/api`;
+  parsed.pathname = /(\/api|\.php|\/torznab|\/newznab)$/i.test(cleanPath) ? cleanPath : `${cleanPath}/api`;
   return { endpointUrl: parsed, apiKey: apiKey.trim() || embeddedKey };
 }
 
@@ -455,13 +462,26 @@ export class NewznabIndexer {
     } else if (q && query.season !== undefined) {
       q = `${q} ${episodeSuffix(query.season, query.episode)}`;
     }
+    let usedMusicParams = false;
     for (const key of ['artist', 'album'] as const) {
       const value = query[key];
       if (!value) continue;
-      if (supports(key)) params[key] = value;
-      else if (!q.includes(value)) q = `${q} ${value}`.trim();
+      if (supports(key)) {
+        params[key] = value;
+        usedMusicParams = true;
+      } else if (!q.includes(value)) q = `${q} ${value}`.trim();
     }
-    if (!usedId && q) params.q = q;
+    let remainingQ = q;
+    if (usedMusicParams && remainingQ) {
+      for (const val of [params.artist, params.album]) {
+        if (!val) continue;
+        const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        remainingQ = remainingQ.replace(new RegExp(escaped, 'i'), ' ');
+      }
+      remainingQ = remainingQ.replace(/[\s\-–—]+/g, ' ').trim();
+    }
+    const qCoveredByMusicParams = usedMusicParams && (!query.artist || Boolean(params.artist)) && (!query.album || Boolean(params.album)) && remainingQ === '';
+    if (!usedId && !qCoveredByMusicParams && q) params.q = q;
     if (query.type !== 'search' && !usedId && !q && !params.artist && !params.album) {
       throw new Error("This indexer can't search by ID; a title is needed");
     }

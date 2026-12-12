@@ -139,13 +139,25 @@ export class QBittorrentClient implements DownloadClient {
 
   private async call(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
     if (this.cookie === undefined) await this.login();
-    const headers = { ...(init.headers as Record<string, string>), ...(this.cookie ? { cookie: this.cookie } : {}) };
+    const origin = new URL(this.settings.url).origin;
+    const isMutating = (init.method ?? 'GET').toUpperCase() !== 'GET';
+    const headers: Record<string, string> = {
+      ...(isMutating ? { referer: origin, origin } : {}),
+      ...(init.headers as Record<string, string>),
+      ...(this.cookie ? { cookie: this.cookie } : {}),
+    };
     const res = await send(this.fetchFn, this.url(path), { ...init, headers });
     if (res.status === 403 && retry) {
       this.cookie = undefined;
       return this.call(path, init, false);
     }
-    if (res.status === 403) throw new Error('Wrong username or password');
+    if (res.status === 403) {
+      const text = (await res.text().catch(() => '')).trim();
+      if (/host|csrf|referer|origin/i.test(text)) {
+        throw new Error('qBittorrent rejected the request due to Host Header or CSRF protection — check your reverse proxy headers');
+      }
+      throw new Error('Wrong username or password');
+    }
     if (!res.ok) throw new Error(`qBittorrent returned HTTP ${res.status}`);
     return res;
   }

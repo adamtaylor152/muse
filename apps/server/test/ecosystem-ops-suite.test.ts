@@ -910,7 +910,8 @@ test('Batch C regressions: compat-arr validation/routing, overlays rank/fingerpr
     const enf = await app.inject({ method: 'POST', url: '/api/seeding/enforce', headers: { cookie: adminCookie } });
     assert.equal(enf.statusCode, 200);
     assert.ok(qbRemoved.includes('ren11111'), 'seed goal matched via indexerId after indexer rename (52.40)');
-    assert.ok(enf.json().errors.some((e: string) => e.includes('did not report seeding duration')), 'unknown seedingSeconds reported clearly instead of silent zero (52.41)');
+    assert.equal(enf.json().errors.length, 0, 'missing seeding duration should not be a fatal enforcement error');
+    assert.ok(enf.json().warnings.some((w: string) => w.includes('did not report') && w.includes('seeding duration')), 'unknown seedingSeconds reported clearly as a warning instead of silent zero (52.41)');
 
     // Cross-seed prefers client owning work's most recent grab (qBit2, not qBit1) (52.14)
     const csClient2 = await app.inject({

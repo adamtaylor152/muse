@@ -22,13 +22,14 @@ type StagedUnpack = {
   dir: string;
   cleanup: () => Promise<void>;
   timer: NodeJS.Timeout;
+  inUse: boolean;
 };
 const rescueStaging = new Map<string, StagedUnpack>();
 const STAGING_TTL_MS = 15 * 60_000;
 
 async function releaseStaging(stagingId: string) {
   const entry = rescueStaging.get(stagingId);
-  if (!entry) return;
+  if (!entry || entry.inUse) return;
   rescueStaging.delete(stagingId);
   clearTimeout(entry.timer);
   await entry.cleanup().catch(() => undefined);
@@ -36,7 +37,7 @@ async function releaseStaging(stagingId: string) {
 
 async function clearGrabStaging(grabId: string) {
   for (const [id, entry] of rescueStaging) {
-    if (entry.grabId === grabId) await releaseStaging(id);
+    if (entry.grabId === grabId && !entry.inUse) await releaseStaging(id);
   }
 }
 
@@ -265,7 +266,7 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
           const id = randomUUID();
           const timer = setTimeout(() => { void releaseStaging(id); }, STAGING_TTL_MS);
           timer.unref();
-          rescueStaging.set(id, { grabId: g.id, dir: unpacked.stagingDir, cleanup: unpacked.cleanup, timer });
+          rescueStaging.set(id, { grabId: g.id, dir: unpacked.stagingDir, cleanup: unpacked.cleanup, timer, inUse: false });
           stagingId = id;
           const extracted = await scanDownloadMedia(unpacked.stagingDir);
           for (const item of extracted) files.push(buildGuess(item, true));
@@ -364,12 +365,18 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     if (!realBase) return reply.code(404).send({ error: `Download path not found on disk: ${baseDir}` });
 
     const staged = req.body.stagingId ? rescueStaging.get(req.body.stagingId) : undefined;
-    if (req.body.stagingId && (!staged || staged.grabId !== g.id)) {
+    if (req.body.stagingId && (!staged || staged.grabId !== g.id || staged.inUse)) {
       return reply.code(400).send({ error: 'Archive staging preview expired — unpack archives again before importing' });
+    }
+    // Lock staged directory during preflight so the 15-min TTL timer or a concurrent preview cannot delete files,
+    // while preserving the staging entry if a 4xx preflight validation error occurs before the grab is claimed.
+    let claimedStaging: StagedUnpack | undefined;
+    if (staged) {
+      staged.inUse = true;
+      clearTimeout(staged.timer);
     }
 
     let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
-    let shouldReleaseStaging = false;
     try {
       if (req.body.unpackArchives && !staged) {
         unpacked = await unpackDownloadArchives(baseDir).catch(() => null);
@@ -450,8 +457,11 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         [g.id],
       );
       if (!claimed.rowCount) return reply.code(409).send({ error: 'This grab has already been imported' });
+      if (staged && req.body.stagingId) {
+        rescueStaging.delete(req.body.stagingId);
+        claimedStaging = staged;
+      }
 
-      shouldReleaseStaging = Boolean(req.body.stagingId);
       const imported: string[] = [];
       const touchedWorks = new Map<string, WorkInfo>();
       const releaseFacts = parse(g.release?.title ?? '');
@@ -498,7 +508,20 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       publish('queue', { rescued: g.id });
       return { ok: true, grabId: g.id, imported };
     } finally {
-      if (shouldReleaseStaging && req.body.stagingId) await releaseStaging(req.body.stagingId);
+      if (claimedStaging) {
+        await claimedStaging.cleanup().catch(() => undefined);
+      } else if (staged && req.body.stagingId && rescueStaging.get(req.body.stagingId) === staged) {
+        // Preflight returned early before claiming the grab: unlock and restart the TTL so the admin can retry without re-unpacking.
+        staged.inUse = false;
+        staged.timer = setTimeout(() => {
+          const cur = rescueStaging.get(req.body.stagingId!);
+          if (cur === staged && !cur.inUse) {
+            rescueStaging.delete(req.body.stagingId!);
+            void cur.cleanup().catch(() => undefined);
+          }
+        }, STAGING_TTL_MS);
+        staged.timer.unref?.();
+      }
       await unpacked?.cleanup();
     }
   });
