@@ -34,6 +34,7 @@ import {
   type OfflineProfile,
 } from './music-offline.ts';
 import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
+import { ExpandedMixesShelf, MuseWrappedView, RadioAndDjsView } from './music-intelligence.tsx';
 import { LiveRadioView } from './music-radio.tsx';
 import { MobilePairingCard } from './music-mobile-pair.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
@@ -43,6 +44,8 @@ export type StudioSection =
   | 'home'
   | 'focus'
   | 'liked'
+  | 'dj'
+  | 'wrapped'
   | 'offline'
   | 'radio'
   | 'playlist'
@@ -1483,6 +1486,8 @@ export function MusicStudio({
             [
               ['home', '⌂', 'Home'],
               ['focus', '⊞', 'Focus Library'],
+              ['dj', '〰️', 'Radio & DJs'],
+              ['wrapped', '✨', 'Muse Wrapped'],
               ['radio', '📻', 'Live Radio'],
               ['offline', '↓', offlineBundleCount > 0 ? `Offline (${offlineBundleCount})` : 'Offline'],
               ['discover', '✦', 'Discover'],
@@ -1616,6 +1621,8 @@ export function MusicStudio({
           <div className="studio-mobile-pills chips chips-scroll" role="tablist" aria-label="Music view">
             <button type="button" aria-pressed={section === 'home'} onClick={() => onSelectSection('home')}>Home</button>
             <button type="button" aria-pressed={section === 'focus'} onClick={() => onSelectSection('focus')}>Focus</button>
+            <button type="button" aria-pressed={section === 'dj'} onClick={() => onSelectSection('dj')}>〰️ DJs</button>
+            <button type="button" aria-pressed={section === 'wrapped'} onClick={() => onSelectSection('wrapped')}>✨ Wrapped</button>
             <button type="button" aria-pressed={section === 'liked'} onClick={() => onSelectSection('liked')}>♥ Liked</button>
             <button type="button" aria-pressed={section === 'radio'} onClick={() => onSelectSection('radio')}>📻 Radio</button>
             <button type="button" aria-pressed={section === 'offline'} onClick={() => onSelectSection('offline')}>
@@ -1723,6 +1730,7 @@ export function MusicStudio({
 
               <div className="shelves music-shelves" style={{ marginTop: '1.25rem' }}>
                 <ListeningNowStrip />
+                <ExpandedMixesShelf />
                 <MusicDailyMixesShelf />
                 <MusicPlaylistsShelf />
                 {homeExtraShelves}
@@ -1731,6 +1739,8 @@ export function MusicStudio({
           )}
 
           {section === 'focus' && <FocusTracksView />}
+          {section === 'dj' && <RadioAndDjsView />}
+          {section === 'wrapped' && <MuseWrappedView />}
           {section === 'liked' && <LikedSongsView />}
           {section === 'radio' && <LiveRadioView />}
           {section === 'offline' && <OfflineDownloadsView />}

@@ -31,6 +31,7 @@ import { musicSocialRoutes } from './music-social.ts';
 import { musicStudioRoutes } from './music-studio.ts';
 import { musicAudioRoutes } from './music-audio.ts';
 import { musicConnectRoutes } from './music-connect.ts';
+import { musicIntelligenceRoutes } from './music-intelligence.ts';
 import { musicMobileRoutes } from './music-mobile.ts';
 import { musicRadioRoutes } from './music-radio.ts';
 import { musicAutomationRoutes } from './music-automation.ts';
@@ -200,7 +201,8 @@ export function buildApp({
   musicStudioRoutes(app, { db, fetch: musicFetch });
   musicAudioRoutes(app, { db });
   const connect = musicConnectRoutes(app, { db, allowLoopbackSpeakers });
-  musicRadioRoutes(app, { db, fetch: musicFetch, allowLoopbackSpeakers });
+  musicRadioRoutes(app, { db, fetch: musicFetch, agg, allowLoopbackSpeakers });
+  musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });
   musicMobileRoutes(app, { db });
   smartHomeRoutes(app, { db, players: connect.manager, ensurePlayersLoaded: connect.ensureConfigLoaded });
   musicAutomationRoutes(app, { db, agg, fetch: musicFetch });

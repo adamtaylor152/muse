@@ -528,7 +528,7 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
 }
 
 // ---------- Music Hub (/music): Spotify-style 3-column Muse Music Studio ----------
-const STUDIO_TABS = new Set<StudioSection>(['home', 'focus', 'liked', 'offline', 'discover', 'artists', 'albums', 'songs', 'lists', 'health']);
+const STUDIO_TABS = new Set<StudioSection>(['home', 'focus', 'liked', 'dj', 'wrapped', 'radio', 'offline', 'discover', 'artists', 'albums', 'songs', 'lists', 'health']);
 type Sort = 'added' | 'title' | 'year' | 'size';
 type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; tag?: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
