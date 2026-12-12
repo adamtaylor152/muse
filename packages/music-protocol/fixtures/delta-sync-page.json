@@ -1,0 +1,162 @@
+{
+  "protocolVersion": 1,
+  "serverId": "muse-srv-0194b1e0",
+  "mode": "delta",
+  "cursor": "eyJ2IjoxLCJtb2RlIjoiZGVsdGEiLCJzaW5jZSI6IjIwMjYtMTItMTJUMDA6MDA6MDAuMDAwWiIsInRvbWJzdG9uZVNlcSI6MH0",
+  "nextCursor": "eyJ2IjoxLCJtb2RlIjoiZGVsdGEiLCJzaW5jZSI6IjIwMjYtMTItMTJUMDE6MzA6MDAuMDAwWiIsInRvbWJzdG9uZVNlcSI6MTJ9",
+  "hasMore": false,
+  "syncedAt": "2026-12-12T01:30:00.000Z",
+  "tracks": [
+    {
+      "fileId": "aaaaaaaa-1111-4111-8111-111111111111",
+      "workId": "bbbbbbbb-2222-4222-8222-222222222222",
+      "unitId": "cccccccc-3333-4333-8333-333333333333",
+      "mbid": "rec-mbid-001",
+      "albumMbid": "rg-mbid-001",
+      "artistMbid": "art-mbid-001",
+      "title": "Midnight City",
+      "artistName": "M83",
+      "albumTitle": "Hurry Up, We're Dreaming",
+      "year": 2011,
+      "discNumber": 1,
+      "trackNumber": 2,
+      "coverUrl": "https://coverartarchive.org/release-group/rg-mbid-001/front-500",
+      "durationMs": 243000,
+      "sizeBytes": 34218944,
+      "audioFormat": "FLAC",
+      "bitDepth": 24,
+      "sampleRateKhz": 96,
+      "bitrateKbps": 2840,
+      "lossless": true,
+      "hiRes": true,
+      "genres": ["Synth-pop", "Electronic"],
+      "addedAt": "2026-12-01T12:00:00.000Z",
+      "updatedAt": "2026-12-12T01:15:00.000Z",
+      "streamPath": "/api/music/stream/aaaaaaaa-1111-4111-8111-111111111111",
+      "analysis": {
+        "trackLufs": -9.4,
+        "trackPeakDb": -0.2,
+        "trackGainDb": -4.6,
+        "albumLufs": -10.1,
+        "albumGainDb": -3.9,
+        "albumPeakDb": -0.1,
+        "loudnessRange": 6.2,
+        "bpm": 105,
+        "musicalKey": "F#m",
+        "introEndSec": 8.4,
+        "outroStartSec": 236.2,
+        "durationSec": 243.0,
+        "waveformPeaks": [18, 42, 96, 180, 210, 144, 60, 22],
+        "analyzedAt": "2026-12-12T01:10:00.000Z"
+      }
+    }
+  ],
+  "albums": [
+    {
+      "workId": "bbbbbbbb-2222-4222-8222-222222222222",
+      "mbid": "rg-mbid-001",
+      "artistMbid": "art-mbid-001",
+      "title": "Hurry Up, We're Dreaming",
+      "artistName": "M83",
+      "year": 2011,
+      "coverUrl": "https://coverartarchive.org/release-group/rg-mbid-001/front-500",
+      "trackCount": 22,
+      "genres": ["Synth-pop", "Electronic"],
+      "addedAt": "2026-12-01T12:00:00.000Z",
+      "updatedAt": "2026-12-12T01:15:00.000Z"
+    }
+  ],
+  "artists": [
+    {
+      "workId": "dddddddd-4444-4444-8444-444444444444",
+      "mbid": "art-mbid-001",
+      "name": "M83",
+      "coverUrl": null,
+      "albumCount": 3,
+      "genres": ["Synth-pop", "Electronic"],
+      "addedAt": "2026-12-01T12:00:00.000Z",
+      "updatedAt": "2026-12-12T01:15:00.000Z"
+    }
+  ],
+  "playlists": [
+    {
+      "id": "eeeeeeee-5555-4555-8555-555555555555",
+      "title": "Night Drive",
+      "description": "Late night synth favorites",
+      "coverUrl": null,
+      "pinned": true,
+      "folderName": "Moods",
+      "collaborative": true,
+      "isShared": true,
+      "trackCount": 1,
+      "tracks": [
+        {
+          "id": "ffffffff-6666-4666-8666-666666666666",
+          "position": 0,
+          "fileId": "aaaaaaaa-1111-4111-8111-111111111111",
+          "workId": "bbbbbbbb-2222-4222-8222-222222222222",
+          "mbid": "rec-mbid-001",
+          "albumMbid": "rg-mbid-001",
+          "title": "Midnight City",
+          "artistName": "M83",
+          "albumTitle": "Hurry Up, We're Dreaming",
+          "coverUrl": "https://coverartarchive.org/release-group/rg-mbid-001/front-500",
+          "durationMs": 243000,
+          "addedAt": "2026-12-12T01:12:00.000Z"
+        }
+      ],
+      "updatedAt": "2026-12-12T01:12:00.000Z"
+    }
+  ],
+  "likes": [
+    {
+      "kind": "track",
+      "targetId": "file:aaaaaaaa-1111-4111-8111-111111111111",
+      "rating": 5,
+      "title": "Midnight City",
+      "artistName": "M83",
+      "albumTitle": "Hurry Up, We're Dreaming",
+      "coverUrl": "https://coverartarchive.org/release-group/rg-mbid-001/front-500",
+      "fileId": "aaaaaaaa-1111-4111-8111-111111111111",
+      "workId": "bbbbbbbb-2222-4222-8222-222222222222",
+      "mbid": "rec-mbid-001",
+      "albumMbid": "rg-mbid-001",
+      "durationMs": 243000,
+      "createdAt": "2026-12-12T01:13:00.000Z",
+      "updatedAt": "2026-12-12T01:13:00.000Z"
+    }
+  ],
+  "radioStations": [
+    {
+      "id": "12121212-1212-4121-8121-121212121212",
+      "stationUuid": "st-kexp",
+      "name": "KEXP 90.3 FM",
+      "streamUrl": "https://kexp-mp3-128.streamguys1.com/kexp128.mp3",
+      "proxyUrl": "/api/music/radio/proxy/12121212-1212-4121-8121-121212121212",
+      "homepage": "https://kexp.org",
+      "favicon": "https://kexp.org/favicon.ico",
+      "country": "United States",
+      "language": "english",
+      "tags": ["indie", "alternative"],
+      "codec": "MP3",
+      "bitrate": 128,
+      "createdAt": "2026-12-12T01:14:00.000Z",
+      "updatedAt": "2026-12-12T01:14:00.000Z"
+    }
+  ],
+  "lyricOffsets": [
+    {
+      "fileId": "aaaaaaaa-1111-4111-8111-111111111111",
+      "offsetMs": -250,
+      "updatedAt": "2026-12-12T01:14:30.000Z"
+    }
+  ],
+  "tombstones": [
+    {
+      "seq": 12,
+      "entityType": "like",
+      "entityId": "track:file:99999999-9999-4999-8999-999999999999",
+      "deletedAt": "2026-12-12T01:20:00.000Z"
+    }
+  ]
+}

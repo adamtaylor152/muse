@@ -27,6 +27,7 @@ declare module 'fastify' {
   interface FastifyRequest {
     user?: User;
     sessionTokenHash?: string;
+    mobileDeviceId?: string;
   }
 }
 
@@ -46,7 +47,7 @@ export async function checkPassword(pw: string, stored: string | null) {
 const SESSION_DAYS = 30;
 const COOKIE = 'muse_session';
 const sessionCookie = (req: FastifyRequest) => req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
-const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
+export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
 async function startSession(db: pg.Pool, reply: FastifyReply, userId: string) {
   const token = randomBytes(32).toString('base64url');
@@ -126,7 +127,53 @@ export const plexRatingCap = (p: Partial<PlexHomeUser>) => ({ little_kid: 'G', o
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
-  // Calendar apps can't send headers (GET ?key=), and *arr compat clients (nzb360, LunaSea, Homepage) may send ?apikey=.
+  // 1. Mobile Bearer device token (`Authorization: Bearer <accessToken>`).
+  //    Never fall through to cookies when an explicit Bearer header is invalid or revoked.
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^bearer\s+/i, '').trim();
+    if (!bearer) return undefined;
+    const tokenHash = hashToken(bearer);
+    const { rows: [row] } = await db.query<{
+      deviceId: string;
+      userId: string | null;
+      username: string | null;
+      email: string | null;
+      roles: string[] | null;
+      avatar: string | null;
+      ratingCap: string | null;
+      quota: Record<string, { limit: number; days: number }> | null;
+    }>(
+      `select d.id as "deviceId", d.user_id as "userId",
+              u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota
+         from mobile_device d
+         left join app_user u on u.id = d.user_id
+        where d.access_token_hash = $1
+          and d.revoked_at is null
+          and d.access_expires_at > now()`,
+      [tokenHash],
+    );
+    if (!row) return undefined;
+    req.sessionTokenHash = tokenHash;
+    req.mobileDeviceId = row.deviceId;
+    void db.query(
+      `update mobile_device set last_seen_at = now()
+        where id = $1 and last_seen_at < now() - interval '5 minutes'`,
+      [row.deviceId],
+    ).catch(() => undefined);
+    if (!row.userId || !row.username) return undefined;
+    return {
+      id: row.userId,
+      username: row.username,
+      email: row.email,
+      roles: row.roles ?? [],
+      avatar: row.avatar,
+      ratingCap: row.ratingCap,
+      quota: row.quota ?? {},
+    };
+  }
+
+  // 2. Calendar apps can't send headers (GET ?key=), and *arr compat clients (nzb360, LunaSea, Homepage) may send ?apikey=.
   let apiKey: string | string[] | undefined = req.headers['x-api-key'];
   if (!apiKey && req.url.includes('?')) {
     const qs = new URLSearchParams(req.url.split('?')[1]);
@@ -146,9 +193,9 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 }
 
 /** Paths reachable without signing in. */
-const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/];
+const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/mobile\/discovery$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {

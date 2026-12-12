@@ -1,0 +1,33 @@
+{
+  "protocolVersion": 1,
+  "deviceId": "8f29e010-7764-48c0-9b34-9a4a6e7c1001",
+  "clientDeviceId": "ios-iphone16pro-abcd1234",
+  "deviceName": "Adam's iPhone",
+  "platform": "ios",
+  "accessToken": "muse_mob_acc_sample_token_0123456789abcdef",
+  "accessExpiresAt": "2026-12-27T01:00:00.000Z",
+  "refreshToken": "muse_mob_ref_sample_token_fedcba9876543210",
+  "refreshExpiresAt": "2027-06-12T01:00:00.000Z",
+  "server": {
+    "protocolVersion": 1,
+    "serverId": "muse-srv-0194b1e0",
+    "serverName": "Home Muse Server",
+    "version": "0.1.255",
+    "lanUrl": "http://192.168.1.50:4000",
+    "publicUrl": "https://music.example.com",
+    "authRequired": true,
+    "authMethods": {
+      "local": true,
+      "plex": true,
+      "jellyfin": false,
+      "oidc": false
+    }
+  },
+  "user": {
+    "id": "11111111-2222-4333-8444-555555555555",
+    "username": "adam",
+    "email": "adam@example.com",
+    "roles": ["admin"],
+    "avatar": null
+  }
+}

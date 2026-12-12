@@ -11,6 +11,7 @@
     "@muse/importers": "workspace:*",
     "@muse/mediaserver": "workspace:*",
     "@muse/metadata": "workspace:*",
+    "@muse/music-protocol": "workspace:*",
     "@muse/notify": "workspace:*",
     "@muse/parser": "workspace:*",
     "@muse/players": "workspace:*",
