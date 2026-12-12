@@ -1341,6 +1341,25 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
         ...(durationSec ? { duration: String(durationSec) } : {}),
       },
       async () => {
+        if (agg) {
+          const cloud = await agg.musicLyrics({
+            artist: req.query.artist,
+            title: req.query.title,
+            album: req.query.album,
+            duration: durationSec ?? undefined,
+          }).catch(() => undefined);
+          if (cloud) {
+            if (cloud.found === false || (!cloud.syncedLyrics && !cloud.plainLyrics && !cloud.instrumental)) {
+              return { found: false as const };
+            }
+            return {
+              syncedLyrics: cloud.syncedLyrics ?? null,
+              plainLyrics: cloud.plainLyrics ?? null,
+              instrumental: Boolean(cloud.instrumental),
+              source: 'aggregator' as const,
+            };
+          }
+        }
         const tracked = trackingFetch(f ?? fetch);
         const lrc = new LrcLib({ userAgent: 'MUSE/0.1 ( https://github.com/muse-media )', fetch: tracked.fetch });
         const result = await lrc.get({
@@ -1360,6 +1379,46 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     const synced = 'syncedLyrics' in data && typeof data.syncedLyrics === 'string' ? data.syncedLyrics : null;
     const hasWordSync = Boolean(synced && ELRC_WORD_RE.test(synced));
     return { found: true, ...data, offsetMs, offsetUnavailable, hasWordSync };
+  });
+
+  /** Cloud-cached audio features (BPM, musical key, loudness, ReplayGain) via the shared aggregator. */
+  app.get<{ Params: { mbid: string } }>('/api/music/features/:mbid', {
+    schema: { params: { type: 'object', properties: { mbid: { type: 'string', pattern: MBID_RE } } } },
+  }, async (req) => {
+    const mbid = req.params.mbid.toLowerCase();
+    return cachedJson(
+      db,
+      `/features/${mbid}`,
+      {},
+      async () => {
+        if (agg) {
+          const cloud = await agg.musicFeatures(mbid).catch(() => undefined);
+          if (cloud) return cloud;
+        }
+        return { mbid, found: false, bpm: null, key: null, scale: null, replayGainDb: null, loudnessDb: null };
+      },
+      'music-features',
+    );
+  });
+
+  /** Cloud-cached HD artist banners, backgrounds, logos & thumbs (R2 edge resolved) via the shared aggregator. */
+  app.get<{ Params: { mbid: string } }>('/api/music/banners/:mbid', {
+    schema: { params: { type: 'object', properties: { mbid: { type: 'string', pattern: MBID_RE } } } },
+  }, async (req) => {
+    const mbid = req.params.mbid.toLowerCase();
+    return cachedJson(
+      db,
+      `/banners/${mbid}`,
+      {},
+      async () => {
+        if (agg) {
+          const cloud = await agg.musicBanners(mbid).catch(() => undefined);
+          if (cloud) return cloud;
+        }
+        return { mbid, banner: null, background: null, logo: null, thumb: null, backgrounds: [] as string[] };
+      },
+      'music-banners',
+    );
   });
 
   /** Keyless 30-second audio preview URL for any track via iTunes Search API, cached in api_cache. */
