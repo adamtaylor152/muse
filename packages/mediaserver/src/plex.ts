@@ -469,6 +469,15 @@ export interface PlexPage<T> {
   total: number;
 }
 
+export interface PlexMatchCandidate {
+  guid: string;
+  name: string;
+  year?: number;
+  score?: number;
+  thumb?: string;
+  summary?: string;
+}
+
 export function toPlexItem(m: Record<string, any>): PlexItem {
   const files: string[] = [];
   for (const media of m.Media ?? []) for (const part of media.Part ?? []) if (part.file) files.push(part.file);
@@ -537,12 +546,26 @@ export class PlexServer {
   }
 
   /** One page of a section, paged with X-Plex-Container-Start/Size. */
-  /** `watched`: only what the token's user has watched (Plex's `unwatched=0` filter). */
-  async items(sectionKey: string, o: { type?: PlexType; offset?: number; size?: number; watched?: boolean } = {}): Promise<PlexPage<PlexItem>> {
+  /** `watched`: only what the token's user has watched (`unwatched=0`). `addedSince`/`updatedSince`: Unix seconds delta filter (`>>=`). */
+  async items(
+    sectionKey: string,
+    o: { type?: PlexType; offset?: number; size?: number; watched?: boolean; addedSince?: number; updatedSince?: number; duplicate?: boolean } = {},
+  ): Promise<PlexPage<PlexItem>> {
     const offset = o.offset ?? 0;
     const size = o.size ?? 200;
-    const q = query({ type: o.type ? PLEX_TYPE[o.type] : undefined, includeGuids: 1, unwatched: o.watched ? 0 : undefined });
-    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/all${q}`, {
+    let qs = query({
+      type: o.type ? PLEX_TYPE[o.type] : undefined,
+      includeGuids: 1,
+      unwatched: o.watched ? 0 : undefined,
+      duplicate: o.duplicate ? 1 : undefined,
+    });
+    if (o.addedSince !== undefined && Number.isFinite(o.addedSince)) {
+      qs += `${qs ? '&' : '?'}addedAt>>=${Math.floor(o.addedSince)}`;
+    }
+    if (o.updatedSince !== undefined && Number.isFinite(o.updatedSince)) {
+      qs += `${qs ? '&' : '?'}updatedAt>>=${Math.floor(o.updatedSince)}`;
+    }
+    const mc = await this.#get(`/library/sections/${encodeURIComponent(sectionKey)}/all${qs}`, {
       'X-Plex-Container-Start': String(offset),
       'X-Plex-Container-Size': String(size),
     });
@@ -551,7 +574,10 @@ export class PlexServer {
   }
 
   /** Every item in a section, page by page. */
-  async *allItems(sectionKey: string, o: { type?: PlexType; size?: number; watched?: boolean } = {}): AsyncGenerator<PlexItem> {
+  async *allItems(
+    sectionKey: string,
+    o: { type?: PlexType; size?: number; watched?: boolean; addedSince?: number; updatedSince?: number; duplicate?: boolean } = {},
+  ): AsyncGenerator<PlexItem> {
     for (let offset = 0; ; ) {
       const page = await this.items(sectionKey, { ...o, offset });
       yield* page.items;
@@ -1080,6 +1106,89 @@ export class PlexServer {
 
   async optimizeDatabase(): Promise<void> {
     await requestJson(this.#fetch, `${this.url}/library/optimize?async=1`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  // --- Fix Match, Duplicates, Merge/Split & Server Preferences ---
+
+  /** Searches Plex's metadata agent for match candidates for an unmatched/mis-matched item. */
+  async matches(
+    ratingKey: string,
+    o: { title?: string; year?: number; agent?: string; language?: string } = {},
+  ): Promise<PlexMatchCandidate[]> {
+    const qs = query({ manual: 1, title: o.title, year: o.year, agent: o.agent, language: o.language });
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}/matches${qs}`);
+    return ((mc.SearchResult ?? []) as Record<string, any>[])
+      .filter((r) => Boolean(r.guid))
+      .map((r) => ({
+        guid: String(r.guid),
+        name: String(r.name ?? ''),
+        ...(r.year !== undefined ? { year: Number(r.year) } : {}),
+        ...(r.score !== undefined ? { score: Number(r.score) } : {}),
+        ...(r.thumb ? { thumb: String(r.thumb) } : {}),
+        ...(r.summary ? { summary: String(r.summary) } : {}),
+      }));
+  }
+
+  /** Applies a chosen metadata match GUID to a Plex item (equivalent to Fix Match in Plex Web). */
+  async fixMatch(ratingKey: string, guid: string, name?: string): Promise<void> {
+    await requestJson(
+      this.#fetch,
+      `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/match${query({ guid, name })}`,
+      { method: 'PUT', headers: this.#headers() },
+    );
+  }
+
+  /** Lists items in a section that Plex has merged into multiple media files (`duplicate=1`). */
+  async duplicates(sectionKey: string, type: PlexType = 'movie', opts: { limit?: number } = {}): Promise<PlexItem[]> {
+    const limit = opts.limit ?? 200;
+    if (limit <= 0) return [];
+    const out: PlexItem[] = [];
+    for await (const item of this.allItems(sectionKey, { type, duplicate: true, size: Math.min(200, limit) })) {
+      out.push(item);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** Merges one or more secondary Plex items into `ratingKey`. */
+  async mergeItems(ratingKey: string, ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    const encodedIds = ids.map((id) => encodeURIComponent(id)).join(',');
+    await requestJson(
+      this.#fetch,
+      `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/merge?ids=${encodedIds}`,
+      { method: 'PUT', headers: this.#headers() },
+    );
+  }
+
+  /** Splits a multi-file merged Plex item back into separate library entries. */
+  async splitItem(ratingKey: string): Promise<void> {
+    await requestJson(
+      this.#fetch,
+      `${this.url}/library/metadata/${encodeURIComponent(ratingKey)}/split`,
+      { method: 'PUT', headers: this.#headers() },
+    );
+  }
+
+  /** Reads non-sensitive Plex Media Server preferences (`/:/prefs`) for proactive configuration auditing. */
+  async prefs(): Promise<Record<string, string | number | boolean>> {
+    const mc = await this.#get('/:/prefs');
+    const out: Record<string, string | number | boolean> = {};
+    const SENSITIVE = /token|password|secret|key|cert|passphrase|mail|username/i;
+    const isHidden = (v: unknown) => v === true || v === 1 || v === '1' || v === 'true';
+    for (const s of (mc.Setting ?? []) as Record<string, any>[]) {
+      const id = s.id ? String(s.id) : '';
+      if (!id || SENSITIVE.test(id) || isHidden(s.hidden)) continue;
+      if (s.type === 'bool') {
+        out[id] = s.value === true || s.value === 'true' || s.value === 1 || s.value === '1';
+      } else if (s.type === 'int' || s.type === 'double') {
+        const n = Number(s.value);
+        if (Number.isFinite(n)) out[id] = n;
+      } else if (s.value !== undefined && s.value !== null) {
+        out[id] = String(s.value);
+      }
+    }
+    return out;
   }
 }
 

@@ -557,3 +557,72 @@ test('unavailableItems pages large sections and stops at limit; plexWatchlistChe
   assert.equal(multi.items.length, 3);
   assert.equal(multi.etag, undefined);
 });
+
+test('Phase 3: incremental delta filters, Fix Match, duplicates, merge/split, and prefs redaction', async () => {
+  const seenUrls: { method: string; url: string }[] = [];
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    seenUrls.push({ method, url });
+    const u = new URL(url);
+    if (u.pathname === '/library/sections/1/all') {
+      return Response.json({
+        MediaContainer: {
+          totalSize: 1,
+          Metadata: [{ ratingKey: '77', type: 'movie', title: 'Alien', year: 1979, Media: [{ Part: [{ file: '/m/a1.mkv' }] }, { Part: [{ file: '/m/a2.mkv' }] }] }],
+        },
+      });
+    }
+    if (u.pathname === '/library/metadata/77/matches') {
+      return Response.json({ MediaContainer: { SearchResult: [{ guid: 'plex://movie/5d776824', name: 'Alien', year: 1979, score: 100 }] } });
+    }
+    if (u.pathname === '/library/metadata/77/match' && method === 'PUT') return Response.json({});
+    if (u.pathname === '/library/metadata/77/merge' && method === 'PUT') return Response.json({});
+    if (u.pathname === '/library/metadata/77/split' && method === 'PUT') return Response.json({});
+    if (u.pathname === '/:/prefs') {
+      return Response.json({
+        MediaContainer: {
+          Setting: [
+            { id: 'autoEmptyTrash', value: 'true', type: 'bool' },
+            { id: 'HardwareAcceleratedCodecs', value: '0', type: 'bool' },
+            { id: 'TranscoderThrottleBuffer', value: '60', type: 'int' },
+            { id: 'PlexOnlineToken', value: 'super-secret', type: 'text' },
+            { id: 'PlexOnlineMail', value: 'owner@example.com', type: 'text' },
+            { id: 'HiddenThing', value: 'nope', type: 'text', hidden: '1' },
+          ],
+        },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch: fetchImpl });
+  const delta = await s.items('1', { type: 'movie', updatedSince: 1700000000, addedSince: 1699999000 });
+  assert.equal(delta.items.length, 1);
+  assert.ok(seenUrls[0]!.url.includes('updatedAt>>=1700000000'));
+  assert.ok(seenUrls[0]!.url.includes('addedAt>>=1699999000'));
+
+  assert.deepEqual(await s.duplicates('1', 'movie', { limit: 0 }), []);
+  const dups = await s.duplicates('1', 'movie');
+  assert.equal(dups.length, 1);
+  assert.ok(seenUrls[1]!.url.includes('duplicate=1'));
+
+  const cands = await s.matches('77', { title: 'Alien', year: 1979 });
+  assert.equal(cands[0]!.guid, 'plex://movie/5d776824');
+  assert.equal(cands[0]!.score, 100);
+
+  await s.fixMatch('77', 'plex://movie/5d776824', 'Alien');
+  await s.mergeItems('77', ['78', '79']);
+  await s.splitItem('77');
+  assert.ok(seenUrls.some((c) => c.method === 'PUT' && c.url.includes('/library/metadata/77/match?guid=plex%3A%2F%2Fmovie%2F5d776824')));
+  assert.ok(seenUrls.some((c) => c.method === 'PUT' && c.url.includes('/library/metadata/77/merge?ids=78,79')));
+  assert.ok(seenUrls.some((c) => c.method === 'PUT' && c.url.endsWith('/library/metadata/77/split')));
+
+  const prefs = await s.prefs();
+  assert.equal(prefs.autoEmptyTrash, true);
+  assert.equal(prefs.HardwareAcceleratedCodecs, false);
+  assert.equal(prefs.TranscoderThrottleBuffer, 60);
+  assert.equal(prefs.PlexOnlineToken, undefined, 'sensitive prefs must be stripped');
+  assert.equal(prefs.PlexOnlineMail, undefined, 'email prefs must be stripped');
+  assert.equal(prefs.HiddenThing, undefined, 'hidden prefs must be stripped');
+});

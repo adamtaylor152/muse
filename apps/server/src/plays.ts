@@ -89,6 +89,26 @@ const accountOf = (raw: string | undefined, owner: string | undefined) => (raw =
 export const refreshPlaysSoon = (db: pg.Pool) => enqueue(db, 'refresh-plays', {}, { dedupeKey: 'refresh-plays', runAfter: new Date(Date.now() + 10_000) });
 export const refreshPlays = (db: pg.Pool) => db.query(`refresh materialized view concurrently play_history`);
 
+/** Removes media_item (and child/external_id) rows atomically when Plex WebSocket reports timeline state 9 (deleted) or after a merge. */
+export async function removeDeletedPlexItems(db: pg.Pool, serverId: string, itemIds: string[]): Promise<number> {
+  const unique = [...new Set(itemIds.filter(Boolean))];
+  if (!unique.length) return 0;
+  const { rows: [r] } = await db.query<{ n: number }>(
+    `with deleted as (
+       delete from media_item
+       where server_id = $1::uuid and (key = any ($2::text[]) or parent_key = any ($2::text[]))
+       returning key
+     ), ext as (
+       delete from external_id
+       where provider = 'plex' and namespace = $1::text
+         and (value = any ($2::text[]) or value in (select key from deleted))
+     )
+     select count(*)::int as n from deleted`,
+    [serverId, unique],
+  );
+  return r?.n ?? 0;
+}
+
 /**
  * Watches one media server. Plex (`/:/websockets/notifications`) and Jellyfin/Emby (`/socket` or `/embywebsocket`)
  * push live session updates, backed up by a 30-second poll and optional webhooks. Each poll reads what's playing and
@@ -144,23 +164,47 @@ export class ServerActivity {
 
   #listen() {
     if (this.#stopped || typeof WebSocket === 'undefined') return;
-    const ws = new WebSocket(`${this.row.settings.url.replace(/^http/, 'ws').replace(/\/+$/, '')}/:/websockets/notifications?X-Plex-Token=${encodeURIComponent(this.row.settings.token ?? '')}`);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(`${this.row.settings.url.replace(/^http/, 'ws').replace(/\/+$/, '')}/:/websockets/notifications?X-Plex-Token=${encodeURIComponent(this.row.settings.token ?? '')}`);
+    } catch {
+      this.#retry = setTimeout(() => this.#listen(), this.#backoff);
+      this.#backoff = Math.min(this.#backoff * 2, 5 * 60_000);
+      return;
+    }
     this.#ws = ws;
-    ws.onopen = () => { this.#backoff = 5_000; };
+    ws.onopen = () => {
+      if (this.#stopped || this.#ws !== ws) { ws.close(); return; }
+      this.#backoff = 5_000;
+    };
     ws.onmessage = (m) => {
+      if (this.#stopped || this.#ws !== ws) return;
       const text = String(m.data);
       if (!text.includes('"playing"') && !text.includes('"timeline"')) return;
       try {
-        const n = (JSON.parse(text) as { NotificationContainer?: { type?: string; TimelineEntry?: { state?: number; type?: number }[] } }).NotificationContainer;
+        const n = (JSON.parse(text) as {
+          NotificationContainer?: { type?: string; TimelineEntry?: { state?: number; type?: number; itemID?: string | number }[] };
+        }).NotificationContainer;
         if (n?.type === 'playing') this.poke();
-        // 5 = an item finished processing, 9 = deleted: read the changed libraries again (movies, shows, episodes, music).
-        if (n?.type === 'timeline' && n.TimelineEntry?.some((t) => (t.state === 5 || t.state === 9) && [1, 2, 4, 8, 9, 10].includes(t.type ?? 0))) {
-          void enqueue(this.db, 'media-sync-quick', {}, { dedupeKey: 'media-sync-quick', runAfter: new Date(Date.now() + 60_000) });
+        if (n?.type === 'timeline' && Array.isArray(n.TimelineEntry)) {
+          const mediaTypes = new Set([1, 2, 3, 4, 8, 9, 10]);
+          const deletedIds = n.TimelineEntry
+            .filter((t) => t.state === 9 && mediaTypes.has(t.type ?? 0) && t.itemID !== undefined && t.itemID !== null)
+            .map((t) => String(t.itemID));
+          if (deletedIds.length) {
+            void removeDeletedPlexItems(this.db, this.row.id, deletedIds).catch(() => {});
+          }
+          // 5 = an item finished processing: read only the changed items for this server via incremental quick sync.
+          if (n.TimelineEntry.some((t) => t.state === 5 && [1, 2, 4, 8, 9, 10].includes(t.type ?? 0))) {
+            void enqueue(this.db, 'media-sync-quick', { serverId: this.row.id }, { dedupeKey: `media-sync-quick:${this.row.id}`, runAfter: new Date(Date.now() + 60_000) });
+          }
         }
       } catch { /* not JSON: ignore */ }
     };
     // Reconnect with backoff; the poll keeps recording meanwhile. The URL carries the token, so errors aren't logged.
     ws.onclose = () => {
+      if (this.#ws !== ws) return;
+      this.#ws = undefined;
       if (this.#stopped) return;
       this.#retry = setTimeout(() => this.#listen(), this.#backoff);
       this.#backoff = Math.min(this.#backoff * 2, 5 * 60_000);

@@ -49,6 +49,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/auth/invite/:token` | Public. `{ email, expiresAt }` for a valid invite; 410 if expired or used. |
 | POST | `/api/auth/invite/:token` | Public. `{ username, password }`: accepts the invite with a new account and signs in. 409 if the username is taken, 410 if the invite is gone. |
 | POST | `/api/auth/jellyfin` | `{ username, password }`: sign in with a Jellyfin/Emby account. |
+| GET, POST | `/api/auth/jellyfin/quick-connect` | Public. `GET` reports `{ enabled, serverName? }`; `POST` starts a Jellyfin Quick Connect code `{ secret, code, serverName }`. |
+| POST | `/api/auth/jellyfin/quick-connect/check` | Public. `{ secret, invite? }`: polls Quick Connect approval; signs in and returns `{ done: true }` once approved (else `{ done: false }`). |
 | GET | `/api/auth/oidc/start` | Redirects to the OpenID Connect provider (authorization code + PKCE). |
 | GET | `/api/auth/oidc/callback` | Where the provider sends the user back. |
 | GET | `/api/me` | The signed-in user. |
@@ -64,6 +66,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |
 | GET | `/api/me/plex/:id` | Polls the PIN; links once approved. 409 if that Plex account belongs to someone else. |
 | DELETE | `/api/me/plex` | Unlinks Plex. 400 unless the user has another way to sign in. |
+| POST, DELETE | `/api/me/jellyfin` | Self-service Jellyfin/Emby linking: `POST { username, password }` or `{ quickConnectSecret }` links the account (syncing stricter parental cap & avatar; 409 if linked elsewhere); `DELETE` unlinks (400 if last sign-in method). |
 | GET | `/api/me/plex-home` | The profiles in the signed-in person's Plex Home (`[{ id, name, thumb, pin, managed, admin, ratingCap, current }]`; empty without Plex or a Home). |
 | POST | `/api/me/plex-home/:id` | Switches this browser to that Plex Home profile. Body `{ pin }` (4 digits) when the profile has one: 400 without it, 403 when plex.tv says it's wrong, 404 if the profile isn't in the Home. Makes the profile's MUSE account on first use, applies its Plex restriction as its highest rating, ends the current session and starts one for the profile. |
 | GET, POST | `/api/invites` | Admin. List invites; make one `{ email?, note?, roles?, days?, send?, baseUrl?, plexLibraries? }` (default 7 days, request and report roles). The token comes back once, in the POST response; the link is `<MUSE address>/#/invite/<token>`. With `send: true` the link is emailed to `email` through the first shared email channel instead (the address is the Public URL setting, else `baseUrl`) and no token is returned: 400 without an email channel, 502 if sending fails (no invite is kept). `plexLibraries` (section keys from `/api/plex/sharing`) also shares the owner's Plex server with `email`, which plex.tv invites to accept: 400 without an email, 502 if Plex says no (no invite is kept). |
@@ -74,7 +77,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST | `/api/users` | List users (with `plexId`, `jellyfinId`); add one `{ username, email?, password?, roles?, ratingCap?, quota? }`. |
 | GET | `/api/plex/sharing` | Admin. The owner's Plex server, read live from plex.tv: `{ available: false }` without a connected server and owner account, else `{ available: true, server, libraries: [{ key, title, type }], shares: [{ userId, plexId, username, email, pending, libraries }] }`. `userId` is the matching MUSE account (by Plex account, else by email), or null; `pending` means the invite isn't accepted yet; `libraries` are section keys. 502 if plex.tv doesn't answer. |
 | PUT | `/api/users/:id/plex-libraries` | Admin. `{ libraries: [sectionKey] }`: exactly the libraries this person can see on the owner's Plex server. Shares with their linked Plex account, or by email when there's none; an empty list stops sharing. 400 without a Plex account or email, or for a library the server doesn't have; 502 if Plex says no. |
-| PATCH, DELETE | `/api/users/:id` | Change or remove a user. PATCH also takes `avatar` (a `data:image/png\|jpeg\|webp;base64,` URL or an `https://` address, or null), `plexId` and `jellyfinId` (the account's ID there, or null to unlink; 409 if someone else has it). You can't remove your own admin role or your last way to sign in. `DELETE ?plex=unshare` also takes away their access to the owner's Plex server; if Plex says no (502) the account is kept. |
+| GET | `/api/jellyfin/sharing` | Admin. `?serverId=` optional. Live libraries and per-user access/policy state on the connected Jellyfin/Emby server. |
+| PUT | `/api/users/:id/jellyfin-libraries` | Admin. `{ serverId?, libraries?, enableAll?, isDisabled?, maxParentalRating?, maxActiveSessions?, enableVideoPlaybackTranscoding?, remoteClientBitrateLimit? }`: updates a linked Jellyfin/Emby user's libraries & `UserPolicy` safely via full-DTO merge. |
+| POST | `/api/users/:id/jellyfin-provision` | Admin. Provisions a new Jellyfin/Emby user for an existing MUSE user, applies initial libraries/policy (including MUSE `ratingCap`), and links `jellyfinId` atomically (rolls back remote account on failure). |
+| PATCH, DELETE | `/api/users/:id` | Change or remove a user. PATCH also takes `avatar` (a `data:image/png\|jpeg\|webp;base64,` URL or an `https://` address, or null), `plexId` and `jellyfinId` (the account's ID there, or null to unlink; 409 if someone else has it). You can't remove your own admin role or your last way to sign in. `DELETE ?plex=unshare` takes away Plex access; `?jellyfin=disable\|delete` disables or removes their Jellyfin/Emby account. |
 | GET, PUT | `/api/settings/auth` | `{ publicUrl?, oidc? }`. |
 
 ### Library (`app.ts`, `routes-core.ts`)
@@ -357,6 +363,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/media-servers/:id/sessions/terminate` | Admin. `{ sessionId, reason? }`: stop an active Plex, Jellyfin, or Emby stream directly by `sessionId` and display `reason` on the player. |
 | GET | `/api/media-servers/:id/health` | Admin. Live server version, update availability, CPU/RAM & 24h LAN/WAN bandwidth + unavailable items (Plex) or OS & scheduled tasks (Jellyfin/Emby). |
 | POST | `/api/media-servers/:id/maintenance` | Admin. `{ action: empty-trash \| clean-bundles \| optimize-db \| scan-library \| clean-cache, sectionKey?, taskId? }`: run Plex, Jellyfin, or Emby maintenance actions. |
+| GET | `/api/media-servers/:id/items/:key/matches` | Admin (Plex). `?title=&year=&agent=&language=`: searches Plex metadata agent candidates for Fix Match. |
+| POST | `/api/media-servers/:id/items/:key/fix-match` | Admin (Plex). `{ guid, name? }`: applies a metadata match GUID on Plex and triggers a forced delta sync. |
+| GET | `/api/media-servers/:id/duplicates` | Admin (Plex). `?sectionKey=`: lists merged multi-file duplicate movies/episodes on the server. |
+| POST | `/api/media-servers/:id/items/:key/split` | Admin (Plex). Splits a merged multi-file item into separate Plex library entries. |
+| POST | `/api/media-servers/:id/items/:key/merge` | Admin (Plex). `{ ids: [ratingKey] }`: merges secondary Plex items into `:key` and cleans up merged-away rows. |
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
 | GET | `/api/works/:id/media-info` | Live analyzed video/audio/subtitle tracks from Plex, Jellyfin, or Emby (HDR, burn-in subtitle risk, missing subtitles, accessibility) and `subtitlesConfigured`. |
 | POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze/refresh or Jellyfin/Emby to refresh metadata for a title. |

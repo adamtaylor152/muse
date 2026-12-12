@@ -1,11 +1,23 @@
-// Sharing the owner's Plex server from MUSE: who can see which libraries, read live from plex.tv (nothing is kept here,
-// so it can't drift from what Plex shows), changed per person, granted with an invite and taken away with the account.
-import { HttpError, plexServerLibraries, plexShare, plexShares, plexUnshare, plexUpdateShare, type Fetch, type PlexShare } from '@muse/mediaserver';
+// Sharing the owner's Plex and Jellyfin/Emby servers from MUSE: who can see which libraries, read live from the server
+// (nothing is kept here, so it can't drift), changed per person, provisioned or granted with an invite, and revoked with the account.
+import {
+  HttpError,
+  plexServerLibraries,
+  plexShare,
+  plexShares,
+  plexUnshare,
+  plexUpdateShare,
+  type Fetch,
+  type JellyfinServer,
+  type JellyfinUserPolicy,
+  type PlexShare,
+} from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { accountToken } from './identity.ts';
 import { logActivity, raise } from './jobs.ts';
+import { connect, type ServerRow } from './routes-mediaserver.ts';
 import { clearServerTokenCache } from './watched.ts';
 
 type Person = { plexId: string | null; email: string | null };
@@ -30,6 +42,118 @@ const plexSaidNo = (e: unknown) => {
   if (e instanceof HttpError || e instanceof TypeError) return new SharingError(502, `Plex didn’t make the change: ${(e as Error).message}`);
   return e;
 };
+const jfSaidNo = (e: unknown, label = 'Jellyfin/Emby') => {
+  if (e instanceof HttpError || e instanceof TypeError) return new SharingError(502, `${label} didn’t make the change: ${(e as Error).message}`);
+  return e;
+};
+
+/** Maps MUSE rating cap strings to Jellyfin/Emby numeric US MaxParentalRating scores. */
+export function ratingCapToJellyfinMax(cap: string | null | undefined): number | null {
+  if (!cap) return null;
+  const map: Record<string, number> = { G: 1, PG: 5, 'PG-13': 8, R: 9 };
+  return map[cap.toUpperCase()] ?? null;
+}
+
+async function ownerJellyfinServer(db: pg.Pool, f?: Fetch, serverId?: string) {
+  const { rows: [srv] } = serverId
+    ? await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('jellyfin', 'emby')`, [serverId])
+    : await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
+  return srv ? { row: srv, client: connect(srv, f) as JellyfinServer } : undefined;
+}
+
+/** Updates a Jellyfin/Emby user's library folders and/or policy safely via full-DTO merge. */
+export async function setJellyfinLibraries(
+  db: pg.Pool,
+  f: Fetch | undefined,
+  jellyfinUserId: string,
+  opts: { libraries?: string[]; enableAll?: boolean; policy?: JellyfinUserPolicy; serverId?: string },
+): Promise<{ enableAll: boolean | null; libraries: string[] | null }> {
+  const srv = await ownerJellyfinServer(db, f, opts.serverId);
+  if (!srv) throw new SharingError(400, 'Connect your Jellyfin or Emby server first (Settings → Plex and Jellyfin).');
+  const label = srv.row.kind === 'emby' ? 'Emby' : 'Jellyfin';
+  try {
+    const patch: JellyfinUserPolicy = { ...(opts.policy ?? {}) };
+    let appliedEnableAll: boolean | null = null;
+    let appliedLibraries: string[] | null = null;
+    if (opts.enableAll === true) {
+      patch.enableAllFolders = true;
+      patch.enabledFolders = [];
+      appliedEnableAll = true;
+      appliedLibraries = [];
+    } else if (opts.libraries !== undefined) {
+      const libs = await srv.client.libraries();
+      const validIds = new Set(libs.map((l) => l.id));
+      const deduped = [...new Set(opts.libraries)];
+      if (deduped.some((id) => !validIds.has(id))) {
+        throw new SharingError(400, `One of those libraries isn’t on your ${label} server any more. Reload and try again.`);
+      }
+      patch.enableAllFolders = false;
+      patch.enabledFolders = deduped;
+      appliedEnableAll = false;
+      appliedLibraries = deduped;
+    } else if (opts.enableAll === false) {
+      patch.enableAllFolders = false;
+      appliedEnableAll = false;
+    }
+    await srv.client.updateUserPolicy(jellyfinUserId, patch);
+    return { enableAll: appliedEnableAll, libraries: appliedLibraries };
+  } catch (e) {
+    if (e instanceof SharingError) throw e;
+    throw jfSaidNo(e, label);
+  }
+}
+
+/**
+ * Disables (or re-enables) a user across connected Jellyfin/Emby servers.
+ * Returns false if no Jellyfin/Emby server is configured; throws if any server fails with a non-404 error.
+ * A 404 (user already removed on that server) is treated as access already gone.
+ */
+export async function disableJellyfinUser(
+  db: pg.Pool,
+  f: Fetch | undefined,
+  jellyfinUserId: string,
+  disabled = true,
+  serverId?: string,
+): Promise<boolean> {
+  const { rows } = serverId
+    ? await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('jellyfin', 'emby')`, [serverId])
+    : await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby') order by created_at`);
+  if (!rows.length) return false;
+  const errors: unknown[] = [];
+  for (const row of rows) {
+    const jf = connect(row, f) as JellyfinServer;
+    try {
+      await jf.updateUserPolicy(jellyfinUserId, { isDisabled: disabled });
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) continue;
+      errors.push(jfSaidNo(e, row.kind === 'emby' ? 'Emby' : 'Jellyfin'));
+    }
+  }
+  if (errors.length > 0) throw errors[0];
+  return true;
+}
+
+/** Deletes a user from connected Jellyfin/Emby servers. */
+export async function removeJellyfinUser(
+  db: pg.Pool,
+  f: Fetch | undefined,
+  jellyfinUserId: string,
+  serverId?: string,
+): Promise<boolean> {
+  const { rows } = serverId
+    ? await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('jellyfin', 'emby')`, [serverId])
+    : await db.query<ServerRow>(`select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby') order by created_at`);
+  if (!rows.length) return false;
+  for (const row of rows) {
+    const jf = connect(row, f) as JellyfinServer;
+    try {
+      await jf.deleteUser(jellyfinUserId);
+    } catch (e) {
+      throw jfSaidNo(e, row.kind === 'emby' ? 'Emby' : 'Jellyfin');
+    }
+  }
+  return true;
+}
 
 /** Give someone exactly these libraries (section keys) on the owner's server; none takes their access away. */
 export async function setPlexLibraries(db: pg.Pool, f: Fetch | undefined, p: Person, keys: string[]) {
@@ -125,7 +249,196 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     return { libraries: req.body.libraries };
   });
 
-  /** Admin: expiring Plex shares and inactive Plex users (haven't watched in N days, default 90). */
+  /** Admin: Jellyfin/Emby server libraries and per-user access/policy state. */
+  app.get<{ Querystring: { serverId?: string } }>('/api/jellyfin/sharing', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { serverId: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see this' });
+    const srv = await ownerJellyfinServer(db, f, req.query.serverId);
+    if (!srv) return { available: false };
+    const label = srv.row.kind === 'emby' ? 'Emby' : 'Jellyfin';
+    try {
+      const [libraries, jfUsers] = await Promise.all([srv.client.libraries(), srv.client.users()]);
+      const users = (await db.query<{ id: string; jellyfinId: string | null }>(`select id, jellyfin_id as "jellyfinId" from app_user where jellyfin_id is not null`)).rows;
+      const byJfId = new Map(users.map((u) => [u.jellyfinId!, u.id]));
+      return {
+        available: true,
+        serverId: srv.row.id,
+        server: srv.row.name,
+        kind: srv.row.kind,
+        libraries: libraries.map(({ id, name, collectionType }) => ({ id, name, type: collectionType ?? 'mixed' })),
+        users: jfUsers.map((ju) => ({
+          userId: byJfId.get(ju.id) ?? null,
+          jellyfinId: ju.id,
+          username: ju.name,
+          isAdmin: ju.isAdmin,
+          isDisabled: Boolean(ju.isDisabled),
+          enableAllFolders: Boolean(ju.enableAllFolders),
+          enabledFolders: ju.enabledFolders ?? [],
+          maxParentalRating: ju.maxParentalRating ?? null,
+          maxActiveSessions: ju.maxActiveSessions ?? 0,
+          enableVideoPlaybackTranscoding: ju.enableVideoPlaybackTranscoding ?? true,
+          remoteClientBitrateLimit: ju.remoteClientBitrateLimit ?? 0,
+        })),
+      };
+    } catch (e) {
+      if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+      return reply.code(502).send({ error: `${label} didn’t answer: ${e.message}` });
+    }
+  });
+
+  /** Admin: update a user's Jellyfin/Emby library folders and/or UserPolicy (parental rating, sessions, transcode, disabled). */
+  app.put<{
+    Params: { id: string };
+    Body: {
+      serverId?: string;
+      libraries?: string[];
+      enableAll?: boolean;
+      isDisabled?: boolean;
+      maxParentalRating?: number | null;
+      maxActiveSessions?: number;
+      enableVideoPlaybackTranscoding?: boolean;
+      remoteClientBitrateLimit?: number;
+    };
+  }>('/api/users/:id/jellyfin-libraries', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          serverId: { type: 'string', format: 'uuid' },
+          libraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 80 } },
+          enableAll: { type: 'boolean' },
+          isDisabled: { type: 'boolean' },
+          maxParentalRating: { type: ['integer', 'null'], minimum: 0, maximum: 1000 },
+          maxActiveSessions: { type: 'integer', minimum: 0, maximum: 50 },
+          enableVideoPlaybackTranscoding: { type: 'boolean' },
+          remoteClientBitrateLimit: { type: 'integer', minimum: 0, maximum: 500_000_000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change this' });
+    const { rows: [u] } = await db.query<{ jellyfinId: string | null }>(`select jellyfin_id as "jellyfinId" from app_user where id = $1`, [req.params.id]);
+    if (!u) return reply.code(404).send({ error: 'User not found' });
+    if (!u.jellyfinId) return reply.code(400).send({ error: 'Link or provision their Jellyfin/Emby account first.' });
+    const b = req.body;
+    const policy: JellyfinUserPolicy = {
+      ...(b.isDisabled !== undefined ? { isDisabled: b.isDisabled } : {}),
+      ...(b.maxParentalRating !== undefined ? { maxParentalRating: b.maxParentalRating } : {}),
+      ...(b.maxActiveSessions !== undefined ? { maxActiveSessions: b.maxActiveSessions } : {}),
+      ...(b.enableVideoPlaybackTranscoding !== undefined ? { enableVideoPlaybackTranscoding: b.enableVideoPlaybackTranscoding } : {}),
+      ...(b.remoteClientBitrateLimit !== undefined ? { remoteClientBitrateLimit: b.remoteClientBitrateLimit } : {}),
+    };
+    try {
+      const applied = await setJellyfinLibraries(db, f, u.jellyfinId, {
+        libraries: b.libraries,
+        enableAll: b.enableAll,
+        policy,
+        serverId: b.serverId,
+      });
+      return { ok: true, libraries: applied.libraries, enableAll: applied.enableAll };
+    } catch (e) {
+      if (e instanceof SharingError) return reply.code(e.code).send({ error: e.message });
+      throw e;
+    }
+  });
+
+  /** Admin: provision a new Jellyfin/Emby account for an existing MUSE user and link it. */
+  app.post<{
+    Params: { id: string };
+    Body: {
+      serverId?: string;
+      password?: string;
+      libraries?: string[];
+      enableAll?: boolean;
+      maxActiveSessions?: number;
+      enableVideoPlaybackTranscoding?: boolean;
+      remoteClientBitrateLimit?: number;
+    };
+  }>('/api/users/:id/jellyfin-provision', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          serverId: { type: 'string', format: 'uuid' },
+          password: { type: 'string', minLength: 1, maxLength: 128 },
+          libraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 80 } },
+          enableAll: { type: 'boolean' },
+          maxActiveSessions: { type: 'integer', minimum: 0, maximum: 50 },
+          enableVideoPlaybackTranscoding: { type: 'boolean' },
+          remoteClientBitrateLimit: { type: 'integer', minimum: 0, maximum: 500_000_000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can provision accounts' });
+    const { rows: [u] } = await db.query<{ id: string; username: string; jellyfinId: string | null; ratingCap: string | null }>(
+      `select id, username, jellyfin_id as "jellyfinId", rating_cap as "ratingCap" from app_user where id = $1`,
+      [req.params.id],
+    );
+    if (!u) return reply.code(404).send({ error: 'User not found' });
+    if (u.jellyfinId) return reply.code(409).send({ error: 'This user already has a linked Jellyfin/Emby account.' });
+    const srv = await ownerJellyfinServer(db, f, req.body?.serverId);
+    if (!srv) return reply.code(400).send({ error: 'Connect your Jellyfin or Emby server first (Settings → Plex and Jellyfin).' });
+    const label = srv.row.kind === 'emby' ? 'Emby' : 'Jellyfin';
+    let createdId: string | undefined;
+    try {
+      const b = req.body ?? {};
+      // Validate requested libraries before creating the remote user so we don't leave an orphan account on bad input.
+      let validLibraries: string[] | undefined;
+      if (b.enableAll !== true && b.libraries !== undefined) {
+        const libs = await srv.client.libraries();
+        const validIds = new Set(libs.map((l) => l.id));
+        validLibraries = [...new Set(b.libraries)];
+        if (validLibraries.some((id) => !validIds.has(id))) {
+          return reply.code(400).send({ error: `One of those libraries isn’t on your ${label} server any more.` });
+        }
+      }
+      const created = await srv.client.createUser(u.username, b.password);
+      createdId = created.id;
+      const maxRating = ratingCapToJellyfinMax(u.ratingCap);
+      const policy: JellyfinUserPolicy = {
+        ...(b.enableAll === true
+          ? { enableAllFolders: true, enabledFolders: [] }
+          : validLibraries !== undefined
+            ? { enableAllFolders: false, enabledFolders: validLibraries }
+            : b.enableAll === false
+              ? { enableAllFolders: false }
+              : {}),
+        ...(maxRating !== null ? { maxParentalRating: maxRating } : {}),
+        ...(b.maxActiveSessions !== undefined ? { maxActiveSessions: b.maxActiveSessions } : {}),
+        ...(b.enableVideoPlaybackTranscoding !== undefined ? { enableVideoPlaybackTranscoding: b.enableVideoPlaybackTranscoding } : {}),
+        ...(b.remoteClientBitrateLimit !== undefined ? { remoteClientBitrateLimit: b.remoteClientBitrateLimit } : {}),
+      };
+      if (Object.keys(policy).length > 0) {
+        await srv.client.updateUserPolicy(created.id, policy);
+      }
+      // Atomic conditional update prevents TOCTOU overwrite if another request linked jellyfin_id concurrently.
+      const linked = await db.query(
+        `update app_user set jellyfin_id = $2 where id = $1 and jellyfin_id is null returning id`,
+        [u.id, created.id],
+      );
+      if (!linked.rowCount) {
+        await srv.client.deleteUser(created.id).catch(() => {});
+        createdId = undefined;
+        return reply.code(409).send({ error: 'This user already has a linked Jellyfin/Emby account.' });
+      }
+      createdId = undefined;
+      await logActivity(db, { kind: 'jellyfin-provision', message: `Provisioned ${label} account for ${u.username}`, data: { userId: u.id, jellyfinId: created.id, serverId: srv.row.id } });
+      return reply.code(201).send({ jellyfinId: created.id, username: created.name, kind: srv.row.kind });
+    } catch (e) {
+      if (createdId) await srv.client.deleteUser(createdId).catch(() => {});
+      if (e instanceof SharingError) return reply.code(e.code).send({ error: e.message });
+      if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${label} refused: ${e.message}` });
+      throw e;
+    }
+  });
+
+  /** Admin: expiring shares and inactive media-server users (Plex + Jellyfin/Emby, haven't watched in N days, default 90). */
   app.get<{ Querystring: { inactiveDays?: number } }>('/api/plex/lifecycle', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { inactiveDays: { type: 'integer', minimum: 1, maximum: 3650 } } } },
   }, async (req, reply) => {
@@ -137,12 +450,16 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
          from plex_share_expiry e join app_user u on u.id = e.user_id
          where e.revoked_at is null order by e.expires_at asc`,
       ),
-      db.query<{ userId: string; username: string; email: string | null; avatar: string | null; plexId: string | null; createdAt: string; lastWatchedAt: string | null; plays: number }>(
-        `select u.id as "userId", u.username, u.email, u.avatar, u.plex_id as "plexId", u.created_at as "createdAt",
+      db.query<{ userId: string; username: string; email: string | null; avatar: string | null; plexId: string | null; jellyfinId: string | null; createdAt: string; lastWatchedAt: string | null; plays: number }>(
+        `select u.id as "userId", u.username, u.email, u.avatar, u.plex_id as "plexId", u.jellyfin_id as "jellyfinId", u.created_at as "createdAt",
            p.last_at as "lastWatchedAt", coalesce(p.plays, 0)::int as plays
          from app_user u
-         left join (select account, max(stopped_at) as last_at, count(*)::int as plays from play_history group by account) p on p.account = u.plex_id
-         where not ('admin' = any(u.roles)) and u.plex_id is not null
+         left join lateral (
+           select max(stopped_at) as last_at, count(*)::int as plays
+           from play_history
+           where account = u.plex_id or account = u.jellyfin_id
+         ) p on true
+         where not ('admin' = any(u.roles)) and (u.plex_id is not null or u.jellyfin_id is not null)
            and ((p.last_at is not null and p.last_at < now() - make_interval(days => $1))
                 or (p.last_at is null and u.created_at < now() - interval '14 days'))
          order by p.last_at asc nulls first`,
@@ -206,7 +523,7 @@ export function plexSharingRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   });
 }
 
-/** Daily job: revokes Plex shares whose trial/guest expiration date has passed. */
+/** Daily job: revokes expired Plex shares and disables expired Jellyfin/Emby guest accounts. */
 export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
   const { rows: userCandidates } = await db.query<{ userId: string }>(
     `select e.user_id as "userId"
@@ -228,9 +545,9 @@ export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
   for (const { userId } of userCandidates) {
     await withExpiryLock(userId, async () => {
       const { rows: [r] } = await db.query<{
-        userId: string; username: string; plexId: string | null; email: string | null; targetEmail: string | null;
+        userId: string; username: string; plexId: string | null; jellyfinId: string | null; email: string | null; targetEmail: string | null;
       }>(
-        `select e.user_id as "userId", u.username, u.plex_id as "plexId", u.email, e.target_email as "targetEmail"
+        `select e.user_id as "userId", u.username, u.plex_id as "plexId", u.jellyfin_id as "jellyfinId", u.email, e.target_email as "targetEmail"
          from plex_share_expiry e join app_user u on u.id = e.user_id
          where e.user_id = $1 and e.revoked_at is null and e.expires_at <= now()`,
         [userId],
@@ -240,22 +557,39 @@ export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
       const person: Person = r.targetEmail && (!r.email || r.targetEmail.toLowerCase() !== r.email.toLowerCase())
         ? { plexId: null, email: r.targetEmail }
         : { plexId: r.plexId, email: r.email ?? r.targetEmail };
-      try {
-        const ok = await unsharePlex(db, f, person);
-        if (!ok) return;
-        await db.query(`update plex_share_expiry set revoked_at = now() where user_id = $1`, [r.userId]);
-        await logActivity(db, { kind: 'plex-share-expired', message: `Ended expired Plex access for ${r.username}` });
-        revoked++;
-      } catch (e) {
+      const errors: string[] = [];
+      let plexOk = false;
+      let jfOk = false;
+      if (person.plexId || person.email) {
+        try {
+          plexOk = await unsharePlex(db, f, person);
+        } catch (e) {
+          errors.push((e as Error).message);
+        }
+      }
+      if (r.jellyfinId) {
+        try {
+          jfOk = await disableJellyfinUser(db, f, r.jellyfinId, true);
+        } catch (e) {
+          errors.push((e as Error).message);
+        }
+      }
+      if (errors.length > 0) {
         await raise(db, {
           kind: 'plex-expiry-failed',
           tone: 'info',
-          title: `Couldn’t end expired Plex access for ${r.username}`,
-          detail: (e as Error).message,
+          title: `Couldn’t end expired media server access for ${r.username}`,
+          detail: errors.join('; '),
           actions: [{ label: 'Dismiss', action: 'dismiss' }],
           dedupeKey: `plex-expiry:${r.userId}`,
         });
+        return;
       }
+      if (!plexOk && !jfOk) return;
+      await db.query(`update plex_share_expiry set revoked_at = now() where user_id = $1`, [r.userId]);
+      const targetLabel = plexOk && jfOk ? 'Plex & Jellyfin/Emby' : jfOk ? 'Jellyfin/Emby' : 'Plex';
+      await logActivity(db, { kind: 'plex-share-expired', message: `Ended expired ${targetLabel} access for ${r.username}` });
+      revoked++;
     });
   }
 
