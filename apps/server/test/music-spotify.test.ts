@@ -144,7 +144,7 @@ test('Spotify parsers: CSV, Privacy Export JSON, ZIP archive & redirect URI loop
     },
     {
       name: 'Focus_Beats.csv',
-      content: 'Track Name,Artist Name(s),Album Name,ISRC,Track Duration (ms)\nIntro,M83,Hurry Up,USUM71700001,322000\n',
+      content: 'Track URI,Track Name,Artist URI(s),Artist Name(s),Album URI,Album Name,ISRC,Track Duration (ms)\nspotify:track:4cOdK2wGLETKBW3PvgPWqT,Intro,spotify:artist:63MQldklfxkjYDoUE4Tppz,M83,spotify:album:6R0ynY7RF20ofs9G45TXOO,Hurry Up,USUM71700001,322000\n',
       encoding: 'utf8',
     },
   ]);
@@ -153,6 +153,11 @@ test('Spotify parsers: CSV, Privacy Export JSON, ZIP archive & redirect URI loop
   assert.equal(snap.savedAlbums.length, 1);
   assert.equal(snap.followedArtists.length, 1);
   assert.equal(snap.playlists.length, 2);
+  const focusPl = snap.playlists.find((p) => p.name === 'Focus Beats');
+  assert.equal(focusPl?.tracks[0]?.title, 'Intro', 'Exportify URI columns must not shadow Track Name');
+  assert.equal(focusPl?.tracks[0]?.artistName, 'M83', 'Exportify Artist URI(s) must not shadow Artist Name(s)');
+  assert.equal(focusPl?.tracks[0]?.albumTitle, 'Hurry Up', 'Exportify Album URI must not shadow Album Name');
+  assert.equal(focusPl?.tracks[0]?.spotifyId, '4cOdK2wGLETKBW3PvgPWqT');
   assert.equal(snap.streamingHistory.length, 1, 'short <15s skips must be filtered out');
 });
 
@@ -376,13 +381,13 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
 
     const cb = await app.inject({ method: 'GET', url: `/api/music/spotify/callback?code=auth-code-1&state=${encodeURIComponent(state)}` });
     assert.equal(cb.statusCode, 302);
-    assert.equal(cb.headers.location, '/music?tab=spotify&spotify=connected');
+    assert.equal(cb.headers.location, '/#/music?tab=spotify&spotify=connected');
     assert.equal(seenVerifiers.length, 1);
 
     // Single-use state must reject replay
     const replay = await app.inject({ method: 'GET', url: `/api/music/spotify/callback?code=auth-code-1&state=${encodeURIComponent(state)}` });
     assert.equal(replay.statusCode, 302);
-    assert.match(String(replay.headers.location), /spotify=error/);
+    assert.match(String(replay.headers.location), /#\/music\?tab=spotify&spotify=error/);
 
     // Verify encrypted token stored in identity
     const { rows: [ident] } = await db.query<{ provider: string; username: string; token: string }>(
@@ -415,12 +420,28 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     assert.equal(impStats.playlistsImported, 1);
     assert.ok(impStats.wantlistAdded >= 2, 'missing MBID-matched track & album added to music_watchlist_item');
 
-    // Verify playlist created in music_playlist with Spotify folder and tracks
-    const { rows: pls } = await db.query<{ id: string; title: string; external_id: string; external_snapshot_id: string }>(
-      `select id, title, external_id, external_snapshot_id from music_playlist where external_source = 'spotify'`,
+    // Verify playlist created in music_playlist with Spotify folder, private by default (is_shared = false)
+    const { rows: pls } = await db.query<{ id: string; title: string; is_shared: boolean; external_id: string; external_snapshot_id: string }>(
+      `select id, title, is_shared, external_id, external_snapshot_id from music_playlist where external_source = 'spotify'`,
     );
     assert.equal(pls.length, 1);
+    assert.equal(pls[0]!.is_shared, false, 'imported Spotify playlists must be private by default');
     assert.equal(pls[0]!.external_snapshot_id, 'snap-v1');
+
+    // Empty selectedPlaylistIds ("Select none") must import 0 playlists
+    const selectNone = await app.inject({
+      method: 'POST',
+      url: '/api/music/spotify/import/oauth',
+      headers: alice,
+      payload: {
+        policy: 'match_only',
+        runInline: true,
+        options: { importLiked: false, importAlbums: false, importArtists: false, importPlaylists: true, selectedPlaylistIds: [] },
+      },
+    });
+    assert.equal(selectNone.statusCode, 200);
+    assert.equal(selectNone.json().stats.playlistsTotal, 0);
+    assert.equal(selectNone.json().stats.playlistsImported, 0);
 
     // 5. Re-sync unchanged playlist skips cleanly; updated snapshot_id updates tracks idempotently
     const skipRes = await app.inject({
@@ -518,10 +539,21 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     assert.equal(fileImp2.statusCode, 200);
     assert.equal(fileImp2.json().stats.historyImported, 0);
 
-    // Verify local file match linked in Bob's Liked Songs
+    // Verify local file match linked in Bob's Liked Songs & account deletion does not collide on imported playlists
     const bobLikes = await app.inject({ method: 'GET', url: '/api/music/likes?kind=track', headers: bob });
     assert.equal(bobLikes.statusCode, 200);
     assert.equal(bobLikes.json().items[0].fileId, f1!.id);
+
+    // Deleting two users who imported the same external_id playlist must succeed without unique constraint violation
+    const { rows: [uDel1] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ('del1', $1, '{request}') returning id`, [pw]);
+    const { rows: [uDel2] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ('del2', $1, '{request}') returning id`, [pw]);
+    await db.query(
+      `insert into music_playlist (owner_id, title, is_shared, external_source, external_id)
+       values ($1, 'Shared Ext', false, 'spotify', 'same-sp-id'), ($2, 'Shared Ext', false, 'spotify', 'same-sp-id')`,
+      [uDel1!.id, uDel2!.id],
+    );
+    await db.query(`delete from app_user where id = $1`, [uDel1!.id]);
+    await db.query(`delete from app_user where id = $1`, [uDel2!.id]);
 
     // 8. Verify token auto-refresh + 429 QUOTA_EXCEEDED error surfacing
     await db.query(`update identity set expires_at = now() - interval '5 minutes' where provider = 'spotify'`);

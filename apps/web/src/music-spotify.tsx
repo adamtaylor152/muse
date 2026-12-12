@@ -173,10 +173,13 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
   const [jobDetail, setJobDetail] = useState<ImportJobDetail | null>(null);
   const [showUnmatched, setShowUnmatched] = useState(false);
 
-  // Handle OAuth callback query params once
+  // Handle OAuth callback query params once (hash router: /#/music?tab=spotify&spotify=connected)
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
+    const rawHash = window.location.hash || '';
+    const qIdx = rawHash.indexOf('?');
+    const fromHash = qIdx >= 0;
+    const params = new URLSearchParams(fromHash ? rawHash.slice(qIdx + 1) : window.location.search);
     const sp = params.get('spotify');
     const reason = params.get('reason');
     if (!sp) return;
@@ -189,17 +192,26 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
     }
     params.delete('spotify');
     params.delete('reason');
-    const nextSearch = params.toString();
-    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
-    window.history.replaceState({}, '', nextUrl);
+    const nextQs = params.toString();
+    if (fromHash) {
+      const baseHash = rawHash.slice(0, qIdx);
+      const nextUrl = `${window.location.pathname}${window.location.search}${baseHash}${nextQs ? `?${nextQs}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    } else {
+      const nextUrl = `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}${rawHash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
   }, [reloadStatus]);
 
-  // Sync admin config fields once when status first loads (so clearing the input isn't overwritten on SSE refresh)
+  // Sync admin config fields once when status first loads (preserving custom redirectUri and user edits)
   const didInitCfgRef = useRef(false);
   useEffect(() => {
     if (!status || didInitCfgRef.current) return;
     didInitCfgRef.current = true;
     if (status.app.clientId) setClientIdInput(status.app.clientId);
+    if (status.app.redirectUri && status.app.redirectUri !== status.app.recommendedRedirectUri) {
+      setRedirectInput(status.app.redirectUri);
+    }
     if (!status.app.configured && isAdmin) setSetupOpen(true);
   }, [status, isAdmin]);
 
@@ -216,11 +228,13 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
     if (!activeJobId) { setJobDetail(null); return; }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveErrors = 0;
 
     const poll = async () => {
       try {
         const detail = await api<ImportJobDetail>(`/music/spotify/imports/${activeJobId}`);
         if (cancelled) return;
+        consecutiveErrors = 0;
         setJobDetail(detail);
         if (detail.status === 'queued' || detail.status === 'running') {
           timer = setTimeout(() => void poll(), 1500);
@@ -229,7 +243,11 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
           onImported?.();
         }
       } catch {
-        // Ignore transient poll errors
+        if (cancelled) return;
+        consecutiveErrors++;
+        if (consecutiveErrors <= 5) {
+          timer = setTimeout(() => void poll(), 3000);
+        }
       }
     };
     void poll();
@@ -304,16 +322,27 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
     setFileError(null);
     try {
       const payloads: UploadedFilePayload[] = [];
+      let totalEncodedBytes = 0;
       for (const file of arr) {
-        if (file.size > 25 * 1024 * 1024) {
-          throw new Error(`${file.name} exceeds the 25 MB upload limit`);
-        }
         const isZip = /\.zip$/i.test(file.name);
+        const maxSingleBytes = isZip ? 18 * 1024 * 1024 : 22 * 1024 * 1024;
+        if (file.size > maxSingleBytes) {
+          throw new Error(`${file.name} exceeds the ${isZip ? '18 MB ZIP' : '22 MB'} upload limit`);
+        }
         if (isZip) {
           const buf = await file.arrayBuffer();
-          payloads.push({ name: file.name, content: arrayBufferToBase64(buf), encoding: 'base64' });
+          const b64 = arrayBufferToBase64(buf);
+          totalEncodedBytes += b64.length;
+          if (totalEncodedBytes > 28 * 1024 * 1024) {
+            throw new Error('Combined uploaded files exceed the 28 MB request limit');
+          }
+          payloads.push({ name: file.name, content: b64, encoding: 'base64' });
         } else {
           const text = await file.text();
+          totalEncodedBytes += text.length;
+          if (totalEncodedBytes > 28 * 1024 * 1024) {
+            throw new Error('Combined uploaded files exceed the 28 MB request limit');
+          }
           payloads.push({ name: file.name, content: text, encoding: 'utf8' });
         }
       }
@@ -323,7 +352,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
       });
       setUploadedFiles(payloads);
       setFileSummary(res.summary);
-      setSelectedFilePl(new Set(res.summary.playlists.map((p) => p.name)));
+      setSelectedFilePl(new Set(res.summary.playlists.map((p) => p.spotifyId ?? p.name)));
       toast(`Parsed ${arr.length} ${arr.length === 1 ? 'file' : 'files'} — ready to import`);
     } catch (err) {
       setFileError((err as Error).message || 'Could not parse uploaded files');
@@ -383,7 +412,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
               importArtists,
               importPlaylists,
               importHistory,
-              selectedPlaylistNames: [...selectedFilePl],
+              selectedPlaylistIds: [...selectedFilePl],
               resolveMusicBrainz: resolveMb,
               foldAlbumsThreshold: foldThreshold,
               maxAcquire,
@@ -645,7 +674,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
             />
             <strong>{parsingFiles ? 'Parsing files…' : 'Drop Spotify .zip, .json, or .csv files here — or click to browse'}</strong>
             <span className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-              Supports Liked Songs, Saved Albums, Followed Artists, Playlists (with ISRC), and Streaming History (max 25 MB per file)
+              Supports Liked Songs, Saved Albums, Followed Artists, Playlists (with ISRC), and Streaming History (max 18 MB per ZIP, 22 MB per JSON/CSV)
             </span>
           </div>
 
@@ -669,23 +698,24 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
                   <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
                     <strong style={{ fontSize: 13 }}>Playlists found ({selectedFilePl.size} / {fileSummary.playlists.length})</strong>
                     <div className="toolbar" style={{ gap: 6 }}>
-                      <button type="button" className="link-btn" onClick={() => setSelectedFilePl(new Set(fileSummary.playlists.map((p) => p.name)))}>Select all</button>
+                      <button type="button" className="link-btn" onClick={() => setSelectedFilePl(new Set(fileSummary.playlists.map((p) => p.spotifyId ?? p.name)))}>Select all</button>
                       <button type="button" className="link-btn" onClick={() => setSelectedFilePl(new Set())}>Select none</button>
                     </div>
                   </div>
                   <div className="spotify-playlist-grid">
-                    {fileSummary.playlists.map((p) => {
-                      const checked = selectedFilePl.has(p.name);
+                    {fileSummary.playlists.map((p, idx) => {
+                      const plKey = p.spotifyId ?? p.name;
+                      const checked = selectedFilePl.has(plKey);
                       return (
-                        <label key={p.name} className={`spotify-pl-card${checked ? ' is-selected' : ''}`}>
+                        <label key={`${plKey}-${idx}`} className={`spotify-pl-card${checked ? ' is-selected' : ''}`}>
                           <input
                             type="checkbox"
                             checked={checked}
                             onChange={() => {
                               setSelectedFilePl((prev) => {
                                 const next = new Set(prev);
-                                if (next.has(p.name)) next.delete(p.name);
-                                else next.add(p.name);
+                                if (next.has(plKey)) next.delete(plKey);
+                                else next.add(plKey);
                                 return next;
                               });
                             }}

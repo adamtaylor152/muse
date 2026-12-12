@@ -112,6 +112,67 @@ async function canAccessPlaylist(
   return { exists: true, canView, canEdit, canManage: false, title: p.title };
 }
 
+/**
+ * Set-based CTE resolving unlinked `music_like` track rows for `$1` (`owner_key`) to their best
+ * local streamable audio file in a single pass, prioritizing exact recording MBID matches,
+ * rejecting contradictory recording MBIDs on fallback, and inspecting all units for cue-backed FLACs.
+ */
+export function resolvedLikedTrackFilesCte(ownerParam = '$1'): string {
+  return `
+    unlinked_likes as (
+      select target_id, work_id, mbid, album_mbid, title
+        from music_like
+       where owner_key = ${ownerParam}
+         and kind = 'track'
+         and file_id is null
+    ),
+    candidate_matches as (
+      -- Branch 1: Exact recording MBID via external_id (standalone track works)
+      select ul.target_id, f2.id as file_id, f2.work_id, u2.id as unit_id, 1 as match_rank, f2.size
+        from unlinked_likes ul
+        join external_id te on ul.mbid is not null
+         and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+         and lower(te.value) = lower(ul.mbid)
+        join work w2 on w2.id = te.work_id and w2.status = 'active' and w2.added_at is not null and w2.kind in ('album', 'track')
+        join file f2 on f2.work_id = w2.id and ${streamableAudioSql('f2')}
+        left join unit u2 on u2.id = f2.unit_ids[1]
+      union all
+      -- Branch 1b: Exact recording MBID via any attached track unit (including multi-track cue FLACs)
+      select ul.target_id, f2.id as file_id, f2.work_id, u2.id as unit_id, 1 as match_rank, f2.size
+        from unlinked_likes ul
+        join unit u2 on ul.mbid is not null and lower(u2.metadata->>'recordingMbid') = lower(ul.mbid)
+        join work w2 on w2.id = u2.work_id and w2.status = 'active' and w2.added_at is not null and w2.kind in ('album', 'track')
+        join file f2 on f2.work_id = w2.id and u2.id = any(f2.unit_ids) and ${streamableAudioSql('f2')}
+      union all
+      -- Branch 2: Matching work_id (rejecting contradictory recording MBIDs)
+      select ul.target_id, f2.id as file_id, f2.work_id, u2.id as unit_id, 2 as match_rank, f2.size
+        from unlinked_likes ul
+        join work w2 on ul.work_id is not null and w2.id = ul.work_id and w2.status = 'active' and w2.added_at is not null and w2.kind in ('album', 'track')
+        join file f2 on f2.work_id = w2.id and ${streamableAudioSql('f2')}
+        left join unit u2 on u2.id = any(f2.unit_ids)
+        left join external_id te on te.work_id = w2.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+       where (w2.kind = 'track' or lower(coalesce(u2.title, '')) = lower(ul.title))
+         and (ul.mbid is null or coalesce(u2.metadata->>'recordingMbid', te.value) is null or lower(coalesce(u2.metadata->>'recordingMbid', te.value)) = lower(ul.mbid))
+      union all
+      -- Branch 3: Album release-group MBID + track title fallback (only when file has no contradictory recording MBID)
+      select ul.target_id, f2.id as file_id, f2.work_id, u2.id as unit_id, 3 as match_rank, f2.size
+        from unlinked_likes ul
+        join external_id ae on ul.album_mbid is not null
+         and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
+         and lower(ae.value) = lower(ul.album_mbid)
+        join work w2 on w2.id = ae.work_id and w2.status = 'active' and w2.added_at is not null and w2.kind in ('album', 'track')
+        join file f2 on f2.work_id = w2.id and ${streamableAudioSql('f2')}
+        join unit u2 on u2.id = any(f2.unit_ids) and lower(coalesce(u2.title, '')) = lower(ul.title)
+        left join external_id te on te.work_id = w2.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+       where (ul.mbid is null or coalesce(u2.metadata->>'recordingMbid', te.value) is null or lower(coalesce(u2.metadata->>'recordingMbid', te.value)) = lower(ul.mbid))
+    ),
+    resolved_likes as (
+      select distinct on (target_id) target_id, file_id, work_id, unit_id
+        from candidate_matches
+       order by target_id, match_rank asc, size desc
+    )`;
+}
+
 export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   const mb = musicBrainz(f);
 
@@ -146,38 +207,22 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       lossless: boolean;
       created_at: string;
     }>(
-      `select ml.kind, ml.target_id, ml.rating, ml.title, ml.artist_name, ml.album_title,
+      `with ${resolvedLikedTrackFilesCte('$1')}
+       select ml.kind, ml.target_id, ml.rating, ml.title, ml.artist_name, ml.album_title,
               coalesce(ml.cover_url, w.metadata->>'poster_path', case when ml.album_mbid is not null then 'https://coverartarchive.org/release-group/' || ml.album_mbid || '/front-500' end) as cover_url,
-              coalesce(f.id, rf.file_id) as file_id, coalesce(ml.work_id, f.work_id, rf.work_id) as work_id, ml.mbid, ml.album_mbid,
+              coalesce(f.id, rf.file_id) as file_id, coalesce(f.work_id, rf.work_id, ml.work_id) as work_id, ml.mbid, ml.album_mbid,
               coalesce(ml.duration_ms, (u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as duration_ms,
-              case when coalesce(f.id, rf.file_id) is not null then coalesce(nullif(ef.facts->'mediaInfo'->>'musicFormat', ''), substring(lower(ef.path) from '\\.([a-z0-9]+)$')) end as audio_format,
-              case when coalesce(f.id, rf.file_id) is not null then ${BIT_DEPTH_SQL.replace(/\bf\./g, 'ef.')} end as bit_depth,
-              case when coalesce(f.id, rf.file_id) is not null then ${SAMPLE_RATE_SQL.replace(/\bf\./g, 'ef.')} end as sample_rate_khz,
-              case when coalesce(f.id, rf.file_id) is not null then ${LOSSLESS_SQL.replace(/\bf\./g, 'ef.')} else false end as lossless,
+              case when ef.id is not null then coalesce(nullif(ef.facts->'mediaInfo'->>'musicFormat', ''), substring(lower(ef.path) from '\\.([a-z0-9]+)$')) end as audio_format,
+              case when ef.id is not null then ${BIT_DEPTH_SQL.replace(/\bf\./g, 'ef.')} end as bit_depth,
+              case when ef.id is not null then ${SAMPLE_RATE_SQL.replace(/\bf\./g, 'ef.')} end as sample_rate_khz,
+              case when ef.id is not null then ${LOSSLESS_SQL.replace(/\bf\./g, 'ef.')} else false end as lossless,
               ml.created_at
          from music_like ml
          left join file f on f.id = ml.file_id
-         left join lateral (
-           select f2.id as file_id, f2.work_id
-             from file f2
-             join work w2 on w2.id = f2.work_id and w2.status = 'active' and w2.added_at is not null and w2.kind in ('album', 'track')
-             left join unit un2 on un2.id = f2.unit_ids[1]
-             left join external_id te on te.work_id = w2.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
-             left join external_id ae on ae.work_id = w2.id and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
-            where ml.kind = 'track'
-              and ml.file_id is null
-              and ${streamableAudioSql('f2')}
-              and (
-                (ml.mbid is not null and (lower(te.value) = lower(ml.mbid) or lower(un2.metadata->>'recordingMbid') = lower(ml.mbid)))
-                or (ml.work_id is not null and w2.id = ml.work_id and (w2.kind = 'track' or lower(coalesce(un2.title, '')) = lower(ml.title)))
-                or (ml.album_mbid is not null and lower(ae.value) = lower(ml.album_mbid) and lower(coalesce(un2.title, '')) = lower(ml.title))
-              )
-            order by f2.size desc
-            limit 1
-         ) rf on true
+         left join resolved_likes rf on ml.kind = 'track' and ml.file_id is null and rf.target_id = ml.target_id
          left join file ef on ef.id = coalesce(f.id, rf.file_id)
-         left join work w on w.id = coalesce(ml.work_id, f.work_id, rf.work_id) and w.status = 'active'
-         left join unit u on ef.id is not null and u.id = ef.unit_ids[1]
+         left join work w on w.id = coalesce(f.work_id, rf.work_id, ml.work_id) and w.status = 'active'
+         left join unit u on u.id = coalesce(rf.unit_id, case when ef.id is not null then ef.unit_ids[1] end)
         where ml.owner_key = $1
           and ($2::text is null or ml.kind = $2::text)
         order by ml.created_at desc`,
@@ -208,7 +253,11 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   app.get('/api/music/likes/keys', async (req) => {
     const ownerKey = ownerKeyOf(req.user);
     const { rows } = await db.query<{ kind: LikeKind; target_id: string; file_id: string | null }>(
-      `select kind, target_id, file_id from music_like where owner_key = $1`,
+      `with ${resolvedLikedTrackFilesCte('$1')}
+       select ml.kind, ml.target_id, coalesce(ml.file_id, rf.file_id) as file_id
+         from music_like ml
+         left join resolved_likes rf on ml.kind = 'track' and ml.file_id is null and rf.target_id = ml.target_id
+        where ml.owner_key = $1`,
       [ownerKey],
     );
     const keys = new Set<string>();
@@ -313,7 +362,16 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const rawFileId = UUID_TEST.test(candidateUuid) ? candidateUuid : null;
     const res = rawFileId && req.params.kind === 'track'
       ? await db.query(
-        `delete from music_like where owner_key = $1 and kind = $2 and (target_id = $3 or target_id = $4 or file_id = $5::uuid)`,
+        `with ${resolvedLikedTrackFilesCte('$1')}
+         delete from music_like ml
+          where ml.owner_key = $1
+            and ml.kind = $2
+            and (
+              ml.target_id = $3
+              or ml.target_id = $4
+              or ml.file_id = $5::uuid
+              or exists (select 1 from resolved_likes rf where rf.target_id = ml.target_id and rf.file_id = $5::uuid)
+            )`,
         [ownerKey, req.params.kind, targetId, `file:${rawFileId}`, rawFileId],
       )
       : await db.query(
@@ -330,6 +388,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       return reply.code(403).send({ error: 'You do not have permission to acquire music' });
     }
     const ownerKey = ownerKeyOf(req.user);
+    const adminDirect = isAdminUser(req.user);
     const { rows: missing } = await db.query<{
       target_id: string;
       mbid: string | null;
@@ -339,35 +398,32 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       album_title: string | null;
       duration_ms: number | null;
     }>(
-      `select ml.target_id, ml.mbid, ml.album_mbid, ml.title, ml.artist_name, ml.album_title, ml.duration_ms
+      `with ${resolvedLikedTrackFilesCte('$1')}
+       select ml.target_id, ml.mbid, ml.album_mbid, ml.title, ml.artist_name, ml.album_title, ml.duration_ms
          from music_like ml
         where ml.owner_key = $1
           and ml.kind = 'track'
           and ml.file_id is null
           and (ml.mbid ~* $2 or ml.album_mbid ~* $2)
-          and not exists (
+          and not exists (select 1 from resolved_likes rf where rf.target_id = ml.target_id)
+          and ($3::boolean or not exists (
             select 1
-              from file f
-              join work w on w.id = f.work_id and w.status = 'active' and w.added_at is not null and w.kind in ('album', 'track')
-              left join unit un on un.id = f.unit_ids[1]
-              left join external_id te on te.work_id = w.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
-              left join external_id ae on ae.work_id = w.id and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
-             where ${streamableAudioSql('f')}
+              from request rq
+              join external_id re on re.work_id = rq.work_id and re.provider = 'musicbrainz' and re.status = 'current'
+             where rq.status in ('pending', 'approved')
                and (
-                 (ml.mbid is not null and (lower(te.value) = lower(ml.mbid) or lower(un.metadata->>'recordingMbid') = lower(ml.mbid)))
-                 or (ml.work_id is not null and w.id = ml.work_id and (w.kind = 'track' or lower(coalesce(un.title, '')) = lower(ml.title)))
-                 or (ml.album_mbid is not null and lower(ae.value) = lower(ml.album_mbid) and lower(coalesce(un.title, '')) = lower(ml.title))
+                 (ml.mbid is not null and re.namespace = 'recording' and lower(re.value) = lower(ml.mbid))
+                 or ((ml.mbid is null or not (ml.mbid ~* $2)) and ml.album_mbid is not null and re.namespace = 'release_group' and lower(re.value) = lower(ml.album_mbid))
                )
-          )
+          ))
         order by ml.created_at desc
         limit 25`,
-      [ownerKey, UUID_RE],
+      [ownerKey, UUID_RE, adminDirect],
     );
     if (!missing.length) {
       return { totalMissing: 0, queued: 0, requested: 0, skipped: 0, errors: [] as string[] };
     }
 
-    const adminDirect = isAdminUser(req.user);
     const { rows: [root] } = adminDirect
       ? await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`)
       : { rows: [] as { id: string }[] };
@@ -379,39 +435,46 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
 
     for (const t of missing) {
       try {
-        const hasRec = Boolean(t.mbid && UUID_TEST.test(t.mbid));
-        const hasAlb = Boolean(t.album_mbid && UUID_TEST.test(t.album_mbid));
-        if (!hasRec && hasAlb) {
-          const key = t.album_mbid!.toLowerCase();
-          if (seenAlbums.has(key)) { skipped++; continue; }
-          seenAlbums.add(key);
+        const recMbid = t.mbid && UUID_TEST.test(t.mbid) ? t.mbid.toLowerCase() : null;
+        const albMbid = t.album_mbid && UUID_TEST.test(t.album_mbid) ? t.album_mbid.toLowerCase() : null;
+        if (!recMbid && albMbid) {
+          if (seenAlbums.has(albMbid)) { skipped++; continue; }
+          seenAlbums.add(albMbid);
         }
         const artistName = t.artist_name?.trim() || 'Unknown artist';
         if (adminDirect) {
-          const workId = hasRec
-            ? await addTrack(db, mb, t.mbid!, root?.id ?? null, {
+          const workId = recMbid
+            ? await addTrack(db, mb, recMbid, root?.id ?? null, {
               title: t.title,
               artistName,
               albumTitle: t.album_title,
-              albumMbid: hasAlb ? t.album_mbid : null,
+              albumMbid: albMbid,
               lengthMs: t.duration_ms,
             })
-            : await addAlbum(db, mb, t.album_mbid!, root?.id ?? null);
+            : await addAlbum(db, mb, albMbid!, root?.id ?? null);
           await db.query(
             `update music_like set work_id = coalesce(work_id, $3) where owner_key = $1 and kind = 'track' and target_id = $2`,
             [ownerKey, t.target_id, workId],
           );
           queued++;
         } else {
-          const res = await createMusicRequest(db, f, req.user, {
-            type: hasRec ? 'track' : 'album',
-            mbid: hasRec ? t.mbid! : t.album_mbid!,
-            title: t.title,
-            artistName,
-            albumTitle: t.album_title ?? undefined,
-            albumMbid: hasAlb ? t.album_mbid! : undefined,
-            note: 'Requested from Liked Songs',
-          });
+          const res = await createMusicRequest(db, f, req.user, recMbid
+            ? {
+              type: 'track',
+              mbid: recMbid,
+              title: t.title,
+              artistName,
+              albumTitle: t.album_title ?? undefined,
+              albumMbid: albMbid ?? undefined,
+              note: 'Requested from Liked Songs',
+            }
+            : {
+              type: 'album',
+              mbid: albMbid!,
+              title: t.album_title?.trim() || undefined,
+              artistName,
+              note: 'Requested from Liked Songs',
+            });
           if (res.code === 409) skipped++;
           else if (res.code >= 400) errors.push(`${t.title}: HTTP ${res.code}`);
           else {
@@ -485,7 +548,8 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const streamable = streamableAudioSql('f');
 
     const baseCte = `
-      with play_counts as (
+      with ${resolvedLikedTrackFilesCte('$1')},
+      play_counts as (
         select h.work_id, h.unit_id, count(*)::int as plays
           from play_history h
          where h.media_type = 'track' and h.work_id is not null and ${visibleTo(2)}
@@ -519,11 +583,13 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
           ${HIRES_SQL} as "hiRes",
           coalesce(w.genres, '{}'::text[]) as genres,
           coalesce(pc.plays, 0)::int as plays,
-          exists (
+          (exists (
             select 1 from music_like ml
              where ml.owner_key = $1 and ml.kind = 'track'
                and (ml.file_id = f.id or ml.target_id = ('file:' || f.id::text) or ml.target_id = f.id::text)
-          ) as liked,
+          ) or exists (
+            select 1 from resolved_likes rf where rf.file_id = f.id
+          )) as liked,
           w.added_at as "addedAt",
           coalesce((u.numbering->>'disc')::int, 1) as disc_num,
           coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 999) as track_num

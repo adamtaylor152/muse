@@ -815,11 +815,12 @@ function LikedSongsView() {
   async function acquireMissingLiked() {
     setAcquiring(true);
     try {
-      const res = await api<{ queued: number; requested: number; skipped: number }>('/music/likes/acquire-missing', { method: 'POST', json: {} });
+      const res = await api<{ queued: number; requested: number; skipped: number; errors?: string[] }>('/music/likes/acquire-missing', { method: 'POST', json: {} });
       const parts: string[] = [];
       if (res.queued) parts.push(`${res.queued} queued`);
       if (res.requested) parts.push(`${res.requested} requested`);
       if (res.skipped) parts.push(`${res.skipped} skipped`);
+      if (res.errors?.length) parts.push(`${res.errors.length} failed (${res.errors[0]})`);
       toast(parts.length ? `Liked Songs: ${parts.join(', ')}` : 'No new missing liked songs to acquire');
       reload();
     } catch (err) {
@@ -925,7 +926,7 @@ function LikedSongsView() {
                         type="button"
                         className="studio-heart-btn is-liked"
                         aria-label={`Remove ${item.title} from Liked Songs`}
-                        onClick={() => void toggleTrackLike(pt).then(() => reload())}
+                        onClick={() => void api(`/music/likes/track/${encodeURIComponent(item.targetId)}`, { method: 'DELETE' }).then(() => reload()).catch((err) => toast((err as Error).message || 'Could not remove like'))}
                       >
                         ♥
                       </button>
@@ -1707,6 +1708,7 @@ export function MusicStudio({
             <button type="button" aria-pressed={section === 'albums'} onClick={() => onSelectSection('albums')}>Albums</button>
             <button type="button" aria-pressed={section === 'songs'} onClick={() => onSelectSection('songs')}>Songs</button>
             <button type="button" aria-pressed={section === 'lists'} onClick={() => onSelectSection('lists')}>Lists</button>
+            <button type="button" aria-pressed={section === 'spotify'} onClick={() => onSelectSection('spotify')}>⇄ Spotify</button>
             <button type="button" aria-pressed={section === 'health'} onClick={() => onSelectSection('health')}>Health</button>
           </div>
           <div className="toolbar" style={{ gap: 8, marginLeft: 'auto' }}>

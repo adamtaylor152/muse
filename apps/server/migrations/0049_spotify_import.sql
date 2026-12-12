@@ -20,6 +20,32 @@ create unique index if not exists idx_music_playlist_external_owner
   on music_playlist (coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid), external_source, external_id)
   where external_source is not null and external_id is not null;
 
+-- When a user account is deleted (ON DELETE SET NULL on owner_id), unlink external sync identity
+-- so two deleted users who imported the same Spotify playlist never collide on the ownerless unique key.
+create or replace function clear_orphaned_playlist_external_link() returns trigger language plpgsql as $$
+begin
+  if old.owner_id is not null and new.owner_id is null then
+    new.external_source := null;
+    new.external_id := null;
+    new.external_snapshot_id := null;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_music_playlist_orphan_unlink on music_playlist;
+create trigger trg_music_playlist_orphan_unlink
+  before update of owner_id on music_playlist
+  for each row execute function clear_orphaned_playlist_external_link();
+
+-- Index normalized MusicBrainz IDs for fast set-based liked-song & playlist file resolution.
+create index if not exists idx_external_id_mb_lower
+  on external_id (namespace, lower(value))
+  where provider = 'musicbrainz' and status = 'current';
+create index if not exists idx_unit_recording_mbid_lower
+  on unit (lower(metadata->>'recordingMbid'))
+  where metadata->>'recordingMbid' is not null;
+
 create table if not exists music_spotify_import (
   id           uuid primary key default gen_random_uuid(),
   owner_key    text not null,

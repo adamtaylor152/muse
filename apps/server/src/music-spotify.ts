@@ -27,9 +27,10 @@ const SPOTIFY_SCOPES = [
 ].join(' ');
 
 const PKCE_TTL_MS = 15 * 60_000;
+const SPOTIFY_TIMEOUT_MS = 20_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const MAX_UPLOAD_ZIP_BYTES = 25 * 1024 * 1024;
+const MAX_UPLOAD_ZIP_BYTES = 18 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES = 12 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 45 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 200;
@@ -487,8 +488,10 @@ function parseSpotifyJsonContent(filename: string, rawText: string, acc: Spotify
       }
       if (tracks.length) {
         const lastMod = typeof p.lastModifiedDate === 'string' ? p.lastModifiedDate : null;
+        const explicitId = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : null;
+        const idxSuffix = acc.playlists.length;
         acc.playlists.push({
-          spotifyId: `export:${sha256Hex(name.toLowerCase()).slice(0, 16)}`,
+          spotifyId: explicitId ?? `export:${sha256Hex(`${filename}|${idxSuffix}|${name.toLowerCase()}`).slice(0, 16)}`,
           name,
           description: typeof p.description === 'string' && p.description.trim() ? p.description.trim() : null,
           snapshotId: lastMod,
@@ -510,16 +513,29 @@ function parseSpotifyCsvContent(filename: string, rawText: string, acc: SpotifyS
   const rows = parseCsvRows(rawText);
   if (rows.length < 2) return;
   const headers = rows[0]!.map((h) => h.trim().toLowerCase());
-  const col = (...candidates: string[]) => headers.findIndex((h) => candidates.some((c) => h === c || h.includes(c)));
+  const isIdLike = (h: string) => /\b(uri|url|id|ids)\b/i.test(h) || /uri\(s\)/i.test(h);
+  const col = (candidates: string[], allowIdCols = false) => {
+    // 1) Exact match first so e.g. "Track Name" always beats "Track URI".
+    for (const c of candidates) {
+      const exact = headers.findIndex((h) => h === c);
+      if (exact >= 0) return exact;
+    }
+    // 2) Substring fallback, skipping URI/URL/ID columns unless explicitly requested.
+    for (const c of candidates) {
+      const sub = headers.findIndex((h) => (allowIdCols || !isIdLike(h)) && h.includes(c));
+      if (sub >= 0) return sub;
+    }
+    return -1;
+  };
 
-  const idxTitle = col('track name', 'song name', 'title', 'track', 'song');
-  const idxArtist = col('artist name(s)', 'artist name', 'artist', 'artists');
-  const idxAlbum = col('album name', 'album');
-  const idxIsrc = col('isrc');
-  const idxDur = col('duration (ms)', 'track duration (ms)', 'duration_ms', 'duration');
-  const idxUri = col('track uri', 'spotify uri', 'uri', 'track id', 'spotify id');
-  const idxAdded = col('added at', 'added date', 'date added');
-  const idxPlaylist = col('playlist name', 'playlist');
+  const idxTitle = col(['track name', 'song name', 'title', 'track', 'song']);
+  const idxArtist = col(['artist name(s)', 'artist name', 'artist', 'artists']);
+  const idxAlbum = col(['album name', 'album']);
+  const idxIsrc = col(['isrc'], true);
+  const idxDur = col(['track duration (ms)', 'duration (ms)', 'duration_ms', 'duration']);
+  const idxUri = col(['track uri', 'spotify uri', 'uri', 'track id', 'spotify id'], true);
+  const idxAdded = col(['added at', 'added date', 'date added']);
+  const idxPlaylist = col(['playlist name', 'playlist']);
 
   if (idxTitle < 0 || idxArtist < 0) return;
 
@@ -559,7 +575,7 @@ function parseSpotifyCsvContent(filename: string, rawText: string, acc: SpotifyS
   for (const [name, tracks] of byPlaylist) {
     if (!tracks.length) continue;
     acc.playlists.push({
-      spotifyId: `csv:${sha256Hex(name.toLowerCase()).slice(0, 16)}`,
+      spotifyId: `csv:${sha256Hex(`${filename}|${name.toLowerCase()}`).slice(0, 16)}`,
       name,
       tracks,
     });
@@ -854,8 +870,24 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
     let inflight = refreshing.get(ownerKey);
     if (!inflight) {
       inflight = (async () => {
-        const acct = await getAccount(ownerKey, userId);
-        if (!acct?.refreshToken) return null;
+        // Capture the exact stored connection snapshot so a concurrent disconnect or reconnect is never overwritten.
+        let prevSealedRefresh: string | null = null;
+        let prevSpotifyUserId: string | null = null;
+        if (userId) {
+          const { rows: [cur] } = await db.query<{ external_id: string; refresh_token: string | null }>(
+            `select external_id, refresh_token from identity where user_id = $1 and provider = 'spotify'`,
+            [userId],
+          );
+          if (!cur?.refresh_token) return null;
+          prevSpotifyUserId = cur.external_id;
+          prevSealedRefresh = cur.refresh_token;
+        } else {
+          const cur = await getSetting<{ spotifyUserId: string; refreshToken?: string | null }>(db, `spotify.account:${ownerKey}`);
+          if (!cur?.refreshToken) return null;
+          prevSpotifyUserId = cur.spotifyUserId;
+          prevSealedRefresh = cur.refreshToken;
+        }
+        const refreshToken = unseal(prevSealedRefresh);
         const cfg = await getAppConfig();
         if (!cfg.clientId) return null;
         const res = await f(SPOTIFY_TOKEN_URL, {
@@ -863,26 +895,59 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({
             grant_type: 'refresh_token',
-            refresh_token: acct.refreshToken,
+            refresh_token: refreshToken,
             client_id: cfg.clientId,
           }),
+          signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
         });
         if (!res.ok) {
           if (res.status === 400 || res.status === 401) {
-            await disconnectAccount(ownerKey, userId);
+            if (userId) {
+              await db.query(
+                `delete from identity where user_id = $1 and provider = 'spotify' and external_id = $2 and refresh_token = $3`,
+                [userId, prevSpotifyUserId, prevSealedRefresh],
+              );
+            } else {
+              const still = await getSetting<{ spotifyUserId: string; refreshToken?: string | null }>(db, `spotify.account:${ownerKey}`);
+              if (still && still.spotifyUserId === prevSpotifyUserId && still.refreshToken === prevSealedRefresh) {
+                await db.query(`delete from setting where key = $1`, [`spotify.account:${ownerKey}`]);
+              }
+            }
           }
           return null;
         }
         const body = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
         if (!body.access_token) return null;
-        await saveAccount(ownerKey, userId, {
-          spotifyUserId: acct.spotifyUserId,
-          displayName: acct.displayName,
-          avatarUrl: acct.avatarUrl,
-          accessToken: body.access_token,
-          refreshToken: body.refresh_token ?? acct.refreshToken,
-          expiresIn: body.expires_in ?? 3600,
-        });
+        const nextExpiresAt = new Date(Date.now() + Math.max(60, body.expires_in ?? 3600) * 1000);
+        const nextSealedRefresh = body.refresh_token ? seal(body.refresh_token) : prevSealedRefresh;
+        if (userId) {
+          const upd = await db.query(
+            `update identity
+                set token = $2,
+                    refresh_token = $3,
+                    expires_at = $4,
+                    checked_at = now()
+              where user_id = $1 and provider = 'spotify' and external_id = $5 and refresh_token = $6`,
+            [userId, seal(body.access_token), nextSealedRefresh, nextExpiresAt, prevSpotifyUserId, prevSealedRefresh],
+          );
+          if (!upd.rowCount) return null; // account was disconnected or replaced while refreshing
+        } else {
+          const still = await getSetting<{
+            spotifyUserId: string;
+            displayName: string;
+            avatarUrl?: string | null;
+            token: string;
+            refreshToken?: string | null;
+            expiresAt: string;
+          }>(db, `spotify.account:${ownerKey}`);
+          if (!still || still.spotifyUserId !== prevSpotifyUserId || still.refreshToken !== prevSealedRefresh) return null;
+          await setSetting(db, `spotify.account:${ownerKey}`, {
+            ...still,
+            token: seal(body.access_token),
+            refreshToken: nextSealedRefresh,
+            expiresAt: nextExpiresAt.toISOString(),
+          });
+        }
         return body.access_token;
       })().finally(() => { refreshing.delete(ownerKey); });
       refreshing.set(ownerKey, inflight);
@@ -907,6 +972,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await f(fullUrl, {
         headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+        signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
       });
       if (res.status === 401 && attempt === 0) {
         const refreshed = await refreshAccessToken(ownerKey, userId);
@@ -992,6 +1058,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
         client_id: pending.clientId,
         code_verifier: verifier,
       }),
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
     });
     if (!tokenRes.ok) {
       throw new SpotifyApiError(`Spotify token exchange failed (${tokenRes.status}). Check that your Redirect URI matches the Spotify Developer Dashboard exactly.`, 400);
@@ -1001,6 +1068,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
 
     const meRes = await f(`${SPOTIFY_API_URL}/me`, {
       headers: { authorization: `Bearer ${tok.access_token}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
     });
     if (!meRes.ok) {
       throw new SpotifyApiError(
@@ -1121,6 +1189,9 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
         if (mapped) tracks.push(mapped);
       }
       next = res.next ?? null;
+    }
+    if (next) {
+      throw new SpotifyApiError('Playlist exceeds maximum supported length (5,000 tracks); aborting so a partial playlist is not marked synced.', 422);
     }
     return tracks;
   };
@@ -1246,7 +1317,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
 
     if (opts.importPlaylists !== false) {
       const allPl = await fetchPlaylistsMeta(ownerKey, userId);
-      const allowIds = opts.selectedPlaylistIds?.length ? new Set(opts.selectedPlaylistIds) : null;
+      const allowIds = opts.selectedPlaylistIds !== undefined ? new Set(opts.selectedPlaylistIds) : null;
       const chosen = allowIds ? allPl.filter((p) => allowIds.has(p.spotifyId)) : allPl;
 
       const existingSnaps = new Map<string, string | null>();
@@ -1572,11 +1643,11 @@ function artistTargetId(r: ResolvedArtist): string {
   return `spotify:artist:${sha256Hex(normalizeMusicText(r.artist.name)).slice(0, 20)}`;
 }
 
-/** Runs one queued Spotify import job end-to-end (callable from worker.ts or synchronously in tests). */
+/** Runs one queued Spotify import job (supports bounded worker MB batches and retry-safe state). */
 export async function runSpotifyImportJob(
   db: pg.Pool,
   importId: string,
-  opts: { fetch?: Fetch; musicFetch?: Fetch; agg?: Aggregator } = {},
+  opts: { fetch?: Fetch; musicFetch?: Fetch; agg?: Aggregator; workerBatchLimit?: number; willRetry?: boolean } = {},
 ): Promise<SpotifyImportStats> {
   const { rows: [job] } = await db.query<{
     id: string;
@@ -1585,7 +1656,7 @@ export async function runSpotifyImportJob(
     source: 'oauth' | 'file';
     policy: SpotifyImportPolicy;
     options: SpotifyImportOptions;
-    payload: Partial<SpotifySnapshot>;
+    payload: Partial<SpotifySnapshot> & { _fetched?: boolean; _skippedUnchanged?: number };
   }>(
     `select id, owner_key, user_id, source, policy, options, payload
        from music_spotify_import
@@ -1601,7 +1672,7 @@ export async function runSpotifyImportJob(
     if (unmatched.length < MAX_UNMATCHED_STORED) unmatched.push(item);
   };
 
-  const persistProgress = async (status: 'running' | 'done' | 'error' = 'running', errorMsg?: string) => {
+  const persistProgress = async (status: 'queued' | 'running' | 'done' | 'error' = 'running', errorMsg?: string) => {
     await db.query(
       `update music_spotify_import
           set status = $2,
@@ -1610,7 +1681,7 @@ export async function runSpotifyImportJob(
               error = $5,
               payload = case when $2 = 'done' then '{}'::jsonb else payload end,
               updated_at = now(),
-              completed_at = case when $2 in ('done', 'error') then now() else completed_at end
+              completed_at = case when $2 in ('done', 'error') then now() when $2 in ('queued', 'running') then null else completed_at end
         where id = $1`,
       [importId, status, JSON.stringify(stats), JSON.stringify(unmatched), errorMsg ?? null],
     );
@@ -1628,13 +1699,20 @@ export async function runSpotifyImportJob(
     const impOpts: SpotifyImportOptions = job.options ?? {};
     let snapshot: SpotifySnapshot;
 
-    if (job.source === 'oauth') {
+    if (job.source === 'oauth' && !job.payload?._fetched) {
       stats.stage = 'fetching';
       await persistProgress('running');
       const sp = spotifyClient(db, opts.agg, opts.fetch ?? fetch);
       const fetched = await sp.fetchSnapshot(job.owner_key, job.user_id, impOpts);
       snapshot = fetched.snapshot;
       stats.playlistsSkippedUnchanged = fetched.skippedUnchanged;
+      // Persist fetched snapshot during worker execution so multi-batch continuations don't re-fetch Spotify.
+      if (opts.workerBatchLimit) {
+        await db.query(
+          `update music_spotify_import set payload = $2::jsonb, updated_at = now() where id = $1`,
+          [importId, JSON.stringify({ ...snapshot, _fetched: true, _skippedUnchanged: fetched.skippedUnchanged })],
+        );
+      }
     } else {
       snapshot = {
         likedTracks: Array.isArray(job.payload?.likedTracks) ? job.payload.likedTracks : [],
@@ -1643,19 +1721,24 @@ export async function runSpotifyImportJob(
         playlists: Array.isArray(job.payload?.playlists) ? job.payload.playlists : [],
         streamingHistory: Array.isArray(job.payload?.streamingHistory) ? job.payload.streamingHistory : [],
       };
-      if (impOpts.importLiked === false) snapshot.likedTracks = [];
-      if (impOpts.importAlbums === false) snapshot.savedAlbums = [];
-      if (impOpts.importArtists === false) snapshot.followedArtists = [];
-      if (impOpts.importPlaylists === false) {
-        snapshot.playlists = [];
-      } else if (impOpts.selectedPlaylistNames?.length) {
-        const allow = new Set(impOpts.selectedPlaylistNames.map((n) => n.toLowerCase()));
-        snapshot.playlists = snapshot.playlists.filter((p) => allow.has(p.name.toLowerCase()));
-      } else if (impOpts.selectedPlaylistIds?.length) {
-        const allow = new Set(impOpts.selectedPlaylistIds);
-        snapshot.playlists = snapshot.playlists.filter((p) => p.spotifyId && allow.has(p.spotifyId));
+      if (typeof job.payload?._skippedUnchanged === 'number') {
+        stats.playlistsSkippedUnchanged = job.payload._skippedUnchanged;
       }
-      if (impOpts.importHistory === false) snapshot.streamingHistory = [];
+      if (job.source === 'file') {
+        if (impOpts.importLiked === false) snapshot.likedTracks = [];
+        if (impOpts.importAlbums === false) snapshot.savedAlbums = [];
+        if (impOpts.importArtists === false) snapshot.followedArtists = [];
+        if (impOpts.importPlaylists === false) {
+          snapshot.playlists = [];
+        } else if (impOpts.selectedPlaylistIds !== undefined) {
+          const allow = new Set(impOpts.selectedPlaylistIds);
+          snapshot.playlists = snapshot.playlists.filter((p) => Boolean(p.spotifyId && allow.has(p.spotifyId)));
+        } else if (impOpts.selectedPlaylistNames !== undefined) {
+          const allow = new Set(impOpts.selectedPlaylistNames.map((n) => n.toLowerCase()));
+          snapshot.playlists = snapshot.playlists.filter((p) => allow.has(p.name.toLowerCase()));
+        }
+        if (impOpts.importHistory === false) snapshot.streamingHistory = [];
+      }
     }
 
     stats.likedTotal = snapshot.likedTracks.length;
@@ -1726,11 +1809,14 @@ export async function runSpotifyImportJob(
     );
 
     // Stage 2: External MBID Enrichment (ISRC -> Barcode -> MusicBrainz search), deduplicated & cached.
+    let needsContinuation = false;
     if (impOpts.resolveMusicBrainz !== false) {
       stats.stage = 'enriching_mb';
       await persistProgress('running');
       const mb = musicBrainz(opts.musicFetch ?? opts.fetch ?? fetch);
       const maxLookups = Math.max(0, Math.min(2000, impOpts.maxMbLookups ?? 250));
+      let networkCallsThisTick = 0;
+      const batchCap = opts.workerBatchLimit ?? Infinity;
 
       const trackCache = new Map<string, { mbid: string | null; albumMbid: string | null; coverUrl: string | null; by: 'mb_isrc' | 'mb_search' | 'none' }>();
 
@@ -1757,28 +1843,45 @@ export async function runSpotifyImportJob(
           return;
         }
         if (stats.mbLookupsPerformed >= maxLookups) return;
+        if (networkCallsThisTick >= batchCap) { needsContinuation = true; return; }
 
         let best: MbRecording | undefined;
         let by: 'mb_isrc' | 'mb_search' | 'none' = 'none';
 
         if (r.track.isrc) {
           stats.mbLookupsPerformed++;
-          const hits = await cachedJson(db, `/spotify/isrc/${r.track.isrc}`, {}, () => mb.lookupByIsrc(r.track.isrc!), 'musicbrainz').catch(() => []);
+          const hits = await cachedJson(db, `/spotify/isrc/${r.track.isrc}`, {}, async () => {
+            networkCallsThisTick++;
+            return mb.lookupByIsrc(r.track.isrc!);
+          }, 'musicbrainz').catch(() => []);
           best = hits[0];
           if (best) by = 'mb_isrc';
         }
         if (!best && stats.mbLookupsPerformed < maxLookups) {
+          if (networkCallsThisTick >= batchCap) { needsContinuation = true; return; }
           stats.mbLookupsPerformed++;
           const artist = primaryArtist(r.track.artistName).replace(/"/g, '').trim();
           const title = r.track.title.replace(/"/g, '').trim();
           const q = artist ? `recording:"${title}" AND artist:"${artist}"` : title;
-          const hits = await cachedJson(db, `/spotify/rec/${sha256Hex(q).slice(0, 20)}`, {}, () => mb.searchRecordings(q, { limit: 3 }), 'musicbrainz').catch(() => []);
+          const hits = await cachedJson(db, `/spotify/rec/${sha256Hex(q).slice(0, 20)}`, {}, async () => {
+            networkCallsThisTick++;
+            return mb.searchRecordings(q, { limit: 3 });
+          }, 'musicbrainz').catch(() => []);
           best = hits[0];
           if (best) by = 'mb_search';
         }
 
         if (best) {
-          const rel = pickPrimaryRelease(best.releases);
+          let rel = pickPrimaryRelease(best.releases);
+          // /ws/2/isrc does not support inc=release-groups; fetch recording detail within budget if releaseGroupMbid is absent.
+          if (!rel?.releaseGroupMbid && stats.mbLookupsPerformed < maxLookups && networkCallsThisTick < batchCap) {
+            stats.mbLookupsPerformed++;
+            const fullRec = await cachedJson(db, `/spotify/rec-rg/${best.mbid.toLowerCase()}`, {}, async () => {
+              networkCallsThisTick++;
+              return mb.recording(best!.mbid, { inc: ['artist-credits', 'releases', 'release-groups'] });
+            }, 'musicbrainz').catch(() => null);
+            if (fullRec?.releases?.length) rel = pickPrimaryRelease(fullRec.releases) ?? rel;
+          }
           const albumMbid = rel?.releaseGroupMbid ?? null;
           const coverUrl = albumMbid ? COVER(albumMbid) : null;
           trackCache.set(key, { mbid: best.mbid, albumMbid, coverUrl, by });
@@ -1805,18 +1908,26 @@ export async function runSpotifyImportJob(
 
       for (const r of resolvedAlbums) {
         if (r.workId || r.mbid || stats.mbLookupsPerformed >= maxLookups) continue;
+        if (networkCallsThisTick >= batchCap) { needsContinuation = true; break; }
         let hit: MbAlbum | undefined;
         let by: 'mb_barcode' | 'mb_search' | 'none' = 'none';
         if (r.album.upc) {
           stats.mbLookupsPerformed++;
-          const hits = await cachedJson(db, `/spotify/upc/${r.album.upc}`, {}, () => mb.lookupByBarcode(r.album.upc!), 'musicbrainz').catch(() => []);
+          const hits = await cachedJson(db, `/spotify/upc/${r.album.upc}`, {}, async () => {
+            networkCallsThisTick++;
+            return mb.lookupByBarcode(r.album.upc!);
+          }, 'musicbrainz').catch(() => []);
           hit = hits[0];
           if (hit) by = 'mb_barcode';
         }
         if (!hit && stats.mbLookupsPerformed < maxLookups) {
+          if (networkCallsThisTick >= batchCap) { needsContinuation = true; break; }
           stats.mbLookupsPerformed++;
           const q = `releasegroup:"${r.album.title.replace(/"/g, '')}" AND artist:"${primaryArtist(r.album.artistName).replace(/"/g, '')}"`;
-          const hits = await cachedJson(db, `/spotify/rg/${sha256Hex(q).slice(0, 20)}`, {}, () => mb.searchReleaseGroups(q, { limit: 3 }), 'musicbrainz').catch(() => []);
+          const hits = await cachedJson(db, `/spotify/rg/${sha256Hex(q).slice(0, 20)}`, {}, async () => {
+            networkCallsThisTick++;
+            return mb.searchReleaseGroups(q, { limit: 3 });
+          }, 'musicbrainz').catch(() => []);
           hit = hits[0];
           if (hit) by = 'mb_search';
         }
@@ -1834,9 +1945,13 @@ export async function runSpotifyImportJob(
 
       for (const r of resolvedArtists) {
         if (r.workId || r.mbid || stats.mbLookupsPerformed >= maxLookups) continue;
+        if (networkCallsThisTick >= batchCap) { needsContinuation = true; break; }
         stats.mbLookupsPerformed++;
         const q = r.artist.name.trim();
-        const hits = await cachedJson(db, `/spotify/artist/${sha256Hex(q.toLowerCase()).slice(0, 20)}`, {}, () => mb.searchArtists(q, { limit: 3 }), 'musicbrainz').catch(() => []);
+        const hits = await cachedJson(db, `/spotify/artist/${sha256Hex(q.toLowerCase()).slice(0, 20)}`, {}, async () => {
+          networkCallsThisTick++;
+          return mb.searchArtists(q, { limit: 3 });
+        }, 'musicbrainz').catch(() => []);
         const exact = hits.find((h) => normalizeMusicText(h.name) === normalizeMusicText(q)) ?? hits[0];
         if (exact) {
           r.mbid = exact.mbid;
@@ -1858,15 +1973,45 @@ export async function runSpotifyImportJob(
       stats.artistsMatchedMb = resolvedArtists.filter((r) => r.matchedBy === 'mb_search').length;
       stats.playlistTracksMatchedLocal = resolvedPlaylists.reduce((n, p) => n + p.tracks.filter((t) => t.matchedBy === 'local').length, 0);
       stats.playlistTracksMatchedMb = resolvedPlaylists.reduce((n, p) => n + p.tracks.filter((t) => t.matchedBy === 'mb_isrc' || t.matchedBy === 'mb_search').length, 0);
+
+      // Yield back to the priority queue between MusicBrainz batches so urgent download jobs never wait on bulk imports.
+      if (needsContinuation) {
+        await persistProgress('running');
+        await enqueue(db, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}:cont`, priority: -14 });
+        return stats;
+      }
     }
 
     // Stage 3: Idempotent Materialization into music_like, music_playlist, music_playlist_track, external_id, play_event
     stats.stage = 'materializing';
     await persistProgress('running');
 
-    // 3a. Liked Songs -> music_like (kind = 'track')
+    // 3a. Liked Songs -> music_like (kind = 'track'), reconciling prior unowned rows to preserve rating & created_at.
     for (const r of resolvedLiked) {
-      const targetId = trackTargetId(r);
+      const preferredTarget = trackTargetId(r);
+      const altTargets = [
+        r.mbid ? `mbid:${r.mbid.toLowerCase()}` : null,
+        r.track.spotifyId ? `spotify:track:${r.track.spotifyId}` : null,
+        `spotify:track:${sha256Hex(`${normalizeMusicText(r.track.artistName)}|${normalizeMusicText(r.track.title)}`).slice(0, 20)}`,
+      ].filter((x): x is string => Boolean(x && x !== preferredTarget));
+
+      const { rows: [existingLike] } = await db.query<{ target_id: string }>(
+        `select target_id
+           from music_like
+          where owner_key = $1
+            and kind = 'track'
+            and (
+              target_id = $2
+              or target_id = any($3::text[])
+              or ($4::uuid is not null and file_id = $4::uuid)
+              or ($5::text is not null and lower(mbid) = lower($5::text))
+            )
+          order by (target_id = $2) desc, created_at asc
+          limit 1`,
+        [job.owner_key, preferredTarget, altTargets, r.fileId, r.mbid],
+      );
+      const targetId = existingLike?.target_id ?? preferredTarget;
+
       await db.query(
         `insert into music_like (
            owner_key, user_id, kind, target_id, title, artist_name, album_title,
@@ -1897,14 +2042,6 @@ export async function runSpotifyImportJob(
           r.track.durationMs ?? null,
         ],
       );
-      if (r.track.spotifyId && (r.unitId || r.workId)) {
-        await db.query(
-          `insert into external_id (provider, namespace, value, work_id, unit_id)
-           values ('spotify', 'track', $1, $2, $3)
-           on conflict (provider, namespace, value) do nothing`,
-          [r.track.spotifyId, r.unitId ? null : r.workId, r.unitId ?? null],
-        ).catch(() => undefined);
-      }
       if (r.matchedBy === 'none') {
         pushUnmatched({ kind: 'track', source: 'Liked Songs', title: r.track.title, artistName: r.track.artistName, albumTitle: r.track.albumTitle, isrc: r.track.isrc, reason: 'No local or MusicBrainz match' });
       }
@@ -1912,7 +2049,20 @@ export async function runSpotifyImportJob(
 
     // 3b. Saved Albums -> music_like (kind = 'album')
     for (const r of resolvedAlbums) {
-      const targetId = albumTargetId(r);
+      const preferredTarget = albumTargetId(r);
+      const altTargets = [
+        r.workId ? `work:${r.workId}` : null,
+        r.album.spotifyId ? `spotify:album:${r.album.spotifyId}` : null,
+        `spotify:album:${sha256Hex(`${normalizeMusicText(r.album.artistName)}|${normalizeMusicText(r.album.title)}`).slice(0, 20)}`,
+      ].filter((x): x is string => Boolean(x && x !== preferredTarget));
+      const { rows: [existingAlb] } = await db.query<{ target_id: string }>(
+        `select target_id from music_like
+          where owner_key = $1 and kind = 'album'
+            and (target_id = $2 or target_id = any($3::text[]) or ($4::text is not null and lower(mbid) = lower($4::text)))
+          order by (target_id = $2) desc, created_at asc limit 1`,
+        [job.owner_key, preferredTarget, altTargets, r.mbid],
+      );
+      const targetId = existingAlb?.target_id ?? preferredTarget;
       await db.query(
         `insert into music_like (
            owner_key, user_id, kind, target_id, title, artist_name, cover_url, work_id, mbid, album_mbid
@@ -1936,14 +2086,6 @@ export async function runSpotifyImportJob(
           r.mbid,
         ],
       );
-      if (r.album.spotifyId && r.workId) {
-        await db.query(
-          `insert into external_id (provider, namespace, value, work_id)
-           values ('spotify', 'album', $1, $2)
-           on conflict (provider, namespace, value) do nothing`,
-          [r.album.spotifyId, r.workId],
-        ).catch(() => undefined);
-      }
       if (r.matchedBy === 'none') {
         pushUnmatched({ kind: 'album', source: 'Saved Albums', title: r.album.title, artistName: r.album.artistName, reason: 'No local or MusicBrainz match' });
       }
@@ -1951,7 +2093,20 @@ export async function runSpotifyImportJob(
 
     // 3c. Followed Artists -> music_like (kind = 'artist')
     for (const r of resolvedArtists) {
-      const targetId = artistTargetId(r);
+      const preferredTarget = artistTargetId(r);
+      const altTargets = [
+        r.workId ? `work:${r.workId}` : null,
+        r.artist.spotifyId ? `spotify:artist:${r.artist.spotifyId}` : null,
+        `spotify:artist:${sha256Hex(normalizeMusicText(r.artist.name)).slice(0, 20)}`,
+      ].filter((x): x is string => Boolean(x && x !== preferredTarget));
+      const { rows: [existingArt] } = await db.query<{ target_id: string }>(
+        `select target_id from music_like
+          where owner_key = $1 and kind = 'artist'
+            and (target_id = $2 or target_id = any($3::text[]) or ($4::text is not null and lower(mbid) = lower($4::text)))
+          order by (target_id = $2) desc, created_at asc limit 1`,
+        [job.owner_key, preferredTarget, altTargets, r.mbid],
+      );
+      const targetId = existingArt?.target_id ?? preferredTarget;
       await db.query(
         `insert into music_like (
            owner_key, user_id, kind, target_id, title, cover_url, work_id, mbid
@@ -1963,20 +2118,12 @@ export async function runSpotifyImportJob(
            mbid = coalesce(excluded.mbid, music_like.mbid)`,
         [job.owner_key, job.user_id, targetId, r.artist.name.slice(0, 300), r.coverUrl, r.workId, r.mbid],
       );
-      if (r.artist.spotifyId && r.workId) {
-        await db.query(
-          `insert into external_id (provider, namespace, value, work_id)
-           values ('spotify', 'artist', $1, $2)
-           on conflict (provider, namespace, value) do nothing`,
-          [r.artist.spotifyId, r.workId],
-        ).catch(() => undefined);
-      }
       if (r.matchedBy === 'none') {
         pushUnmatched({ kind: 'artist', source: 'Followed Artists', title: r.artist.name, reason: 'No local or MusicBrainz match' });
       }
     }
 
-    // 3d. Playlists -> music_playlist + music_playlist_track (idempotent upsert by external_id)
+    // 3d. Playlists -> transactional music_playlist + music_playlist_track upsert (private by default on new imports)
     for (const { playlist: p, tracks } of resolvedPlaylists) {
       const extId = p.spotifyId || `import:${sha256Hex(p.name.toLowerCase()).slice(0, 16)}`;
       const { rows: [existing] } = await db.query<{ id: string; external_snapshot_id: string | null }>(
@@ -1993,56 +2140,69 @@ export async function runSpotifyImportJob(
       }
 
       const coverUrl = p.coverUrl ?? tracks.find((t) => t.coverUrl)?.coverUrl ?? null;
-      let playlistId: string;
-      if (existing) {
-        playlistId = existing.id;
-        await db.query(
-          `update music_playlist
-              set title = $2,
-                  description = coalesce($3, description),
-                  cover_url = coalesce($4, cover_url),
-                  external_snapshot_id = $5,
-                  last_synced_at = now(),
-                  updated_at = now()
-            where id = $1`,
-          [playlistId, p.name.slice(0, 120), p.description?.slice(0, 500) ?? null, coverUrl, p.snapshotId ?? null],
-        );
-        await db.query(`delete from music_playlist_track where playlist_id = $1`, [playlistId]);
-      } else {
-        const shareToken = randomBytes(12).toString('base64url');
-        const { rows: [created] } = await db.query<{ id: string }>(
-          `insert into music_playlist (
-             owner_id, title, description, collaborative, is_shared, share_token, cover_url,
-             folder_name, external_source, external_id, external_snapshot_id, last_synced_at
-           ) values ($1, $2, $3, false, true, $4, $5, 'Spotify', 'spotify', $6, $7, now())
-           returning id`,
-          [job.user_id, p.name.slice(0, 120), p.description?.slice(0, 500) ?? null, shareToken, coverUrl, extId, p.snapshotId ?? null],
-        );
-        playlistId = created!.id;
+      const plClient = await db.connect();
+      try {
+        await plClient.query('begin');
+        let playlistId: string;
+        if (existing) {
+          playlistId = existing.id;
+          await plClient.query(
+            `update music_playlist
+                set title = $2,
+                    description = coalesce($3, description),
+                    cover_url = coalesce($4, cover_url),
+                    external_snapshot_id = $5,
+                    last_synced_at = now(),
+                    updated_at = now()
+              where id = $1`,
+            [playlistId, p.name.slice(0, 120), p.description?.slice(0, 500) ?? null, coverUrl, p.snapshotId ?? null],
+          );
+          await plClient.query(`delete from music_playlist_track where playlist_id = $1`, [playlistId]);
+        } else {
+          const shareToken = randomBytes(12).toString('base64url');
+          const { rows: [created] } = await plClient.query<{ id: string }>(
+            `insert into music_playlist (
+               owner_id, title, description, collaborative, is_shared, share_token, cover_url,
+               folder_name, external_source, external_id, external_snapshot_id, last_synced_at
+             ) values ($1, $2, $3, false, false, $4, $5, 'Spotify', 'spotify', $6, $7, now())
+             returning id`,
+            [job.user_id, p.name.slice(0, 120), p.description?.slice(0, 500) ?? null, shareToken, coverUrl, extId, p.snapshotId ?? null],
+          );
+          playlistId = created!.id;
+        }
+
+        for (let i = 0; i < tracks.length; i++) {
+          const t = tracks[i]!;
+          await plClient.query(
+            `insert into music_playlist_track (
+               playlist_id, position, work_id, file_id, mbid, album_mbid,
+               title, artist_name, album_title, cover_url, duration_ms, added_by
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+            [
+              playlistId,
+              i,
+              t.workId,
+              t.fileId,
+              t.mbid,
+              t.albumMbid,
+              t.track.title.slice(0, 300),
+              t.track.artistName.slice(0, 300),
+              t.track.albumTitle?.slice(0, 300) ?? null,
+              t.coverUrl,
+              t.track.durationMs ?? null,
+              job.user_id,
+            ],
+          );
+        }
+        await plClient.query('commit');
+      } catch (err) {
+        await plClient.query('rollback').catch(() => undefined);
+        throw err;
+      } finally {
+        plClient.release();
       }
 
-      for (let i = 0; i < tracks.length; i++) {
-        const t = tracks[i]!;
-        await db.query(
-          `insert into music_playlist_track (
-             playlist_id, position, work_id, file_id, mbid, album_mbid,
-             title, artist_name, album_title, cover_url, duration_ms, added_by
-           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-          [
-            playlistId,
-            i,
-            t.workId,
-            t.fileId,
-            t.mbid,
-            t.albumMbid,
-            t.track.title.slice(0, 300),
-            t.track.artistName.slice(0, 300),
-            t.track.albumTitle?.slice(0, 300) ?? null,
-            t.coverUrl,
-            t.track.durationMs ?? null,
-            job.user_id,
-          ],
-        );
+      for (const t of tracks) {
         if (t.matchedBy === 'none') {
           pushUnmatched({
             kind: 'track',
@@ -2058,49 +2218,62 @@ export async function runSpotifyImportJob(
       stats.playlistsImported++;
     }
 
-    // 3e. Streaming History -> play_event (idempotent via deterministic session hash)
+    // 3e. Streaming History -> batched play_event import (full history, idempotent via deterministic session hash)
     if (snapshot.streamingHistory.length > 0 && impOpts.importHistory !== false) {
       const account = job.user_id ? `muse:${job.user_id}` : 'muse:local';
       const accountName = user?.username ?? 'Muse Player';
+      const playerJson = JSON.stringify({ title: 'Spotify History Import', product: 'Spotify', imported: true });
       let inserted = 0;
-      for (const h of snapshot.streamingHistory.slice(0, 10_000)) {
-        const local = localIdx.matchLocalTrack({
-          spotifyId: h.spotifyId,
-          title: h.trackName,
-          artistName: h.artistName,
-          albumTitle: h.albumTitle,
-        });
-        const sessionKey = `spotify:${sha256Hex(`${account}|${h.playedAt}|${h.artistName}|${h.trackName}`).slice(0, 32)}`;
-        const itemKey = local ? `file:${local.fileId}` : `spotify:${sha256Hex(`${normalizeMusicText(h.artistName)}|${normalizeMusicText(h.trackName)}`).slice(0, 20)}`;
+      const CHUNK = 500;
+      for (let off = 0; off < snapshot.streamingHistory.length; off += CHUNK) {
+        const slice = snapshot.streamingHistory.slice(off, off + CHUNK);
+        const sessions: string[] = [];
+        const itemKeys: string[] = [];
+        const titles: string[] = [];
+        const artists: string[] = [];
+        const albums: (string | null)[] = [];
+        const workIds: (string | null)[] = [];
+        const unitIds: (string | null)[] = [];
+        const posMs: number[] = [];
+        const durMs: number[] = [];
+        const ats: string[] = [];
+
+        for (const h of slice) {
+          const local = localIdx.matchLocalTrack({
+            spotifyId: h.spotifyId,
+            title: h.trackName,
+            artistName: h.artistName,
+            albumTitle: h.albumTitle,
+          });
+          sessions.push(`spotify:${sha256Hex(`${account}|${h.playedAt}|${h.artistName}|${h.trackName}`).slice(0, 32)}`);
+          itemKeys.push(local ? `file:${local.fileId}` : `spotify:${sha256Hex(`${normalizeMusicText(h.artistName)}|${normalizeMusicText(h.trackName)}`).slice(0, 20)}`);
+          titles.push(h.trackName.slice(0, 300));
+          artists.push(h.artistName.slice(0, 300));
+          albums.push((h.albumTitle ?? local?.albumTitle ?? null)?.slice(0, 300) ?? null);
+          workIds.push(local?.workId ?? null);
+          unitIds.push(local?.unitId ?? null);
+          posMs.push(h.msPlayed);
+          durMs.push(local?.durationMs ?? h.msPlayed);
+          ats.push(h.playedAt);
+        }
+
         const { rowCount } = await db.query(
           `insert into play_event (
              server_id, session, item_key, account, account_name, media_type,
              title, show_title, album_title, work_id, unit_id,
              state, position_ms, duration_ms, watched_ms, decision, player, source, at
-           ) values (
-             null, $1, $2, $3, $4, 'track',
-             $5, $6, $7, $8, $9,
-             'stopped', $10, $11, $12, 'direct play', $13::jsonb, 'muse_player', $14
            )
+           select null, s, ik, $1, $2, 'track',
+                  t, ar, al, wid, uid,
+                  'stopped', pm, dm, pm, 'direct play', $3::jsonb, 'muse_player', at_ts
+             from unnest(
+               $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+               $9::uuid[], $10::uuid[], $11::int[], $12::int[], $13::timestamptz[]
+             ) as u(s, ik, t, ar, al, wid, uid, pm, dm, at_ts)
            on conflict (account, session) where source = 'muse_player' do nothing`,
-          [
-            sessionKey,
-            itemKey,
-            account,
-            accountName,
-            h.trackName.slice(0, 300),
-            h.artistName.slice(0, 300),
-            (h.albumTitle ?? local?.albumTitle ?? null)?.slice(0, 300) ?? null,
-            local?.workId ?? null,
-            local?.unitId ?? null,
-            h.msPlayed,
-            local?.durationMs ?? h.msPlayed,
-            h.msPlayed,
-            JSON.stringify({ title: 'Spotify History Import', product: 'Spotify', imported: true }),
-            h.playedAt,
-          ],
+          [account, accountName, playerJson, sessions, itemKeys, titles, artists, albums, workIds, unitIds, posMs, durMs, ats],
         );
-        if (rowCount) inserted++;
+        inserted += rowCount ?? 0;
       }
       stats.historyImported = inserted;
       if (inserted > 0) await refreshPlays(db).catch(() => undefined);
@@ -2191,22 +2364,23 @@ export async function runSpotifyImportJob(
           }
 
           const foldedAlbumMbids = new Set<string>();
+          const foldCandidates = new Set<string>();
           const albumsToAcquire: { mbid: string; title: string; artistName: string }[] = [];
           const seenAlb = new Set<string>();
           for (const a of missingAlbums) {
             const k = a.mbid!.toLowerCase();
             if (!seenAlb.has(k)) {
               seenAlb.add(k);
-              albumsToAcquire.push({ mbid: a.mbid!, title: a.album.title, artistName: a.album.artistName });
+              albumsToAcquire.push({ mbid: a.mbid!.toLowerCase(), title: a.album.title, artistName: a.album.artistName });
             }
           }
           for (const [k, count] of trackCountsByAlbum) {
             if (count >= foldThreshold) {
-              foldedAlbumMbids.add(k);
+              foldCandidates.add(k);
               if (!seenAlb.has(k)) {
                 seenAlb.add(k);
                 const meta = albumCounts.get(k)!;
-                albumsToAcquire.push({ mbid: meta.albumMbid, title: meta.title, artistName: meta.artistName });
+                albumsToAcquire.push({ mbid: meta.albumMbid.toLowerCase(), title: meta.title, artistName: meta.artistName });
               }
             }
           }
@@ -2216,9 +2390,11 @@ export async function runSpotifyImportJob(
           for (const a of albumsToAcquire) {
             if (budget <= 0) { stats.acquiredSkipped++; continue; }
             try {
+              let albumCovered = false;
               if (adminDirect) {
                 await addAlbum(db, mb, a.mbid, root?.id ?? null);
                 stats.acquiredQueued++;
+                albumCovered = true;
               } else {
                 const res = await createMusicRequest(db, opts.musicFetch ?? opts.fetch, user, {
                   type: 'album',
@@ -2227,12 +2403,16 @@ export async function runSpotifyImportJob(
                   artistName: a.artistName,
                   note: 'Imported from Spotify',
                 });
-                if (res.code === 409) stats.acquiredSkipped++;
-                else if (res.code < 400) {
+                if (res.code === 409) {
+                  stats.acquiredSkipped++;
+                  albumCovered = true;
+                } else if (res.code < 400) {
                   if ((res.body as { status?: string })?.status === 'approved') stats.acquiredQueued++;
                   else stats.acquiredRequested++;
+                  albumCovered = true;
                 }
               }
+              if (albumCovered && foldCandidates.has(a.mbid)) foldedAlbumMbids.add(a.mbid);
               budget--;
             } catch {
               stats.acquiredSkipped++;
@@ -2308,9 +2488,14 @@ export async function runSpotifyImportJob(
     await persistProgress('done');
     return stats;
   } catch (err) {
-    stats.stage = 'error';
     const msg = (err as Error).message || 'Spotify import failed';
-    await persistProgress('error', msg);
+    if (opts.willRetry) {
+      stats.stage = 'queued';
+      await persistProgress('queued', `Retrying after transient error: ${msg}`);
+    } else {
+      stats.stage = 'error';
+      await persistProgress('error', msg);
+    }
     throw err;
   }
 }
@@ -2447,17 +2632,17 @@ export function musicSpotifyRoutes(
     },
   }, async (req, reply) => {
     if (req.query.error) {
-      return reply.redirect(`/music?tab=spotify&spotify=error&reason=${encodeURIComponent(req.query.error.slice(0, 120))}`);
+      return reply.redirect(`/#/music?tab=spotify&spotify=error&reason=${encodeURIComponent(req.query.error.slice(0, 120))}`);
     }
     if (!req.query.code || !req.query.state) {
-      return reply.redirect('/music?tab=spotify&spotify=error&reason=missing_code');
+      return reply.redirect('/#/music?tab=spotify&spotify=error&reason=missing_code');
     }
     try {
       await sp.completeAuthCallback(req.query.code, req.query.state);
-      return reply.redirect('/music?tab=spotify&spotify=connected');
+      return reply.redirect('/#/music?tab=spotify&spotify=connected');
     } catch (err) {
       const msg = err instanceof SpotifyApiError ? err.message : 'Could not complete Spotify sign-in';
-      return reply.redirect(`/music?tab=spotify&spotify=error&reason=${encodeURIComponent(msg.slice(0, 180))}`);
+      return reply.redirect(`/#/music?tab=spotify&spotify=error&reason=${encodeURIComponent(msg.slice(0, 180))}`);
     }
   });
 
@@ -2526,20 +2711,37 @@ export function musicSpotifyRoutes(
       return reply.code(403).send({ error: 'You do not have permission to acquire music' });
     }
 
-    const { rows: [row] } = await db.query<{ id: string }>(
-      `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, stats)
-       values ($1, $2, 'oauth', 'queued', $3, $4::jsonb, $5::jsonb)
-       returning id`,
-      [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(emptyStats())],
-    );
-    const importId = row!.id;
-
     if (req.body?.runInline) {
+      const { rows: [row] } = await db.query<{ id: string }>(
+        `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, stats)
+         values ($1, $2, 'oauth', 'queued', $3, $4::jsonb, $5::jsonb)
+         returning id`,
+        [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(emptyStats())],
+      );
+      const importId = row!.id;
       const stats = await runSpotifyImportJob(db, importId, { fetch: f, musicFetch, agg });
       return reply.code(200).send({ importId, status: 'done', stats });
     }
 
-    await enqueue(db, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}` });
+    const client = await db.connect();
+    let importId: string;
+    try {
+      await client.query('begin');
+      const { rows: [row] } = await client.query<{ id: string }>(
+        `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, stats)
+         values ($1, $2, 'oauth', 'queued', $3, $4::jsonb, $5::jsonb)
+         returning id`,
+        [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(emptyStats())],
+      );
+      importId = row!.id;
+      await enqueue(client, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}` });
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
     return reply.code(202).send({ importId, status: 'queued' });
   });
 
@@ -2643,20 +2845,37 @@ export function musicSpotifyRoutes(
 
     const ownerKey = ownerKeyOf(req.user);
     const userId = req.user?.id ?? null;
-    const { rows: [row] } = await db.query<{ id: string }>(
-      `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, payload, stats)
-       values ($1, $2, 'file', 'queued', $3, $4::jsonb, $5::jsonb, $6::jsonb)
-       returning id`,
-      [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(snapshot), JSON.stringify(emptyStats())],
-    );
-    const importId = row!.id;
-
     if (req.body.runInline) {
+      const { rows: [row] } = await db.query<{ id: string }>(
+        `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, payload, stats)
+         values ($1, $2, 'file', 'queued', $3, $4::jsonb, $5::jsonb, $6::jsonb)
+         returning id`,
+        [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(snapshot), JSON.stringify(emptyStats())],
+      );
+      const importId = row!.id;
       const stats = await runSpotifyImportJob(db, importId, { fetch: f, musicFetch, agg });
       return reply.code(200).send({ importId, status: 'done', summary, stats });
     }
 
-    await enqueue(db, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}` });
+    const client = await db.connect();
+    let importId: string;
+    try {
+      await client.query('begin');
+      const { rows: [row] } = await client.query<{ id: string }>(
+        `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, payload, stats)
+         values ($1, $2, 'file', 'queued', $3, $4::jsonb, $5::jsonb, $6::jsonb)
+         returning id`,
+        [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(snapshot), JSON.stringify(emptyStats())],
+      );
+      importId = row!.id;
+      await enqueue(client, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}` });
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
     return reply.code(202).send({ importId, status: 'queued', summary });
   });
 
@@ -2774,6 +2993,9 @@ export function musicSpotifyRoutes(
       if (!acct) return reply.code(401).send({ error: 'Connect your Spotify account first' });
 
       const policy: SpotifyImportPolicy = req.body?.policy ?? 'match_only';
+      if (policy === 'acquire' && req.user && !can(req.user, 'admin') && !can(req.user, 'request')) {
+        return reply.code(403).send({ error: 'You do not have permission to acquire music' });
+      }
       const options: SpotifyImportOptions = {
         importLiked: false,
         importAlbums: false,
@@ -2782,18 +3004,37 @@ export function musicSpotifyRoutes(
         selectedPlaylistIds: [pl.external_id],
         skipUnchangedPlaylists: !req.body?.force,
       };
-      const { rows: [row] } = await db.query<{ id: string }>(
-        `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, stats)
-         values ($1, $2, 'oauth', 'queued', $3, $4::jsonb, $5::jsonb)
-         returning id`,
-        [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(emptyStats())],
-      );
-      const importId = row!.id;
       if (req.body?.runInline) {
+        const { rows: [row] } = await db.query<{ id: string }>(
+          `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, stats)
+           values ($1, $2, 'oauth', 'queued', $3, $4::jsonb, $5::jsonb)
+           returning id`,
+          [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(emptyStats())],
+        );
+        const importId = row!.id;
         const stats = await runSpotifyImportJob(db, importId, { fetch: f, musicFetch, agg });
         return { importId, status: 'done', stats };
       }
-      await enqueue(db, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}` });
+
+      const client = await db.connect();
+      let importId: string;
+      try {
+        await client.query('begin');
+        const { rows: [row] } = await client.query<{ id: string }>(
+          `insert into music_spotify_import (owner_key, user_id, source, status, policy, options, stats)
+           values ($1, $2, 'oauth', 'queued', $3, $4::jsonb, $5::jsonb)
+           returning id`,
+          [ownerKey, userId, policy, JSON.stringify(options), JSON.stringify(emptyStats())],
+        );
+        importId = row!.id;
+        await enqueue(client, 'spotify-import', { importId }, { dedupeKey: `spotify-import:${importId}` });
+        await client.query('commit');
+      } catch (err) {
+        await client.query('rollback').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
       return reply.code(202).send({ importId, status: 'queued' });
     },
   );

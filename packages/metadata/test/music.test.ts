@@ -411,7 +411,7 @@ test('lookupTrackPreview requires title match and validates artist when supplied
 
 test('MusicBrainz lookupByIsrc and lookupByBarcode resolve recordings and albums cleanly', async () => {
   const s = stub((url) => {
-    if (url.pathname === '/ws/2/isrc/USUM71703861') {
+    if (url.pathname === '/ws/2/isrc/USUM71703861' && url.searchParams.get('inc') === 'artist-credits+releases') {
       return json({
         isrc: 'USUM71703861',
         recordings: [
@@ -421,7 +421,7 @@ test('MusicBrainz lookupByIsrc and lookupByBarcode resolve recordings and albums
             length: 243000,
             'artist-credit': [{ name: 'M83', artist: { id: '22222222-2222-4222-8222-222222222222', name: 'M83' } }],
             releases: [
-              { id: 'rel1', title: 'Hurry Up, We’re Dreaming', date: '2011-10-18', 'release-group': { id: '33333333-3333-4333-8333-333333333333', 'primary-type': 'Album' } },
+              { id: 'rel1', title: 'Hurry Up, We’re Dreaming', date: '2011-10-18' },
             ],
           },
         ],
@@ -456,7 +456,7 @@ test('MusicBrainz lookupByIsrc and lookupByBarcode resolve recordings and albums
   const byIsrc = await mb.lookupByIsrc('us-um7-17-03861');
   assert.equal(byIsrc.length, 1);
   assert.equal(byIsrc[0]!.mbid, '11111111-1111-4111-8111-111111111111');
-  assert.equal(byIsrc[0]!.releases?.[0]?.releaseGroupMbid, '33333333-3333-4333-8333-333333333333');
+  assert.equal(byIsrc[0]!.releases?.[0]?.mbid, 'rel1');
 
   assert.deepEqual(await mb.lookupByIsrc('GBAYE0000000'), []);
   assert.deepEqual(await mb.lookupByIsrc('not-an-isrc'), []);

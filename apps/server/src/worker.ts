@@ -184,8 +184,16 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'analyze-audio-file': async ({ fileId }) => { if (typeof fileId === 'string') await analyzeAudioFile(db, fileId); },
     'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
     'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
-    'spotify-import': async ({ importId }) => {
-      if (typeof importId === 'string') await runSpotifyImportJob(db, importId, { fetch: f, musicFetch: musicF, agg });
+    'spotify-import': async ({ importId }, meta) => {
+      if (typeof importId === 'string') {
+        await runSpotifyImportJob(db, importId, {
+          fetch: f,
+          musicFetch: musicF,
+          agg,
+          workerBatchLimit: 20,
+          willRetry: Boolean(meta && meta.attempts < meta.maxAttempts),
+        });
+      }
     },
     'season-pack-upgrades': async () => { await runScheduledSeasonPackUpgrades(db); },
     'storage-autopilot': async () => {

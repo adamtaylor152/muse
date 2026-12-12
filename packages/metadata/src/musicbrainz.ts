@@ -486,7 +486,7 @@ export class MusicBrainz {
     if (!/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(clean)) return [];
     try {
       const res = await this.#get<{ recordings?: RawRecording[] }>(`/isrc/${encodeURIComponent(clean)}`, {
-        inc: 'artist-credits+releases+release-groups',
+        inc: 'artist-credits+releases',
       });
       return (res.recordings ?? []).map(toRecording);
     } catch (e) {
