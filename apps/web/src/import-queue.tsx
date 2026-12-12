@@ -598,7 +598,7 @@ export function ServiceQueueCollector({
   return (
     <div className="import-collector">
       {/* Service Selector Cards */}
-      <div className={`import-service-grid${compact ? ' is-compact' : ''}`} role="tablist" aria-label="Services to connect">
+      <div className={`import-service-grid${compact ? ' is-compact' : ''}`} role="group" aria-label="Services to connect">
         {orderedServices.map((svc) => {
           const isCurrent = activeApp === svc.id;
           const det = detected.find((d) => d.kind === svc.id);
@@ -608,8 +608,7 @@ export function ServiceQueueCollector({
             <button
               key={svc.id}
               type="button"
-              role="tab"
-              aria-selected={isCurrent}
+              aria-pressed={isCurrent}
               className={`import-service-card${isCurrent ? ' is-active' : ''}${stagedCount > 0 || queuedCount > 0 ? ' is-added' : ''}`}
               onClick={() => selectService(svc.id)}
             >
