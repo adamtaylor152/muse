@@ -269,3 +269,95 @@ test('streamRadarr and streamLidarr stream works in chunks with artists before a
   assert.equal(lRes.processedItems, 1);
   assert.deepEqual(lidarrKinds, ['artist', 'album', 'album']);
 });
+
+test('sonarr/radarr/lidarr skip 0-file lookups and survive per-item HTTP 404 with warnings', async () => {
+  // 1. Sonarr: series 1 returns 404 on episodefile & episode; series 2 has 0 files so episodefile?seriesId=2 is skipped entirely
+  const sonarrRoutes = fixture('sonarr');
+  delete sonarrRoutes['episodefile?seriesId=1'];
+  delete sonarrRoutes['episode?seriesId=1'];
+  const sonarrStub = stubFetch(sonarrRoutes, '/api/v3/');
+  const sPlan = await readSonarr({ url: URL_, apiKey: KEY, fetch: sonarrStub.fetch, includeEpisodes: true });
+  assert.equal(sPlan.works.length, 2);
+  assert.deepEqual(sPlan.works[0]!.files, []);
+  assert.ok(!sonarrStub.calls.some((c) => c.path === 'episodefile?seriesId=2'), '0-file series should skip episodefile call');
+  assert.match(sPlan.warnings.join('\n'), /Skipped episode files for "The Expanse" \(Sonarr ID 1\): Sonarr returned HTTP 404/);
+  assert.match(sPlan.warnings.join('\n'), /Skipped episode list for "The Expanse" \(Sonarr ID 1\): Sonarr returned HTTP 404/);
+
+  const streamBatchWarnings: string[] = [];
+  const sStream = await streamSonarr(
+    { url: URL_, apiKey: KEY, fetch: sonarrStub.fetch },
+    {
+      batchSize: 2,
+      onBatch: ({ warnings }) => { if (warnings) streamBatchWarnings.push(...warnings); },
+    },
+  );
+  assert.equal(sStream.processedItems, 2);
+  assert.match(streamBatchWarnings.join('\n'), /Sonarr ID 1/);
+
+  // 2. Radarr: moviefile?movieId=2 returns 404 -> warning, does not abort
+  const radarrRoutes = fixture('radarr');
+  delete radarrRoutes['moviefile?movieId=2'];
+  const radarrStub = stubFetch(radarrRoutes, '/api/v3/');
+  const rPlan = await readRadarr({ url: 'http://radarr:7878', apiKey: KEY, fetch: radarrStub.fetch });
+  assert.equal(rPlan.works.length, 3);
+  assert.deepEqual(rPlan.works[1]!.files, []);
+  assert.match(rPlan.warnings.join('\n'), /Skipped movie file for "Arrival" \(Radarr ID 2\): Radarr returned HTTP 404/);
+
+  const rStreamWarnings: string[] = [];
+  const rStream = await streamRadarr(
+    { url: 'http://radarr:7878', apiKey: KEY, fetch: radarrStub.fetch },
+    { onBatch: ({ warnings }) => { if (warnings) rStreamWarnings.push(...warnings); } },
+  );
+  assert.equal(rStream.processedItems, 3);
+  assert.match(rStreamWarnings.join('\n'), /Radarr ID 2/);
+
+  // 3. Lidarr: trackfile?artistId=1 returns 404 -> warning, plus 0-trackFile artist skips trackfile call
+  const lidarrRoutes = fixture('lidarr');
+  delete lidarrRoutes['trackfile?artistId=1'];
+  (lidarrRoutes['artist'] as unknown[]).push({
+    id: 2,
+    artistName: 'Empty Artist',
+    foreignArtistId: '22222222-2222-2222-2222-222222222222',
+    monitored: false,
+    statistics: { albumCount: 0, trackFileCount: 0 },
+  });
+  const lidarrStub = stubFetch(lidarrRoutes, '/api/v1/');
+  const lPlan = await readLidarr({ url: 'http://lidarr:8686', apiKey: KEY, fetch: lidarrStub.fetch });
+  assert.ok(!lidarrStub.calls.some((c) => c.path === 'trackfile?artistId=2'), '0-trackFile artist should skip trackfile call');
+  assert.match(lPlan.warnings.join('\n'), /Skipped track files for "Radiohead" \(Lidarr ID 1\): Lidarr returned HTTP 404/);
+
+  const lStreamWarnings: string[] = [];
+  const lStream = await streamLidarr(
+    { url: 'http://lidarr:8686', apiKey: KEY, fetch: lidarrStub.fetch },
+    { onBatch: ({ warnings }) => { if (warnings) lStreamWarnings.push(...warnings); } },
+  );
+  assert.equal(lStream.processedItems, 2);
+  assert.match(lStreamWarnings.join('\n'), /Lidarr ID 1/);
+});
+
+test('arrClient retries transient HTTP 503/429 and network errors without retrying 401/404', async () => {
+  const baseStub = stubFetch(fixture('sonarr'), '/api/v3/');
+  let attempts = 0;
+  const flakyFetch = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    if (u.pathname.endsWith('/episodefile')) {
+      attempts++;
+      if (attempts === 1) return new Response('Service Unavailable', { status: 503 });
+      if (attempts === 2) throw new TypeError('fetch failed: ECONNRESET');
+    }
+    return baseStub.fetch(input, init);
+  }) as typeof fetch;
+
+  const plan = await readSonarr({ url: URL_, apiKey: KEY, fetch: flakyFetch, maxRetries: 3, retryDelayMs: 5 });
+  assert.equal(attempts, 3, 'should retry 503 and network error then succeed on 3rd attempt');
+  assert.equal(plan.works[0]!.files!.length, 2);
+
+  // 401 must fail immediately without retry
+  let authAttempts = 0;
+  const unauthFetch = (async () => {
+    authAttempts++;
+    return new Response('Unauthorized', { status: 401 });
+  }) as typeof fetch;
+  await assert.rejects(readSonarr({ url: URL_, apiKey: KEY, fetch: unauthFetch, maxRetries: 3, retryDelayMs: 5 }), /HTTP 401/);
+  assert.equal(authAttempts, 1, 'HTTP 401 must not be retried');
+});

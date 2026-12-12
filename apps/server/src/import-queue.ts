@@ -879,7 +879,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
               await persistProgress('importing', true);
             }
           },
-          onBatch: async ({ works, processedItems, totalItems, lastSourceId, lastTitle }) => {
+          onBatch: async ({ works, processedItems, totalItems, lastSourceId, lastTitle, warnings }) => {
             if (!settingsCtx) return;
             const res = await applyWorkBatch(db, works, {
               roots: settingsCtx.roots,
@@ -893,6 +893,17 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
             progress.processedFiles += res.files;
             if (progress.processedFiles > progress.totalFiles) progress.totalFiles = progress.processedFiles;
             progress.currentItem = lastTitle ?? null;
+            if (warnings?.length) {
+              const seen = new Set(progress.warnings ?? []);
+              const merged = [...(progress.warnings ?? [])];
+              for (const w of warnings) {
+                if (!seen.has(w) && merged.length < 100) {
+                  seen.add(w);
+                  merged.push(w);
+                }
+              }
+              progress.warnings = merged;
+            }
             progress.checkpoint = { offset: processedItems, lastSourceId, settingsApplied: true };
             await persistProgress('importing');
           },
@@ -903,6 +914,17 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
       stopped = streamRes.stopped;
       if (!stopped && sharedFolders.length) {
         await raiseSharedFolders(db, item.app, sharedFolders, streamRes.plan.warnings);
+      }
+      if (streamRes.plan.warnings.length) {
+        const seen = new Set(progress.warnings ?? []);
+        const merged = [...(progress.warnings ?? [])];
+        for (const w of streamRes.plan.warnings) {
+          if (!seen.has(w) && merged.length < 100) {
+            seen.add(w);
+            merged.push(w);
+          }
+        }
+        progress.warnings = merged;
       }
     } else if (item.app === 'seerr') {
       await persistProgress('reading', true);
