@@ -1,4 +1,4 @@
-import { requestJson, type Fetch } from './http.ts';
+import { HttpError, requestJson, type Fetch } from './http.ts';
 import type { ChangeEvent } from './index.ts';
 
 // MusicBrainz core data is CC0. The public API asks for a meaningful User-Agent and at most
@@ -478,6 +478,46 @@ export class MusicBrainz {
   ): Promise<MbRecording> {
     const inc = opts.inc?.length ? opts.inc : ['artist-credits'];
     return toRecording(await this.#get<RawRecording>(`/recording/${encodeURIComponent(mbid)}`, { inc: inc.join('+') }));
+  }
+
+  /** Look up recordings by 12-character ISRC (e.g. "USUM71703861"); returns [] when unknown. */
+  async lookupByIsrc(isrc: string): Promise<MbRecording[]> {
+    const clean = isrc.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (!/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(clean)) return [];
+    try {
+      const res = await this.#get<{ recordings?: RawRecording[] }>(`/isrc/${encodeURIComponent(clean)}`, {
+        inc: 'artist-credits+releases',
+      });
+      return (res.recordings ?? []).map(toRecording);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) return [];
+      throw e;
+    }
+  }
+
+  /** Look up album release groups by UPC/EAN barcode; returns [] when unknown. */
+  async lookupByBarcode(barcode: string): Promise<MbAlbum[]> {
+    const clean = barcode.replace(/\D+/g, '');
+    if (clean.length < 8 || clean.length > 14) return [];
+    const res = await this.#get<{
+      releases?: (RawRelease & {
+        'artist-credit'?: RawCredit;
+        'release-group'?: RawReleaseGroup;
+      })[];
+    }>('/release', { query: `barcode:${clean}`, limit: '5' });
+    const seen = new Set<string>();
+    const albums: MbAlbum[] = [];
+    for (const rel of res.releases ?? []) {
+      const rg = rel['release-group'];
+      if (!rg?.id || seen.has(rg.id)) continue;
+      seen.add(rg.id);
+      albums.push(toAlbum({
+        ...rg,
+        'artist-credit': rg['artist-credit'] ?? rel['artist-credit'],
+        'first-release-date': rg['first-release-date'] ?? rel.date,
+      }));
+    }
+    return albums;
   }
 
   /** Search MusicBrainz Series (curated ranked/unranked lists of albums or artists, e.g. award winners, top 500s). */

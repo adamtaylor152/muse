@@ -13,6 +13,7 @@ import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { enqueue, getSetting, publish } from './jobs.ts';
 import { AUDIO_MIME, COVER, streamableAudioSql } from './music.ts';
+import { resolvedLikedTrackFilesCte } from './music-studio.ts';
 import { cacheDir } from './paths.ts';
 import { refreshPlays } from './plays.ts';
 
@@ -870,7 +871,8 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       title = 'Liked Songs';
       subtitle = 'Your hearted tracks';
       const q = await db.query<RawOfflineRow>(
-        `select f.id as file_id, f.work_id, f.path, f.size, f.facts,
+        `with ${resolvedLikedTrackFilesCte('$1')}
+         select f.id as file_id, f.work_id, f.path, f.size, f.facts,
                 coalesce(ml.title, u.title, w.title) as title,
                 coalesce(ml.artist_name, w.metadata->>'artistName', 'Unknown Artist') as artist_name,
                 coalesce(ml.album_title, case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end) as album_title,
@@ -879,13 +881,14 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
                 coalesce(ml.album_mbid, e.value, nullif(w.metadata->>'albumMbid', '')) as album_mbid,
                 coalesce(ml.duration_ms, (u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as duration_ms
            from music_like ml
-           join file f on f.id = ml.file_id
+           left join resolved_likes rf on ml.file_id is null and rf.target_id = ml.target_id
+           join file f on f.id = coalesce(ml.file_id, rf.file_id)
            join work w on w.id = f.work_id
-           left join unit u on u.id = f.unit_ids[1]
+           left join unit u on u.id = coalesce(rf.unit_id, f.unit_ids[1])
            left join lateral (
              select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
            ) e on true
-          where ml.owner_key = $1 and ml.kind = 'track' and ml.file_id is not null
+          where ml.owner_key = $1 and ml.kind = 'track' and coalesce(ml.file_id, rf.file_id) is not null
             and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
             and ${streamable}
           order by ml.created_at desc

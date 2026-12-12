@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events';
 import type pg from 'pg';
 
 type Db = pg.Pool | pg.ClientBase;
-export type Handler = (payload: Record<string, unknown>) => Promise<void>;
+export type HandlerMeta = { attempts: number; maxAttempts: number };
+export type Handler = (payload: Record<string, unknown>, meta?: HandlerMeta) => Promise<void>;
 
 // ---------- Live events (SSE fan-out) ----------
 export const events = new EventEmitter();
@@ -16,7 +17,7 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
   'refresh-metadata': -10, 'sync-episodes': -10, 'sync-album-tracks': -10, 'identify-artist': -10,
-  'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18,
+  'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
 export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {
@@ -47,7 +48,7 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
   try {
     const handler = handlers[job.kind];
     if (!handler) throw new Error(`No handler for job ${job.kind}`);
-    await handler(job.payload);
+    await handler(job.payload, { attempts: job.attempts, maxAttempts: MAX_ATTEMPTS });
     await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
   } catch (err) {
     const msg = (err as Error).message;

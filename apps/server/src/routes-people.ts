@@ -356,30 +356,30 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   const mb = musicBrainz(f);
   const kind = body.type;
   const ns = kind === 'artist' ? 'artist' : kind === 'track' ? 'recording' : 'release_group';
-  let canonicalMbid = body.mbid;
+  let canonicalMbid = body.mbid.trim().toLowerCase();
   let title = body.title?.trim();
   let artistName = body.artistName?.trim() || null;
   let albumTitle = body.albumTitle?.trim() || null;
-  let albumMbid = body.albumMbid?.trim() || null;
+  let albumMbid = body.albumMbid?.trim().toLowerCase() || null;
   let year = body.year ?? null;
   if (!title) {
     if (kind === 'artist') {
-      const a = await mb.artist(body.mbid);
-      canonicalMbid = a.mbid;
+      const a = await mb.artist(canonicalMbid);
+      canonicalMbid = a.mbid.toLowerCase();
       title = a.name;
     } else if (kind === 'track') {
-      const rec = await mb.recording(body.mbid, { inc: ['artist-credits', 'releases', 'release-groups'] });
+      const rec = await mb.recording(canonicalMbid, { inc: ['artist-credits', 'releases', 'release-groups'] });
       const primary = pickPrimaryRelease(rec.releases, albumMbid);
-      canonicalMbid = rec.mbid;
+      canonicalMbid = rec.mbid.toLowerCase();
       title = rec.title;
       artistName ??= rec.artistCredit;
       albumTitle ??= primary?.title ?? null;
-      albumMbid ??= primary?.releaseGroupMbid ?? null;
+      albumMbid ??= primary?.releaseGroupMbid?.toLowerCase() ?? null;
       const dt = rec.firstReleaseDate ?? primary?.date ?? null;
       year ??= dt ? Number(dt.slice(0, 4)) || null : null;
     } else {
-      const rg = await mb.releaseGroup(body.mbid);
-      canonicalMbid = rg.mbid;
+      const rg = await mb.releaseGroup(canonicalMbid);
+      canonicalMbid = rg.mbid.toLowerCase();
       title = rg.title;
       artistName = rg.artistCredit;
       year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
@@ -397,29 +397,44 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
     `update work set metadata = metadata || $2::jsonb where id = $1`,
     [workId, { ...(artistName ? { artistName } : {}), ...(albumTitle ? { albumTitle } : {}), ...(albumMbid ? { albumMbid } : {}), ...(coverUrl ? { poster_path: coverUrl } : {}) }],
   );
-  const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved')`, [workId]);
-  if (dupe.rowCount) return out(409, { error: 'Someone already asked for this' });
 
   const rule = await matchRequestRule(db, { mediaType: 'music', userId: u?.id ?? null });
   const baseAuto = !u || can(u, 'auto_approve');
   const auto = rule?.autoApprove !== null && rule?.autoApprove !== undefined ? (can(u, 'admin') || rule.autoApprove) : baseAuto;
 
   const needsInitialVote = !auto && Boolean(u?.id);
-  const { rows: [r] } = await db.query<{ id: string }>(
-    `with ins as (
-       insert into request (work_id, user_id, status, note, decided_at)
-       values ($1, $2, $3, $4, case when $3 = 'approved' then now() end)
-       returning id
-     ),
-     vote as (
-       insert into request_vote (request_id, user_id)
-       select ins.id, $2 from ins
-       where $5::boolean and $2::uuid is not null
-       on conflict do nothing
-     )
-     select id from ins`,
-    [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.note ?? null, needsInitialVote],
-  );
+  const reqClient = await db.connect();
+  let r: { id: string } | undefined;
+  try {
+    await reqClient.query('begin');
+    await reqClient.query(`select pg_advisory_xact_lock(hashtext('music-req:' || $1))`, [workId]);
+    const dupe = await reqClient.query(`select id from request where work_id = $1 and status in ('pending', 'approved')`, [workId]);
+    if (dupe.rowCount) {
+      await reqClient.query('rollback');
+      return out(409, { error: 'Someone already asked for this' });
+    }
+    r = (await reqClient.query<{ id: string }>(
+      `with ins as (
+         insert into request (work_id, user_id, status, note, decided_at)
+         values ($1, $2, $3, $4, case when $3 = 'approved' then now() end)
+         returning id
+       ),
+       vote as (
+         insert into request_vote (request_id, user_id)
+         select ins.id, $2 from ins
+         where $5::boolean and $2::uuid is not null
+         on conflict do nothing
+       )
+       select id from ins`,
+      [workId, u?.id ?? null, auto ? 'approved' : 'pending', body.note ?? null, needsInitialVote],
+    )).rows[0];
+    await reqClient.query('commit');
+  } catch (err) {
+    await reqClient.query('rollback').catch(() => undefined);
+    throw err;
+  } finally {
+    reqClient.release();
+  }
   const { autoApproveVotes } = needsInitialVote ? await getRequestSettings(db) : { autoApproveVotes: 0 };
   const autoByVotes = needsInitialVote && autoApproveVotes > 0 && 1 >= autoApproveVotes;
   let approved = auto;
@@ -427,11 +442,18 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   if (auto || autoByVotes) {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
     const rootId = rule?.rootFolderId ?? root?.id ?? null;
-    const approvedId = kind === 'artist'
-      ? await addArtist(db, mb, canonicalMbid, 'all', rootId, f)
-      : kind === 'track'
-        ? await addTrack(db, mb, canonicalMbid, rootId, { title, artistName, albumTitle, albumMbid, year })
-        : await addAlbum(db, mb, canonicalMbid, rootId);
+    let approvedId: string;
+    try {
+      approvedId = kind === 'artist'
+        ? await addArtist(db, mb, canonicalMbid, 'all', rootId, f)
+        : kind === 'track'
+          ? await addTrack(db, mb, canonicalMbid, rootId, { title, artistName, albumTitle, albumMbid, year })
+          : await addAlbum(db, mb, canonicalMbid, rootId);
+    } catch (err) {
+      // Do not leave behind an approved request when acquisition setup failed so retries can succeed.
+      if (auto) await db.query(`delete from request where id = $1`, [r!.id]).catch(() => undefined);
+      throw err;
+    }
     if (autoByVotes) {
       const upd = await db.query(
         `update request set status = 'approved', decided_at = now(), work_id = $2 where id = $1 and status = 'pending' returning id`,

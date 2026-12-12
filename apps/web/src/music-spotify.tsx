@@ -1,0 +1,938 @@
+// Muse Music Studio — Spotify Library & Playlist Importer (OAuth PKCE + Data Export / Exportify CSV).
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
+import { api, useApi } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
+import { img } from './data.ts';
+import { toast } from './library.ts';
+
+type ImportPolicy = 'match_only' | 'wantlist' | 'acquire';
+
+type SpotifyImportStats = {
+  likedTotal?: number;
+  likedMatchedLocal?: number;
+  likedMatchedMb?: number;
+  albumsTotal?: number;
+  albumsMatchedLocal?: number;
+  albumsMatchedMb?: number;
+  artistsTotal?: number;
+  artistsMatchedLocal?: number;
+  artistsMatchedMb?: number;
+  playlistsTotal?: number;
+  playlistsImported?: number;
+  playlistsSkippedUnchanged?: number;
+  playlistTracksTotal?: number;
+  playlistTracksMatchedLocal?: number;
+  playlistTracksMatchedMb?: number;
+  historyImported?: number;
+  wantlistAdded?: number;
+  acquiredQueued?: number;
+  acquiredRequested?: number;
+  acquiredSkipped?: number;
+  mbLookupsPerformed?: number;
+  unmatchedCount?: number;
+  stage?: string;
+};
+
+type ImportJobSummary = {
+  id: string;
+  source: 'oauth' | 'file';
+  status: 'queued' | 'running' | 'done' | 'error';
+  policy: ImportPolicy;
+  stats: SpotifyImportStats;
+  error: string | null;
+  createdAt: string;
+  completedAt: string | null;
+};
+
+type ImportJobDetail = ImportJobSummary & {
+  unmatched: {
+    kind: 'track' | 'album' | 'artist';
+    source: string;
+    title: string;
+    artistName?: string | null;
+    albumTitle?: string | null;
+    isrc?: string | null;
+    reason: string;
+  }[];
+};
+
+type SpotifyStatusResponse = {
+  app: {
+    configured: boolean;
+    source: 'settings' | 'env' | 'aggregator' | 'none';
+    clientId: string | null;
+    redirectUri: string;
+    recommendedRedirectUri: string;
+  };
+  account: {
+    connected: boolean;
+    spotifyUserId?: string;
+    displayName?: string;
+    avatarUrl?: string | null;
+    expiresAt?: string;
+  };
+  recentImports: ImportJobSummary[];
+};
+
+type OAuthPreviewResponse = {
+  likedCount: number;
+  savedAlbumsCount: number;
+  followedArtistsCount: number;
+  playlists: {
+    spotifyId: string;
+    name: string;
+    description: string | null;
+    coverUrl: string | null;
+    snapshotId: string | null;
+    ownerName: string | null;
+    trackCount: number;
+    musePlaylistId: string | null;
+    alreadyImported: boolean;
+    changedSinceSync: boolean;
+    lastSyncedAt: string | null;
+  }[];
+};
+
+type UploadedFilePayload = { name: string; content: string; encoding: 'utf8' | 'base64' };
+
+type FilePreviewSummary = {
+  likedCount: number;
+  savedAlbumsCount: number;
+  followedArtistsCount: number;
+  historyCount: number;
+  playlists: { spotifyId: string | null; name: string; description: string | null; trackCount: number }[];
+};
+
+const STAGE_LABELS: Record<string, string> = {
+  queued: 'Queued…',
+  fetching: 'Fetching library from Spotify…',
+  matching_local: 'Matching against your local library…',
+  enriching_mb: 'Resolving MusicBrainz & ISRC metadata…',
+  materializing: 'Saving playlists and Liked Songs…',
+  acquiring: 'Applying wantlist / acquisition policy…',
+  done: 'Complete',
+  error: 'Failed',
+};
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
+  const me = useMe();
+  const isAdmin = canDo(me, 'admin');
+  const canRequest = canDo(me, 'admin') || canDo(me, 'request');
+
+  const { data: status, error: statusErr, reload: reloadStatus } = useApi<SpotifyStatusResponse>('/music/spotify/status', ['activity']);
+
+  const [mode, setMode] = useState<'oauth' | 'file'>('oauth');
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [clientIdInput, setClientIdInput] = useState('');
+  const [redirectInput, setRedirectInput] = useState('');
+  const [savingCfg, setSavingCfg] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+
+  // OAuth preview state
+  const [oauthPreview, setOAuthPreview] = useState<OAuthPreviewResponse | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [selectedOAuthPl, setSelectedOAuthPl] = useState<Set<string>>(new Set());
+
+  // File upload state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFilePayload[]>([]);
+  const [fileSummary, setFileSummary] = useState<FilePreviewSummary | null>(null);
+  const [parsingFiles, setParsingFiles] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [selectedFilePl, setSelectedFilePl] = useState<Set<string>>(new Set());
+
+  // Shared import options
+  const [importLiked, setImportLiked] = useState(true);
+  const [importAlbums, setImportAlbums] = useState(true);
+  const [importArtists, setImportArtists] = useState(true);
+  const [importPlaylists, setImportPlaylists] = useState(true);
+  const [importHistory, setImportHistory] = useState(true);
+  const [skipUnchanged, setSkipUnchanged] = useState(true);
+  const [resolveMb, setResolveMb] = useState(true);
+  const [policy, setPolicy] = useState<ImportPolicy>('match_only');
+  const [foldThreshold, setFoldThreshold] = useState(5);
+  const [maxAcquire, setMaxAcquire] = useState(50);
+  const [followArtistsInLibrary, setFollowArtistsInLibrary] = useState(false);
+  const [startingImport, setStartingImport] = useState(false);
+
+  // Active job detail & polling
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [jobDetail, setJobDetail] = useState<ImportJobDetail | null>(null);
+  const [showUnmatched, setShowUnmatched] = useState(false);
+
+  // Handle OAuth callback query params once (hash router: /#/music?tab=spotify&spotify=connected)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const rawHash = window.location.hash || '';
+    const qIdx = rawHash.indexOf('?');
+    const fromHash = qIdx >= 0;
+    const params = new URLSearchParams(fromHash ? rawHash.slice(qIdx + 1) : window.location.search);
+    const sp = params.get('spotify');
+    const reason = params.get('reason');
+    if (!sp) return;
+    if (sp === 'connected') {
+      toast('Connected your Spotify account');
+      setMode('oauth');
+      reloadStatus();
+    } else if (sp === 'error') {
+      toast(reason ? `Spotify sign-in failed: ${reason}` : 'Spotify sign-in failed');
+    }
+    params.delete('spotify');
+    params.delete('reason');
+    const nextQs = params.toString();
+    if (fromHash) {
+      const baseHash = rawHash.slice(0, qIdx);
+      const nextUrl = `${window.location.pathname}${window.location.search}${baseHash}${nextQs ? `?${nextQs}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    } else {
+      const nextUrl = `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}${rawHash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, [reloadStatus]);
+
+  // Sync admin config fields once when status first loads (preserving custom redirectUri and user edits)
+  const didInitCfgRef = useRef(false);
+  useEffect(() => {
+    if (!status || didInitCfgRef.current) return;
+    didInitCfgRef.current = true;
+    if (status.app.clientId) setClientIdInput(status.app.clientId);
+    if (status.app.redirectUri && status.app.redirectUri !== status.app.recommendedRedirectUri) {
+      setRedirectInput(status.app.redirectUri);
+    }
+    if (!status.app.configured && isAdmin) setSetupOpen(true);
+  }, [status, isAdmin]);
+
+  // Auto-load OAuth preview when connected
+  useEffect(() => {
+    if (!status?.account.connected || mode !== 'oauth' || oauthPreview || loadingPreview || previewError) return;
+    void loadOAuthPreview();
+  }, [status?.account.connected, mode, oauthPreview, loadingPreview, previewError]);
+
+  // Auto-select latest import job
+  const activeJobId = selectedJobId ?? status?.recentImports[0]?.id ?? null;
+
+  useEffect(() => {
+    if (!activeJobId) { setJobDetail(null); return; }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveErrors = 0;
+
+    const poll = async () => {
+      try {
+        const detail = await api<ImportJobDetail>(`/music/spotify/imports/${activeJobId}`);
+        if (cancelled) return;
+        consecutiveErrors = 0;
+        setJobDetail(detail);
+        if (detail.status === 'queued' || detail.status === 'running') {
+          timer = setTimeout(() => void poll(), 1500);
+        } else if (detail.status === 'done') {
+          reloadStatus();
+          onImported?.();
+        }
+      } catch {
+        if (cancelled) return;
+        consecutiveErrors++;
+        if (consecutiveErrors <= 5) {
+          timer = setTimeout(() => void poll(), 3000);
+        }
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeJobId, reloadStatus, onImported]);
+
+  async function saveAppConfig(e: FormEvent) {
+    e.preventDefault();
+    setSavingCfg(true);
+    try {
+      await api('/music/spotify/config', {
+        method: 'PUT',
+        json: { clientId: clientIdInput.trim(), redirectUri: redirectInput.trim() || null },
+      });
+      toast(clientIdInput.trim() ? 'Saved Spotify Client ID' : 'Cleared Spotify Client ID');
+      setSetupOpen(false);
+      reloadStatus();
+    } catch (err) {
+      toast((err as Error).message || 'Could not save Spotify configuration');
+    } finally {
+      setSavingCfg(false);
+    }
+  }
+
+  async function startSpotifyOAuth() {
+    setConnecting(true);
+    try {
+      const res = await api<{ authUrl: string }>('/music/spotify/auth/start', { method: 'POST', json: {} });
+      window.location.href = res.authUrl;
+    } catch (err) {
+      toast((err as Error).message || 'Could not start Spotify sign-in');
+      setConnecting(false);
+    }
+  }
+
+  async function disconnectSpotify() {
+    setDisconnecting(true);
+    try {
+      await api('/music/spotify/account', { method: 'DELETE' });
+      setOAuthPreview(null);
+      setPreviewError(null);
+      toast('Disconnected Spotify account');
+      reloadStatus();
+    } catch (err) {
+      toast((err as Error).message || 'Could not disconnect Spotify');
+    } finally {
+      setDisconnecting(false);
+    }
+  }
+
+  async function loadOAuthPreview() {
+    setLoadingPreview(true);
+    setPreviewError(null);
+    try {
+      const res = await api<OAuthPreviewResponse>('/music/spotify/preview');
+      setOAuthPreview(res);
+      setSelectedOAuthPl(new Set(res.playlists.map((p) => p.spotifyId)));
+    } catch (err) {
+      setPreviewError((err as Error).message || 'Could not load Spotify library');
+    } finally {
+      setLoadingPreview(false);
+    }
+  }
+
+  async function ingestBrowserFiles(fileList: FileList | File[]) {
+    const arr = [...fileList];
+    if (!arr.length) return;
+    setParsingFiles(true);
+    setFileError(null);
+    try {
+      const payloads: UploadedFilePayload[] = [];
+      let totalEncodedBytes = 0;
+      for (const file of arr) {
+        const isZip = /\.zip$/i.test(file.name);
+        const maxSingleBytes = isZip ? 18 * 1024 * 1024 : 22 * 1024 * 1024;
+        if (file.size > maxSingleBytes) {
+          throw new Error(`${file.name} exceeds the ${isZip ? '18 MB ZIP' : '22 MB'} upload limit`);
+        }
+        if (isZip) {
+          const buf = await file.arrayBuffer();
+          const b64 = arrayBufferToBase64(buf);
+          totalEncodedBytes += b64.length;
+          if (totalEncodedBytes > 28 * 1024 * 1024) {
+            throw new Error('Combined uploaded files exceed the 28 MB request limit');
+          }
+          payloads.push({ name: file.name, content: b64, encoding: 'base64' });
+        } else {
+          const text = await file.text();
+          totalEncodedBytes += text.length;
+          if (totalEncodedBytes > 28 * 1024 * 1024) {
+            throw new Error('Combined uploaded files exceed the 28 MB request limit');
+          }
+          payloads.push({ name: file.name, content: text, encoding: 'utf8' });
+        }
+      }
+      const res = await api<{ dryRun: true; summary: FilePreviewSummary }>('/music/spotify/import/files', {
+        method: 'POST',
+        json: { files: payloads, dryRun: true },
+      });
+      setUploadedFiles(payloads);
+      setFileSummary(res.summary);
+      setSelectedFilePl(new Set(res.summary.playlists.map((p) => p.spotifyId ?? p.name)));
+      toast(`Parsed ${arr.length} ${arr.length === 1 ? 'file' : 'files'} — ready to import`);
+    } catch (err) {
+      setFileError((err as Error).message || 'Could not parse uploaded files');
+      setFileSummary(null);
+      setUploadedFiles([]);
+    } finally {
+      setParsingFiles(false);
+    }
+  }
+
+  function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
+    if (e.target.files?.length) void ingestBrowserFiles(e.target.files);
+    e.target.value = '';
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer.files?.length) void ingestBrowserFiles(e.dataTransfer.files);
+  }
+
+  async function startImport() {
+    setStartingImport(true);
+    try {
+      if (mode === 'oauth') {
+        const res = await api<{ importId: string }>('/music/spotify/import/oauth', {
+          method: 'POST',
+          json: {
+            policy,
+            options: {
+              importLiked,
+              importAlbums,
+              importArtists,
+              importPlaylists,
+              selectedPlaylistIds: [...selectedOAuthPl],
+              skipUnchangedPlaylists: skipUnchanged,
+              resolveMusicBrainz: resolveMb,
+              foldAlbumsThreshold: foldThreshold,
+              maxAcquire,
+              followArtistsInLibrary,
+            },
+          },
+        });
+        setSelectedJobId(res.importId);
+        setShowUnmatched(false);
+        toast('Started Spotify library import');
+      } else {
+        if (!uploadedFiles.length) return;
+        const res = await api<{ importId: string }>('/music/spotify/import/files', {
+          method: 'POST',
+          json: {
+            files: uploadedFiles,
+            policy,
+            options: {
+              importLiked,
+              importAlbums,
+              importArtists,
+              importPlaylists,
+              importHistory,
+              selectedPlaylistIds: [...selectedFilePl],
+              resolveMusicBrainz: resolveMb,
+              foldAlbumsThreshold: foldThreshold,
+              maxAcquire,
+              followArtistsInLibrary,
+            },
+          },
+        });
+        setSelectedJobId(res.importId);
+        setShowUnmatched(false);
+        toast('Started Spotify export import');
+      }
+      reloadStatus();
+    } catch (err) {
+      toast((err as Error).message || 'Could not start import');
+    } finally {
+      setStartingImport(false);
+    }
+  }
+
+  const canStartImport = useMemo(() => {
+    if (startingImport) return false;
+    if (mode === 'oauth') return Boolean(status?.account.connected && oauthPreview);
+    return Boolean(fileSummary && uploadedFiles.length > 0);
+  }, [startingImport, mode, status?.account.connected, oauthPreview, fileSummary, uploadedFiles.length]);
+
+  const copyRedirectUri = () => {
+    const uri = status?.app.redirectUri || status?.app.recommendedRedirectUri;
+    if (!uri || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(uri).then(() => toast('Copied Redirect URI'));
+  };
+
+  return (
+    <div className="studio-section">
+      <div className="studio-section-head">
+        <div>
+          <span className="page-kicker kicker-music">Library Migration · Spotify</span>
+          <h1 className="studio-h1">Import from Spotify</h1>
+          <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+            Bring over your Liked Songs, Saved Albums, Followed Artists, Playlists, and Listening History via live Spotify OAuth or a zero-API Export ZIP / Exportify CSV.
+          </p>
+        </div>
+        <div className="toolbar" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className={`pill pill-sm ${mode === 'oauth' ? 'pill-brand' : 'pill-glass'}`}
+            onClick={() => setMode('oauth')}
+          >
+            Connect Spotify (OAuth)
+          </button>
+          <button
+            type="button"
+            className={`pill pill-sm ${mode === 'file' ? 'pill-brand' : 'pill-glass'}`}
+            onClick={() => setMode('file')}
+          >
+            Upload Export / CSV
+          </button>
+        </div>
+      </div>
+
+      {statusErr && (
+        <div className="panel" style={{ padding: '1rem', marginBottom: '1rem' }}>
+          <span className="s-problem">{statusErr}</span>
+        </div>
+      )}
+
+      {/* MODE 1: SPOTIFY OAUTH PKCE */}
+      {mode === 'oauth' && (
+        <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+          <div className="toolbar" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: 16 }}>Spotify Account Connection</h2>
+              <p className="muted" style={{ margin: '3px 0 0', fontSize: 12.5 }}>
+                Uses OAuth 2.0 + PKCE (read-only library &amp; playlist scopes; tokens stay encrypted on your server).
+              </p>
+            </div>
+            <div className="toolbar" style={{ gap: 8 }}>
+              {isAdmin && (
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setSetupOpen((v) => !v)}>
+                  {setupOpen ? 'Hide app setup' : status?.app.configured ? 'Edit Client ID' : 'Configure Client ID'}
+                </button>
+              )}
+              {status?.account.connected ? (
+                <>
+                  <button type="button" className="pill pill-glass pill-sm" disabled={loadingPreview} onClick={() => void loadOAuthPreview()}>
+                    {loadingPreview ? 'Refreshing…' : '↻ Refresh library'}
+                  </button>
+                  <button type="button" className="pill pill-glass pill-sm" disabled={disconnecting} onClick={() => void disconnectSpotify()}>
+                    {disconnecting ? 'Disconnecting…' : 'Disconnect'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="pill pill-brand pill-sm"
+                  disabled={connecting || !status?.app.configured}
+                  onClick={() => void startSpotifyOAuth()}
+                >
+                  {connecting ? 'Redirecting…' : 'Connect Spotify'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {status?.account.connected && (
+            <div className="spotify-account-bar" style={{ marginTop: '0.9rem' }}>
+              {status.account.avatarUrl ? (
+                <img className="spotify-avatar" src={status.account.avatarUrl} alt="" />
+              ) : (
+                <span className="spotify-avatar spotify-avatar-ph" aria-hidden="true">♪</span>
+              )}
+              <div>
+                <strong>{status.account.displayName}</strong>
+                <div className="muted" style={{ fontSize: 12 }}>Spotify ID: {status.account.spotifyUserId}</div>
+              </div>
+            </div>
+          )}
+
+          {isAdmin && setupOpen && (
+            <form className="spotify-setup-box" onSubmit={(e) => void saveAppConfig(e)} style={{ marginTop: '1rem' }}>
+              <div style={{ fontSize: 12.5, marginBottom: '0.75rem' }}>
+                <strong>Spotify Developer App Setup (PKCE — no Client Secret needed):</strong>
+                <ol style={{ margin: '6px 0 0', paddingLeft: '1.25rem', lineHeight: 1.55 }} className="muted">
+                  <li>Open the <strong>Spotify Developer Dashboard</strong> and create an app (note: Spotify Personal Tier requires a Premium account and allows up to 5 users added under <em>User Management</em>).</li>
+                  <li>Add this exact Redirect URI (Spotify requires <code>127.0.0.1</code> instead of <code>localhost</code> for local HTTP):</li>
+                </ol>
+                <div className="spotify-redirect-row" style={{ marginTop: 8 }}>
+                  <code>{status?.app.redirectUri || status?.app.recommendedRedirectUri}</code>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={copyRedirectUri}>Copy URI</button>
+                </div>
+              </div>
+              <div className="spotify-form-grid">
+                <label>
+                  <span className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>Spotify Client ID</span>
+                  <input
+                    type="text"
+                    value={clientIdInput}
+                    onChange={(e) => setClientIdInput(e.target.value)}
+                    placeholder="32-character Spotify Client ID…"
+                  />
+                </label>
+                <label>
+                  <span className="muted" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>Custom Redirect URI (optional)</span>
+                  <input
+                    type="url"
+                    value={redirectInput}
+                    onChange={(e) => setRedirectInput(e.target.value)}
+                    placeholder={status?.app.recommendedRedirectUri ?? 'http://127.0.0.1:3000/api/music/spotify/callback'}
+                  />
+                </label>
+              </div>
+              <div className="toolbar" style={{ gap: 8, marginTop: '0.75rem' }}>
+                <button type="submit" className="pill pill-brand pill-sm" disabled={savingCfg}>
+                  {savingCfg ? 'Saving…' : 'Save Client ID'}
+                </button>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  Don’t want to create a Spotify Developer app? Switch to <strong>Upload Export / CSV</strong> above — works with any Spotify Free or Premium account.
+                </span>
+              </div>
+            </form>
+          )}
+
+          {!status?.app.configured && !isAdmin && (
+            <p className="muted" style={{ marginTop: '0.85rem', fontSize: 13 }}>
+              Spotify OAuth isn’t configured by your server admin yet. You can still import immediately using <strong>Upload Export / CSV</strong>.
+            </p>
+          )}
+
+          {previewError && (
+            <div style={{ marginTop: '0.9rem' }}>
+              <p className="s-problem" style={{ margin: 0, fontSize: 13 }}>{previewError}</p>
+            </div>
+          )}
+
+          {loadingPreview && <p className="muted" style={{ marginTop: '0.9rem' }}>Reading your Spotify library &amp; playlists…</p>}
+
+          {oauthPreview && (
+            <div style={{ marginTop: '1rem' }}>
+              <div className="studio-stat-pills" style={{ marginBottom: '0.9rem' }}>
+                <span className="studio-q-pill">♥ {oauthPreview.likedCount.toLocaleString()} Liked Songs</span>
+                <span className="studio-q-pill">◉ {oauthPreview.savedAlbumsCount.toLocaleString()} Saved Albums</span>
+                <span className="studio-q-pill">🎤 {oauthPreview.followedArtistsCount.toLocaleString()} Followed Artists</span>
+                <span className="studio-q-pill">☰ {oauthPreview.playlists.length} Playlists</span>
+              </div>
+
+              {oauthPreview.playlists.length > 0 && (
+                <div>
+                  <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                    <strong style={{ fontSize: 13 }}>Select playlists to import ({selectedOAuthPl.size} / {oauthPreview.playlists.length})</strong>
+                    <div className="toolbar" style={{ gap: 6 }}>
+                      <button type="button" className="link-btn" onClick={() => setSelectedOAuthPl(new Set(oauthPreview.playlists.map((p) => p.spotifyId)))}>Select all</button>
+                      <button type="button" className="link-btn" onClick={() => setSelectedOAuthPl(new Set())}>Select none</button>
+                    </div>
+                  </div>
+                  <div className="spotify-playlist-grid">
+                    {oauthPreview.playlists.map((p) => {
+                      const checked = selectedOAuthPl.has(p.spotifyId);
+                      return (
+                        <label key={p.spotifyId} className={`spotify-pl-card${checked ? ' is-selected' : ''}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setSelectedOAuthPl((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(p.spotifyId)) next.delete(p.spotifyId);
+                                else next.add(p.spotifyId);
+                                return next;
+                              });
+                            }}
+                          />
+                          {p.coverUrl ? (
+                            <img className="studio-pl-thumb" src={img(p.coverUrl, { w: 96 })} alt="" loading="lazy" />
+                          ) : (
+                            <span className="studio-pl-thumb studio-track-art-ph" aria-hidden="true">♪</span>
+                          )}
+                          <span className="spotify-pl-info">
+                            <strong>{p.name}</strong>
+                            <small className="muted">
+                              {p.trackCount} {p.trackCount === 1 ? 'track' : 'tracks'}
+                              {p.alreadyImported ? (p.changedSinceSync ? ' · Updated' : ' · Synced') : ''}
+                            </small>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* MODE 2: ZERO-API FILE IMPORT */}
+      {mode === 'file' && (
+        <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+          <h2 style={{ margin: '0 0 4px', fontSize: 16 }}>Upload Spotify Data Export or Exportify CSV</h2>
+          <p className="muted" style={{ margin: '0 0 0.9rem', fontSize: 12.5 }}>
+            Works for any Spotify account (Free or Premium, no Developer app needed). Drop your <code>my_spotify_data.zip</code>, individual <code>YourLibrary.json</code> / <code>Playlist1.json</code> / <code>StreamingHistory_music_*.json</code> files, or one or more Exportify / Soundiiz <code>.csv</code> playlist files.
+          </p>
+
+          <div
+            className={`spotify-dropzone${dragging ? ' is-dragging' : ''}`}
+            onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={handleDrop}
+            onClick={() => fileInputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInputRef.current?.click(); } }}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".zip,.json,.csv"
+              style={{ display: 'none' }}
+              onChange={handleFileChange}
+            />
+            <strong>{parsingFiles ? 'Parsing files…' : 'Drop Spotify .zip, .json, or .csv files here — or click to browse'}</strong>
+            <span className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+              Supports Liked Songs, Saved Albums, Followed Artists, Playlists (with ISRC), and Streaming History (max 18 MB per ZIP, 22 MB per JSON/CSV)
+            </span>
+          </div>
+
+          {fileError && <p className="s-problem" style={{ marginTop: '0.75rem', fontSize: 13 }}>{fileError}</p>}
+
+          {fileSummary && (
+            <div style={{ marginTop: '1rem' }}>
+              <div className="studio-stat-pills" style={{ marginBottom: '0.85rem' }}>
+                <span className="studio-q-pill is-lossless">✓ {uploadedFiles.length} {uploadedFiles.length === 1 ? 'file' : 'files'} parsed</span>
+                <span className="studio-q-pill">♥ {fileSummary.likedCount.toLocaleString()} Liked Songs</span>
+                <span className="studio-q-pill">◉ {fileSummary.savedAlbumsCount.toLocaleString()} Saved Albums</span>
+                <span className="studio-q-pill">🎤 {fileSummary.followedArtistsCount.toLocaleString()} Followed Artists</span>
+                <span className="studio-q-pill">☰ {fileSummary.playlists.length} Playlists</span>
+                {fileSummary.historyCount > 0 && (
+                  <span className="studio-q-pill">↺ {fileSummary.historyCount.toLocaleString()} Plays</span>
+                )}
+              </div>
+
+              {fileSummary.playlists.length > 0 && (
+                <div>
+                  <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                    <strong style={{ fontSize: 13 }}>Playlists found ({selectedFilePl.size} / {fileSummary.playlists.length})</strong>
+                    <div className="toolbar" style={{ gap: 6 }}>
+                      <button type="button" className="link-btn" onClick={() => setSelectedFilePl(new Set(fileSummary.playlists.map((p) => p.spotifyId ?? p.name)))}>Select all</button>
+                      <button type="button" className="link-btn" onClick={() => setSelectedFilePl(new Set())}>Select none</button>
+                    </div>
+                  </div>
+                  <div className="spotify-playlist-grid">
+                    {fileSummary.playlists.map((p, idx) => {
+                      const plKey = p.spotifyId ?? p.name;
+                      const checked = selectedFilePl.has(plKey);
+                      return (
+                        <label key={`${plKey}-${idx}`} className={`spotify-pl-card${checked ? ' is-selected' : ''}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setSelectedFilePl((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(plKey)) next.delete(plKey);
+                                else next.add(plKey);
+                                return next;
+                              });
+                            }}
+                          />
+                          <span className="studio-pl-thumb studio-track-art-ph" aria-hidden="true">♪</span>
+                          <span className="spotify-pl-info">
+                            <strong>{p.name}</strong>
+                            <small className="muted">{p.trackCount} {p.trackCount === 1 ? 'track' : 'tracks'}</small>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SHARED IMPORT OPTIONS & POLICY */}
+      <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+        <h2 style={{ margin: '0 0 0.75rem', fontSize: 16 }}>Import Options</h2>
+
+        <div className="spotify-checks-row" style={{ marginBottom: '0.9rem' }}>
+          <label><input type="checkbox" checked={importLiked} onChange={(e) => setImportLiked(e.target.checked)} /> Liked Songs</label>
+          <label><input type="checkbox" checked={importAlbums} onChange={(e) => setImportAlbums(e.target.checked)} /> Saved Albums</label>
+          <label><input type="checkbox" checked={importArtists} onChange={(e) => setImportArtists(e.target.checked)} /> Followed Artists</label>
+          <label><input type="checkbox" checked={importPlaylists} onChange={(e) => setImportPlaylists(e.target.checked)} /> Playlists</label>
+          {mode === 'file' && (
+            <label><input type="checkbox" checked={importHistory} onChange={(e) => setImportHistory(e.target.checked)} /> Streaming History</label>
+          )}
+          {mode === 'oauth' && (
+            <label><input type="checkbox" checked={skipUnchanged} onChange={(e) => setSkipUnchanged(e.target.checked)} /> Skip unchanged playlists</label>
+          )}
+          <label><input type="checkbox" checked={resolveMb} onChange={(e) => setResolveMb(e.target.checked)} /> Resolve MusicBrainz &amp; ISRC IDs</label>
+        </div>
+
+        <div className="spotify-policy-grid" role="radiogroup" aria-label="Missing track policy">
+          <label className={`spotify-policy-card${policy === 'match_only' ? ' is-selected' : ''}`}>
+            <input type="radio" name="sp-policy" checked={policy === 'match_only'} onChange={() => setPolicy('match_only')} />
+            <span>
+              <strong>Match local library only</strong>
+              <small className="muted">Safe default. Links owned tracks immediately and keeps unowned items visible so you can acquire them later.</small>
+            </span>
+          </label>
+          <label className={`spotify-policy-card${policy === 'wantlist' ? ' is-selected' : ''}`}>
+            <input type="radio" name="sp-policy" checked={policy === 'wantlist'} onChange={() => setPolicy('wantlist')} />
+            <span>
+              <strong>Match + add missing to Wantlist</strong>
+              <small className="muted">Adds unmatched local items that resolve on MusicBrainz into your Music Wantlist.</small>
+            </span>
+          </label>
+          <label className={`spotify-policy-card${policy === 'acquire' ? ' is-selected' : ''}${!canRequest ? ' is-disabled' : ''}`}>
+            <input type="radio" name="sp-policy" disabled={!canRequest} checked={policy === 'acquire'} onChange={() => setPolicy('acquire')} />
+            <span>
+              <strong>Match + acquire missing</strong>
+              <small className="muted">
+                {isAdmin
+                  ? 'Queues missing tracks & albums for download (respects your Quality Target and folds multi-track albums).'
+                  : 'Submits missing tracks & albums through your household’s request & approval policy.'}
+              </small>
+            </span>
+          </label>
+        </div>
+
+        {policy === 'acquire' && (
+          <div className="toolbar" style={{ gap: 16, marginTop: '0.85rem', flexWrap: 'wrap' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+              <span className="muted">Fold full album at</span>
+              <input
+                type="number"
+                min={2}
+                max={20}
+                value={foldThreshold}
+                onChange={(e) => setFoldThreshold(Number(e.target.value) || 5)}
+                style={{ width: 64 }}
+              />
+              <span className="muted">tracks</span>
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+              <span className="muted">Max items to queue</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={maxAcquire}
+                onChange={(e) => setMaxAcquire(Number(e.target.value) || 50)}
+                style={{ width: 72 }}
+              />
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+              <input
+                type="checkbox"
+                checked={followArtistsInLibrary}
+                onChange={(e) => setFollowArtistsInLibrary(e.target.checked)}
+              />
+              <span>Also add Followed Artists to library</span>
+            </label>
+          </div>
+        )}
+
+        <div className="toolbar" style={{ justifyContent: 'flex-end', marginTop: '1rem' }}>
+          <button type="button" className="pill pill-brand" disabled={!canStartImport} onClick={() => void startImport()}>
+            {startingImport ? 'Starting import…' : 'Start Spotify Import'}
+          </button>
+        </div>
+      </div>
+
+      {/* LIVE PROGRESS & RECENT RUNS */}
+      {jobDetail && (
+        <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+          <div className="toolbar" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <strong>Import {jobDetail.status === 'done' ? 'Complete' : jobDetail.status === 'error' ? 'Failed' : 'In Progress'}</strong>
+              <span className="muted" style={{ fontSize: 12.5, marginLeft: 8 }}>
+                {STAGE_LABELS[jobDetail.stats.stage ?? jobDetail.status] ?? jobDetail.status} · {jobDetail.source === 'oauth' ? 'Spotify OAuth' : 'File Upload'}
+              </span>
+            </div>
+            <span className={`studio-q-pill ${jobDetail.status === 'done' ? 'is-lossless' : jobDetail.status === 'error' ? 'is-preview' : ''}`}>
+              {jobDetail.status}
+            </span>
+          </div>
+
+          {jobDetail.error && <p className="s-problem" style={{ marginTop: 8, fontSize: 13 }}>{jobDetail.error}</p>}
+
+          <div className="studio-stat-pills" style={{ marginTop: '0.85rem', flexWrap: 'wrap' }}>
+            {(jobDetail.stats.likedTotal ?? 0) > 0 && (
+              <span className="studio-q-pill">
+                ♥ Liked: {jobDetail.stats.likedMatchedLocal ?? 0} owned · {jobDetail.stats.likedMatchedMb ?? 0} MB matched / {jobDetail.stats.likedTotal}
+              </span>
+            )}
+            {(jobDetail.stats.playlistsTotal ?? 0) > 0 && (
+              <span className="studio-q-pill">
+                ☰ Playlists: {jobDetail.stats.playlistsImported ?? 0} imported ({jobDetail.stats.playlistTracksMatchedLocal ?? 0} owned · {jobDetail.stats.playlistTracksMatchedMb ?? 0} MB / {jobDetail.stats.playlistTracksTotal ?? 0} tracks)
+              </span>
+            )}
+            {(jobDetail.stats.albumsTotal ?? 0) > 0 && (
+              <span className="studio-q-pill">
+                ◉ Albums: {(jobDetail.stats.albumsMatchedLocal ?? 0) + (jobDetail.stats.albumsMatchedMb ?? 0)} / {jobDetail.stats.albumsTotal}
+              </span>
+            )}
+            {(jobDetail.stats.artistsTotal ?? 0) > 0 && (
+              <span className="studio-q-pill">
+                🎤 Artists: {(jobDetail.stats.artistsMatchedLocal ?? 0) + (jobDetail.stats.artistsMatchedMb ?? 0)} / {jobDetail.stats.artistsTotal}
+              </span>
+            )}
+            {(jobDetail.stats.historyImported ?? 0) > 0 && (
+              <span className="studio-q-pill is-lossless">↺ {jobDetail.stats.historyImported} plays imported</span>
+            )}
+            {(jobDetail.stats.wantlistAdded ?? 0) > 0 && (
+              <span className="studio-q-pill">+ {jobDetail.stats.wantlistAdded} added to Wantlist</span>
+            )}
+            {((jobDetail.stats.acquiredQueued ?? 0) > 0 || (jobDetail.stats.acquiredRequested ?? 0) > 0) && (
+              <span className="studio-q-pill is-hires">
+                ↓ {jobDetail.stats.acquiredQueued ?? 0} queued · {jobDetail.stats.acquiredRequested ?? 0} requested
+              </span>
+            )}
+          </div>
+
+          {jobDetail.unmatched.length > 0 && (
+            <div style={{ marginTop: '0.9rem' }}>
+              <button type="button" className="link-btn" onClick={() => setShowUnmatched((v) => !v)}>
+                {showUnmatched ? 'Hide' : 'Review'} unmatched items ({jobDetail.stats.unmatchedCount ?? jobDetail.unmatched.length})
+              </button>
+              {showUnmatched && (
+                <div className="studio-table-wrap" style={{ marginTop: '0.6rem', maxHeight: 280, overflowY: 'auto' }}>
+                  <table className="studio-table">
+                    <thead>
+                      <tr>
+                        <th>Source</th>
+                        <th>Item</th>
+                        <th>Artist</th>
+                        <th>ISRC</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {jobDetail.unmatched.map((u, idx) => (
+                        <tr key={`${u.source}-${u.title}-${idx}`}>
+                          <td className="muted" style={{ fontSize: 12 }}>{u.source}</td>
+                          <td>{u.title}</td>
+                          <td className="muted">{u.artistName ?? '—'}</td>
+                          <td className="muted" style={{ fontSize: 12 }}>{u.isrc ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {status && status.recentImports.length > 1 && (
+        <div className="panel" style={{ padding: '1rem' }}>
+          <h3 style={{ margin: '0 0 0.6rem', fontSize: 14 }}>Recent Spotify Imports</h3>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {status.recentImports.map((run) => (
+              <button
+                key={run.id}
+                type="button"
+                className={`spotify-run-row${activeJobId === run.id ? ' is-active' : ''}`}
+                onClick={() => { setSelectedJobId(run.id); setShowUnmatched(false); }}
+              >
+                <span>
+                  <strong>{run.source === 'oauth' ? 'Spotify OAuth' : 'File Upload'}</strong>
+                  <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                    {new Date(run.createdAt).toLocaleString()} · {run.policy.replace('_', ' ')}
+                  </span>
+                </span>
+                <span className="studio-q-pill">{run.status}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
