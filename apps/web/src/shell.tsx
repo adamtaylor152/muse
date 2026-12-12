@@ -4,6 +4,7 @@ import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, img, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
 import { Face } from './history.tsx';
+import { ImportQueueBanner } from './import-queue.tsx';
 import { entryToItem, remember, statusOf, toast, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
@@ -210,6 +211,7 @@ export function Shell() {
         </div>
       </header>
       <main id="main" data-section={section}>
+        <ImportQueueBanner />
         <Outlet />
       </main>
       <footer className="footer">

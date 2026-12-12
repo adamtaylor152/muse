@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { buildApp } from './app.ts';
+import { startImportQueueWorker } from './import-queue.ts';
 import { startWorker } from './jobs.ts';
 import { migrate } from './migrate.ts';
 import { watchRoots, type RootFolder } from './scanner.ts';
@@ -126,6 +127,8 @@ app.watchRoots = () => {
 if (workerOn) app.watchRoots();
 // Live play recording from every Plex server.
 const stopActivity = workerOn ? startActivity(db) : () => {};
+// Dedicated sequential migration/import queue runner (never blocks main job worker).
+const stopImportQueue = workerOn ? startImportQueueWorker(db, outbound) : () => {};
 
 // The built web app (pnpm build), served from the same port so one process is all a deployment needs.
 const bundledWeb = resolveServerAsset('web');
@@ -152,6 +155,7 @@ async function shutdown(signal: string) {
   const hardExit = setTimeout(() => process.exit(1), 8000);
   hardExit.unref();
   try {
+    stopImportQueue();
     stopWorker();
     stopActivity();
     unwatch();

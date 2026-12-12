@@ -1,4 +1,17 @@
-import { alias, arrClient, labels, mapFile, mapLimit, readCommon, type ArrFile, type ArrOptions } from './arr.ts';
+import {
+  alias,
+  arrClient,
+  buildArrProbe,
+  labels,
+  mapFile,
+  mapLimit,
+  readCommon,
+  type ArrFile,
+  type ArrOptions,
+  type ArrProbeResult,
+  type StreamCallbacks,
+  type StreamResult,
+} from './arr.ts';
 import type { ImportPlan, PlanUnit, PlanWork } from './types.ts';
 
 type SonarrSeries = {
@@ -15,47 +28,140 @@ type SonarrSeries = {
   qualityProfileId?: number;
   added?: string;
   tags?: number[];
-  seasons?: { seasonNumber: number; monitored: boolean; statistics?: { episodeFileCount?: number } }[];
+  seasons?: { seasonNumber: number; monitored: boolean; statistics?: { episodeFileCount?: number; episodeCount?: number } }[];
+  statistics?: { seasonCount?: number; episodeFileCount?: number; episodeCount?: number; totalEpisodeCount?: number; sizeOnDisk?: number };
 };
 type SonarrEpisode = { seasonNumber: number; episodeNumber: number; monitored: boolean; hasFile?: boolean };
 type SonarrExclusion = { tvdbId: number; title?: string };
+
+function seriesFileCount(s: SonarrSeries): number {
+  if (typeof s.statistics?.episodeFileCount === 'number') return s.statistics.episodeFileCount;
+  return (s.seasons ?? []).reduce((sum, season) => sum + (season.statistics?.episodeFileCount ?? 0), 0);
+}
+
+function mapSeriesWork(
+  s: SonarrSeries,
+  files: ArrFile[],
+  episodes: SonarrEpisode[],
+  tagLabels: Map<number, string>,
+): PlanWork {
+  const units: PlanUnit[] = (s.seasons ?? []).map((season) => ({
+    season: season.seasonNumber,
+    monitored: season.monitored,
+    hasFile: (season.statistics?.episodeFileCount ?? 0) > 0,
+  }));
+  for (const e of episodes) units.push({ season: e.seasonNumber, episode: e.episodeNumber, monitored: e.monitored, hasFile: e.hasFile });
+  return {
+    kind: 'series',
+    title: s.title,
+    year: s.year || undefined,
+    monitored: s.monitored,
+    path: s.path,
+    rootFolder: s.rootFolderPath,
+    qualityProfileSourceId: s.qualityProfileId,
+    aliases: [
+      ...alias('tvdb', 'series', s.tvdbId),
+      ...alias('tvmaze', 'series', s.tvMazeId),
+      ...alias('imdb', 'series', s.imdbId),
+      ...alias('tmdb', 'tv', s.tmdbId),
+    ],
+    units,
+    files: files.map((f) => mapFile(f, s.path)),
+    tags: labels(s.tags, tagLabels),
+    addedAt: s.added,
+  };
+}
+
+/**
+ * Fast connection check & lightweight library summary for Sonarr.
+ * Never queries per-series episode files, so even 300k+ episode libraries probe in ~1–2 seconds.
+ */
+export async function probeSonarr(opts: ArrOptions): Promise<ArrProbeResult> {
+  const api = arrClient(opts, 'v3');
+  const [{ plan, status }, series] = await Promise.all([
+    readCommon(api, 'sonarr', opts.url),
+    api.get<SonarrSeries[]>('series', { timeoutMs: 90_000 }),
+  ]);
+  let seasons = 0;
+  let episodeFiles = 0;
+  for (const s of series) {
+    seasons += s.seasons?.length ?? s.statistics?.seasonCount ?? 0;
+    episodeFiles += seriesFileCount(s);
+  }
+  return buildArrProbe('sonarr', plan, status, {
+    series: series.length,
+    seasons,
+    episodes: episodeFiles,
+    files: episodeFiles,
+  });
+}
+
+/**
+ * Streams a Sonarr instance in bounded batches so massive 300k+ episode libraries import
+ * incrementally without holding hundreds of thousands of episode files in RAM or JSONB.
+ */
+export async function streamSonarr(
+  opts: ArrOptions & { includeEpisodes?: boolean },
+  cb: StreamCallbacks,
+): Promise<StreamResult> {
+  const api = arrClient(opts, 'v3');
+  const { plan, tagLabels } = await readCommon(api, 'sonarr', opts.url);
+  const [series, exclusions] = await Promise.all([
+    api.get<SonarrSeries[]>('series', { timeoutMs: 90_000 }),
+    api.all<SonarrExclusion>('importlistexclusion'),
+  ]);
+  plan.exclusions = exclusions.map((x) => alias('tvdb', 'series', x.tvdbId)).filter((a) => a.length);
+
+  // Deterministic ordering by source ID makes startIndex checkpoints safe across pause/resume.
+  const sorted = [...series].sort((a, b) => a.id - b.id);
+  const totalFilesEstimate = sorted.reduce((sum, s) => sum + seriesFileCount(s), 0);
+  const batchSize = Math.max(1, cb.batchSize ?? 15);
+  const startIndex = Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+
+  await cb.onSettings?.({
+    plan,
+    totalItems: sorted.length,
+    totalFilesEstimate,
+    exclusions: plan.exclusions,
+  });
+
+  for (let i = startIndex; i < sorted.length; i += batchSize) {
+    const stop = (await cb.shouldStop?.()) ?? false;
+    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, plan };
+
+    const slice = sorted.slice(i, i + batchSize);
+    const works = await mapLimit(slice, 4, async (s): Promise<PlanWork> => {
+      const [files, episodes] = await Promise.all([
+        api.get<ArrFile[]>(`episodefile?seriesId=${s.id}`, { timeoutMs: 60_000 }),
+        opts.includeEpisodes ? api.get<SonarrEpisode[]>(`episode?seriesId=${s.id}`, { timeoutMs: 60_000 }) : Promise.resolve([]),
+      ]);
+      return mapSeriesWork(s, files, episodes, tagLabels);
+    });
+
+    const processedItems = i + slice.length;
+    await cb.onBatch({
+      works,
+      processedItems,
+      totalItems: sorted.length,
+      lastTitle: slice[slice.length - 1]?.title,
+    });
+  }
+
+  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, plan };
+}
 
 /** Reads a Sonarr v3/v4 instance through API v3. Episodes are fetched per series only when `includeEpisodes` is set. */
 export async function readSonarr(opts: ArrOptions & { includeEpisodes?: boolean }): Promise<ImportPlan> {
   const api = arrClient(opts, 'v3');
   const { plan, tagLabels } = await readCommon(api, 'sonarr', opts.url);
-  const [series, exclusions] = await Promise.all([api.get<SonarrSeries[]>('series'), api.all<SonarrExclusion>('importlistexclusion')]);
+  const [series, exclusions] = await Promise.all([api.get<SonarrSeries[]>('series', { timeoutMs: 90_000 }), api.all<SonarrExclusion>('importlistexclusion')]);
 
   plan.works = await mapLimit(series, 4, async (s): Promise<PlanWork> => {
     const [files, episodes] = await Promise.all([
       api.get<ArrFile[]>(`episodefile?seriesId=${s.id}`),
       opts.includeEpisodes ? api.get<SonarrEpisode[]>(`episode?seriesId=${s.id}`) : Promise.resolve([]),
     ]);
-    const units: PlanUnit[] = (s.seasons ?? []).map((season) => ({
-      season: season.seasonNumber,
-      monitored: season.monitored,
-      hasFile: (season.statistics?.episodeFileCount ?? 0) > 0,
-    }));
-    for (const e of episodes) units.push({ season: e.seasonNumber, episode: e.episodeNumber, monitored: e.monitored, hasFile: e.hasFile });
-    return {
-      kind: 'series',
-      title: s.title,
-      year: s.year || undefined,
-      monitored: s.monitored,
-      path: s.path,
-      rootFolder: s.rootFolderPath,
-      qualityProfileSourceId: s.qualityProfileId,
-      aliases: [
-        ...alias('tvdb', 'series', s.tvdbId),
-        ...alias('tvmaze', 'series', s.tvMazeId),
-        ...alias('imdb', 'series', s.imdbId),
-        ...alias('tmdb', 'tv', s.tmdbId),
-      ],
-      units,
-      files: files.map((f) => mapFile(f, s.path)),
-      tags: labels(s.tags, tagLabels),
-      addedAt: s.added,
-    };
+    return mapSeriesWork(s, files, episodes, tagLabels);
   });
   plan.exclusions = exclusions.map((x) => alias('tvdb', 'series', x.tvdbId)).filter((a) => a.length);
   return plan;

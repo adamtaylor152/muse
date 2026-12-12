@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ArrError, fillMaskedSecrets, readLidarr, readRadarr, readSonarr, summarize } from '../src/index.ts';
+import {
+  ArrError,
+  fillMaskedSecrets,
+  probeLidarr,
+  probeRadarr,
+  probeSonarr,
+  readLidarr,
+  readRadarr,
+  readSonarr,
+  streamLidarr,
+  streamRadarr,
+  streamSonarr,
+  summarize,
+} from '../src/index.ts';
 import { fixture, stubFetch } from './helpers.ts';
 
 const URL_ = 'http://sonarr:8989/';
@@ -163,4 +176,88 @@ test('lidarr: artist and album MBIDs with old IDs as redirects, track files per 
   assert.deepEqual(plan.exclusions, [[{ provider: 'musicbrainz', namespace: 'artist', value: 'f59c5520-5f46-4d2c-b2c4-822eabf53419' }]]);
   assert.match(plan.warnings.join('\n'), /Album "Orphan"/);
   assert.deepEqual(summarize(plan).counts, { artists: 1, albums: 2, files: 2, rootFolders: 1, qualityProfiles: 1, metadataProfiles: 1, exclusions: 1 });
+});
+
+test('probeSonarr/probeRadarr/probeLidarr return fast counts without fetching per-item file endpoints', async () => {
+  const sonarrStub = stubFetch(fixture('sonarr'), '/api/v3/');
+  const sp = await probeSonarr({ url: URL_, apiKey: KEY, fetch: sonarrStub.fetch });
+  assert.equal(sp.app, 'sonarr');
+  assert.equal(sp.version, '4.0.14.2939');
+  assert.equal(sp.counts.series, 2);
+  assert.equal(sp.counts.rootFolders, 1);
+  assert.equal(sp.maskedSecrets, 2);
+  assert.ok(!sonarrStub.calls.some((c) => c.path.startsWith('episodefile')), 'probeSonarr must never query episodefile');
+  assert.ok(!sonarrStub.calls.some((c) => c.path.startsWith('episode?')), 'probeSonarr must never query episode');
+
+  const radarrStub = stubFetch(fixture('radarr'), '/api/v3/');
+  const rp = await probeRadarr({ url: 'http://radarr:7878', apiKey: KEY, fetch: radarrStub.fetch });
+  assert.equal(rp.app, 'radarr');
+  assert.equal(rp.counts.movies, 3);
+  assert.equal(rp.counts.files, 2);
+  assert.ok(!radarrStub.calls.some((c) => c.path.startsWith('moviefile')), 'probeRadarr must never query moviefile');
+
+  const lidarrStub = stubFetch(fixture('lidarr'), '/api/v1/');
+  const lp = await probeLidarr({ url: 'http://lidarr:8686', apiKey: KEY, fetch: lidarrStub.fetch });
+  assert.equal(lp.app, 'lidarr');
+  assert.equal(lp.counts.artists, 1);
+  assert.ok(!lidarrStub.calls.some((c) => c.path.startsWith('trackfile')), 'probeLidarr must never query trackfile');
+});
+
+test('streamSonarr supports batched streaming, mid-stream pause, and deterministic resume from startIndex', async () => {
+  const { fetch } = stubFetch(fixture('sonarr'), '/api/v3/');
+  const seenFirst: string[] = [];
+  let batches = 0;
+  const paused = await streamSonarr(
+    { url: URL_, apiKey: KEY, fetch },
+    {
+      batchSize: 1,
+      onBatch: ({ works }) => {
+        batches++;
+        seenFirst.push(...works.map((w) => w.title));
+      },
+      shouldStop: () => (batches >= 1 ? 'pause' : false),
+    },
+  );
+  assert.equal(paused.stopped, 'pause');
+  assert.equal(paused.processedItems, 1);
+  assert.equal(paused.totalItems, 2);
+  assert.equal(seenFirst.length, 1);
+
+  const seenSecond: string[] = [];
+  const resumed = await streamSonarr(
+    { url: URL_, apiKey: KEY, fetch },
+    {
+      batchSize: 1,
+      startIndex: paused.processedItems,
+      onBatch: ({ works }) => {
+        seenSecond.push(...works.map((w) => w.title));
+      },
+    },
+  );
+  assert.equal(resumed.stopped, false);
+  assert.equal(resumed.processedItems, 2);
+  assert.equal(seenSecond.length, 1);
+  assert.notEqual(seenFirst[0], seenSecond[0]);
+});
+
+test('streamRadarr and streamLidarr stream works in chunks with artists before albums', async () => {
+  const radarrStub = stubFetch(fixture('radarr'), '/api/v3/');
+  const radarrTitles: string[] = [];
+  const rRes = await streamRadarr(
+    { url: 'http://radarr:7878', apiKey: KEY, fetch: radarrStub.fetch },
+    { batchSize: 2, onBatch: ({ works }) => { radarrTitles.push(...works.map((w) => w.title)); } },
+  );
+  assert.equal(rRes.stopped, false);
+  assert.equal(rRes.processedItems, 3);
+  assert.equal(radarrTitles.length, 3);
+
+  const lidarrStub = stubFetch(fixture('lidarr'), '/api/v1/');
+  const lidarrKinds: string[] = [];
+  const lRes = await streamLidarr(
+    { url: 'http://lidarr:8686', apiKey: KEY, fetch: lidarrStub.fetch },
+    { batchSize: 1, onBatch: ({ works }) => { lidarrKinds.push(...works.map((w) => w.kind)); } },
+  );
+  assert.equal(lRes.stopped, false);
+  assert.equal(lRes.processedItems, 1);
+  assert.deepEqual(lidarrKinds, ['artist', 'album', 'album']);
 });

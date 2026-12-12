@@ -764,7 +764,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     const sessionHash = req.sessionTokenHash;
     const send = (e: { type: string; data: unknown }) => {
       if (closed) return;
-      if (!isAdmin && (e.type === 'log' || e.type === 'attention' || e.type === 'queue' || e.type === 'library-import')) return;
+      if (!isAdmin && (e.type === 'log' || e.type === 'attention' || e.type === 'queue' || e.type === 'library-import' || e.type === 'import-queue')) return;
       if (e.type === 'music-connect' && e.data && typeof e.data === 'object' && 'ownerKey' in e.data) {
         const owner = (e.data as { ownerKey?: string | null }).ownerKey;
         if (owner && owner !== 'local' && owner !== viewerKey && !isAdmin) return;
