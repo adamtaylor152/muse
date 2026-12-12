@@ -524,3 +524,59 @@ test('Phase 3: user provisioning, full-DTO updateUserPolicy, Quick Connect, avat
   await jf.deleteUser('u-new');
   assert.equal(deleted, true);
 });
+
+test('Phase 4: Jellyfin/Emby transcodeReasons, mediaInfo markers, setFavorite & setLike', async () => {
+  const calls: string[] = [];
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    calls.push(`${method} ${u.pathname}${u.search}`);
+    if (u.pathname === '/Sessions') {
+      return Response.json([{
+        Id: 's1', UserId: 'u1', UserName: 'sam', DeviceName: 'TV', Client: 'Web',
+        PlayState: { PlayMethod: 'Transcode', PositionTicks: 10_000_000, IsPaused: false },
+        TranscodingInfo: {
+          IsVideoDirect: false, IsAudioDirect: true, VideoCodec: 'h264', Width: 1920, Height: 1080,
+          CompletionPercentage: 33.5, TranscodeReasons: ['VideoCodecNotSupported', 'SubtitleCodecNotSupported'],
+        },
+        NowPlayingItem: { Id: 'i1', Type: 'Movie', Name: 'Dune', RunTimeTicks: 90_000_000, MediaStreams: [{ Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 }] },
+      }]);
+    }
+    if (u.pathname === '/Items' && u.searchParams.get('Ids') === 'i1') {
+      return Response.json({
+        Items: [{
+          Id: 'i1', Type: 'Movie', Name: 'Dune',
+          Chapters: [{ MarkerType: 'IntroStart', StartPositionTicks: 10000 }],
+          MediaSources: [{ Id: 'ms1', MediaStreams: [{ Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 }] }],
+        }],
+      });
+    }
+    if (u.pathname === '/MediaSegments/i1') {
+      return Response.json({ Items: [{ Type: 'Intro', StartTicks: 10000 }, { Type: 'Outro', StartTicks: 8000000 }] });
+    }
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  const jf = new JellyfinServer({ url: 'http://jf:8096', apiKey: 'k', fetch: fetchImpl });
+  const [sess] = await jf.sessions();
+  assert.equal(sess!.stream?.transcodeProgress, 33.5);
+  assert.deepEqual(sess!.stream?.transcodeReasons, ['VideoCodecNotSupported', 'SubtitleCodecNotSupported']);
+
+  const info = await jf.mediaInfo('i1');
+  assert.deepEqual(info?.markers, { hasIntro: true, hasCredits: true, count: 2 });
+
+  await jf.setFavorite('u1', 'i1', true);
+  await jf.setFavorite('u1', 'i1', false);
+  await jf.setLike('u1', 'i1', true);
+  await jf.setLike('u1', 'i1', null);
+  assert.ok(calls.includes('POST /Users/u1/FavoriteItems/i1'));
+  assert.ok(calls.includes('DELETE /Users/u1/FavoriteItems/i1'));
+  assert.ok(calls.includes('POST /Users/u1/Items/i1/Rating?likes=true'));
+  assert.ok(calls.includes('DELETE /Users/u1/Items/i1/Rating'));
+
+  // UserData.Likes: null must stay undefined, not false!
+  const { toJellyfinItem } = await import('../src/jellyfin.ts');
+  const unrated = toJellyfinItem({ Id: 'i2', Type: 'Movie', Name: 'Unrated', UserData: { IsFavorite: false, Likes: null } });
+  assert.equal(unrated.isFavorite, false);
+  assert.equal(unrated.likes, undefined, 'null UserData.Likes must not parse as false');
+});

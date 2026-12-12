@@ -3164,16 +3164,17 @@ function Sharing() {
   );
 }
 
-/** Ratings made on Plex come into MUSE only when you ask: tools like Kometa fill Plex's rating with scores in bulk. */
+/** Ratings/favorites made on Plex or Jellyfin/Emby come into MUSE only when you ask. */
 function PlexRatingsIn() {
-  const { data, setData } = useApi<{ in: boolean; plex: boolean }>('/me/plex-ratings', ['plex-link']);
-  if (!data?.plex) return null;
+  const { data, setData } = useApi<{ in: boolean; plex: boolean; jellyfin?: boolean }>('/me/plex-ratings', ['plex-link']);
+  if (!data?.plex && !data?.jellyfin) return null;
+  const target = data.plex && data.jellyfin ? 'Plex & Jellyfin/Emby' : data.jellyfin ? 'Jellyfin/Emby' : 'Plex';
   const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ ...data, in: on }), (e: Error) => toast(e.message));
   return (
     <label className="setting-row is-switch switch">
       <span className="setting-row-main">
-        <span className="setting-row-title">Bring my ratings from Plex into Muse 360</span>
-        <small className="muted">Leave off if a tool like Kometa sets ratings on your Plex; ratings you make in Muse 360 go to Plex either way.</small>
+        <span className="setting-row-title">Bring my ratings & favorites from {target} into Muse 360</span>
+        <small className="muted">Leave off if a tool like Kometa sets ratings on Plex; ratings you make in Muse 360 sync to {target} either way.</small>
       </span>
       <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
     </label>

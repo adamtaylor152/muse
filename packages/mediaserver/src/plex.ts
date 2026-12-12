@@ -180,6 +180,28 @@ async function plexTvXml(token: string, path: string, o: TokenOpts, method = 'GE
 
 export interface PlexServerLibrary { id: string; key: string; title: string; type: string }
 export interface PlexShare { id: string; userId: number; username: string; email?: string; pending: boolean; libraryKeys: string[] }
+export interface PlexSharingSettings {
+  allowSync?: boolean;
+  allowChannels?: boolean;
+  allowSubtitleAdmin?: boolean;
+  allowCameraUpload?: boolean;
+  filterMovies?: string;
+  filterTelevision?: string;
+  filterMusic?: string;
+}
+
+function toSharingSettingsPayload(s?: PlexSharingSettings): Record<string, string | number> {
+  if (!s) return {};
+  const out: Record<string, string | number> = {};
+  if (s.allowSync !== undefined) out.allowSync = s.allowSync ? '1' : '0';
+  if (s.allowChannels !== undefined) out.allowChannels = s.allowChannels ? '1' : '0';
+  if (s.allowSubtitleAdmin !== undefined) out.allowSubtitleAdmin = s.allowSubtitleAdmin ? '1' : '0';
+  if (s.allowCameraUpload !== undefined) out.allowCameraUpload = s.allowCameraUpload ? '1' : '0';
+  if (s.filterMovies !== undefined) out.filterMovies = s.filterMovies;
+  if (s.filterTelevision !== undefined) out.filterTelevision = s.filterTelevision;
+  if (s.filterMusic !== undefined) out.filterMusic = s.filterMusic;
+  return out;
+}
 
 /** The libraries on one of the owner's servers, with the plex.tv ID each is shared by. */
 export async function plexServerLibraries(token: string, machineId: string, o: TokenOpts = {}): Promise<PlexServerLibrary[]> {
@@ -204,23 +226,70 @@ export async function plexShares(token: string, machineId: string, o: TokenOpts 
 }
 
 /** Share the server: with a Plex account already known (its user ID) or by email (plex.tv emails them an invite). */
-export async function plexShare(token: string, machineId: string, to: { userId: number } | { email: string }, libraryIds: string[], o: TokenOpts = {}): Promise<void> {
+export async function plexShare(
+  token: string,
+  machineId: string,
+  to: { userId: number } | { email: string },
+  libraryIds: string[],
+  o: TokenOpts & { sharingSettings?: PlexSharingSettings } = {},
+): Promise<void> {
   await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers`, o, 'POST', {
     server_id: machineId,
     shared_server: { library_section_ids: libraryIds.map(Number), ...('userId' in to ? { invited_id: to.userId } : { invited_email: to.email }) },
-    sharing_settings: {},
+    sharing_settings: toSharingSettingsPayload(o.sharingSettings),
   });
 }
 
-/** Change which libraries a share includes. */
-export async function plexUpdateShare(token: string, machineId: string, shareId: string, libraryIds: string[], o: TokenOpts = {}): Promise<void> {
-  await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers/${encodeURIComponent(shareId)}`, o, 'PUT',
-    { server_id: machineId, shared_server: { library_section_ids: libraryIds.map(Number) } });
+/** Change which libraries a share includes (plex.tv PUT /shared_servers only updates libraries; use plexUpdateFriendSettings for sharing_settings). */
+export async function plexUpdateShare(
+  token: string,
+  machineId: string,
+  shareId: string,
+  libraryIds: string[],
+  o: TokenOpts = {},
+): Promise<void> {
+  await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers/${encodeURIComponent(shareId)}`, o, 'PUT', {
+    server_id: machineId,
+    shared_server: { library_section_ids: libraryIds.map(Number) },
+  });
+}
+
+/** Updates granular sharing settings (allowSync, content/label filters) for an existing accepted Plex friend (`PUT /api/friends/{userId}`). */
+export async function plexUpdateFriendSettings(
+  token: string,
+  userId: number,
+  sharingSettings: PlexSharingSettings,
+  o: TokenOpts = {},
+): Promise<void> {
+  const params = toSharingSettingsPayload(sharingSettings);
+  if (!Object.keys(params).length) return;
+  await plexTvXml(token, `/api/friends/${encodeURIComponent(String(userId))}${query(params)}`, o, 'PUT');
 }
 
 /** Stop sharing the server with them (or withdraw the invite). Their Plex account and friendship are left alone. */
 export async function plexUnshare(token: string, machineId: string, shareId: string, o: TokenOpts = {}): Promise<void> {
   await plexTvXml(token, `/api/servers/${encodeURIComponent(machineId)}/shared_servers/${encodeURIComponent(shareId)}`, o, 'DELETE');
+}
+
+/** Lists the webhook URLs currently registered on the Plex Pass user's plex.tv account. */
+export async function plexWebhooks(token: string, o: TokenOpts = {}): Promise<string[]> {
+  const list = await requestJson<{ url?: string }[]>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/user/webhooks`, {
+    headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }),
+  });
+  return (Array.isArray(list) ? list : []).map((w) => String(w?.url ?? '')).filter(Boolean);
+}
+
+/** Replaces the webhook URLs registered on the Plex Pass user's plex.tv account (preserves others by merging first). */
+export async function plexSetWebhooks(token: string, urls: string[], o: TokenOpts = {}): Promise<string[]> {
+  const form = new URLSearchParams();
+  if (urls.length === 0) form.append('urls[]', '');
+  else for (const u of urls) form.append('urls[]', u);
+  const res = await requestJson<{ url?: string }[]>(o.fetch ?? fetch, `${PLEX_TV}/api/v2/user/webhooks`, {
+    method: 'POST',
+    headers: { ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }), 'content-type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+  });
+  return (Array.isArray(res) ? res : []).map((w) => String(w?.url ?? '')).filter(Boolean);
 }
 
 export interface PlexConnection {
@@ -354,7 +423,20 @@ export interface PlexMediaInfo {
   /** True when at least one part is missing or inaccessible (even if another version remains playable). */
   hasMissingParts?: boolean;
   analyzed: boolean;
+  /** Intro/credits skip-marker presence when reported by the server. */
+  markers?: { hasIntro: boolean; hasCredits: boolean; count: number };
+  /** Custom Plex labels applied to this item. */
+  labels?: string[];
   media: PlexMediaPart[];
+}
+
+export interface PlexActivity {
+  uuid: string;
+  type: string;
+  title: string;
+  subtitle?: string;
+  progress: number;
+  cancellable: boolean;
 }
 
 export interface PlexArtwork {
@@ -415,6 +497,15 @@ export interface PlexStreamInfo {
   transcodeAudioCodec?: string;
   transcodeResolution?: string;
   transcodeHw?: boolean;
+  /** Realtime transcode speed multiplier (Plex TranscodeSession.speed; < 1.0 indicates buffering). */
+  transcodeSpeed?: number;
+  transcodeThrottled?: boolean;
+  /** Transcode buffer/completion progress (0–100). */
+  transcodeProgress?: number;
+  transcodeHwDecoder?: string;
+  transcodeHwEncoder?: string;
+  /** Why Jellyfin/Emby is transcoding (e.g. ContainerNotSupported, SubtitleCodecNotSupported). */
+  transcodeReasons?: string[];
   container?: string;
   ip?: string;
 }
@@ -617,11 +708,15 @@ export class PlexServer {
       const t = m.TranscodeSession as Record<string, any> | undefined;
       const sessionId = m.Session?.id ? String(m.Session.id) : undefined;
       const loc = m.Session?.location === 'lan' || m.Session?.location === 'wan' ? m.Session.location : (m.Player?.local === true ? 'lan' : m.Player?.local === false ? 'wan' : undefined);
+      const plexBool = (v: unknown) => v === true || v === 1 || v === '1' || v === 'true';
+      const plexNum = (v: unknown) => (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
+      const tSpeed = plexNum(t?.speed);
+      const tProgress = plexNum(t?.progress);
       const stream: PlexStreamInfo = {
         ...(sessionId ? { sessionId } : {}),
         ...(typeof m.Session?.bandwidth === 'number' ? { bandwidth: m.Session.bandwidth } : {}),
         ...(loc ? { location: loc } : {}),
-        ...(m.Player?.relayed !== undefined ? { relayed: Boolean(m.Player.relayed) } : {}),
+        ...(m.Player?.relayed !== undefined ? { relayed: plexBool(m.Player.relayed) } : {}),
         ...(t?.videoDecision || vStream?.decision ? { videoDecision: t?.videoDecision ?? vStream?.decision } : {}),
         ...(t?.audioDecision || aStream?.decision ? { audioDecision: t?.audioDecision ?? aStream?.decision } : {}),
         ...(sStream?.decision ? { subtitleDecision: sStream.decision } : {}),
@@ -633,6 +728,11 @@ export class PlexServer {
         ...(t?.audioCodec ? { transcodeAudioCodec: String(t.audioCodec) } : {}),
         ...(t?.height ? { transcodeResolution: `${t.height}p` } : {}),
         ...(t ? { transcodeHw: Boolean(t.transcodeHwFullPipeline || t.transcodeHwDecoding || t.transcodeHwEncoding) } : {}),
+        ...(tSpeed !== undefined ? { transcodeSpeed: tSpeed } : {}),
+        ...(t?.throttled !== undefined ? { transcodeThrottled: plexBool(t.throttled) } : {}),
+        ...(tProgress !== undefined ? { transcodeProgress: tProgress } : {}),
+        ...(t?.transcodeHwDecodingTitle ? { transcodeHwDecoder: String(t.transcodeHwDecodingTitle) } : {}),
+        ...(t?.transcodeHwEncodingTitle ? { transcodeHwEncoder: String(t.transcodeHwEncodingTitle) } : {}),
         ...(media?.container ? { container: String(media.container) } : {}),
         ...(m.Player?.address ? { ip: String(m.Player.address) } : {}),
       };
@@ -869,12 +969,17 @@ export class PlexServer {
 
   // --- Media stream inspection & item actions ---
 
-  /** Full analyzed media/part/stream breakdown for a single item (video HDR, audio, subtitles, accessibility). */
+  /** Full analyzed media/part/stream breakdown for a single item (video HDR, audio, subtitles, markers, labels, accessibility). */
   async mediaInfo(ratingKey: string): Promise<PlexMediaInfo | null> {
-    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeGuids=1&checkFiles=1`);
+    const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}?includeGuids=1&checkFiles=1&includeMarkers=1`);
     const m = (mc.Metadata ?? [])[0] as Record<string, any> | undefined;
     if (!m) return null;
     const isPresent = (v: unknown) => v === true || v === 1 || v === '1';
+    const rawMarkers = ((m.Marker ?? []) as { type?: string }[]).filter((mk) => mk.type === 'intro' || mk.type === 'credits');
+    const hasIntro = rawMarkers.some((mk) => mk.type === 'intro');
+    const hasCredits = rawMarkers.some((mk) => mk.type === 'credits');
+    const isLeafMedia = m.type === 'movie' || m.type === 'episode';
+    const labels = ((m.Label ?? []) as { tag?: string }[]).map((l) => String(l.tag ?? '')).filter(Boolean);
     let mediaSources = (m.Media ?? []) as Record<string, any>[];
     if (!mediaSources.length && (m.type === 'show' || m.type === 'season' || m.type === 'album')) {
       const leaves = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}/allLeaves?includeGuids=1&checkFiles=1`).catch((): Record<string, any> => ({}));
@@ -941,6 +1046,8 @@ export class PlexServer {
       unavailable,
       hasMissingParts,
       analyzed,
+      ...(isLeafMedia || rawMarkers.length > 0 ? { markers: { hasIntro, hasCredits, count: rawMarkers.length } } : {}),
+      ...(labels.length ? { labels } : {}),
       media,
     };
   }
@@ -1055,6 +1162,73 @@ export class PlexServer {
     if (fields.editionTitle !== undefined) { params['editionTitle.value'] = fields.editionTitle; params['editionTitle.locked'] = 1; }
     if (fields.summary !== undefined) { params['summary.value'] = fields.summary; params['summary.locked'] = 1; }
     await requestJson(this.#fetch, `${this.url}/library/sections/${encodeURIComponent(sectionKey)}/all${query(params)}`, { method: 'PUT', headers: this.#headers() });
+  }
+
+  /**
+   * Sets (or replaces) custom Plex labels on an item and locks the label field.
+   * When `replace` is false (default), merges with existing labels so slot 0..N-1 labels are never clobbered.
+   */
+  async setLabels(
+    sectionKey: string,
+    ratingKey: string,
+    type: PlexType,
+    labels: string[],
+    opts: { replace?: boolean; existingLabels?: string[] } = {},
+  ): Promise<void> {
+    // Deduplicate case-insensitively while preserving first-seen casing.
+    const seenLower = new Set<string>();
+    const clean: string[] = [];
+    for (const raw of labels) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const low = trimmed.toLowerCase();
+      if (seenLower.has(low)) continue;
+      seenLower.add(low);
+      clean.push(trimmed);
+    }
+
+    let existing: string[];
+    if (opts.existingLabels !== undefined) {
+      existing = opts.existingLabels.map((l) => l.trim()).filter(Boolean);
+    } else {
+      const mc = await this.#get(`/library/metadata/${encodeURIComponent(ratingKey)}`);
+      existing = ((mc.Metadata?.[0]?.Label ?? []) as { tag?: string }[])
+        .map((l) => String(l.tag ?? '').trim())
+        .filter(Boolean);
+    }
+
+    const qs = new URLSearchParams({ type: String(PLEX_TYPE[type]), id: ratingKey, 'label.locked': '1' });
+    if (opts.replace) {
+      clean.forEach((tag, i) => qs.set(`label[${i}].tag.tag`, tag));
+      const keep = new Set(clean.map((l) => l.toLowerCase()));
+      const removed = existing.filter((l) => !keep.has(l.toLowerCase()));
+      // Pass each removal as its own parameter so labels containing commas are not split.
+      for (const tag of removed) qs.append('label[].tag.tag-', tag);
+    } else {
+      const existingLower = new Set(existing.map((l) => l.toLowerCase()));
+      const merged = [...existing, ...clean.filter((l) => !existingLower.has(l.toLowerCase()))];
+      merged.forEach((tag, i) => qs.set(`label[${i}].tag.tag`, tag));
+    }
+
+    await requestJson(
+      this.#fetch,
+      `${this.url}/library/sections/${encodeURIComponent(sectionKey)}/all?${qs.toString()}`,
+      { method: 'PUT', headers: this.#headers() },
+    );
+  }
+
+  /** Currently running background tasks on Plex Media Server (library scans, intro/credit detection, sonic analysis). */
+  async activities(): Promise<PlexActivity[]> {
+    const mc = await this.#get('/activities');
+    const isTrue = (v: unknown) => v === true || v === 1 || v === '1' || v === 'true';
+    return ((mc.Activity ?? []) as Record<string, any>[]).map((a) => ({
+      uuid: String(a.uuid ?? ''),
+      type: String(a.type ?? ''),
+      title: String(a.title ?? ''),
+      ...(a.subtitle ? { subtitle: String(a.subtitle) } : {}),
+      progress: Number.isFinite(Number(a.progress)) ? Number(a.progress) : 0,
+      cancellable: isTrue(a.cancellable),
+    }));
   }
 
   // --- Server health, bandwidth & maintenance ---

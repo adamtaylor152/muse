@@ -626,3 +626,116 @@ test('Phase 3: incremental delta filters, Fix Match, duplicates, merge/split, an
   assert.equal(prefs.PlexOnlineMail, undefined, 'email prefs must be stripped');
   assert.equal(prefs.HiddenThing, undefined, 'hidden prefs must be stripped');
 });
+
+test('Phase 4: activities, rich transcode telemetry, markers, labels (merge & comma-safe replace), sharing_settings, friend settings & webhooks', async () => {
+  let shareBody: Record<string, any> | undefined;
+  let friendPutUrl = '';
+  let webhookPostBody = '';
+  const labelPutUrls: string[] = [];
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const u = new URL(url);
+    if (u.pathname === '/activities') {
+      return Response.json({
+        MediaContainer: {
+          Activity: [{ uuid: 'act-1', type: 'library.update.section', title: 'Scanning Movies', subtitle: 'Dune', progress: 42.5, cancellable: '0' }],
+        },
+      });
+    }
+    if (u.pathname === '/status/sessions') {
+      return Response.json({
+        MediaContainer: {
+          Metadata: [{
+            sessionKey: '9', ratingKey: '101', type: 'movie', title: 'Dune',
+            TranscodeSession: {
+              videoDecision: 'transcode', audioDecision: 'copy', videoCodec: 'h264', height: 1080,
+              speed: '2.3', throttled: '1', progress: 65.4,
+              transcodeHwDecoding: 'nvdec', transcodeHwDecodingTitle: 'NVIDIA NVDEC',
+              transcodeHwEncoding: 'nvenc', transcodeHwEncodingTitle: 'NVIDIA NVENC',
+            },
+            Media: [{ videoResolution: '4k', videoCodec: 'hevc', Part: [{ Stream: [] }] }],
+          }],
+        },
+      });
+    }
+    if (u.pathname === '/library/metadata/101') {
+      return Response.json({
+        MediaContainer: {
+          Metadata: [{
+            ratingKey: '101', type: 'movie', title: 'Dune', librarySectionID: '1',
+            Marker: [{ type: 'intro', startTimeOffset: 5000 }, { type: 'credits', startTimeOffset: 9000000 }, { type: 'commercial', startTimeOffset: 20000 }],
+            Label: [{ tag: 'old, comma' }, { tag: 'kids' }],
+            Media: [{ Part: [{ accessible: true, exists: true, Stream: [{ id: '1', streamType: 1, codec: 'hevc' }] }] }],
+          }],
+        },
+      });
+    }
+    if (u.pathname === '/library/sections/1/all' && method === 'PUT') {
+      labelPutUrls.push(url);
+      return Response.json({});
+    }
+    if (u.pathname === '/api/servers/mid-1/shared_servers' && method === 'POST') {
+      shareBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response('<MediaContainer/>', { status: 200 });
+    }
+    if (u.pathname === '/api/friends/555' && method === 'PUT') {
+      friendPutUrl = url;
+      return new Response('<MediaContainer/>', { status: 200 });
+    }
+    if (u.pathname === '/api/v2/user/webhooks' && method === 'GET') {
+      return Response.json([{ url: 'https://other.example/hook' }]);
+    }
+    if (u.pathname === '/api/v2/user/webhooks' && method === 'POST') {
+      webhookPostBody = String(init?.body ?? '');
+      return Response.json([{ url: 'https://other.example/hook' }, { url: 'https://muse.example/api/webhooks/media?secret=abc' }]);
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const { plexShare, plexUpdateFriendSettings, plexWebhooks, plexSetWebhooks } = await import('../src/plex.ts');
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch: fetchImpl });
+
+  const acts = await s.activities();
+  assert.equal(acts.length, 1);
+  assert.equal(acts[0]!.progress, 42.5);
+  assert.equal(acts[0]!.cancellable, false, 'string "0" must parse as false');
+
+  const [sess] = await s.sessions();
+  assert.equal(sess!.stream?.transcodeSpeed, 2.3);
+  assert.equal(sess!.stream?.transcodeThrottled, true);
+  assert.equal(sess!.stream?.transcodeProgress, 65.4);
+  assert.equal(sess!.stream?.transcodeHwDecoder, 'NVIDIA NVDEC');
+  assert.equal(sess!.stream?.transcodeHwEncoder, 'NVIDIA NVENC');
+
+  const info = await s.mediaInfo('101');
+  assert.deepEqual(info?.markers, { hasIntro: true, hasCredits: true, count: 2 }, 'commercial markers excluded from count');
+  assert.deepEqual(info?.labels, ['old, comma', 'kids']);
+
+  // replace: false preserves existing labels and appends new ones without clobbering slot 0
+  await s.setLabels('1', '101', 'movie', ['Kids', '4k'], { replace: false });
+  const mergeUrl = new URL(labelPutUrls[0]!);
+  assert.equal(mergeUrl.searchParams.get('label[0].tag.tag'), 'old, comma');
+  assert.equal(mergeUrl.searchParams.get('label[1].tag.tag'), 'kids');
+  assert.equal(mergeUrl.searchParams.get('label[2].tag.tag'), '4k');
+
+  // replace: true removes old labels individually (safe for commas)
+  await s.setLabels('1', '101', 'movie', ['kids', '4k'], { replace: true });
+  const replaceUrl = new URL(labelPutUrls[1]!);
+  assert.deepEqual(replaceUrl.searchParams.getAll('label[].tag.tag-'), ['old, comma']);
+
+  await plexShare('tok', 'mid-1', { email: 'a@b.com' }, ['10'], {
+    fetch: fetchImpl,
+    sharingSettings: { allowSync: true, filterMovies: 'label=kids' },
+  });
+  assert.equal(shareBody?.sharing_settings?.allowSync, '1');
+  assert.equal(shareBody?.sharing_settings?.filterMovies, 'label=kids');
+
+  await plexUpdateFriendSettings('tok', 555, { allowSync: false, filterMovies: 'label=family' }, { fetch: fetchImpl });
+  assert.ok(friendPutUrl.includes('/api/friends/555?') && friendPutUrl.includes('allowSync=0') && friendPutUrl.includes('filterMovies=label%3Dfamily'));
+
+  assert.deepEqual(await plexWebhooks('tok', { fetch: fetchImpl }), ['https://other.example/hook']);
+  const savedHooks = await plexSetWebhooks('tok', ['https://other.example/hook', 'https://muse.example/api/webhooks/media?secret=abc'], { fetch: fetchImpl });
+  assert.equal(savedHooks.length, 2);
+  assert.ok(webhookPostBody.includes('urls%5B%5D=https%3A%2F%2Fother.example%2Fhook'));
+});
