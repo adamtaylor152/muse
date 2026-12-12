@@ -57,7 +57,18 @@ type IntegrationDirCheck = {
 };
 type IntegrationHealthReport = {
   checkedAt: string;
-  summary: { status: 'healthy' | 'warning' | 'error'; errors: number; warnings: number; infos: number; clientsReachable: number; clientsTotal: number; indexersHealthy: number; indexersTotal: number };
+  summary: {
+    status: 'healthy' | 'warning' | 'error';
+    errors: number;
+    warnings: number;
+    infos: number;
+    clientsReachable: number;
+    clientsTotal: number;
+    indexersHealthy: number;
+    indexersTotal: number;
+    mediaServersReachable?: number;
+    mediaServersTotal?: number;
+  };
   clients: {
     id: string;
     name: string;
@@ -72,6 +83,19 @@ type IntegrationHealthReport = {
     paused: boolean;
     freeSpaceBytes: number | null;
     directories: IntegrationDirCheck[];
+    diagnostics: IntegrationDiag[];
+  }[];
+  mediaServers?: {
+    id: string;
+    name: string;
+    kind: string;
+    reachable: boolean;
+    version: string | null;
+    latencyMs: number;
+    error: string | null;
+    updateAvailable: boolean;
+    hasPendingRestart: boolean;
+    uncoveredRoots: string[];
     diagnostics: IntegrationDiag[];
   }[];
   prowlarr: { configured: boolean; reachable?: boolean; version?: string | null; failingCount?: number; diagnostics: IntegrationDiag[] };
@@ -365,8 +389,8 @@ export function SystemHealthPanel() {
       </Panel>
 
       <Panel
-        title="Download client & integration health"
-        lede="Live configuration audit for every download client: auto-remove hazards, category mismatches, download folder visibility, and protocol coverage."
+        title="Integration & media server health"
+        lede="Live configuration audit for download clients, indexers, and media servers: auto-remove/trash hazards, folder visibility, HW transcoding, and protocol coverage."
         badge={integHealth ? (
           <StatusPill tone={integHealth.summary.status === 'error' ? 'bad' : integHealth.summary.status === 'warning' ? 'warn' : 'ok'}>
             {integHealth.summary.status === 'error'
@@ -405,9 +429,16 @@ export function SystemHealthPanel() {
             <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadInteg()}>Retry</button>
           </div>
         ) : !integHealth ? (
-          <p className="muted">Auditing download clients, download folders, and indexers…</p>
+          <p className="muted">Auditing download clients, media servers, folders, and indexers…</p>
         ) : (
           <>
+            {(integHealth.summary.mediaServersTotal ?? 0) > 0 && (
+              <p className="muted" style={{ marginTop: 0, marginBottom: '0.6rem', fontSize: '0.85rem' }}>
+                Clients: {integHealth.summary.clientsReachable}/{integHealth.summary.clientsTotal} reachable
+                {' · '}Indexers: {integHealth.summary.indexersHealthy}/{integHealth.summary.indexersTotal} healthy
+                {' · '}Media servers: {integHealth.summary.mediaServersReachable ?? 0}/{integHealth.summary.mediaServersTotal} reachable
+              </p>
+            )}
             {integHealth.globalDiagnostics.length > 0 && (
               <div style={{ display: 'grid', gap: '0.45rem', marginBottom: '0.75rem' }}>
                 {integHealth.globalDiagnostics.map((d, i) => (
@@ -512,6 +543,46 @@ export function SystemHealthPanel() {
                   );
                 })}
               </ul>
+            )}
+            {(integHealth.mediaServers?.length ?? 0) > 0 && (
+              <div style={{ marginTop: '0.85rem' }}>
+                <div className="muted" style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.35rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Media servers</div>
+                <ul className="rows">
+                  {integHealth.mediaServers!.map((ms) => {
+                    const errCount = ms.diagnostics.filter((d) => d.severity === 'error').length;
+                    const warnCount = ms.diagnostics.filter((d) => d.severity === 'warning').length;
+                    return (
+                      <li key={ms.id} className="row">
+                        <div className="row-main" style={{ width: '100%' }}>
+                          <span className="row-title">
+                            {ms.name}
+                            {!ms.reachable ? <StatusPill tone="bad">Unreachable</StatusPill>
+                              : errCount > 0 ? <StatusPill tone="bad">{errCount} {errCount === 1 ? 'error' : 'errors'}</StatusPill>
+                              : warnCount > 0 ? <StatusPill tone="warn">{warnCount} {warnCount === 1 ? 'warning' : 'warnings'}</StatusPill>
+                              : <StatusPill tone="ok">Healthy</StatusPill>}
+                          </span>
+                          <small className="muted">
+                            {ms.kind}
+                            {ms.version ? ` · ${ms.version}` : ''}
+                            {ms.reachable && ms.latencyMs ? ` · ${ms.latencyMs} ms` : ''}
+                          </small>
+                          {ms.diagnostics.length > 0 && (
+                            <div style={{ display: 'grid', gap: '0.35rem', marginTop: '0.45rem' }}>
+                              {ms.diagnostics.map((d, idx) => (
+                                <div key={`${d.code}-${idx}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
+                                  <strong>{d.title}</strong>
+                                  <div><small className="muted">{d.detail}</small></div>
+                                  {d.suggestion && <div><small>{d.suggestion}</small></div>}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
             )}
           </>
         )}

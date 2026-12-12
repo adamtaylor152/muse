@@ -410,3 +410,117 @@ test('Phase 2: websocketUrl, in-place replaceAudioPlaylist, Base64 uploadImage, 
   const log = await jf.activityLog();
   assert.equal(log[0]!.itemId, 'm1');
 });
+
+test('Phase 3: user provisioning, full-DTO updateUserPolicy, Quick Connect, avatar, encodingConfig & plugins', async () => {
+  let savedPolicy: Record<string, any> | undefined;
+  let embyPwBody: Record<string, any> | undefined;
+  let deleted = false;
+  let qcAuth = false;
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    if (u.pathname === '/Users/New' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      return Response.json({ Id: 'u-new', Name: body.Name, Policy: { IsAdministrator: false, EnableAllFolders: false, EnabledFolders: [] } });
+    }
+    if (u.pathname === '/Users/u-new/Password' && method === 'POST') {
+      embyPwBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/Users/u-new' && method === 'GET') {
+      return Response.json({
+        Id: 'u-new',
+        Name: 'Sam',
+        PrimaryImageTag: 'tag1',
+        Policy: {
+          IsAdministrator: false,
+          IsDisabled: false,
+          EnableAllFolders: false,
+          EnabledFolders: ['lib-1'],
+          EnableLiveTvAccess: true, // existing unrelated flag must be preserved!
+          MaxActiveSessions: 2,
+          MaxParentalRatingScore: null, // must NOT be overwritten with { Value: ... } when null
+        },
+      });
+    }
+    if (u.pathname === '/Users/u-new/Policy' && method === 'POST') {
+      savedPolicy = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/Users/u-new' && method === 'DELETE') {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === '/Users/u-new/Images/Primary') {
+      return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      });
+    }
+    if (u.pathname === '/QuickConnect/Enabled') return Response.json(true);
+    if (u.pathname === '/QuickConnect/Initiate' && method === 'POST') {
+      return Response.json({ Secret: 'sec-123', Code: '654321', Authenticated: false });
+    }
+    if (u.pathname === '/QuickConnect/Connect') {
+      return Response.json({ Secret: 'sec-123', Code: '654321', Authenticated: qcAuth });
+    }
+    if (u.pathname === '/Users/AuthenticateWithQuickConnect' && method === 'POST') {
+      return Response.json({ AccessToken: 'qc-tok', User: { Id: 'u-qc', Name: 'Casey', Policy: { IsAdministrator: false } } });
+    }
+    if (u.pathname === '/System/Configuration/encoding') {
+      return Response.json({ HardwareAccelerationType: 'none', EnableTonemapping: false });
+    }
+    if (u.pathname === '/Plugins') {
+      return Response.json([{ Id: 'p1', Name: 'Webhook', Version: '10.0', Status: 'Active' }]);
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const jf = new JellyfinServer({ url: 'http://jf:8096', apiKey: 'k', fetch: fetchImpl });
+  const created = await jf.createUser('Sam', 'secret123');
+  assert.equal(created.id, 'u-new');
+  const fetched = await jf.getUser('u-new');
+  assert.equal(fetched?.maxActiveSessions, 2);
+  assert.equal(fetched?.hasAvatar, true);
+
+  await jf.updateUserPolicy('u-new', { isDisabled: true, enabledFolders: ['lib-1', 'lib-2'], maxParentalRating: 5 });
+  assert.equal(savedPolicy?.IsDisabled, true);
+  assert.deepEqual(savedPolicy?.EnabledFolders, ['lib-1', 'lib-2']);
+  assert.equal(savedPolicy?.MaxParentalRating, 5);
+  assert.equal(savedPolicy?.MaxParentalRatingScore, null, 'null MaxParentalRatingScore must not become an object');
+  assert.equal(savedPolicy?.EnableLiveTvAccess, true, 'unrelated Policy fields must be preserved');
+
+  await jf.updateUserPolicy('u-new', { maxParentalRating: null });
+  assert.equal(savedPolicy?.MaxParentalRating, null);
+  assert.equal(savedPolicy?.MaxParentalRatingScore, null);
+
+  const avatar = await jf.downloadUserAvatar('u-new');
+  assert.equal(avatar?.contentType, 'image/png');
+  assert.equal(avatar?.bytes[0], 0x89);
+
+  // Emby createUser sets password via POST /Users/{id}/Password
+  const emby = new JellyfinServer({ url: 'http://emby:8096', apiKey: 'k', flavor: 'emby', fetch: fetchImpl });
+  await emby.createUser('Sam', 'emby-pw');
+  assert.equal(embyPwBody?.NewPw, 'emby-pw');
+  assert.equal(await emby.quickConnectEnabled(), false);
+
+  // Quick Connect (works without an API key)
+  const anonJf = new JellyfinServer({ url: 'http://jf:8096', fetch: fetchImpl });
+  assert.equal(await anonJf.quickConnectEnabled(), true);
+  const init = await anonJf.quickConnectInitiate();
+  assert.equal(init.code, '654321');
+  assert.equal((await anonJf.quickConnectCheck(init.secret)).authenticated, false);
+  qcAuth = true;
+  assert.equal((await anonJf.quickConnectCheck(init.secret)).authenticated, true);
+  const auth = await anonJf.authenticateWithQuickConnect(init.secret);
+  assert.equal(auth.token, 'qc-tok');
+  assert.equal(auth.user.id, 'u-qc');
+
+  const enc = await jf.encodingConfig();
+  assert.equal(enc?.hardwareAccelerationType, 'none');
+  const plugs = await jf.plugins();
+  assert.equal(plugs[0]!.name, 'Webhook');
+
+  await jf.deleteUser('u-new');
+  assert.equal(deleted, true);
+});

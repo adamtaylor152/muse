@@ -5,7 +5,8 @@ import { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { getSetting, logActivity } from './jobs.ts';
+import { enqueue, getSetting, logActivity } from './jobs.ts';
+import { removeDeletedPlexItems } from './plays.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { openSubtitlesKey, type SubtitleCandidate } from './subtitles.ts';
@@ -486,4 +487,184 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     await logActivity(db, { kind: 'plex-maintenance', message: label, data: { serverId: row.id, action: req.body.action } });
     return { ok: true, message: label };
   });
+
+  // ---------- 5. Plex Fix Match & Duplicate Audit ----------
+
+  const itemParams = { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, key: { type: 'string', pattern: '^\\d{1,20}$' } } } as const;
+
+  /** Admin: search Plex's metadata agent for match candidates for an unmatched or mis-matched item. */
+  app.get<{ Params: { id: string; key: string }; Querystring: { title?: string; year?: number; agent?: string; language?: string } }>(
+    '/api/media-servers/:id/items/:key/matches',
+    {
+      schema: {
+        params: itemParams,
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string', maxLength: 200 },
+            year: { type: 'integer', minimum: 1850, maximum: 2200 },
+            agent: { type: 'string', maxLength: 120 },
+            language: { type: 'string', maxLength: 20 },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search Plex matches' });
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.id]);
+      if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+      try {
+        const candidates = await withPlex(db, row, f, (p) => p.matches(req.params.key, req.query));
+        return { candidates };
+      } catch (e) {
+        if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${row.name} refused: ${e.message}` });
+        throw e;
+      }
+    },
+  );
+
+  /** Admin: apply a chosen metadata match GUID to a Plex item and trigger a forced delta sync. */
+  app.post<{ Params: { id: string; key: string }; Body: { guid: string; name?: string } }>(
+    '/api/media-servers/:id/items/:key/fix-match',
+    {
+      schema: {
+        params: itemParams,
+        body: {
+          type: 'object',
+          required: ['guid'],
+          additionalProperties: false,
+          properties: { guid: { type: 'string', minLength: 1, maxLength: 300 }, name: { type: 'string', maxLength: 200 } },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can fix Plex matches' });
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.id]);
+      if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+      try {
+        await withPlex(db, row, f, (p) => p.fixMatch(req.params.key, req.body.guid, req.body.name));
+      } catch (e) {
+        if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${row.name} refused: ${e.message}` });
+        throw e;
+      }
+      await enqueue(db, 'media-sync-quick', { serverId: row.id, forceDelta: true }, { dedupeKey: `media-sync-force:${row.id}`, runAfter: new Date(Date.now() + 10_000) });
+      await logActivity(db, { kind: 'plex-fix-match', message: `Fixed match on ${row.name}${req.body.name ? ` (${req.body.name})` : ''}`, data: { serverId: row.id, key: req.params.key, guid: req.body.guid } });
+      return { ok: true };
+    },
+  );
+
+  /** Admin: list duplicate/multi-version items on a Plex server (movies and episodes). */
+  app.get<{ Params: { id: string }; Querystring: { sectionKey?: string } }>(
+    '/api/media-servers/:id/duplicates',
+    {
+      schema: {
+        params: uuidParam,
+        querystring: { type: 'object', additionalProperties: false, properties: { sectionKey: { type: 'string', maxLength: 32 } } },
+      },
+    },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect duplicates' });
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.id]);
+      if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+      try {
+        const duplicates = await withPlex(db, row, f, async (plex) => {
+          const allSections = await plex.sections();
+          const targets = req.query.sectionKey
+            ? allSections.filter((s) => s.key === req.query.sectionKey)
+            : allSections.filter((s) => s.type === 'movie' || s.type === 'show');
+          const out: {
+            ratingKey: string;
+            type: string;
+            title: string;
+            showTitle?: string;
+            year?: number;
+            season?: number;
+            episode?: number;
+            sectionKey: string;
+            sectionTitle: string;
+            files: string[];
+          }[] = [];
+          for (const s of targets) {
+            const remaining = 200 - out.length;
+            if (remaining <= 0) break;
+            const queryType: PlexType = s.type === 'show' ? 'episode' : s.type === 'artist' ? 'track' : 'movie';
+            const items = await plex.duplicates(s.key, queryType, { limit: remaining });
+            for (const it of items) {
+              out.push({
+                ratingKey: it.ratingKey,
+                type: it.type,
+                title: it.title,
+                ...(it.grandparentTitle ? { showTitle: it.grandparentTitle } : {}),
+                ...(it.year !== undefined ? { year: it.year } : {}),
+                ...(it.parentIndex !== undefined ? { season: it.parentIndex } : {}),
+                ...(it.index !== undefined ? { episode: it.index } : {}),
+                sectionKey: s.key,
+                sectionTitle: s.title,
+                files: it.files,
+              });
+            }
+          }
+          return out;
+        });
+        return { serverId: row.id, serverName: row.name, duplicates };
+      } catch (e) {
+        if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${row.name} refused: ${e.message}` });
+        throw e;
+      }
+    },
+  );
+
+  /** Admin: split a merged multi-file Plex item into separate entries. */
+  app.post<{ Params: { id: string; key: string } }>(
+    '/api/media-servers/:id/items/:key/split',
+    { schema: { params: itemParams } },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can split Plex items' });
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.id]);
+      if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+      try {
+        await withPlex(db, row, f, (p) => p.splitItem(req.params.key));
+      } catch (e) {
+        if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${row.name} refused: ${e.message}` });
+        throw e;
+      }
+      await enqueue(db, 'media-sync-quick', { serverId: row.id, forceDelta: true }, { dedupeKey: `media-sync-force:${row.id}`, runAfter: new Date(Date.now() + 10_000) });
+      await logActivity(db, { kind: 'plex-split', message: `Split merged item ${req.params.key} on ${row.name}`, data: { serverId: row.id, key: req.params.key } });
+      return { ok: true };
+    },
+  );
+
+  /** Admin: merge one or more Plex items into `key`. */
+  app.post<{ Params: { id: string; key: string }; Body: { ids: string[] } }>(
+    '/api/media-servers/:id/items/:key/merge',
+    {
+      schema: {
+        params: itemParams,
+        body: {
+          type: 'object',
+          required: ['ids'],
+          additionalProperties: false,
+          properties: { ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', pattern: '^\\d{1,20}$' } } },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can merge Plex items' });
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.id]);
+      if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+      const ids = [...new Set(req.body.ids.filter((id) => id !== req.params.key))];
+      if (!ids.length) return reply.code(400).send({ error: 'Provide at least one other item ID to merge.' });
+      try {
+        await withPlex(db, row, f, (p) => p.mergeItems(req.params.key, ids));
+      } catch (e) {
+        if (e instanceof HttpError || e instanceof TypeError) return reply.code(502).send({ error: `${row.name} refused: ${e.message}` });
+        throw e;
+      }
+      await removeDeletedPlexItems(db, row.id, ids);
+      await enqueue(db, 'media-sync-quick', { serverId: row.id, forceDelta: true }, { dedupeKey: `media-sync-force:${row.id}`, runAfter: new Date(Date.now() + 10_000) });
+      await logActivity(db, { kind: 'plex-merge', message: `Merged ${ids.length} item${ids.length === 1 ? '' : 's'} into ${req.params.key} on ${row.name}`, data: { serverId: row.id, key: req.params.key, ids } });
+      return { ok: true };
+    },
+  );
 }

@@ -49,12 +49,50 @@ export interface JellyfinLibrary {
   locations: string[];
 }
 
+export interface JellyfinUserPolicy {
+  isAdministrator?: boolean;
+  isDisabled?: boolean;
+  enableAllFolders?: boolean;
+  enabledFolders?: string[];
+  maxParentalRating?: number | null;
+  maxActiveSessions?: number;
+  enableVideoPlaybackTranscoding?: boolean;
+  remoteClientBitrateLimit?: number;
+}
+
 export interface JellyfinUser {
   id: string;
   name: string;
   isAdmin: boolean;
+  isDisabled?: boolean;
+  enableAllFolders?: boolean;
+  enabledFolders?: string[];
   maxParentalRating?: number;
+  maxActiveSessions?: number;
+  enableVideoPlaybackTranscoding?: boolean;
+  remoteClientBitrateLimit?: number;
   hasAvatar?: boolean;
+}
+
+export interface JellyfinQuickConnectResult {
+  secret: string;
+  code: string;
+  authenticated: boolean;
+}
+
+export interface JellyfinEncodingConfig {
+  hardwareAccelerationType?: string;
+  /** Emby only: 0 = disabled, 1 = Auto, 2 = Advanced. */
+  hardwareAccelerationMode?: number;
+  enableTonemapping?: boolean;
+  enableVppTonemapping?: boolean;
+}
+
+export interface JellyfinPlugin {
+  id: string;
+  name: string;
+  version?: string;
+  status?: string;
 }
 
 export interface JellyfinTask {
@@ -399,6 +437,180 @@ export class JellyfinServer {
     return list.map(toUser);
   }
 
+  /** Reads one Jellyfin/Emby user and their policy. Returns null if not found (404). */
+  async getUser(userId: string): Promise<JellyfinUser | null> {
+    try {
+      const u = await this.#req<Record<string, any>>(`/Users/${encodeURIComponent(userId)}`);
+      return toUser(u);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /** Creates a new Jellyfin/Emby user (and sets initial password; rolls back remote Emby account if password setup fails). */
+  async createUser(name: string, password?: string): Promise<JellyfinUser> {
+    const body = this.flavor === 'jellyfin' && password !== undefined
+      ? { Name: name, Password: password }
+      : { Name: name };
+    const created = await this.#req<Record<string, any>>('/Users/New', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    const user = toUser(created);
+    if (!user.id) throw new Error('Jellyfin/Emby did not return a user ID');
+    if (this.flavor === 'emby' && password !== undefined && password !== '') {
+      try {
+        await this.#req(`/Users/${encodeURIComponent(user.id)}/Password`, {
+          method: 'POST',
+          body: JSON.stringify({ Id: user.id, CurrentPw: '', NewPw: password }),
+        });
+      } catch (err) {
+        await this.deleteUser(user.id).catch(() => {});
+        throw err;
+      }
+    }
+    return user;
+  }
+
+  /**
+   * Updates a Jellyfin/Emby user's policy safely by fetching the full existing Policy object first
+   * (POST /Users/{id}/Policy replaces the entire Policy DTO, resetting omitted fields).
+   */
+  async updateUserPolicy(userId: string, patch: JellyfinUserPolicy): Promise<void> {
+    const encoded = encodeURIComponent(userId);
+    const raw = await this.#req<Record<string, any>>(`/Users/${encoded}`);
+    const policy: Record<string, any> = { ...(raw.Policy ?? {}) };
+    if (patch.isAdministrator !== undefined) policy.IsAdministrator = patch.isAdministrator;
+    if (patch.isDisabled !== undefined) policy.IsDisabled = patch.isDisabled;
+    if (patch.enableAllFolders !== undefined) policy.EnableAllFolders = patch.enableAllFolders;
+    if (patch.enabledFolders !== undefined) policy.EnabledFolders = patch.enabledFolders;
+    if (patch.maxParentalRating !== undefined) {
+      policy.MaxParentalRating = patch.maxParentalRating;
+      if (patch.maxParentalRating === null) {
+        if ('MaxParentalRatingScore' in policy) policy.MaxParentalRatingScore = null;
+        if ('MaxParentalSubRating' in policy) policy.MaxParentalSubRating = null;
+        if ('MaxParentalRatingSubScore' in policy) policy.MaxParentalRatingSubScore = null;
+      } else if (typeof policy.MaxParentalRatingScore === 'number') {
+        policy.MaxParentalRatingScore = patch.maxParentalRating;
+      } else if (policy.MaxParentalRatingScore && typeof policy.MaxParentalRatingScore === 'object' && 'Value' in policy.MaxParentalRatingScore) {
+        policy.MaxParentalRatingScore = { ...policy.MaxParentalRatingScore, Value: patch.maxParentalRating };
+      }
+    }
+    if (patch.maxActiveSessions !== undefined) policy.MaxActiveSessions = patch.maxActiveSessions;
+    if (patch.enableVideoPlaybackTranscoding !== undefined) {
+      policy.EnableVideoPlaybackTranscoding = patch.enableVideoPlaybackTranscoding;
+    }
+    if (patch.remoteClientBitrateLimit !== undefined) {
+      policy.RemoteClientBitrateLimit = patch.remoteClientBitrateLimit;
+    }
+    await this.#req(`/Users/${encoded}/Policy`, {
+      method: 'POST',
+      body: JSON.stringify(policy),
+    });
+  }
+
+  /** Deletes a Jellyfin/Emby user (ignores 404 if already removed). */
+  async deleteUser(userId: string): Promise<void> {
+    try {
+      await this.#req(`/Users/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  }
+
+  /** Downloads a user's Primary avatar image (returns null on 404 or if payload exceeds maxBytes). */
+  async downloadUserAvatar(userId: string, maxBytes = 150_000): Promise<{ bytes: Uint8Array; contentType: string } | null> {
+    await this.ensureToken();
+    const url = `${this.url}/Users/${encodeURIComponent(userId)}/Images/Primary?maxWidth=160&quality=85`;
+    const res = await this.#fetch(url, { headers: this.#headers() });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new HttpError(res.status, url, await res.text());
+    const contentLength = Number(res.headers.get('content-length') ?? 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    let bytes: Uint8Array;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+      bytes = Buffer.concat(chunks);
+    } else {
+      bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength > maxBytes) return null;
+    }
+    return {
+      bytes,
+      contentType: res.headers.get('content-type') || '',
+    };
+  }
+
+  // ---------- Quick Connect (Jellyfin 10.8+) ----------
+
+  /** Checks whether Quick Connect is enabled on a Jellyfin server (always false on Emby). */
+  async quickConnectEnabled(): Promise<boolean> {
+    if (this.flavor === 'emby') return false;
+    try {
+      const res = await requestJson<boolean>(this.#fetch, `${this.url}/QuickConnect/Enabled`, {
+        headers: this.#headers(undefined),
+      });
+      return Boolean(res);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 401 || err.status === 404 || err.status === 405)) return false;
+      throw err;
+    }
+  }
+
+  /** Starts a Quick Connect sign-in session; display `code` to the user and poll `quickConnectCheck(secret)`. */
+  async quickConnectInitiate(): Promise<JellyfinQuickConnectResult> {
+    if (this.flavor === 'emby') throw new Error('Quick Connect is only supported on Jellyfin');
+    const res = await requestJson<Record<string, any>>(this.#fetch, `${this.url}/QuickConnect/Initiate`, {
+      method: 'POST',
+      headers: this.#headers(undefined),
+    });
+    if (!res?.Secret || !res?.Code) throw new Error('Jellyfin did not return a Quick Connect code');
+    return { secret: String(res.Secret), code: String(res.Code), authenticated: Boolean(res.Authenticated) };
+  }
+
+  /** Polls a pending Quick Connect secret to check if the user approved the code on an existing Jellyfin client. */
+  async quickConnectCheck(secret: string): Promise<JellyfinQuickConnectResult> {
+    const res = await requestJson<Record<string, any>>(
+      this.#fetch,
+      `${this.url}/QuickConnect/Connect${query({ secret })}`,
+      { headers: this.#headers(undefined) },
+    );
+    return {
+      secret: String(res?.Secret ?? secret),
+      code: String(res?.Code ?? ''),
+      authenticated: Boolean(res?.Authenticated),
+    };
+  }
+
+  /** Exchanges an approved Quick Connect secret for an access token and user profile. */
+  async authenticateWithQuickConnect(secret: string): Promise<{ token: string; user: JellyfinUser }> {
+    const res = await requestJson<Record<string, any>>(this.#fetch, `${this.url}/Users/AuthenticateWithQuickConnect`, {
+      method: 'POST',
+      headers: { ...this.#headers(undefined), 'content-type': 'application/json' },
+      body: JSON.stringify({ Secret: secret }),
+    });
+    this.#token = res.AccessToken;
+    const user = toUser(res.User ?? {});
+    this.userId = user.id;
+    return { token: res.AccessToken, user };
+  }
+
   /** Full library scan. */
   async refreshLibrary(): Promise<void> {
     await this.#req('/Library/Refresh', { method: 'POST' });
@@ -733,15 +945,58 @@ export class JellyfinServer {
   async runTask(taskId: string): Promise<void> {
     await this.#req(`/ScheduledTasks/Running/${encodeURIComponent(taskId)}`, { method: 'POST' });
   }
+
+  /** Reads hardware transcoding & tone-mapping configuration (returns null if unauthorized/unsupported). */
+  async encodingConfig(): Promise<JellyfinEncodingConfig | null> {
+    try {
+      const cfg = await this.#req<Record<string, any>>('/System/Configuration/encoding');
+      const mode = cfg?.HardwareAccelerationMode !== undefined ? Number(cfg.HardwareAccelerationMode) : undefined;
+      return {
+        hardwareAccelerationType: cfg?.HardwareAccelerationType !== undefined ? String(cfg.HardwareAccelerationType) : undefined,
+        ...(mode !== undefined && Number.isFinite(mode) ? { hardwareAccelerationMode: mode } : {}),
+        enableTonemapping: cfg?.EnableTonemapping !== undefined ? Boolean(cfg.EnableTonemapping) : undefined,
+        enableVppTonemapping: cfg?.EnableVppTonemapping !== undefined ? Boolean(cfg.EnableVppTonemapping) : undefined,
+      };
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 401 || err.status === 403 || err.status === 404)) return null;
+      throw err;
+    }
+  }
+
+  /** Lists installed Jellyfin/Emby plugins (returns empty list if unauthorized/unsupported). */
+  async plugins(): Promise<JellyfinPlugin[]> {
+    try {
+      const list = await this.#req<Record<string, any>[]>('/Plugins');
+      return (Array.isArray(list) ? list : []).map((p) => ({
+        id: String(p.Id ?? ''),
+        name: String(p.Name ?? ''),
+        version: p.Version ? String(p.Version) : undefined,
+        status: p.Status ? String(p.Status) : undefined,
+      }));
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 401 || err.status === 403 || err.status === 404)) return [];
+      throw err;
+    }
+  }
 }
 
 const toUser = (u: Record<string, any>): JellyfinUser => {
-  const maxRating = u.Policy?.MaxParentalRating ?? u.Policy?.MaxParentalRatingScore?.Value;
+  const pol = (u.Policy ?? {}) as Record<string, any>;
+  const scoreVal = typeof pol.MaxParentalRatingScore === 'number'
+    ? pol.MaxParentalRatingScore
+    : pol.MaxParentalRatingScore?.Value;
+  const maxRating = pol.MaxParentalRating ?? scoreVal;
   return {
     id: u.Id,
     name: u.Name,
-    isAdmin: Boolean(u.Policy?.IsAdministrator),
+    isAdmin: Boolean(pol.IsAdministrator),
+    ...(pol.IsDisabled !== undefined ? { isDisabled: Boolean(pol.IsDisabled) } : {}),
+    ...(pol.EnableAllFolders !== undefined ? { enableAllFolders: Boolean(pol.EnableAllFolders) } : {}),
+    ...(Array.isArray(pol.EnabledFolders) ? { enabledFolders: pol.EnabledFolders.map(String) } : {}),
     ...(typeof maxRating === 'number' && Number.isFinite(maxRating) ? { maxParentalRating: maxRating } : {}),
+    ...(typeof pol.MaxActiveSessions === 'number' && Number.isFinite(pol.MaxActiveSessions) ? { maxActiveSessions: pol.MaxActiveSessions } : {}),
+    ...(pol.EnableVideoPlaybackTranscoding !== undefined ? { enableVideoPlaybackTranscoding: Boolean(pol.EnableVideoPlaybackTranscoding) } : {}),
+    ...(typeof pol.RemoteClientBitrateLimit === 'number' && Number.isFinite(pol.RemoteClientBitrateLimit) ? { remoteClientBitrateLimit: pol.RemoteClientBitrateLimit } : {}),
     ...(u.PrimaryImageTag ? { hasAvatar: true } : {}),
   };
 };

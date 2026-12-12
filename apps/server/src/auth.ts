@@ -5,10 +5,10 @@ import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSw
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { sendMail, type MailOptions } from '@muse/notify';
-import { getSetting, setSetting } from './jobs.ts';
+import { enqueue, getSetting, setSetting } from './jobs.ts';
 import { accountToken, plexClientId as installClientId, saveJellyfinToken, savePlexToken, setAccountToken, userPlexToken } from './identity.ts';
 import { connect } from './routes-mediaserver.ts';
-import { setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
+import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -140,6 +140,24 @@ function stricterCap(existing: string | null | undefined, incoming: string | und
   if (!existing) return incoming ?? null;
   if (!incoming) return existing;
   return (CAP_RANK[incoming] ?? 99) < (CAP_RANK[existing] ?? 99) ? incoming : existing;
+}
+
+/** Downloads a Jellyfin/Emby user's avatar as a compact data URL suitable for `app_user.avatar`, or null if absent/invalid/too large. */
+async function fetchJellyfinAvatarDataUrl(jf: JellyfinServer, userId: string): Promise<string | null> {
+  try {
+    const img = await jf.downloadUserAvatar(userId);
+    if (!img || !img.bytes.length) return null;
+    const b = img.bytes;
+    let mime: string | null = null;
+    if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) mime = 'image/png';
+    else if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) mime = 'image/jpeg';
+    else if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) mime = 'image/webp';
+    if (!mime) return null;
+    const dataUrl = `data:${mime};base64,${Buffer.from(b).toString('base64')}`;
+    return dataUrl.length <= 195_000 ? dataUrl : null;
+  } catch {
+    return null;
+  }
 }
 
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
@@ -480,6 +498,88 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     await db.query(`delete from setting where key = $1`, [`watchlist.etag:${req.user.id}`]);
     return { ok: true };
   });
+
+  // ---------- Linking Jellyfin/Emby to an existing account ----------
+  app.post<{ Body: { username?: string; password?: string; quickConnectSecret?: string } }>('/api/me/jellyfin', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          username: { type: 'string', minLength: 1, maxLength: 120 },
+          password: { type: 'string', maxLength: 200 },
+          quickConnectSecret: { type: 'string', minLength: 1, maxLength: 200 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(
+      `select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`,
+    );
+    if (!srv) return reply.code(400).send({ error: 'No Jellyfin or Emby server is connected' });
+    const jf = new JellyfinServer({ url: srv.settings.url, flavor: srv.kind, fetch: f });
+    const isQuickConnect = Boolean(req.body.quickConnectSecret);
+    let auth;
+    try {
+      if (isQuickConnect) {
+        if (srv.kind !== 'jellyfin') return reply.code(400).send({ error: 'Quick Connect is only supported on Jellyfin' });
+        auth = await jf.authenticateWithQuickConnect(req.body.quickConnectSecret!);
+      } else if (req.body.username) {
+        auth = await jf.authenticateByName(req.body.username, req.body.password ?? '');
+      } else {
+        return reply.code(400).send({ error: 'Enter your username and password, or provide a Quick Connect secret.' });
+      }
+    } catch (e) {
+      if (e instanceof HttpError) {
+        if (isQuickConnect && e.status === 404) return reply.code(410).send({ error: 'Quick Connect code expired. Request a new code.' });
+        if (e.status === 400 || e.status === 401 || e.status === 403) {
+          return reply.code(401).send({ error: isQuickConnect ? 'Quick Connect authorization was not approved.' : 'Wrong username or password' });
+        }
+        return reply.code(502).send({ error: 'Could not reach the Jellyfin/Emby server. Try again.' });
+      }
+      if (e instanceof TypeError) {
+        return reply.code(502).send({ error: 'Could not reach the Jellyfin/Emby server. Try again.' });
+      }
+      throw e;
+    }
+    if (!auth.user?.id) return reply.code(401).send({ error: 'Authentication failed' });
+    const avatarData = auth.user.hasAvatar ? await fetchJellyfinAvatarDataUrl(jf, auth.user.id) : null;
+    const cap = jellyfinRatingCap(auth.user.maxParentalRating);
+    const { rows: [cur] } = await db.query<{ roles: string[]; rating_cap: string | null }>(
+      `select roles, rating_cap from app_user where id = $1`,
+      [req.user.id],
+    );
+    const nextCap = cur && !cur.roles.includes('admin') && cap
+      ? stricterCap(cur.rating_cap, cap)
+      : cur?.rating_cap ?? null;
+    try {
+      await db.query(
+        `update app_user set jellyfin_id = $2, avatar = coalesce(avatar, $3), rating_cap = $4 where id = $1`,
+        [req.user.id, auth.user.id, avatarData, nextCap],
+      );
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') {
+        return reply.code(409).send({ error: 'That Jellyfin/Emby account is already linked to someone else’s MUSE account.' });
+      }
+      throw e;
+    }
+    if (auth.token) await saveJellyfinToken(db, req.user.id, auth.token, { username: auth.user.name || req.body.username });
+    await enqueue(db, 'sync-plex-watched', { jellyfinOnly: true }, { dedupeKey: 'sync-jf-watched' });
+    return { ok: true, username: auth.user.name || req.body.username || '' };
+  });
+
+  app.delete('/api/me/jellyfin', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const r = await db.query(
+      `update app_user set jellyfin_id = null
+       where id = $1 and (password_hash is not null or plex_id is not null or oidc_sub is not null)
+       returning id`,
+      [req.user.id],
+    );
+    if (!r.rowCount) return reply.code(400).send({ error: 'Set a password first, so you can still sign in without Jellyfin/Emby.' });
+    return { ok: true };
+  });
   // ---------- Plex Home profiles ----------
   // Switching works as in Plex's own apps: from a signed-in Home member's token, to another profile (plex.tv checks its PIN).
   // The profile's own token is kept like any Plex sign-in, so its watchlist, history and marks are its own.
@@ -570,9 +670,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     for (const ju of await srv.client.users()) {
       const cap = jellyfinRatingCap(ju.maxParentalRating);
       if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) continue;
-      const r = await db.query(`update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3) where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null limit 1)`, [ju.name, ju.id, cap ?? null]);
+      const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
+      const r = await db.query(
+        `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
+         where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null limit 1)`,
+        [ju.name, ju.id, cap ?? null, avatarData],
+      );
       if (r.rowCount) { linked++; continue; }
-      await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, roles: ['request', 'create_issues'], ratingCap: cap });
+      await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
       added++;
     }
     return { added, linked, kind: srv.kind };
@@ -590,19 +695,18 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return { plex, jellyfin, jellyfinKind: srv?.kind ?? null };
   });
 
-  app.post<{ Body: { username: string; password: string }; Querystring: { invite?: string } }>('/api/auth/jellyfin', {
-    schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string' } } } },
-  }, async (req, reply) => {
-    const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(`select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
-    if (!srv) return reply.code(400).send({ error: 'No Jellyfin or Emby server is connected' });
-    let auth;
-    try {
-      auth = await new JellyfinServer({ url: srv.settings.url, flavor: srv.kind, username: req.body.username, password: req.body.password, fetch: f }).authenticateByName(req.body.username, req.body.password);
-    } catch {
-      return reply.code(401).send({ error: 'Wrong username or password' });
-    }
+  /** Shared completion flow for Jellyfin/Emby password login and Quick Connect login. */
+  const completeJellyfinSignIn = async (
+    reply: FastifyReply,
+    srv: { kind: 'jellyfin' | 'emby'; settings: { url: string } },
+    jfClient: JellyfinServer,
+    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean } },
+    fallbackUsername: string,
+    invite?: string,
+  ): Promise<{ ok: true } | { done: true } | ReturnType<FastifyReply['send']>> => {
     if (!auth.user?.id) return reply.code(401).send({ error: 'Wrong username or password' });
     const cap = jellyfinRatingCap(auth.user.maxParentalRating);
+    const avatarData = auth.user.hasAvatar ? await fetchJellyfinAvatarDataUrl(jfClient, auth.user.id) : null;
     const existing = (await db.query<{ id: string; roles: string[]; rating_cap: string | null }>(
       `select id, roles, rating_cap from app_user where jellyfin_id = $1`,
       [auth.user.id],
@@ -610,7 +714,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     let id = existing?.id;
     let firstRunCreated = false;
     if (!id) {
-      const displayName = auth.user.name || req.body.username;
+      const displayName = auth.user.name || fallbackUsername;
       const tryCreate = async (): Promise<string | 'forbidden-first-run' | 'invite-gone'> => {
         // Serialize first-run setup with an advisory lock so concurrent requests cannot race into double admins.
         const c = await db.connect();
@@ -628,7 +732,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
               await c.query('rollback');
               return 'forbidden-first-run';
             }
-            const created = await addUser(c, { username: displayName, email: null, jellyfinId: auth.user.id, roles: ['admin'], ratingCap: null });
+            const created = await addUser(c, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['admin'], ratingCap: null });
             await c.query('commit');
             firstRunCreated = true;
             return created;
@@ -640,13 +744,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         } finally {
           c.release();
         }
-        if (req.query.invite) {
-          const redeemed = await redeemInvite(db, req.query.invite, (c, inv) =>
-            addUser(c, { username: displayName, email: inv.email, jellyfinId: auth.user.id, roles: inv.roles, ratingCap: cap }));
+        if (invite) {
+          const redeemed = await redeemInvite(db, invite, (c, inv) =>
+            addUser(c, { username: displayName, email: inv.email, jellyfinId: auth.user.id, avatar: avatarData, roles: inv.roles, ratingCap: cap }));
           return redeemed ?? 'invite-gone';
         }
         try {
-          return await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, roles: ['request', 'create_issues'], ratingCap: cap });
+          return await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
         } catch (e) {
           if ((e as { code?: string }).code === '23505') {
             const race = (await db.query<{ id: string }>(`select id from app_user where jellyfin_id = $1`, [auth.user.id])).rows[0];
@@ -665,15 +769,99 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         await initWizardIfNew();
         authEvents.emit('setup-complete');
       }
-    } else if (existing && !existing.roles.includes('admin') && cap) {
-      const nextCap = stricterCap(existing.rating_cap, cap);
-      if (nextCap !== existing.rating_cap) {
-        await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, nextCap]);
+    } else if (existing) {
+      if (!existing.roles.includes('admin') && cap) {
+        const nextCap = stricterCap(existing.rating_cap, cap);
+        if (nextCap !== existing.rating_cap) {
+          await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, nextCap]);
+        }
+      }
+      if (avatarData) {
+        await db.query(`update app_user set avatar = coalesce(avatar, $2) where id = $1`, [id, avatarData]);
       }
     }
-    if (auth.token) await saveJellyfinToken(db, id, auth.token, { username: auth.user.name || req.body.username });
+    if (auth.token) await saveJellyfinToken(db, id, auth.token, { username: auth.user.name || fallbackUsername });
     await startSession(db, reply, id);
     return { ok: true };
+  };
+
+  app.post<{ Body: { username: string; password: string }; Querystring: { invite?: string } }>('/api/auth/jellyfin', {
+    schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string' } } } },
+  }, async (req, reply) => {
+    const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(`select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
+    if (!srv) return reply.code(400).send({ error: 'No Jellyfin or Emby server is connected' });
+    const jfClient = new JellyfinServer({ url: srv.settings.url, flavor: srv.kind, username: req.body.username, password: req.body.password, fetch: f });
+    let auth;
+    try {
+      auth = await jfClient.authenticateByName(req.body.username, req.body.password);
+    } catch {
+      return reply.code(401).send({ error: 'Wrong username or password' });
+    }
+    return completeJellyfinSignIn(reply, srv, jfClient, auth, req.body.username, req.query.invite);
+  });
+
+  // ---------- Jellyfin Quick Connect sign-in ----------
+  app.get('/api/auth/jellyfin/quick-connect', async () => {
+    const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; name: string; settings: { url: string } }>(
+      `select kind, name, settings from media_server where kind = 'jellyfin' order by created_at limit 1`,
+    );
+    if (!srv) return { enabled: false };
+    const jf = new JellyfinServer({ url: srv.settings.url, flavor: 'jellyfin', fetch: f });
+    const enabled = await jf.quickConnectEnabled().catch(() => false);
+    return { enabled, ...(enabled ? { serverName: srv.name } : {}) };
+  });
+
+  app.post('/api/auth/jellyfin/quick-connect', async (_req, reply) => {
+    const { rows: [srv] } = await db.query<{ kind: 'jellyfin'; name: string; settings: { url: string } }>(
+      `select kind, name, settings from media_server where kind = 'jellyfin' order by created_at limit 1`,
+    );
+    if (!srv) return reply.code(400).send({ error: 'No Jellyfin server is connected' });
+    const jf = new JellyfinServer({ url: srv.settings.url, flavor: 'jellyfin', fetch: f });
+    try {
+      const initiated = await jf.quickConnectInitiate();
+      return { secret: initiated.secret, code: initiated.code, serverName: srv.name };
+    } catch (e) {
+      if (e instanceof HttpError || e instanceof TypeError) {
+        return reply.code(502).send({ error: 'Quick Connect is currently unavailable.' });
+      }
+      throw e;
+    }
+  });
+
+  app.post<{ Body: { secret: string; invite?: string } }>('/api/auth/jellyfin/quick-connect/check', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['secret'],
+        additionalProperties: false,
+        properties: {
+          secret: { type: 'string', minLength: 1, maxLength: 200 },
+          invite: { type: 'string', maxLength: 200 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const { rows: [srv] } = await db.query<{ kind: 'jellyfin'; settings: { url: string } }>(
+      `select kind, settings from media_server where kind = 'jellyfin' order by created_at limit 1`,
+    );
+    if (!srv) return reply.code(400).send({ error: 'No Jellyfin server is connected' });
+    const jf = new JellyfinServer({ url: srv.settings.url, flavor: 'jellyfin', fetch: f });
+    try {
+      const check = await jf.quickConnectCheck(req.body.secret);
+      if (!check.authenticated) return { done: false };
+      const auth = await jf.authenticateWithQuickConnect(req.body.secret);
+      const res = await completeJellyfinSignIn(reply, srv, jf, auth, auth.user.name || 'jellyfin', req.body.invite);
+      if (res && typeof res === 'object' && 'ok' in res) return { done: true };
+      return res;
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 401 || e.status === 404)) {
+        return reply.code(410).send({ error: 'Quick Connect code expired. Request a new code.' });
+      }
+      if (e instanceof HttpError || e instanceof TypeError) {
+        return reply.code(502).send({ error: 'Quick Connect sign-in failed. Try again.' });
+      }
+      throw e;
+    }
   });
 
   app.get('/api/auth/oidc/start', async (_req, reply) => {
@@ -773,14 +961,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       throw e;
     }
   });
-  /** `?plex=unshare` also takes away their access to the owner's Plex server; if Plex says no, the account stays too. */
-  app.delete<{ Params: { id: string }; Querystring: { plex?: 'unshare' } }>('/api/users/:id', async (req, reply) => {
+  /** `?plex=unshare` takes away Plex access; `?jellyfin=disable|delete` disables or deletes their Jellyfin/Emby account. */
+  app.delete<{ Params: { id: string }; Querystring: { plex?: 'unshare'; jellyfin?: 'disable' | 'delete' } }>('/api/users/:id', async (req, reply) => {
     if (req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t delete your own account' });
-    if (req.query.plex === 'unshare') {
-      const { rows: [u] } = await db.query<{ plexId: string | null; email: string | null }>(`select plex_id as "plexId", email from app_user where id = $1`, [req.params.id]);
+    if (req.query.plex === 'unshare' || req.query.jellyfin === 'disable' || req.query.jellyfin === 'delete') {
+      const { rows: [u] } = await db.query<{ plexId: string | null; jellyfinId: string | null; email: string | null }>(
+        `select plex_id as "plexId", jellyfin_id as "jellyfinId", email from app_user where id = $1`,
+        [req.params.id],
+      );
       if (!u) return reply.code(404).send({ error: 'User not found' });
       try {
-        await unsharePlex(db, fx, u);
+        if (req.query.plex === 'unshare') await unsharePlex(db, fx, u);
+        if (u.jellyfinId && req.query.jellyfin === 'disable') await disableJellyfinUser(db, fx, u.jellyfinId, true);
+        else if (u.jellyfinId && req.query.jellyfin === 'delete') await removeJellyfinUser(db, fx, u.jellyfinId);
       } catch (e) {
         if (e instanceof SharingError) return reply.code(e.code).send({ error: e.message });
         throw e;

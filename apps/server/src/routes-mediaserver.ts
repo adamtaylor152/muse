@@ -320,7 +320,10 @@ async function readSubsonicCatalog(row: Pick<ServerRow, 'settings'>, fetchImpl?:
  * the library by IDs (or name for music); optionally adds missing titles. Items without a match are kept so they can
  * be matched by hand. `quick` skips Plex libraries that haven't changed since the last sync.
  */
-export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; quick?: boolean; serverId?: string; fetch?: Fetch } = {}) {
+export async function syncMediaServers(
+  db: pg.Pool,
+  opts: { importMissing?: boolean; quick?: boolean; forceDelta?: boolean; serverId?: string; fetch?: Fetch } = {},
+) {
   const { rows } = opts.serverId
     ? await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [opts.serverId])
     : await db.query<ServerRow>(`select id, kind, name, settings from media_server`);
@@ -331,31 +334,60 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     const started = (await db.query<{ now: Date }>(`select now()`)).rows[0]!.now;
     const items: SyncItem[] = [];
     const synced: string[] = [];
+    const fullSyncedSections: string[] = [];
     let fullServerCleanup = false;
-    let sectionState: Record<string, number> = {};
+    type SectionSyncMeta = { updatedAt?: number; cursor?: number };
+    let sectionState: Record<string, SectionSyncMeta> = {};
     let machineId = row.settings.machineId;
     let subsonicErrors: string[] = [];
     if (row.kind === 'plex') {
-      const seen = (await getSetting<Record<string, number>>(db, `media.sections:${row.id}`)) ?? {};
+      const rawSeen = (await getSetting<Record<string, number | SectionSyncMeta>>(db, `media.sections:${row.id}`)) ?? {};
+      const seen: Record<string, SectionSyncMeta> = {};
+      for (const [k, v] of Object.entries(rawSeen)) {
+        seen[k] = typeof v === 'number'
+          ? { updatedAt: v }
+          : { updatedAt: v?.updatedAt, cursor: typeof v?.cursor === 'number' && Number.isFinite(v.cursor) ? v.cursor : undefined };
+      }
       // Not push(...got): a big library has more episodes than a call can take arguments.
       for (const it of await withPlex(db, row, opts.fetch, async (plex) => {
         if (!machineId) machineId = await plex.identity().then((i) => i.machineIdentifier, () => undefined);
         const got: SyncItem[] = [];
         synced.length = 0;
+        fullSyncedSections.length = 0;
         sectionState = {};
         for (const section of await plex.sections()) {
           if (section.type !== 'movie' && section.type !== 'show' && section.type !== 'artist') continue;
-          if (section.updatedAt) sectionState[section.key] = section.updatedAt;
-          if (opts.quick && section.updatedAt && seen[section.key] === section.updatedAt) continue;
-          synced.push(section.key);
-          const base = (i: PlexItem) => ({ key: i.ratingKey, section: section.key, title: i.title, year: i.year, durationMs: i.duration, aliases: i.aliases, files: i.files, viewCount: i.viewCount, lastViewedAt: i.lastViewedAt, addedAt: i.addedAt });
-          for await (const i of plex.allItems(section.key, { type: section.type })) got.push({ ...base(i), type: section.type });
-          if (section.type === 'show') {
-            for await (const i of plex.allItems(section.key, { type: 'episode' })) if (i.type === 'episode') got.push({ ...base(i), type: 'episode', parentKey: i.grandparentRatingKey, parentTitle: i.grandparentTitle, season: i.parentIndex, episode: i.index });
-          } else if (section.type === 'artist') {
-            for await (const i of plex.allItems(section.key, { type: 'album' })) if (i.type === 'album') got.push({ ...base(i), type: 'album', parentKey: i.parentRatingKey, parentTitle: i.parentTitle });
-            for await (const i of plex.allItems(section.key, { type: 'track' })) if (i.type === 'track') got.push({ ...base(i), type: 'track', parentKey: i.parentRatingKey, parentTitle: i.parentTitle, season: i.parentIndex, episode: i.index });
+          const prev = seen[section.key];
+          if (opts.quick && !opts.forceDelta && section.updatedAt && prev?.updatedAt === section.updatedAt) {
+            sectionState[section.key] = prev;
+            continue;
           }
+          // Anchor incremental delta strictly to Plex's own clock (section.updatedAt / item updatedAt) to avoid host clock-skew misses.
+          const prevCursor = prev?.cursor;
+          const deltaSince = opts.quick && prevCursor && prevCursor > 0 ? Math.max(0, prevCursor - 300) : undefined;
+          const delta = deltaSince !== undefined ? { updatedSince: deltaSince } : {};
+          synced.push(section.key);
+          if (deltaSince === undefined) fullSyncedSections.push(section.key);
+          let maxPlexTs = Math.max(section.updatedAt ?? 0, prevCursor ?? 0);
+          const trackTs = (i: PlexItem) => {
+            if (i.updatedAt && i.updatedAt > maxPlexTs) maxPlexTs = i.updatedAt;
+            if (i.addedAt && i.addedAt > maxPlexTs) maxPlexTs = i.addedAt;
+          };
+          const base = (i: PlexItem) => {
+            trackTs(i);
+            return { key: i.ratingKey, section: section.key, title: i.title, year: i.year, durationMs: i.duration, aliases: i.aliases, files: i.files, viewCount: i.viewCount, lastViewedAt: i.lastViewedAt, addedAt: i.addedAt };
+          };
+          for await (const i of plex.allItems(section.key, { type: section.type, ...delta })) got.push({ ...base(i), type: section.type });
+          if (section.type === 'show') {
+            for await (const i of plex.allItems(section.key, { type: 'episode', ...delta })) if (i.type === 'episode') got.push({ ...base(i), type: 'episode', parentKey: i.grandparentRatingKey, parentTitle: i.grandparentTitle, season: i.parentIndex, episode: i.index });
+          } else if (section.type === 'artist') {
+            for await (const i of plex.allItems(section.key, { type: 'album', ...delta })) if (i.type === 'album') got.push({ ...base(i), type: 'album', parentKey: i.parentRatingKey, parentTitle: i.parentTitle });
+            for await (const i of plex.allItems(section.key, { type: 'track', ...delta })) if (i.type === 'track') got.push({ ...base(i), type: 'track', parentKey: i.parentRatingKey, parentTitle: i.parentTitle, season: i.parentIndex, episode: i.index });
+          }
+          sectionState[section.key] = {
+            ...(section.updatedAt ? { updatedAt: section.updatedAt } : {}),
+            ...(maxPlexTs > 0 ? { cursor: maxPlexTs } : {}),
+          };
         }
         return got;
       })) items.push(it);
@@ -382,6 +414,7 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
       }
       if (catalog.complete) {
         synced.push('all');
+        fullSyncedSections.push('all');
         await resolve(db, `ms-sync:${row.id}`);
       } else {
         await raise(db, {
@@ -502,11 +535,11 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     }
     await matchEpisodes(db, row.id);
     await matchTracks(db, row.id);
-    // Gone from the server (full server for Jellyfin/Emby since every library is read; only synced sections for Plex/Subsonic).
+    // Gone from the server (full server for Jellyfin/Emby since every library is read; only full-synced sections for Plex/Subsonic — incremental delta syncs preserve untouched items).
     if (fullServerCleanup) {
       await db.query(`delete from media_item where server_id = $1 and seen_at < $2`, [row.id, started]);
-    } else if (synced.length) {
-      await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, synced, started]);
+    } else if (fullSyncedSections.length) {
+      await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, fullSyncedSections, started]);
     }
     if (row.kind === 'plex') await setSetting(db, `media.sections:${row.id}`, sectionState);
 
@@ -772,7 +805,17 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
 
   app.delete<{ Params: { id: string } }>('/api/media-servers/:id', async (req, reply) => {
     const r = await db.query(`delete from media_server where id = $1`, [req.params.id]);
-    return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Media server not found' });
+    if (!r.rowCount) return reply.code(404).send({ error: 'Media server not found' });
+    const id = req.params.id;
+    await Promise.all([
+      resolve(db, `ms-down:${id}`),
+      resolve(db, `ms-health:${id}`),
+      resolve(db, `ms-config:${id}`),
+      resolve(db, `ms-unmatched:${id}`),
+      resolve(db, `ms-paths:${id}`),
+      resolve(db, `ms-sync:${id}`),
+    ]).catch(() => undefined);
+    return reply.code(204).send();
   });
 
   app.post<{ Body: { importMissing?: boolean } }>('/api/media-servers/sync', async (req, reply) => {

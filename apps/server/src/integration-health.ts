@@ -12,6 +12,7 @@ import {
   type ClientInfo,
   type DiagnosticSeverity,
 } from '@muse/acquire';
+import type { JellyfinServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { clientFor, clientOptions, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
@@ -20,6 +21,7 @@ import { listIndexerHealth } from './indexer-health.ts';
 import { getProwlarrSyncConfig } from './indexer-ops.ts';
 import { getSetting, raise, resolve as resolveAttention } from './jobs.ts';
 import { isPathInside, isRunningInContainer } from './paths.ts';
+import { connect, folderFor, toServerPath, withPlex, type ServerRow } from './routes-mediaserver.ts';
 
 export type DirectoryCheck = {
   remotePath: string;
@@ -71,6 +73,20 @@ export type IndexerAuditItem = {
   diagnostics: ClientDiagnostic[];
 };
 
+export type MediaServerHealthReport = {
+  id: string;
+  name: string;
+  kind: ServerRow['kind'];
+  reachable: boolean;
+  version: string | null;
+  latencyMs: number;
+  error: string | null;
+  updateAvailable: boolean;
+  hasPendingRestart: boolean;
+  uncoveredRoots: string[];
+  diagnostics: ClientDiagnostic[];
+};
+
 export type IntegrationHealthReport = {
   checkedAt: string;
   summary: {
@@ -82,9 +98,12 @@ export type IntegrationHealthReport = {
     clientsTotal: number;
     indexersHealthy: number;
     indexersTotal: number;
+    mediaServersReachable: number;
+    mediaServersTotal: number;
   };
   clients: DownloadClientHealthReport[];
   indexers: IndexerAuditItem[];
+  mediaServers: MediaServerHealthReport[];
   prowlarr: {
     configured: boolean;
     reachable?: boolean;
@@ -94,6 +113,13 @@ export type IntegrationHealthReport = {
   };
   globalDiagnostics: ClientDiagnostic[];
 };
+
+const CRITICAL_MEDIA_SERVER_CONFIG_PRIORITY = [
+  'plex-relay-active',
+  'jf-pending-restart',
+  'plex-auto-empty-trash',
+] as const;
+const CRITICAL_MEDIA_SERVER_CONFIG_CODES = new Set<string>(CRITICAL_MEDIA_SERVER_CONFIG_PRIORITY);
 
 const CRITICAL_CLIENT_CONFIG_CODES = new Set([
   'qbt-auto-remove',
@@ -356,12 +382,236 @@ export async function auditDownloadClient(
   return base;
 }
 
-/** Runs a comprehensive health audit across all download clients, download directories, indexers, and Prowlarr sync. */
+const sanitizeError = (msg: string) =>
+  msg
+    .replace(/([?&])(X-Plex-Token|api_key|token|t|s|p)=[^&\s]+/gi, '$1$2=[redacted]')
+    .replace(/\b(X-Plex-Token|api_key)=[^&\s]+/gi, '$1=[redacted]');
+
+/** Proactively audits a connected Plex, Jellyfin, Emby, or Subsonic media server for hazards & misconfigurations. */
+export async function auditMediaServer(
+  db: pg.Pool,
+  row: ServerRow,
+  roots: { path: string; kind: string }[],
+  f?: typeof fetch,
+): Promise<MediaServerHealthReport> {
+  const t0 = Date.now();
+  const report: MediaServerHealthReport = {
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    reachable: false,
+    version: null,
+    latencyMs: 0,
+    error: null,
+    updateAvailable: false,
+    hasPendingRestart: false,
+    uncoveredRoots: [],
+    diagnostics: [],
+  };
+
+  const checkRoots = (locations: string[], hostedKinds: Set<string>) => {
+    if (!locations.length || !roots.length) return;
+    const maps = row.settings.folders ?? [];
+    for (const r of roots) {
+      if (hostedKinds.size > 0 && !hostedKinds.has(r.kind)) continue;
+      if (!folderFor(toServerPath(r.path, maps), locations)) report.uncoveredRoots.push(r.path);
+    }
+    if (report.uncoveredRoots.length > 0) {
+      report.diagnostics.push({
+        code: 'media-server-uncovered-roots',
+        severity: 'warning',
+        title: `${row.name} doesn’t cover ${report.uncoveredRoots.length} library root folder${report.uncoveredRoots.length === 1 ? '' : 's'}`,
+        detail: `No library on ${row.name} maps to ${report.uncoveredRoots.join(', ')}. Partial scans after imports will fall back to full library scans.`,
+        suggestion: 'Add the folder to a library on your media server, or configure a Folder Mapping in Settings → Plex and Jellyfin.',
+      });
+    }
+  };
+
+  try {
+    if (row.kind === 'plex') {
+      const { id, prefs, sections, update } = await withPlex(db, row, f, async (plex) => {
+        const [id, prefs, sections, update] = await Promise.all([
+          plex.identity(),
+          plex.prefs().catch(() => ({} as Record<string, string | number | boolean>)),
+          plex.sections().catch(() => []),
+          plex.checkUpdate().catch(() => ({ updateAvailable: false, version: undefined as string | undefined })),
+        ]);
+        return { id, prefs, sections, update };
+      });
+      report.reachable = true;
+      report.version = id.version ?? null;
+      report.updateAvailable = Boolean(update.updateAvailable);
+
+      if (prefs.autoEmptyTrash === true || prefs.autoEmptyTrash === 1) {
+        report.diagnostics.push({
+          code: 'plex-auto-empty-trash',
+          severity: 'warning',
+          title: `“Empty trash automatically” is enabled on ${row.name}`,
+          detail: 'If a drive or NAS share briefly disconnects during a scan, Plex will immediately purge metadata, custom posters, collections, and watch dates.',
+          suggestion: 'Turn off “Empty trash automatically after every scan” in Plex Settings → Library.',
+        });
+      }
+
+      const [{ rows: [swTranscode] }, { rows: [relayed] }] = await Promise.all([
+        db.query<{ n: number }>(
+          `select count(distinct session)::int as n from play_event
+           where server_id = $1 and at > now() - interval '30 days'
+             and decision = 'transcode' and stream->>'videoDecision' = 'transcode'
+             and coalesce(stream->>'transcodeHw', 'false') <> 'true'`,
+          [row.id],
+        ).catch(() => ({ rows: [{ n: 0 }] })),
+        db.query<{ yes: boolean }>(
+          `select exists(
+             select 1 from play_event
+             where server_id = $1 and at > now() - interval '7 days'
+               and stream->>'relayed' = 'true'
+           ) as yes`,
+          [row.id],
+        ).catch(() => ({ rows: [{ yes: false }] })),
+      ]);
+
+      if (prefs.HardwareAcceleratedCodecs === false || prefs.HardwareAcceleratedCodecs === 0) {
+        const recentSw = (swTranscode?.n ?? 0) > 0;
+        report.diagnostics.push({
+          code: 'plex-hw-transcode-disabled',
+          severity: recentSw ? 'warning' : 'info',
+          title: `Hardware-accelerated transcoding is disabled on ${row.name}`,
+          detail: recentSw
+            ? `${row.name} performed ${swTranscode!.n} software video transcode session${swTranscode!.n === 1 ? '' : 's'} in the last 30 days.`
+            : 'Video transcodes will run on CPU instead of GPU/QuickSync.',
+          suggestion: 'Enable “Use hardware acceleration when available” in Plex Settings → Transcoder (requires Plex Pass).',
+        });
+      }
+
+      if (relayed?.yes) {
+        report.diagnostics.push({
+          code: 'plex-relay-active',
+          severity: 'warning',
+          title: `${row.name} recently served streams over Plex Relay`,
+          detail: 'Plex Relay caps remote playback to 1–2 Mbps and forces heavy transcoding.',
+          suggestion: 'Check port forwarding (TCP 32400) and Plex Settings → Remote Access.',
+        });
+      }
+
+      if (update.updateAvailable) {
+        report.diagnostics.push({
+          code: 'plex-update-available',
+          severity: 'info',
+          title: `Plex Media Server update available for ${row.name}`,
+          detail: update.version ? `Version ${update.version} is available (currently running ${report.version ?? 'unknown'}).` : 'A newer Plex Media Server release is available.',
+        });
+      }
+
+      const hostedKinds = new Set<string>();
+      for (const s of sections) {
+        if (s.type === 'movie') hostedKinds.add('movie');
+        else if (s.type === 'show') hostedKinds.add('series');
+        else if (s.type === 'artist') hostedKinds.add('music');
+      }
+      checkRoots(sections.flatMap((s) => s.locations), hostedKinds);
+    } else if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      const [health, libs, encoding] = await Promise.all([
+        jf.systemHealth(),
+        jf.libraries().catch(() => []),
+        jf.encodingConfig().catch(() => null),
+      ]);
+      report.reachable = true;
+      report.version = health.version || null;
+      report.updateAvailable = health.hasUpdateAvailable;
+      report.hasPendingRestart = health.hasPendingRestart;
+
+      if (health.hasPendingRestart) {
+        report.diagnostics.push({
+          code: 'jf-pending-restart',
+          severity: 'warning',
+          title: `${row.name} has a pending restart`,
+          detail: 'Plugin updates or configuration changes will not take effect until the server is restarted.',
+          suggestion: `Restart ${row.name} from its admin dashboard.`,
+        });
+      }
+
+      if (health.hasUpdateAvailable) {
+        report.diagnostics.push({
+          code: 'jf-update-available',
+          severity: 'info',
+          title: `Server update available for ${row.name}`,
+          detail: `Currently running ${report.version ?? 'unknown'}; a newer release is available.`,
+        });
+      }
+
+      const failedTasks = health.tasks.filter((t) => t.lastStatus === 'Failed');
+      if (failedTasks.length > 0) {
+        report.diagnostics.push({
+          code: 'jf-failed-tasks',
+          severity: 'warning',
+          title: `${failedTasks.length} scheduled task${failedTasks.length === 1 ? '' : 's'} failed on ${row.name}`,
+          detail: `Failed: ${failedTasks.slice(0, 5).map((t) => t.name).join(', ')}.`,
+          suggestion: `Check ${row.name} → Dashboard → Scheduled Tasks for error details.`,
+        });
+      }
+
+      const hwDisabled = row.kind === 'emby'
+        ? (encoding?.hardwareAccelerationMode !== undefined
+          ? encoding.hardwareAccelerationMode === 0
+          : encoding?.hardwareAccelerationType?.toLowerCase() === 'none')
+        : encoding?.hardwareAccelerationType?.toLowerCase() === 'none';
+
+      if (hwDisabled) {
+        const { rows: [swTranscode] } = await db.query<{ n: number }>(
+          `select count(distinct session)::int as n from play_event
+           where server_id = $1 and at > now() - interval '30 days'
+             and decision = 'transcode' and stream->>'videoDecision' = 'transcode'
+             and coalesce(stream->>'transcodeHw', 'false') <> 'true'`,
+          [row.id],
+        ).catch(() => ({ rows: [{ n: 0 }] }));
+        const recentSw = (swTranscode?.n ?? 0) > 0;
+        report.diagnostics.push({
+          code: 'jf-hw-transcode-disabled',
+          severity: recentSw ? 'warning' : 'info',
+          title: `Hardware acceleration is disabled on ${row.name}`,
+          detail: recentSw
+            ? `${row.name} performed ${swTranscode!.n} software video transcode session${swTranscode!.n === 1 ? '' : 's'} in the last 30 days with hardware acceleration disabled.`
+            : 'Transcoding is currently configured for software CPU encoding only.',
+          suggestion: `Configure VAAPI, QSV, NVENC, or VideoToolbox in ${row.name} → Dashboard → Playback → Transcoding.`,
+        });
+      }
+
+      const hostedKinds = new Set<string>();
+      for (const l of libs) {
+        const t = (l.collectionType ?? '').toLowerCase();
+        if (t === 'movies') hostedKinds.add('movie');
+        else if (t === 'tvshows') hostedKinds.add('series');
+        else if (t === 'music') hostedKinds.add('music');
+      }
+      checkRoots(libs.flatMap((l) => l.locations), hostedKinds);
+    } else {
+      const sub = connect(row, f) as SubsonicServer;
+      const ping = await sub.ping();
+      report.reachable = true;
+      report.version = ping.version || null;
+    }
+  } catch (err) {
+    report.error = sanitizeError(err instanceof Error ? err.message : String(err));
+    report.diagnostics.push({
+      code: 'media-server-unreachable',
+      severity: 'error',
+      title: `Can’t reach ${row.name}`,
+      detail: report.error,
+      suggestion: 'Check that the media server is running, reachable from MUSE, and its token/API key is still valid.',
+    });
+  }
+
+  report.latencyMs = Math.max(1, Date.now() - t0);
+  return report;
+}
+
+/** Runs a comprehensive health audit across all download clients, download directories, indexers, media servers, and Prowlarr sync. */
 export async function auditIntegrations(
   db: pg.Pool,
   opts: { fetch?: typeof fetch; updateAttention?: boolean } = {},
 ): Promise<IntegrationHealthReport> {
-  const [clientRowsRes, indexerRowsRes, healthRows, prowlarrCfg] = await Promise.all([
+  const [clientRowsRes, indexerRowsRes, mediaServerRowsRes, rootRowsRes, healthRows, prowlarrCfg] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client order by name`),
     db.query<{
       id: string;
@@ -372,11 +622,16 @@ export async function auditIntegrations(
       disabled_until: Date | null;
       last_error: string | null;
     }>(`select id, name, implementation, settings, enabled, disabled_until, last_error from indexer order by priority, name`),
+    db.query<ServerRow>(`select id, kind, name, settings from media_server order by name`),
+    db.query<{ path: string; kind: string }>(`select path, kind from root_folder order by path`),
     listIndexerHealth(db),
     getProwlarrSyncConfig(db),
   ]);
 
-  const clients = await Promise.all(clientRowsRes.rows.map((row) => auditDownloadClient(db, row, opts.fetch)));
+  const [clients, mediaServers] = await Promise.all([
+    Promise.all(clientRowsRes.rows.map((row) => auditDownloadClient(db, row, opts.fetch))),
+    Promise.all(mediaServerRowsRes.rows.map((row) => auditMediaServer(db, row, rootRowsRes.rows, opts.fetch))),
+  ]);
 
   const healthById = new Map(healthRows.map((h) => [h.indexerId, h]));
   const now = Date.now();
@@ -593,12 +848,48 @@ export async function auditIntegrations(
         await resolveAttention(db, `jackett-all:${ix.id}`).catch(() => undefined);
       }
     }
+
+    for (const ms of mediaServers) {
+      if (!ms.reachable) {
+        await raise(db, {
+          kind: 'media-server-down',
+          title: `Can’t reach ${ms.name}`,
+          detail: ms.error ?? 'Media server did not respond.',
+          actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=servers' } }, { label: 'Dismiss', action: 'dismiss' }],
+          dedupeKey: `ms-down:${ms.id}`,
+        });
+        continue;
+      }
+      await Promise.all([
+        resolveAttention(db, `ms-down:${ms.id}`).catch(() => undefined),
+        resolveAttention(db, `ms-health:${ms.id}`).catch(() => undefined),
+      ]);
+
+      const criticalMs = ms.diagnostics.filter((d) => CRITICAL_MEDIA_SERVER_CONFIG_CODES.has(d.code));
+      if (criticalMs.length > 0) {
+        const prioritized = [...criticalMs].sort(
+          (a, b) => CRITICAL_MEDIA_SERVER_CONFIG_PRIORITY.indexOf(a.code as typeof CRITICAL_MEDIA_SERVER_CONFIG_PRIORITY[number])
+            - CRITICAL_MEDIA_SERVER_CONFIG_PRIORITY.indexOf(b.code as typeof CRITICAL_MEDIA_SERVER_CONFIG_PRIORITY[number]),
+        )[0]!;
+        await raise(db, {
+          kind: 'media-server-config',
+          tone: 'info',
+          title: prioritized.title,
+          detail: [prioritized.detail, prioritized.suggestion].filter(Boolean).join(' '),
+          actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=servers' } }, { label: 'Dismiss', action: 'dismiss' }],
+          dedupeKey: `ms-config:${ms.id}`,
+        });
+      } else {
+        await resolveAttention(db, `ms-config:${ms.id}`).catch(() => undefined);
+      }
+    }
   }
 
   // Tally severities across everything.
   const allDiagnostics: ClientDiagnostic[] = [
     ...clients.flatMap((c) => c.diagnostics),
     ...indexers.flatMap((i) => i.diagnostics),
+    ...mediaServers.flatMap((m) => m.diagnostics),
     ...prowlarr.diagnostics,
     ...globalDiagnostics,
   ];
@@ -618,9 +909,12 @@ export async function auditIntegrations(
       clientsTotal: enabledClients.length,
       indexersHealthy: enabledIndexers.filter((i) => i.status === 'healthy').length,
       indexersTotal: enabledIndexers.length,
+      mediaServersReachable: mediaServers.filter((m) => m.reachable).length,
+      mediaServersTotal: mediaServers.length,
     },
     clients,
     indexers,
+    mediaServers,
     prowlarr,
     globalDiagnostics,
   };

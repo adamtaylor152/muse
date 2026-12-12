@@ -49,6 +49,7 @@ export {
   type PlexHistoryEntry,
   streamDecision,
   type PlexPage,
+  type PlexMatchCandidate,
   type PlexWatchlistItem,
   type MediaServerEvent,
 } from './plex.ts';
@@ -61,6 +62,10 @@ export {
   type JellyfinItem,
   type JellyfinLibrary,
   type JellyfinUser,
+  type JellyfinUserPolicy,
+  type JellyfinQuickConnectResult,
+  type JellyfinEncodingConfig,
+  type JellyfinPlugin,
   type JellyfinTask,
   type JellyfinHealth,
   type JellyfinActivityEntry,
