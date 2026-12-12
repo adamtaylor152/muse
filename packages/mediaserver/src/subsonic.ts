@@ -71,7 +71,10 @@ export class SubsonicServer {
       if (Array.isArray(v)) for (const item of v) qs.append(k, item);
       else qs.set(k, v);
     }
-    const res = await this.#fetch(`${this.#base}/rest/${endpoint}?${qs}`, { headers: { accept: 'application/json' } });
+    const res = await this.#fetch(`${this.#base}/rest/${endpoint}?${qs}`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(30_000),
+    });
     if (!res.ok) throw new Error(`Subsonic ${endpoint} failed (${res.status})`);
     const body = (await res.json()) as SubsonicEnvelope<T>;
     const r = body['subsonic-response'];

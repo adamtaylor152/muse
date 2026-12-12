@@ -215,7 +215,7 @@ export class ListenBrainz {
   /** Most popular release groups for an artist (useful for flagship cover art and ranking). */
   async artistTopReleaseGroups(artistMbid: string): Promise<{ releaseGroupMbid: string; totalListenCount: number }[]> {
     type Raw = { release_group_mbid?: string; total_listen_count?: number }[];
-    const rows = await this.#get<Raw>(`${this.#base}/popularity/top-release-groups-for-artist/${artistMbid}`);
+    const rows = await this.#get<Raw>(`${this.#base}/popularity/top-release-groups-for-artist/${encodeURIComponent(artistMbid)}`);
     return (Array.isArray(rows) ? rows : [])
       .filter((r) => r.release_group_mbid)
       .map((r) => ({ releaseGroupMbid: r.release_group_mbid!, totalListenCount: r.total_listen_count ?? 0 }))
@@ -237,7 +237,7 @@ export class ListenBrainz {
       total_listen_count?: number;
       total_user_count?: number;
     }[];
-    const rows = await this.#get<Raw>(`${this.#base}/popularity/top-recordings-for-artist/${artistMbid}`);
+    const rows = await this.#get<Raw>(`${this.#base}/popularity/top-recordings-for-artist/${encodeURIComponent(artistMbid)}`);
     return (Array.isArray(rows) ? rows : [])
       .filter((r) => r.recording_mbid && r.recording_name)
       .sort((a, b) => (b.total_listen_count ?? 0) - (a.total_listen_count ?? 0))
@@ -388,7 +388,7 @@ export class ListenBrainz {
         track?: RawTrack[];
       };
     };
-    const res = await this.#get<Raw>(`${this.#base}/playlist/${mbid}`, opts.token);
+    const res = await this.#get<Raw>(`${this.#base}/playlist/${encodeURIComponent(mbid)}`, opts.token);
     const p = res.playlist;
     const tracks: LbPlaylistTrack[] = (p?.track ?? []).map((t) => {
       const ext = t.extension?.['https://musicbrainz.org/doc/jspf#track'];

@@ -3,7 +3,7 @@ import { HttpError, setPlexClientId, plexDeviceKey, plexJwtToken, plexPing, plex
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { enqueue, getSetting, setSetting } from './jobs.ts';
-import { isSealed, seal, sealFields, unseal } from './secrets.ts';
+import { isSealed, seal, sealFields, sealRecord, unseal } from './secrets.ts';
 
 const DAY = 86_400_000;
 
@@ -67,9 +67,35 @@ export async function sealStoredTokens(db: pg.Pool) {
   // Keys and passwords in integration settings. Read as text: the jsonb reader would hand back plain values.
   for (const [table, col] of [['media_server', 'settings'], ['indexer', 'settings'], ['download_client', 'settings'], ['notification_channel', 'config']]) {
     for (const r of (await db.query<{ id: string; raw: string }>(`select id, ${col}::text as raw from ${table}`)).rows) {
-      const cur = JSON.parse(r.raw);
+      const cur = JSON.parse(r.raw) as Record<string, unknown>;
+      // Strip legacy embedded global VAPID keys from per-user webpush notification channels (injected server-side on dispatch).
+      if (table === 'notification_channel' && cur && typeof cur === 'object' && cur.type === 'webpush' && 'vapid' in cur) {
+        delete cur.vapid;
+      }
       const next = sealFields(cur);
-      if (JSON.stringify(next) !== JSON.stringify(cur)) await db.query(`update ${table} set ${col} = $2 where id = $1`, [r.id, next]);
+      if (JSON.stringify(next) !== r.raw && JSON.stringify(next) !== JSON.stringify(JSON.parse(r.raw))) {
+        await db.query(`update ${table} set ${col} = $2 where id = $1`, [r.id, next]);
+      }
+    }
+  }
+  // Seal sensitive setting rows that may have been persisted in plaintext prior to hardening.
+  const secretSettingRows = (await db.query<{ key: string; raw: string }>(
+    `select key, value::text as raw from setting
+      where key in ('oidc', 'vapid', 'smarthome.presets', 'household.notifications', 'import.sync', 'webhook.secret', 'metadataKeys')
+         or key like 'import:%' or key like 'import-src:%'`,
+  )).rows;
+  for (const r of secretSettingRows) {
+    const cur = JSON.parse(r.raw);
+    let next: unknown = cur;
+    if (r.key === 'webhook.secret') {
+      if (typeof cur === 'string' && cur && !isSealed(cur)) next = seal(cur);
+    } else if (r.key === 'metadataKeys' && cur && typeof cur === 'object' && !Array.isArray(cur)) {
+      next = sealRecord(cur as Record<string, string | undefined>);
+    } else {
+      next = sealFields(cur);
+    }
+    if (JSON.stringify(next) !== JSON.stringify(cur)) {
+      await db.query(`update setting set value = $2::jsonb where key = $1`, [r.key, JSON.stringify(next)]);
     }
   }
 }

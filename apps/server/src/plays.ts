@@ -8,6 +8,7 @@ import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
+import { sanitizeErrorMessage } from './secrets.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
 const MAX_STOP_ATTEMPTS = 3;
@@ -463,7 +464,7 @@ export class ServerActivity {
       await logActivity(this.db, {
         kind: 'playback-policy',
         workId,
-        message: `Couldn’t auto-stop ${who}’s stream of ${s.title}: ${(e as Error).message.slice(0, 120)}`,
+        message: `Couldn’t auto-stop ${who}’s stream of ${s.title}: ${sanitizeErrorMessage(e, 120)}`,
         data: { serverId: this.row.id, trigger },
       });
       return 'failed';
@@ -948,7 +949,10 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     return { ok: true };
   });
 
-  app.get('/api/settings/playback', async () => getPlaybackPolicy(db));
+  app.get('/api/settings/playback', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view playback policies' });
+    return getPlaybackPolicy(db);
+  });
   app.put<{ Body: Partial<PlaybackPolicy> }>('/api/settings/playback', {
     schema: { body: { type: 'object', additionalProperties: false, properties: {
       concurrentLimit: { type: 'integer', minimum: 0, maximum: 20 },
@@ -1013,7 +1017,9 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   });
 
   /** Imports Plex's own history for a server (admin; runs as a job). */
-  app.post<{ Params: { id: string } }>('/api/media-servers/:id/import-history', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/media-servers/:id/import-history', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
     await enqueue(db, 'import-plex-history', { serverId: req.params.id }, { dedupeKey: `import-plex-history:${req.params.id}` });
     return reply.code(202).send({ queued: true });
   });

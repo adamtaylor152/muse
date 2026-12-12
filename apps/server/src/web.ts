@@ -14,7 +14,13 @@ const TYPES: Record<string, string> = {
  */
 export function serveWeb(app: FastifyInstance, dir: string) {
   app.get('/*', async (req, reply) => {
-    const rel = decodeURIComponent(req.url.split('?')[0]!).replace(/^\/+/, '') || 'index.html';
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(req.url.split('?')[0]!);
+    } catch {
+      return reply.code(400).send({ error: 'Malformed URL encoding' });
+    }
+    const rel = decoded.replace(/^\/+/, '') || 'index.html';
     if (rel.startsWith('api/')) return reply.code(404).send({ error: 'Not found' });
     const path = normalize(join(dir, rel));
     if (path !== dir && !path.startsWith(dir + sep)) return reply.code(404).send();

@@ -8,8 +8,9 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
 import { notifyHook } from './acquire.ts';
+import { can } from './auth.ts';
 import { accountToken, plexClientId, setAccountToken } from './identity.ts';
-import { SECRET_KEYS, sealFields } from './secrets.ts';
+import { REDACT_KEYS, sanitizeErrorMessage, seal, sealFields, SECRET_KEYS, unseal } from './secrets.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
 import { isAbsoluteCrossPlatform } from './paths.ts';
 import { pokeActivity } from './plays.ts';
@@ -22,8 +23,32 @@ export type ServerRow = {
 };
 
 export { SECRET_KEYS } from './secrets.ts';
-/** Settings as the browser sees them: secrets replaced by a flag. */
-export const redact = (s: Record<string, unknown>) => Object.fromEntries(Object.entries(s).map(([k, v]) => (SECRET_KEYS.test(k) && v ? [k, { set: true }] : [k, v])));
+/** Settings as the browser sees them: secrets replaced recursively by a flag. */
+function redactValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(redactValue);
+  if (v && typeof v === 'object') {
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).map(([k, val]) =>
+        REDACT_KEYS.test(k) && val ? [k, { set: true }] : [k, redactValue(val)],
+      ),
+    );
+  }
+  return v;
+}
+export const redact = (s: Record<string, unknown>) => redactValue(s) as Record<string, unknown>;
+
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+
+/** Reads (or atomically initializes and seals) the global inbound media webhook secret. */
+export async function getWebhookSecret(db: pg.Pool): Promise<string> {
+  const candidate = randomBytes(18).toString('base64url');
+  await db.query(
+    `insert into setting (key, value) values ('webhook.secret', $1::jsonb) on conflict (key) do nothing`,
+    [JSON.stringify(seal(candidate))],
+  );
+  const stored = await getSetting<string>(db, 'webhook.secret');
+  return stored ? unseal(stored) : candidate;
+}
 
 export function connect(row: ServerRow, fetchImpl?: Fetch) {
   const s = row.settings;
@@ -660,11 +685,7 @@ async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null, sourceKind?
 
 export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { db: pg.Pool; fetch?: Fetch }) {
   const clientId = () => plexClientId(db);
-  const webhookSecret = async () => {
-    const candidate = randomBytes(18).toString('base64url');
-    await db.query(`insert into setting (key, value) values ('webhook.secret', $1::jsonb) on conflict (key) do nothing`, [JSON.stringify(candidate)]);
-    return (await getSetting<string>(db, 'webhook.secret')) ?? candidate;
-  };
+  const webhookSecret = () => getWebhookSecret(db);
 
   // Plex sign-in: the browser opens authUrl, then polls the pin until Plex hands over a token (kept server-side).
   app.post('/api/plex/pin', async () => {
@@ -672,7 +693,8 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return { id: pin.id, authUrl: pin.authUrl };
   });
 
-  app.get<{ Params: { id: string } }>('/api/plex/pin/:id', async (req) => {
+  app.get<{ Params: { id: string } }>('/api/plex/pin/:id', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can connect the server Plex account' });
     const token = await checkPin(Number(req.params.id), { clientId: await clientId(), fetch: fetchImpl });
     if (!token) return { done: false };
     await setAccountToken(db, token);
@@ -725,11 +747,14 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   });
 
   // With how many of its films and shows aren't in the library yet (so the app can offer to add them).
-  app.get('/api/media-servers', async () => (await db.query<ServerRow & { unmatched: { movie: number; show: number } }>(
-    `select m.id, m.kind, m.name, m.settings, jsonb_build_object(
-       'movie', count(i.key) filter (where i.type = 'movie'), 'show', count(i.key) filter (where i.type = 'show')) as unmatched
-     from media_server m left join media_item i on i.server_id = m.id and i.match = 'unmatched' and i.type <> 'episode'
-     group by m.id order by m.name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) })));
+  app.get('/api/media-servers', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view media servers' });
+    return (await db.query<ServerRow & { unmatched: { movie: number; show: number } }>(
+      `select m.id, m.kind, m.name, m.settings, jsonb_build_object(
+         'movie', count(i.key) filter (where i.type = 'movie'), 'show', count(i.key) filter (where i.type = 'show')) as unmatched
+       from media_server m left join media_item i on i.server_id = m.id and i.match = 'unmatched' and i.type <> 'episode'
+       group by m.id order by m.name`)).rows.map((r) => ({ ...r, settings: redact(r.settings) }));
+  });
 
   app.post<{ Body: { kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; name: string; settings: ServerRow['settings'] } }>('/api/media-servers', {
     schema: { body: { type: 'object', required: ['kind', 'name', 'settings'], additionalProperties: false, properties: { kind: { enum: ['plex', 'jellyfin', 'emby', 'subsonic'] }, name: { type: 'string', minLength: 1 }, settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' }, machineId: { type: 'string' } } } } } },
@@ -753,7 +778,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
       else if (row.kind === 'subsonic') await (connect(row, fetchImpl) as SubsonicServer).ping();
       else await (connect(row, fetchImpl) as JellyfinServer).system();
     } catch (err) {
-      return reply.code(400).send({ error: `Couldn’t connect to ${req.body.name}: ${(err as Error).message.replace(/X-Plex-Token=[^&\s]+/g, '').slice(0, 160)}` });
+      return reply.code(400).send({ error: `Couldn’t connect to ${req.body.name}: ${sanitizeErrorMessage(err, 160)}` });
     }
     const { rows: [saved] } = await db.query(`insert into media_server (kind, name, settings) values ($1, $2, $3) returning id, kind, name`, [row.kind, row.name, sealFields(settings)]);
     await enqueue(db, 'media-sync', {}, { dedupeKey: 'media-sync' });
@@ -761,7 +786,8 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   });
 
   /** The server's library folders, the folder mappings, and suggested mappings for MUSE folders it can't see. */
-  app.get<{ Params: { id: string } }>('/api/media-servers/:id/folders', async (req, reply) => {
+  app.get<{ Params: { id: string } }>('/api/media-servers/:id/folders', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view media server folders' });
     const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [req.params.id]);
     if (!row) return reply.code(404).send({ error: 'Media server not found' });
     const roots = (await db.query<{ path: string }>(`select path from root_folder order by path`)).rows.map((r) => r.path);
@@ -784,7 +810,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     };
   });
   app.put<{ Params: { id: string }; Body: FolderMapping[] }>('/api/media-servers/:id/folders', {
-    schema: { body: { type: 'array', maxItems: 50, items: { type: 'object', required: ['from', 'to'], additionalProperties: false, properties: { from: { type: 'string', minLength: 1 }, to: { type: 'string', minLength: 1 } } } } },
+    schema: { params: uuidParam, body: { type: 'array', maxItems: 50, items: { type: 'object', required: ['from', 'to'], additionalProperties: false, properties: { from: { type: 'string', minLength: 1 }, to: { type: 'string', minLength: 1 } } } } },
   }, async (req, reply) => {
     const normalized = req.body.map((m) => ({ from: m.from.trim(), to: m.to.trim() }));
     const invalid = normalized.find((m) => !isAbsoluteCrossPlatform(m.from) || !m.to);
@@ -794,14 +820,17 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   });
 
   /** Titles on the server that aren't matched to the library (or were ignored), for matching by hand. */
-  app.get<{ Params: { id: string }; Querystring: { ignored?: string } }>('/api/media-servers/:id/unmatched', async (req) => (await db.query(
-    `select key, type, title, year, parent_title as "parentTitle", files[1] as file, match from media_item
-     where server_id = $1 and type not in ('episode', 'track') and match = $2 order by title limit 500`,
-    [req.params.id, req.query.ignored === '1' ? 'ignored' : 'unmatched'],
-  )).rows);
+  app.get<{ Params: { id: string }; Querystring: { ignored?: string } }>('/api/media-servers/:id/unmatched', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view unmatched server items' });
+    return (await db.query(
+      `select key, type, title, year, parent_title as "parentTitle", files[1] as file, match from media_item
+       where server_id = $1 and type not in ('episode', 'track') and match = $2 order by title limit 500`,
+      [req.params.id, req.query.ignored === '1' ? 'ignored' : 'unmatched'],
+    )).rows;
+  });
   /** `{ workId }` matches a title by hand (its episodes/tracks follow), `{ ignore: true }` hides it, `{}` undoes either. */
   app.post<{ Params: { id: string; key: string }; Body: { workId?: string; ignore?: boolean } }>('/api/media-servers/:id/items/:key', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: { workId: { type: 'string', format: 'uuid' }, ignore: { type: 'boolean' } } } },
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, key: { type: 'string', minLength: 1 } } }, body: { type: 'object', additionalProperties: false, properties: { workId: { type: 'string', format: 'uuid' }, ignore: { type: 'boolean' } } } },
   }, async (req, reply) => {
     const { rows: [item] } = await db.query<{ type: string; kind: ServerRow['kind']; name: string; settings: ServerRow['settings'] }>(
       `select i.type, m.kind, m.name, m.settings from media_item i join media_server m on m.id = i.server_id where i.server_id = $1 and i.key = $2`, [req.params.id, req.params.key]);
@@ -821,7 +850,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return { ok: true };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/media-servers/:id', async (req, reply) => {
+  app.delete<{ Params: { id: string } }>('/api/media-servers/:id', { schema: { params: uuidParam } }, async (req, reply) => {
     const r = await db.query(`delete from media_server where id = $1`, [req.params.id]);
     if (!r.rowCount) return reply.code(404).send({ error: 'Media server not found' });
     const id = req.params.id;
@@ -844,7 +873,10 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   });
 
   /** URL to paste into Plex (Settings → Webhooks) or the Jellyfin webhook plugin. */
-  app.get('/api/webhooks/url', async () => ({ path: `/api/webhooks/media?secret=${await webhookSecret()}` }));
+  app.get('/api/webhooks/url', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view the webhook URL' });
+    return { path: `/api/webhooks/media?secret=${await webhookSecret()}` };
+  });
 
   // Plex posts multipart/form-data; keep the raw body for the parser.
   app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));

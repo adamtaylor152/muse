@@ -470,7 +470,7 @@ export function useMuseJamController(opts: {
     if (!clean) return false;
     setJamBusy(true);
     try {
-      const jam = await api<JamSessionDto>(`/music/jam/${encodeURIComponent(clean)}`);
+      const jam = await api<JamSessionDto>(`/music/jam/${encodeURIComponent(clean)}/join`, { method: 'POST' });
       if (typeof jam.seq === 'number') lastSeqByCode.current.set(jam.code, jam.seq);
       setActiveJam(jam);
       toast(`Joined “${jam.title}” (${jam.code}).`);

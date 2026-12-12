@@ -171,7 +171,16 @@ let audioCtx: AudioContext | null = null;
 let eqFilters: BiquadFilterNode[] = [];
 let eqReplayGain: GainNode | null = null;
 let eqLimiter: DynamicsCompressorNode | null = null;
-const connectedDecks = new WeakSet<HTMLAudioElement>();
+const connectedDecks = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
+
+function disconnectAudioDeck(el: HTMLAudioElement | null | undefined) {
+  if (!el) return;
+  const node = connectedDecks.get(el);
+  if (node) {
+    try { node.disconnect(); } catch { /* ignore */ }
+    connectedDecks.delete(el);
+  }
+}
 
 function isEqActive(cfg: EqConfig): boolean {
   return (cfg.normalize && cfg.normalizeMode !== 'off') || cfg.gains.some((g) => Math.abs(g) > 0.05);
@@ -275,7 +284,7 @@ function connectAudioEq(el: HTMLAudioElement) {
     }
     const src = audioCtx.createMediaElementSource(el);
     src.connect(eqFilters[0]!);
-    connectedDecks.add(el);
+    connectedDecks.set(el, src);
     if (audioCtx.state === 'suspended') void audioCtx.resume().catch(() => undefined);
     applyEqNodes();
   } catch {
@@ -888,6 +897,7 @@ function cancelCrossfade() {
   if (crossfadingFromEl) {
     crossfadingFromEl.pause();
     crossfadingFromEl.removeAttribute('src');
+    disconnectAudioDeck(crossfadingFromEl);
     crossfadingFromEl = null;
   }
 }
@@ -1107,10 +1117,12 @@ async function crossfadeToIndex(
   try {
     await incoming.play();
   } catch {
+    disconnectAudioDeck(incoming);
     return;
   }
   if (seq !== previewSeq) {
     incoming.pause();
+    disconnectAudioDeck(incoming);
     return;
   }
 
@@ -1258,11 +1270,17 @@ async function startQueueIndex(
     let el: HTMLAudioElement;
     if (track.fileId) {
       if (preloadedNextIndex === index && preloadedNextUrl === streamUrl && preloadEl) {
+        const prev = audioEl;
         el = preloadEl;
         preloadEl = null;
         preloadedNextIndex = -1;
         preloadedNextUrl = '';
         audioEl = el;
+        if (prev && prev !== el) {
+          prev.pause();
+          prev.removeAttribute('src');
+          disconnectAudioDeck(prev);
+        }
         attachAudioListeners(el);
       } else {
         clearPreloadDeck();
@@ -4420,10 +4438,21 @@ function MusicTagSurgeryPanel() {
 export function MusicHealthTab() {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const { data, error, reload } = useApi<MusicHealthData>('/music/health', ['activity']);
-  const { data: dupes, reload: reloadDupes } = useApi<MusicDuplicatesReport>('/music/health/duplicates', ['activity']);
+  const { data, error, reload } = useApi<MusicHealthData>(admin ? '/music/health' : null, ['activity']);
+  const { data: dupes, reload: reloadDupes } = useApi<MusicDuplicatesReport>(admin ? '/music/health/duplicates' : null, ['activity']);
   const { data: analysisStatus, reload: reloadAnalysis } = useApi<AudioAnalysisStatus>('/music/audio-analysis/status', ['activity']);
   const [busy, setBusy] = useState<string>();
+
+  if (!admin) {
+    return analysisStatus && analysisStatus.totalFiles > 0 ? (
+      <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades &amp; Waveforms</h3>
+        <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
+          {analysisStatus.analyzedFiles.toLocaleString()} / {analysisStatus.totalFiles.toLocaleString()} tracks analyzed
+        </p>
+      </section>
+    ) : null;
+  }
 
   if (error) {
     return (

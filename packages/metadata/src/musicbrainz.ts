@@ -435,7 +435,7 @@ export class MusicBrainz {
   /** Note: inc=release-groups embeds at most 25 release groups; use releaseGroups() for the full discography. */
   async artist(mbid: string, opts: { inc?: ('release-groups' | 'tags' | 'genres' | 'ratings' | 'url-rels')[] } = {}): Promise<MbArtist> {
     const params: Record<string, string> = opts.inc?.length ? { inc: opts.inc.join('+') } : {};
-    return toArtist(await this.#get<RawArtist>(`/artist/${mbid}`, params));
+    return toArtist(await this.#get<RawArtist>(`/artist/${encodeURIComponent(mbid)}`, params));
   }
 
   /** Every release group credited to the artist, following browse pages. types e.g. ['album', 'ep']. */
@@ -455,7 +455,7 @@ export class MusicBrainz {
 
   async releaseGroup(mbid: string, opts: { inc?: ('artist-credits' | 'tags' | 'genres' | 'ratings' | 'url-rels')[] } = {}): Promise<MbAlbum> {
     const inc = opts.inc?.length ? opts.inc : ['artist-credits'];
-    return toAlbum(await this.#get<RawReleaseGroup>(`/release-group/${mbid}`, { inc: inc.join('+') }));
+    return toAlbum(await this.#get<RawReleaseGroup>(`/release-group/${encodeURIComponent(mbid)}`, { inc: inc.join('+') }));
   }
 
   /** Every edition of an album, with media and track lists. */
@@ -477,7 +477,7 @@ export class MusicBrainz {
     opts: { inc?: ('artist-credits' | 'releases' | 'release-groups' | 'tags' | 'genres' | 'ratings' | 'url-rels' | 'artist-rels')[] } = {},
   ): Promise<MbRecording> {
     const inc = opts.inc?.length ? opts.inc : ['artist-credits'];
-    return toRecording(await this.#get<RawRecording>(`/recording/${mbid}`, { inc: inc.join('+') }));
+    return toRecording(await this.#get<RawRecording>(`/recording/${encodeURIComponent(mbid)}`, { inc: inc.join('+') }));
   }
 
   /** Search MusicBrainz Series (curated ranked/unranked lists of albums or artists, e.g. award winners, top 500s). */
@@ -488,16 +488,17 @@ export class MusicBrainz {
 
   /** A single MusicBrainz Series with its linked release groups or artists. */
   async series(mbid: string): Promise<MbSeries> {
-    return toSeries(await this.#get<RawSeries>(`/series/${mbid}`, { inc: 'release-group-rels+artist-rels' }));
+    return toSeries(await this.#get<RawSeries>(`/series/${encodeURIComponent(mbid)}`, { inc: 'release-group-rels+artist-rels' }));
   }
 
   /** A public MusicBrainz Collection (of release groups or artists). */
-  async collection(mbid: string): Promise<{ mbid: string; name: string; owner: string | null; entityType: string; items: MbSeriesItem[] }> {
-    const c = await this.#get<RawCollection>(`/collection/${mbid}`);
+  async collection(mbid: string, opts: { maxPages?: number } = {}): Promise<{ mbid: string; name: string; owner: string | null; entityType: string; items: MbSeriesItem[] }> {
+    const c = await this.#get<RawCollection>(`/collection/${encodeURIComponent(mbid)}`);
     const entityType = c['entity-type'] ?? 'release_group';
     const items: MbSeriesItem[] = [];
+    const maxPages = opts.maxPages ?? 100;
     if (entityType === 'artist') {
-      for (let offset = 0; ; ) {
+      for (let offset = 0, pages = 0; pages < maxPages; pages++) {
         const res = await this.#get<{ artists?: RawArtist[]; 'artist-count'?: number }>('/artist', { collection: mbid, limit: String(PAGE), offset: String(offset) });
         const page = res.artists ?? [];
         for (const a of page) {
@@ -509,7 +510,7 @@ export class MusicBrainz {
         if (!page.length || (typeof total === 'number' ? offset >= total : page.length < PAGE)) break;
       }
     } else {
-      for (let offset = 0; ; ) {
+      for (let offset = 0, pages = 0; pages < maxPages; pages++) {
         const res = await this.#get<{ 'release-groups'?: RawReleaseGroup[]; 'release-group-count'?: number }>('/release-group', { collection: mbid, limit: String(PAGE), offset: String(offset) });
         const page = res['release-groups'] ?? [];
         for (const rg of page) {

@@ -133,9 +133,13 @@ function LibraryHealth() {
   if (!data) return null;
   const total = data.unidentified.length + data.unmappedFiles.length + data.orphanedEpisodes.length + data.missingFolders.length + data.duplicates.length;
   const keep = async (id: string, others: string[]) => {
-    for (const from of others) await api(`/works/${id}/merge`, { method: 'POST', json: { from } });
-    toast('Merged. You can undo this from Activity.');
-    reload();
+    try {
+      for (const from of others) await api(`/works/${id}/merge`, { method: 'POST', json: { from } });
+      toast('Merged. You can undo this from Activity.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   const byWork = [...Map.groupBy(data.unmappedFiles, (f) => f.workId).values()];
   return (
@@ -277,7 +281,7 @@ export const queueLabel = (q: QueueRow) =>
 export function Queue() {
   const admin = canDo(useMe(), 'admin');
   const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
-  const { data: pending, reload: reloadPending } = useApi<PendingReleaseRow[]>('/queue/pending', ['queue', 'activity']);
+  const { data: pending, reload: reloadPending } = useApi<PendingReleaseRow[]>(admin ? '/queue/pending' : null, ['queue', 'activity']);
   const { data: throttle, reload: reloadThrottle } = useApi<{
     enabled: boolean;
     remoteOnly: boolean;
@@ -287,7 +291,7 @@ export function Queue() {
     activeStreams: number;
     clientsUpdated?: number;
     pendingClients?: string[] | number;
-  }>('/downloads/throttle', ['queue', 'activity']);
+  }>(admin ? '/downloads/throttle' : null, ['queue', 'activity']);
   const pendingCount = (p?: string[] | number) => (Array.isArray(p) ? p.length : (p ?? 0));
   const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
   const [clientFilter, setClientFilter] = useState('');
@@ -550,9 +554,13 @@ export function Calendar() {
   const [feed, setFeed] = useState<string>();
   const [feedFilter, setFeedFilter] = useState({ type: '', monitored: false, mine: false });
   const subscribe = async () => {
-    if (!confirm('This makes a new personal key for the link and replaces any key you made before. Continue?')) return;
-    const { apiKey } = await api<{ apiKey: string }>('/me/api-key', { method: 'POST' });
-    setFeed(absolute(`api/calendar.ics?key=${apiKey}`).replace(/^http/, 'webcal'));
+    if (!confirm('Generate a fresh calendar subscription link? Any previous calendar link will stop working (your personal API key is unaffected).')) return;
+    try {
+      const { feeds } = await api<{ feeds: { all: string } }>('/calendar/subscribe-key', { method: 'POST' });
+      setFeed(absolute(feeds.all).replace(/^http/, 'webcal'));
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   const feedUrl = feed && feed + (feedFilter.type ? `&type=${feedFilter.type}` : '') + (feedFilter.monitored ? '&monitored=true' : '') + (feedFilter.mine ? '&mine=true' : '');
   const [view, setView] = useState<'month' | 'list' | 'radar'>(() => {

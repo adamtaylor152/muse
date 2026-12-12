@@ -60,7 +60,7 @@ export class Tvdb {
 
   /** Episodes for one ordering: default (aired), dvd, absolute, alternate, regional... */
   async episodes(id: number, seasonType = 'default', page = 0) {
-    const res = await this.#get<{ episodes: Record<string, unknown>[] }>(`/series/${id}/episodes/${seasonType}?page=${page}`);
+    const res = await this.#get<{ episodes: Record<string, unknown>[] }>(`/series/${id}/episodes/${encodeURIComponent(seasonType)}?page=${page}`);
     return { episodes: res.data.episodes, hasMore: Boolean(res.links?.next) };
   }
 

@@ -194,7 +194,8 @@ type Bulk = { batch: string; total: number; startedAt: string; label: string };
 export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const tabQuery = { type: 'object', properties: { tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 } } } as const;
 
-  app.get<{ Querystring: { tab?: string; type?: string; q?: string; limit?: number; offset?: number } }>('/api/wanted', { schema: { querystring: tabQuery } }, async (req) => {
+  app.get<{ Querystring: { tab?: string; type?: string; q?: string; limit?: number; offset?: number } }>('/api/wanted', { schema: { querystring: tabQuery } }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view wanted items' });
     const tab = req.query.tab ?? 'missing';
     const rows = filtered(await listFor(db, tab), req.query.type, req.query.q);
     const offset = req.query.offset ?? 0;
@@ -319,7 +320,8 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   // ---------- Blocklist ----------
   app.get<{ Querystring: { limit?: number; offset?: number; q?: string } }>('/api/blocklist', {
     schema: { querystring: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 }, q: { type: 'string', maxLength: 200 } } } },
-  }, async (req) => {
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view the blocklist' });
     const where = `where ($1::text is null or b.title ilike '%' || $1 || '%' or w.title ilike '%' || $1 || '%')`;
     const [{ rows }, { rows: [c] }] = await Promise.all([
       db.query(`select b.id, b.work_id as "workId", w.title as "workTitle", b.title as release, b.reason, b.created_at as "createdAt"
@@ -341,7 +343,10 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   });
 
   // ---------- Folder names (remote path mappings) ----------
-  app.get('/api/path-mappings', async () => pathMappings(db));
+  app.get('/api/path-mappings', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view path mappings' });
+    return pathMappings(db);
+  });
 
   const addMapping = async (m: Omit<PathMapping, 'id'>) => {
     const list = (await pathMappings(db)).filter((x) => !(x.clientId === m.clientId && x.remote === m.remote));
@@ -422,7 +427,8 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   // ---------- Import files from a folder ----------
   /** Quick-pick folder suggestions for manual import (mapped download client folders + library root folders). */
-  app.get('/api/import-files/roots', async () => {
+  app.get('/api/import-files/roots', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view import folders' });
     const [maps, roots] = await Promise.all([
       pathMappings(db),
       db.query<{ path: string; kind: string }>(`select path, kind from root_folder order by path`),

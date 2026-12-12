@@ -357,7 +357,7 @@ export async function buildDailyMixes(db: pg.Pool, userId: string | null): Promi
             coalesce((u.numbering->>'disc')::int, 1) as disc,
             coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) as track,
             (u.metadata->>'lengthMs')::int as length_ms,
-            (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release-group' and e.status = 'current' limit 1) as album_mbid
+            (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' limit 1) as album_mbid
        from file f
        join work w on w.id = f.work_id
        left join unit u on u.id = f.unit_ids[1]
@@ -394,7 +394,7 @@ export async function buildDailyMixes(db: pg.Pool, userId: string | null): Promi
     ).catch(() => ({ rows: [] as { work_id: string; last_played: string }[] })),
     userId
       ? db.query<{ work_id: string }>(
-          `select work_id from user_rating where user_id = $1 and rating >= 4 order by rated_at desc limit 50`,
+          `select work_id from user_rating where user_id = $1 and rating >= 8 order by rated_at desc limit 50`,
           [userId],
         ).catch(() => ({ rows: [] as { work_id: string }[] }))
       : Promise.resolve({ rows: [] as { work_id: string }[] }),
@@ -657,8 +657,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       );
       if (!hit) return false;
       await db.query(
-        `insert into user_rating (user_id, work_id, rating, rated_at) values ($1, $2, 5, now())
-         on conflict (user_id, work_id) do update set rating = greatest(user_rating.rating, 5), rated_at = now()`,
+        `insert into user_rating (user_id, work_id, rating, rated_at) values ($1, $2, 10, now())
+         on conflict (user_id, work_id) do update set rating = greatest(user_rating.rating, 10), rated_at = now()`,
         [req.user!.id, hit.id],
       );
       return true;
@@ -701,7 +701,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           `select distinct e.value as rec_mbid
              from user_rating r
              join external_id e on e.work_id = r.work_id and e.provider = 'musicbrainz' and e.namespace = 'recording'
-            where r.user_id = $1 and r.rating >= 5
+            where r.user_id = $1 and r.rating >= 10
             limit 25`,
           [req.user.id],
         );
@@ -814,7 +814,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
                 coalesce((u.numbering->>'disc')::int, 1) as disc,
                 coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) as track,
                 (u.metadata->>'lengthMs')::int as length_ms,
-                (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release-group' and e.status = 'current' limit 1) as album_mbid,
+                (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' limit 1) as album_mbid,
                 aa.track_gain_db, aa.album_gain_db, aa.track_peak_db, aa.album_peak_db, aa.bpm
            from file f
            join work w on w.id = f.work_id
@@ -1002,7 +1002,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
                   count(t.id)::int as song_count, coalesce(sum(t.duration_ms), 0)::text as duration_ms
              from music_playlist p
              left join music_playlist_track t on t.playlist_id = p.id
-            where p.owner_id = $1 or p.collaborative = true or exists (select 1 from music_playlist_member m where m.playlist_id = p.id and m.user_id = $1)
+            where p.owner_id = $1 or p.is_shared = true or exists (select 1 from music_playlist_member m where m.playlist_id = p.id and m.user_id = $1)
             group by p.id order by p.updated_at desc`,
           [user.id],
         ).catch(() => ({ rows: [] }));
@@ -1026,8 +1026,11 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       case 'getPlaylist': {
         const id = params.id ?? '';
         const { rows: [pl] } = await db.query<{ id: string; title: string; description: string | null; created_at: string; updated_at: string }>(
-          `select id, title, description, created_at::text, updated_at::text from music_playlist where id = $1`,
-          [id],
+          `select p.id, p.title, p.description, p.created_at::text, p.updated_at::text
+             from music_playlist p
+            where p.id = $1
+              and (p.owner_id = $2 or p.is_shared = true or exists (select 1 from music_playlist_member m where m.playlist_id = p.id and m.user_id = $2))`,
+          [id, user.id],
         ).catch(() => ({ rows: [] }));
         if (!pl) return sendSubsonic(reply, params, { error: { code: 70, message: 'Playlist not found' } }, 'failed');
         const { rows: tracks } = await db.query<{ file_id: string | null; work_id: string | null; title: string; artist_name: string; album_title: string | null; duration_ms: number | null }>(
@@ -1085,7 +1088,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
         if (!id) return reply.code(404).send();
         const { rows: [row] } = await db.query<{ metadata: Record<string, unknown> | null; album_mbid: string | null }>(
           `select w.metadata,
-                  (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release-group' and e.status = 'current' limit 1) as album_mbid
+                  (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' limit 1) as album_mbid
              from work w where w.id = $1`,
           [id],
         ).catch(() => ({ rows: [] }));
@@ -1141,8 +1144,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           const workId = f?.work_id ?? rawId;
           if (op === 'star') {
             await db.query(
-              `insert into user_rating (user_id, work_id, rating, rated_at) values ($1, $2, 5, now())
-               on conflict (user_id, work_id) do update set rating = 5, rated_at = now()`,
+              `insert into user_rating (user_id, work_id, rating, rated_at) values ($1, $2, 10, now())
+               on conflict (user_id, work_id) do update set rating = 10, rated_at = now()`,
               [user.id, workId],
             ).catch(() => undefined);
           } else {
@@ -1155,7 +1158,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       case 'getStarred':
       case 'getStarred2': {
         const { rows: rated } = await db.query<{ work_id: string }>(
-          `select work_id from user_rating where user_id = $1 and rating >= 4 order by rated_at desc limit 100`,
+          `select work_id from user_rating where user_id = $1 and rating >= 8 order by rated_at desc limit 100`,
           [user.id],
         ).catch(() => ({ rows: [] }));
         const set = new Set(rated.map((r) => r.work_id));

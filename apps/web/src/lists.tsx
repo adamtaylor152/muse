@@ -2,7 +2,7 @@
 // the MUSE aggregator. Shelves on Home, a page to browse and search them, and a page for each list.
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useState, type CSSProperties, type FormEvent } from 'react';
-import { ago, api, useApi } from './api.ts';
+import { ago, api, safeHttpUrl, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { fromTmdb, hue, tmdbImg, type Item, type TmdbResult } from './data.ts';
 import { statusOf, toast, useLibrary } from './library.ts';
@@ -300,6 +300,7 @@ export function ListPage() {
   if (!list) return <div className="page" aria-busy="true"><p className="empty">Loading…</p></div>;
   const items = listItems(list);
   const owned = items.filter((i) => statusOf(i, lib) === 'available').length;
+  const safeListUrl = safeHttpUrl(list.url);
   return (
     <div className="page">
       <div className="page-title-block">
@@ -307,7 +308,7 @@ export function ListPage() {
         <h1 className="page-title">{cleanTitle(list.title)}</h1>
       </div>
       <p className="muted">
-        {list.source === 'muse' ? 'A Muse 360 chart' : <>From {list.url ? <a href={list.url} target="_blank" rel="noreferrer">{SOURCE[list.source]}</a> : SOURCE[list.source]}{list.owner ? `, kept by ${list.owner}` : ''}</>}
+        {list.source === 'muse' ? 'A Muse 360 chart' : <>From {safeListUrl ? <a href={safeListUrl} target="_blank" rel="noreferrer">{SOURCE[list.source]}</a> : SOURCE[list.source]}{list.owner ? `, kept by ${list.owner}` : ''}</>}
         {' · '}{list.count} titles · {owned} in your library · updated {new Date(list.builtAt).toLocaleDateString()}
       </p>
       {list.description && <p className="list-description">{list.description}</p>}

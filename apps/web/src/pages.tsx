@@ -214,7 +214,8 @@ function Hero({ items }: { items: Item[] }) {
 }
 
 function AttentionBanner() {
-  const { data } = useApi<AttentionRow[]>('/attention', ['attention']);
+  const admin = canDo(useMe(), 'admin');
+  const { data } = useApi<AttentionRow[]>(admin ? '/attention' : null, ['attention']);
   if (!data?.length) return null;
   const problems = data.filter((a) => a.tone === 'problem').length;
   return (

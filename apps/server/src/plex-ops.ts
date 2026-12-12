@@ -1,5 +1,4 @@
 // Media server operations: real stream inspection & SRT subtitles, artwork/metadata curation, and server health/bandwidth/maintenance (Plex, Jellyfin & Emby).
-import { randomBytes } from 'node:crypto';
 import { cachedJson } from '@muse/cache';
 import { HttpError, plexSetWebhooks, plexWebhooks, type Fetch, type JellyfinServer, type PlexMediaInfo, type PlexType } from '@muse/mediaserver';
 import { Tmdb } from '@muse/metadata';
@@ -10,7 +9,8 @@ import { accountToken } from './identity.ts';
 import { enqueue, getSetting, logActivity } from './jobs.ts';
 import { removeDeletedPlexItems } from './plays.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
-import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { connect, getWebhookSecret, withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { unsealRecord } from './secrets.ts';
 import { openSubtitlesKey, type SubtitleCandidate } from './subtitles.ts';
 
 export type { SubtitleCandidate };
@@ -196,7 +196,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       if (cached?.body) {
         imageLists = cached.body.images ?? cached.body;
       } else {
-        const tmdbKey = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.tmdb || process.env.TMDB_API_KEY;
+        const tmdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).tmdb || process.env.TMDB_API_KEY;
         if (tmdbKey) {
           imageLists = await cachedJson<{ posters?: { file_path?: string }[]; backdrops?: { file_path?: string }[] }>(
             db,
@@ -762,13 +762,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
         return reply.code(400).send({ error: 'Public URL must start with http:// or https://' });
       }
-      // Atomic insert-if-absent prevents racing with /api/webhooks/url on first initialization.
-      const candidateSecret = randomBytes(18).toString('base64url');
-      await db.query(
-        `insert into setting (key, value) values ('webhook.secret', $1::jsonb) on conflict (key) do nothing`,
-        [JSON.stringify(candidateSecret)],
-      );
-      const secret = (await getSetting<string>(db, 'webhook.secret')) ?? candidateSecret;
+      const secret = await getWebhookSecret(db);
       const basePath = parsedBase.pathname.replace(/\/+$/, '');
       const targetPath = `${basePath}/api/webhooks/media`;
       const targetUrl = `${parsedBase.origin}${targetPath}?secret=${encodeURIComponent(secret)}`;

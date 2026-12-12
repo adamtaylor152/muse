@@ -18,6 +18,7 @@ import { entryById } from './library.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 import { allowedRatings } from './routes-people.ts';
+import { unsealRecord } from './secrets.ts';
 
 const execFileP = promisify(execFile);
 const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
@@ -73,8 +74,8 @@ export type SubtitleCandidate = {
 };
 
 export async function openSubtitlesKey(db: pg.Pool): Promise<string | undefined> {
-  const keys = await getSetting<MetadataKeys & { opensubtitles?: string }>(db, 'metadataKeys');
-  return keys?.opensubtitles || process.env.OPENSUBTITLES_API_KEY || undefined;
+  const keys = unsealRecord(await getSetting<MetadataKeys & { opensubtitles?: string }>(db, 'metadataKeys'));
+  return keys.opensubtitles || process.env.OPENSUBTITLES_API_KEY || undefined;
 }
 
 export async function getSubtitlePolicy(db: pg.Pool): Promise<SubtitlePolicy> {
@@ -676,6 +677,7 @@ export function subtitleRoutes(
   app.post<{ Params: { id: string }; Body?: { language?: string } }>('/api/works/:id/subtitles/search', {
     schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: { language: { type: 'string', pattern: '^[a-z]{2,3}$' } } } },
   }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search subtitles' });
     const res = await searchOpenSubtitles(db, req.params.id, req.body?.language ?? 'en', f, { agg });
     if (!res.ok) return reply.code(res.status).send({ error: res.error });
     return { source: res.source, providersQueried: res.providersQueried ?? [], results: res.results };

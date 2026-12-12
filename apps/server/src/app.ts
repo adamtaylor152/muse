@@ -78,7 +78,7 @@ import {
   type MovieReleaseDates,
 } from '@muse/cache';
 import { getSetting, setSetting } from './jobs.ts';
-import { openFields } from './secrets.ts';
+import { openFields, unsealRecord } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
@@ -242,7 +242,7 @@ export function buildApp({
   const titleRecord = (kind: 'movie' | 'tv', id: number, query: Record<string, string> = {}) => {
     const qs = new URLSearchParams(query).toString();
     return cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
-      const omdbKey = (await getSetting<MetadataKeys>(db, 'metadataKeys'))?.omdb ?? process.env.OMDB_API_KEY;
+      const omdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).omdb ?? process.env.OMDB_API_KEY;
       const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
       return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
     }), 'title');

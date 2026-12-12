@@ -1,8 +1,12 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { createWriteStream } from 'node:fs';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { Tmdb } from '@muse/metadata';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
@@ -13,6 +17,7 @@ import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
+import { isPublicIp } from './music-power.ts';
 import { sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, syncEpisodes, upsertWork, type TmdbType } from './library.ts';
 import { addAlbum, addArtist, addTrack, COVER, musicBrainz, pickPrimaryRelease } from './music.ts';
@@ -47,16 +52,48 @@ async function eventFor(db: pg.Pool, e: NotifyPayload): Promise<NotifyEvent> {
   };
 }
 
+async function assertSafePushEndpoint(raw: string): Promise<string> {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error('Invalid push subscription endpoint URL');
+  }
+  if (u.protocol !== 'https:') throw new Error('Push endpoint must use https://');
+  if (u.username || u.password) throw new Error('Push endpoint must not include credentials');
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Private or local push endpoints are not allowed');
+  }
+  if (isIP(host)) {
+    if (!isPublicIp(host)) throw new Error('Private or local push endpoints are not allowed');
+    return u.toString();
+  }
+  const addrs = await dnsLookup(host, { all: true, verbatim: true }).catch(() => []);
+  if (!addrs.length) throw new Error('Could not resolve push endpoint host');
+  for (const a of addrs) {
+    if (!isPublicIp(a.address)) throw new Error('Private or local push endpoints are not allowed');
+  }
+  return u.toString();
+}
+
 /** Sends an event to every enabled channel subscribed to it. Personal channels only get their owner's request events. */
 export async function sendNotification(db: pg.Pool, e: NotifyPayload, f?: Fetch) {
   const { rows } = await db.query<ChannelRow>(`select id, name, kind, config, event_types, user_id, enabled from notification_channel where enabled and $1 = any (event_types)`, [e.type]);
   if (!rows.length) return;
   const event = await eventFor(db, e);
   const templates = (await getSetting<Partial<Record<EventType, Template>>>(db, 'notify.templates')) ?? {};
+  let vapidKeys: { publicKey: string; privateKey: string } | undefined;
   for (const ch of rows) {
     if (ch.user_id && ch.user_id !== e.userId) continue;
     try {
-      await notify(ch.config, event, templates[event.type], { fetch: f });
+      let config = ch.config;
+      if (ch.kind === 'webpush' && config.type === 'webpush') {
+        await assertSafePushEndpoint(config.subscription.endpoint);
+        vapidKeys ??= await vapid(db);
+        config = { ...config, vapid: { ...vapidKeys, subject: 'mailto:admin@localhost' } };
+      }
+      await notify(config, event, templates[event.type], { fetch: f });
     } catch (err) {
       if ((err as { code?: string }).code === 'gone') await db.query(`delete from notification_channel where id = $1`, [ch.id]);
       else await raise(db, { kind: 'notify-failed', tone: 'info', title: `Couldn’t send to ${ch.name}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `notify:${ch.id}` });
@@ -96,7 +133,7 @@ export const allowedRatings = (cap: string | null | undefined) => (cap ? [...RAT
 /** For browsing under a cap: only a real US rating within it counts (no rating, or "NR", is left out). */
 export const withinCap = (cert: string | undefined, cap: string) => !!cert && (RATINGS.includes(cert) || TV_RATINGS.includes(cert)) && !overCap(cert, cap);
 
-async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: number; limit: number; days: number } | undefined> {
+export async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: number; limit: number; days: number } | undefined> {
   const q = u.quota?.[type];
   if (!q?.limit) return undefined;
   const n = (await db.query<{ n: number }>(
@@ -807,7 +844,10 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     left join quality_target qt on qt.id = rr.target_id
     left join root_folder rf on rf.id = rr.root_folder_id`;
 
-  app.get('/api/request-rules', async () => (await db.query(`${RULE_SELECT} order by rr.priority asc, rr.created_at asc`)).rows);
+  app.get('/api/request-rules', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view request rules' });
+    return (await db.query(`${RULE_SELECT} order by rr.priority asc, rr.created_at asc`)).rows;
+  });
 
   const ruleBodySchema = {
     type: 'object',
@@ -919,10 +959,22 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     return reply.code(201).send(i);
   });
 
-  app.get<{ Params: { id: string } }>('/api/issues/:id/comments', { schema: { params: uuidParam } }, async (req) => (await db.query(
-    `select c.id, c.message, c.created_at as "createdAt", u.username from issue_comment c left join app_user u on u.id = c.user_id where c.issue_id = $1 order by c.id`, [req.params.id],
-  )).rows);
+  app.get<{ Params: { id: string } }>('/api/issues/:id/comments', { schema: { params: uuidParam } }, async (req, reply) => {
+    const { rows: [issue] } = await db.query<{ user_id: string | null }>(`select user_id from issue where id = $1`, [req.params.id]);
+    if (!issue) return reply.code(404).send({ error: 'Issue not found' });
+    if (!can(req.user, 'manage_issues') && issue.user_id !== req.user?.id) {
+      return reply.code(403).send({ error: 'You can only view comments on your own issues' });
+    }
+    return (await db.query(
+      `select c.id, c.message, c.created_at as "createdAt", u.username from issue_comment c left join app_user u on u.id = c.user_id where c.issue_id = $1 order by c.id`, [req.params.id],
+    )).rows;
+  });
   app.post<{ Params: { id: string }; Body: { message: string } }>('/api/issues/:id/comments', { schema: { params: uuidParam, body: { type: 'object', required: ['message'], properties: { message: { type: 'string', minLength: 1 } } } } }, async (req, reply) => {
+    const { rows: [issue] } = await db.query<{ user_id: string | null }>(`select user_id from issue where id = $1`, [req.params.id]);
+    if (!issue) return reply.code(404).send({ error: 'Issue not found' });
+    if (!can(req.user, 'manage_issues') && issue.user_id !== req.user?.id) {
+      return reply.code(403).send({ error: 'You can only comment on your own issues' });
+    }
     await db.query(`insert into issue_comment (issue_id, user_id, message) values ($1, $2, $3)`, [req.params.id, req.user?.id ?? null, req.body.message]);
     return reply.code(201).send({ ok: true });
   });
@@ -978,12 +1030,63 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     return { ok: true };
   });
 
-  // Browser push: each signed-in device subscribes itself.
+  // Browser push: each signed-in device subscribes itself. Global VAPID private key is injected server-side at dispatch time.
   app.get('/api/push/key', async () => ({ publicKey: (await vapid(db)).publicKey }));
-  app.post<{ Body: { subscription: { endpoint: string; keys: { p256dh: string; auth: string } } } }>('/api/push/subscribe', async (req, reply) => {
-    const keys = await vapid(db);
+  app.post<{ Body: { subscription: { endpoint: string; keys: { p256dh: string; auth: string } } } }>('/api/push/subscribe', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['subscription'],
+        additionalProperties: false,
+        properties: {
+          subscription: {
+            type: 'object',
+            required: ['endpoint', 'keys'],
+            additionalProperties: false,
+            properties: {
+              endpoint: { type: 'string', minLength: 10, maxLength: 2000 },
+              keys: {
+                type: 'object',
+                required: ['p256dh', 'auth'],
+                additionalProperties: false,
+                properties: {
+                  p256dh: { type: 'string', minLength: 16, maxLength: 300 },
+                  auth: { type: 'string', minLength: 8, maxLength: 100 },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    let endpoint: string;
+    try {
+      endpoint = await assertSafePushEndpoint(req.body.subscription.endpoint);
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    const uid = req.user?.id ?? null;
+    const subscription = { endpoint, keys: req.body.subscription.keys };
+    const events = ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])];
+    const config = sealFields({ type: 'webpush', subscription });
+    const existing = await db.query<{ id: string }>(
+      `select id from notification_channel where kind = 'webpush' and user_id is not distinct from $1 and config->'subscription'->>'endpoint' = $2 limit 1`,
+      [uid, endpoint],
+    );
+    if (existing.rows[0]) {
+      await db.query(`update notification_channel set config = $2, event_types = $3, enabled = true where id = $1`, [existing.rows[0].id, config, events]);
+      return reply.code(200).send({ ok: true });
+    }
+    const { rows: [cnt] } = await db.query<{ n: number }>(
+      `select count(*)::int as n from notification_channel where kind = 'webpush' and user_id is not distinct from $1`,
+      [uid],
+    );
+    if ((cnt?.n ?? 0) >= 20) {
+      return reply.code(429).send({ error: 'Too many browser push subscriptions for this account' });
+    }
     await db.query(`insert into notification_channel (name, kind, config, event_types, user_id) values ($1, 'webpush', $2, $3, $4)`,
-      ['This browser', sealFields({ type: 'webpush', subscription: req.body.subscription, vapid: { ...keys, subject: 'mailto:admin@localhost' } }), ['request.approved', 'request.declined', 'request.available', 'issue.resolved', ...(can(req.user, 'admin') ? ['failed', 'health', 'request.created', 'issue.created'] : [])], req.user?.id ?? null]);
+      ['This browser', config, events, uid]);
     return reply.code(201).send({ ok: true });
   });
 
@@ -1011,7 +1114,8 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     }
     return next;
   });
-  app.get('/api/retention/queue', async () => {
+  app.get('/api/retention/queue', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view the retention queue' });
     const cfg = await getRetentionConfig(db);
     const { rows } = await db.query<{
       workId: string; title: string; year: number | null; kind: string; status: 'queued' | 'kept'; queuedAt: string; expiresAt: string; reason: string;
@@ -1055,14 +1159,24 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
   };
 
   // ---------- Backups (pg_dump custom format), restore, and daily backups to a folder ----------
-  app.get('/api/backup', async (_req, reply) => {
+  app.get('/api/backup', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can download backups' });
     const dump = spawn(pgBin('pg_dump'), ['--format=custom', '--no-owner', process.env.DATABASE_URL ?? ''], { stdio: ['ignore', 'pipe', 'pipe'] });
+    dump.stderr.resume();
     dump.on('error', () => undefined);
+    const killOnAbort = () => {
+      if (!reply.raw.writableFinished && dump.exitCode === null && !dump.killed) dump.kill('SIGTERM');
+    };
+    reply.raw.once('close', killOnAbort);
+    dump.once('close', () => reply.raw.off('close', killOnAbort));
     reply.header('content-type', 'application/octet-stream').header('content-disposition', `attachment; filename="muse-${new Date().toISOString().slice(0, 10)}.dump"`);
     return reply.send(dump.stdout);
   });
 
-  app.get('/api/settings/backup', async () => (await getSetting(db, 'backup')) ?? { dir: '', keep: 7 });
+  app.get('/api/settings/backup', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view backup settings' });
+    return (await getSetting(db, 'backup')) ?? { dir: '', keep: 7 };
+  });
   app.put<{ Body: { dir: string; keep: number } }>('/api/settings/backup', {
     schema: { body: { type: 'object', required: ['dir', 'keep'], properties: { dir: { type: 'string' }, keep: { type: 'integer', minimum: 1, maximum: 365 } } } },
   }, async (req) => {
@@ -1071,13 +1185,16 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
   });
 
   // Restore replaces everything in the database. A safety backup is written first so it can be reversed.
+  let restoreInFlight = false;
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 4 * 2 ** 30 }, (_req, body, done) => done(null, body));
   app.post('/api/backup/restore', async (req, reply) => {
+    if (restoreInFlight) return reply.code(409).send({ error: 'A backup restore is already in progress' });
     const body = req.body as Buffer;
     if (!Buffer.isBuffer(body) || body.subarray(0, 5).toString() !== 'PGDMP') return reply.code(400).send({ error: 'That isn’t a MUSE backup file' });
     const dir = (await getSetting<{ dir: string }>(db, 'backup'))?.dir || tmpdir();
     const safety = join(dir, `muse-before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.dump`);
-    const file = join(tmpdir(), `muse-restore-${process.pid}.dump`);
+    const file = join(tmpdir(), `muse-restore-${randomUUID()}.dump`);
+    restoreInFlight = true;
     try {
       await mkdir(dir, { recursive: true });
       await dumpToFile(safety);
@@ -1086,6 +1203,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
     } catch (err) {
       return reply.code(500).send({ error: `Restore failed, nothing was changed: ${(err as Error).message.slice(0, 300)}` });
     } finally {
+      restoreInFlight = false;
       await rm(file, { force: true });
     }
     await plexClientId(db); // the backup's client ID (or a new one) from now on, not the one read at start-up
@@ -1097,21 +1215,30 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
 /** Postgres client tools; resolves PG_BIN, MUSE_PG_BIN, bundled desktop postgres/bin, or PATH. */
 const pgBin = (name: 'pg_dump' | 'pg_restore') => resolveBin(name);
 
-function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJS.WritableStream): Promise<void> {
-  return new Promise((res, rej) => {
-    const p = spawn(pgBin(name), args, { stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'] });
-    let err = '';
-    if (out) p.stdout!.pipe(out);
-    p.stderr!.on('data', (d) => (err += d));
+async function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJS.WritableStream): Promise<void> {
+  const p = spawn(pgBin(name), args, { stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'] });
+  let err = '';
+  p.stderr!.on('data', (d) => { if (err.length < 16_384) err += d; });
+  const exitPromise = new Promise<void>((res, rej) => {
     p.on('error', rej);
     p.on('close', (code) => (code === 0 ? res() : rej(new Error(err.trim() || `${name} exited with ${code}`))));
   });
+  if (out) {
+    try {
+      await Promise.all([pipeline(p.stdout!, out), exitPromise]);
+    } catch (pipeErr) {
+      if (p.exitCode === null && !p.killed) p.kill('SIGTERM');
+      await exitPromise.catch(() => undefined);
+      throw pipeErr;
+    }
+  } else {
+    await exitPromise;
+  }
 }
 
 export async function dumpToFile(path: string) {
   const out = createWriteStream(path);
   await runPg('pg_dump', ['--format=custom', '--no-owner', process.env.DATABASE_URL ?? ''], out);
-  await new Promise((r) => out.end(r));
 }
 
 /** Daily: a backup into the chosen folder, keeping the newest N. */
@@ -1126,7 +1253,10 @@ export async function backupJob(db: pg.Pool) {
 
 async function vapid(db: pg.Pool) {
   let k = await getSetting<{ publicKey: string; privateKey: string }>(db, 'vapid');
-  if (!k) await setSetting(db, 'vapid', (k = generateVapidKeys()));
+  if (!k) {
+    k = generateVapidKeys();
+    await setSetting(db, 'vapid', sealFields(k));
+  }
   return k;
 }
 

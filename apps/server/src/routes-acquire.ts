@@ -12,9 +12,9 @@ import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
-import { sealFields } from './secrets.ts';
+import { sealFields, sealRecord, unsealRecord } from './secrets.ts';
 import { visibleWorks } from './library.ts';
-import { allowedRatings } from './routes-people.ts';
+import { allowedRatings, certification, withinCap } from './routes-people.ts';
 
 type Fetch = typeof fetch;
 export type MetadataKeys = { tmdb?: string; tvdb?: string; omdb?: string; opensubtitles?: string };
@@ -86,7 +86,10 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
   const selectRowCols = table === 'indexer' ? 'id, name, implementation, settings, options, enabled, priority' : 'id, name, implementation, settings, options, enabled, category';
   const defaults = table === 'indexer' ? INDEXER_OPTIONS : CLIENT_OPTIONS;
 
-  app.get(base, async () => (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings), options: { ...defaults, ...r.options } })));
+  app.get(base, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view integrations' });
+    return (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({ ...r, settings: redact(r.settings), options: { ...defaults, ...r.options } }));
+  });
 
   app.post<{ Body: { name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(base, {
     schema: { body: { type: 'object', required: ['name', 'implementation', 'settings'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1 }, implementation: { type: 'string' }, settings: { type: 'object', required: ['url'], properties: { url: { type: 'string', pattern: '^https?://' } } }, options: optionsSchema(table), enabled: { type: 'boolean' }, priority: { type: 'integer' }, category: { type: 'string' } } } },
@@ -345,7 +348,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
   app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string; q?: string; fresh?: string } }>('/api/works/:id/releases', {
     schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string' }, episode: { type: 'string' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' } } } },
-  }, async (req) => {
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search indexers' });
     const key = JSON.stringify([req.params.id, req.query.season, req.query.episode, req.query.version, req.query.q?.trim()]);
     const hit = recent.get(key);
     if (hit && !req.query.fresh && Date.now() - hit.at < 5 * 60_000) return hit.body;
@@ -508,7 +512,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   // ---------- Pending releases (Smart Release Delay hold queue) ----------
-  app.get('/api/queue/pending', async () => {
+  app.get('/api/queue/pending', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view pending releases' });
     const { rows } = await db.query<{
       id: string; workId: string; title: string; kind: string; year: number | null; wantLabel: string;
       releaseTitle: string; indexer: string | null; protocol: string | null; sizeBytes: number | null;
@@ -539,7 +544,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   // ---------- Streaming-aware Download Throttle (QoS) ----------
-  app.get('/api/downloads/throttle', async () => {
+  app.get('/api/downloads/throttle', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view download throttle status' });
     const [cfg, state] = await Promise.all([
       getConfig(db, 'downloads'),
       getSetting<StreamThrottleState>(db, 'downloads.throttleState'),
@@ -618,7 +624,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return applyLibraryRename(db, req.body?.workIds);
   });
 
-  app.get<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => renamePlan(db, req.params.id));
+  app.get<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can preview renames' });
+    return renamePlan(db, req.params.id);
+  });
   app.post<{ Params: { id: string } }>('/api/works/:id/rename', { schema: { params: uuidParam } }, async (req) => ({ renamed: await applyRename(db, req.params.id) }));
 
   // ---------- Release Push (autobrr / cross-seed / IRC announce bots) ----------
@@ -652,7 +661,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // ---------- Calendar, Personal Watchlist Feed & Release Radar ----------
   const userScope = async (userId: string) => {
     const [{ rows: wl }, { rows: watched }] = await Promise.all([
-      db.query<{ type: 'movie' | 'tv'; tmdbId: number }>(`select type, tmdb_id as "tmdbId" from watchlist_item where user_id = $1`, [userId]),
+      db.query<{ type: 'movie' | 'tv'; tmdbId: number }>(`select type, tmdb_id as "tmdbId" from watchlist_item where user_id = $1 and removed_at is null`, [userId]),
       db.query<{ workId: string }>(
         `select distinct h.work_id as "workId" from play_history h join app_user u on u.id = $1
          where h.work_id is not null and h.account in (u.plex_id, u.jellyfin_id)`, [userId]),
@@ -700,7 +709,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     [from, to],
   )).rows;
 
-  const filterForUser = async (rows: Awaited<ReturnType<typeof calendar>>, userId: string, from: string | null, to: string | null) => {
+  const filterForUser = async (rows: Awaited<ReturnType<typeof calendar>>, userId: string, from: string | null, to: string | null, ratingCap?: string | null) => {
     const scope = await userScope(userId);
     const keep = rows.filter((r) => {
       const isTv = Boolean(r.numbering?.aired);
@@ -710,17 +719,18 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     });
     // Also include watchlisted upcoming movies not yet in the library.
     const existingMovieTmdb = new Set(keep.filter((r) => !r.numbering?.aired && r.tmdbId).map((r) => r.tmdbId!));
-    const { rows: wlOnly } = await db.query<{ tmdbId: number; title: string; airDate: string; posterPath: string | null; backdropPath: string | null }>(
+    const { rows: wlOnly } = await db.query<{ tmdbId: number; title: string; airDate: string; posterPath: string | null; backdropPath: string | null; payload: Record<string, unknown> }>(
       `select wi.tmdb_id as "tmdbId", wi.title, (s.payload->>'release_date')::date::text as "airDate",
-              s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath"
+              s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath", s.payload
        from watchlist_item wi
        join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = wi.tmdb_id::text
-       where wi.user_id = $1 and wi.type = 'movie'
+       where wi.user_id = $1 and wi.removed_at is null and wi.type = 'movie'
          and (s.payload->>'release_date')::date between coalesce($2::date, current_date - 7) and coalesce($3::date, current_date + 30)`,
       [userId, from, to],
     );
     for (const m of wlOnly) {
       if (existingMovieTmdb.has(String(m.tmdbId))) continue;
+      if (ratingCap && !withinCap(certification(m.payload), ratingCap)) continue;
       keep.push({
         id: `wl-movie-${m.tmdbId}`,
         workId: `movie-${m.tmdbId}`,
@@ -745,7 +755,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const raw = await calendar(req.query.from ?? null, req.query.to ?? null);
     const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
     const rows = raw.filter((r) => seen.has(r.workId));
-    if (req.query.mine === 'true' && req.user) return filterForUser(rows, req.user.id, req.query.from ?? null, req.query.to ?? null);
+    if (req.query.mine === 'true' && req.user) return filterForUser(rows, req.user.id, req.query.from ?? null, req.query.to ?? null, req.user.ratingCap);
     return rows;
   });
 
@@ -784,13 +794,14 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
        where w.added_at is not null and w.status = 'active' and w.kind = 'movie'`,
     );
 
-    const visible = await visibleWorks(db, libMovies.map((m) => m.workId), allowedRatings(req.user?.ratingCap));
+    const ratingCap = req.user?.ratingCap ?? null;
+    const visible = await visibleWorks(db, libMovies.map((m) => m.workId), allowedRatings(ratingCap));
     const wlRows = uid
       ? (await db.query<{ tmdbId: number; title: string; year: number | null; payload: Record<string, unknown> | null }>(
         `select wi.tmdb_id as "tmdbId", wi.title, wi.year, s.payload
          from watchlist_item wi
          left join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = wi.tmdb_id::text
-         where wi.user_id = $1 and wi.type = 'movie'`, [uid])).rows
+         where wi.user_id = $1 and wi.removed_at is null and wi.type = 'movie'`, [uid])).rows
       : [];
     const wlSet = new Set(wlRows.map((w) => String(w.tmdbId)));
 
@@ -846,6 +857,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     for (const w of wlRows) {
       const key = String(w.tmdbId);
       if (items.has(key)) continue;
+      if (ratingCap && (!w.payload || !withinCap(certification(w.payload), ratingCap))) continue;
       consider({
         workId: null,
         tmdbId: key,
@@ -876,8 +888,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
     const from = d(-30);
     const to = d(180);
-    let rows = await calendar(from, to);
-    if (mine && req.user) rows = await filterForUser(rows, req.user.id, from, to);
+    const raw = await calendar(from, to);
+    const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
+    let rows = raw.filter((r) => seen.has(r.workId));
+    if (mine && req.user) rows = await filterForUser(rows, req.user.id, from, to, req.user.ratingCap);
     const matchesType = (r: (typeof rows)[number]) => !type || (type === 'tv' ? r.kind === 'episode' : type === 'music' ? r.kind === 'album' : r.kind === 'movie');
     const events = rows.filter((r) => r.airDate && matchesType(r) && (!monitored || r.monitored)).map((r) => {
       const day = r.airDate!.replaceAll('-', '');
@@ -907,21 +921,22 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   }
 
   // Owner's own metadata keys. Never sent back; only whether each is set. Used from the next start.
-  app.get('/api/settings/metadata-keys', async () => {
-    const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
+  app.get('/api/settings/metadata-keys', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view metadata keys' });
+    const own = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys'));
     return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb), opensubtitles: Boolean(own.opensubtitles) };
   });
   const keyField = { type: ['string', 'null'], maxLength: 500 };
   app.put<{ Body: { tmdb?: string | null; tvdb?: string | null; omdb?: string | null; opensubtitles?: string | null } }>('/api/settings/metadata-keys', {
     schema: { body: { type: 'object', additionalProperties: false, properties: { tmdb: keyField, tvdb: keyField, omdb: keyField, opensubtitles: keyField } } },
   }, async (req) => {
-    const own: MetadataKeys = { ...(await getSetting<MetadataKeys>(db, 'metadataKeys')) };
+    const own: MetadataKeys = { ...unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')) };
     for (const k of ['tmdb', 'tvdb', 'omdb', 'opensubtitles'] as const) {
       const v = req.body[k];
       if (v === null || v === '') delete own[k];
       else if (v) own[k] = v.trim();
     }
-    await setSetting(db, 'metadataKeys', own);
+    await setSetting(db, 'metadataKeys', sealRecord(own));
     return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb), opensubtitles: Boolean(own.opensubtitles), restart: true };
   });
 
@@ -969,7 +984,7 @@ export async function checkReleaseRadar(db: pg.Pool, nowMs = Date.now()) {
     for (const milestone of ['digital', 'physical'] as const) {
       const date = m[milestone];
       if (!date || date < cutoff || date > today) continue;
-      const { rows: wlUsers } = await db.query<{ userId: string }>(`select user_id as "userId" from watchlist_item where type = 'movie' and tmdb_id = $1`, [Number(r.tmdbId)]);
+      const { rows: wlUsers } = await db.query<{ userId: string }>(`select user_id as "userId" from watchlist_item where type = 'movie' and tmdb_id = $1 and removed_at is null`, [Number(r.tmdbId)]);
       const targets: (string | null)[] = wlUsers.length ? wlUsers.map((u) => u.userId) : [null];
       for (const uid of targets) {
         const ins = await db.query(

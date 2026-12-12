@@ -418,7 +418,7 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
             {busy === 'model' ? 'Building JSON…' : 'Copy Interaction Model JSON'}
           </button>
           <a
-            href="/api/music/alexa/model?download=1"
+            href="api/music/alexa/model?download=1"
             download="muse-alexa-interaction-model.json"
             className="pill pill-glass pill-sm"
             style={{ textDecoration: 'none' }}
