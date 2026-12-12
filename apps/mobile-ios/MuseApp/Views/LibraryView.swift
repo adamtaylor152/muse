@@ -152,6 +152,11 @@ struct TrackRowView: View {
                     .foregroundStyle(isCurrent ? MuseTheme.brand : .white)
                     .lineLimit(1)
                 HStack(spacing: 6) {
+                    if appState.isTrackDownloaded(track.fileId) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(MuseTheme.brand)
+                    }
                     Text(track.artistName)
                         .font(.caption)
                         .foregroundStyle(MuseTheme.secondaryText)
@@ -220,6 +225,25 @@ struct AlbumDetailView: View {
                         Label("Shuffle", systemImage: "shuffle").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
                     }
                     .buttonStyle(.bordered)
+
+                    let bundleKey = "album:\(album.workId)"
+                    let isPinned = appState.isBundlePinned(bundleKey)
+                    Button {
+                        Task {
+                            if isPinned {
+                                await appState.unpinOffline(bundleKey: bundleKey)
+                            } else {
+                                await appState.pinOffline(items: [BatchOfflineManifestItemRequest(kind: "album", id: album.workId, mbid: album.mbid)])
+                            }
+                        }
+                    } label: {
+                        Image(systemName: isPinned ? "checkmark.circle.fill" : "arrow.down.circle")
+                            .font(.title2)
+                            .foregroundStyle(isPinned ? MuseTheme.brand : .white)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(isPinned ? "Remove Offline Download" : "Download Album Offline")
                 }
 
                 LazyVStack(spacing: 8) {
@@ -255,14 +279,35 @@ struct PlaylistDetailView: View {
                         Text(desc).font(.caption).foregroundStyle(MuseTheme.secondaryText)
                     }
                 }
-                Button {
-                    Task { await appState.playPlaylist(playlist, startIndex: 0) }
-                } label: {
-                    Label("Play Playlist", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await appState.playPlaylist(playlist, startIndex: 0) }
+                    } label: {
+                        Label("Play Playlist", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MuseTheme.brand)
+                    .foregroundStyle(.black)
+
+                    let bundleKey = "playlist:\(playlist.id)"
+                    let isPinned = appState.isBundlePinned(bundleKey)
+                    Button {
+                        Task {
+                            if isPinned {
+                                await appState.unpinOffline(bundleKey: bundleKey)
+                            } else {
+                                await appState.pinOffline(items: [BatchOfflineManifestItemRequest(kind: "playlist", id: playlist.id)])
+                            }
+                        }
+                    } label: {
+                        Image(systemName: isPinned ? "checkmark.circle.fill" : "arrow.down.circle")
+                            .font(.title2)
+                            .foregroundStyle(isPinned ? MuseTheme.brand : .white)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(isPinned ? "Remove Offline Download" : "Download Playlist Offline")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(MuseTheme.brand)
-                .foregroundStyle(.black)
 
                 LazyVStack(spacing: 10) {
                     ForEach(Array(playlist.tracks.enumerated()), id: \.element.id) { idx, pt in

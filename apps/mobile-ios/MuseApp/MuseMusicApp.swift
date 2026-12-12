@@ -2,7 +2,8 @@ import SwiftUI
 
 @main
 struct MuseMusicApp: App {
-    @State private var appState = AppState()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appState = AppState.shared
 
     var body: some Scene {
         WindowGroup {
@@ -18,6 +19,11 @@ struct MuseMusicApp: App {
             .tint(MuseTheme.brand)
             .task {
                 await appState.bootstrap()
+            }
+            .onChange(of: scenePhase) { _, next in
+                if next == .active {
+                    appState.consumePendingWidgetCommand()
+                }
             }
             .onOpenURL { url in
                 appState.handleDeepLink(url)

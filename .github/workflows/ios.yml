@@ -23,10 +23,16 @@ jobs:
         run: swift test
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Generate Xcode project & build iOS Simulator app
+      - name: Generate Xcode project & build iOS Simulator app (+ Widgets, Live Activities, CarPlay)
         working-directory: apps/mobile-ios
         run: |
           xcodegen generate
           xcodebuild -project MuseMusic.xcodeproj -scheme MuseMusic \
             -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Build Apple Watch companion app (watchOS Simulator)
+        working-directory: apps/mobile-ios
+        run: |
+          xcodebuild -project MuseMusic.xcodeproj -scheme MuseWatch \
+            -destination 'generic/platform=watchOS Simulator' \
             CODE_SIGNING_ALLOWED=NO build
