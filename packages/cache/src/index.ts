@@ -135,6 +135,39 @@ const isAllowedImageUrl = (raw: string): URL | null => {
   }
 };
 
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const IMAGE_FETCH_TIMEOUT_MS = 30_000;
+
+async function readBoundedBody(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const lenHeader = Number(res.headers.get('content-length'));
+  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length <= maxBytes ? buf : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
 /** The image at `url`, downloaded the first time and served from disk after. A missing image is remembered as an empty file (re-checked after 24h). */
 export async function cachedImage(dir: string, url: string, fetchImpl: typeof fetch, opts?: CachedImageOpts): Promise<Image> {
   const effectiveUrl = rewriteImageWidth(url, opts?.width);
@@ -170,14 +203,14 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
       }
       let result: { kind: 'ok'; body: Buffer } | { kind: 'miss' } | { kind: 'err' };
       try {
-        const res = await fetchImpl(href, { redirect: 'follow' });
+        const res = await fetchImpl(href, { redirect: 'follow', signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS) });
         if (res.status === 404) {
           result = { kind: 'miss' };
         } else if (!res.ok) {
           result = { kind: 'err' };
         } else {
-          const body = Buffer.from(await res.arrayBuffer());
-          result = body.length && sniff(body) ? { kind: 'ok', body } : { kind: 'err' };
+          const body = await readBoundedBody(res, MAX_IMAGE_BYTES);
+          result = body && body.length && sniff(body) ? { kind: 'ok', body } : { kind: 'err' };
         }
       } catch {
         result = { kind: 'err' };

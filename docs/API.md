@@ -198,8 +198,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/music/radio/search`, `/api/music/radio/top` | Search 40,000+ worldwide Live Internet Radio stations via Radio Browser (`?q=&tag=&country=&limit=`) or fetch top stations. |
 | GET, POST, DELETE | `/api/music/radio/stations`, `/api/music/radio/stations/:id` | List saved radio stations, save a Radio Browser or custom stream URL (`{ name, streamUrl, tags?, ... }`, SSRF-validated), or remove a saved station. |
 | GET | `/api/music/radio/proxy/:id`, `/api/music/radio/relay` | SSRF-safe server-side live audio/HLS relay (`Cache-Control: no-store`, strict audio/HLS `Content-Type` allowlist, sandboxed CSP, and HLS `.m3u8` URI rewriting) for saved stations (`:id`) and authenticated directory/HLS sub-resource playback (`?url=`). |
-| GET, POST | `/api/music/jam` | List active Muse Jam collaborative live listening rooms, or start a new Jam session (`{ title?, targetPlayerId?, queue?, queueIndex?, playing?, allowGuestControl? }`) returning a 6-character join code. |
-| GET, DELETE | `/api/music/jam/:code` | Join/fetch a live Muse Jam room by 6-character code, or (host/admin) end the Jam session. |
+| GET, POST | `/api/music/jam` | List active Muse Jam sessions you host or participate in (admins see all), or start a new Jam session (`{ title?, targetPlayerId?, queue?, queueIndex?, playing?, allowGuestControl? }`) returning a 6-character join code. |
+| GET, DELETE | `/api/music/jam/:code` | Fetch a live Muse Jam room by 6-character code (read-only), or (host/admin) end the Jam session. |
+| POST | `/api/music/jam/:code/join` | Join a live Muse Jam room by 6-character code (serialized per session) and broadcast the updated participant list over SSE. |
 | POST | `/api/music/jam/:code/queue` | `{ op: add\|playNext\|remove\|jump, track?, index? }`: collaboratively update a Muse Jam live queue (serialized per session, max 250 tracks) and broadcast ordered updates over SSE. |
 | POST | `/api/music/jam/:code/control` | `{ action: play\|pause\|next\|prev\|seek\|sync, positionSec?, queueIndex?, playing?, opId? }`: control or sync playback in a Muse Jam room (honoring `allowGuestControl`) and report bound hardware speaker `targetDelivery` status. |
 | GET | `/api/music/mixes` | Dynamic Smart Music Auto-Mixes (`forgotten-favorites`, `unplayed-albums`, `new-arrivals`, `lossless-showcase`) built from owned files and listening history. |
@@ -351,10 +352,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Media servers (`routes-mediaserver.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
-| GET, POST | `/api/media-servers` | List, each with `unmatched: { movie, show }` (its titles not in the library yet); add `{ kind: plex/jellyfin/emby, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
-| GET | `/api/media-servers/:id/folders` | `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
-| GET | `/api/media-servers/:id/unmatched` | `?ignored=1` for ignored ones. Movies, shows, artists and albums on the server that aren't matched to the library (up to 500). |
+| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Admin. Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
+| GET, POST | `/api/media-servers` | Admin. List, each with `unmatched: { movie, show }` (its titles not in the library yet); add `{ kind: plex/jellyfin/emby/subsonic, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
+| GET | `/api/media-servers/:id/folders` | Admin. `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex/Jellyfin/Emby/Subsonic), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
+| GET | `/api/media-servers/:id/unmatched` | Admin. `?ignored=1` for ignored ones. Movies, shows, artists and albums on the server that aren't matched to the library (up to 500). |
 | POST | `/api/media-servers/:id/items/:key` | `{ workId }` matches a server title to a library title by hand (a show's episodes and an album's tracks follow); `{ ignore: true }` hides it; `{}` undoes either. Survives syncs. |
 | PUT | `/api/media-servers/:id/folders` | `[{ from, to }]`: folder mappings, MUSE path → server path. Scans of new files use them. |
 | DELETE | `/api/media-servers/:id` | Remove. |
@@ -373,12 +374,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/works/:id/play` | Link to play the title on a connected server. |
 | GET | `/api/works/:id/media-info` | Live analyzed video/audio/subtitle tracks from Plex, Jellyfin, or Emby (HDR, burn-in subtitle risk, missing subtitles, intro/credits `markers`, custom Plex `labels`, accessibility) and `subtitlesConfigured`. |
 | POST | `/api/works/:id/plex-action` | Admin. `{ serverId, key, action: analyze \| refresh }`: ask Plex to analyze/refresh or Jellyfin/Emby to refresh metadata for a title. |
-| POST | `/api/works/:id/subtitles/search`, `/download` | Search OpenSubtitles for clean SRT subtitles (`{ language? }`) and save `.srt` next to the library file (`{ fileId, targetFileId, language? }`, admin) with automatic media server folder refresh. |
-| GET, PUT | `/api/settings/subtitles` | `{ enabled, languages, fix4kBurnIn, hearingImpaired, configured }`: automatic background & post-import OpenSubtitles SRT policy. |
-| POST | `/api/subtitles/sync` | Admin. `{ workId?, limit? }`: scan library video files for missing preferred-language SRT sidecars and download them now. |
-| GET, POST | `/api/works/:id/plex-artwork` | List TMDB & Plex posters/backdrops (`GET`); push & lock a poster or backdrop URL on Plex (`POST { serverId, key, kind: poster \| art, url }`, admin). |
-| PATCH | `/api/works/:id/plex-metadata` | Admin. `{ serverId, key, titleSort?, editionTitle?, summary? }`: update and lock sort title, edition, or summary on Plex. |
-| POST | `/api/collections/:serverId/:key/artwork` | Admin. `{ kind: poster \| art, url }`: push custom artwork onto a Plex collection. |
+| GET, POST | `/api/works/:id/plex-artwork` | List TMDB & Plex/Jellyfin/Emby posters/backdrops (`GET`); push & lock a poster or backdrop URL on Plex, Jellyfin, or Emby (`POST { serverId, key, kind: poster \| art, url }`, admin). |
+| PATCH | `/api/works/:id/plex-metadata` | Admin. `{ serverId, key, titleSort?, editionTitle?, summary? }`: update and lock sort title, edition, or summary on Plex, Jellyfin, or Emby. |
+| POST | `/api/collections/:serverId/:key/artwork` | Admin. `{ kind: poster \| art, url }`: push custom artwork onto a Plex, Jellyfin, or Emby collection. |
 
 ### Play history (`plays.ts`)
 Admins see everyone's plays. Everyone else sees their own, plus people who turned on sharing. Plex or Jellyfin accounts not linked to a MUSE user are visible to admins only; `account` is the Plex account ID or the Jellyfin user ID.
@@ -482,8 +480,8 @@ Authenticates via `X-Api-Key` header or `?apikey=` query parameter (admin key). 
 |---|---|---|
 | GET, PUT | `/api/overlays/config` | Admin. Read or update overlay settings (`enabled`, `show4k`, `showHdr`, `showAtmos`, `showRating`, `showLeavingSoon`, `corner`, `style`, `autoSync`) plus `ffmpegAvailable` and `backedUpCount`. |
 | GET | `/api/overlays/preview` | Admin. Live badge preview for sample library titles. |
-| POST | `/api/overlays/apply` | Admin. `{ workIds? }`: back up original Plex posters and upload composited badge overlays via `ffmpeg`. |
-| POST | `/api/overlays/restore` | Admin. `{ workIds? }`: restore clean original posters back to Plex and clear backups. |
+| POST | `/api/overlays/apply` | Admin. `{ workIds? }`: back up original Plex/Jellyfin/Emby posters and upload composited badge overlays via `ffmpeg`. |
+| POST | `/api/overlays/restore` | Admin. `{ workIds? }`: restore clean original posters back to Plex, Jellyfin, or Emby and clear backups. |
 
 ### Seeding, ratio, H&R protection & cross-seed manager (`seeding.ts`, `indexer-health.ts`)
 | Method | Path | What it does |
@@ -510,7 +508,9 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | Method | Path | What it does |
 |---|---|---|
 | GET, PUT | `/api/settings/subtitles` | Admin. Read or update subtitle policy (`enabled`, `languages`, `fix4kBurnIn`, `hearingImpaired`, `autoClean`) plus configured provider source (`aggregator` \| `direct` \| `none`). |
-| POST | `/api/works/:id/subtitles/download` | Admin. `{ candidateId? \| fileId?, targetFileId, language?, format? }`: download a subtitle from the Aggregator cache (or direct OpenSubtitles `srt`/`vtt` fallback for `opensubtitles:<fileId>` when a local key is configured) next to a video file. |
+| POST | `/api/subtitles/sync` | Admin. `{ workId?, limit? }`: scan library video files for missing preferred-language SRT sidecars and download them now. |
+| GET, POST | `/api/works/:id/subtitles/search` | Admin. Search multi-provider subtitles (`?language=&providers=&season=&episode=` on `GET`, or `{ language? }` on `POST`). |
+| POST | `/api/works/:id/subtitles/download` | Admin. `{ candidateId? \| fileId?, targetFileId, language?, format?, force? }`: download a subtitle from the Aggregator cache (or direct OpenSubtitles `srt`/`vtt` fallback for `opensubtitles:<fileId>` when a local key is configured) next to a video file (`409` if file exists unless `force: true`). |
 | POST | `/api/works/:id/subtitles/shift` | Admin. `{ path, offsetMs }`: shift all cue timestamps in a sidecar `.srt`/`.vtt` by `offsetMs` atomically. |
 | POST | `/api/works/:id/subtitles/clean` | Admin. `{ path }`: strip hearing-impaired `[sound]`/`(cue)` tags, speaker prefixes, and watermark/ad lines from a sidecar `.srt` (`400` for non-`.srt`). |
 | POST | `/api/works/:id/subtitles/extract` | Admin. `{ targetFileId, language?, streamIndex? }`: probe embedded subtitle tracks via `ffprobe` (matching `language` when `streamIndex` is omitted) and extract the text track into a sidecar `.srt` via `ffmpeg`. |
@@ -651,7 +651,7 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/settings/household-notifications/test` | Admin. Send a live test payload to configured Household Webhook channels. |
 | GET | `/api/household/dropping-today` | `?date=YYYY-MM-DD`: list monitored movies hitting digital/theatrical release, TV episodes/premieres airing today, and tracked music albums dropping today. |
 | POST | `/api/household/dropping-today/notify` | Admin. `{ date?, force? }`: dispatch a formatted "Dropping Today" alert to enabled Household Webhooks (deduplicated per date unless `force: true`). |
-| POST | `/api/calendar/subscribe-key` | Generate or rotate a personal tokenized `.ics` / `webcal://` release calendar subscription key. |
+| POST | `/api/calendar/subscribe-key` | Generate or rotate a dedicated least-privilege `.ics` / `webcal://` release calendar subscription token (scoped exclusively to `GET /api/calendar.ics`; never replaces your personal `X-Api-Key`). |
 
 ### Cloud Metadata Cache & Direct Edge CDN Ops (`app.ts`)
 | Method | Path | What it does |

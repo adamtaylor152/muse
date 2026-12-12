@@ -2,7 +2,7 @@
 // searches multi-provider subtitles via MUSE's Aggregator API (zero local keys required),
 // extracts embedded text SRTs, cleans hearing-impaired/ad cues, shifts ±ms timing, and runs audio auto-sync.
 import { useState } from 'react';
-import { api, bytes, useApi } from './api.ts';
+import { api, ApiError, bytes, useApi } from './api.ts';
 import { toast } from './library.ts';
 
 type Sidecar = { path: string; name: string; language: string; format: string; size: number };
@@ -79,17 +79,28 @@ export function SubtitlesTab({ workId }: { workId: string }) {
 
   const download = async (file: SubFileRow, c: SubCandidate) => {
     setBusy(true);
+    const send = (force: boolean) => api<{ provider?: string; cached?: boolean }>(`/works/${workId}/subtitles/download`, {
+      method: 'POST',
+      json: {
+        candidateId: c.id,
+        ...(c.fileId ? { fileId: c.fileId } : {}),
+        targetFileId: file.fileId,
+        language: c.language || lang,
+        format: c.format,
+        ...(force ? { force: true } : {}),
+      },
+    });
     try {
-      const res = await api<{ provider?: string; cached?: boolean }>(`/works/${workId}/subtitles/download`, {
-        method: 'POST',
-        json: {
-          candidateId: c.id,
-          ...(c.fileId ? { fileId: c.fileId } : {}),
-          targetFileId: file.fileId,
-          language: c.language || lang,
-          format: c.format,
-        },
-      });
+      let res: { provider?: string; cached?: boolean };
+      try {
+        res = await send(false);
+      } catch (e) {
+        const msg = (e as Error).message;
+        const isConflict = (e instanceof ApiError && e.status === 409) || /already exists/i.test(msg);
+        if (!isConflict) throw e;
+        if (!window.confirm(`${msg}\n\nReplace the existing subtitle file?`)) return;
+        res = await send(true);
+      }
       toast(`Downloaded ${c.language.toUpperCase()} ${c.format.toUpperCase()} from ${PROVIDER_LABELS[c.provider] ?? res.provider ?? 'provider'}${res.cached ? ' (cached)' : ''}.`);
       setSearchingFile(null);
       setCandidates(null);

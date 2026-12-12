@@ -140,9 +140,12 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       prevDay = t;
     }
     let current = 0;
-    for (let t = Date.now(), skipToday = !days.has(dayStr(t)); ; t -= 86_400_000) {
+    const today = dayStr(Date.now());
+    const [ty, tm, td] = today.split('-').map(Number);
+    for (let offset = 0, skipToday = !days.has(today); ; offset++) {
+      const iso = new Date(Date.UTC(ty!, tm! - 1, td! - offset)).toISOString().slice(0, 10);
       if (skipToday) { skipToday = false; continue; } // nothing yet today doesn't break a streak
-      if (!days.has(dayStr(t))) break;
+      if (!days.has(iso)) break;
       current++;
     }
 
@@ -351,7 +354,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
                 array(select g->>'name' from jsonb_array_elements(coalesce(s.payload->'genres', '[]'::jsonb)) g) as genres
          from watchlist_item wi
          join source_record s on s.provider = 'tmdb' and s.namespace = wi.type and s.value = wi.tmdb_id::text
-         where wi.user_id = $1`, [uid]),
+         where wi.user_id = $1 and wi.removed_at is null`, [uid]),
     ]);
 
     const weights = new Map<string, number>();

@@ -63,8 +63,11 @@ export function unseal(value: string) {
 
 export const isSealed = (value: string) => value.startsWith(PREFIX);
 
-// Keys and passwords inside integration settings (media servers, indexers, download clients, notification channels).
-export const SECRET_KEYS = /token|password|apikey|api_key|secret/i;
+// Keys and passwords inside integration settings (media servers, indexers, download clients, notification channels, settings).
+export const SECRET_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$/i;
+// Additional keys that are secrets inside integration/notification configs when redacting API responses.
+export const REDACT_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$|^auth$|^headers$|^urls$|^key$/i;
+
 const walk = (v: unknown, f: (s: string) => string, under = false): unknown =>
   typeof v === 'string' ? (under ? f(v) : v)
   : Array.isArray(v) ? v.map((x) => walk(x, f, under))
@@ -75,3 +78,27 @@ const walk = (v: unknown, f: (s: string) => string, under = false): unknown =>
 export const sealFields = <T>(settings: T): T => walk(settings, (s) => (s && !isSealed(s) ? seal(s) : s)) as T;
 /** The reverse; run on every jsonb value read (app.ts), so code using settings sees plain values. */
 export const openFields = (v: unknown) => walk(v, (s) => (isSealed(s) ? unseal(s) : s));
+
+/** Seal every non-empty string value of a flat key-value record (e.g., `metadataKeys`). */
+export function sealRecord<T extends Record<string, string | undefined>>(rec: T): T {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(rec)) out[k] = typeof v === 'string' && v && !isSealed(v) ? seal(v) : v;
+  return out as T;
+}
+
+/** Unseal every sealed string value of a flat key-value record (e.g., `metadataKeys`). */
+export function unsealRecord<T extends Record<string, string | undefined>>(rec: T | null | undefined): T {
+  if (!rec) return {} as T;
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(rec)) out[k] = typeof v === 'string' && isSealed(v) ? unseal(v) : v;
+  return out as T;
+}
+
+/** Strips sensitive query parameters and bearer/basic tokens from error strings before logging or persisting. */
+export function sanitizeErrorMessage(err: unknown, maxLen = 200): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return raw
+    .replace(/([?&](?:X-Plex-Token|api_key|apikey|token|secret|pin|password|key)=)[^&\s)'"]+/gi, '$1[redacted]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .slice(0, maxLen);
+}

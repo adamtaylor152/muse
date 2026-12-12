@@ -2,7 +2,7 @@
 import { Link } from '@tanstack/react-router';
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { absolute, announce, api, bytes, useApi } from './api.ts';
-import { plexPopup, signOut, useMe } from './auth.tsx';
+import { canDo, plexPopup, signOut, useMe } from './auth.tsx';
 import { desktopBridge } from './desktop.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { Import } from './import.tsx';
@@ -67,7 +67,7 @@ function NavIcon({ id }: { id: SectionId }) {
 
 /** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
 const PANELS: Partial<Record<SectionId, string[]>> = {
-  servers: ['Plex and Jellyfin', 'Poster overlays'],
+  servers: ['Plex, Jellyfin & Navidrome', 'Poster overlays'],
   files: ['Naming', 'Automatic subtitles', 'Importing files'],
   indexers: ['Indexers', 'Prowlarr live auto-sync', 'Curated indexer presets', 'Multi-indexer diagnostic search', 'Smart Backlog Hunter', 'Release push', 'External app bridge (*arr v3)', 'Release searching'],
   clients: ['Download clients', 'Seeding and cross-seed manager', 'Folder names', 'Download handling'],
@@ -115,11 +115,12 @@ type Status = { text: string; tone?: 'available' | 'wanted' | 'problem' };
 /** The word beside each section in the list: how many, and whether anything needs you. */
 function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
   const me = useMe();
-  const folders = useApi<unknown[]>('/root-folders');
-  const servers = useApi<ServerCounts[]>('/media-servers');
-  const indexers = useApi<Integration[]>('/indexers');
-  const clients = useApi<Integration[]>('/download-clients');
-  const users = useApi<unknown[]>('/users');
+  const admin = canDo(me, 'admin');
+  const folders = useApi<unknown[]>(admin ? '/root-folders' : null);
+  const servers = useApi<ServerCounts[]>(admin ? '/media-servers' : null);
+  const indexers = useApi<Integration[]>(admin ? '/indexers' : null);
+  const clients = useApi<Integration[]>(admin ? '/download-clients' : null);
+  const users = useApi<unknown[]>(admin ? '/users' : null);
   const channels = useApi<unknown[]>('/notifications');
   const subs = useApi<unknown[]>(me ? '/lists/subscriptions' : null);
   const reloads = [folders, servers, indexers, clients, users, channels, subs].map((a) => a.reload);
@@ -143,10 +144,11 @@ function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
 
 export function Settings() {
   const me = useMe();
+  const admin = canDo(me, 'admin');
   const fromHash = () => { const s = location.hash.split('?s=')[1] as SectionId; return s in SECTION_LABEL ? s : undefined; };
   // No section in the address: the first one on a wide screen, the list of sections on a phone.
   const [picked, setPicked] = useState<SectionId | undefined>(fromHash);
-  const section = picked ?? 'folders';
+  const section = picked ?? (admin ? 'folders' : 'account');
   const [q, setQ] = useState('');
   const [savers, setSavers] = useState<Record<string, Saver>>({});
   const [saving, setSaving] = useState(false);
@@ -3247,7 +3249,7 @@ function Account() {
                 <span className="setting-row-title">Personal API key</span>
                 <small className="muted">Authenticate scripts, autobrr, or cross-seed using the <code>X-Api-Key</code> header.</small>
               </div>
-              <button className="pill pill-glass pill-sm" onClick={async () => setKey((await api<{ apiKey: string }>('/me/api-key', { method: 'POST' })).apiKey)}>Make a new API key</button>
+              <button className="pill pill-glass pill-sm" onClick={() => void api<{ apiKey: string }>('/me/api-key', { method: 'POST' }).then((r) => setKey(r.apiKey), (e) => toast((e as Error).message))}>Make a new API key</button>
             </div>
             {key && (
               <div className="callout callout-ok">

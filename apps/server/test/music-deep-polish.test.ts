@@ -108,7 +108,7 @@ test('POST /api/music/albums/:id/upgrade-lossless queues lossless search for adm
     assert.equal(updatedWork?.target_id, target!.id);
 
     const { rows: jobs } = await db.query<{ kind: string; payload: { workId?: string; lossless?: boolean } }>(
-      `select kind, payload from job where kind = 'search'`,
+      `select kind, payload from job where kind = 'search-work'`,
     );
     assert.ok(jobs.some((j) => j.payload.workId === work!.id && j.payload.lossless === true));
 

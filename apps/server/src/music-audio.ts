@@ -202,7 +202,7 @@ function runFfmpegPcmDownsample(filePath: string): Promise<Buffer> {
     const proc = spawn(
       resolveBin('ffmpeg'),
       ['-v', 'error', '-i', filePath, '-vn', '-ac', '1', '-ar', String(PCM_SAMPLE_RATE), '-f', 's16le', 'pipe:1'],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { stdio: ['ignore', 'pipe', 'ignore'] },
     );
     const chunks: Buffer[] = [];
     let total = 0;

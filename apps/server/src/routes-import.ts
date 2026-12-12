@@ -8,6 +8,7 @@ import type { Fetch } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
+import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases } from './library.ts';
 import { isPathInside, normalizeRootPath } from './paths.ts';
@@ -377,8 +378,8 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
       return reply.code(400).send({ error: (err as Error).message });
     }
     const id = randomUUID();
-    await setSetting(db, `import:${id}`, plan);
-    await setSetting(db, `import-src:${id}`, b);
+    await setSetting(db, `import:${id}`, sealFields(plan));
+    await setSetting(db, `import-src:${id}`, sealFields(b));
     // How many titles MUSE already has: these are matched, not duplicated.
     const existing = await countKnown(db, plan);
     const summary = summarize(plan);
@@ -405,9 +406,12 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
   });
 
   /** Fills secrets the API masked, from rows of the old app's database (Indexers / DownloadClients tables). */
-  app.get('/api/import/sync', async () => ((await getSetting<SyncSource[]>(db, 'import.sync')) ?? []).map((x) => ({ id: x.id, app: x.app, from: x.url ?? x.configDir, lastSyncAt: x.lastSyncAt, lastError: x.lastError })));
+  app.get('/api/import/sync', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view import sync sources' });
+    return ((await getSetting<SyncSource[]>(db, 'import.sync')) ?? []).map((x) => ({ id: x.id, app: x.app, from: x.url ?? x.configDir, lastSyncAt: x.lastSyncAt, lastError: x.lastError }));
+  });
   app.delete<{ Params: { id: string } }>('/api/import/sync/:id', async (req, reply) => {
-    await setSetting(db, 'import.sync', ((await getSetting<SyncSource[]>(db, 'import.sync')) ?? []).filter((x) => x.id !== req.params.id));
+    await setSetting(db, 'import.sync', sealFields(((await getSetting<SyncSource[]>(db, 'import.sync')) ?? []).filter((x) => x.id !== req.params.id)));
     return reply.code(204).send();
   });
 
@@ -415,7 +419,7 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
     const plan = await getSetting<ImportPlan>(db, `import:${req.params.id}`);
     if (!plan) return reply.code(404).send({ error: 'That preview has expired. Run it again.' });
     const filled = fillMaskedSecrets(plan, req.body as Parameters<typeof fillMaskedSecrets>[1]);
-    await setSetting(db, `import:${req.params.id}`, filled);
+    await setSetting(db, `import:${req.params.id}`, sealFields(filled));
     return summarize(filled);
   });
 
@@ -430,7 +434,7 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
     if (req.body?.keepSyncing && src) {
       const list = (await getSetting<SyncSource[]>(db, 'import.sync')) ?? [];
       const label = src.url ?? src.configDir ?? src.app;
-      await setSetting(db, 'import.sync', [...list.filter((x) => !(x.app === src.app && (x.url ?? x.configDir) === label)), { ...src, id: randomUUID(), lastSyncAt: null, lastError: null }]);
+      await setSetting(db, 'import.sync', sealFields([...list.filter((x) => !(x.app === src.app && (x.url ?? x.configDir) === label)), { ...src, id: randomUUID(), lastSyncAt: null, lastError: null }]));
     }
     await enqueue(db, 'apply-import', { id: req.params.id }, { dedupeKey: `apply-import:${req.params.id}` });
     return reply.code(202).send({ queued: true });
@@ -476,7 +480,7 @@ export async function syncImportSources(db: pg.Pool, fetchImpl?: Fetch) {
     }
     src.lastSyncAt = new Date().toISOString();
   }
-  await setSetting(db, 'import.sync', list);
+  await setSetting(db, 'import.sync', sealFields(list));
 }
 
 export async function runImportJob(db: pg.Pool, id: string, opts: { kind?: string; userMap?: Record<string, string> } = {}) {

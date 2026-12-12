@@ -10,11 +10,24 @@ export class ApiError extends Error {
   }
 }
 
+/** Returns `raw` only when it parses as an http:// or https:// URL; rejects javascript:, data:, etc. */
+export function safeHttpUrl(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const NO_SIGNOUT_401 = [/^\/auth(\/|$)/, /^\/me\/(password|jellyfin)(\/|$)/];
+
 export async function api<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, ...rest } = init ?? {};
   // Fastify rejects a JSON content-type with an empty body (DELETE), so only send it with one.
   const res = await fetch(`api${path}`, json !== undefined ? { ...rest, method: rest.method ?? 'POST', body: JSON.stringify(json), headers: { 'content-type': 'application/json', ...rest.headers } } : rest);
-  if (res.status === 401 && !path.startsWith('/auth')) window.dispatchEvent(new Event('muse:signed-out'));
+  if (res.status === 401 && !NO_SIGNOUT_401.some((p) => p.test(path))) window.dispatchEvent(new Event('muse:signed-out'));
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
     throw new ApiError(body.error ?? body.message ?? `Request failed (${res.status})`, res.status);

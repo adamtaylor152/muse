@@ -65,9 +65,12 @@ export const attentionActions: Record<string, (db: pg.Pool, payload: Record<stri
 
 export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
   // ---------- Root folders ----------
-  app.get('/api/root-folders', async () => (await db.query(
-    `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
-  )).rows);
+  app.get('/api/root-folders', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view root folders' });
+    return (await db.query(
+      `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
+    )).rows;
+  });
 
   app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
     schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
@@ -547,7 +550,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   });
 
   // ---------- Library health: what MUSE can't fully account for ----------
-  app.get('/api/library/health', async () => {
+  app.get('/api/library/health', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view library health' });
     const [unidentified, unmapped, orphaned, folders, duplicates] = await Promise.all([
       db.query(`select w.id, w.title, w.year, w.kind, w.path from work w where w.added_at is not null and w.status = 'active'
                 and not exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current' and e.provider in ('tmdb', 'tvdb', 'musicbrainz')) order by w.title limit 200`),
@@ -572,7 +576,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   });
 
   /** Cleanup: extra copies of the same movie or episode, on disk or in Plex and Jellyfin, and which one stays. */
-  app.get('/api/library/duplicates', async () => {
+  app.get('/api/library/duplicates', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view library duplicates' });
     const groups = await findDuplicates(db);
     return { groups, freeableBytes: groups.reduce((n, g) => n + g.remove.reduce((m, c) => m + c.size, 0), 0) };
   });
@@ -681,11 +686,14 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   });
 
   // ---------- Activity, attention, live events ----------
-  app.get<{ Querystring: { before?: string; limit?: string } }>('/api/activity', async (req) => (await db.query(
-    `select a.id, a.at, a.kind, a.work_id as "workId", w.title, a.message, a.data, a.undo is not null as undoable
-     from activity a left join work w on w.id = a.work_id where ($1::bigint is null or a.id < $1) order by a.id desc limit $2`,
-    [req.query.before ?? null, Math.min(Number(req.query.limit) || 50, 200)],
-  )).rows);
+  app.get<{ Querystring: { before?: string; limit?: string } }>('/api/activity', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view system activity' });
+    return (await db.query(
+      `select a.id, a.at, a.kind, a.work_id as "workId", w.title, a.message, a.data, a.undo is not null as undoable
+       from activity a left join work w on w.id = a.work_id where ($1::bigint is null or a.id < $1) order by a.id desc limit $2`,
+      [req.query.before ?? null, Math.min(Number(req.query.limit) || 50, 200)],
+    )).rows;
+  });
 
   app.post<{ Params: { id: string } }>('/api/activity/:id/undo', async (req, reply) => {
     const { rows: [a] } = await db.query<{ undo: { action: string; workId?: string; from?: string; to?: string; moves?: { from: string; to: string }[] } | null; work_id: string | null }>(`select undo, work_id from activity where id = $1`, [req.params.id]);
@@ -718,10 +726,13 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     return { ok: true };
   });
 
-  app.get('/api/attention', async () => (await db.query(
-    `select a.id, a.kind, a.tone, a.title, a.detail, a.actions, a.work_id as "workId", a.created_at as "createdAt"
-     from attention a where a.resolved_at is null order by a.tone = 'problem' desc, a.created_at desc`,
-  )).rows);
+  app.get('/api/attention', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view attention items' });
+    return (await db.query(
+      `select a.id, a.kind, a.tone, a.title, a.detail, a.actions, a.work_id as "workId", a.created_at as "createdAt"
+       from attention a where a.resolved_at is null order by a.tone = 'problem' desc, a.created_at desc`,
+    )).rows;
+  });
 
   app.post<{ Params: { id: string; index: string } }>('/api/attention/:id/actions/:index', async (req, reply) => {
     const { rows: [a] } = await db.query<{ actions: AttentionAction[]; dedupe_key: string }>(`select actions, dedupe_key from attention where id = $1 and resolved_at is null`, [req.params.id]);
@@ -753,12 +764,21 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     const sessionHash = req.sessionTokenHash;
     const send = (e: { type: string; data: unknown }) => {
       if (closed) return;
-      if (e.type === 'log' && !isAdmin) return;
+      if (!isAdmin && (e.type === 'log' || e.type === 'attention' || e.type === 'queue' || e.type === 'library-import')) return;
       if (e.type === 'music-connect' && e.data && typeof e.data === 'object' && 'ownerKey' in e.data) {
         const owner = (e.data as { ownerKey?: string | null }).ownerKey;
         if (owner && owner !== 'local' && owner !== viewerKey && !isAdmin) return;
       }
-      if (!reply.raw.writableEnded) reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
+      if (e.type === 'music-jam' && !isAdmin && e.data && typeof e.data === 'object') {
+        const jam = (e.data as { jam?: { hostUserId?: string; participants?: { id?: string }[] } }).jam;
+        if (jam) {
+          const allowed = jam.hostUserId === viewerKey || (Array.isArray(jam.participants) && jam.participants.some((p) => p?.id === viewerKey));
+          if (!allowed) return;
+        }
+      }
+      // For non-admins, send an empty refresh signal on 'activity' so library/household views refresh without leaking admin details.
+      const payload = !isAdmin && e.type === 'activity' ? {} : e.data;
+      if (!reply.raw.writableEnded) reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
     const ping = setInterval(() => {
       if (!reply.raw.writableEnded) reply.raw.write(': ping\n\n');

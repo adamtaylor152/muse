@@ -304,7 +304,11 @@ export class NewznabIndexer {
         if (looksLikeCloudflare(body)) {
           throw new IndexerError('Blocked by a Cloudflare challenge — configure FlareSolverr for this indexer', 'html', String(res.status));
         }
-        if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) throwIfError(parseXml(body));
+        if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) {
+          let parsed: ReturnType<typeof parseXml> | undefined;
+          try { parsed = parseXml(body); } catch { parsed = undefined; }
+          if (parsed) throwIfError(parsed);
+        }
         throw new IndexerError('API key rejected', 'auth', String(res.status));
       }
       if (res.status === 429) {
@@ -312,7 +316,11 @@ export class NewznabIndexer {
       }
       if (!res.ok) {
         // Many indexers still return a Newznab <error> body with a non-2xx status.
-        if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) throwIfError(parseXml(body));
+        if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) {
+          let parsed: ReturnType<typeof parseXml> | undefined;
+          try { parsed = parseXml(body); } catch { parsed = undefined; }
+          if (parsed) throwIfError(parsed);
+        }
         if (looksLikeCloudflare(body)) {
           throw new IndexerError('Blocked by a Cloudflare challenge — configure FlareSolverr for this indexer', 'html', String(res.status));
         }

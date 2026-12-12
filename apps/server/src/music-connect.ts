@@ -1379,10 +1379,18 @@ export function musicConnectRoutes(
   });
 
   // ---------- 4. Muse Jam — LAN QR Collaborative Live Queues ----------
-  app.get('/api/music/jam', async () => {
-    const { rows } = await db.query<JamRow>(
-      `select * from music_jam_session where expires_at > now() order by updated_at desc limit 20`,
-    );
+  app.get('/api/music/jam', async (req) => {
+    const uid = req.user?.id ?? 'local';
+    const isAdmin = !req.user || can(req.user, 'admin');
+    const { rows } = isAdmin
+      ? await db.query<JamRow>(`select * from music_jam_session where expires_at > now() order by updated_at desc limit 20`)
+      : await db.query<JamRow>(
+        `select * from music_jam_session
+          where expires_at > now()
+            and (host_user_id = $1 or participants @> jsonb_build_array(jsonb_build_object('id', $1::text)))
+          order by updated_at desc limit 20`,
+        [uid],
+      );
     return { sessions: rows.map(serializeJam) };
   });
 
@@ -1474,6 +1482,18 @@ export function musicConnectRoutes(
   });
 
   app.get<{ Params: { code: string } }>('/api/music/jam/:code', {
+    schema: { params: { type: 'object', properties: { code: { type: 'string', minLength: 4, maxLength: 12 } } } },
+  }, async (req, reply) => {
+    const code = req.params.code.trim().toUpperCase();
+    const { rows: [row] } = await db.query<JamRow>(
+      `select * from music_jam_session where code = $1 and expires_at > now()`,
+      [code],
+    );
+    if (!row) return reply.code(404).send({ error: 'Jam session not found or expired' });
+    return serializeJam(row);
+  });
+
+  app.post<{ Params: { code: string } }>('/api/music/jam/:code/join', {
     schema: { params: { type: 'object', properties: { code: { type: 'string', minLength: 4, maxLength: 12 } } } },
   }, async (req, reply) => {
     const code = req.params.code.trim().toUpperCase();

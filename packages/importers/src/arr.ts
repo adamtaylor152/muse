@@ -23,7 +23,10 @@ export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
   const base = `${opts.url.replace(/\/+$/, '')}/api/${version}/`;
 
   async function get<T>(path: string): Promise<T> {
-    const res = await fetchImpl(base + path, { headers: { 'X-Api-Key': opts.apiKey, accept: 'application/json' } });
+    const res = await fetchImpl(base + path, {
+      headers: { 'X-Api-Key': opts.apiKey, accept: 'application/json' },
+      signal: AbortSignal.timeout(30_000),
+    });
     if (!res.ok) throw new ArrError(res.status, path);
     return (await res.json()) as T;
   }

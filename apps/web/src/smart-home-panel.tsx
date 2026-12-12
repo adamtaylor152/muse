@@ -1,6 +1,6 @@
 // Milestone 5 UI: Home Assistant & MQTT Auto-Discovery + Room Presets (Siri Shortcuts / Stream Deck / NFC webhooks).
 import { useEffect, useState } from 'react';
-import { ago, api, useApi } from './api.ts';
+import { absolute, ago, api, useApi } from './api.ts';
 import { toast } from './library.ts';
 import { Panel, StatusPill } from './settings.tsx';
 
@@ -238,7 +238,7 @@ export function SmartHomePanel() {
           {presets.length > 0 ? (
             <ul className="rows">
               {presets.map((p) => {
-                const webhookUrl = `${origin}/api/smart-home/webhook/${p.webhookToken}`;
+                const webhookUrl = p.webhookToken ? absolute(`api/smart-home/webhook/${p.webhookToken}`) : '';
                 return (
                   <li key={p.id} className="row">
                     <div className="row-main">
@@ -247,19 +247,21 @@ export function SmartHomePanel() {
                         <StatusPill tone="muted">{p.playerIds.length} {p.playerIds.length === 1 ? 'room' : 'rooms'}</StatusPill>
                         {p.volume !== null ? <StatusPill tone="muted">{p.volume}% vol</StatusPill> : null}
                       </span>
-                      <small className="muted">Webhook: <code>{webhookUrl}</code></small>
+                      {webhookUrl ? <small className="muted">Webhook: <code>{webhookUrl}</code></small> : null}
                     </div>
                     <div className="row-actions">
                       <button type="button" className="pill pill-white pill-sm" disabled={Boolean(busy)} onClick={() => void runPreset(p)}>
                         {busy === `run:${p.id}` ? 'Running…' : 'Run now'}
                       </button>
-                      <button
-                        type="button"
-                        className="pill pill-glass pill-sm"
-                        onClick={() => void navigator.clipboard?.writeText(webhookUrl).then(() => toast('Copied Siri Shortcut / Stream Deck webhook URL.'))}
-                      >
-                        Copy URL
-                      </button>
+                      {webhookUrl ? (
+                        <button
+                          type="button"
+                          className="pill pill-glass pill-sm"
+                          onClick={() => void navigator.clipboard?.writeText(webhookUrl).then(() => toast('Copied Siri Shortcut / Stream Deck webhook URL.'))}
+                        >
+                          Copy URL
+                        </button>
+                      ) : null}
                       <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void deletePreset(p)}>
                         Delete
                       </button>

@@ -609,6 +609,14 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
           return reply.code(401).send({ error: 'User account no longer exists' });
         }
         user = u;
+      } else {
+        const { rows: [cnt] } = await client.query<{ n: number }>(`select count(*)::int as n from app_user`);
+        if ((cnt?.n ?? 0) > 0) {
+          await client.query(`update mobile_device set revoked_at = now() where id = $1`, [dev.id]);
+          await client.query('commit');
+          authEvents.emit('session-revoked', dev.access_token_hash);
+          return reply.code(401).send({ error: 'Sign in and re-pair this device now that accounts are enabled' });
+        }
       }
 
       const nextAccess = `muse_ma_${randomBytes(32).toString('base64url')}`;

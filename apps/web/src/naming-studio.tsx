@@ -1,7 +1,7 @@
 // Naming Format Studio 2.0 (presets, rich Plex/Jellyfin/MediaInfo tokens, live preview, bulk library rename)
 // and Release Push (autobrr / cross-seed) setup & dry-run tester.
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, useApi } from './api.ts';
+import { absolute, api, useApi } from './api.ts';
 import { toast } from './library.ts';
 import { CopyBox, KindTag, Panel, StatusPill, useRegisterSave } from './settings.tsx';
 
@@ -362,7 +362,7 @@ export function ReleasePushPanel() {
   const [result, setResult] = useState<{ matched: boolean; workTitle?: string; decision: string; verdict: string } | null>(null);
   const [testing, setTesting] = useState(false);
 
-  const endpoint = `${window.location.origin}/api/release/push`;
+  const endpoint = absolute('api/release/push');
 
   const runDryPush = async (e: FormEvent) => {
     e.preventDefault();

@@ -9,6 +9,7 @@ import { enqueue, getSetting, setSetting } from './jobs.ts';
 import { accountToken, plexClientId as installClientId, saveJellyfinToken, savePlexToken, setAccountToken, userPlexToken } from './identity.ts';
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
+import { sealFields } from './secrets.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -61,12 +62,12 @@ type Q = Pick<pg.PoolClient, 'query'>;
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null }) {
+async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
   const { rows: [r] } = await db.query<{ id: string }>(
-    `insert into app_user (username, email, plex_id, jellyfin_id, avatar, password_hash, roles, rating_cap) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
-    [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null],
+    `insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning id`,
+    [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null],
   );
   return r!.id;
 }
@@ -211,13 +212,18 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 
   // 2. Calendar apps can't send headers (GET ?key=), and *arr compat clients (nzb360, LunaSea, Homepage) may send ?apikey=.
   let apiKey: string | string[] | undefined = req.headers['x-api-key'];
+  let calendarKey: string | undefined;
   if (!apiKey && req.url.includes('?')) {
     const qs = new URLSearchParams(req.url.split('?')[1]);
     if (req.method === 'GET' && req.url.startsWith('/api/calendar.ics?')) {
-      apiKey = qs.get('key') ?? undefined;
+      calendarKey = qs.get('key') ?? undefined;
     } else if (req.url.startsWith('/api/compat/')) {
       apiKey = qs.get('apikey') ?? qs.get('apiKey') ?? undefined;
     }
+  }
+  if (calendarKey) {
+    const h = hashToken(calendarKey);
+    return (await db.query<User>(`select ${USER_COLS} from app_user where calendar_token_hash = $1 or api_key = $1`, [h])).rows[0];
   }
   if (typeof apiKey === 'string' && apiKey) return (await db.query<User>(`select ${USER_COLS} from app_user where api_key = $1`, [hashToken(apiKey)])).rows[0];
   const cookie = sessionCookie(req);
@@ -328,12 +334,28 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string', minLength: 8 } } } },
   }, async (req, reply) => {
-    const n = await userCount(db);
-    if (n > 0) return reply.code(409).send({ error: 'MUSE is already set up. Sign in instead.' });
-    const { rows: [u] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ($1, $2, '{admin}') returning id`, [req.body.username, await hashPassword(req.body.password)]);
+    const pwHash = await hashPassword(req.body.password);
+    const c = await db.connect();
+    let userId: string | undefined;
+    try {
+      await c.query('begin');
+      await c.query(`select pg_advisory_xact_lock(72819401)`);
+      if ((await userCount(c)) > 0) {
+        await c.query('rollback');
+        return reply.code(409).send({ error: 'MUSE is already set up. Sign in instead.' });
+      }
+      const { rows: [u] } = await c.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ($1, $2, '{admin}') returning id`, [req.body.username, pwHash]);
+      await c.query('commit');
+      userId = u!.id;
+    } catch (e) {
+      await c.query('rollback').catch(() => undefined);
+      throw e;
+    } finally {
+      c.release();
+    }
     await initWizardIfNew();
     authEvents.emit('setup-complete');
-    await startSession(db, reply, u!.id);
+    await startSession(db, reply, userId);
     return reply.code(201).send({ ok: true });
   });
 
@@ -444,6 +466,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           text: `${req.user?.username ?? 'Someone'} invited you to MUSE, where you can ask for movies and shows and see what’s on.\n\nOpen this link to make your account (or sign in with Plex):\n${link}\n\nIt works once, until ${until}.` });
       } catch (e) {
         await db.query(`delete from invite where id = $1`, [inv!.id]);
+        if (plexLibraries.length && req.body.email) {
+          await unsharePlex(db, fx, { plexId: null, email: req.body.email }).catch(() => undefined);
+        }
         return reply.code(502).send({ error: `The invite couldn’t be emailed: ${(e as Error).message}` });
       }
       return reply.code(201).send({ ...inv, emailed: true });
@@ -621,7 +646,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     await savePlexToken(db, id, token, pu);
     // The browser's session becomes the profile's: the old one ends.
     const cookie = sessionCookie(req);
-    if (cookie) await db.query(`delete from session where token = $1`, [hashToken(cookie)]);
+    if (cookie) {
+      const oldHash = hashToken(cookie);
+      await db.query(`delete from session where token = $1`, [oldHash]);
+      authEvents.emit('session-revoked', oldHash);
+    }
     await startSession(db, reply, id);
     return { ok: true, username: pu.username || profile.username };
   });
@@ -879,9 +908,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
 
   app.get<{ Querystring: { code?: string; state?: string } }>('/api/auth/oidc/callback', async (req, reply) => {
     const cfg = await getSetting<OidcConfig>(db, 'oidc');
-    const st = req.query.state && (await getSetting<{ nonce: string; verifier: string; at: number }>(db, `oidc:state:${req.query.state}`));
+    const st = req.query.state
+      ? (await db.query<{ value: { nonce: string; verifier: string; at: number } }>(
+        `delete from setting where key = $1 returning value`,
+        [`oidc:state:${req.query.state}`],
+      )).rows[0]?.value
+      : undefined;
     if (!cfg || !st || !req.query.code || Date.now() - st.at > 10 * 60_000) return reply.code(400).send({ error: 'Sign-in expired. Try again.' });
-    await db.query(`delete from setting where key = $1`, [`oidc:state:${req.query.state}`]);
     const d = await discover(cfg, f);
     const redirect = `${(await getSetting<string>(db, 'publicUrl')) ?? ''}/api/auth/oidc/callback`;
     const res = await f(d.token_endpoint, {
@@ -894,10 +927,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     let { rows: [u] } = await db.query<{ id: string }>(`select id from app_user where oidc_sub = $1`, [claims.sub]);
     if (!u) {
       if (!cfg.autoCreate) return reply.code(403).send({ error: 'No MUSE account is linked to this login. Ask an admin to invite you.' });
-      ({ rows: [u] } = await db.query<{ id: string }>(
-        `insert into app_user (username, email, oidc_sub, roles) values ($1, $2, $3, $4) returning id`,
-        [String(claims.preferred_username ?? claims.email ?? claims.sub), claims.email ?? null, claims.sub, cfg.defaultRoles ?? ['request', 'create_issues']],
-      ));
+      const createdId = await addUser(db, {
+        username: String(claims.preferred_username ?? claims.email ?? claims.sub),
+        email: typeof claims.email === 'string' ? claims.email : null,
+        oidcSub: String(claims.sub),
+        roles: cfg.defaultRoles ?? ['request', 'create_issues'],
+      });
+      u = { id: createdId };
     }
     await startSession(db, reply, u!.id);
     return reply.redirect(`${(await getSetting<string>(db, 'publicUrl')) ?? ''}/`);
@@ -920,7 +956,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return { ok: true };
   });
 
-  app.get('/api/users', async () => (await db.query(
+  app.get('/api/users', async (req, reply) => adminOnly(req, reply) ?? (await db.query(
     `select ${USER_COLS}, plex_id as "plexId", jellyfin_id as "jellyfinId", plex_id is not null as plex, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso, password_hash is not null as password, created_at as "createdAt",
             (select count(*) from request r where r.user_id = app_user.id)::int as requests from app_user order by created_at`,
   )).rows);
@@ -984,7 +1020,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'User not found' });
   });
 
-  app.get('/api/settings/auth', async () => {
+  app.get('/api/settings/auth', async (req, reply) => {
+    const deny = adminOnly(req, reply);
+    if (deny) return deny;
     const oidc = await getSetting<OidcConfig>(db, 'oidc');
     return { publicUrl: (await getSetting<string>(db, 'publicUrl')) ?? '', oidc: oidc ? { ...oidc, clientSecret: oidc.clientSecret ? { set: true } : undefined } : null };
   });
@@ -992,7 +1030,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (req.body.publicUrl !== undefined) await setSetting(db, 'publicUrl', req.body.publicUrl.replace(/\/+$/, ''));
     if (req.body.oidc !== undefined) {
       const prev = await getSetting<OidcConfig>(db, 'oidc');
-      await setSetting(db, 'oidc', req.body.oidc && { ...req.body.oidc, clientSecret: typeof req.body.oidc.clientSecret === 'string' && req.body.oidc.clientSecret ? req.body.oidc.clientSecret : prev?.clientSecret });
+      const next = req.body.oidc
+        ? sealFields({ ...req.body.oidc, clientSecret: typeof req.body.oidc.clientSecret === 'string' && req.body.oidc.clientSecret ? req.body.oidc.clientSecret : prev?.clientSecret })
+        : null;
+      await setSetting(db, 'oidc', next);
     }
     return { ok: true };
   });

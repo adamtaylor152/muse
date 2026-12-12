@@ -68,7 +68,7 @@ test('Household activity feed, request rules & budget, and completed TV season-p
       const { rows: [u] } = await db.query<{ id: string }>(
         `insert into unit (work_id, kind, title, air_date, numbering)
          values ($1, 'episode', $2, '2022-03-01', $3::jsonb) returning id`,
-        [series!.id, `Episode ${ep}`, JSON.stringify({ season: 1, episode: ep })],
+        [series!.id, `Episode ${ep}`, JSON.stringify({ aired: { season: 1, episode: ep } })],
       );
       await db.query(
         `insert into file (work_id, unit_ids, path, size, facts)
@@ -123,7 +123,7 @@ test('Household activity feed, request rules & budget, and completed TV season-p
     assert.equal(upg.season, 1);
 
     const { rows: jobs } = await db.query<{ payload: { workId?: string; season?: number; seasonPack?: boolean } }>(
-      `select payload from job where kind = 'search'`,
+      `select payload from job where kind = 'search-work'`,
     );
     assert.ok(jobs.some((j) => j.payload.workId === series!.id && j.payload.season === 1 && j.payload.seasonPack === true));
 

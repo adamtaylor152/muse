@@ -221,15 +221,22 @@ export function buildHomeAssistantYaml(baseUrl: string, presets: RoomPreset[]): 
   return lines.join('\n') + '\n';
 }
 
+const MAX_MQTT_RX_BYTES = 1024 * 1024;
+const MQTT_KEEPALIVE_SEC = 60;
+
 /** Minimal persistent MQTT 3.1.1 bridge with auto-discovery publish & inbound command handling. */
 class MqttBridge {
   private sock: net.Socket | tls.TLSSocket | null = null;
   private cfg: SmartHomeMqttConfig = structuredClone(DEFAULT_MQTT);
   private connected = false;
+  private manualDisconnect = false;
   private lastError: string | null = null;
   private lastPublishAt: string | null = null;
   private publishedEntities = 0;
   private rxBuf = Buffer.alloc(0);
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectDelayMs = 2_000;
   private onCommand: (slug: string, cmd: string) => void;
 
   constructor(onCommand: (slug: string, cmd: string) => void) {
@@ -245,17 +252,53 @@ class MqttBridge {
     };
   }
 
+  private clearTimers() {
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+  }
+
+  private scheduleReconnect() {
+    if (this.manualDisconnect || !this.cfg.enabled || !this.cfg.brokerUrl || this.reconnectTimer) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 60_000);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.manualDisconnect && this.cfg.enabled && this.cfg.brokerUrl) {
+        void this.connectInternal(this.cfg);
+      }
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+
   disconnect() {
+    this.manualDisconnect = true;
+    this.clearTimers();
     this.connected = false;
+    this.rxBuf = Buffer.alloc(0);
     if (this.sock) {
-      try { this.sock.end(Buffer.from([0xe0, 0x00])); } catch { /* ignore */ }
-      try { this.sock.destroy(); } catch { /* ignore */ }
+      const s = this.sock;
       this.sock = null;
+      try { s.end(Buffer.from([0xe0, 0x00])); } catch { /* ignore */ }
+      try { s.destroy(); } catch { /* ignore */ }
     }
   }
 
   async connect(cfg: SmartHomeMqttConfig): Promise<boolean> {
     this.disconnect();
+    this.manualDisconnect = false;
+    this.reconnectDelayMs = 2_000;
+    return this.connectInternal(cfg);
+  }
+
+  private async connectInternal(cfg: SmartHomeMqttConfig): Promise<boolean> {
+    this.clearTimers();
+    this.connected = false;
+    this.rxBuf = Buffer.alloc(0);
+    if (this.sock) {
+      const old = this.sock;
+      this.sock = null;
+      try { old.destroy(); } catch { /* ignore */ }
+    }
     this.cfg = cfg;
     this.lastError = null;
     if (!cfg.enabled || !cfg.brokerUrl) return false;
@@ -271,14 +314,16 @@ class MqttBridge {
     const host = url.hostname;
 
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => { if (!settled) { settled = true; resolve(ok); } };
       const sock = isTls ? tls.connect({ host, port }) : net.connect({ host, port });
       this.sock = sock;
       const timer = setTimeout(() => {
-        if (!this.connected) {
+        if (this.sock === sock && !this.connected) {
           this.lastError = 'MQTT connection timed out';
-          this.disconnect();
-          resolve(false);
+          try { sock.destroy(); } catch { /* ignore */ }
         }
+        finish(false);
       }, 6_000);
       timer.unref?.();
 
@@ -287,14 +332,24 @@ class MqttBridge {
           clientId: `muse360_${randomBytes(4).toString('hex')}`,
           username: cfg.username || undefined,
           password: cfg.password || undefined,
+          keepAliveSec: MQTT_KEEPALIVE_SEC,
         });
         sock.write(pkt);
       });
 
       sock.on('data', (chunk: Buffer) => {
+        if (this.sock !== sock) return;
+        if (this.rxBuf.length + chunk.length > MAX_MQTT_RX_BYTES) {
+          this.lastError = 'MQTT receive buffer overflow';
+          this.rxBuf = Buffer.alloc(0);
+          sock.destroy();
+          return;
+        }
         this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
         while (this.rxBuf.length >= 2) {
-          const type = (this.rxBuf[0]! >> 4) & 0x0f;
+          const headerByte = this.rxBuf[0]!;
+          const type = (headerByte >> 4) & 0x0f;
+          const qos = (headerByte >> 1) & 0x03;
           // Decode remaining length
           let mult = 1;
           let rem = 0;
@@ -316,20 +371,34 @@ class MqttBridge {
             if (body[1] === 0) {
               this.connected = true;
               this.lastError = null;
+              this.reconnectDelayMs = 2_000;
               const prefix = (cfg.topicPrefix || 'muse').replace(/^\/+|\/+$/g, '');
               sock.write(encodeMqttSubscribe(1, `${prefix}/players/+/cmd`));
-              resolve(true);
+              if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+              this.pingTimer = setInterval(() => {
+                if (this.connected && this.sock === sock) {
+                  try { sock.write(Buffer.from([0xc0, 0x00])); } catch { /* ignore */ }
+                }
+              }, MQTT_KEEPALIVE_SEC * 500);
+              this.pingTimer.unref?.();
+              finish(true);
             } else {
               this.lastError = `MQTT broker rejected connection (code ${body[1]})`;
               this.disconnect();
-              resolve(false);
+              finish(false);
             }
           } else if (type === 3 && body.length >= 2) {
-            // PUBLISH (QoS 0)
+            // PUBLISH (QoS 0, 1, or 2)
             const tLen = body.readUInt16BE(0);
-            if (body.length >= 2 + tLen) {
+            const pidLen = qos > 0 ? 2 : 0;
+            if (body.length >= 2 + tLen + pidLen) {
               const topic = body.subarray(2, 2 + tLen).toString('utf8');
-              const payload = body.subarray(2 + tLen).toString('utf8').trim();
+              if (qos === 1) {
+                const pid = body.readUInt16BE(2 + tLen);
+                const puback = Buffer.from([0x40, 0x02, (pid >> 8) & 0xff, pid & 0xff]);
+                try { sock.write(puback); } catch { /* ignore */ }
+              }
+              const payload = body.subarray(2 + tLen + pidLen).toString('utf8').trim();
               const parts = topic.split('/');
               const slug = parts[parts.length - 2] ?? '';
               if (slug && payload) this.onCommand(slug, payload);
@@ -340,13 +409,21 @@ class MqttBridge {
 
       sock.on('error', (err) => {
         clearTimeout(timer);
+        finish(false);
+        if (this.sock !== sock) return;
         this.lastError = err.message;
         this.connected = false;
-        resolve(false);
       });
 
       sock.on('close', () => {
+        clearTimeout(timer);
+        finish(false);
+        if (this.sock !== sock) return;
+        this.sock = null;
         this.connected = false;
+        this.rxBuf = Buffer.alloc(0);
+        if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+        this.scheduleReconnect();
       });
     });
   }
@@ -538,7 +615,10 @@ export function smartHomeRoutes(
       return reply.code(403).send({ error: 'Sign in to view room presets' });
     }
     const presets = await loadPresets(db);
-    return { presets };
+    const isAdmin = !req.user || can(req.user, 'admin');
+    return {
+      presets: isAdmin ? presets : presets.map(({ webhookToken: _t, ...rest }) => rest),
+    };
   });
 
   app.post<{
@@ -567,7 +647,7 @@ export function smartHomeRoutes(
       createdAt: existing?.createdAt ?? new Date().toISOString(),
     };
     const next = existing ? presets.map((p) => (p.id === preset.id ? preset : p)) : [preset, ...presets];
-    await setSetting(db, 'smarthome.presets', next);
+    await setSetting(db, 'smarthome.presets', sealFields(next));
     return { ok: true, preset };
   });
 
@@ -575,7 +655,7 @@ export function smartHomeRoutes(
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can delete room presets' });
     const presets = await loadPresets(db);
     const next = presets.filter((p) => p.id !== req.params.id);
-    await setSetting(db, 'smarthome.presets', next);
+    await setSetting(db, 'smarthome.presets', sealFields(next));
     return { ok: true, removed: presets.length - next.length };
   });
 

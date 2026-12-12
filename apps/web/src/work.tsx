@@ -913,9 +913,13 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
 function RenamePreview({ workId, onClose }: { workId: string; onClose: () => void }) {
   const { data } = useApi<{ fileId: string; from: string; to: string }[]>(`/works/${workId}/rename`);
   const apply = async () => {
-    const r = await api<{ renamed: number }>(`/works/${workId}/rename`, { method: 'POST' });
-    toast(`Renamed ${r.renamed} files. You can undo this from Activity.`);
-    onClose();
+    try {
+      const r = await api<{ renamed: number }>(`/works/${workId}/rename`, { method: 'POST' });
+      toast(`Renamed ${r.renamed} files. You can undo this from Activity.`);
+      onClose();
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   return (
     <Modal title="Rename files" onClose={onClose}>
@@ -1031,9 +1035,13 @@ function Artist({ entry }: { entry: Entry }) {
   const admin = canDo(useMe(), 'admin');
   const [searching, setSearching] = useState(false);
   const monitor = async (a: Album) => {
-    await api(`/works/${a.id}`, { method: 'PATCH', json: { monitored: !a.monitored } });
-    toast(a.monitored ? `${a.title} won’t be downloaded.` : `Looking for ${a.title}.`);
-    reload();
+    try {
+      await api(`/works/${a.id}`, { method: 'PATCH', json: { monitored: !a.monitored } });
+      toast(a.monitored ? `${a.title} won’t be downloaded.` : `Looking for ${a.title}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
   };
   const setStrategy = async (monitorAlbums: 'all' | 'future' | 'none') => {
     try {
@@ -1084,7 +1092,7 @@ function Artist({ entry }: { entry: Entry }) {
               {admin && (
                 <>
                   {' · '}<button className="link-btn" onClick={() => void monitor(a)}>{a.monitored ? 'Skip' : 'Monitor'}</button>
-                  {' · '}<button className="link-btn" onClick={async () => { await api(`/works/${a.id}/search`, { method: 'POST' }); toast(`Searching for ${a.title}.`); }}>Search</button>
+                  {' · '}<button className="link-btn" onClick={() => void api(`/works/${a.id}/search`, { method: 'POST' }).then(() => toast(`Searching for ${a.title}.`), (e) => toast((e as Error).message))}>Search</button>
                 </>
               )}
             </span>
@@ -1265,10 +1273,14 @@ export function Identify({ workId, title, kind }: { workId: string; title: strin
   const [q, setQ] = useState(title);
   const [hits, setHits] = useState<{ id?: number; mbid?: string; title?: string; name?: string; artistName?: string | null; release_date?: string; first_air_date?: string; year?: number | null; country?: string | null }[]>();
   const find = async () => {
-    if (isMusic) {
-      setHits((await api<NonNullable<typeof hits>>(`/music/search?q=${encodeURIComponent(q)}&type=${type}`)).slice(0, 6));
-    } else {
-      setHits((await api<{ results: NonNullable<typeof hits> }>(`/tmdb/search/${type}?query=${encodeURIComponent(q)}`)).results.slice(0, 6));
+    try {
+      if (isMusic) {
+        setHits((await api<NonNullable<typeof hits>>(`/music/search?q=${encodeURIComponent(q)}&type=${type}`)).slice(0, 6));
+      } else {
+        setHits((await api<{ results: NonNullable<typeof hits> }>(`/tmdb/search/${type}?query=${encodeURIComponent(q)}`)).results.slice(0, 6));
+      }
+    } catch (e) {
+      toast((e as Error).message);
     }
   };
   const pick = async (h: NonNullable<typeof hits>[number]) => {

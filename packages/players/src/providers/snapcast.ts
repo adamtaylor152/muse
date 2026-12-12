@@ -247,9 +247,11 @@ export class SnapcastPlayerProvider implements PlayerProvider {
       ];
       const child = spawn(ffmpeg, args, { stdio: 'ignore' });
       this.feeders.set(ep.endpointId, child);
-      child.on('exit', () => {
+      const cleanup = () => {
         if (this.feeders.get(ep.endpointId) === child) this.feeders.delete(ep.endpointId);
-      });
+      };
+      child.on('error', cleanup);
+      child.on('exit', cleanup);
     }
     return { positionSec: startSec };
   }

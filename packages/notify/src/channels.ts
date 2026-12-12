@@ -39,14 +39,53 @@ export async function sendDiscord(c: Cfg<'discord'>, r: Rendered, e: NotifyEvent
 
 export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+/** Builds Telegram HTML content guaranteed not to exceed `maxLen` without bisecting HTML tags, entities, or UTF-16 surrogate pairs. */
+function formatTelegramHtml(title: string, body: string | undefined, url: string | undefined, maxLen: number): string {
+  const link = url ? `\n<a href="${escapeHtml(url)}">Open in MUSE</a>` : '';
+  const sliceSafe = (raw: string, len: number): string => {
+    if (len <= 0) return '';
+    let end = len;
+    const last = raw.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    return raw.slice(0, end);
+  };
+  const fitPlain = (raw: string, budget: number): string => {
+    if (budget <= 0) return '';
+    if (escapeHtml(raw).length <= budget) return escapeHtml(raw);
+    let lo = 0;
+    let hi = raw.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (escapeHtml(`${sliceSafe(raw, mid)}…`).length <= budget) lo = mid;
+      else hi = mid - 1;
+    }
+    const safe = sliceSafe(raw, lo);
+    return safe ? escapeHtml(`${safe}…`) : '';
+  };
+
+  const full = `<b>${escapeHtml(title)}</b>${body ? `\n${escapeHtml(body)}` : ''}${link}`;
+  if (full.length <= maxLen) return full;
+
+  const suffix = link.length + '<b></b>'.length <= maxLen ? link : '';
+  const titleBudget = Math.max(0, maxLen - '<b></b>'.length - suffix.length);
+  const safeTitle = `<b>${fitPlain(title, titleBudget)}</b>`;
+  if (!body) return `${safeTitle}${suffix}`;
+
+  const bodyBudget = maxLen - safeTitle.length - suffix.length - 1;
+  const safeBody = bodyBudget > 1 ? fitPlain(body, bodyBudget) : '';
+  return `${safeTitle}${safeBody ? `\n${safeBody}` : ''}${suffix}`;
+}
+
 export async function sendTelegram(c: Cfg<'telegram'>, r: Rendered, e: NotifyEvent, f: FetchFn): Promise<void> {
-  let text = `<b>${escapeHtml(r.title)}</b>`;
-  if (r.body) text += `\n${escapeHtml(r.body)}`;
-  if (e.url) text += `\n<a href="${escapeHtml(e.url)}">Open in MUSE</a>`;
   const base = `${trimSlash(c.apiUrl ?? 'https://api.telegram.org')}/bot${c.botToken}`;
   const common = { chat_id: c.chatId, parse_mode: 'HTML', disable_notification: c.silent ?? false };
-  if (e.imageUrl) await request(f, 'Telegram', `${base}/sendPhoto`, json({ ...common, photo: e.imageUrl, caption: text.slice(0, 1024) }));
-  else await request(f, 'Telegram', `${base}/sendMessage`, json({ ...common, text, link_preview_options: { is_disabled: true } }));
+  if (e.imageUrl) {
+    const caption = formatTelegramHtml(r.title, r.body, e.url, 1024);
+    await request(f, 'Telegram', `${base}/sendPhoto`, json({ ...common, photo: e.imageUrl, caption }));
+  } else {
+    const text = formatTelegramHtml(r.title, r.body, e.url, 4096);
+    await request(f, 'Telegram', `${base}/sendMessage`, json({ ...common, text, link_preview_options: { is_disabled: true } }));
+  }
 }
 
 export async function sendNtfy(c: Cfg<'ntfy'>, r: Rendered, e: NotifyEvent, f: FetchFn): Promise<void> {

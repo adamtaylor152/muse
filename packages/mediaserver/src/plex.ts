@@ -920,9 +920,10 @@ export class PlexServer {
   }
 
   /** Plex's own history of finished views, every account, oldest first, from `since` (Unix seconds). */
-  async *history(o: { since?: number; size?: number } = {}): AsyncGenerator<PlexHistoryEntry> {
-    const size = o.size ?? 200;
-    for (let offset = 0; ; offset += size) {
+  async *history(o: { since?: number; size?: number; maxPages?: number } = {}): AsyncGenerator<PlexHistoryEntry> {
+    const size = Math.max(1, o.size ?? 200);
+    const maxPages = o.maxPages ?? 500;
+    for (let offset = 0, page = 0; page < maxPages; page++) {
       const mc = await this.#get(`/status/sessions/history/all?sort=viewedAt:asc${o.since ? `&viewedAt>=${o.since}` : ''}`, {
         'X-Plex-Container-Start': String(offset),
         'X-Plex-Container-Size': String(size),
@@ -934,7 +935,10 @@ export class PlexServer {
           showTitle: m.grandparentTitle, ...(m.type === 'track' && m.parentTitle ? { albumTitle: m.parentTitle } : {}), season: m.parentIndex, episode: m.index, accountId: String(m.accountID), viewedAt: Number(m.viewedAt),
         };
       }
-      if (rows.length < size) return;
+      if (rows.length === 0) return;
+      offset += rows.length;
+      const total = typeof mc.totalSize === 'number' && Number.isFinite(mc.totalSize) ? mc.totalSize : undefined;
+      if (total !== undefined ? offset >= total : rows.length < size) return;
     }
   }
 
@@ -1141,8 +1145,26 @@ export class PlexServer {
 
   /** Download raw artwork bytes from a Plex thumb path (e.g. /library/metadata/123/thumb/456). */
   async downloadThumb(thumbPath: string): Promise<{ bytes: Uint8Array; contentType: string }> {
-    const path = thumbPath.startsWith('http') ? thumbPath : `${this.url}${thumbPath.startsWith('/') ? '' : '/'}${thumbPath}`;
-    const res = await this.#fetch(path, { headers: this.#headers() });
+    const path = /^https?:\/\//i.test(thumbPath)
+      ? thumbPath
+      : `${this.url}${thumbPath.startsWith('/') ? '' : '/'}${thumbPath}`;
+    let targetUrl: URL;
+    let baseUrl: URL;
+    try {
+      targetUrl = new URL(path);
+      baseUrl = new URL(this.url);
+    } catch {
+      throw new Error('Invalid thumbnail URL');
+    }
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+      throw new Error('Unsupported thumbnail URL protocol');
+    }
+    // Never leak X-Plex-Token to third-party origins.
+    const sameOrigin = targetUrl.origin === baseUrl.origin;
+    const res = await this.#fetch(targetUrl.toString(), {
+      ...(sameOrigin ? { headers: this.#headers() } : {}),
+      signal: AbortSignal.timeout(30_000),
+    });
     if (!res.ok) throw new HttpError(res.status, path, await res.text());
     return {
       bytes: new Uint8Array(await res.arrayBuffer()),
@@ -1383,14 +1405,15 @@ export interface PlexWatchlistItem {
  */
 export async function plexWatchlistCheck(
   token: string,
-  o: TokenOpts & { pageSize?: number; etag?: string } = {},
+  o: TokenOpts & { pageSize?: number; etag?: string; maxPages?: number } = {},
 ): Promise<{ items: PlexWatchlistItem[]; etag?: string; notModified: boolean }> {
   const size = Math.max(1, o.pageSize ?? 100);
+  const maxPages = o.maxPages ?? 100;
   const f = o.fetch ?? fetch;
   const out: PlexWatchlistItem[] = [];
   let responseEtag: string | undefined;
   let pages = 0;
-  for (let offset = 0; ; ) {
+  for (let offset = 0; pages < maxPages; ) {
     pages++;
     const url = `${DISCOVER}/library/sections/watchlist/all?includeGuids=1`;
     const headers: Record<string, string> = {
@@ -1399,7 +1422,7 @@ export async function plexWatchlistCheck(
       'X-Plex-Container-Size': String(size),
       ...(offset === 0 && o.etag ? { 'If-None-Match': o.etag } : {}),
     };
-    const res = await f(url, { headers });
+    const res = await f(url, { headers, signal: AbortSignal.timeout(30_000) });
     if (offset === 0 && res.status === 304) {
       return { items: [], etag: res.headers.get('etag') ?? o.etag, notModified: true };
     }
@@ -1420,6 +1443,7 @@ export async function plexWatchlistCheck(
       return { items: out, etag: singlePage ? responseEtag : undefined, notModified: false };
     }
   }
+  return { items: out, etag: undefined, notModified: false };
 }
 
 /** The token owner's watchlist from the Plex discover provider, all pages. */

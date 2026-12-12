@@ -146,10 +146,21 @@ export function whereToWatch(d: About, region: string): { link?: string; service
   return services.length || p.rent?.length || p.buy?.length ? { link, services } : undefined;
 }
 
+const safeHttpUrl = (raw?: string): string | undefined => {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export function links(d: About, type: 'movie' | 'tv', tmdbId: string): { label: string; url: string }[] {
   const ids = d.external_ids ?? {};
+  const homepage = safeHttpUrl(d.homepage);
   return [
-    d.homepage ? { label: 'Official site', url: d.homepage } : undefined,
+    homepage ? { label: 'Official site', url: homepage } : undefined,
     { label: 'TMDB', url: `https://www.themoviedb.org/${type}/${tmdbId}` },
     ids.imdb_id ? { label: 'IMDb', url: `https://www.imdb.com/title/${ids.imdb_id}/` } : undefined,
     ids.tvdb_id ? { label: 'TheTVDB', url: `https://www.thetvdb.com/dereferrer/${type === 'tv' ? 'series' : 'movie'}/${ids.tvdb_id}` } : undefined,

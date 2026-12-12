@@ -37,7 +37,7 @@ export class Tmdb {
   }
 
   find(externalId: string, source: 'imdb_id' | 'tvdb_id') {
-    return this.#get<{ movie_results: { id: number }[]; tv_results: { id: number }[] }>(`/find/${externalId}`, { external_source: source });
+    return this.#get<{ movie_results: { id: number }[]; tv_results: { id: number }[] }>(`/find/${encodeURIComponent(externalId)}`, { external_source: source });
   }
 
   /** Which fields of one title changed in a window of at most 14 days. */

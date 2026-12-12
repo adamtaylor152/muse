@@ -16,6 +16,7 @@ import type { MetadataKeys } from './routes-acquire.ts';
 import { queueRefresh } from './routes-mediaserver.ts';
 import { startActivity } from './plays.ts';
 import { plexClientId, sealStoredTokens } from './identity.ts';
+import { unsealRecord } from './secrets.ts';
 import { aggregator, PROVIDER_RATES, throttle } from '@muse/cache';
 import { resolveServerAsset } from './paths.ts';
 
@@ -35,7 +36,7 @@ await plexClientId(db); // plex.tv wants it on every call: this makes it the def
 await loadAttributePack(db);
 
 // Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
-const own = (await getSetting<MetadataKeys>(db, 'metadataKeys')) ?? {};
+const own = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys'));
 if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb || process.env.TMDB_API_KEY || undefined; // an empty TMDB_API_KEY= (as in .env.example) means none
 // MUSE's shared cloud cache, asked before TMDB, OMDb, music providers and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.

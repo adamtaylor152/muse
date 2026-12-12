@@ -21,11 +21,43 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.goog',
 ]);
 
+/** Parses a valid IPv6 literal (including `::` compression and embedded IPv4 dotted-quad) into 8 16-bit hextets. */
+function parseIpv6Hextets(raw: string): number[] | null {
+  const addr = raw.split('%')[0] ?? raw;
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1 || net.isIP(tok) !== 4) return null;
+        const octets = tok.split('.').map(Number);
+        if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]!);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(halves[1]!);
+  if (!right) return null;
+  const fill = 8 - left.length - right.length;
+  if (fill < 1) return null;
+  return [...left, ...new Array<number>(fill).fill(0), ...right];
+}
+
 export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
   const clean = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (clean.startsWith('::ffff:')) {
-    return isBlockedSpeakerIp(clean.slice(7), allowLoopback);
-  }
   const version = net.isIP(clean);
   if (version === 4) {
     const parts = clean.split('.').map(Number);
@@ -44,12 +76,28 @@ export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
     return false;
   }
   if (version === 6) {
-    if (clean === '::' || clean === '0:0:0:0:0:0:0:0') return true;
-    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1') return !allowLoopback;
-    // AWS EC2 IPv6 IMDS
-    if (clean === 'fd00:ec2::254') return true;
-    // IPv6 multicast ff00::/8
-    if (clean.startsWith('ff')) return true;
+    const h = parseIpv6Hextets(clean);
+    if (!h) return true;
+    const allZero = h.every((x) => x === 0);
+    // ::/128 (unspecified)
+    if (allZero) return true;
+    // ::1/128 (loopback)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1) {
+      return !allowLoopback;
+    }
+    // ::ffff:0:0/96 (IPv4-mapped IPv6, both hex and dotted-quad forms)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
+      return isBlockedSpeakerIp(v4, allowLoopback);
+    }
+    // fe80::/10 (IPv6 link-local)
+    if ((h[0]! & 0xffc0) === 0xfe80) return true;
+    // ff00::/8 (IPv6 multicast)
+    if ((h[0]! & 0xff00) === 0xff00) return true;
+    // fd00:ec2::254 (AWS EC2 IPv6 IMDSv2)
+    if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 0x0254) {
+      return true;
+    }
     return false;
   }
   return true;

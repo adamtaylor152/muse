@@ -51,9 +51,12 @@ export async function jackettIndexers(opts: { url: string; apiKey: string; fetch
   const body = await res.text();
   if (res.status === 401 || res.status === 403) throw new Error('API key rejected');
   if (!res.ok) {
-    if (body.trimStart().startsWith('<')) {
-      const errRoot = parseXml(body);
-      if (errRoot.name === 'error') {
+    const trimmed = body.trimStart();
+    const head = trimmed.slice(0, 200).toLowerCase();
+    if (trimmed.startsWith('<') && !head.startsWith('<!doctype html') && !head.startsWith('<html')) {
+      let errRoot: ReturnType<typeof parseXml> | undefined;
+      try { errRoot = parseXml(body); } catch { errRoot = undefined; }
+      if (errRoot?.name === 'error') {
         if (errRoot.attrs.code === '100' || errRoot.attrs.code === '101' || errRoot.attrs.code === '102') {
           throw new Error('API key rejected');
         }

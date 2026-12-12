@@ -499,18 +499,25 @@ type WrappedRes = {
 function WrappedDialog({ account, onClose }: { account?: string; onClose: () => void }) {
   const year = new Date().getFullYear();
   const [w, setW] = useState<WrappedRes>();
+  const [err, setErr] = useState<string>();
   const [i, setI] = useState(0);
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    ref.current?.showModal();
+    if (ref.current && !ref.current.open) ref.current.showModal();
+    setErr(undefined);
     const qs = new URLSearchParams({ year: String(year), tz });
     if (account) qs.set('account', account);
-    api<WrappedRes>(`/stats/wrapped?${qs}`).then(setW, () => setW(undefined));
+    let live = true;
+    api<WrappedRes>(`/stats/wrapped?${qs}`).then(
+      (res) => { if (live) setW(res); },
+      (e) => { if (live) { setW(undefined); setErr((e as Error).message || 'Could not load Wrapped.'); } },
+    );
+    return () => { live = false; };
   }, [account, year]);
 
   const subject = account ? 'you' : 'your household';
   const poss = account ? 'Your' : 'Household';
-  const slides: ReactNode[] = !w ? [<p key="l" className="muted">Gathering {year}…</p>] : !w.totals.plays ? [
+  const slides: ReactNode[] = err ? [<p key="err" className="muted">{err}</p>] : !w ? [<p key="l" className="muted">Gathering {year}…</p>] : !w.totals.plays ? [
     <><h2 key="e">Nothing yet</h2><p>Watch or listen on Plex or Jellyfin and your {year} Wrapped will appear here.</p></>,
   ] : [
     <>

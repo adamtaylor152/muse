@@ -18,10 +18,14 @@ export class NotifyError extends Error {
   }
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+
 export async function request(f: FetchFn, label: string, url: string, init: RequestInit): Promise<Response> {
   let res: Response;
+  const timeout = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   try {
-    res = await f(url, init);
+    res = await f(url, { ...init, signal });
   } catch {
     throw new NotifyError(`Couldn't reach ${label}. Check the address and your network.`, 'unreachable');
   }

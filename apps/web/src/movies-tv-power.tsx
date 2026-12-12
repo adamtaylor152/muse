@@ -1,7 +1,7 @@
 // Movies & TV Power Upgrades UI: Household Activity Feed, Request Rules Engine & Completed TV Season-Pack Upgrades.
 import { Link } from '@tanstack/react-router';
 import { useEffect, useState, type FormEvent } from 'react';
-import { ago, api, bytes, useApi } from './api.ts';
+import { absolute, ago, api, bytes, useApi } from './api.ts';
 import { toast } from './library.ts';
 import { Panel, StatusPill } from './settings.tsx';
 
@@ -37,7 +37,7 @@ export function HouseholdActivityPanel() {
           const target = item.workId
             ? { to: '/work/$id' as const, params: { id: item.workId } }
             : item.tmdbId && (item.mediaType === 'movie' || item.mediaType === 'tv')
-              ? { to: '/title/$type/$id' as const, params: { type: item.mediaType, id: String(item.tmdbId) } }
+              ? { to: '/title/$id' as const, params: { id: `${item.mediaType}-${item.tmdbId}` } }
               : null;
           return (
             <li key={item.id} className="row">
@@ -46,7 +46,7 @@ export function HouseholdActivityPanel() {
                   <strong>{item.username}</strong>{' '}
                   <span className="muted">· {item.detail} ·</span>{' '}
                   {target ? (
-                    <Link to={target.to} params={target.params as never}>{item.title}{item.year ? ` (${item.year})` : ''}</Link>
+                    <Link to={target.to} params={target.params}>{item.title}{item.year ? ` (${item.year})` : ''}</Link>
                   ) : (
                     <span>{item.title}{item.year ? ` (${item.year})` : ''}</span>
                   )}
@@ -521,7 +521,7 @@ export function StorageAutopilotAndAlertsPanel() {
                   ['TV episodes only', feeds.tv],
                   ['Music album drops', feeds.music],
                 ] as const).map(([label, path]) => {
-                  const full = `${origin}${path}`;
+                  const full = absolute(path);
                   const webcal = full.replace(/^https?:/, 'webcal:');
                   return (
                     <li key={label} className="row">

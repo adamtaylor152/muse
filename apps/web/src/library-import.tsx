@@ -795,6 +795,8 @@ function OrganizePreviewDrawer({ preview, onClose }: { preview: OrganizePreview;
 function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFinished?: () => void }) {
   const [status, setStatus] = useState<EnrichmentStatus | null>(null);
   const finishedOnce = useRef(false);
+  const onFinishedRef = useRef(onFinished);
+  onFinishedRef.current = onFinished;
 
   useEffect(() => {
     let live = true;
@@ -809,7 +811,7 @@ function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFi
           timer = setTimeout(() => void poll(), 2000);
         } else if (!finishedOnce.current) {
           finishedOnce.current = true;
-          onFinished?.();
+          onFinishedRef.current?.();
         }
       } catch {
         // Ignore transient errors on background polling
@@ -817,7 +819,7 @@ function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFi
     };
     void poll();
     return () => { live = false; if (timer) clearTimeout(timer); };
-  }, [sessionId, onFinished]);
+  }, [sessionId]);
 
   if (!status || status.total === 0) return null;
   const active = status.running > 0 || status.queued > 0;

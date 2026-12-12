@@ -8,6 +8,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { listFranchises } from './franchises.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
+import { certification, createRequest, overCap, quotaLeft, withinCap } from './routes-people.ts';
 import { openFields, sealFields } from './secrets.ts';
 import { buildReclaimPlan, type ReclaimStrategy } from './storage-intel.ts';
 
@@ -310,9 +311,9 @@ export async function runStorageAutopilot(
 
     for (const item of plan.items.filter((i) => i.strategy === 'unwatched-4k' && i.workId).slice(0, 20)) {
       if (target1080) {
-        await db.query(`update work set target_id = $1, wanted = true where id = $2`, [target1080, item.workId]).catch(() => undefined);
+        await db.query(`update work set target_id = $1, monitored = true where id = $2`, [target1080, item.workId]);
       }
-      await enqueue(db, 'search-work', { workId: item.workId, reason: 'storage-autopilot-downgrade-1080p' }, { dedupeKey: `downgrade:${item.workId}` }).catch(() => undefined);
+      await enqueue(db, 'search-work', { workId: item.workId, reason: 'storage-autopilot-downgrade-1080p' }, { dedupeKey: `downgrade:${item.workId}` });
       downgradedCount++;
     }
   }
@@ -354,14 +355,48 @@ export function householdNotifyAndAutopilotRoutes(
     Params: { collectionId: string };
     Body?: { parts?: { tmdbId: number; title: string; year?: number | null; posterPath?: string | null }[]; is4k?: boolean; note?: string };
   }>('/api/franchises/:collectionId/request-missing', {
-    schema: { params: { type: 'object', properties: { collectionId: { type: 'string', pattern: '^\\d+$' } } } },
+    schema: {
+      params: { type: 'object', properties: { collectionId: { type: 'string', pattern: '^\\d+$' } } },
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          parts: {
+            type: 'array',
+            maxItems: 50,
+            items: {
+              type: 'object',
+              required: ['tmdbId', 'title'],
+              additionalProperties: false,
+              properties: {
+                tmdbId: { type: 'integer', minimum: 1 },
+                title: { type: 'string', minLength: 1, maxLength: 300 },
+                year: { type: ['integer', 'null'], minimum: 1850, maximum: 2200 },
+                posterPath: { type: ['string', 'null'], maxLength: 500 },
+              },
+            },
+          },
+          is4k: { type: 'boolean' },
+          note: { type: 'string', maxLength: 500 },
+        },
+      },
+    },
   }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin') && !can(req.user, 'request')) {
+    if (req.user && !can(req.user, 'admin') && !can(req.user, 'request') && !can(req.user, 'request_movie')) {
       return reply.code(403).send({ error: 'You do not have permission to request movies' });
     }
+    const isAdmin = !req.user || can(req.user, 'admin');
+    const is4k = Boolean(req.body?.is4k);
+    if (is4k && req.user && !can(req.user, 'request_4k')) {
+      return reply.code(403).send({ error: 'Your account can’t request 4K' });
+    }
+
     const colId = Number(req.params.collectionId);
     const all = await listFranchises(db, tmdb);
     const franchise = all.find((f) => f.id === colId);
+    if (!franchise && !isAdmin) {
+      return reply.code(404).send({ error: 'Franchise collection not found' });
+    }
     const missingParts = franchise
       ? franchise.parts.filter((p) => !p.inLibrary).map((p) => ({ tmdbId: p.tmdbId, title: p.title, year: p.year, posterPath: p.posterPath }))
       : (req.body?.parts ?? []);
@@ -375,14 +410,38 @@ export function householdNotifyAndAutopilotRoutes(
       )).rows.map((r) => Number(r.value)),
     );
 
-    const isAdmin = !req.user || can(req.user, 'admin');
-    const is4k = Boolean(req.body?.is4k);
     const note = req.body?.note?.trim() || `Complete the set: ${franchise?.name ?? `Collection #${colId}`}`;
     let requested = 0;
     let skipped = 0;
 
     for (const part of missingParts) {
       if (existing.has(part.tmdbId)) { skipped++; continue; }
+
+      // Route through createRequest when TMDB is configured so request rules, rating caps, quotas, and approvals all stay uniform.
+      if (tmdb) {
+        const res = await createRequest(db, tmdb, fetchImpl, req.user, { type: 'movie', tmdbId: part.tmdbId, is4k, note });
+        if (res.code === 200 || res.code === 201) requested++;
+        else skipped++;
+        continue;
+      }
+
+      // Offline/no-TMDB fallback: still enforce ratingCap and quota for non-admin users.
+      if (req.user && !isAdmin) {
+        if (req.user.ratingCap) {
+          const { rows: [sr] } = await db.query<{ payload: Record<string, unknown> }>(
+            `select payload from source_record where provider = 'tmdb' and namespace = 'movie' and value = $1 limit 1`,
+            [String(part.tmdbId)],
+          );
+          const cert = sr ? certification(sr.payload) : undefined;
+          if (!withinCap(cert, req.user.ratingCap) || overCap(cert, req.user.ratingCap)) {
+            skipped++;
+            continue;
+          }
+        }
+        const q = await quotaLeft(db, req.user, 'movie');
+        if (q && q.left === 0) { skipped++; continue; }
+      }
+
       // Find or create work row for this TMDB movie
       const { rows: [found] } = await db.query<{ work_id: string }>(
         `select work_id from external_id where provider = 'tmdb' and namespace = 'movie' and value = $1 limit 1`,
@@ -569,7 +628,7 @@ export function householdNotifyAndAutopilotRoutes(
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const token = `muse_cal_${randomBytes(18).toString('base64url')}`;
     const hash = createHash('sha256').update(token).digest('hex');
-    await db.query(`update app_user set api_key = $2 where id = $1`, [req.user.id, hash]);
+    await db.query(`update app_user set calendar_token_hash = $2 where id = $1`, [req.user.id, hash]);
     return {
       ok: true,
       feeds: {

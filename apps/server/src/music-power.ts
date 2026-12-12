@@ -2061,7 +2061,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
           where id = $1`,
         [work.id, losslessTarget?.id ?? null],
       );
-      await enqueue(db, 'search', { workId: work.id, upgrade: true, lossless: true });
+      await enqueue(db, 'search-work', { workId: work.id, upgrade: true, lossless: true });
       await logActivity(db, {
         kind: 'music.lossless_upgrade',
         workId: work.id,
@@ -2088,7 +2088,8 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
   });
 
   /** Music Health Audit: incomplete albums, lossy upgrade candidates, missing cover art, unmatched audio, foldable singles. */
-  app.get('/api/music/health', async () => {
+  app.get('/api/music/health', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view music library health' });
     const [incomplete, lossy, missingCoverRows, unmatched, foldable] = await Promise.all([
       db.query<{ id: string; title: string; artistName: string | null; mbid: string | null; year: number | null; have: number; total: number }>(
         `select w.id, w.title, w.metadata->>'artistName' as "artistName", e.value as mbid, w.year,

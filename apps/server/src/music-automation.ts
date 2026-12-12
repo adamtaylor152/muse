@@ -516,7 +516,10 @@ export function musicAutomationRoutes(
   });
 
   // Smart Duplicate Track & Album Deduplicator
-  app.get('/api/music/health/duplicates', async () => findMusicDuplicates(db));
+  app.get('/api/music/health/duplicates', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view music duplicates' });
+    return findMusicDuplicates(db);
+  });
 
   app.post<{ Body?: { fileIds?: string[]; dryRun?: boolean } }>('/api/music/health/duplicates/clean', {
     schema: {

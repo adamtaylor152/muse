@@ -4,7 +4,9 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
+import { withinAllowed } from './library.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { allowedRatings } from './routes-people.ts';
 
 export type SmartCollectionServerKind = 'plex' | 'jellyfin' | 'emby';
 
@@ -70,11 +72,15 @@ export function isInSeason(start?: string | null, end?: string | null, now = new
 export async function evaluateSmartCollection(
   db: pg.Pool,
   spec: Pick<SmartCollection, 'mediaType' | 'rules' | 'sortBy' | 'limitCount'>,
+  allowed?: string[] | null,
 ): Promise<SmartCollectionItem[]> {
   const r = spec.rules ?? {};
   const conds: string[] = [`w.added_at is not null`, `w.status = 'active'`, `w.kind = $1`];
   const args: unknown[] = [spec.mediaType];
   const p = (v: unknown) => { args.push(v); return `$${args.length}`; };
+  if (allowed && spec.mediaType !== 'album') {
+    conds.push(withinAllowed(p(allowed)));
+  }
 
   const ruleConds: string[] = [];
   if (r.genres?.length) {
@@ -438,11 +444,12 @@ const colBodySchema = {
 };
 
 export function collectionRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
-  app.get('/api/smart-collections', async () => {
+  app.get('/api/smart-collections', async (req) => {
+    const allowed = allowedRatings(req.user?.ratingCap);
     const { rows } = await db.query<SmartCollection>(`${COL_SELECT} order by created_at desc`);
     const now = new Date();
     return Promise.all(rows.map(async (c) => {
-      const items = await evaluateSmartCollection(db, c);
+      const items = await evaluateSmartCollection(db, c, allowed);
       return {
         ...c,
         inSeason: isInSeason(c.seasonStart, c.seasonEnd, now),
@@ -524,7 +531,7 @@ export function collectionRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
   app.get<{ Params: { id: string } }>('/api/smart-collections/:id/items', { schema: { params: uuidParam } }, async (req, reply) => {
     const { rows: [c] } = await db.query<SmartCollection>(`${COL_SELECT} where id = $1`, [req.params.id]);
     if (!c) return reply.code(404).send({ error: 'Smart collection not found' });
-    return { collection: c, items: await evaluateSmartCollection(db, c) };
+    return { collection: c, items: await evaluateSmartCollection(db, c, allowedRatings(req.user?.ratingCap)) };
   });
 
   app.get<{ Params: { id: string } }>('/api/smart-collections/:id/poster.svg', { schema: { params: uuidParam } }, async (req, reply) => {

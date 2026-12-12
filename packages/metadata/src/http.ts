@@ -1,25 +1,67 @@
 export type Fetch = typeof fetch;
 
+const SENSITIVE_PARAMS = new Set(['api_key', 'apikey', 'token', 'key', 'secret', 'pin', 'password', 'x-plex-token']);
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_RETRY_AFTER_MS = 30_000;
+
+/** Redacts secret query parameters before a URL is embedded in error messages or logs. */
+export function redactUrlSecrets(raw: string): string {
+  try {
+    const u = new URL(raw);
+    let changed = false;
+    for (const k of [...u.searchParams.keys()]) {
+      if (SENSITIVE_PARAMS.has(k.toLowerCase())) {
+        u.searchParams.set(k, '[redacted]');
+        changed = true;
+      }
+    }
+    return changed ? u.toString() : raw;
+  } catch {
+    return raw.replace(/([?&](?:api_key|apikey|token|key|secret|pin|password|x-plex-token)=)[^&#]*/gi, '$1[redacted]');
+  }
+}
+
 export class HttpError extends Error {
   readonly status: number;
   readonly url: string;
   constructor(status: number, url: string, body: string) {
-    super(`HTTP ${status} for ${url}: ${body.slice(0, 200)}`);
+    const safeUrl = redactUrlSecrets(url);
+    super(`HTTP ${status} for ${safeUrl}: ${body.slice(0, 200)}`);
     this.status = status;
-    this.url = url;
+    this.url = safeUrl;
   }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error('Aborted')); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
-/** GET/POST JSON. Retries 429 and 5xx up to 3 times, honouring Retry-After. A 404 throws HttpError(404): callers treat it as "deleted upstream". */
+function requestSignal(caller?: AbortSignal | null, timeoutMs = DEFAULT_TIMEOUT_MS): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return caller ? AbortSignal.any([caller, timeout]) : timeout;
+}
+
+/** GET/POST JSON. Retries 429 and 5xx up to 3 times, honouring Retry-After (capped). A 404 throws HttpError(404): callers treat it as "deleted upstream". */
 export async function requestJson<T>(fetchImpl: Fetch, url: string, init: RequestInit = {}, attempts = 3): Promise<T> {
   for (let i = 1; ; i++) {
-    const res = await fetchImpl(url, { ...init, headers: { accept: 'application/json', ...init.headers } });
+    const res = await fetchImpl(url, {
+      ...init,
+      signal: requestSignal(init.signal),
+      headers: { accept: 'application/json', ...init.headers },
+    });
     if (res.ok) return (await res.json()) as T;
     const retryable = res.status === 429 || res.status >= 500;
     if (!retryable || i >= attempts) throw new HttpError(res.status, url, await res.text());
     const after = Number(res.headers.get('retry-after'));
-    await sleep(Number.isFinite(after) && after > 0 ? after * 1000 : 500 * 2 ** i);
+    const delayMs = Number.isFinite(after) && after > 0
+      ? Math.min(after * 1000, MAX_RETRY_AFTER_MS)
+      : Math.min(500 * 2 ** i, MAX_RETRY_AFTER_MS);
+    await sleep(delayMs, init.signal);
   }
 }

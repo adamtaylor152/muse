@@ -6,7 +6,8 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
-import { allowedRatings } from './routes-people.ts';
+import { withinAllowed } from './library.ts';
+import { allowedRatings, certification, withinCap } from './routes-people.ts';
 
 const UUID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
 
@@ -143,7 +144,7 @@ export async function findSeasonPackCandidates(db: pg.Pool): Promise<SeasonPackC
   }>(
     `with ep as (
        select u.work_id,
-              coalesce((u.numbering->>'season')::int, 0) as season,
+              coalesce((u.numbering->'aired'->>'season')::int, (u.numbering->>'season')::int, 0) as season,
               u.id as unit_id,
               u.air_date,
               (select f.id from file f where f.work_id = u.work_id and u.id = any (f.unit_ids) limit 1) as file_id,
@@ -156,7 +157,7 @@ export async function findSeasonPackCandidates(db: pg.Pool): Promise<SeasonPackC
          from unit u
          join work w on w.id = u.work_id
         where w.kind = 'series' and w.added_at is not null and w.status = 'active'
-          and u.kind = 'episode' and coalesce((u.numbering->>'season')::int, 0) > 0
+          and u.kind = 'episode' and coalesce((u.numbering->'aired'->>'season')::int, (u.numbering->>'season')::int, 0) > 0
      )
      select w.id as work_id, w.title, w.year, ep.season,
             count(*)::int as episode_count,
@@ -207,7 +208,7 @@ export async function queueSeasonPackUpgrade(db: pg.Pool, workId: string, season
       where id = $1`,
     [workId, season],
   );
-  await enqueue(db, 'search', { workId, season, seasonPack: true, upgrade: true });
+  await enqueue(db, 'search-work', { workId, season, seasonPack: true, upgrade: true });
   await logActivity(db, { kind: 'tv.season_pack_upgrade', workId, message: `Queued season-pack upgrade search for ${w.title} Season ${season}` });
   publish('activity', { kind: 'tv.season_pack_upgrade', workId, season });
   return { ok: true, workId, title: w.title, season };
@@ -247,8 +248,9 @@ export function moviesTvPowerRoutes(app: FastifyInstance, { db }: { db: pg.Pool 
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { limit: { type: 'integer', minimum: 5, maximum: 60 } } } },
   }, async (req) => {
     const limit = req.query.limit ?? 25;
-    const cap = allowedRatings(req.user?.ratingCap);
-    const capClause = cap ? `and (w.certification is null or w.certification = any ($2::text[]))` : '';
+    const ratingCap = req.user?.ratingCap ?? null;
+    const cap = allowedRatings(ratingCap);
+    const capClause = cap ? `and ${withinAllowed('$2')}` : '';
     const params: unknown[] = cap ? [limit, cap] : [limit];
 
     const [ratings, watchlists, requests] = await Promise.all([
@@ -269,12 +271,13 @@ export function moviesTvPowerRoutes(app: FastifyInstance, { db }: { db: pg.Pool 
       ),
       db.query<{
         id: string; username: string; avatar: string | null; type: 'movie' | 'tv';
-        tmdb_id: number; title: string; year: number | null; at: string;
+        tmdb_id: number; title: string; year: number | null; at: string; payload: Record<string, unknown> | null;
       }>(
         `select ('wl:' || wl.user_id || ':' || wl.type || ':' || wl.tmdb_id) as id, u.username, u.avatar,
-                wl.type, wl.tmdb_id, wl.title, wl.year, wl.added_at::text as at
+                wl.type, wl.tmdb_id, wl.title, wl.year, wl.added_at::text as at, s.payload
            from watchlist_item wl
            join app_user u on u.id = wl.user_id
+           left join source_record s on s.provider = 'tmdb' and s.namespace = wl.type and s.value = wl.tmdb_id::text
           where wl.removed_at is null
           order by wl.added_at desc limit $1`,
         [limit],
@@ -295,6 +298,9 @@ export function moviesTvPowerRoutes(app: FastifyInstance, { db }: { db: pg.Pool 
         params,
       ),
     ]);
+    if (ratingCap) {
+      watchlists.rows = watchlists.rows.filter((w) => w.payload && withinCap(certification(w.payload), ratingCap));
+    }
 
     const feed: HouseholdActivityItem[] = [
       ...ratings.rows.map((r): HouseholdActivityItem => ({
