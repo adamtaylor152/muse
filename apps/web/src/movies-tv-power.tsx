@@ -379,6 +379,23 @@ export function StorageAutopilotAndAlertsPanel() {
     }
   };
 
+  const sendDroppingToday = async () => {
+    setBusy('dropping-today');
+    try {
+      const r = await api<{ date: string; total: number; sent: string[]; errors: string[]; skippedEmpty?: boolean }>('/household/dropping-today/notify', {
+        method: 'POST',
+        json: { force: true },
+      });
+      if (r.skippedEmpty || r.total === 0) toast(`Nothing scheduled to drop on ${r.date}.`);
+      else if (r.sent.length) toast(`Sent Dropping Today alert (${r.total} releases) via ${r.sent.join(', ')}.`);
+      else toast(r.errors.length ? `Alert failed: ${r.errors.join(', ')}` : 'Enable at least one notification channel first.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const createCalendarFeeds = async () => {
     setBusy('cal');
     try {
@@ -449,6 +466,9 @@ export function StorageAutopilotAndAlertsPanel() {
         lede="Push Discord, Telegram, or ntfy alerts when requests import or franchises complete, and subscribe to release calendars in Apple or Google Calendar."
         actions={
           <div className="toolbar">
+            <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void sendDroppingToday()}>
+              {busy === 'dropping-today' ? 'Checking…' : 'Send Dropping Today alert'}
+            </button>
             <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void testNotifications()}>
               {busy === 'notify-test' ? 'Testing…' : 'Send test alert'}
             </button>

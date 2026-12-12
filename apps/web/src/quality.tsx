@@ -33,7 +33,7 @@ type GroupKey = 'resolutions' | 'sources' | 'hdr' | 'videoCodecs' | 'audio' | 'l
 const VIDEO_GROUPS: { key: GroupKey; label: string; keys: [string, string][] }[] = [
   { key: 'resolutions', label: 'Resolution', keys: [['2160p', '4K'], ['1080p', '1080p'], ['720p', '720p'], ['576p', '576p'], ['480p', 'SD']] },
   { key: 'sources', label: 'Source', keys: [['remux', 'Remux'], ['bluray', 'Blu-ray'], ['webdl', 'WEB-DL'], ['webrip', 'WEBRip'], ['web', 'WEB'], ['hdtv', 'TV'], ['dvd', 'DVD'], ['telesync', 'Telesync'], ['cam', 'Cam']] },
-  { key: 'hdr', label: 'HDR', keys: [['dv', 'Dolby Vision'], ['hdr10plus', 'HDR10+'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']] },
+  { key: 'hdr', label: 'HDR', keys: [['dv', 'Dolby Vision'], ['dvNoHdr', 'DV Profile 5 (no HDR10)'], ['hdr10plus', 'HDR10+'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']] },
   { key: 'videoCodecs', label: 'Video codec', keys: [['av1', 'AV1'], ['h265', 'H.265 (HEVC)'], ['h264', 'H.264 (AVC)'], ['xvid', 'XviD']] },
   { key: 'audio', label: 'Audio', keys: [['atmos', 'Atmos'], ['truehd', 'TrueHD'], ['dts-x', 'DTS:X'], ['dts-hd-ma', 'DTS-HD MA'], ['ddp', 'DD+'], ['dd', 'DD'], ['aac', 'AAC'], ['flac', 'FLAC']] },
   { key: 'languages', label: 'Languages', keys: [['original', 'Original language'], ['dual', 'Dual audio'], ['english', 'English'], ['japanese', 'Japanese'], ['spanish', 'Spanish'], ['french', 'French'], ['german', 'German'], ['korean', 'Korean']] },

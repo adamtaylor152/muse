@@ -21,6 +21,8 @@ export type Release = {
   source?: Source;
   videoCodec?: VideoCodec;
   hdr: Hdr[];
+  /** True when the release is Dolby Vision Profile 5 / DV-only without HDR10/HDR10+/HDR/P7/P8 fallback. */
+  dvProfile5?: boolean;
   audioCodecs: AudioCodec[];
   audioChannels?: string;
   atmos: boolean;
@@ -169,6 +171,18 @@ function cleanTitle(s: string): string {
     .replace(/^[\s-]+|[\s-]+$/g, '');
 }
 
+const DV_P5_EXPLICIT = /\b(?:p5|profile[ ._-]?5|dv5)\b/i;
+const DV_COMPAT_FALLBACK = /\b(?:p7|p8|profile[ ._-]?[78]|hybrid)\b/i;
+
+/** Detects Dolby Vision Profile 5 / DV-only releases lacking HDR10 fallback (purple/green tint risk on non-DV displays). */
+export function isDolbyVisionProfile5(hdr: readonly Hdr[], rawTail: string): boolean {
+  if (!hdr.includes('dv')) return false;
+  if (DV_P5_EXPLICIT.test(rawTail)) return true;
+  if (hdr.includes('hdr10') || hdr.includes('hdr10plus') || hdr.includes('hdr')) return false;
+  if (DV_COMPAT_FALLBACK.test(rawTail)) return false;
+  return true;
+}
+
 export function parse(input: string): Release {
   let name = input.trim().replace(EXTENSION, '');
   const r: Release = {
@@ -233,6 +247,7 @@ export function parse(input: string): Release {
   r.source = firstOf(SOURCES, tail);
   r.videoCodec = firstOf(CODECS, tail);
   r.hdr = allOf(HDRS, tail);
+  r.dvProfile5 = isDolbyVisionProfile5(r.hdr, tail);
   r.audioCodecs = allOf(AUDIO, tail);
   r.audioChannels = tail.replace(CODEC_DIGITS, ' ').match(CHANNELS)?.[1];
   r.atmos = tag('atmos').test(tail);

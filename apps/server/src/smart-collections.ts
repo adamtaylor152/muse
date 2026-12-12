@@ -6,6 +6,8 @@ import { can } from './auth.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 
+export type SmartCollectionServerKind = 'plex' | 'jellyfin' | 'emby';
+
 export type SmartCollectionRules = {
   genres?: string[];
   tags?: string[];
@@ -19,6 +21,8 @@ export type SmartCollectionRules = {
   unwatchedOnly?: boolean;
   maxDaysAdded?: number;
   workIds?: string[];
+  /** Optional server-kind filter; when omitted, syncs across all connected Plex, Jellyfin, and Emby servers. */
+  targetServers?: SmartCollectionServerKind[];
 };
 
 export type SmartCollection = {
@@ -209,6 +213,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
 
   let synced = 0;
   let removed = 0;
+  const byServerKind: Record<SmartCollectionServerKind, number> = { plex: 0, jellyfin: 0, emby: 0 };
   const errors: string[] = [];
 
   for (const col of cols) {
@@ -219,6 +224,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
       continue;
     }
 
+    const allowedKinds = col.rules?.targetServers?.length ? new Set<SmartCollectionServerKind>(col.rules.targetServers) : null;
     const items = await evaluateSmartCollection(db, col);
     const workIds = items.map((i) => i.id);
     const saved = (await getSetting<Record<string, Record<string, string>>>(db, `smart_collection.keys:${col.id}`)) ?? {};
@@ -228,6 +234,14 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
     let colFailed = false;
 
     for (const row of servers) {
+      const serverKind = row.kind as SmartCollectionServerKind;
+      if (allowedKinds && !allowedKinds.has(serverKind)) {
+        if (saved[row.id] && Object.keys(saved[row.id]!).length > 0) {
+          await removeCollectionFromServers(db, col.id, [row], fetchImpl);
+          delete nextSaved[row.id];
+        }
+        continue;
+      }
       const srvMap: Record<string, string> = { ...(saved[row.id] ?? {}) };
       try {
         const { rows: mediaRows } = workIds.length
@@ -254,6 +268,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
               colId = await jf.createCollection(col.name, wantIds);
               srvMap.boxset = colId;
               synced += wantIds.length;
+              byServerKind[serverKind] += wantIds.length;
             } else {
               const haveSet = new Set(existing);
               const wantSet = new Set(wantIds);
@@ -263,6 +278,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
               if (toRemove.length) await jf.removeFromCollection(colId, toRemove).catch(() => {});
               srvMap.boxset = colId;
               synced += wantIds.length;
+              byServerKind[serverKind] += wantIds.length;
             }
           }
           nextSaved[row.id] = srvMap;
@@ -297,6 +313,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
               srvMap[section.key] = colKey;
               if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});
               synced += wantKeys.length;
+              byServerKind.plex += wantKeys.length;
               continue;
             }
             const haveSet = new Set(existing);
@@ -308,6 +325,7 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
             if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});
             srvMap[section.key] = colKey;
             synced += wantKeys.length;
+            byServerKind.plex += wantKeys.length;
           }
         });
         nextSaved[row.id] = srvMap;
@@ -324,7 +342,61 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
     if (!colFailed) await db.query(`update smart_collection set last_synced_at = now() where id = $1`, [col.id]);
   }
 
-  return { collections: cols.length, synced, removed, ...(errors.length ? { errors } : {}) };
+  return { collections: cols.length, synced, removed, byServerKind, ...(errors.length ? { errors } : {}) };
+}
+
+const escXml = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+/** Generates a dynamic 600x900 dark-cinema SVG collection cover poster seeded by the collection name and items. */
+export function renderSmartCollectionPosterSvg(
+  col: Pick<SmartCollection, 'name' | 'mediaType' | 'seasonStart' | 'seasonEnd' | 'description'>,
+  items: Pick<SmartCollectionItem, 'title' | 'year'>[],
+): string {
+  let hash = 2166136261;
+  for (let i = 0; i < col.name.length; i++) hash = Math.imul(hash ^ col.name.charCodeAt(i), 16777619);
+  const hue1 = Math.abs(hash) % 360;
+  const hue2 = (hue1 + 42) % 360;
+  const kindLabel = col.mediaType === 'series' ? 'TV SERIES' : col.mediaType === 'album' ? 'LOSSLESS MUSIC' : 'MOVIES';
+  const words = col.name.trim().split(/\s+/);
+  const titleLines: string[] = [];
+  let line = '';
+  for (const w of words) {
+    if (line && `${line} ${w}`.length > 16) {
+      titleLines.push(line);
+      line = w;
+    } else {
+      line = line ? `${line} ${w}` : w;
+    }
+  }
+  if (line) titleLines.push(line);
+  const visibleLines = titleLines.slice(0, 4);
+  const topTitles = items.slice(0, 5).map((i) => `${i.title}${i.year ? ` (${i.year})` : ''}`);
+  const seasonBadge = col.seasonStart && col.seasonEnd ? `${col.seasonStart} → ${col.seasonEnd}` : null;
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" width="600" height="900">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="hsl(${hue1}, 55%, 16%)" />
+      <stop offset="55%" stop-color="hsl(${hue2}, 48%, 10%)" />
+      <stop offset="100%" stop-color="#07090f" />
+    </linearGradient>
+    <radialGradient id="glow" cx="80%" cy="18%" r="60%">
+      <stop offset="0%" stop-color="hsla(${hue1}, 85%, 62%, 0.42)" />
+      <stop offset="100%" stop-color="hsla(${hue1}, 85%, 62%, 0)" />
+    </radialGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#bg)" />
+  <rect width="600" height="900" fill="url(#glow)" />
+  <rect x="28" y="28" width="544" height="844" rx="28" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="2" />
+  <text x="58" y="96" fill="hsl(${hue1}, 90%, 75%)" font-family="system-ui, -apple-system, sans-serif" font-size="18" font-weight="800" letter-spacing="4">MUSE 360 · ${escXml(kindLabel)}</text>
+  ${seasonBadge ? `<rect x="58" y="118" width="190" height="32" rx="16" fill="rgba(255,255,255,0.12)" /><text x="74" y="139" fill="#e2e8f0" font-family="system-ui, sans-serif" font-size="14" font-weight="700">SEASONAL · ${escXml(seasonBadge)}</text>` : ''}
+  ${visibleLines.map((l, idx) => `<text x="58" y="${260 + idx * 72}" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="60" font-weight="900">${escXml(l)}</text>`).join('\n  ')}
+  <line x1="58" y1="${290 + visibleLines.length * 72}" x2="220" y2="${290 + visibleLines.length * 72}" stroke="hsl(${hue1}, 85%, 64%)" stroke-width="4" stroke-linecap="round" />
+  <text x="58" y="${340 + visibleLines.length * 72}" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="22" font-weight="600">${items.length} ${items.length === 1 ? 'title' : 'titles'} curated automatically</text>
+  ${topTitles.map((t, idx) => `<text x="58" y="${665 + idx * 36}" fill="rgba(226,232,240,0.82)" font-family="system-ui, sans-serif" font-size="20">• ${escXml(t.slice(0, 42))}</text>`).join('\n  ')}
+</svg>`;
 }
 
 const rulesSchema = {
@@ -343,6 +415,7 @@ const rulesSchema = {
     unwatchedOnly: { type: 'boolean' },
     maxDaysAdded: { type: 'integer', minimum: 1, maximum: 3650 },
     workIds: { type: 'array', maxItems: 500, items: { type: 'string', format: 'uuid' } },
+    targetServers: { type: 'array', maxItems: 3, items: { enum: ['plex', 'jellyfin', 'emby'] } },
   },
 };
 
@@ -452,6 +525,16 @@ export function collectionRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
     const { rows: [c] } = await db.query<SmartCollection>(`${COL_SELECT} where id = $1`, [req.params.id]);
     if (!c) return reply.code(404).send({ error: 'Smart collection not found' });
     return { collection: c, items: await evaluateSmartCollection(db, c) };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/smart-collections/:id/poster.svg', { schema: { params: uuidParam } }, async (req, reply) => {
+    const { rows: [c] } = await db.query<SmartCollection>(`${COL_SELECT} where id = $1`, [req.params.id]);
+    if (!c) return reply.code(404).send({ error: 'Smart collection not found' });
+    const items = await evaluateSmartCollection(db, c);
+    return reply
+      .type('image/svg+xml; charset=utf-8')
+      .header('cache-control', 'public, max-age=3600')
+      .send(renderSmartCollectionPosterSvg(c, items));
   });
 
   app.post<{ Body: { mediaType?: 'movie' | 'series' | 'album'; rules?: SmartCollectionRules; sortBy?: SmartCollection['sortBy']; limitCount?: number } }>('/api/smart-collections/preview', {

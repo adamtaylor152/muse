@@ -7,7 +7,7 @@ export type Rule = 'must' | 'prefer' | 'avoid' | 'never';
 /** Key order is preference order: earlier Must/Prefer keys rank higher. */
 export type Rules<K extends string = string> = Partial<Record<K, Rule>>;
 
-export type HdrKey = Hdr | 'sdr';
+export type HdrKey = Hdr | 'dvNoHdr' | 'sdr';
 export type AudioKey = AudioCodec | MusicFormat | 'atmos';
 export type IndexerFlag = 'freeleech' | 'halfleech' | 'doubleupload' | 'internal' | 'scene' | 'golden' | 'approved';
 

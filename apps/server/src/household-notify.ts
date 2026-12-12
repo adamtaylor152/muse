@@ -23,6 +23,7 @@ export type HouseholdNotifyConfig = {
     onNewAlbumRelease: boolean;
     onStorageAutopilot: boolean;
     onFranchiseRequested: boolean;
+    onDroppingToday: boolean;
   };
 };
 
@@ -38,6 +39,7 @@ export const DEFAULT_HOUSEHOLD_NOTIFY: HouseholdNotifyConfig = {
     onNewAlbumRelease: true,
     onStorageAutopilot: true,
     onFranchiseRequested: true,
+    onDroppingToday: true,
   },
 };
 
@@ -181,6 +183,101 @@ export async function dispatchHouseholdWebhook(
   }
 
   return { sent, errors };
+}
+
+export type DroppingTodayReport = {
+  date: string;
+  movies: { id: string; title: string; year: number | null; releaseType: 'digital' | 'theatrical' }[];
+  episodes: { workId: string; showTitle: string; season: number; episode: number; episodeTitle: string | null; isSeasonPremiere: boolean }[];
+  albums: { id: string; title: string; artistName: string | null }[];
+  total: number;
+};
+
+/** Queries monitored movies hitting release/digital date, TV episodes/premieres airing today, and tracked albums dropping today. */
+export async function getDroppingToday(db: pg.Pool, dateIso?: string): Promise<DroppingTodayReport> {
+  const date = dateIso && /^\d{4}-\d{2}-\d{2}$/.test(dateIso) ? dateIso : new Date().toISOString().slice(0, 10);
+
+  const [moviesRes, episodesRes, albumsRes] = await Promise.all([
+    db.query<{ id: string; title: string; year: number | null; digitalDate: string | null }>(
+      `select w.id, w.title, w.year,
+              coalesce(w.metadata->>'digitalReleaseDate', w.metadata->>'digital_release_date') as "digitalDate"
+         from work w
+         left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+        where w.kind = 'movie' and w.status = 'active' and (w.added_at is not null or w.monitored = true)
+          and (
+            left(coalesce(w.metadata->>'digitalReleaseDate', w.metadata->>'digital_release_date', ''), 10) = $1
+            or left(coalesce(s.payload->>'release_date', w.metadata->>'releaseDate', ''), 10) = $1
+          )
+        order by w.title
+        limit 30`,
+      [date],
+    ).catch(() => ({ rows: [] as { id: string; title: string; year: number | null; digitalDate: string | null }[] })),
+    db.query<{ workId: string; showTitle: string; season: number; episode: number; episodeTitle: string | null }>(
+      `select w.id as "workId", w.title as "showTitle",
+              coalesce(u.season, 1)::int as season,
+              coalesce(u.number, 1)::int as episode,
+              u.title as "episodeTitle"
+         from unit u
+         join work w on w.id = u.work_id
+        where u.kind = 'episode' and w.status = 'active' and (w.added_at is not null or w.monitored = true)
+          and u.air_date::date = $1::date
+        order by (u.number = 1) desc, w.title, u.season, u.number
+        limit 40`,
+      [date],
+    ).catch(() => ({ rows: [] as { workId: string; showTitle: string; season: number; episode: number; episodeTitle: string | null }[] })),
+    db.query<{ id: string; title: string; artistName: string | null }>(
+      `select w.id, w.title, w.metadata->>'artistName' as "artistName"
+         from work w
+        where w.kind = 'album' and w.status = 'active' and (w.added_at is not null or w.monitored = true)
+          and left(coalesce(w.metadata->>'releaseDate', w.metadata->>'firstReleaseDate', w.metadata->>'first-release-date', ''), 10) = $1
+        order by w.title
+        limit 30`,
+      [date],
+    ).catch(() => ({ rows: [] as { id: string; title: string; artistName: string | null }[] })),
+  ]);
+
+  const movies = moviesRes.rows.map((m) => ({
+    id: m.id,
+    title: m.title,
+    year: m.year,
+    releaseType: (m.digitalDate?.slice(0, 10) === date ? 'digital' : 'theatrical') as 'digital' | 'theatrical',
+  }));
+  const episodes = episodesRes.rows.map((e) => ({
+    ...e,
+    isSeasonPremiere: e.episode === 1 && e.season >= 1,
+  }));
+  const albums = albumsRes.rows;
+
+  return {
+    date,
+    movies,
+    episodes,
+    albums,
+    total: movies.length + episodes.length + albums.length,
+  };
+}
+
+/** Formats a clean multi-section Household Webhook alert for today's movies, TV premieres, and album drops. */
+export function formatDroppingTodayMessage(drop: DroppingTodayReport): { title: string; message: string } {
+  const lines: string[] = [];
+  if (drop.movies.length) {
+    lines.push(`Movies (${drop.movies.length}): ${drop.movies.slice(0, 6).map((m) => `${m.title}${m.releaseType === 'digital' ? ' [Digital]' : ''}`).join(', ')}`);
+  }
+  if (drop.episodes.length) {
+    const formatted = drop.episodes.slice(0, 8).map((e) => {
+      const code = `S${String(e.season).padStart(2, '0')}E${String(e.episode).padStart(2, '0')}`;
+      return `${e.showTitle} ${code}${e.isSeasonPremiere ? ' (Premiere)' : ''}`;
+    });
+    lines.push(`TV Airing (${drop.episodes.length}): ${formatted.join(', ')}`);
+  }
+  if (drop.albums.length) {
+    lines.push(`New Albums (${drop.albums.length}): ${drop.albums.slice(0, 6).map((a) => (a.artistName ? `${a.artistName} — ${a.title}` : a.title)).join(', ')}`);
+  }
+  return {
+    title: `Dropping Today on Muse 360 (${drop.date})`,
+    message: lines.join('\n') || 'No scheduled drops today.',
+  };
 }
 
 /** Runs a storage reclaim autopilot pass (dry-run preview or live 4K->1080p downgrade queue). */
@@ -425,6 +522,46 @@ export function householdNotifyAndAutopilotRoutes(
       fetchImpl,
     );
     return { ok: res.errors.length === 0, ...res };
+  });
+
+  // ---------- 3B. "Dropping Today" Household Release Alerts (Movies, TV Premieres & Albums) ----------
+  app.get<{ Querystring: { date?: string } }>('/api/household/dropping-today', {
+    schema: {
+      querystring: {
+        type: 'object',
+        properties: { date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' } },
+      },
+    },
+  }, async (req) => getDroppingToday(db, req.query.date));
+
+  app.post<{ Body?: { date?: string; force?: boolean } }>('/api/household/dropping-today/notify', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          force: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can trigger Dropping Today alerts' });
+    const drop = await getDroppingToday(db, req.body?.date);
+    const lastSentDate = await getSetting<string>(db, 'household.droppingToday.lastDate').catch(() => null);
+    if (!req.body?.force && lastSentDate === drop.date) {
+      return { ok: true, date: drop.date, total: drop.total, sent: [] as string[], errors: [] as string[], skippedDuplicate: true };
+    }
+    if (drop.total === 0) {
+      return { ok: true, date: drop.date, total: 0, sent: [] as string[], errors: [] as string[], skippedEmpty: true };
+    }
+    const { title, message } = formatDroppingTodayMessage(drop);
+    const res = await dispatchHouseholdWebhook(db, 'onDroppingToday', title, message, { date: drop.date, total: drop.total }, fetchImpl);
+    if (res.sent.length > 0) {
+      await setSetting(db, 'household.droppingToday.lastDate', drop.date);
+      await logActivity(db, { kind: 'dropping-today-alert', message: `Sent Dropping Today alert for ${drop.date} (${drop.total} releases) to ${res.sent.join(', ')}` });
+    }
+    return { ok: res.errors.length === 0, date: drop.date, total: drop.total, ...res };
   });
 
   // ---------- 4. Personal Subscribable .ics Calendar Feed Key ----------
