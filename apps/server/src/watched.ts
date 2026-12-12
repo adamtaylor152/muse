@@ -1,6 +1,7 @@
 // Marking things watched or unwatched in MUSE: kept as plays in MUSE (so rings, history and stats show it) and sent to
 // the person's own Plex account, with their own token, so Plex agrees. And the other way: what people mark on Plex comes in.
-import { HttpError, plexResources, type Fetch } from '@muse/mediaserver';
+import { createHash } from 'node:crypto';
+import { HttpError, plexResources, type Fetch, type PlexResource } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
@@ -9,12 +10,43 @@ import { refreshPlays } from './plays.ts';
 import { applyPlexRatings } from './ratings.ts';
 import { withPlex, type ServerRow } from './routes-mediaserver.ts';
 
-type Item = { serverId: string; key: string; type: 'movie' | 'episode'; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string; unitId: string | null };
+type Item = { serverId: string; key: string; parentKey: string | null; type: 'movie' | 'episode'; title: string; showTitle: string | null; season: number | null; episode: number | null; workId: string; unitId: string | null };
+
+const RESOURCE_CACHE_TTL_MS = 5 * 60_000;
+const RESOURCE_CACHE_MAX = 200;
+type ResourceCacheStore = {
+  entries: Map<string, { at: number; resources: PlexResource[] }>;
+  inflight: Map<string, Promise<PlexResource[]>>;
+};
+const resourceStores = new WeakMap<Fetch, ResourceCacheStore>();
+const defaultResourceStore: ResourceCacheStore = { entries: new Map(), inflight: new Map() };
+const storeFor = (f?: Fetch): ResourceCacheStore => {
+  if (!f || f === fetch) return defaultResourceStore;
+  let s = resourceStores.get(f);
+  if (!s) resourceStores.set(f, (s = { entries: new Map(), inflight: new Map() }));
+  return s;
+};
+const tokenHashKey = (token: string) => createHash('sha256').update(token).digest('hex');
+
+/** Clears the in-memory plex.tv resources cache (used by tests or after share changes). */
+export const clearServerTokenCache = (f?: Fetch) => {
+  const s = storeFor(f);
+  s.entries.clear();
+  s.inflight.clear();
+};
+
+/** Invalidates one token's cached plex.tv resources (e.g. after a 401 from Plex). */
+export const invalidateServerToken = (token: string, f?: Fetch) => {
+  const s = storeFor(f);
+  const k = tokenHashKey(token);
+  s.entries.delete(k);
+  s.inflight.delete(k);
+};
 
 /** What Plex has of a title (or one season, or one episode of it), matched to MUSE. */
 async function plexItems(db: pg.Pool, workId: string, o: { season?: number; unitId?: string }) {
   return (await db.query<Item>(
-    `select mi.server_id as "serverId", mi.key, mi.type, mi.title, sh.title as "showTitle", mi.season, mi.episode, coalesce(mi.work_id, $1) as "workId", mi.unit_id as "unitId"
+    `select mi.server_id as "serverId", mi.key, mi.parent_key as "parentKey", mi.type, mi.title, sh.title as "showTitle", mi.season, mi.episode, coalesce(mi.work_id, $1) as "workId", mi.unit_id as "unitId"
      from media_item mi join media_server s on s.id = mi.server_id and s.kind = 'plex'
        left join media_item sh on sh.server_id = mi.server_id and sh.key = mi.parent_key
      where mi.work_id = $1 and mi.type in ('movie', 'episode')
@@ -23,10 +55,37 @@ async function plexItems(db: pg.Pool, workId: string, o: { season?: number; unit
   )).rows;
 }
 
-/** The person's token for one server: plex.tv hands each account its own. */
+/** The person's token for one server: plex.tv hands each account its own (cached 5 min per token, deduped in-flight). */
 export async function serverToken(token: string, machineId: string | undefined, f?: Fetch) {
   if (!machineId) return undefined;
-  return (await plexResources(token, { fetch: f })).find((r) => r.clientIdentifier === machineId)?.accessToken;
+  const store = storeFor(f);
+  const key = tokenHashKey(token);
+  const now = Date.now();
+  const cached = store.entries.get(key);
+  let resources: PlexResource[];
+  if (cached && now - cached.at <= RESOURCE_CACHE_TTL_MS) {
+    resources = cached.resources;
+  } else {
+    let pending = store.inflight.get(key);
+    if (!pending) {
+      pending = plexResources(token, { fetch: f }).then((rs) => {
+        store.entries.set(key, { at: Date.now(), resources: rs });
+        if (store.entries.size > RESOURCE_CACHE_MAX) {
+          const cutoff = Date.now() - RESOURCE_CACHE_TTL_MS;
+          for (const [k, v] of store.entries) if (v.at < cutoff) store.entries.delete(k);
+          while (store.entries.size > RESOURCE_CACHE_MAX) {
+            const oldest = store.entries.keys().next().value;
+            if (oldest !== undefined) store.entries.delete(oldest);
+            else break;
+          }
+        }
+        return rs;
+      }).finally(() => { store.inflight.delete(key); });
+      store.inflight.set(key, pending);
+    }
+    resources = await pending;
+  }
+  return resources.find((r) => r.clientIdentifier === machineId)?.accessToken;
 }
 
 export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
@@ -70,12 +129,19 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
         const access = await serverToken(token, row!.settings.machineId, f);
         if (!access) return { marked: items.length, onPlex: false, note: `${row!.name} isn’t shared with your Plex account.` };
-        // ponytail: one call per item; Plex also takes a show or season key, if a whole show ever needs one call.
+        const wholeShow = req.body.season === undefined && req.body.unitId === undefined && list.every((it) => it.type === 'episode');
+        const showKeys = wholeShow
+          ? (await db.query<{ key: string }>(`select key from media_item where server_id = $1 and work_id = $2 and type = 'show'`, [serverId, req.params.id])).rows.map((r) => r.key)
+          : [];
+        const showKeySet = new Set(showKeys);
+        const remaining = showKeySet.size ? list.filter((it) => !it.parentKey || !showKeySet.has(it.parentKey)) : list;
         await withPlex(db, { ...row!, settings: { ...row!.settings, token: access } }, f, async (plex) => {
-          for (const it of list) await plex.setWatched(it.key, req.body.watched);
+          for (const key of showKeys) await plex.setWatched(key, req.body.watched);
+          for (const it of remaining) await plex.setWatched(it.key, req.body.watched);
         });
       }
     } catch (e) {
+      if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
       if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
       return { marked: items.length, onPlex: false, note: `Marked in MUSE, but Plex didn’t take it: ${e.message}` };
     }
@@ -145,6 +211,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
           [row.id, u.id, read, keys]);
         changed ||= Boolean(added.rowCount || gone.rowCount);
       } catch (err) {
+        if (err instanceof HttpError && err.status === 401) invalidateServerToken(token, f);
         if (!(err instanceof HttpError) && !(err instanceof TypeError)) throw err;
         failed = { server: row.name, err }; // the other servers still get read
       }

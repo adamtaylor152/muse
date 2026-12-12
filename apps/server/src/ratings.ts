@@ -5,7 +5,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
 import { withPlex, type ServerRow } from './routes-mediaserver.ts';
-import { serverToken, syncPlexWatched } from './watched.ts';
+import { invalidateServerToken, serverToken, syncPlexWatched } from './watched.ts';
 
 const params = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
@@ -59,6 +59,7 @@ export function ratingsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         });
         sent++;
       } catch (e) {
+        if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
         if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
         missed.push(`${row!.name} didn’t take it: ${(e as Error).message}`);
       }

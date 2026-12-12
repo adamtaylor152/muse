@@ -293,9 +293,6 @@ export async function syncSmartCollections(db: pg.Pool, fetchImpl?: Fetch, now =
             }
             const existing = colKey ? await plex.collectionItems(colKey).catch(() => null) : null;
             if (!colKey || existing === null) {
-              if (mediaType === 'album') {
-                throw new Error('Creating new album collections on Plex is not supported (create the collection in Plex first or sync to Jellyfin/Emby)');
-              }
               colKey = await plex.createCollection({ machineId, sectionKey: section.key, type: mediaType, title: col.name, keys: wantKeys });
               srvMap[section.key] = colKey;
               if (col.pinToHome) await plex.promoteCollection(section.key, colKey).catch(() => {});

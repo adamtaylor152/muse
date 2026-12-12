@@ -62,3 +62,39 @@ test('providerIdsToAliases maps Jellyfin ProviderIds case-insensitively', () => 
   assert.deepEqual(providerIdsToAliases({ tmdb: '603' }, 'Movie'), [{ provider: 'tmdb', namespace: 'movie', value: '603' }]);
   assert.deepEqual(providerIdsToAliases(undefined, 'Movie'), []);
 });
+
+test('parseGuid supports Plex mbid:// music guids and providerIdsToAliases maps Jellyfin/Emby MusicBrainz IDs', () => {
+  assert.deepEqual(parseGuid('mbid://A74B1B7F-71A5-4011-9441-D0B5E4122711', 'artist'), {
+    provider: 'musicbrainz',
+    namespace: 'artist',
+    value: 'a74b1b7f-71a5-4011-9441-d0b5e4122711',
+  });
+  assert.deepEqual(parseGuid('mbid://11111111-2222-3333-4444-555555555555', 'track'), {
+    provider: 'musicbrainz',
+    namespace: 'recording',
+    value: '11111111-2222-3333-4444-555555555555',
+  });
+  assert.deepEqual(
+    providerIdsToAliases({ MusicBrainzArtist: 'A74B1B7F-71A5-4011-9441-D0B5E4122711', MusicBrainzAlbumArtist: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' }, 'MusicArtist'),
+    [{ provider: 'musicbrainz', namespace: 'artist', value: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' }],
+  );
+  // Album should keep release_group & release, and NOT attach MusicBrainzArtist onto the album itself.
+  assert.deepEqual(
+    providerIdsToAliases(
+      {
+        MusicBrainzArtist: 'a74b1b7f-71a5-4011-9441-d0b5e4122711',
+        MusicBrainzReleaseGroup: 'B1392450-E666-3926-A536-22C65F834433',
+        MusicBrainzAlbum: 'C2222222-E666-3926-A536-22C65F834433',
+      },
+      'MusicAlbum',
+    ),
+    [
+      { provider: 'musicbrainz', namespace: 'release_group', value: 'b1392450-e666-3926-a536-22c65f834433' },
+      { provider: 'musicbrainz', namespace: 'release', value: 'c2222222-e666-3926-a536-22c65f834433' },
+    ],
+  );
+  assert.deepEqual(
+    providerIdsToAliases({ MusicBrainzTrack: 'D3333333-E666-3926-A536-22C65F834433' }, 'Audio'),
+    [{ provider: 'musicbrainz', namespace: 'recording', value: 'd3333333-e666-3926-a536-22c65f834433' }],
+  );
+});

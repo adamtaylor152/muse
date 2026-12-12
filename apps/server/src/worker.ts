@@ -194,7 +194,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'apply-import': async ({ id, kind, userMap }) => runImportJob(db, String(id), { kind: kind ? String(kind) : undefined, userMap: userMap as Record<string, string> | undefined }),
     'sync-imports': async () => syncImportSources(db, f),
     'media-sync': async ({ importMissing }) => syncMediaServers(db, { importMissing: Boolean(importMissing), fetch: f }),
-    'media-sync-quick': async () => syncMediaServers(db, { quick: true, fetch: f }),
+    'media-sync-quick': async (payload) => syncMediaServers(db, { quick: true, serverId: payload?.serverId ? String(payload.serverId) : undefined, fetch: f }),
     'refresh-plays': async () => { await refreshPlays(db); },
     'library-snapshot': async () => librarySnapshot(db),
     'plex-tokens': async () => { await refreshPlexTokens(db, f); },

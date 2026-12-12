@@ -12,6 +12,7 @@ import {
   plexHomeSwitch,
   findPlexConnection,
   plexWatchlist,
+  plexWatchlistCheck,
   PlexServer,
   HttpError,
 } from '../src/index.ts';
@@ -495,4 +496,64 @@ test('replaceAudioPlaylist preserves existing entries until PUT succeeds, handle
 
   // Without title, 404 propagates so callers without title still know it is missing
   await assert.rejects(() => s.replaceAudioPlaylist('pl-1', 'mid', ['20']), (e: unknown) => e instanceof HttpError && e.status === 404);
+});
+
+test('unavailableItems pages large sections and stops at limit; plexWatchlistCheck honors ETag 304; createCollection supports album', async () => {
+  const seenOffsets: string[] = [];
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const h = new Headers(init?.headers);
+    if (u.pathname === '/library/sections/2/allLeaves') {
+      const start = Number(h.get('x-plex-container-start') ?? 0);
+      seenOffsets.push(String(start));
+      const items = [
+        { ratingKey: `ep-${start + 1}`, type: 'episode', title: `Ep ${start + 1}`, Media: [{ Part: [{ accessible: false, exists: false, file: `/gone-${start + 1}.mkv` }] }] },
+        { ratingKey: `ep-${start + 2}`, type: 'episode', title: `Ep ${start + 2}`, Media: [{ Part: [{ accessible: true, exists: true, file: `/ok-${start + 2}.mkv` }] }] },
+      ];
+      return Response.json({ MediaContainer: { totalSize: 100, size: items.length, Metadata: items } });
+    }
+    if (u.pathname === '/library/collections' && init?.method === 'POST') {
+      assert.equal(u.searchParams.get('type'), '9');
+      return Response.json({ MediaContainer: { Metadata: [{ ratingKey: 'col-alb-1' }] } });
+    }
+    if (u.host === 'discover.provider.plex.tv') {
+      if (h.get('if-none-match') === '"wl-v1"') return new Response(null, { status: 304, headers: { etag: '"wl-v1"' } });
+      return new Response(
+        JSON.stringify({ MediaContainer: { totalSize: 1, Metadata: [{ ratingKey: 'rk1', type: 'movie', title: 'Dune', Guid: [{ id: 'tmdb://438631' }] }] } }),
+        { status: 200, headers: { 'content-type': 'application/json', etag: '"wl-v1"' } },
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  const s = new PlexServer({ url: 'http://pms:32400', token: 't', fetch: fetchImpl });
+  const missing = await s.unavailableItems('2', 'show', { limit: 2, pageSize: 2 });
+  assert.deepEqual(missing.map((m) => m.ratingKey), ['ep-1', 'ep-3']);
+  assert.deepEqual(seenOffsets, ['0', '2']);
+
+  assert.equal(await s.createCollection({ machineId: 'm1', sectionKey: '3', type: 'album', title: 'Top Albums', keys: ['a1'] }), 'col-alb-1');
+
+  const first = await plexWatchlistCheck('tok', { fetch: fetchImpl });
+  assert.equal(first.notModified, false);
+  assert.equal(first.etag, '"wl-v1"');
+  assert.equal(first.items.length, 1);
+
+  const second = await plexWatchlistCheck('tok', { fetch: fetchImpl, etag: first.etag });
+  assert.equal(second.notModified, true);
+  assert.deepEqual(second.items, []);
+
+  // Multi-page watchlist must NOT return an etag (otherwise page 2+ edits would be hidden behind page 0's 304)
+  const multiFetch = (async (_input: string | URL, init?: RequestInit) => {
+    const start = Number(new Headers(init?.headers).get('x-plex-container-start') ?? 0);
+    const meta = start === 0
+      ? [{ ratingKey: 'a', type: 'movie', title: 'A' }, { ratingKey: 'b', type: 'movie', title: 'B' }]
+      : [{ ratingKey: 'c', type: 'movie', title: 'C' }];
+    return new Response(
+      JSON.stringify({ MediaContainer: { totalSize: 3, Metadata: meta } }),
+      { status: 200, headers: { 'content-type': 'application/json', etag: '"page0-only"' } },
+    );
+  }) as typeof fetch;
+  const multi = await plexWatchlistCheck('tok', { fetch: multiFetch, pageSize: 2 });
+  assert.equal(multi.items.length, 3);
+  assert.equal(multi.etag, undefined);
 });

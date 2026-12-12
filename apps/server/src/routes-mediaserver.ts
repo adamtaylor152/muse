@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import {
-  checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer, SubsonicServer,
+  checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseEmbyWebhook, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer, SubsonicServer,
   type Alias as MsAlias, type Fetch, type JellyfinItem, type MediaServerEvent, type PlexItem, type SubsonicSong,
 } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
@@ -102,6 +102,7 @@ type SyncItem = {
 const JF_TYPE: Record<string, SyncItem['type']> = {
   Movie: 'movie',
   Series: 'show',
+  Episode: 'episode',
   MusicArtist: 'artist',
   MusicAlbum: 'album',
   Audio: 'track',
@@ -228,6 +229,14 @@ async function matchMusicWork(db: pg.Pool, item: SyncItem, aliases: Alias[]): Pr
     return r?.id;
   }
   if (item.type === 'album') {
+    const releaseMbids = aliases.filter((a) => a.provider === 'musicbrainz' && a.namespace === 'release').map((a) => a.value.toLowerCase());
+    if (releaseMbids.length) {
+      const { rows: [byRelease] } = await db.query<{ id: string }>(
+        `select id from work where kind = 'album' and lower(coalesce(metadata->'edition'->>'mbid', '')) = any ($1::text[]) limit 1`,
+        [releaseMbids],
+      );
+      if (byRelease) return byRelease.id;
+    }
     const { rows: [r] } = await db.query<{ id: string }>(
       `select id from work where kind = 'album' and lower(title) = lower($1)
        and ($2::text is null or lower(coalesce(metadata->>'artistName', '')) = lower($2)) limit 1`,
@@ -311,14 +320,18 @@ async function readSubsonicCatalog(row: Pick<ServerRow, 'settings'>, fetchImpl?:
  * the library by IDs (or name for music); optionally adds missing titles. Items without a match are kept so they can
  * be matched by hand. `quick` skips Plex libraries that haven't changed since the last sync.
  */
-export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; quick?: boolean; fetch?: Fetch } = {}) {
-  const { rows } = await db.query<ServerRow>(`select id, kind, name, settings from media_server`);
+export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: boolean; quick?: boolean; serverId?: string; fetch?: Fetch } = {}) {
+  const { rows } = opts.serverId
+    ? await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [opts.serverId])
+    : await db.query<ServerRow>(`select id, kind, name, settings from media_server`);
   let syncFailure: Error | undefined;
   for (const row of rows) {
-    if (opts.quick && row.kind !== 'plex') continue; // only Plex says which libraries changed
+    // Without a targeted serverId, quick sync only checks Plex sections whose updatedAt changed.
+    if (opts.quick && !opts.serverId && row.kind !== 'plex') continue;
     const started = (await db.query<{ now: Date }>(`select now()`)).rows[0]!.now;
     const items: SyncItem[] = [];
     const synced: string[] = [];
+    let fullServerCleanup = false;
     let sectionState: Record<string, number> = {};
     let machineId = row.settings.machineId;
     let subsonicErrors: string[] = [];
@@ -382,9 +395,24 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
       }
     } else {
       const jf = connect(row, opts.fetch) as JellyfinServer;
+      const libs = await jf.libraries().catch(() => []);
+      const normPath = (p: string) => {
+        const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+        return /^[a-z]:\//i.test(s) || s.startsWith('//') ? s.toLowerCase() : s;
+      };
+      const libLocations = libs
+        .filter((l) => Boolean(l.id))
+        .flatMap((l) => l.locations.map((loc) => ({ id: l.id, loc: normPath(loc) })).filter((x) => x.loc.length > 0))
+        .sort((a, b) => b.loc.length - a.loc.length);
+      const sectionForPath = (p?: string) => {
+        if (!p || !libLocations.length) return 'all';
+        const np = normPath(p);
+        const hit = libLocations.find((x) => np === x.loc || np.startsWith(`${x.loc}/`));
+        return hit?.id ?? 'all';
+      };
       const jfRaw: JellyfinItem[] = [];
       for (let start = 0; ; start += 500) {
-        const page = await jf.items({ includeItemTypes: ['Movie', 'Series', 'MusicArtist', 'MusicAlbum', 'Audio'], startIndex: start, limit: 500 });
+        const page = await jf.items({ includeItemTypes: ['Movie', 'Series', 'Episode', 'MusicArtist', 'MusicAlbum', 'Audio'], startIndex: start, limit: 500 });
         jfRaw.push(...page.items);
         if (page.items.length < 500) break;
       }
@@ -392,24 +420,43 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
       for (const i of jfRaw) {
         const type = JF_TYPE[i.type];
         if (!type) continue;
-        const parent = i.parentId ? jfById.get(i.parentId) : undefined;
+        const parentKey = type === 'episode'
+          ? (i.seriesId ?? i.parentId)
+          : type === 'track'
+            ? (i.albumId ?? i.parentId)
+            : type === 'album'
+              ? (i.albumArtistId ?? i.parentId)
+              : undefined;
+        const parent = parentKey ? jfById.get(parentKey) : undefined;
+        const parentTitle = type === 'episode'
+          ? (i.seriesName ?? parent?.name)
+          : type === 'album'
+            ? (i.albumArtist ?? (parent?.type === 'MusicArtist' ? parent.name : undefined))
+            : type === 'track'
+              ? (i.album ?? (parent?.type === 'MusicAlbum' ? parent.name : undefined))
+              : undefined;
+        const section = sectionForPath(i.path ?? parent?.path);
+        const parsedPlayed = i.lastPlayedAt ? Date.parse(i.lastPlayedAt) : NaN;
+        const parsedAdded = i.addedAt ? Date.parse(i.addedAt) : NaN;
         items.push({
           key: i.id,
-          section: 'all',
+          section,
           type,
-          parentKey: type === 'album' || type === 'track' ? i.parentId : undefined,
-          parentTitle: (type === 'album' && parent?.type === 'MusicArtist') || (type === 'track' && parent?.type === 'MusicAlbum') ? parent.name : undefined,
+          parentKey,
+          parentTitle,
           title: i.name,
           year: i.year,
-          season: type === 'track' ? i.parentIndexNumber : undefined,
-          episode: type === 'track' ? i.indexNumber : undefined,
+          season: type === 'episode' || type === 'track' ? i.parentIndexNumber : undefined,
+          episode: type === 'episode' || type === 'track' ? i.indexNumber : undefined,
+          durationMs: i.durationMs,
           aliases: i.aliases,
           files: i.path ? [i.path] : [],
           viewCount: i.playCount ?? 0,
-          lastViewedAt: i.lastPlayedAt ? Date.parse(i.lastPlayedAt) / 1000 : undefined,
-          addedAt: i.addedAt ? Date.parse(i.addedAt) / 1000 : undefined,
+          lastViewedAt: Number.isFinite(parsedPlayed) ? Math.floor(parsedPlayed / 1000) : undefined,
+          addedAt: Number.isFinite(parsedAdded) ? Math.floor(parsedAdded / 1000) : undefined,
         });
       }
+      fullServerCleanup = true;
       synced.push('all');
     }
     if (opts.quick && !synced.length) continue;
@@ -455,8 +502,10 @@ export async function syncMediaServers(db: pg.Pool, opts: { importMissing?: bool
     }
     await matchEpisodes(db, row.id);
     await matchTracks(db, row.id);
-    // Gone from the server (only in the libraries read completely this time).
-    if (synced.length) {
+    // Gone from the server (full server for Jellyfin/Emby since every library is read; only synced sections for Plex/Subsonic).
+    if (fullServerCleanup) {
+      await db.query(`delete from media_item where server_id = $1 and seen_at < $2`, [row.id, started]);
+    } else if (synced.length) {
       await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, synced, started]);
     }
     if (row.kind === 'plex') await setSetting(db, `media.sections:${row.id}`, sectionState);
@@ -539,9 +588,18 @@ export function queueRefresh(db: pg.Pool, paths: string[], opts: { delayMs?: num
   }, opts.delayMs ?? 5000);
 }
 
-async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null) {
+async function applyWebhook(db: pg.Pool, e: MediaServerEvent | null, sourceKind?: 'plex' | 'jellyfin' | 'emby') {
   if (!e) return;
-  if (e.event === 'library.new') await enqueue(db, 'media-sync-quick', {}, { dedupeKey: 'media-sync-quick', runAfter: new Date(Date.now() + 60_000) });
+  if (e.event === 'library.new') {
+    if (sourceKind === 'jellyfin' || sourceKind === 'emby') {
+      const { rows } = await db.query<{ id: string }>(`select id from media_server where kind = $1`, [sourceKind]);
+      for (const r of rows) {
+        await enqueue(db, 'media-sync-quick', { serverId: r.id }, { dedupeKey: `media-sync-quick:${r.id}`, runAfter: new Date(Date.now() + 60_000) });
+      }
+    } else {
+      await enqueue(db, 'media-sync-quick', {}, { dedupeKey: 'media-sync-quick', runAfter: new Date(Date.now() + 60_000) });
+    }
+  }
   if (['media.play', 'media.pause', 'media.resume', 'media.stop', 'media.scrobble'].includes(e.event)) pokeActivity();
   if (e.event === 'media.scrobble') {
     const workId = await workForAliases(db, normalizeAliases(e.guids));
@@ -733,9 +791,24 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     const expected = Buffer.from(await webhookSecret());
     const given = Buffer.from(req.query.secret ?? '');
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) return reply.code(401).send({ error: 'Bad webhook secret' });
-    const body = req.body as Buffer | Record<string, unknown>;
-    const event = Buffer.isBuffer(body) ? parsePlexWebhook(body) : 'NotificationType' in body ? parseJellyfinWebhook(body) : parsePlexWebhook(body);
-    await applyWebhook(db, event);
+    const body = req.body as Buffer | Record<string, unknown> | null | undefined;
+    if (!body || (!Buffer.isBuffer(body) && typeof body !== 'object')) {
+      return reply.code(400).send({ error: 'Invalid webhook payload' });
+    }
+    let sourceKind: 'plex' | 'jellyfin' | 'emby' = 'plex';
+    let event: MediaServerEvent;
+    if (Buffer.isBuffer(body)) {
+      event = parsePlexWebhook(body);
+    } else if ('NotificationType' in body) {
+      sourceKind = 'jellyfin';
+      event = parseJellyfinWebhook(body);
+    } else if ('Event' in body && typeof body.Event === 'string') {
+      sourceKind = 'emby';
+      event = parseEmbyWebhook(body);
+    } else {
+      event = parsePlexWebhook(body);
+    }
+    await applyWebhook(db, event, sourceKind);
     return reply.code(204).send();
   });
 }

@@ -331,7 +331,9 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       ]);
       const unavailable: { ratingKey: string; title: string; sectionKey: string; sectionTitle: string; file?: string }[] = [];
       for (const s of sections.filter((x) => x.type === 'movie' || x.type === 'show')) {
-        const missing = await plex.unavailableItems(s.key, s.type).catch(() => []);
+        const remaining = 50 - unavailable.length;
+        if (remaining <= 0) break;
+        const missing = await plex.unavailableItems(s.key, s.type, { limit: remaining }).catch(() => []);
         for (const it of missing) {
           unavailable.push({ ratingKey: it.ratingKey, title: it.title, sectionKey: s.key, sectionTitle: s.title, file: it.files[0] });
         }

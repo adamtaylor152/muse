@@ -6,6 +6,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { accountToken } from './identity.ts';
 import { logActivity, raise } from './jobs.ts';
+import { clearServerTokenCache } from './watched.ts';
 
 type Person = { plexId: string | null; email: string | null };
 
@@ -46,6 +47,7 @@ export async function setPlexLibraries(db: pg.Pool, f: Fetch | undefined, p: Per
       if (!p.plexId && !p.email) throw new SharingError(400, 'Link their Plex account or add their email first, so Plex knows who to share with.');
       await plexShare(srv.token, srv.machineId, p.plexId ? { userId: Number(p.plexId) } : { email: p.email! }, ids as string[], srv.o);
     }
+    clearServerTokenCache(f);
   } catch (e) {
     throw plexSaidNo(e);
   }
@@ -74,7 +76,10 @@ export async function unsharePlex(db: pg.Pool, f: Fetch | undefined, p: Person):
   if (!srv) return false;
   try {
     const share = shareOf(await plexShares(srv.token, srv.machineId, srv.o), p);
-    if (share) await plexUnshare(srv.token, srv.machineId, share.id, srv.o);
+    if (share) {
+      await plexUnshare(srv.token, srv.machineId, share.id, srv.o);
+      clearServerTokenCache(f);
+    }
     return true;
   } catch (e) {
     throw plexSaidNo(e);

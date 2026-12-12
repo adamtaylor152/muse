@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { JellyfinServer, parseJellyfinWebhook } from '../src/index.ts';
+import { JellyfinServer, parseEmbyWebhook, parseJellyfinWebhook } from '../src/index.ts';
 import { stubFetch } from './stub.ts';
 
 const authResponse = { AccessToken: 'access-1', User: { Id: 'user-1', Name: 'alice', Policy: { IsAdministrator: true } } };
@@ -241,4 +241,65 @@ test('Jellyfin parity: rich session telemetry, audio tracks, terminate, BoxSet c
   assert.equal(health.hasUpdateAvailable, true);
   assert.equal(health.tasks[0]!.name, 'Clean Cache Directory');
   await s.runTask('t1');
+});
+
+test('Emby creditsAt uses Chapters MarkerType=CreditsStart, Jellyfin falls back on 404, and parseEmbyWebhook handles native payloads', async () => {
+  const { fetch: embyFetch, calls: embyCalls } = stubFetch({
+    '/Items': {
+      Items: [{
+        Id: 'ep-1',
+        Chapters: [
+          { MarkerType: 'IntroStart', StartPositionTicks: 600_000_000 },
+          { MarkerType: 'CreditsStart', StartPositionTicks: 24_000_000_000 },
+        ],
+      }],
+    },
+    '/Playlists': { Id: 'pl-emby-1' },
+  });
+  const emby = new JellyfinServer({ url: 'http://emby:8096', apiKey: 'k', flavor: 'emby', fetch: embyFetch });
+  assert.equal(await emby.creditsAt('ep-1'), 2_400_000);
+  assert.ok(embyCalls[0]!.url.includes('/Items?Ids=ep-1&Fields=Chapters'));
+
+  await emby.createAudioPlaylist('Road Trip', ['t1', 't2']);
+  const plCall = embyCalls.find((c) => c.url.endsWith('/Playlists'));
+  assert.equal(JSON.parse(plCall!.body!).IsPublic, true);
+
+  // Jellyfin < 10.10 fallback when /MediaSegments returns 404
+  const jfFetch = (async (input: string | URL) => {
+    const u = new URL(String(input));
+    if (u.pathname.startsWith('/MediaSegments/')) return new Response('Not Found', { status: 404 });
+    if (u.pathname === '/Items') {
+      return Response.json({ Items: [{ Chapters: [{ MarkerType: 'CreditsStart', StartPositionTicks: 30_000_000_000 }] }] });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+  const jf = new JellyfinServer({ url: 'http://jf:8096', apiKey: 'k', flavor: 'jellyfin', fetch: jfFetch });
+  assert.equal(await jf.creditsAt('ep-2'), 3_000_000);
+
+  // Native Emby webhook payloads
+  assert.deepEqual(
+    parseEmbyWebhook({
+      Event: 'playback.start',
+      Server: { Id: 'srv-emby' },
+      User: { Id: 'u-1', Name: 'Alex' },
+      Item: { Id: '1234', Type: 'Movie', Name: 'The Matrix', ProviderIds: { Tmdb: '603', Imdb: 'tt0133093' } },
+    }),
+    {
+      event: 'media.play',
+      ratingKey: '1234',
+      type: 'Movie',
+      title: 'The Matrix',
+      guids: [
+        { provider: 'tmdb', namespace: 'movie', value: '603' },
+        { provider: 'imdb', namespace: 'movie', value: 'tt0133093' },
+      ],
+      user: { id: 'u-1', title: 'Alex' },
+      serverId: 'srv-emby',
+    },
+  );
+  assert.equal(parseEmbyWebhook({ Event: 'playback.stop', PlaybackInfo: { PlayedToCompletion: true }, Item: { Id: '1' } }).event, 'media.scrobble');
+  assert.equal(parseEmbyWebhook({ Event: 'playback.stop', PlaybackInfo: { PlayedToCompletion: false }, Item: { Id: '1' } }).event, 'media.stop');
+  assert.equal(parseEmbyWebhook({ Event: 'library.new', Item: { Id: '99', Type: 'Episode' } }).event, 'library.new');
+  assert.equal(parseEmbyWebhook({ Event: 'item.markplayed', Item: { Id: '99', Type: 'Movie' } }).event, 'media.scrobble');
+  assert.equal(parseEmbyWebhook({ Event: 'item.markunplayed', Item: { Id: '99', Type: 'Movie' } }).event, 'media.unscrobble');
 });

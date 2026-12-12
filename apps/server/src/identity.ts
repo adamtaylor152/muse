@@ -28,6 +28,21 @@ export async function userPlexToken(db: pg.Pool, userId: string) {
   return t ? unseal(t) : undefined;
 }
 
+/** A person's Jellyfin/Emby access token, stored sealed in `identity`. */
+export async function userJellyfinToken(db: pg.Pool, userId: string) {
+  const t = (await db.query<{ token: string | null }>(`select token from identity where user_id = $1 and provider = 'jellyfin'`, [userId])).rows[0]?.token;
+  return t ? unseal(t) : undefined;
+}
+
+/** Keep a person's Jellyfin/Emby access token (after sign-in or account link). */
+export async function saveJellyfinToken(db: pg.Pool, userId: string, token: string, account?: { username?: string }) {
+  await db.query(
+    `update identity set token = $2, token_kind = 'legacy', checked_at = now(), username = coalesce($3, username)
+     where user_id = $1 and provider = 'jellyfin'`,
+    [userId, seal(token), account?.username ?? null],
+  );
+}
+
 /** Keep a person's Plex token (after a Plex sign-in or link). Their identity row exists already (plex_id is set first). */
 export async function savePlexToken(db: pg.Pool, userId: string, token: string, account?: { uuid?: string; username?: string; email?: string; thumb?: string }) {
   await db.query(
@@ -36,6 +51,7 @@ export async function savePlexToken(db: pg.Pool, userId: string, token: string, 
      where user_id = $1 and provider = 'plex'`,
     [userId, seal(token), account?.uuid ?? null, account?.username ?? null, account?.email ?? null, account?.thumb ?? null],
   );
+  await db.query(`delete from setting where key = $1`, [`watchlist.etag:${userId}`]);
   await enqueue(db, 'plex-tokens', {}, { dedupeKey: 'plex-tokens' }); // try the JWT upgrade soon, off the sign-in path
   await enqueue(db, 'sync-watchlists', {}, { dedupeKey: 'sync-watchlists' }); // bring their Plex watchlist in
   await enqueue(db, 'sync-plex-watched', {}, { dedupeKey: 'sync-plex-watched' }); // and what they've watched there
