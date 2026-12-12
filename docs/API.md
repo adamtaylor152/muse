@@ -413,15 +413,25 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 
-### Moving from Sonarr, Radarr, Lidarr, Seerr and Tautulli (`routes-import.ts`)
+### Moving from Sonarr, Radarr, Lidarr, Seerr and Tautulli (`routes-import.ts`, `import-queue.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/api/import/preview` | `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId? }`: dry run, changes nothing. |
-| POST | `/api/import/tautulli/upload` | `?serverId`: upload a raw `tautulli.db` (`application/octet-stream`) for dry-run preview. |
-| POST | `/api/import/:id/secrets` | `{ indexers?, downloadClients? }`: fill secrets the API hid. |
-| POST | `/api/import/:id/apply` | `{ keepSyncing?, userMap? }`: do the import (`userMap` maps Tautulli user IDs to Plex account IDs). |
-| GET | `/api/import/sync` | Apps MUSE keeps syncing from. |
-| DELETE | `/api/import/sync/:id` | Stop syncing one. |
+| POST | `/api/import/probe` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId?, label? }`: fast connection verification and lightweight library counts (~1 s even for 300k+ episode libraries, never pulls per-series/per-artist file lists). |
+| POST | `/api/import/tautulli/stage` | Admin. `?serverId&filename`: upload a raw `tautulli.db` (`application/octet-stream`), stage it on persistent storage, and return a fast SQLite probe + `stageId` ready for the sequential import queue. |
+| DELETE | `/api/import/tautulli/stage/:stageId` | Admin. Dispose an unclaimed staged `tautulli.db` upload if the user cancels before queuing. |
+| GET | `/api/import/queue` | Admin. Current sequential background import queue snapshot (`{ paused, activeId, summary, items }`), updated live via SSE `import-queue` (credentials are never returned). |
+| POST | `/api/import/queue` | Admin. Queue one service or a batch (`{ items: [...], startImmediately? }`) in PostgreSQL `import_queue` (credentials encrypted at rest). Services stream in bounded chunks strictly one after another in a dedicated background runner that never blocks the main job worker. |
+| POST | `/api/import/queue/pause`, `/resume` | Admin. Pause the sequential import queue at the next safe batch checkpoint or resume it. |
+| POST | `/api/import/queue/reorder` | Admin. `{ ids: uuid[] }`: reorder queued services so smaller or priority libraries import first. |
+| DELETE | `/api/import/queue/completed` | Admin. Clear finished (`completed`, `failed`, `cancelled`) entries from the queue view. |
+| POST | `/api/import/queue/:id/pause`, `/resume`, `/retry`, `/cancel` | Admin. Pause, resume, retry (preserving batch checkpoints after transient failures unless `{ resetProgress: true }`), or cancel an individual queued/running import. |
+| DELETE | `/api/import/queue/:id` | Admin. Remove an item from the import queue (aborts if running and deletes any staged Tautulli file). |
+| POST | `/api/import/preview` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId? }`: legacy full dry run, changes nothing. |
+| POST | `/api/import/tautulli/upload` | Admin. `?serverId`: upload a raw `tautulli.db` (`application/octet-stream`) for legacy dry-run preview. |
+| POST | `/api/import/:id/secrets` | Admin. `{ indexers?, downloadClients? }`: fill secrets the API hid. |
+| POST | `/api/import/:id/apply` | Admin. `{ keepSyncing?, userMap? }`: apply a legacy preview (`userMap` maps Tautulli user IDs to Plex account IDs). |
+| GET | `/api/import/sync` | Admin. Apps MUSE keeps syncing from. |
+| DELETE | `/api/import/sync/:id` | Admin. Stop syncing one. |
 
 ### Settings, retention and backups
 | Method | Path | What it does |

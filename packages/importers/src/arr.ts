@@ -1,8 +1,49 @@
-import type { ImportPlan, PlanAlias, PlanFile, PlanIndexer, PlanProfile, SourceApp } from './types.ts';
+import type { ImportPlan, PlanAlias, PlanFile, PlanIndexer, PlanProfile, PlanWork, SourceApp } from './types.ts';
 import { emptyPlan } from './types.ts';
 
 export type Fetch = typeof fetch;
-export type ArrOptions = { url: string; apiKey: string; fetch?: Fetch };
+export type ArrOptions = { url: string; apiKey: string; fetch?: Fetch; signal?: AbortSignal; timeoutMs?: number };
+
+export type ArrProbeResult = {
+  app: 'sonarr' | 'radarr' | 'lidarr';
+  version: string;
+  instanceName?: string;
+  counts: Record<string, number>;
+  maskedSecrets: number;
+  providers: { name: string; implementation: string; kind: 'indexer' | 'downloadClient' }[];
+  warnings: string[];
+};
+
+export type StreamControl = 'pause' | 'cancel' | false;
+
+export type StreamCallbacks = {
+  batchSize?: number;
+  startIndex?: number;
+  /** Deterministic resume cursor: skips items with source `id <= afterSourceId`. */
+  afterSourceId?: number;
+  onSettings?: (info: {
+    plan: ImportPlan;
+    totalItems: number;
+    totalFilesEstimate: number;
+    exclusions: PlanAlias[][];
+  }) => Promise<void> | void;
+  onBatch: (batch: {
+    works: PlanWork[];
+    processedItems: number;
+    totalItems: number;
+    lastSourceId?: number;
+    lastTitle?: string;
+  }) => Promise<void> | void;
+  shouldStop?: () => Promise<StreamControl> | StreamControl;
+};
+
+export type StreamResult = {
+  stopped: StreamControl;
+  processedItems: number;
+  totalItems: number;
+  lastSourceId?: number;
+  plan: ImportPlan;
+};
 
 export const MASK = '********';
 
@@ -21,20 +62,25 @@ type Paged<T> = { page: number; pageSize: number; totalRecords: number; records:
 export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
   const fetchImpl = opts.fetch ?? fetch;
   const base = `${opts.url.replace(/\/+$/, '')}/api/${version}/`;
+  const defaultTimeout = opts.timeoutMs ?? 30_000;
 
-  async function get<T>(path: string): Promise<T> {
+  async function get<T>(path: string, callOpts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+    const signals: AbortSignal[] = [AbortSignal.timeout(callOpts?.timeoutMs ?? defaultTimeout)];
+    if (opts.signal) signals.push(opts.signal);
+    if (callOpts?.signal) signals.push(callOpts.signal);
+    const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
     const res = await fetchImpl(base + path, {
       headers: { 'X-Api-Key': opts.apiKey, accept: 'application/json' },
-      signal: AbortSignal.timeout(30_000),
+      signal,
     });
     if (!res.ok) throw new ArrError(res.status, path);
     return (await res.json()) as T;
   }
 
   /** GET that returns `fallback` on 404, for endpoints that older versions lack. */
-  async function optional<T>(path: string, fallback: T): Promise<T> {
+  async function optional<T>(path: string, fallback: T, callOpts?: { timeoutMs?: number }): Promise<T> {
     try {
-      return await get<T>(path);
+      return await get<T>(path, callOpts);
     } catch (e) {
       if (e instanceof ArrError && e.status === 404) return fallback;
       throw e;
@@ -62,17 +108,39 @@ export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
 
 export type ArrClient = ReturnType<typeof arrClient>;
 
-/** Runs `fn` over items with at most `limit` in flight, preserving order. */
-export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+/**
+ * Runs `fn` over items with at most `limit` in flight, preserving order.
+ * On first failure, stops assigning new items, aborts the batch signal, and waits for all workers to settle before rejecting.
+ */
+export async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, signal: AbortSignal) => Promise<R>,
+): Promise<R[]> {
   const out: R[] = new Array(items.length);
+  const batchCtrl = new AbortController();
   let next = 0;
+  let firstError: unknown;
+  let failed = false;
+
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const i = next++;
-      out[i] = await fn(items[i]!);
+      try {
+        out[i] = await fn(items[i]!, batchCtrl.signal);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+          batchCtrl.abort();
+        }
+        return;
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+
+  await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failed) throw firstError;
   return out;
 }
 
@@ -192,5 +260,41 @@ export async function readCommon(api: ArrClient, app: SourceApp, url: string, ex
     .map((m) => ({ host: m.host ?? '', remotePath: m.remotePath, localPath: m.localPath }));
   if (mappings.length) plan.remotePathMappings = mappings;
   plan.warnings.push(...maskedWarnings(plan));
-  return { plan, tagLabels };
+  return { plan, tagLabels, status };
+}
+
+/** Shared summary builder for fast *arr connection probes (no per-series/per-artist file queries). */
+export function buildArrProbe(
+  app: 'sonarr' | 'radarr' | 'lidarr',
+  plan: ImportPlan,
+  status: ArrStatus,
+  mediaCounts: Record<string, number>,
+): ArrProbeResult {
+  const counts: Record<string, number> = {};
+  const add = (k: string, n: number | undefined) => {
+    if (n && n > 0) counts[k] = n;
+  };
+  for (const [k, v] of Object.entries(mediaCounts)) add(k, v);
+  add('rootFolders', plan.rootFolders.length);
+  add('indexers', plan.indexers.length);
+  add('downloadClients', plan.downloadClients.length);
+  add('qualityProfiles', plan.qualityProfiles.length);
+  add('customFormats', plan.customFormats.length);
+  add('metadataProfiles', plan.metadataProfiles?.length);
+  add('tags', plan.tags.length);
+
+  const maskedSecrets = [...plan.indexers, ...plan.downloadClients].filter((p) => maskedFields(p).length).length;
+  const providers: ArrProbeResult['providers'] = [
+    ...plan.indexers.map((p) => ({ name: p.name, implementation: p.implementation, kind: 'indexer' as const })),
+    ...plan.downloadClients.map((p) => ({ name: p.name, implementation: p.implementation, kind: 'downloadClient' as const })),
+  ];
+  return {
+    app,
+    version: status.version,
+    ...(status.instanceName ? { instanceName: status.instanceName } : {}),
+    counts,
+    maskedSecrets,
+    providers,
+    warnings: plan.warnings,
+  };
 }

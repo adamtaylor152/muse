@@ -1,4 +1,17 @@
-import { alias, arrClient, labels, mapFile, mapLimit, readCommon, type ArrFile, type ArrOptions } from './arr.ts';
+import {
+  alias,
+  arrClient,
+  buildArrProbe,
+  labels,
+  mapFile,
+  mapLimit,
+  readCommon,
+  type ArrFile,
+  type ArrOptions,
+  type ArrProbeResult,
+  type StreamCallbacks,
+  type StreamResult,
+} from './arr.ts';
 import type { ImportPlan, PlanWork } from './types.ts';
 
 type RadarrMovie = {
@@ -26,12 +39,102 @@ type RadarrCollection = {
 };
 type RadarrExclusion = { tmdbId: number; movieTitle?: string; movieYear?: number };
 
+function mapMovieWork(m: RadarrMovie, files: ArrFile[], tagLabels: Map<number, string>): PlanWork {
+  return {
+    kind: 'movie',
+    title: m.title,
+    year: m.year || undefined,
+    monitored: m.monitored,
+    path: m.path,
+    rootFolder: m.rootFolderPath,
+    qualityProfileSourceId: m.qualityProfileId,
+    aliases: [...alias('tmdb', 'movie', m.tmdbId), ...alias('imdb', 'movie', m.imdbId)],
+    files: files.map((f) => mapFile(f, m.path)),
+    tags: labels(m.tags, tagLabels),
+    addedAt: m.added,
+  };
+}
+
+/** Fast connection check & lightweight library summary for Radarr (no per-movie file queries). */
+export async function probeRadarr(opts: ArrOptions): Promise<ArrProbeResult> {
+  const api = arrClient(opts, 'v3');
+  const [{ plan, status }, movies] = await Promise.all([
+    readCommon(api, 'radarr', opts.url),
+    api.get<RadarrMovie[]>('movie', { timeoutMs: 90_000 }),
+  ]);
+  const files = movies.filter((m) => Boolean(m.movieFile || m.hasFile)).length;
+  return buildArrProbe('radarr', plan, status, {
+    movies: movies.length,
+    files,
+  });
+}
+
+/** Streams a Radarr instance in bounded batches with deterministic checkpointing and pause/cancel support. */
+export async function streamRadarr(opts: ArrOptions, cb: StreamCallbacks): Promise<StreamResult> {
+  const api = arrClient(opts, 'v3');
+  const { plan, tagLabels } = await readCommon(api, 'radarr', opts.url);
+  const [movies, collections, exclusions] = await Promise.all([
+    api.get<RadarrMovie[]>('movie', { timeoutMs: 90_000 }),
+    api.optional<RadarrCollection[]>('collection', []),
+    api.all<RadarrExclusion>('exclusions'),
+  ]);
+  plan.collections = collections.map((c) => ({
+    title: c.title,
+    monitored: c.monitored,
+    aliases: alias('tmdb', 'collection', c.tmdbId),
+    rootFolder: c.rootFolderPath,
+    qualityProfileSourceId: c.qualityProfileId,
+    movies: (c.movies ?? []).map((m) => [...alias('tmdb', 'movie', m.tmdbId), ...alias('imdb', 'movie', m.imdbId)]),
+  }));
+  plan.exclusions = exclusions.map((x) => alias('tmdb', 'movie', x.tmdbId)).filter((a) => a.length);
+
+  const sorted = [...movies].sort((a, b) => a.id - b.id);
+  const totalFilesEstimate = sorted.filter((m) => Boolean(m.movieFile || m.hasFile)).length;
+  const batchSize = Math.max(1, cb.batchSize ?? 50);
+  const startIndex =
+    cb.afterSourceId !== undefined
+      ? sorted.findIndex((m) => m.id > cb.afterSourceId!)
+      : Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const effectiveStart = startIndex < 0 ? sorted.length : startIndex;
+  let lastSourceId = cb.afterSourceId;
+
+  await cb.onSettings?.({
+    plan,
+    totalItems: sorted.length,
+    totalFilesEstimate,
+    exclusions: plan.exclusions,
+  });
+
+  for (let i = effectiveStart; i < sorted.length; i += batchSize) {
+    const stop = (await cb.shouldStop?.()) ?? false;
+    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
+
+    const slice = sorted.slice(i, i + batchSize);
+    const works = await mapLimit(slice, 4, async (m, signal): Promise<PlanWork> => {
+      const files = m.movieFile ? [m.movieFile] : m.hasFile ? await api.get<ArrFile[]>(`moviefile?movieId=${m.id}`, { signal }) : [];
+      return mapMovieWork(m, files, tagLabels);
+    });
+
+    const processedItems = i + slice.length;
+    lastSourceId = slice[slice.length - 1]?.id ?? lastSourceId;
+    await cb.onBatch({
+      works,
+      processedItems,
+      totalItems: sorted.length,
+      lastSourceId,
+      lastTitle: slice[slice.length - 1]?.title,
+    });
+  }
+
+  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, lastSourceId, plan };
+}
+
 /** Reads a Radarr v4+ instance through API v3: movies with their files, collections and exclusions. */
 export async function readRadarr(opts: ArrOptions): Promise<ImportPlan> {
   const api = arrClient(opts, 'v3');
   const { plan, tagLabels } = await readCommon(api, 'radarr', opts.url);
   const [movies, collections, exclusions] = await Promise.all([
-    api.get<RadarrMovie[]>('movie'),
+    api.get<RadarrMovie[]>('movie', { timeoutMs: 90_000 }),
     api.optional<RadarrCollection[]>('collection', []),
     api.all<RadarrExclusion>('exclusions'),
   ]);
@@ -39,19 +142,7 @@ export async function readRadarr(opts: ArrOptions): Promise<ImportPlan> {
   plan.works = await mapLimit(movies, 4, async (m): Promise<PlanWork> => {
     // The movie list embeds its file; ask the moviefile endpoint only when it does not.
     const files = m.movieFile ? [m.movieFile] : m.hasFile ? await api.get<ArrFile[]>(`moviefile?movieId=${m.id}`) : [];
-    return {
-      kind: 'movie',
-      title: m.title,
-      year: m.year || undefined,
-      monitored: m.monitored,
-      path: m.path,
-      rootFolder: m.rootFolderPath,
-      qualityProfileSourceId: m.qualityProfileId,
-      aliases: [...alias('tmdb', 'movie', m.tmdbId), ...alias('imdb', 'movie', m.imdbId)],
-      files: files.map((f) => mapFile(f, m.path)),
-      tags: labels(m.tags, tagLabels),
-      addedAt: m.added,
-    };
+    return mapMovieWork(m, files, tagLabels);
   });
   plan.collections = collections.map((c) => ({
     title: c.title,

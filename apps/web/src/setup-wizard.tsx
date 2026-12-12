@@ -4,6 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { absolute, api, ApiError, useApi } from './api.ts';
 import { canDo, plexPopup, useMe } from './auth.tsx';
 import { desktopBridge, type MuseDesktopInfo } from './desktop.ts';
+import {
+  ImportQueuePanel,
+  ServiceQueueCollector,
+  stagedToEnqueuePayload,
+  useImportQueue,
+  type ImportQueueItem,
+  type ImportQueueSnapshot,
+  type StagedImportService,
+} from './import-queue.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Logo } from './logo.tsx';
 import { CopyBox, KindTag, StatusPill } from './settings.tsx';
@@ -108,20 +117,6 @@ type Preset = {
   [key: string]: unknown;
 };
 
-type TautulliUser = { userId: string; username: string; friendlyName?: string; plays: number };
-
-type ImportPreview = {
-  id: string;
-  app?: string;
-  counts: Record<string, number>;
-  maskedSecrets: number;
-  existing: number;
-  unsupported: string[];
-  matchedPct?: number;
-  span?: { from: string; to: string };
-  unmatchedUsers?: TautulliUser[];
-};
-
 type HardlinkReport = {
   roots: { id: string; path: string; kind: string; exists: boolean; dev: number | null }[];
   mappings: { id: string; clientId: string | null; clientName: string; remote: string; local: string; exists: boolean; dev: number | null }[];
@@ -161,31 +156,6 @@ const PRESET_DESC: Record<string, string> = {
   portableMusic: 'Compact MP3 320 / V0, AAC, or Opus files tuned for phones and modest storage.',
 };
 
-const IMPORT_APPS = [
-  ['sonarr', 'Sonarr', 'http://127.0.0.1:8989'],
-  ['radarr', 'Radarr', 'http://127.0.0.1:7878'],
-  ['lidarr', 'Lidarr', 'http://127.0.0.1:8686'],
-  ['seerr', 'Seerr / Overseerr', ''],
-  ['tautulli', 'Tautulli', ''],
-] as const;
-
-type ImportAppId = (typeof IMPORT_APPS)[number][0];
-
-const COUNT_LABEL: Record<string, string> = {
-  movies: 'movies',
-  series: 'shows',
-  artists: 'artists',
-  albums: 'albums',
-  files: 'files',
-  rootFolders: 'folders',
-  indexers: 'indexers',
-  downloadClients: 'download clients',
-  qualityProfiles: 'quality targets',
-  users: 'people',
-  requests: 'requests',
-  plays: 'plays',
-};
-
 const DOWNLOAD_CLIENTS: { id: string; name: string; auth: 'user' | 'key' | 'password'; placeholder: string; musicOnly?: boolean }[] = [
   { id: 'qbittorrent', name: 'qBittorrent', auth: 'user', placeholder: 'http://127.0.0.1:8080' },
   { id: 'sabnzbd', name: 'SABnzbd', auth: 'key', placeholder: 'http://127.0.0.1:8080' },
@@ -222,11 +192,13 @@ export function SetupWizard() {
   const desktop = desktopBridge();
   const { data: onboarding, error: onboardingError, reload: reloadOnboarding } = useApi<OnboardingState>(admin ? '/system/onboarding' : null, ['activity']);
   const { data: presets } = useApi<Preset[]>(admin ? '/quality/presets' : null);
+  const { queue: importQueue, setQueue: setImportQueue } = useImportQueue(admin);
 
   const [hydrated, setHydrated] = useState(false);
   const [path, setPath] = useState<WizardPath>('fresh');
   const [step, setStep] = useState<StepId>('start');
   const [media, setMedia] = useState<WizardMedia[]>(['movie', 'tv', 'music']);
+  const [stagedImports, setStagedImports] = useState<StagedImportService[]>([]);
   const [openInteractiveImport, setOpenInteractiveImport] = useState(false);
   const [detected, setDetected] = useState<DetectedLocalService[]>([]);
   const [probing, setProbing] = useState(false);
@@ -613,9 +585,16 @@ export function SetupWizard() {
 
             {step === 'import' && (
               <ImportStep
+                media={media}
                 detected={detectedImports}
                 servers={summary?.servers ?? []}
-                onChanged={reloadOnboarding}
+                staged={stagedImports}
+                onStagedChange={setStagedImports}
+                queue={importQueue}
+                onQueueChange={(next) => {
+                  setImportQueue(next);
+                  reloadOnboarding();
+                }}
                 onBack={() => goStep('start')}
                 onNext={() => goStep('server')}
               />
@@ -667,7 +646,10 @@ export function SetupWizard() {
             {step === 'ready' && (
               <ReadyStep
                 media={media}
+                path={path}
                 onboarding={onboarding}
+                importQueue={importQueue}
+                onImportQueueChange={setImportQueue}
                 desktopInfo={desktopInfo}
                 desktopRestartNeeded={desktopRestartNeeded}
                 desktopSaving={desktopSaving}
@@ -813,378 +795,109 @@ function StartStep({
   );
 }
 
-// ---------- Step 2 (Migrator): Import from *arr / Seerr / Tautulli ----------
+// ---------- Step 2 (Migrator): Multi-Service API Key Collector & Sequential Background Import Queue ----------
 
 function ImportStep({
+  media,
   detected,
   servers,
-  onChanged,
+  staged,
+  onStagedChange,
+  queue,
+  onQueueChange,
   onBack,
   onNext,
 }: {
+  media: WizardMedia[];
   detected: DetectedLocalService[];
   servers: { id: string; kind: string; name: string }[];
-  onChanged: () => void;
+  staged: StagedImportService[];
+  onStagedChange: (next: StagedImportService[]) => void;
+  queue: ImportQueueSnapshot | null;
+  onQueueChange: (next: ImportQueueSnapshot) => void;
   onBack: () => void;
   onNext: () => void;
 }) {
-  const [app, setApp] = useState<ImportAppId>(() => {
-    const first = detected[0]?.kind;
-    return IMPORT_APPS.some(([id]) => id === first) ? (first as ImportAppId) : 'sonarr';
-  });
-  const [url, setUrl] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [configDir, setConfigDir] = useState('');
-  const [databaseUrl, setDatabaseUrl] = useState('');
-  const [dbPath, setDbPath] = useState('');
-  const plexServers = useMemo(() => servers.filter((s) => s.kind === 'plex'), [servers]);
-  const [serverId, setServerId] = useState(() => plexServers[0]?.id ?? '');
-  const [userMap, setUserMap] = useState<Record<string, string>>({});
-  const [customUserMap, setCustomUserMap] = useState<Record<string, boolean>>({});
-  const [keepSyncing, setKeepSyncing] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [error, setError] = useState<string>();
-  const [previewState, setPreviewState] = useState<{ sourceApp: ImportAppId; data: ImportPreview } | null>(null);
-  const [queued, setQueued] = useState<{ app: string; summary: string }[]>([]);
-  const previewReqRef = useRef(0);
-  const urlTouchedRef = useRef(false);
+  const [launchingNext, setLaunchingNext] = useState(false);
+  const [launchError, setLaunchError] = useState<string>();
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
-  const { data: users } = useApi<{ id: string; username: string; plexId?: string | null }[]>(app === 'tautulli' ? '/users' : null);
+  const hasLiveWork = (queue?.summary.running ?? 0) + (queue?.summary.queued ?? 0) + (queue?.summary.paused ?? 0) > 0;
+  const hasAnyQueued = (queue?.items.length ?? 0) > 0;
 
-  // Keep the selected Tautulli Plex server synchronized to an explicit server ID so preview/upload match what is shown.
-  useEffect(() => {
-    if (plexServers.length === 0) {
-      if (serverId) setServerId('');
-    } else if (!plexServers.some((s) => s.id === serverId)) {
-      setServerId(plexServers[0]!.id);
+  const handleContinue = async () => {
+    if (launchingNext) return;
+    if (staged.length === 0) {
+      onNext();
+      return;
     }
-  }, [plexServers, serverId]);
-
-  const effectiveServerId = serverId || plexServers[0]?.id || '';
-
-  const detectedForApp = detected.find((d) => d.kind === app);
-
-  const selectApp = (next: ImportAppId) => {
-    if (applying) return;
-    previewReqRef.current += 1;
-    urlTouchedRef.current = false;
-    setApp(next);
-    setError(undefined);
-    setPreviewState(null);
-    setUserMap({});
-    setCustomUserMap({});
-    setBusy(false);
-    setApiKey('');
-    setDatabaseUrl('');
-    const hit = detected.find((d) => d.kind === next);
-    setUrl(hit?.url ?? '');
-  };
-
-  // Prefill untouched URL if loopback detection finishes after mount.
-  useEffect(() => {
-    if (!urlTouchedRef.current && !url && detectedForApp?.url) {
-      setUrl(detectedForApp.url);
-    }
-  }, [detectedForApp?.url, url]);
-
-  const runPreview = async (e: FormEvent) => {
-    e.preventDefault();
-    const reqId = ++previewReqRef.current;
-    const sourceApp = app;
-    setBusy(true);
-    setError(undefined);
+    const snapshot = staged;
+    const sentIds = new Set(snapshot.map((s) => s.localId));
+    setLaunchingNext(true);
+    setLaunchError(undefined);
     try {
-      const body = sourceApp === 'seerr'
-        ? { app: sourceApp, configDir: configDir.trim(), ...(databaseUrl.trim() ? { databaseUrl: databaseUrl.trim() } : {}) }
-        : sourceApp === 'tautulli'
-          ? { app: sourceApp, dbPath: dbPath.trim(), ...(effectiveServerId ? { serverId: effectiveServerId } : {}) }
-          : { app: sourceApp, url: url.trim(), apiKey: apiKey.trim() };
-      const res = await api<ImportPreview>('/import/preview', { json: body });
-      if (previewReqRef.current !== reqId) return;
-      setUserMap({});
-      setCustomUserMap({});
-      setPreviewState({ sourceApp, data: res });
-    } catch (err) {
-      if (previewReqRef.current !== reqId) return;
-      setError((err as Error).message);
-    } finally {
-      if (previewReqRef.current === reqId) setBusy(false);
-    }
-  };
-
-  const uploadTautulli = async (file: File) => {
-    const reqId = ++previewReqRef.current;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const qs = effectiveServerId ? `?serverId=${encodeURIComponent(effectiveServerId)}` : '';
-      const res = await fetch(`api/import/tautulli/upload${qs}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/octet-stream' },
-        body: file,
+      const shouldStartNow = !(hasLiveWork && queue?.paused);
+      const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot }>('/import/queue', {
+        json: { items: stagedToEnqueuePayload(snapshot), startImmediately: shouldStartNow },
       });
-      const data = await res.json();
-      if (previewReqRef.current !== reqId) return;
-      if (!res.ok) throw new Error(data.error || 'Upload failed');
-      setUserMap({});
-      setCustomUserMap({});
-      setPreviewState({ sourceApp: 'tautulli', data: data as ImportPreview });
+      onStagedChange(staged.filter((s) => !sentIds.has(s.localId)));
+      onQueueChange(res.queue);
+      toast(
+        shouldStartNow
+          ? `Queued ${res.added.length} service${res.added.length === 1 ? '' : 's'} — importing one after another in the background.`
+          : `Appended ${res.added.length} service${res.added.length === 1 ? '' : 's'} to the paused queue.`,
+      );
+      if (mountedRef.current) onNext();
     } catch (err) {
-      if (previewReqRef.current !== reqId) return;
-      setError((err as Error).message);
+      if (mountedRef.current) setLaunchError((err as Error).message);
     } finally {
-      if (previewReqRef.current === reqId) setBusy(false);
+      if (mountedRef.current) setLaunchingNext(false);
     }
   };
-
-  const applyImport = async () => {
-    if (!previewState) return;
-    const opGen = previewReqRef.current;
-    const { sourceApp, data: preview } = previewState;
-    const isTautulli = preview.app === 'tautulli' || sourceApp === 'tautulli';
-    const cleanUserMap = Object.fromEntries(
-      Object.entries(userMap)
-        .map(([k, v]): [string, string] => [k, v.trim()])
-        .filter(([, v]) => v.length > 0),
-    );
-    setBusy(true);
-    setApplying(true);
-    setError(undefined);
-    try {
-      await api(`/import/${preview.id}/apply`, {
-        json: isTautulli ? { userMap: cleanUserMap } : { keepSyncing },
-      });
-      const label = IMPORT_APPS.find(([id]) => id === sourceApp)?.[1] ?? sourceApp;
-      const topCounts = Object.entries(preview.counts)
-        .filter(([, n]) => n > 0)
-        .slice(0, 3)
-        .map(([k, n]) => `${n.toLocaleString()} ${COUNT_LABEL[k] ?? k}`)
-        .join(', ');
-      setQueued((q) => [...q, { app: label, summary: topCounts || 'Queued in background' }]);
-      toast(`Started importing from ${label}.`);
-      onChanged();
-      if (previewReqRef.current === opGen) {
-        setPreviewState(null);
-        setUserMap({});
-        setCustomUserMap({});
-        setApiKey('');
-      }
-    } catch (err) {
-      if (previewReqRef.current === opGen) setError((err as Error).message);
-    } finally {
-      setApplying(false);
-      if (previewReqRef.current === opGen) setBusy(false);
-    }
-  };
-
-  const preview = previewState?.data ?? null;
-  const previewLabel = previewState ? (IMPORT_APPS.find(([id]) => id === previewState.sourceApp)?.[1] ?? previewState.sourceApp) : '';
 
   return (
-    <section className="wizard-card" aria-labelledby="wiz-import-title">
+    <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-import-title">
       <div className="wizard-head">
-        <span className="page-kicker">Migration · Read-only dry run</span>
-        <h1 id="wiz-import-title">Bring over your existing apps</h1>
+        <span className="page-kicker">Migration · Background sequential queue</span>
+        <h1 id="wiz-import-title">Connect your existing apps &amp; queue imports</h1>
         <p className="muted">
-          Muse 360 reads your existing apps without modifying them, previews everything first, and imports libraries, folders, quality rules, indexers, and clients automatically.
+          Enter the URL and API key for each service you want to bring over. We verify each connection in seconds and queue them strictly one after another in the background — even 300,000+ episode libraries won’t keep you waiting on this screen.
         </p>
       </div>
 
-      {queued.length > 0 && (
-        <div className="wizard-done-list">
-          {queued.map((q, idx) => (
-            <div key={`${q.app}-${idx}`} className="wizard-done-item">
-              <StatusPill tone="ok">Importing</StatusPill>
-              <strong>{q.app}</strong>
-              <small className="muted">{q.summary}</small>
-            </div>
-          ))}
-        </div>
-      )}
+      <ServiceQueueCollector
+        detected={detected}
+        servers={servers}
+        mediaFocus={media}
+        liveQueue={queue}
+        staged={staged}
+        onStagedChange={onStagedChange}
+        onEnqueued={onQueueChange}
+        busyExternal={launchingNext}
+      />
 
-      <div className="chips" role="group" aria-label="Source app">
-        {IMPORT_APPS.map(([id, label]) => {
-          const hit = detected.find((d) => d.kind === id);
-          return (
-            <button key={id} type="button" aria-pressed={app === id} disabled={applying} onClick={() => selectApp(id)}>
-              {label}{hit ? ' ●' : ''}
-            </button>
-          );
-        })}
-      </div>
+      <ImportQueuePanel
+        queue={queue}
+        onChanged={onQueueChange}
+        showLeaveHint
+      />
 
-      {!preview ? (
-        <div className="wizard-subpanel">
-          {app === 'tautulli' && plexServers.length === 0 ? (
-            <div className="callout">
-              <strong>Connect Plex first for Tautulli history</strong>
-              <small className="muted">Tautulli plays attach to your Plex server. Connect Plex in the next step, then you can upload <code>tautulli.db</code> anytime in Settings → Move from another app.</small>
-            </div>
-          ) : app === 'tautulli' ? (
-            <div className="settings-stack">
-              {plexServers.length > 1 && (
-                <label className="field">
-                  <span className="field-label">Plex server for imported plays</span>
-                  <select value={effectiveServerId} onChange={(e) => setServerId(e.target.value)}>
-                    {plexServers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                  </select>
-                </label>
-              )}
-              <form className="form" onSubmit={runPreview}>
-                <label className="field">
-                  <span className="field-label">Path to tautulli.db</span>
-                  <input className="input-mono" value={dbPath} onChange={(e) => setDbPath(e.target.value)} placeholder="/config/tautulli/tautulli.db" required />
-                </label>
-                {error && <p className="form-error" role="alert">{error}</p>}
-                <div className="toolbar">
-                  <button className="pill pill-white" disabled={busy}>{busy ? 'Reading…' : 'Preview import'}</button>
-                  <label className="pill pill-glass file-pick">
-                    Upload tautulli.db instead
-                    <input type="file" accept=".db,.sqlite,.sqlite3" disabled={busy} onChange={(e) => e.target.files?.[0] && void uploadTautulli(e.target.files[0])} />
-                  </label>
-                </div>
-              </form>
-            </div>
-          ) : app === 'seerr' ? (
-            <form className="form" onSubmit={runPreview}>
-              <label className="field">
-                <span className="field-label">Seerr / Overseerr config folder</span>
-                <input className="input-mono" value={configDir} onChange={(e) => setConfigDir(e.target.value)} placeholder="/config/seerr" required />
-                <small className="muted">The folder containing <code>settings.json</code> and <code>db/db.sqlite3</code>.</small>
-              </label>
-              <label className="field">
-                <span className="field-label">Postgres URL (only if Seerr uses Postgres)</span>
-                <input type="password" value={databaseUrl} onChange={(e) => setDatabaseUrl(e.target.value)} placeholder="postgres://user:pass@host:5432/seerr" />
-                <small className="muted">Leave empty for standard SQLite Seerr / Overseerr installs.</small>
-              </label>
-              {error && <p className="form-error" role="alert">{error}</p>}
-              <div className="form-actions">
-                <button className="pill pill-white" disabled={busy}>{busy ? 'Reading…' : 'Preview import'}</button>
-              </div>
-            </form>
-          ) : (
-            <form className="form" onSubmit={runPreview}>
-              {detectedForApp && (
-                <div className="wizard-detect-inline">
-                  <StatusPill tone="ok">Detected locally</StatusPill>
-                  <small className="muted">{detectedForApp.detail ?? detectedForApp.url}</small>
-                </div>
-              )}
-              <div className="field-grid">
-                <label className="field">
-                  <span className="field-label">{IMPORT_APPS.find(([id]) => id === app)![1]} address</span>
-                  <input
-                    type="url"
-                    value={url}
-                    onChange={(e) => { urlTouchedRef.current = true; setUrl(e.target.value); }}
-                    placeholder={IMPORT_APPS.find(([id]) => id === app)![2]}
-                    required
-                  />
-                </label>
-                <label className="field">
-                  <span className="field-label">API key</span>
-                  <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Settings → General in the old app" required />
-                </label>
-              </div>
-              {error && <p className="form-error" role="alert">{error}</p>}
-              <div className="form-actions">
-                <button className="pill pill-white" disabled={busy}>{busy ? 'Connecting…' : 'Preview import'}</button>
-              </div>
-            </form>
-          )}
-        </div>
-      ) : (
-        <div className="wizard-subpanel">
-          <div className="subcard-head">
-            <strong>Ready to bring over from {previewLabel}</strong>
-            <StatusPill tone="info">Dry run</StatusPill>
-          </div>
-          <ul className="counts">
-            {Object.entries(preview.counts)
-              .filter(([, n]) => n > 0)
-              .map(([k, n]) => (
-                <li key={k}><strong>{n.toLocaleString()}</strong> {COUNT_LABEL[k] ?? k}</li>
-              ))}
-          </ul>
-          {preview.unmatchedUsers && preview.unmatchedUsers.length > 0 && (
-            <div className="panel-sub">
-              <p className="muted">Unmatched Tautulli accounts (optional — leave blank to keep as their own Plex account):</p>
-              <div className="field-grid">
-                {preview.unmatchedUsers.map((u) => {
-                  const isCustom = Boolean(customUserMap[u.userId]);
-                  const currentVal = userMap[u.userId] ?? '';
-                  const selectVal = isCustom ? '__custom__' : currentVal;
-                  return (
-                    <label key={u.userId} className="stacked-field">
-                      {u.friendlyName || u.username} ({u.plays.toLocaleString()} plays)
-                      <select
-                        value={selectVal}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          if (v === '__custom__') {
-                            setCustomUserMap((prev) => ({ ...prev, [u.userId]: true }));
-                            setUserMap((prev) => ({ ...prev, [u.userId]: '' }));
-                          } else {
-                            setCustomUserMap((prev) => ({ ...prev, [u.userId]: false }));
-                            setUserMap((prev) => ({ ...prev, [u.userId]: v }));
-                          }
-                        }}
-                      >
-                        <option value="">Keep as separate Plex account</option>
-                        {(users ?? []).map((mu) => {
-                          const accountId = mu.plexId || `muse:${mu.id}`;
-                          return (
-                            <option key={mu.id} value={accountId}>
-                              {mu.username}{mu.plexId ? ` (Plex ${mu.plexId})` : ''}
-                            </option>
-                          );
-                        })}
-                        <option value="__custom__">Enter Plex ID manually…</option>
-                      </select>
-                      {isCustom && (
-                        <input
-                          className="input-mono"
-                          placeholder="Explicit Plex account ID"
-                          value={currentVal}
-                          onChange={(e) => setUserMap((prev) => ({ ...prev, [u.userId]: e.target.value }))}
-                        />
-                      )}
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-          {preview.maskedSecrets > 0 && (
-            <div className="callout callout-warn">
-              {preview.maskedSecrets} indexer{preview.maskedSecrets === 1 ? '' : 's'} or download client{preview.maskedSecrets === 1 ? '' : 's'} have masked passwords that the old app won’t export. They’ll be added paused so you can re-enter passwords in Settings or the Downloads step.
-            </div>
-          )}
-          {preview.app !== 'tautulli' && previewState?.sourceApp !== 'tautulli' && (
-            <label className="setting-row is-switch switch">
-              <span className="setting-row-main">
-                <span className="setting-row-title">Keep syncing every 30 minutes</span>
-                <small className="muted">Run Muse 360 safely side by side with your old app until you’re ready to switch over.</small>
-              </span>
-              <input type="checkbox" checked={keepSyncing} onChange={(e) => setKeepSyncing(e.target.checked)} />
-            </label>
-          )}
-          {error && <p className="form-error" role="alert">{error}</p>}
-          <div className="form-actions">
-            <button type="button" className="pill pill-brand" disabled={busy} onClick={() => void applyImport()}>
-              {busy ? 'Starting import…' : 'Start import'}
-            </button>
-            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => { previewReqRef.current += 1; setPreviewState(null); setUserMap({}); setCustomUserMap({}); }}>Back</button>
-          </div>
-        </div>
-      )}
+      {launchError && <p className="form-error" role="alert">{launchError}</p>}
 
       <footer className="wizard-foot">
-        <button type="button" className="pill pill-glass" onClick={onBack}>← Back</button>
+        <button type="button" className="pill pill-glass" disabled={launchingNext} onClick={onBack}>← Back</button>
         <div className="wizard-foot-right">
-          <button type="button" className="pill pill-white" onClick={onNext}>
-            {queued.length > 0 ? 'Continue →' : 'Skip for now →'}
+          <button type="button" className={staged.length > 0 ? 'pill pill-brand' : 'pill pill-white'} disabled={launchingNext} onClick={() => void handleContinue()}>
+            {launchingNext
+              ? 'Queuing imports…'
+              : staged.length > 0
+                ? `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'} & continue →`
+                : hasLiveWork
+                  ? 'Continue while importing →'
+                  : hasAnyQueued
+                    ? 'Continue →'
+                    : 'Skip for now →'}
           </button>
         </div>
       </footer>
@@ -2769,7 +2482,10 @@ function DownloadsStep({
 
 function ReadyStep({
   media,
+  path,
   onboarding,
+  importQueue,
+  onImportQueueChange,
   desktopInfo,
   desktopRestartNeeded,
   desktopSaving,
@@ -2782,7 +2498,10 @@ function ReadyStep({
   onChanged,
 }: {
   media: WizardMedia[];
+  path: WizardPath;
   onboarding?: OnboardingState;
+  importQueue: ImportQueueSnapshot | null;
+  onImportQueueChange: (next: ImportQueueSnapshot) => void;
   desktopInfo: MuseDesktopInfo | null;
   desktopRestartNeeded: boolean;
   desktopSaving: boolean;
@@ -2858,8 +2577,22 @@ function ReadyStep({
     media.includes('music') ? (defaultMusic ?? 'Lossless Music') : null,
   ].filter(Boolean).join(' · ');
 
+  const iqSummary = importQueue?.summary;
+  const iqActive = (iqSummary?.running ?? 0) + (iqSummary?.queued ?? 0) + (iqSummary?.paused ?? 0);
   const summaryRows: { label: string; ok: boolean; value: string; jump: StepId }[] = [
     { label: 'Media focus', ok: true, value: media.map((m) => (m === 'movie' ? 'Movies' : m === 'tv' ? 'TV' : 'Music')).join(' · '), jump: 'start' },
+    ...(path === 'migrate' || (iqSummary?.total ?? 0) > 0
+      ? [{
+          label: 'Background imports',
+          ok: (iqSummary?.total ?? 0) > 0 && (iqSummary?.failed ?? 0) === 0,
+          value: iqActive > 0
+            ? `${iqSummary!.completed}/${iqSummary!.total - iqSummary!.cancelled} done · ${iqSummary!.pct}%`
+            : (iqSummary?.completed ?? 0) > 0
+              ? `${iqSummary!.completed} service${iqSummary!.completed === 1 ? '' : 's'} imported`
+              : 'None queued',
+          jump: 'import' as StepId,
+        }]
+      : []),
     { label: 'Media servers', ok: (counts?.servers ?? 0) > 0, value: counts?.servers ? `${counts.servers} connected` : 'Skipped (connect anytime)', jump: 'server' },
     { label: 'Library folders', ok: (counts?.folders ?? 0) > 0, value: counts?.folders ? `${counts.folders} folder${counts.folders === 1 ? '' : 's'}` : 'Skipped (add anytime)', jump: 'library' },
     { label: 'Quality defaults', ok: true, value: qualitySummary || '1080p Balanced', jump: 'library' },
@@ -2881,9 +2614,13 @@ function ReadyStep({
         <span className="page-kicker">All set</span>
         <h1 id="wiz-ready-title">Muse 360 is ready</h1>
         <p className="muted">
-          Any folder scans, media server syncs, or imports you kicked off are already running in the background. You can always adjust or resume anything from Settings.
+          Any folder scans, media server syncs, or queued app imports are already running in the background. You can watch live progress from the top bar or Settings at any time.
         </p>
       </div>
+
+      {importQueue && importQueue.items.length > 0 && (
+        <ImportQueuePanel queue={importQueue} onChanged={onImportQueueChange} compact />
+      )}
 
       <div className="wizard-summary-grid">
         {summaryRows.map((r) => (

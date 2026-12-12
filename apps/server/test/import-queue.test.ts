@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { after, before, test } from 'node:test';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { processNextImportQueueItem, recoverStuckImportQueue } from '../src/import-queue.ts';
+import { skip, testDb, url } from './db.ts';
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+before(async () => { if (url) ({ db, drop } = await testDb('importqueue')); });
+after(async () => { if (url) await drop(); });
+
+function makeMockArrFetch(opts: { failSonarr?: boolean; episodeFilesPerSeries?: number } = {}) {
+  const calls: string[] = [];
+  const epCount = opts.episodeFilesPerSeries ?? 3;
+  const fetchImpl = (async (input: string | URL) => {
+    const u = new URL(String(input));
+    const host = u.hostname;
+    const path = u.pathname.replace(/^\/api\/v[13]\//, '') + u.search;
+    calls.push(`${host}:${path}`);
+
+    if (host === 'sonarr') {
+      if (opts.failSonarr && path.startsWith('episodefile')) {
+        return new Response('Sonarr temporary error', { status: 503 });
+      }
+      if (path === 'system/status') return Response.json({ appName: 'Sonarr', instanceName: 'Sonarr Main', version: '4.0.14' });
+      if (path === 'rootfolder') return Response.json([{ path: '/tv', freeSpace: 500_000_000_000 }]);
+      if (path === 'series') {
+        return Response.json([
+          {
+            id: 10,
+            title: 'The Expanse',
+            year: 2015,
+            tvdbId: 280619,
+            tmdbId: 63639,
+            monitored: true,
+            path: '/tv/The Expanse',
+            rootFolderPath: '/tv',
+            seasons: [{ seasonNumber: 1, monitored: true, statistics: { episodeFileCount: epCount, episodeCount: epCount + 5 } }],
+            statistics: { seasonCount: 1, episodeFileCount: epCount, totalEpisodeCount: epCount + 5 },
+          },
+          {
+            id: 20,
+            title: 'Andor',
+            year: 2022,
+            tvdbId: 393199,
+            tmdbId: 83867,
+            monitored: true,
+            path: '/tv/Andor',
+            rootFolderPath: '/tv',
+            seasons: [{ seasonNumber: 1, monitored: true, statistics: { episodeFileCount: epCount, episodeCount: epCount + 5 } }],
+            statistics: { seasonCount: 1, episodeFileCount: epCount, totalEpisodeCount: epCount + 5 },
+          },
+        ]);
+      }
+      if (path.startsWith('episodefile?seriesId=')) {
+        const sid = Number(u.searchParams.get('seriesId'));
+        const prefix = sid === 10 ? '/tv/The Expanse' : '/tv/Andor';
+        const files = Array.from({ length: epCount }, (_, i) => ({
+          path: `${prefix}/Season 01/Show - S01E${String(i + 1).padStart(3, '0')}.mkv`,
+          size: 1_500_000_000,
+          sceneName: `Show.S01E${String(i + 1).padStart(3, '0')}.1080p.WEB-DL`,
+        }));
+        return Response.json(files);
+      }
+      if (path.startsWith('importlistexclusion/paged')) return Response.json({ page: 1, pageSize: 250, totalRecords: 0, records: [] });
+      return Response.json([]);
+    }
+
+    if (host === 'radarr') {
+      if (path === 'system/status') return Response.json({ appName: 'Radarr', instanceName: 'Radarr 4K', version: '5.10.0' });
+      if (path === 'rootfolder') return Response.json([{ path: '/movies', freeSpace: 900_000_000_000 }]);
+      if (path === 'movie') {
+        return Response.json([
+          {
+            id: 1,
+            title: 'Dune',
+            year: 2021,
+            tmdbId: 438631,
+            monitored: true,
+            path: '/movies/Dune (2021)',
+            rootFolderPath: '/movies',
+            hasFile: true,
+            movieFile: { path: '/movies/Dune (2021)/Dune (2021).mkv', size: 25_000_000_000 },
+          },
+          {
+            id: 2,
+            title: 'Arrival',
+            year: 2016,
+            tmdbId: 329865,
+            monitored: true,
+            path: '/movies/Arrival (2016)',
+            rootFolderPath: '/movies',
+            hasFile: true,
+            movieFile: { path: '/movies/Arrival (2016)/Arrival (2016).mkv', size: 12_000_000_000 },
+          },
+        ]);
+      }
+      if (path.startsWith('exclusions/paged')) return Response.json({ page: 1, pageSize: 250, totalRecords: 0, records: [] });
+      return Response.json([]);
+    }
+
+    return new Response('Not found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  return { fetch: fetchImpl, calls };
+}
+
+test('fast probe, batch enqueue, reorder, sequential execution (with 600+ files chunking), and secret redaction', { skip }, async () => {
+  const mock = makeMockArrFetch({ episodeFilesPerSeries: 550 }); // 1,100 episode files across 2 shows (> FILE_INSERT_CHUNK)
+  const app = buildApp({ db, fetch: mock.fetch });
+
+  // 1. Fast probe Sonarr & Radarr without querying episodefile/moviefile
+  const probeSonarrRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/probe',
+    payload: { app: 'sonarr', url: 'http://sonarr:8989', apiKey: 'super-secret-sonarr-key' },
+  });
+  assert.equal(probeSonarrRes.statusCode, 200, probeSonarrRes.body);
+  const sp = probeSonarrRes.json();
+  assert.equal(sp.ok, true);
+  assert.equal(sp.label, 'Sonarr Main');
+  assert.equal(sp.counts.series, 2);
+  assert.equal(sp.counts.files, 1100);
+  assert.equal(sp.counts.episodes, 1110);
+  assert.ok(!mock.calls.some((c) => c.includes('episodefile')), 'probe must never query episodefile');
+
+  // Reject embedded URL credentials cleanly
+  const badUrlRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/probe',
+    payload: { app: 'sonarr', url: 'http://admin:hunter2@sonarr:8989', apiKey: 'key' },
+  });
+  assert.equal(badUrlRes.statusCode, 400);
+  assert.ok(!badUrlRes.body.includes('hunter2'));
+
+  const probeRadarrRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/probe',
+    payload: { app: 'radarr', url: 'http://radarr:7878', apiKey: 'super-secret-radarr-key' },
+  });
+  assert.equal(probeRadarrRes.statusCode, 200, probeRadarrRes.body);
+  const rp = probeRadarrRes.json();
+  assert.equal(rp.label, 'Radarr 4K');
+  assert.equal(rp.counts.movies, 2);
+
+  // 2. Batch enqueue both services in one wizard action
+  const enqueueRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/queue',
+    payload: {
+      items: [
+        { app: 'sonarr', label: sp.label, url: 'http://sonarr:8989', apiKey: 'super-secret-sonarr-key', keepSyncing: true, estimatedCounts: sp.counts },
+        { app: 'radarr', label: rp.label, url: 'http://radarr:7878', apiKey: 'super-secret-radarr-key', keepSyncing: false, estimatedCounts: rp.counts },
+      ],
+    },
+  });
+  assert.equal(enqueueRes.statusCode, 201, enqueueRes.body);
+  const { added, queue } = enqueueRes.json();
+  assert.equal(added.length, 2);
+  assert.equal(queue.summary.queued, 2);
+  assert.ok(!enqueueRes.body.includes('super-secret-sonarr-key'), 'API key must never appear in response');
+  assert.ok(!enqueueRes.body.includes('super-secret-radarr-key'), 'API key must never appear in response');
+
+  // Duplicate active service rejected with 409
+  const dupRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/queue',
+    payload: { app: 'sonarr', url: 'http://sonarr:8989/', apiKey: 'super-secret-sonarr-key' },
+  });
+  assert.equal(dupRes.statusCode, 409);
+
+  // Verify credentials are sealed in Postgres
+  const rawDb = await db.query<{ raw: string }>(`select source_config::text as raw from import_queue`);
+  for (const r of rawDb.rows) {
+    assert.ok(!r.raw.includes('super-secret-sonarr-key'), 'API key must be encrypted in Postgres');
+    assert.ok(!r.raw.includes('super-secret-radarr-key'), 'API key must be encrypted in Postgres');
+  }
+
+  // 3. Reorder: move Radarr ahead of Sonarr
+  const reorderRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/queue/reorder',
+    payload: { ids: [added[1].id, added[0].id] },
+  });
+  assert.equal(reorderRes.statusCode, 200);
+  assert.equal(reorderRes.json().items[0].app, 'radarr');
+  assert.equal(reorderRes.json().items[1].app, 'sonarr');
+
+  // 4. Process strictly one service at a time: first Radarr
+  assert.equal(await processNextImportQueueItem(db, mock.fetch), true);
+  let snap = (await app.inject({ url: '/api/import/queue' })).json();
+  assert.equal(snap.items[0].status, 'completed');
+  assert.equal(snap.items[0].app, 'radarr');
+  assert.equal(snap.items[0].progress.worksCreated, 2);
+  assert.equal(snap.items[1].status, 'queued', 'Sonarr waits until Radarr completes');
+
+  // 5. Process second service: Sonarr (1,100 episode files across 2 shows)
+  assert.equal(await processNextImportQueueItem(db, mock.fetch), true);
+  snap = (await app.inject({ url: '/api/import/queue' })).json();
+  assert.equal(snap.items[1].status, 'completed');
+  assert.equal(snap.items[1].progress.worksCreated, 2);
+  assert.equal(snap.items[1].progress.processedFiles, 1100);
+  assert.equal(snap.summary.pct, 100);
+
+  // Verify database contents and side-by-side sync registration (Sonarr yes, Radarr no)
+  const fileCount = (await db.query<{ n: number }>(`select count(*)::int as n from file`)).rows[0]!.n;
+  assert.equal(fileCount, 1102);
+  const syncSources = (await app.inject({ url: '/api/import/sync' })).json();
+  assert.equal(syncSources.length, 1);
+  assert.equal(syncSources[0].app, 'sonarr');
+
+  // Idle queue returns false
+  assert.equal(await processNextImportQueueItem(db, mock.fetch), false);
+
+  // Clear finished items
+  const cleared = await app.inject({ method: 'DELETE', url: '/api/import/queue/completed' });
+  assert.equal(cleared.statusCode, 200);
+  assert.equal(cleared.json().items.length, 0);
+
+  await app.close();
+});
+
+test('failure isolation, retry, pause/resume, cancel, and crash recovery', { skip }, async () => {
+  const failingMock = makeMockArrFetch({ failSonarr: true });
+  const healthyMock = makeMockArrFetch({ failSonarr: false });
+  const app = buildApp({ db, fetch: failingMock.fetch });
+
+  // Enqueue Sonarr (will fail) followed by Radarr (must still succeed)
+  const enq = await app.inject({
+    method: 'POST',
+    url: '/api/import/queue',
+    payload: {
+      items: [
+        { app: 'sonarr', label: 'Sonarr Flaky', url: 'http://sonarr:8989', apiKey: 'key-1', keepSyncing: false },
+        { app: 'radarr', label: 'Radarr Good', url: 'http://radarr:7878', apiKey: 'key-2', keepSyncing: false },
+      ],
+    },
+  });
+  assert.equal(enq.statusCode, 201);
+  const [sonarrItem, radarrItem] = enq.json().added;
+
+  // Global pause blocks processing
+  await app.inject({ method: 'POST', url: '/api/import/queue/pause' });
+  assert.equal(await processNextImportQueueItem(db, failingMock.fetch), false);
+  await app.inject({ method: 'POST', url: '/api/import/queue/resume' });
+
+  // Item 1 (Sonarr) fails without leaking key
+  assert.equal(await processNextImportQueueItem(db, failingMock.fetch), true);
+  let snap = (await app.inject({ url: '/api/import/queue' })).json();
+  assert.equal(snap.items.find((x: { id: string }) => x.id === sonarrItem.id).status, 'failed');
+  assert.ok(!snap.items.find((x: { id: string }) => x.id === sonarrItem.id).error.includes('key-1'));
+
+  // Item 2 (Radarr) still runs right after Sonarr failed!
+  assert.equal(await processNextImportQueueItem(db, failingMock.fetch), true);
+  snap = (await app.inject({ url: '/api/import/queue' })).json();
+  assert.equal(snap.items.find((x: { id: string }) => x.id === radarrItem.id).status, 'completed');
+
+  // Retry failed Sonarr with healthy mock -> succeeds!
+  const retry = await app.inject({ method: 'POST', url: `/api/import/queue/${sonarrItem.id}/retry` });
+  assert.equal(retry.statusCode, 200);
+  assert.equal(await processNextImportQueueItem(db, healthyMock.fetch), true);
+  snap = (await app.inject({ url: '/api/import/queue' })).json();
+  assert.equal(snap.items.find((x: { id: string }) => x.id === sonarrItem.id).status, 'completed');
+
+  // Simulate server crash mid-run: stuck 'running' row recovers to 'queued'
+  const enq2 = await app.inject({
+    method: 'POST',
+    url: '/api/import/queue',
+    payload: { app: 'radarr', label: 'Radarr Crash Test', url: 'http://radarr:7878', apiKey: 'key-3', keepSyncing: false },
+  });
+  const crashId = enq2.json().added[0].id;
+  await db.query(`update import_queue set status = 'running', phase = 'importing' where id = $1`, [crashId]);
+  const recovered = await recoverStuckImportQueue(db);
+  assert.equal(recovered, 1);
+  snap = (await app.inject({ url: '/api/import/queue' })).json();
+  assert.equal(snap.items.find((x: { id: string }) => x.id === crashId).status, 'queued');
+
+  // Cancel queued item
+  const cancelRes = await app.inject({ method: 'POST', url: `/api/import/queue/${crashId}/cancel` });
+  assert.equal(cancelRes.statusCode, 200);
+  assert.equal(cancelRes.json().items.find((x: { id: string }) => x.id === crashId).status, 'cancelled');
+
+  await app.close();
+});
+
+test('seerr probe + staged tautulli upload queue sequentially and enforce admin auth guards', { skip }, async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'muse-iq-'));
+  try {
+    // Build minimal Seerr config folder (settings.json + db/db.sqlite3)
+    const seerrDir = join(tmp, 'seerr');
+    await mkdir(join(seerrDir, 'db'), { recursive: true });
+    await writeFile(join(seerrDir, 'settings.json'), JSON.stringify({ main: { applicationUrl: 'http://seerr:5055' } }));
+    const seerrDb = new DatabaseSync(join(seerrDir, 'db', 'db.sqlite3'));
+    seerrDb.exec(`
+      create table "user" (id int, email text, username text, plexId int, plexUsername text, permissions int);
+      create table media (id int, mediaType text, tmdbId int, status int);
+      create table media_request (id int, status int, mediaId int, requestedById int, is4k int);
+      create table issue (id int, issueType int, status int, mediaId int, createdById int);
+      create table issue_comment (id int, issueId int, userId int, message text);
+      insert into "user" values (1, 'alice@example.com', 'alice', 777, 'alice', 32);
+      insert into media values (1, 'movie', 603, 5);
+      insert into media_request values (1, 2, 1, 1, 0);
+    `);
+    seerrDb.close();
+
+    // Build minimal tautulli.db
+    const tautulliPath = join(tmp, 'tautulli.db');
+    const tDb = new DatabaseSync(tautulliPath);
+    tDb.exec(`
+      create table session_history (id int, reference_id int, started int, stopped int, rating_key text, user_id int, user text, media_type text, paused_counter int, view_offset int);
+      create table session_history_metadata (id int, title text, year int, duration int, guid text);
+      create table users (user_id int, username text, friendly_name text);
+      insert into users values (777, 'alice', 'Alice');
+      insert into session_history values (100, 100, 1700000000, 1700003600, 'rk-1', 777, 'alice', 'movie', 0, 3600);
+      insert into session_history_metadata values (100, 'The Matrix', 1999, 8160000, 'tmdb://603');
+    `);
+    tDb.close();
+    const tautulliBytes = await readFile(tautulliPath);
+
+    // Ensure a Plex server exists for Tautulli plays
+    const { rows: [srv] } = await db.query<{ id: string }>(
+      `insert into media_server (kind, name, settings) values ('plex', 'Home Plex', '{}') returning id`,
+    );
+
+    const app = buildApp({ db });
+    // Create admin + non-admin member to test RBAC guards
+    const setupRes = await app.inject({ method: 'POST', url: '/api/auth/setup', payload: { username: 'admin_iq', password: 'password123' } });
+    assert.equal(setupRes.statusCode, 201);
+    const adminCookie = setupRes.headers['set-cookie']!.toString().split(';')[0]!;
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/users',
+      headers: { cookie: adminCookie },
+      payload: { username: 'viewer_iq', password: 'password123', roles: ['request'] },
+    });
+    const guestLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'viewer_iq', password: 'password123' } });
+    const guestCookie = guestLogin.headers['set-cookie']!.toString().split(';')[0]!;
+
+    // Non-admin blocked from probe & queue endpoints
+    assert.equal((await app.inject({ method: 'GET', url: '/api/import/queue', headers: { cookie: guestCookie } })).statusCode, 403);
+    assert.equal((await app.inject({ method: 'POST', url: '/api/import/probe', headers: { cookie: guestCookie }, payload: { app: 'seerr', configDir: seerrDir } })).statusCode, 403);
+
+    // Admin probes Seerr fast
+    const seerrProbe = await app.inject({
+      method: 'POST',
+      url: '/api/import/probe',
+      headers: { cookie: adminCookie },
+      payload: { app: 'seerr', configDir: seerrDir },
+    });
+    assert.equal(seerrProbe.statusCode, 200, seerrProbe.body);
+    assert.equal(seerrProbe.json().counts.requests, 1);
+
+    // Admin stages Tautulli SQLite upload
+    const stageRes = await app.inject({
+      method: 'POST',
+      url: `/api/import/tautulli/stage?serverId=${srv!.id}&filename=tautulli.db`,
+      headers: { cookie: adminCookie, 'content-type': 'application/octet-stream' },
+      payload: tautulliBytes,
+    });
+    assert.equal(stageRes.statusCode, 200, stageRes.body);
+    const staged = stageRes.json();
+    assert.equal(staged.counts.plays, 1);
+    assert.ok(staged.stageId);
+
+    // Batch queue Seerr then Tautulli
+    const enq = await app.inject({
+      method: 'POST',
+      url: '/api/import/queue',
+      headers: { cookie: adminCookie },
+      payload: {
+        items: [
+          { app: 'seerr', label: 'Overseerr', configDir: seerrDir, keepSyncing: false, estimatedCounts: seerrProbe.json().counts },
+          { app: 'tautulli', label: 'Tautulli', stageId: staged.stageId, originalFilename: 'tautulli.db', serverId: srv!.id, estimatedCounts: staged.counts },
+        ],
+      },
+    });
+    assert.equal(enq.statusCode, 201, enq.body);
+
+    // Run both sequentially
+    assert.equal(await processNextImportQueueItem(db), true);
+    assert.equal(await processNextImportQueueItem(db), true);
+
+    const finalSnap = (await app.inject({ url: '/api/import/queue', headers: { cookie: adminCookie } })).json();
+    const seerrDone = finalSnap.items.find((x: { app: string }) => x.app === 'seerr');
+    const tautulliDone = finalSnap.items.find((x: { app: string }) => x.app === 'tautulli');
+    assert.equal(seerrDone.status, 'completed');
+    assert.equal(seerrDone.progress.requests, 1);
+    assert.equal(tautulliDone.status, 'completed');
+    assert.equal(tautulliDone.progress.plays, 1);
+
+    await app.close();
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
