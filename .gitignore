@@ -1,7 +1,5 @@
 node_modules/
 .env
-.claude-flow/
-.claude/
 dist/
 env.html
 test-results/
@@ -12,3 +10,36 @@ e2e/test-results/
 .cache/
 .pnpm-store/
 scripts/tour-demo/assets/generated/
+
+# Reviewed root repository instructions stay tracked; nested agent files stay local.
+AGENTS.md
+!/AGENTS.md
+
+# Private agent tooling and work products: never force-add these paths.
+.DS_Store
+.worktrees/
+.claude/
+.claude-flow/
+.agents/
+.agent/
+.codex/
+.superpowers/
+.ruflo/
+.swarm/
+.gitnexus/
+.agentdb/
+.hive-mind/
+superpowers/
+skills/
+plans/
+reports/
+.artifacts/
+artifacts/
+CLAUDE.md
+CLAUDE.local.md
+SKILL.md
+CODEX-HANDOFF.md
+*-handoff.md
+*-plan.md
+*-report.md
+*-audit.md
