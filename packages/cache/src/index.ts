@@ -119,6 +119,10 @@ export function rewriteImageWidth(url: string, width?: number): string {
     u.pathname = u.pathname.replace(/-(250|500|1200)(\.jpg)?$/i, `-${bucket}$2`);
     return u.href;
   }
+  if (u.hostname === 'assets.fanart.tv' && width <= 500 && u.pathname.startsWith('/fanart/')) {
+    u.pathname = u.pathname.replace(/^\/fanart\//, '/preview/');
+    return u.href;
+  }
   return url;
 }
 

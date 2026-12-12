@@ -902,7 +902,22 @@ type AggStatsPayload = {
     hygiene?: { totalRows: number; hotRows7d: number; coldRows180d: number };
     artistArt: Record<string, number>;
     images: { files: number; bytes: number };
-    r2?: { enabled: boolean; bucket?: string; publicUrl?: string | null; mirrored?: number; uploads?: number };
+    r2?: {
+      enabled: boolean;
+      bucket?: string;
+      publicUrl?: string | null;
+      mirrored?: number;
+      uploads?: number;
+      totalObjects?: number;
+      totalBytes?: number;
+      totalMb?: number;
+      mirroredLast24h?: number;
+      byType?: Record<string, { objects: number; bytes: number }>;
+      webpOptimize?: boolean;
+      webpConverted?: number;
+      webpSavedBytes?: number;
+      backupLifecycleDays?: number;
+    };
     backups?: {
       latest: { bucket: string; objectKey: string; bytes: number; durationMs: number; status: 'ok' | 'error'; error: string | null; at: string } | null;
       recentOkCount: number;
@@ -1051,15 +1066,23 @@ function AggregatorOpsPanel() {
           <div className="stat-tile"><strong>{s.images.files.toLocaleString()}</strong><small>Cached images ({bytes(s.images.bytes)})</small></div>
           <div className="stat-tile"><strong>{portraits.toLocaleString()}</strong><small>Artist portraits</small></div>
           <div className="stat-tile">
-            <strong>{s.r2?.enabled ? `${(s.r2.mirrored ?? 0).toLocaleString()} on R2` : 'Local PVC'}</strong>
-            <small>{s.r2?.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : 'Image edge tier'}</small>
+            <strong>{s.r2?.enabled ? `${(s.r2.totalObjects ?? s.r2.mirrored ?? 0).toLocaleString()} on R2` : 'Local PVC'}</strong>
+            <small>
+              {s.r2?.enabled
+                ? [
+                    s.r2.totalBytes ? bytes(s.r2.totalBytes) : null,
+                    typeof s.r2.mirroredLast24h === 'number' && s.r2.mirroredLast24h > 0 ? `+${s.r2.mirroredLast24h} (24h)` : null,
+                    s.r2.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : 'R2 edge tier',
+                  ].filter(Boolean).join(' · ')
+                : 'Image edge tier'}
+            </small>
           </div>
           {s.backups?.latest && (
             <div className="stat-tile">
               <strong className={s.backups.latest.status === 'ok' ? 's-available' : 's-problem'}>
                 {s.backups.latest.status === 'ok' ? bytes(s.backups.latest.bytes) : 'Backup failed'}
               </strong>
-              <small>R2 backup · {ago(s.backups.latest.at)}</small>
+              <small>R2 backup · {ago(s.backups.latest.at)}{s.r2?.backupLifecycleDays ? ` · ${s.r2.backupLifecycleDays}d retention` : ''}</small>
             </div>
           )}
           {s.hygiene && <div className="stat-tile"><strong>{s.hygiene.hotRows7d.toLocaleString()}</strong><small>Hot rows (7d) · {s.hygiene.coldRows180d} cold</small></div>}
@@ -1069,6 +1092,24 @@ function AggregatorOpsPanel() {
               <small>Errors (1h) · {s.errors.total} total</small>
             </div>
           )}
+        </div>
+      )}
+
+      {s?.r2?.enabled && s.r2.byType && Object.keys(s.r2.byType).length > 0 && (
+        <div className="panel-sub" style={{ marginBottom: '0.9rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center' }}>
+            <span className="sub-label" style={{ margin: 0 }}>R2 edge bucket ({s.r2.bucket ?? 'muse-art'})</span>
+            {Object.entries(s.r2.byType).map(([mime, info]) => (
+              <StatusPill key={mime} tone={mime === 'image/webp' ? 'ok' : 'muted'}>
+                {mime.replace('image/', '').toUpperCase()}: {info.objects.toLocaleString()} ({bytes(info.bytes)})
+              </StatusPill>
+            ))}
+            {s.r2.webpOptimize && (
+              <StatusPill tone="ok">
+                WebP auto-opt{s.r2.webpSavedBytes ? ` · saved ${bytes(s.r2.webpSavedBytes)}` : ''}
+              </StatusPill>
+            )}
+          </div>
         </div>
       )}
 
