@@ -17,11 +17,11 @@ type MediaInfo = {
   unavailable: boolean; analyzed: boolean; media: MediaPart[];
 };
 type Warning = { code: string; severity: 'warn' | 'bad'; message: string };
-type ServerMedia = { serverId: string; serverName: string; key: string; sectionKey: string; itemType: string; info?: MediaInfo; error?: string; warnings: Warning[] };
+type ServerMedia = { serverId: string; serverName: string; serverKind?: 'plex' | 'jellyfin' | 'emby'; key: string; sectionKey: string; itemType: string; info?: MediaInfo; error?: string; warnings: Warning[] };
 type SubCandidate = { id?: string; provider?: string; fileId?: number; format?: 'srt' | 'ass' | 'vtt'; release: string; language: string; hearingImpaired: boolean; downloadCount: number; ratings: number; fromTrusted: boolean };
 type ArtworkRes = {
   tmdb: { posters: { url: string; preview: string; source: 'tmdb' }[]; arts: { url: string; preview: string; source: 'tmdb' }[] };
-  servers: { serverId: string; serverName: string; key: string; sectionKey: string; itemType: string; titleSort: string; editionTitle: string; summary: string }[];
+  servers: { serverId: string; serverName: string; serverKind?: 'plex' | 'jellyfin' | 'emby'; key: string; sectionKey: string; itemType: string; titleSort: string; editionTitle: string; summary: string }[];
 };
 
 export function PlexWorkTab({ workId, files }: { workId: string; files: { id: string; path: string }[] }) {
@@ -140,8 +140,10 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
     if (!artSrv) return;
     setBusy('save-meta');
     try {
-      await api(`/works/${workId}/plex-metadata`, { method: 'PATCH', json: { serverId: artSrv.serverId, key: artSrv.key, titleSort: sortVal, editionTitle: edVal } });
-      toast(`Locked Plex metadata on ${artSrv.serverName}.`);
+      const payload: Record<string, string> = { serverId: artSrv.serverId, key: artSrv.key, titleSort: sortVal };
+      if (!artSrv.serverKind || artSrv.serverKind === 'plex') payload.editionTitle = edVal;
+      await api(`/works/${workId}/plex-metadata`, { method: 'PATCH', json: payload });
+      toast(`Updated metadata on ${artSrv.serverName}.`);
       reloadArt();
       reload();
     } catch (e) {
@@ -153,9 +155,9 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
 
   return (
     <div className="plex-tab">
-      <div className="chips" role="tablist" aria-label="Plex tools">
+      <div className="chips" role="tablist" aria-label="Media server tools">
         <button role="tab" aria-selected={subTab === 'streams'} aria-pressed={subTab === 'streams'} onClick={() => setSubTab('streams')}>Stream inspector & subtitles</button>
-        <button role="tab" aria-selected={subTab === 'art'} aria-pressed={subTab === 'art'} onClick={() => setSubTab('art')}>Artwork & Plex metadata</button>
+        <button role="tab" aria-selected={subTab === 'art'} aria-pressed={subTab === 'art'} onClick={() => setSubTab('art')}>Artwork & metadata</button>
       </div>
 
       {subTab === 'streams' && (
@@ -166,7 +168,7 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
                 <strong>{srv.serverName}</strong>
                 {srv.info?.editionTitle && <span className="now-tag">{srv.info.editionTitle}</span>}
                 <button className="pill pill-glass pill-sm" disabled={busy === `${srv.serverId}:analyze`} onClick={() => void runAction(srv, 'analyze')}>
-                  {busy === `${srv.serverId}:analyze` ? 'Analyzing…' : 'Analyze on Plex'}
+                  {busy === `${srv.serverId}:analyze` ? 'Analyzing…' : srv.serverKind && srv.serverKind !== 'plex' ? 'Probe streams' : 'Analyze on Plex'}
                 </button>
                 <button className="pill pill-glass pill-sm" disabled={busy === `${srv.serverId}:refresh`} onClick={() => void runAction(srv, 'refresh')}>
                   {busy === `${srv.serverId}:refresh` ? 'Refreshing…' : 'Refresh metadata'}
@@ -261,15 +263,17 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
             <div className="plex-meta-form">
               <div className="inline-form">
                 <label className="select-label grow">
-                  Sort title (Plex)
+                  Sort title ({artSrv.serverName})
                   <input value={sortVal} onChange={(e) => setTitleSort(e.target.value)} placeholder={primary.info?.title} />
                 </label>
-                <label className="select-label grow">
-                  Edition (Plex)
-                  <input value={edVal} onChange={(e) => setEditionTitle(e.target.value)} placeholder="e.g. Director’s Cut, IMAX Enhanced" />
-                </label>
+                {(!artSrv.serverKind || artSrv.serverKind === 'plex') && (
+                  <label className="select-label grow">
+                    Edition ({artSrv.serverName})
+                    <input value={edVal} onChange={(e) => setEditionTitle(e.target.value)} placeholder="e.g. Director’s Cut, IMAX Enhanced" />
+                  </label>
+                )}
                 <button className="pill pill-brand pill-sm" disabled={busy === 'save-meta'} onClick={() => void saveMeta()}>
-                  {busy === 'save-meta' ? 'Saving…' : 'Push to Plex'}
+                  {busy === 'save-meta' ? 'Saving…' : `Push to ${artSrv.serverName}`}
                 </button>
               </div>
             </div>

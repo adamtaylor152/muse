@@ -90,8 +90,8 @@ export const refreshPlaysSoon = (db: pg.Pool) => enqueue(db, 'refresh-plays', {}
 export const refreshPlays = (db: pg.Pool) => db.query(`refresh materialized view concurrently play_history`);
 
 /**
- * Watches one media server. Plex: its live notifications say when something starts, pauses or stops, and a poll every
- * 30 seconds backs them up. Jellyfin and Emby: the poll (and their webhooks) alone. Each poll reads what's playing and
+ * Watches one media server. Plex (`/:/websockets/notifications`) and Jellyfin/Emby (`/socket` or `/embywebsocket`)
+ * push live session updates, backed up by a 30-second poll and optional webhooks. Each poll reads what's playing and
  * saves a moment of each stream when its state changes, it jumps, or a minute has passed; a stream that's gone gets its
  * last position saved as stopped.
  */
@@ -102,8 +102,10 @@ export class ServerActivity {
   readonly active = new Map<string, Live>();
   #ws?: WebSocket;
   #timer?: ReturnType<typeof setInterval>;
+  #keepAlive?: ReturnType<typeof setInterval>;
   #poke?: ReturnType<typeof setTimeout>;
   #retry?: ReturnType<typeof setTimeout>;
+  #lastJfFingerprint = '';
   #backoff = 5_000;
   #stopped = false;
   #polling?: Promise<void>;
@@ -117,15 +119,21 @@ export class ServerActivity {
   start() {
     this.#timer = setInterval(() => void this.poll().catch(() => {}), 30_000);
     if (this.row.kind === 'plex') this.#listen();
+    else if (this.row.kind === 'jellyfin' || this.row.kind === 'emby') void this.#listenJellyfin().catch(() => {});
     void this.poll().catch(() => {});
   }
 
   stop() {
     this.#stopped = true;
     clearInterval(this.#timer);
+    clearInterval(this.#keepAlive);
     clearTimeout(this.#poke);
     clearTimeout(this.#retry);
+    if (this.#ws && (this.row.kind === 'jellyfin' || this.row.kind === 'emby') && this.#ws.readyState === WebSocket.OPEN) {
+      try { this.#ws.send(JSON.stringify({ MessageType: 'SessionsStop' })); } catch { /* ignore */ }
+    }
     this.#ws?.close();
+    this.#ws = undefined;
   }
 
   /** Something happened (a notification or webhook): look again in a second. */
@@ -158,6 +166,85 @@ export class ServerActivity {
       this.#backoff = Math.min(this.#backoff * 2, 5 * 60_000);
     };
     ws.onerror = () => {}; // a close always follows; calling close() here fires another error, forever
+  }
+
+  async #listenJellyfin() {
+    if (this.#stopped || typeof WebSocket === 'undefined') return;
+    const scheduleRetry = () => {
+      if (this.#stopped) return;
+      clearTimeout(this.#retry);
+      this.#retry = setTimeout(() => void this.#listenJellyfin().catch(() => {}), this.#backoff);
+      this.#backoff = Math.min(this.#backoff * 2, 5 * 60_000);
+    };
+    let ws: WebSocket;
+    try {
+      const jf = connect(this.row, this.f) as JellyfinServer;
+      const url = await jf.websocketUrl();
+      if (this.#stopped) return;
+      ws = new WebSocket(url);
+    } catch {
+      // Never log the URL/error here because the WebSocket URL carries api_key.
+      scheduleRetry();
+      return;
+    }
+    this.#ws = ws;
+    const sendMsg = (type: string, data?: string) => {
+      if (!this.#stopped && this.#ws === ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ MessageType: type, ...(data !== undefined ? { Data: data } : {}) })); } catch { /* ignore */ }
+      }
+    };
+    const startKeepAlive = (intervalMs: number) => {
+      if (this.#stopped || this.#ws !== ws) return;
+      clearInterval(this.#keepAlive);
+      this.#keepAlive = setInterval(() => sendMsg('KeepAlive'), Math.max(5_000, intervalMs));
+    };
+    ws.onopen = () => {
+      if (this.#stopped || this.#ws !== ws) { ws.close(); return; }
+      this.#backoff = 5_000;
+      sendMsg('SessionsStart', '0,5000');
+      startKeepAlive(30_000);
+    };
+    ws.onmessage = (m) => {
+      if (this.#stopped || this.#ws !== ws) return;
+      try {
+        const msg = JSON.parse(String(m.data)) as { MessageType?: string; Data?: unknown };
+        const type = msg.MessageType;
+        if (type === 'ForceKeepAlive') {
+          const secs = Number(msg.Data);
+          if (Number.isFinite(secs) && secs > 0) startKeepAlive(Math.floor((secs * 1000) / 2));
+          sendMsg('KeepAlive');
+        } else if (type === 'Sessions') {
+          // Only trigger an HTTP poll when active playback state actually starts, stops, changes item, or toggles pause.
+          const list = Array.isArray(msg.Data) ? (msg.Data as Record<string, any>[]) : [];
+          const playing = list
+            .filter((s) => s.NowPlayingItem && ['Movie', 'Episode', 'Audio'].includes(String(s.NowPlayingItem.Type ?? '')))
+            .map((s) => `${s.Id}:${s.NowPlayingItem.Id}:${s.PlayState?.IsPaused ? 'p' : 'r'}`)
+            .sort()
+            .join('|');
+          if (playing !== this.#lastJfFingerprint || (playing === '' && this.active.size > 0)) {
+            this.#lastJfFingerprint = playing;
+            this.poke();
+          }
+        } else if (type === 'LibraryChanged') {
+          void enqueue(this.db, 'media-sync-quick', { serverId: this.row.id }, { dedupeKey: `media-sync-quick:${this.row.id}`, runAfter: new Date(Date.now() + 60_000) });
+        } else if (type === 'UserDataChanged') {
+          // Ignore 10-second playback position ticks; only sync when a Played toggle/completion occurs (and scope to Jellyfin/Emby).
+          const data = msg.Data as { UserDataList?: { Played?: boolean; PlaybackPositionTicks?: number }[] } | undefined;
+          const entries = Array.isArray(data?.UserDataList) ? data.UserDataList : [];
+          const toggledPlayed = entries.some((u) => u.Played === true || (u.Played === false && (u.PlaybackPositionTicks ?? 0) === 0));
+          if (toggledPlayed) {
+            void enqueue(this.db, 'sync-plex-watched', { jellyfinOnly: true }, { dedupeKey: 'sync-jf-watched', runAfter: new Date(Date.now() + 60_000) });
+          }
+        }
+      } catch { /* non-JSON frame */ }
+    };
+    ws.onclose = () => {
+      if (this.#ws !== ws) return;
+      this.#ws = undefined;
+      clearInterval(this.#keepAlive);
+      scheduleRetry();
+    };
+    ws.onerror = () => {};
   }
 
   /** One look at what's playing. Concurrent calls share the same look. */
@@ -530,6 +617,105 @@ export async function importPlexHistory(db: pg.Pool, serverId: string, f?: Fetch
   await refreshPlays(db);
   await logActivity(db, { kind: 'plays-imported', message: `Imported ${added} ${added === 1 ? 'play' : 'plays'} from ${row.name}’s history`, data: { serverId, added } });
   return added;
+}
+
+/**
+ * Bootstraps day-one watch history for a Jellyfin or Emby server by reading each user's played movies and episodes
+ * (with their LastPlayedDate) from before MUSE started recording live streams on that server. Safe to run again.
+ */
+export async function importJellyfinHistory(db: pg.Pool, serverId: string, f?: Fetch) {
+  const { rows: [row] } = await db.query<ServerRow>(
+    `select id, kind, name, settings from media_server where id = $1 and kind in ('jellyfin', 'emby')`,
+    [serverId],
+  );
+  if (!row) return 0;
+  const jf = connect(row, f) as JellyfinServer;
+  const cutoff = (await db.query<{ cutoff: Date | null }>(
+    `select min(at) as cutoff from play_event where server_id = $1 and source = 'live'`,
+    [serverId],
+  )).rows[0]?.cutoff;
+  const users = await jf.users();
+  let added = 0;
+
+  for (const u of users) {
+    const batch: {
+      session: string; item: string; account: string; name: string; type: string;
+      title: string; show: string | null; season: number | null; episode: number | null; at: number;
+    }[] = [];
+    const flush = async () => {
+      if (!batch.length) return;
+      const r = await db.query(
+        `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, season, episode, work_id, unit_id,
+           state, position_ms, duration_ms, source, at)
+         select $1, x.session, x.item, x.account, x.name, x.type, x.title, x.show, x.season, x.episode, mi.work_id, mi.unit_id,
+           'stopped', coalesce(mi.duration_ms, 0), mi.duration_ms, 'plex_history', to_timestamp(x.at)
+         from jsonb_to_recordset($2::jsonb) as x(session text, item text, account text, name text, type text, title text, show text, season int, episode int, at bigint)
+         left join media_item mi on mi.server_id = $1 and mi.key = x.item
+         on conflict (server_id, session) where source = 'plex_history' do nothing`,
+        [serverId, JSON.stringify(batch)],
+      );
+      added += r.rowCount ?? 0;
+      // Remove superseded manual: watched marks for these imported items so they aren't double-counted.
+      await db.query(
+        `delete from play_event
+         where server_id = $1 and account = $2 and session like 'manual:%' and item_key = any ($3::text[])`,
+        [serverId, u.id, batch.map((b) => b.item)],
+      );
+      batch.length = 0;
+    };
+
+    try {
+      for (let start = 0; ; ) {
+        const page = await jf.items({ userId: u.id, includeItemTypes: ['Movie', 'Episode'], isPlayed: true, startIndex: start, limit: 500 });
+        for (const it of page.items) {
+          if (it.played === false) continue;
+          const parsedPlayed = it.lastPlayedAt ? Date.parse(it.lastPlayedAt) : NaN;
+          const parsedAdded = it.addedAt ? Date.parse(it.addedAt) : NaN;
+          // Prefer LastPlayedDate, then DateCreated; if neither exists, use 1s before cutoff (or skip fabricating a "just watched" play).
+          const atMs = Number.isFinite(parsedPlayed)
+            ? parsedPlayed
+            : Number.isFinite(parsedAdded)
+              ? parsedAdded
+              : (cutoff ? cutoff.getTime() - 1000 : NaN);
+          if (!Number.isFinite(atMs)) continue;
+          if (cutoff && atMs >= cutoff.getTime()) continue;
+          const mediaType = it.type === 'Movie' ? 'movie' : it.type === 'Episode' ? 'episode' : null;
+          if (!mediaType) continue;
+          batch.push({
+            session: `jf_history:${u.id}:${it.id}`,
+            item: it.id,
+            account: u.id,
+            name: u.name,
+            type: mediaType,
+            title: it.name,
+            show: mediaType === 'episode' ? (it.seriesName ?? null) : null,
+            season: mediaType === 'episode' ? (it.parentIndexNumber ?? null) : null,
+            episode: mediaType === 'episode' ? (it.indexNumber ?? null) : null,
+            at: Math.floor(atMs / 1000),
+          });
+          if (batch.length >= 500) await flush();
+        }
+        start += page.items.length;
+        if (page.items.length === 0 || (page.total > 0 && start >= page.total)) break;
+      }
+      await flush();
+    } catch {
+      // Skip a single disabled/unreachable user without discarding other users' imported plays.
+    }
+  }
+
+  await refreshPlays(db);
+  await logActivity(db, { kind: 'plays-imported', message: `Imported ${added} ${added === 1 ? 'play' : 'plays'} from ${row.name}’s history`, data: { serverId, added } });
+  return added;
+}
+
+/** Imports play history for any supported media server (Plex, Jellyfin, or Emby). */
+export async function importServerHistory(db: pg.Pool, serverId: string, f?: Fetch) {
+  const { rows: [row] } = await db.query<{ kind: string }>(`select kind from media_server where id = $1`, [serverId]);
+  if (!row) return 0;
+  if (row.kind === 'plex') return importPlexHistory(db, serverId, f);
+  if (row.kind === 'jellyfin' || row.kind === 'emby') return importJellyfinHistory(db, serverId, f);
+  return 0;
 }
 
 /** Sends a weekly "Recently added" summary to channels subscribed to `media.digest`. */

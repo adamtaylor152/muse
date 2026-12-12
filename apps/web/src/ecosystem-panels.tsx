@@ -170,7 +170,7 @@ export function PosterOverlaysPanel() {
 
   const restoreAll = async () => {
     if (savingRef.current || busy !== null) return;
-    if (!confirm('Restore all clean original posters back to Plex?')) return;
+    if (!confirm('Restore all clean original posters back to your media servers?')) return;
     setBusy('restore');
     setRestoreIssue(null);
     try {
@@ -196,7 +196,7 @@ export function PosterOverlaysPanel() {
   return (
     <Panel
       title="Poster overlays"
-      lede="Add crisp 4K, Dolby Vision / HDR, Atmos, rating, and Leaving Soon badges to Plex posters with zero YAML. Every original poster is backed up automatically so you can restore anytime."
+      lede="Add crisp 4K, Dolby Vision / HDR, Atmos, rating, and Leaving Soon badges to Plex, Jellyfin, and Emby posters with zero YAML. Every original poster is backed up automatically so you can restore anytime."
       badge={cfgRes ? (
         <StatusPill tone={cfgRes.ffmpegAvailable ? 'ok' : 'warn'}>
           {cfgRes.ffmpegAvailable ? 'ffmpeg ready' : 'ffmpeg missing'}
@@ -205,7 +205,7 @@ export function PosterOverlaysPanel() {
       actions={cfgRes && (
         <>
           <button type="button" className="pill pill-white" disabled={busy !== null || !cfgRes.ffmpegAvailable} onClick={() => void applyAll()}>
-            {busy === 'apply' ? 'Applying…' : 'Apply overlays to Plex'}
+            {busy === 'apply' ? 'Applying…' : 'Apply overlays'}
           </button>
           {cfgRes.backedUpCount > 0 && (
             <button type="button" className="pill pill-glass" disabled={busy !== null} onClick={() => void restoreAll()}>

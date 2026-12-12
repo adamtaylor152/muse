@@ -11,7 +11,7 @@ import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
-import { importPlexHistory, refreshPlays } from './plays.ts';
+import { importServerHistory, refreshPlays } from './plays.ts';
 import { runHunterCycle } from './backlog-hunter.ts';
 import { syncCompanion4k } from './companion-4k.ts';
 import { sendNewsletterDigest } from './newsletter.ts';
@@ -166,8 +166,8 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
     'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
-    // What people marked watched (or unwatched) on Plex.
-    'sync-plex-watched': async () => syncPlexWatched(db, f),
+    // What people marked watched (or unwatched) on Plex, Jellyfin, and Emby.
+    'sync-plex-watched': async (payload) => syncPlexWatched(db, f, undefined, { jellyfinOnly: Boolean(payload?.jellyfinOnly) }),
     // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
     'sync-lists': async () => { await syncLists(lists); await syncMusicLists(db, musicF, agg); },
     'trakt-history': async () => sendAllTraktHistory(db, t),
@@ -198,7 +198,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'refresh-plays': async () => { await refreshPlays(db); },
     'library-snapshot': async () => librarySnapshot(db),
     'plex-tokens': async () => { await refreshPlexTokens(db, f); },
-    'import-plex-history': async ({ serverId }) => { await importPlexHistory(db, String(serverId), f); },
+    'import-plex-history': async ({ serverId }) => { await importServerHistory(db, String(serverId), f); },
     'refresh-metadata': async ({ workId }) => {
       if (!tmdb) return;
       try {

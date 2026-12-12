@@ -207,10 +207,32 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     for (const p of imageLists?.posters ?? []) addPoster(p.file_path);
     for (const b of imageLists?.backdrops ?? []) addArt(b.file_path);
 
-    const items = await mediaItemsForWork(db, req.params.id, ['plex']);
+    const items = await mediaItemsForWork(db, req.params.id, ['plex', 'jellyfin', 'emby']);
     const servers = [];
     for (const row of items) {
       try {
+        if (row.kind === 'jellyfin' || row.kind === 'emby') {
+          const jf = connect(row, f) as JellyfinServer;
+          const [info, posters, arts] = await Promise.all([
+            jf.mediaInfo(row.key),
+            jf.remoteImages(row.key, 'Primary').catch(() => []),
+            jf.remoteImages(row.key, 'Backdrop').catch(() => []),
+          ]);
+          servers.push({
+            serverId: row.id,
+            serverName: row.name,
+            serverKind: row.kind,
+            key: row.key,
+            sectionKey: row.sectionKey,
+            itemType: row.itemType,
+            titleSort: info?.titleSort ?? '',
+            editionTitle: '',
+            summary: info?.summary ?? '',
+            posters: posters.slice(0, 12),
+            arts: arts.slice(0, 12),
+          });
+          continue;
+        }
         const [info, posters, arts] = await withPlex(db, row, f, (p) => Promise.all([
           p.mediaInfo(row.key),
           p.posters(row.key).catch(() => []),
@@ -219,6 +241,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         servers.push({
           serverId: row.id,
           serverName: row.name,
+          serverKind: row.kind,
           key: row.key,
           sectionKey: info?.librarySectionID ?? row.sectionKey,
           itemType: row.itemType,
@@ -233,31 +256,42 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return { tmdb: { posters: tmdbPosters.slice(0, 12), arts: tmdbArts.slice(0, 12) }, servers };
   });
 
-  /** Admin: push a poster or backdrop URL to Plex and lock it. */
+  /** Admin: push a poster or backdrop URL to Plex, Jellyfin, or Emby and lock it. */
   app.post<{ Params: { id: string }; Body: { serverId: string; key: string; kind: 'poster' | 'art'; url: string } }>('/api/works/:id/plex-artwork', {
     schema: {
       params: uuidParam,
       body: { type: 'object', required: ['serverId', 'key', 'kind', 'url'], additionalProperties: false, properties: { serverId: { type: 'string', format: 'uuid' }, key: { type: 'string', minLength: 1 }, kind: { enum: ['poster', 'art'] }, url: { type: 'string', pattern: '^https?://' } } },
     },
   }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can update Plex artwork' });
-    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.body.serverId]);
-    if (!row) return reply.code(404).send({ error: 'Plex server not found' });
-    await withPlex(db, row, f, (p) => (req.body.kind === 'poster' ? p.setPoster(req.body.key, req.body.url) : p.setArt(req.body.key, req.body.url)));
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can update server artwork' });
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('plex', 'jellyfin', 'emby')`, [req.body.serverId]);
+    if (!row) return reply.code(404).send({ error: 'Media server not found' });
+    if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      await jf.setRemoteImage(req.body.key, req.body.kind === 'poster' ? 'Primary' : 'Backdrop', req.body.url);
+    } else {
+      await withPlex(db, row, f, (p) => (req.body.kind === 'poster' ? p.setPoster(req.body.key, req.body.url) : p.setArt(req.body.key, req.body.url)));
+    }
     await logActivity(db, { kind: 'plex-artwork', workId: req.params.id, message: `Updated ${req.body.kind === 'poster' ? 'poster' : 'backdrop'} on ${row.name}` });
     return { ok: true };
   });
 
-  /** Admin: edit and lock sort title, edition title, or summary on Plex. */
+  /** Admin: edit and lock sort title, edition title, or summary on Plex, Jellyfin, or Emby. */
   app.patch<{ Params: { id: string }; Body: { serverId: string; key: string; titleSort?: string; editionTitle?: string; summary?: string } }>('/api/works/:id/plex-metadata', {
     schema: {
       params: uuidParam,
       body: { type: 'object', required: ['serverId', 'key'], additionalProperties: false, properties: { serverId: { type: 'string', format: 'uuid' }, key: { type: 'string', minLength: 1 }, titleSort: { type: 'string', maxLength: 200 }, editionTitle: { type: 'string', maxLength: 120 }, summary: { type: 'string', maxLength: 4000 } } },
     },
   }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can edit Plex metadata' });
-    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.body.serverId]);
-    if (!row) return reply.code(404).send({ error: 'Plex server not found' });
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can edit server metadata' });
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('plex', 'jellyfin', 'emby')`, [req.body.serverId]);
+    if (!row) return reply.code(404).send({ error: 'Media server not found' });
+    if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      await jf.updateMetadata(req.body.key, { sortName: req.body.titleSort, overview: req.body.summary });
+      await logActivity(db, { kind: 'plex-metadata', workId: req.params.id, message: `Updated metadata on ${row.name}` });
+      return { ok: true };
+    }
     const { rows: [mi] } = await db.query<{ section_key: string; type: string }>(`select section_key, type from media_item where server_id = $1 and key = $2`, [row.id, req.body.key]);
     const type: PlexType = mi?.type === 'show' ? 'show' : mi?.type === 'album' ? 'album' : 'movie';
     const sectionKey = mi?.section_key ?? (await withPlex(db, row, f, (p) => p.mediaInfo(req.body.key)))?.librarySectionID;
@@ -271,7 +305,7 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return { ok: true };
   });
 
-  /** Admin: push custom artwork onto any Plex collection (e.g., Leaving Soon or subscribed list collections). */
+  /** Admin: push custom artwork onto any Plex, Jellyfin, or Emby collection/BoxSet. */
   app.post<{ Params: { serverId: string; key: string }; Body: { kind: 'poster' | 'art'; url: string } }>('/api/collections/:serverId/:key/artwork', {
     schema: {
       params: { type: 'object', properties: { serverId: { type: 'string', format: 'uuid' }, key: { type: 'string', minLength: 1 } } },
@@ -279,9 +313,14 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can update collection artwork' });
-    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind = 'plex'`, [req.params.serverId]);
-    if (!row) return reply.code(404).send({ error: 'Plex server not found' });
-    await withPlex(db, row, f, (p) => (req.body.kind === 'poster' ? p.setPoster(req.params.key, req.body.url) : p.setArt(req.params.key, req.body.url)));
+    const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1 and kind in ('plex', 'jellyfin', 'emby')`, [req.params.serverId]);
+    if (!row) return reply.code(404).send({ error: 'Media server not found' });
+    if (row.kind === 'jellyfin' || row.kind === 'emby') {
+      const jf = connect(row, f) as JellyfinServer;
+      await jf.setRemoteImage(req.params.key, req.body.kind === 'poster' ? 'Primary' : 'Backdrop', req.body.url);
+    } else {
+      await withPlex(db, row, f, (p) => (req.body.kind === 'poster' ? p.setPoster(req.params.key, req.body.url) : p.setArt(req.params.key, req.body.url)));
+    }
     await logActivity(db, { kind: 'plex-artwork', message: `Updated collection ${req.body.kind} on ${row.name}` });
     return { ok: true };
   });

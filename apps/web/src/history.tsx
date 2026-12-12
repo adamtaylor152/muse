@@ -104,8 +104,9 @@ export function Face({ name, avatar, size = 32 }: { name: string; avatar: string
 /** Mark a movie, a season or one episode watched (or not) for yourself, here and on Plex. Says what happened, and everything showing who watched what reloads. */
 export async function markWatched(workId: string, body: { watched: boolean; season?: number; unitId?: string }) {
   try {
-    const r = await api<{ marked: number; onPlex: boolean; note?: string }>(`/works/${workId}/watched`, { method: 'PUT', json: body });
-    toast(r.note ?? `Marked ${body.watched ? 'watched' : 'unwatched'}, here and on Plex.`);
+    const r = await api<{ marked: number; onPlex: boolean; onJellyfin?: boolean; note?: string }>(`/works/${workId}/watched`, { method: 'PUT', json: body });
+    const where = r.onPlex && r.onJellyfin ? 'on your media servers' : r.onJellyfin ? 'on Jellyfin/Emby' : 'on Plex';
+    toast(r.note ?? `Marked ${body.watched ? 'watched' : 'unwatched'}, here and ${where}.`);
     announce('watched');
   } catch (e) {
     toast((e as Error).message);
