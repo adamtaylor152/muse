@@ -72,12 +72,25 @@ export type OfflineSnapshot = {
   canPin: boolean;
   isOnline: boolean;
   profile: OfflineProfile;
+  /** Device offline audio storage cap in bytes (`0` = unlimited). */
+  budgetBytes: number;
+  /** Automatically evict oldest pinned collection(s) when a new download exceeds `budgetBytes`. */
+  autoEvict: boolean;
   bundles: Record<string, OfflineBundle>;
   cachedFileUrls: Record<string, string>; // fileId -> cached relative streamUrl
   activeJob: { bundleKey: string; title: string; done: number; total: number } | null;
   outbox: PendingOfflineScrobble[];
   flushingOutbox: boolean;
 };
+
+export const OFFLINE_BUDGET_PRESETS: { label: string; bytes: number }[] = [
+  { label: 'Unlimited', bytes: 0 },
+  { label: '512 MB', bytes: 512 * 1024 * 1024 },
+  { label: '1 GB', bytes: 1024 * 1024 * 1024 },
+  { label: '2 GB', bytes: 2 * 1024 * 1024 * 1024 },
+  { label: '5 GB', bytes: 5 * 1024 * 1024 * 1024 },
+  { label: '10 GB', bytes: 10 * 1024 * 1024 * 1024 },
+];
 
 export const OFFLINE_AUDIO_CACHE = 'muse-offline-audio-v1';
 const MUSIC_META_CACHE = 'muse-music-meta-v2';
@@ -86,6 +99,8 @@ const BUNDLES_PREFIX = 'muse.music.offline.bundles.v2:';
 const OUTBOX_PREFIX = 'muse.music.scrobble.outbox.v2:';
 const LAST_ACCOUNT_KEY = 'muse.music.offline.lastAccount.v1';
 const PROFILE_KEY = 'muse.music.offline.profile.v1';
+const BUDGET_KEY = 'muse.music.offline.budgetBytes.v1';
+const AUTO_EVICT_KEY = 'muse.music.offline.autoEvict.v1';
 const MAX_OUTBOX = 500;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -184,6 +199,52 @@ const initialSwStatus: SwStatus = !initialSupported
   ? 'unsupported'
   : (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker.controller ? 'ready' : 'checking');
 
+function loadBudgetBytes(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const n = Number(window.localStorage.getItem(BUDGET_KEY) || 0);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function loadAutoEvict(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const v = window.localStorage.getItem(AUTO_EVICT_KEY);
+    return v === null ? true : v === '1';
+  } catch {
+    return true;
+  }
+}
+
+/** Deduplicated total audio bytes across all pinned collections (shared tracks counted once). */
+export function computeOfflineUsedBytes(bundles: Record<string, OfflineBundle>): number {
+  const byUrl = new Map<string, number>();
+  for (const b of Object.values(bundles)) {
+    for (const t of b.tracks) {
+      const sz = t.cachedBytes ?? t.sizeBytes ?? 0;
+      const prev = byUrl.get(t.streamUrl) ?? 0;
+      if (sz > prev) byUrl.set(t.streamUrl, sz);
+    }
+  }
+  let sum = 0;
+  for (const sz of byUrl.values()) sum += sz;
+  return sum;
+}
+
+export function setOfflineBudget(budgetBytes: number) {
+  const clean = Number.isFinite(budgetBytes) && budgetBytes > 0 ? Math.round(budgetBytes) : 0;
+  try { window.localStorage.setItem(BUDGET_KEY, String(clean)); } catch { /* ignore */ }
+  updateSnap({ budgetBytes: clean });
+}
+
+export function setOfflineAutoEvict(enabled: boolean) {
+  try { window.localStorage.setItem(AUTO_EVICT_KEY, enabled ? '1' : '0'); } catch { /* ignore */ }
+  updateSnap({ autoEvict: enabled });
+}
+
 let snap: OfflineSnapshot = {
   accountKey: initialAccount,
   supported: initialSupported,
@@ -192,6 +253,8 @@ let snap: OfflineSnapshot = {
   canPin: initialSupported && initialSwStatus === 'ready',
   isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
   profile: loadProfile(),
+  budgetBytes: loadBudgetBytes(),
+  autoEvict: loadAutoEvict(),
   bundles: initialBundles,
   cachedFileUrls: rebuildFileMap(initialBundles),
   activeJob: null,
@@ -492,17 +555,42 @@ export async function pinOfflineBundle(opts: {
     };
 
     let committed = false;
+    const evictedTitles: string[] = [];
+    let overBudgetWarning = false;
     await enqueueCacheMutation(async () => {
       if (snap.accountKey !== startAccount) {
         for (const abs of reservedUrls) inFlightUrls.delete(abs);
         await evictUnreferencedUrls(newlyCachedAbsUrls, loadBundlesFor(startAccount), startAccount);
         return;
       }
-      const nextBundles = { ...snap.bundles, [bundle.bundleKey]: bundle };
+      const nextBundles: Record<string, OfflineBundle> = { ...snap.bundles, [bundle.bundleKey]: bundle };
+      const evictedCandidates: string[] = [];
+
+      if (snap.budgetBytes > 0 && computeOfflineUsedBytes(nextBundles) > snap.budgetBytes) {
+        if (snap.autoEvict) {
+          const oldest = Object.values(nextBundles)
+            .filter((b) => b.bundleKey !== bundle.bundleKey)
+            .sort((a, b) => Date.parse(a.pinnedAt) - Date.parse(b.pinnedAt));
+          for (const victim of oldest) {
+            if (computeOfflineUsedBytes(nextBundles) <= snap.budgetBytes) break;
+            delete nextBundles[victim.bundleKey];
+            evictedTitles.push(victim.title);
+            for (const t of victim.tracks) {
+              evictedCandidates.push(resolveAbsUrl(t.streamUrl), resolveAbsUrl(t.audioMetaUrl), resolveAbsUrl(t.lyricsUrl));
+            }
+          }
+        }
+        if (computeOfflineUsedBytes(nextBundles) > snap.budgetBytes) {
+          overBudgetWarning = true;
+        }
+      }
+
       committed = persistBundles(startAccount, nextBundles);
       for (const abs of reservedUrls) inFlightUrls.delete(abs);
       if (!committed) {
         await evictUnreferencedUrls(newlyCachedAbsUrls, snap.bundles, startAccount);
+      } else if (evictedCandidates.length > 0) {
+        await evictUnreferencedUrls(evictedCandidates, nextBundles, startAccount);
       }
     });
 
@@ -511,7 +599,12 @@ export async function pinOfflineBundle(opts: {
       return null;
     }
 
-    toast(`Downloaded “${bundle.title}” (${ordered.length} ${ordered.length === 1 ? 'track' : 'tracks'}) for offline playback.`);
+    const extraMsg = evictedTitles.length > 0
+      ? ` Auto-evicted ${evictedTitles.length} older collection${evictedTitles.length === 1 ? '' : 's'} to stay under budget.`
+      : overBudgetWarning
+        ? ' Note: offline cache is above your storage cap.'
+        : '';
+    toast(`Downloaded “${bundle.title}” (${ordered.length} ${ordered.length === 1 ? 'track' : 'tracks'}) for offline playback.${extraMsg}`);
     return bundle;
   } finally {
     for (const abs of reservedUrls) inFlightUrls.delete(abs);

@@ -30,6 +30,7 @@ import { musicPowerRoutes } from './music-power.ts';
 import { musicSocialRoutes } from './music-social.ts';
 import { musicStudioRoutes } from './music-studio.ts';
 import { musicAudioRoutes } from './music-audio.ts';
+import { musicSurgeryRoutes } from './music-surgery.ts';
 import { musicConnectRoutes } from './music-connect.ts';
 import { musicIntelligenceRoutes } from './music-intelligence.ts';
 import { musicMobileRoutes } from './music-mobile.ts';
@@ -203,6 +204,7 @@ export function buildApp({
   musicSocialRoutes(app, { db });
   musicStudioRoutes(app, { db, fetch: musicFetch });
   musicAudioRoutes(app, { db });
+  musicSurgeryRoutes(app, { db });
   const connect = musicConnectRoutes(app, { db, allowLoopbackSpeakers });
   musicRadioRoutes(app, { db, fetch: musicFetch, agg, allowLoopbackSpeakers });
   musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });

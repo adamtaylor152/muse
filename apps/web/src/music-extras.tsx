@@ -20,6 +20,7 @@ import {
 } from './music-connect.tsx';
 import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
 import { desktopBridge } from './desktop.ts';
+import { MusicCarModeOverlay } from './music-car-mode.tsx';
 import { useMusicMiniPlayer, type MusicPipTrackSnapshot } from './music-pip.tsx';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
@@ -2710,6 +2711,7 @@ function MobilePlayerSheet({
   selfPlayerId,
   jam,
   onPauseLocal,
+  onOpenCarMode,
 }: {
   cur: PlayerState;
   accentRgb: string;
@@ -2717,6 +2719,7 @@ function MobilePlayerSheet({
   selfPlayerId: string;
   jam: MuseJamController;
   onPauseLocal: () => void;
+  onOpenCarMode: () => void;
 }) {
   const [tab, setTab] = useState<'playing' | 'lyrics' | 'queue' | 'audio' | 'connect'>('playing');
   const [dragY, setDragY] = useState(0);
@@ -2838,6 +2841,9 @@ function MobilePlayerSheet({
                 <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
                 {offlineCached && <span className="tag">↓ Offline</span>}
                 {cur.crossfadeSec === 'sweet' && <span className="tag">Sweet Fades</span>}
+                <button type="button" className="pill pill-glass pill-sm" onClick={onOpenCarMode} style={{ padding: '2px 10px', fontSize: 11 }}>
+                  Car Mode
+                </button>
               </div>
             </div>
             <div className="mobile-sheet-scrub">
@@ -2933,6 +2939,7 @@ export function MusicPreviewBar() {
   const miniTouchRef = useRef<{ x: number; y: number } | null>(null);
   const [idleConnectOpen, setIdleConnectOpen] = useState(false);
   const [connectInitialTab, setConnectInitialTab] = useState<'devices' | 'jam' | undefined>(undefined);
+  const [carModeOpen, setCarModeOpen] = useState(false);
 
   const pauseLocal = () => {
     pauseMusicPlayback();
@@ -3192,6 +3199,37 @@ export function MusicPreviewBar() {
   return (
     <>
       {miniPlayer.portal}
+      {carModeOpen && (
+        <MusicCarModeOverlay
+          track={{
+            title: cur.title,
+            artist: cur.artist,
+            album: cur.album,
+            coverUrl: cur.coverUrl,
+            playing: cur.playing,
+            loading: cur.loading,
+            currentTimeSec: cur.currentTimeSec,
+            durationSec: cur.durationSec,
+            progress: cur.progress,
+            shuffle: cur.shuffle,
+            repeat: cur.repeat,
+            queue: cur.queue,
+            queueIndex: cur.queueIndex,
+            isOfflineCached: isCached,
+            error: cur.error,
+          }}
+          liked={liked}
+          onTogglePlay={() => void toggleCurrentPlayback()}
+          onPrev={prevMusicTrack}
+          onNext={nextMusicTrack}
+          onSeek={seekMusicPlayer}
+          onToggleLike={() => void toggleTrackLike(cur)}
+          onToggleShuffle={togglePlayerShuffle}
+          onCycleRepeat={cyclePlayerRepeat}
+          onPlayQueue={(tracks, idx) => void playMusicQueue(tracks, idx ?? 0)}
+          onClose={() => setCarModeOpen(false)}
+        />
+      )}
       {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
       {cur.sheetOpen && (
         <MobilePlayerSheet
@@ -3201,6 +3239,7 @@ export function MusicPreviewBar() {
           selfPlayerId={selfPlayerId}
           jam={jam}
           onPauseLocal={pauseLocal}
+          onOpenCarMode={() => { togglePlayerSheet(false); setCarModeOpen(true); }}
         />
       )}
       <div className="preview-dock preview-dock-adaptive" style={{ ['--player-accent' as string]: accentRgb }}>
@@ -3417,6 +3456,15 @@ export function MusicPreviewBar() {
             </button>
             <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
               Lyrics
+            </button>
+            <button
+              type="button"
+              className={`pill ${carModeOpen ? 'pill-white' : 'pill-glass'} pill-sm`}
+              aria-pressed={carModeOpen}
+              title="Car / Driving Mode (large high-contrast controls & screen wake lock)"
+              onClick={() => setCarModeOpen(true)}
+            >
+              Car
             </button>
             {miniPlayer.supported && (
               <button
@@ -4216,6 +4264,159 @@ type AudioAnalysisStatus = {
   inFlight: number;
 };
 
+type MusicSurgeryItem = {
+  fileId: string;
+  workId: string;
+  path: string;
+  albumTitle: string;
+  artistName: string | null;
+  trackTitle: string;
+  trackNumber: number | null;
+  issues: ('tag-mismatch' | 'missing-embedded-cover' | 'missing-replaygain')[];
+  canEmbedCover: boolean;
+  canWriteReplayGain: boolean;
+  trackGainDb: number | null;
+};
+
+type MusicSurgeryAuditRes = {
+  ffmpegAvailable: boolean;
+  ffprobeAvailable: boolean;
+  auditedFiles: number;
+  summary: { tagMismatch: number; missingEmbeddedCover: number; missingReplayGain: number };
+  items: MusicSurgeryItem[];
+};
+
+function MusicTagSurgeryPanel() {
+  const [audit, setAudit] = useState<MusicSurgeryAuditRes | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [fixing, setFixing] = useState<string | null>(null);
+
+  const runAudit = async () => {
+    setLoading(true);
+    try {
+      const res = await api<MusicSurgeryAuditRes>('/music/surgery/audit?limit=80');
+      setAudit(res);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const applyFix = async (action: 'normalize-tags' | 'embed-cover' | 'write-replaygain', fileIds: string[], label: string) => {
+    if (!fileIds.length) return;
+    setFixing(label);
+    try {
+      const res = await api<{ fixed: number; failed: number }>('/music/surgery/fix', {
+        json: { action, fileIds: fileIds.slice(0, 50) },
+      });
+      toast(`Applied ${label} to ${res.fixed} ${res.fixed === 1 ? 'track' : 'tracks'}${res.failed ? ` (${res.failed} failed)` : ''} losslessly.`);
+      await runAudit();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setFixing(null);
+    }
+  };
+
+  const tagIds = audit ? audit.items.filter((i) => i.issues.includes('tag-mismatch')).map((i) => i.fileId) : [];
+  const coverIds = audit ? audit.items.filter((i) => i.issues.includes('missing-embedded-cover') && i.canEmbedCover).map((i) => i.fileId) : [];
+  const rgIds = audit ? audit.items.filter((i) => i.issues.includes('missing-replaygain') && i.canWriteReplayGain).map((i) => i.fileId) : [];
+
+  return (
+    <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+      <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h3 style={{ margin: 0 }}>Tag, Embedded Cover Art &amp; ReplayGain Surgery</h3>
+          <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
+            Audit on-disk audio tags with <code>ffprobe</code> and apply lossless <code>ffmpeg -c copy</code> fixes (normalize MusicBrainz tags, embed album <code>cover.jpg</code>, or write EBU R128 ReplayGain tags).
+          </p>
+        </div>
+        <button type="button" className="pill pill-white pill-sm" disabled={loading || Boolean(fixing)} onClick={() => void runAudit()}>
+          {loading ? 'Auditing files…' : audit ? 'Re-scan audio tags' : 'Scan audio tags'}
+        </button>
+      </div>
+
+      {audit && !audit.ffprobeAvailable && (
+        <p className="s-problem" style={{ marginTop: '0.75rem', fontSize: 13 }}>
+          <code>ffprobe</code> is not available on this host — install ffmpeg/ffprobe to run tag surgery.
+        </p>
+      )}
+
+      {audit && audit.ffprobeAvailable && (
+        <div style={{ marginTop: '0.9rem', display: 'grid', gap: '0.85rem' }}>
+          <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <span className="tag">Audited {audit.auditedFiles} tracks</span>
+            <span className="tag">Tag drift: {audit.summary.tagMismatch}</span>
+            <span className="tag">Missing embedded cover: {audit.summary.missingEmbeddedCover}</span>
+            <span className="tag">Missing ReplayGain: {audit.summary.missingReplayGain}</span>
+          </div>
+
+          {audit.ffmpegAvailable && (tagIds.length > 0 || coverIds.length > 0 || rgIds.length > 0) && (
+            <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+              {tagIds.length > 0 && (
+                <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(fixing)} onClick={() => void applyFix('normalize-tags', tagIds, 'tag normalization')}>
+                  {fixing === 'tag normalization' ? 'Fixing tags…' : `Normalize ${Math.min(50, tagIds.length)} tags`}
+                </button>
+              )}
+              {coverIds.length > 0 && (
+                <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(fixing)} onClick={() => void applyFix('embed-cover', coverIds, 'cover art embed')}>
+                  {fixing === 'cover art embed' ? 'Embedding…' : `Embed cover in ${Math.min(50, coverIds.length)} tracks`}
+                </button>
+              )}
+              {rgIds.length > 0 && (
+                <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(fixing)} onClick={() => void applyFix('write-replaygain', rgIds, 'ReplayGain tags')}>
+                  {fixing === 'ReplayGain tags' ? 'Writing…' : `Write ReplayGain to ${Math.min(50, rgIds.length)} tracks`}
+                </button>
+              )}
+            </div>
+          )}
+
+          {audit.items.length === 0 ? (
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              All {audit.auditedFiles} scanned tracks have clean tags, embedded artwork, and ReplayGain metadata.
+            </p>
+          ) : (
+            <ul className="rows">
+              {audit.items.slice(0, 20).map((item) => (
+                <li key={item.fileId} className="row">
+                  <div className="row-main">
+                    <span className="row-title">
+                      {item.artistName ? `${item.artistName} — ` : ''}{item.trackTitle}
+                    </span>
+                    <small className="muted">
+                      {item.albumTitle} · {item.issues.join(', ')}
+                    </small>
+                  </div>
+                  {audit.ffmpegAvailable && (
+                    <div className="toolbar" style={{ gap: 6 }}>
+                      {item.issues.includes('tag-mismatch') && (
+                        <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(fixing)} onClick={() => void applyFix('normalize-tags', [item.fileId], `tags:${item.fileId}`)}>
+                          Fix tags
+                        </button>
+                      )}
+                      {item.issues.includes('missing-embedded-cover') && item.canEmbedCover && (
+                        <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(fixing)} onClick={() => void applyFix('embed-cover', [item.fileId], `cover:${item.fileId}`)}>
+                          Embed cover
+                        </button>
+                      )}
+                      {item.issues.includes('missing-replaygain') && item.canWriteReplayGain && (
+                        <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(fixing)} onClick={() => void applyFix('write-replaygain', [item.fileId], `rg:${item.fileId}`)}>
+                          Write RG
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function MusicHealthTab() {
   const me = useMe();
   const admin = canDo(me, 'admin');
@@ -4332,6 +4533,7 @@ export function MusicHealthTab() {
     return (
       <div style={{ display: 'grid', gap: '1.25rem' }}>
         {analysisCard}
+        {admin && <MusicTagSurgeryPanel />}
         <div className="empty-card">
           <LogoMark size={30} />
           <p className="empty">Your music library looks spotless — complete albums, lossless audio, local cover art, and cleanly matched tracks.</p>
@@ -4343,6 +4545,7 @@ export function MusicHealthTab() {
   return (
     <div style={{ display: 'grid', gap: '1.5rem' }}>
       {analysisCard}
+      {admin && <MusicTagSurgeryPanel />}
       <div className="stat-strip">
         <div className="stat-tile"><strong>{data.incompleteAlbums.length}</strong><small>Incomplete albums</small></div>
         <div className="stat-tile"><strong>{data.lossyAlbums.length}</strong><small>Lossy → FLAC upgrades</small></div>
