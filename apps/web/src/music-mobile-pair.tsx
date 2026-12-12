@@ -8,6 +8,7 @@ import {
 } from '@muse/music-protocol';
 import { api } from './api.ts';
 import { toast } from './library.ts';
+import { RemoteAccessCard } from './music-remote-access.tsx';
 
 const PLATFORM_LABELS: Record<MobilePlatform, string> = {
   ios: 'iPhone',
@@ -137,7 +138,9 @@ export function MobilePairingCard() {
   const expired = pairing ? remaining === 'Expired' : false;
 
   return (
-    <section className="card" style={{ padding: '1.15rem 1.25rem', marginBottom: '1.25rem', display: 'grid', gap: '1rem' }}>
+    <>
+      <RemoteAccessCard onUpdated={() => { setPairing(null); }} />
+      <section className="card" style={{ padding: '1.15rem 1.25rem', marginBottom: '1.25rem', display: 'grid', gap: '1rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
           <span className="page-kicker kicker-music">Phase 2 Native Mobile Launchpad</span>
@@ -256,5 +259,6 @@ export function MobilePairingCard() {
         )}
       </div>
     </section>
+    </>
   );
 }
