@@ -170,6 +170,8 @@ First-class album and artist management lives right alongside Movies & TV — no
 - **MusicBrainz & Cover Art Archive:** Follow complete artist discographies, monitor upcoming album drops, and choose preferred editions (Studio LP, 24-bit Deluxe Master, Live Sessions) with high-res square artwork.
 - **AcoustID audio fingerprinting:** Uses Chromaprint (`fpcalc`) to verify raw audio waveforms before writing clean tags and organizing `/Artist/Album (Year)/` folders.
 - **Lossless-first Quality Targets:** Require FLAC 24-bit/96kHz, FLAC 16-bit, or ALAC while automatically rejecting lossy transcodes.
+- **Spotify-Grade Music Studio & Own Your Algorithm:** 3-column Music Studio web player with eLRC word-by-word synced lyrics, waveform scrubber, 10-band EQ, EBU R128 loudness normalization, Sweet Fades, 15-protocol Multi-Room Casting & Muse Jam, 40k+ Live Internet Radio directory, Infinite Autoplay, 5 Guest DJs, Smart Shuffle with 1-click FLAC acquisition, Sonic Adventures, Natural-Language Vibe Search, and Personal **Muse Wrapped**.
+- **Pure-Native Mobile Apps (iOS, iPadOS, CarPlay, watchOS, Android, Android Auto & Wear OS):** Native Swift 6 (`apps/mobile-ios`) and Kotlin/Compose (`apps/mobile-android`) clients with QR pairing, Bonjour/NSD auto-discovery, dual LAN/WAN failover, SQLite offline downloads, Live Activities & widgets, and full Multi-Room Connect & Jam control. See the [Native Mobile Release Guide](docs/MOBILE_RELEASE.md).
 - **Plexamp & Jellyfin Music:** Household members can request albums next to movies, with listening plays rolled into analytics and Year in Rewind.
 
 ---
@@ -263,17 +265,20 @@ pnpm dev
 .
 ├── apps/
 │   ├── server/          # Node TypeScript API, SSE live events, worker scheduler, PostgreSQL 17 migrations
-│   └── web/             # React 19 + Vite living-room cinema SPA & installable Mobile PWA
+│   ├── web/             # React 19 + Vite living-room cinema SPA, Music Studio & installable Mobile PWA
+│   ├── mobile-ios/      # Pure-native Swift 6 / SwiftUI app for iOS, iPadOS, CarPlay, Widgets & watchOS
+│   └── mobile-android/  # Pure-native Kotlin / Compose / Media3 app for Android, Tablet, Auto & Wear OS
 ├── packages/
 │   ├── acquire/         # Download client integrations, queue orchestration, delay holds & stall recovery
-│   ├── cache/           # Metadata & artwork caching layer
+│   ├── cache/           # Metadata, music aggregator & artwork caching layer
 │   ├── importers/       # Dry-run & side-by-side sync importers (Sonarr, Radarr, Lidarr, Seerr, Tautulli)
 │   ├── mediaserver/     # Native Plex (SSO/Home/Scans/Collections), Jellyfin & Emby integrations
 │   ├── metadata/        # TMDB, TheTVDB, TVmaze, Wikidata, OMDb, Trakt, MusicBrainz, ListenBrainz & AcoustID
+│   ├── music-protocol/  # Versioned Mobile Protocol v1 contract schemas & golden JSON fixtures
 │   ├── notify/          # Household & operator notifications
 │   ├── parser/          # Structured media & audio release filename parser
 │   └── quality/         # Plain-language Quality Targets & explainable verdict engine
-├── docs/                # API reference, integrations, Plex setup, demo guide & conventions
+├── docs/                # API reference, integrations, mobile release guide, Plex setup & conventions
 ├── e2e/                 # Playwright end-to-end test suite
 ├── Dockerfile           # Single-container production build
 └── compose.yaml         # PostgreSQL 17 + Muse 360 Docker Compose stack
@@ -281,6 +286,7 @@ pnpm dev
 
 ### Additional Documentation
 - [API Reference](docs/API.md)
+- [Native Mobile Release & Signing Guide](docs/MOBILE_RELEASE.md)
 - [Integrations Guide](docs/INTEGRATIONS.md)
 - [Plex Setup & SSO Guide](docs/PLEX.md)
 - [Demo Walkthrough](docs/DEMO.md)
