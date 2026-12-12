@@ -31,6 +31,7 @@ import { syncLists, syncSubscription } from './lists.ts';
 import { syncMusicLists, syncMusicSubscription } from './music-lists.ts';
 import { checkMusicRadar, runScheduledSmartMixSync, syncListenBrainzScrobbles } from './music-power.ts';
 import { runConcertAlertsCheck, runListenBrainzPlaylistAutoSync } from './music-automation.ts';
+import { runSpotifyImportJob } from './music-spotify.ts';
 import { analyzeAudioFile, analyzePendingAudioFiles } from './music-audio.ts';
 import { runScheduledSeasonPackUpgrades } from './movies-tv-power.ts';
 import { getStorageAutopilotConfig, runStorageAutopilot } from './household-notify.ts';
@@ -183,6 +184,9 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'analyze-audio-file': async ({ fileId }) => { if (typeof fileId === 'string') await analyzeAudioFile(db, fileId); },
     'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
     'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
+    'spotify-import': async ({ importId }) => {
+      if (typeof importId === 'string') await runSpotifyImportJob(db, importId, { fetch: f, musicFetch: musicF, agg });
+    },
     'season-pack-upgrades': async () => { await runScheduledSeasonPackUpgrades(db); },
     'storage-autopilot': async () => {
       const cfg = await getStorageAutopilotConfig(db);

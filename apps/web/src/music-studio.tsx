@@ -41,6 +41,7 @@ import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
 import { ExpandedMixesShelf, MuseWrappedView, RadioAndDjsView } from './music-intelligence.tsx';
 import { LiveRadioView } from './music-radio.tsx';
 import { MobilePairingCard } from './music-mobile-pair.tsx';
+import { SpotifyImportView } from './music-spotify.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
 
@@ -52,6 +53,7 @@ export type StudioSection =
   | 'wrapped'
   | 'offline'
   | 'radio'
+  | 'spotify'
   | 'playlist'
   | 'discover'
   | 'artists'
@@ -795,16 +797,37 @@ function OfflineDownloadsView() {
 }
 
 function LikedSongsView() {
+  const me = useMe();
+  const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
   const cur = useMusicPreview();
   const { data, error, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
   const [filter, setFilter] = useState('');
+  const [acquiring, setAcquiring] = useState(false);
   const all = data?.items ?? [];
+  const missingCount = useMemo(() => all.filter((x) => !x.fileId && (x.mbid || x.albumMbid)).length, [all]);
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return all;
     return all.filter((x) => `${x.title} ${x.artistName ?? ''} ${x.albumTitle ?? ''}`.toLowerCase().includes(q));
   }, [all, filter]);
   const queue = useMemo(() => filtered.map(likeToPlayable), [filtered]);
+
+  async function acquireMissingLiked() {
+    setAcquiring(true);
+    try {
+      const res = await api<{ queued: number; requested: number; skipped: number }>('/music/likes/acquire-missing', { method: 'POST', json: {} });
+      const parts: string[] = [];
+      if (res.queued) parts.push(`${res.queued} queued`);
+      if (res.requested) parts.push(`${res.requested} requested`);
+      if (res.skipped) parts.push(`${res.skipped} skipped`);
+      toast(parts.length ? `Liked Songs: ${parts.join(', ')}` : 'No new missing liked songs to acquire');
+      reload();
+    } catch (err) {
+      toast((err as Error).message || 'Could not acquire missing liked songs');
+    } finally {
+      setAcquiring(false);
+    }
+  }
 
   return (
     <div className="studio-section">
@@ -824,6 +847,11 @@ function LikedSongsView() {
               ⇄ Shuffle
             </button>
             <OfflinePinButton kind="liked" bundleKey="liked" disabled={!all.some((x) => Boolean(x.fileId))} />
+            {canAcquire && missingCount > 0 && (
+              <button type="button" className="pill pill-glass pill-sm" disabled={acquiring} onClick={() => void acquireMissingLiked()}>
+                {acquiring ? 'Acquiring…' : `↓ Acquire missing (${missingCount})`}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1540,6 +1568,7 @@ export function MusicStudio({
               ['albums', '◉', 'Albums'],
               ['songs', '♪', 'Songs'],
               ['lists', '☰', 'Lists & charts'],
+              ['spotify', '⇄', 'Import Spotify'],
               ['health', '✚', 'Health & Mobile'],
             ] as const
           ).map(([id, icon, label]) => (
@@ -1788,6 +1817,7 @@ export function MusicStudio({
           {section === 'wrapped' && <MuseWrappedView />}
           {section === 'liked' && <LikedSongsView />}
           {section === 'radio' && <LiveRadioView />}
+          {section === 'spotify' && <SpotifyImportView onImported={reloadPlaylists} />}
           {section === 'offline' && <OfflineDownloadsView />}
           {section === 'playlist' && selectedPlaylistId && (
             <InlinePlaylistView
