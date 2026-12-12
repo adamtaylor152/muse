@@ -78,6 +78,10 @@ function mapAlbumWork(al: LidarrAlbum, artist: LidarrArtist, files: PlanFile[]):
   };
 }
 
+function hasKnownZeroTrackFiles(a: LidarrArtist): boolean {
+  return typeof a.statistics?.trackFileCount === 'number' && a.statistics.trackFileCount === 0;
+}
+
 /** Fast connection check & lightweight library summary for Lidarr (no per-artist trackfile queries). */
 export async function probeLidarr(opts: ArrOptions): Promise<ArrProbeResult> {
   const api = arrClient(opts, 'v1');
@@ -143,7 +147,17 @@ export async function streamLidarr(opts: ArrOptions, cb: StreamCallbacks): Promi
     if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
 
     const slice = sorted.slice(i, i + batchSize);
-    const trackFiles = await mapLimit(slice, 4, (a, signal) => api.get<LidarrTrackFile[]>(`trackfile?artistId=${a.id}`, { timeoutMs: 60_000, signal }));
+    const batchWarnings: string[] = [];
+    const trackFiles = await mapLimit(slice, 4, async (a, signal) => {
+      if (hasKnownZeroTrackFiles(a)) return [] as LidarrTrackFile[];
+      const res = await api.getOrNull<LidarrTrackFile[]>(`trackfile?artistId=${a.id}`, { timeoutMs: 60_000, signal });
+      if (res === null) {
+        batchWarnings.push(`Skipped track files for "${a.artistName}" (Lidarr ID ${a.id}): Lidarr returned HTTP 404 (the artist may have been removed during import).`);
+        return [] as LidarrTrackFile[];
+      }
+      return res;
+    });
+    if (batchWarnings.length) plan.warnings.push(...batchWarnings);
     const works: PlanWork[] = [];
     slice.forEach((artist, idx) => {
       works.push(mapArtistWork(artist, tagLabels));
@@ -167,6 +181,7 @@ export async function streamLidarr(opts: ArrOptions, cb: StreamCallbacks): Promi
       totalItems: sorted.length,
       lastSourceId,
       lastTitle: slice[slice.length - 1]?.artistName,
+      ...(batchWarnings.length ? { warnings: batchWarnings } : {}),
     });
   }
 
@@ -184,7 +199,15 @@ export async function readLidarr(opts: ArrOptions): Promise<ImportPlan> {
   ]);
 
   const filesByAlbum = new Map<number, PlanFile[]>();
-  const trackFiles = await mapLimit(artists, 4, (a) => api.get<LidarrTrackFile[]>(`trackfile?artistId=${a.id}`));
+  const trackFiles = await mapLimit(artists, 4, async (a, signal) => {
+    if (hasKnownZeroTrackFiles(a)) return [] as LidarrTrackFile[];
+    const res = await api.getOrNull<LidarrTrackFile[]>(`trackfile?artistId=${a.id}`, { timeoutMs: 60_000, signal });
+    if (res === null) {
+      plan.warnings.push(`Skipped track files for "${a.artistName}" (Lidarr ID ${a.id}): Lidarr returned HTTP 404 (the artist may have been removed during import).`);
+      return [] as LidarrTrackFile[];
+    }
+    return res;
+  });
   artists.forEach((artist, i) => {
     for (const f of trackFiles[i] ?? []) {
       if (f.albumId === undefined) continue;

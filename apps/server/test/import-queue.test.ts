@@ -14,7 +14,7 @@ let drop: () => Promise<void>;
 before(async () => { if (url) ({ db, drop } = await testDb('importqueue')); });
 after(async () => { if (url) await drop(); });
 
-function makeMockArrFetch(opts: { failSonarr?: boolean; episodeFilesPerSeries?: number } = {}) {
+function makeMockArrFetch(opts: { failSonarr?: boolean; notFoundSeriesId?: number; episodeFilesPerSeries?: number } = {}) {
   const calls: string[] = [];
   const epCount = opts.episodeFilesPerSeries ?? 3;
   const fetchImpl = (async (input: string | URL) => {
@@ -26,6 +26,9 @@ function makeMockArrFetch(opts: { failSonarr?: boolean; episodeFilesPerSeries?: 
     if (host === 'sonarr') {
       if (opts.failSonarr && path.startsWith('episodefile')) {
         return new Response('Sonarr temporary error', { status: 503 });
+      }
+      if (opts.notFoundSeriesId !== undefined && path === `episodefile?seriesId=${opts.notFoundSeriesId}`) {
+        return new Response('Not found', { status: 404 });
       }
       if (path === 'system/status') return Response.json({ appName: 'Sonarr', instanceName: 'Sonarr Main', version: '4.0.14' });
       if (path === 'rootfolder') return Response.json([{ path: '/tv', freeSpace: 500_000_000_000 }]);
@@ -447,4 +450,35 @@ test('seerr probe + staged tautulli upload queue sequentially and enforce admin 
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('per-series HTTP 404 during queued Sonarr import records a warning and completes remaining shows', { skip }, async () => {
+  await db.query(`delete from import_queue`);
+  const mock = makeMockArrFetch({ notFoundSeriesId: 10, episodeFilesPerSeries: 4 });
+  const app = buildApp({ db, fetch: mock.fetch });
+  const loginRes = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'admin_iq', password: 'password123' } });
+  const headers = loginRes.statusCode === 200 ? { cookie: loginRes.headers['set-cookie']!.toString().split(';')[0]! } : undefined;
+
+  const enq = await app.inject({
+    method: 'POST',
+    url: '/api/import/queue',
+    headers,
+    payload: { app: 'sonarr', label: 'Sonarr 404 Resilient', url: 'http://sonarr:8989', apiKey: 'key-404', keepSyncing: false },
+  });
+  assert.equal(enq.statusCode, 201);
+  const id = enq.json().added[0].id;
+
+  assert.equal(await processNextImportQueueItem(db, mock.fetch), true);
+  const snap = (await app.inject({ url: '/api/import/queue', headers })).json();
+  const item = snap.items.find((x: { id: string }) => x.id === id);
+  assert.equal(item.status, 'completed');
+  assert.equal(item.progress.processedItems, 2);
+  assert.equal(item.progress.processedFiles, 4, 'second series files still imported');
+  assert.ok(
+    (item.progress.warnings ?? []).some((w: string) => w.includes('The Expanse') && w.includes('HTTP 404')),
+    '404 warning should be surfaced on queue progress',
+  );
+  assert.ok(snap.celebration, 'celebration still recorded on resilient completion');
+
+  await app.close();
 });

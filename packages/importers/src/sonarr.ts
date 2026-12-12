@@ -39,6 +39,15 @@ function seriesFileCount(s: SonarrSeries): number {
   return (s.seasons ?? []).reduce((sum, season) => sum + (season.statistics?.episodeFileCount ?? 0), 0);
 }
 
+/** True when Sonarr explicitly reports zero episode files on disk, avoiding redundant per-series file calls. */
+function hasKnownZeroFiles(s: SonarrSeries): boolean {
+  if (typeof s.statistics?.episodeFileCount === 'number') return s.statistics.episodeFileCount === 0;
+  if (s.seasons?.length && s.seasons.every((season) => typeof season.statistics?.episodeFileCount === 'number')) {
+    return s.seasons.every((season) => season.statistics!.episodeFileCount === 0);
+  }
+  return false;
+}
+
 function seriesEpisodeCount(s: SonarrSeries): number {
   if (typeof s.statistics?.totalEpisodeCount === 'number') return s.statistics.totalEpisodeCount;
   if (typeof s.statistics?.episodeCount === 'number') return s.statistics.episodeCount;
@@ -143,13 +152,25 @@ export async function streamSonarr(
     if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
 
     const slice = sorted.slice(i, i + batchSize);
+    const batchWarnings: string[] = [];
     const works = await mapLimit(slice, 4, async (s, signal): Promise<PlanWork> => {
-      const [files, episodes] = await Promise.all([
-        api.get<ArrFile[]>(`episodefile?seriesId=${s.id}`, { timeoutMs: 60_000, signal }),
-        opts.includeEpisodes ? api.get<SonarrEpisode[]>(`episode?seriesId=${s.id}`, { timeoutMs: 60_000, signal }) : Promise.resolve([]),
+      const [filesRes, episodesRes] = await Promise.all([
+        hasKnownZeroFiles(s)
+          ? Promise.resolve<ArrFile[]>([])
+          : api.getOrNull<ArrFile[]>(`episodefile?seriesId=${s.id}`, { timeoutMs: 60_000, signal }),
+        opts.includeEpisodes
+          ? api.getOrNull<SonarrEpisode[]>(`episode?seriesId=${s.id}`, { timeoutMs: 60_000, signal })
+          : Promise.resolve<SonarrEpisode[]>([]),
       ]);
-      return mapSeriesWork(s, files, episodes, tagLabels);
+      if (filesRes === null) {
+        batchWarnings.push(`Skipped episode files for "${s.title}" (Sonarr ID ${s.id}): Sonarr returned HTTP 404 (the show may have been removed during import).`);
+      }
+      if (episodesRes === null) {
+        batchWarnings.push(`Skipped episode list for "${s.title}" (Sonarr ID ${s.id}): Sonarr returned HTTP 404.`);
+      }
+      return mapSeriesWork(s, filesRes ?? [], episodesRes ?? [], tagLabels);
     });
+    if (batchWarnings.length) plan.warnings.push(...batchWarnings);
 
     const processedItems = i + slice.length;
     lastSourceId = slice[slice.length - 1]?.id ?? lastSourceId;
@@ -159,6 +180,7 @@ export async function streamSonarr(
       totalItems: sorted.length,
       lastSourceId,
       lastTitle: slice[slice.length - 1]?.title,
+      ...(batchWarnings.length ? { warnings: batchWarnings } : {}),
     });
   }
 
@@ -171,12 +193,22 @@ export async function readSonarr(opts: ArrOptions & { includeEpisodes?: boolean 
   const { plan, tagLabels } = await readCommon(api, 'sonarr', opts.url);
   const [series, exclusions] = await Promise.all([api.get<SonarrSeries[]>('series', { timeoutMs: 90_000 }), api.all<SonarrExclusion>('importlistexclusion')]);
 
-  plan.works = await mapLimit(series, 4, async (s): Promise<PlanWork> => {
-    const [files, episodes] = await Promise.all([
-      api.get<ArrFile[]>(`episodefile?seriesId=${s.id}`),
-      opts.includeEpisodes ? api.get<SonarrEpisode[]>(`episode?seriesId=${s.id}`) : Promise.resolve([]),
+  plan.works = await mapLimit(series, 4, async (s, signal): Promise<PlanWork> => {
+    const [filesRes, episodesRes] = await Promise.all([
+      hasKnownZeroFiles(s)
+        ? Promise.resolve<ArrFile[]>([])
+        : api.getOrNull<ArrFile[]>(`episodefile?seriesId=${s.id}`, { timeoutMs: 60_000, signal }),
+      opts.includeEpisodes
+        ? api.getOrNull<SonarrEpisode[]>(`episode?seriesId=${s.id}`, { timeoutMs: 60_000, signal })
+        : Promise.resolve<SonarrEpisode[]>([]),
     ]);
-    return mapSeriesWork(s, files, episodes, tagLabels);
+    if (filesRes === null) {
+      plan.warnings.push(`Skipped episode files for "${s.title}" (Sonarr ID ${s.id}): Sonarr returned HTTP 404 (the show may have been removed during import).`);
+    }
+    if (episodesRes === null) {
+      plan.warnings.push(`Skipped episode list for "${s.title}" (Sonarr ID ${s.id}): Sonarr returned HTTP 404.`);
+    }
+    return mapSeriesWork(s, filesRes ?? [], episodesRes ?? [], tagLabels);
   });
   plan.exclusions = exclusions.map((x) => alias('tvdb', 'series', x.tvdbId)).filter((a) => a.length);
   return plan;

@@ -110,10 +110,22 @@ export async function streamRadarr(opts: ArrOptions, cb: StreamCallbacks): Promi
     if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
 
     const slice = sorted.slice(i, i + batchSize);
+    const batchWarnings: string[] = [];
     const works = await mapLimit(slice, 4, async (m, signal): Promise<PlanWork> => {
-      const files = m.movieFile ? [m.movieFile] : m.hasFile ? await api.get<ArrFile[]>(`moviefile?movieId=${m.id}`, { signal }) : [];
+      let files: ArrFile[] = [];
+      if (m.movieFile) {
+        files = [m.movieFile];
+      } else if (m.hasFile) {
+        const res = await api.getOrNull<ArrFile[]>(`moviefile?movieId=${m.id}`, { timeoutMs: 60_000, signal });
+        if (res === null) {
+          batchWarnings.push(`Skipped movie file for "${m.title}" (Radarr ID ${m.id}): Radarr returned HTTP 404 (the movie may have been removed during import).`);
+        } else {
+          files = res;
+        }
+      }
       return mapMovieWork(m, files, tagLabels);
     });
+    if (batchWarnings.length) plan.warnings.push(...batchWarnings);
 
     const processedItems = i + slice.length;
     lastSourceId = slice[slice.length - 1]?.id ?? lastSourceId;
@@ -123,6 +135,7 @@ export async function streamRadarr(opts: ArrOptions, cb: StreamCallbacks): Promi
       totalItems: sorted.length,
       lastSourceId,
       lastTitle: slice[slice.length - 1]?.title,
+      ...(batchWarnings.length ? { warnings: batchWarnings } : {}),
     });
   }
 
@@ -139,9 +152,19 @@ export async function readRadarr(opts: ArrOptions): Promise<ImportPlan> {
     api.all<RadarrExclusion>('exclusions'),
   ]);
 
-  plan.works = await mapLimit(movies, 4, async (m): Promise<PlanWork> => {
+  plan.works = await mapLimit(movies, 4, async (m, signal): Promise<PlanWork> => {
     // The movie list embeds its file; ask the moviefile endpoint only when it does not.
-    const files = m.movieFile ? [m.movieFile] : m.hasFile ? await api.get<ArrFile[]>(`moviefile?movieId=${m.id}`) : [];
+    let files: ArrFile[] = [];
+    if (m.movieFile) {
+      files = [m.movieFile];
+    } else if (m.hasFile) {
+      const res = await api.getOrNull<ArrFile[]>(`moviefile?movieId=${m.id}`, { timeoutMs: 60_000, signal });
+      if (res === null) {
+        plan.warnings.push(`Skipped movie file for "${m.title}" (Radarr ID ${m.id}): Radarr returned HTTP 404 (the movie may have been removed during import).`);
+      } else {
+        files = res;
+      }
+    }
     return mapMovieWork(m, files, tagLabels);
   });
   plan.collections = collections.map((c) => ({

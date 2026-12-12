@@ -2,7 +2,15 @@ import type { ImportPlan, PlanAlias, PlanFile, PlanIndexer, PlanProfile, PlanWor
 import { emptyPlan } from './types.ts';
 
 export type Fetch = typeof fetch;
-export type ArrOptions = { url: string; apiKey: string; fetch?: Fetch; signal?: AbortSignal; timeoutMs?: number };
+export type ArrOptions = {
+  url: string;
+  apiKey: string;
+  fetch?: Fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
+};
 
 export type ArrProbeResult = {
   app: 'sonarr' | 'radarr' | 'lidarr';
@@ -33,6 +41,7 @@ export type StreamCallbacks = {
     totalItems: number;
     lastSourceId?: number;
     lastTitle?: string;
+    warnings?: string[];
   }) => Promise<void> | void;
   shouldStop?: () => Promise<StreamControl> | StreamControl;
 };
@@ -58,33 +67,90 @@ export class ArrError extends Error {
 
 type Paged<T> = { page: number; pageSize: number; totalRecords: number; records: T[] };
 
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function retryAfterMs(res: Response, fallbackMs: number): number {
+  const raw = res.headers?.get?.('retry-after');
+  if (!raw) return fallbackMs;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(10_000, Math.round(secs * 1000));
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) return Math.min(10_000, Math.max(0, at - Date.now()));
+  return fallbackMs;
+}
+
 /** Minimal *arr API client. The key goes in the X-Api-Key header, never in URLs or errors. */
 export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
   const fetchImpl = opts.fetch ?? fetch;
   const base = `${opts.url.replace(/\/+$/, '')}/api/${version}/`;
   const defaultTimeout = opts.timeoutMs ?? 30_000;
+  const maxRetries = Math.max(0, opts.maxRetries ?? 3);
+  const retryDelayMs = Math.max(0, opts.retryDelayMs ?? 500);
 
   async function get<T>(path: string, callOpts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
-    const signals: AbortSignal[] = [AbortSignal.timeout(callOpts?.timeoutMs ?? defaultTimeout)];
-    if (opts.signal) signals.push(opts.signal);
-    if (callOpts?.signal) signals.push(callOpts.signal);
-    const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
-    const res = await fetchImpl(base + path, {
-      headers: { 'X-Api-Key': opts.apiKey, accept: 'application/json' },
-      signal,
-    });
-    if (!res.ok) throw new ArrError(res.status, path);
-    return (await res.json()) as T;
+    const cancelSignals = [opts.signal, callOpts?.signal].filter((s): s is AbortSignal => Boolean(s));
+    const cancelSignal = cancelSignals.length === 0 ? undefined : cancelSignals.length === 1 ? cancelSignals[0] : AbortSignal.any(cancelSignals);
+
+    for (let attempt = 0; ; attempt++) {
+      if (cancelSignal?.aborted) throw cancelSignal.reason ?? new DOMException('Aborted', 'AbortError');
+      const timeoutSignal = AbortSignal.timeout(callOpts?.timeoutMs ?? defaultTimeout);
+      const signal = cancelSignal ? AbortSignal.any([timeoutSignal, cancelSignal]) : timeoutSignal;
+      try {
+        const res = await fetchImpl(base + path, {
+          headers: { 'X-Api-Key': opts.apiKey, accept: 'application/json' },
+          signal,
+        });
+        if (!res.ok) {
+          if (RETRYABLE_STATUS.has(res.status) && attempt < maxRetries && !cancelSignal?.aborted) {
+            const delay = retryAfterMs(res, retryDelayMs * 2 ** attempt);
+            await res.body?.cancel().catch(() => undefined);
+            await sleepAbortable(delay, cancelSignal);
+            continue;
+          }
+          throw new ArrError(res.status, path);
+        }
+        return (await res.json()) as T;
+      } catch (err) {
+        if (err instanceof ArrError || cancelSignal?.aborted || attempt >= maxRetries) throw err;
+        await sleepAbortable(retryDelayMs * 2 ** attempt, cancelSignal);
+      }
+    }
   }
 
-  /** GET that returns `fallback` on 404, for endpoints that older versions lack. */
-  async function optional<T>(path: string, fallback: T, callOpts?: { timeoutMs?: number }): Promise<T> {
+  /** GET that returns `null` on HTTP 404 so per-item lookups can warn and continue instead of aborting long imports. */
+  async function getOrNull<T>(path: string, callOpts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T | null> {
     try {
       return await get<T>(path, callOpts);
     } catch (e) {
-      if (e instanceof ArrError && e.status === 404) return fallback;
+      if (e instanceof ArrError && e.status === 404) return null;
       throw e;
     }
+  }
+
+  /** GET that returns `fallback` on 404, for endpoints that older versions lack. */
+  async function optional<T>(path: string, fallback: T, callOpts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+    const res = await getOrNull<T>(path, callOpts);
+    return res === null ? fallback : res;
   }
 
   /** Reads every page of a `/paged` endpoint; falls back to the unpaged path on versions without it. */
@@ -103,7 +169,7 @@ export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
     }
   }
 
-  return { get, optional, all };
+  return { get, getOrNull, optional, all };
 }
 
 export type ArrClient = ReturnType<typeof arrClient>;
