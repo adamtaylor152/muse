@@ -331,7 +331,9 @@ test('Milestone M6: Mobile Launchpad (Discovery, QR Pairing, Bearer/Refresh Rota
       headers: { authorization: `Bearer ${bobSession.accessToken}` },
     });
     assert.equal(rootTree.statusCode, 200);
-    assert.equal(rootTree.json<AutomotiveTreeResponse>().nodes.length, 5);
+    const rootNodes = rootTree.json<AutomotiveTreeResponse>().nodes;
+    assert.equal(rootNodes.length, 6);
+    assert.ok(rootNodes.some((n) => n.id === 'tab:daily-mixes'));
 
     const albumTree = await app.inject({
       method: 'GET',
