@@ -610,6 +610,8 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/music/radio/seed` | Build an infinite Smart Radio queue seeded from a track, artist, or album using sonic similarity and library taste. |
 | GET | `/api/music/mixes/expanded` | Extended personalized Smart Mixes and mood stations. |
 | GET | `/api/music/wrapped`, `/api/music/wrapped/card.svg` | `?period=month\|year\|all&year?`: listening Wrapped stats and shareable SVG summary card. |
+| GET | `/api/music/surgery/audit` | Admin. `?limit`: probes library audio files via `ffprobe` for tag drift, missing embedded cover art, and missing ReplayGain tags (`music-surgery.ts`). |
+| POST | `/api/music/surgery/fix` | Admin. `{ action: 'normalize-tags' \| 'embed-cover' \| 'write-replaygain', fileIds }`: applies lossless `ffmpeg -c copy` fixes atomically (`music-surgery.ts`). |
 
 ### OpenSubsonic Mobile Streaming, Two-Way Scrobbling & Daily Mixes (`opensubsonic.ts`)
 | Method | Path | What it does |

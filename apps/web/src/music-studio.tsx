@@ -26,8 +26,12 @@ import {
   type PlayableTrack,
 } from './music-extras.tsx';
 import {
+  computeOfflineUsedBytes,
   flushOfflineScrobbles,
+  OFFLINE_BUDGET_PRESETS,
   pinOfflineBundle,
+  setOfflineAutoEvict,
+  setOfflineBudget,
   setOfflineProfile,
   unpinOfflineBundle,
   useMusicOffline,
@@ -557,21 +561,10 @@ function OfflineDownloadsView() {
     () => Object.values(off.bundles).sort((a, b) => Date.parse(b.pinnedAt) - Date.parse(a.pinnedAt)),
     [off.bundles],
   );
-  // Deduplicate shared audio across collections by unique streamUrl (which includes profile).
-  const totalBytes = useMemo(() => {
-    const byUrl = new Map<string, number>();
-    for (const b of bundles) {
-      for (const t of b.tracks) {
-        const sz = t.cachedBytes ?? t.sizeBytes ?? 0;
-        const prev = byUrl.get(t.streamUrl) ?? 0;
-        if (sz > prev) byUrl.set(t.streamUrl, sz);
-      }
-    }
-    let sum = 0;
-    for (const sz of byUrl.values()) sum += sz;
-    return sum;
-  }, [bundles]);
+  const totalBytes = useMemo(() => computeOfflineUsedBytes(off.bundles), [off.bundles]);
   const totalTracks = Object.keys(off.cachedFileUrls).length;
+  const budgetPct = off.budgetBytes > 0 ? Math.min(100, Math.round((totalBytes / off.budgetBytes) * 100)) : 0;
+  const overBudget = off.budgetBytes > 0 && totalBytes > off.budgetBytes;
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return;
@@ -612,6 +605,29 @@ function OfflineDownloadsView() {
               <option value="original">{STREAM_PROFILE_LABELS.original}</option>
             </select>
           </label>
+          <label className="eq-inline-select">
+            <span className="muted">Storage cap</span>
+            <select
+              className="player-xfade-select"
+              aria-label="Offline audio storage budget cap"
+              value={String(off.budgetBytes)}
+              onChange={(e) => setOfflineBudget(Number(e.target.value))}
+            >
+              {OFFLINE_BUDGET_PRESETS.map((p) => (
+                <option key={p.bytes} value={String(p.bytes)}>{p.label}</option>
+              ))}
+            </select>
+          </label>
+          {off.budgetBytes > 0 && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={off.autoEvict}
+                onChange={(e) => setOfflineAutoEvict(e.target.checked)}
+              />
+              <span className="muted">Auto-evict oldest</span>
+            </label>
+          )}
         </div>
       </div>
 
@@ -641,12 +657,41 @@ function OfflineDownloadsView() {
       <div className="stat-strip" style={{ marginBottom: '1.25rem' }}>
         <div className="stat-tile"><strong>{bundles.length}</strong><small>Downloaded collections</small></div>
         <div className="stat-tile"><strong>{totalTracks}</strong><small>Offline tracks ready</small></div>
-        <div className="stat-tile"><strong>{bytes(totalBytes)}</strong><small>Audio cache size</small></div>
+        <div className="stat-tile">
+          <strong className={overBudget ? 's-problem' : undefined}>{bytes(totalBytes)}</strong>
+          <small>{off.budgetBytes > 0 ? `of ${bytes(off.budgetBytes)} cap (${budgetPct}%)` : 'Audio cache size'}</small>
+        </div>
         <div className="stat-tile">
           <strong>{quota ? bytes(quota.usage) : '—'}</strong>
           <small>{quota ? `Browser storage (${bytes(quota.quota)} max)` : 'Browser storage'}</small>
         </div>
       </div>
+
+      {off.budgetBytes > 0 && (
+        <div className="panel" style={{ padding: '0.8rem 1.15rem', marginBottom: '1.25rem' }}>
+          <div className="toolbar" style={{ justifyContent: 'space-between', fontSize: 12.5 }}>
+            <span>
+              Offline storage budget · <strong>{bytes(totalBytes)}</strong> / {bytes(off.budgetBytes)}
+            </span>
+            <span className={overBudget ? 's-problem' : 'muted'}>
+              {overBudget
+                ? 'Over budget — unpin a collection or raise cap'
+                : off.autoEvict
+                  ? 'Auto-evicts oldest collection when full'
+                  : 'Manual cleanup when full'}
+            </span>
+          </div>
+          <div className="audio-analysis-bar" role="progressbar" aria-valuenow={budgetPct} aria-valuemin={0} aria-valuemax={100}>
+            <div
+              className="audio-analysis-bar-fill"
+              style={{
+                width: `${budgetPct}%`,
+                background: overBudget ? 'var(--bad, #f87171)' : budgetPct >= 85 ? 'var(--warn, #fbbf24)' : undefined,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {off.outbox.length > 0 && (
         <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
