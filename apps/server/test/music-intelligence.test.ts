@@ -176,9 +176,10 @@ test('Milestone M5 integration: Radio, Autoplay, Guest DJs, Smart Shuffle, Sonic
     }
 
     const sep = url!.includes('?') ? '&' : '?';
-    pool = new pg.Pool({ connectionString: `${url}${sep}options=-csearch_path=${schema},public` });
+    const dbPool = new pg.Pool({ connectionString: `${url}${sep}options=-csearch_path=${schema},public` });
+    pool = dbPool;
     dir = await mkdtemp(join(tmpdir(), 'muse-m5-'));
-    const c = await pool.connect();
+    const c = await dbPool.connect();
     try {
       await migrate(c);
     } finally {
@@ -201,7 +202,7 @@ test('Milestone M5 integration: Radio, Autoplay, Guest DJs, Smart Shuffle, Sonic
     };
 
     const agg = aggregator('https://agg.example.test', { token: 'test-tok', fetch: mockFetch });
-    const server = await buildApp({ db: pool, images: dir, aggregator: agg, fetch: mockFetch });
+    const server = await buildApp({ db: dbPool, images: dir, aggregator: agg, fetch: mockFetch });
     app = server;
 
     // Seed 3 albums + 4 tracks with audio_analysis & play_history
@@ -217,30 +218,30 @@ test('Milestone M5 integration: Radio, Autoplay, Guest DJs, Smart Shuffle, Sonic
       const m = tracksMeta[i]!;
       let workId = albumWorkIds.get(m.album);
       if (!workId) {
-        const w = await pool.query<{ id: string }>(
+        const w = await dbPool.query<{ id: string }>(
           `insert into work (kind, title, year, status, added_at, metadata) values ('album', $1, $2, 'active', now(), $3) returning id`,
           [m.album, m.year, JSON.stringify({ artistName: m.artist, artistMbid: m.artistMbid, genres: m.genres })],
         );
         workId = w.rows[0]!.id;
         albumWorkIds.set(m.album, workId);
       }
-      const u = await pool.query<{ id: string }>(
+      const u = await dbPool.query<{ id: string }>(
         `insert into unit (work_id, kind, numbering, title, metadata) values ($1, 'track', $2, $3, $4) returning id`,
         [workId, JSON.stringify({ disc: 1, track: i + 1 }), m.title, JSON.stringify({ lengthMs: 240_000 })],
       );
       const p = join(dir, m.file);
       await writeFile(p, Buffer.from('fLaC0000'));
-      const f = await pool.query<{ id: string }>(
+      const f = await dbPool.query<{ id: string }>(
         `insert into file (work_id, unit_ids, path, size, facts) values ($1, array[$2::uuid], $3, 1024, $4) returning id`,
         [workId, u.rows[0]!.id, p, JSON.stringify({ mediaInfo: { musicFormat: 'flac', audioBitDepth: m.hires ? 24 : 16, audioSampleRateKhz: m.hires ? 96 : 44.1 } })],
       );
-      const fid = f.rows[0]!.id;
+      const fid: string = f.rows[0]!.id;
       fileIds.push(fid);
-      await pool.query(
+      await dbPool.query(
         `insert into audio_analysis (file_id, track_lufs, bpm, duration_sec) values ($1, $2, $3, 240)`,
         [fid, m.lufs, m.bpm],
       );
-      const scr = await server.inject({
+      const scr: { statusCode: number } = await server.inject({
         method: 'POST',
         url: '/api/music/scrobble-play',
         payload: { fileId: fid, listenedMs: 240_000, durationMs: 240_000 },
