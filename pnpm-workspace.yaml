@@ -2,3 +2,5 @@ packages:
   - packages/*
   - apps/*
   - '!apps/desktop'
+  - '!apps/mobile-ios'
+  - '!apps/mobile-android'

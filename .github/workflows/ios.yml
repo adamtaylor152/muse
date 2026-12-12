@@ -1,0 +1,32 @@
+name: iOS
+
+on:
+  push:
+    paths:
+      - "apps/mobile-ios/**"
+      - "packages/music-protocol/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "apps/mobile-ios/**"
+      - "packages/music-protocol/**"
+      - ".github/workflows/ios.yml"
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift package unit & golden protocol contract tests
+        working-directory: apps/mobile-ios
+        run: swift test
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project & build iOS Simulator app
+        working-directory: apps/mobile-ios
+        run: |
+          xcodegen generate
+          xcodebuild -project MuseMusic.xcodeproj -scheme MuseMusic \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
