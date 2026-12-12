@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.SpeakerGroup
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -177,6 +178,7 @@ fun NowPlayingOverlay(
     var showLyrics by remember { mutableStateOf(false) }
     var showEq by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
+    var showDevices by remember { mutableStateOf(false) }
     var showSleepMenu by remember { mutableStateOf(false) }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MuseColors.Background) {
@@ -311,19 +313,23 @@ fun NowPlayingOverlay(
                 }
             }
 
-            // Bottom utility row: Lyrics | EQ | Queue
+            // Bottom utility row: Lyrics | Speakers | EQ | Queue
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 TextButton(onClick = { showLyrics = true }) {
                     Icon(Icons.Rounded.FormatQuote, contentDescription = null, tint = Color.White)
-                    Text(" Lyrics", color = Color.White)
+                    Text(" Lyrics", color = Color.White, fontSize = 12.sp)
+                }
+                TextButton(onClick = { showDevices = true }) {
+                    Icon(Icons.Rounded.SpeakerGroup, contentDescription = null, tint = MuseColors.Brand)
+                    Text(" Cast", color = Color.White, fontSize = 12.sp)
                 }
                 TextButton(onClick = { showEq = true }) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, tint = Color.White)
-                    Text(" EQ", color = Color.White)
+                    Text(" EQ", color = Color.White, fontSize = 12.sp)
                 }
                 TextButton(onClick = { showQueue = true }) {
                     Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null, tint = Color.White)
-                    Text(" Queue", color = Color.White)
+                    Text(" Queue", color = Color.White, fontSize = 12.sp)
                 }
             }
         }
@@ -334,6 +340,9 @@ fun NowPlayingOverlay(
     }
     if (showLyrics) {
         LyricsDialog(appState = appState, onDismiss = { showLyrics = false })
+    }
+    if (showDevices) {
+        DevicesAndJamDialog(appState = appState, onDismiss = { showDevices = false })
     }
     if (showEq) {
         EqualizerDialog(appState = appState, onDismiss = { showEq = false })

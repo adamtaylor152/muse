@@ -30,6 +30,6 @@ jobs:
       - name: Run Kotlin unit & golden protocol contract tests
         working-directory: apps/mobile-android
         run: ./gradlew :core:model:test :core:network:test :core:database:testDebugUnitTest
-      - name: Assemble Android Debug APK
+      - name: Assemble Android & Wear OS Debug APKs
         working-directory: apps/mobile-android
-        run: ./gradlew :app:assembleDebug
+        run: ./gradlew :app:assembleDebug :wear:assembleDebug

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SpeakerGroup
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -61,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,49 +87,80 @@ fun MuseMainScreen(appState: MuseAppState) {
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var nowPlayingOpen by remember { mutableStateOf(false) }
+    var devicesOpen by remember { mutableStateOf(false) }
     var selectedAlbum by remember { mutableStateOf<SyncAlbumDto?>(null) }
     var selectedPlaylist by remember { mutableStateOf<SyncPlaylistDto?>(null) }
+    val isTablet = LocalConfiguration.current.screenWidthDp >= 840
+
+    val centerStage: @Composable () -> Unit = {
+        when {
+            selectedAlbum != null -> AlbumDetailScreen(appState, selectedAlbum!!, onBack = { selectedAlbum = null })
+            selectedPlaylist != null -> PlaylistDetailScreen(appState, selectedPlaylist!!, onBack = { selectedPlaylist = null })
+            selectedTab == 0 -> HomeTabScreen(
+                appState = appState,
+                onOpenAlbum = { selectedAlbum = it },
+                onOpenPlaylist = { selectedPlaylist = it },
+                onOpenDevices = { devicesOpen = true },
+            )
+            selectedTab == 1 -> SearchTabScreen(appState, onOpenAlbum = { selectedAlbum = it })
+            selectedTab == 2 -> LibraryTabScreen(appState, onOpenAlbum = { selectedAlbum = it }, onOpenPlaylist = { selectedPlaylist = it })
+            selectedTab == 3 -> RadioTabScreen(appState)
+            else -> DownloadsAndAudioTabScreen(appState, onOpenDevices = { devicesOpen = true })
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(MuseColors.Background)) {
-        Scaffold(
-            containerColor = MuseColors.Background,
-            bottomBar = {
-                Column {
-                    audio.currentItem?.let { current ->
-                        MiniPlayerBar(
-                            appState = appState,
-                            item = current,
-                            isPlaying = audio.isPlaying,
-                            progress = audio.progress,
-                            isLiked = current.trackValue?.fileId?.let { it in ui.likedFileIds } == true,
-                            onExpand = { nowPlayingOpen = true },
-                        )
+        if (isTablet) {
+            TabletStudioLayout(
+                appState = appState,
+                selectedTab = selectedTab,
+                onSelectTab = { tab ->
+                    selectedTab = tab
+                    selectedAlbum = null
+                    selectedPlaylist = null
+                },
+                onOpenNowPlaying = { nowPlayingOpen = true },
+                onOpenDevices = { devicesOpen = true },
+                centerStage = centerStage,
+            )
+        } else {
+            Scaffold(
+                containerColor = MuseColors.Background,
+                bottomBar = {
+                    Column {
+                        audio.currentItem?.let { current ->
+                            MiniPlayerBar(
+                                appState = appState,
+                                item = current,
+                                isPlaying = audio.isPlaying,
+                                progress = audio.progress,
+                                isLiked = current.trackValue?.fileId?.let { it in ui.likedFileIds } == true,
+                                onExpand = { nowPlayingOpen = true },
+                                onOpenDevices = { devicesOpen = true },
+                            )
+                        }
+                        NavigationBar(containerColor = MuseColors.Surface) {
+                            NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Home, null) }, label = { Text("Home") })
+                            NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Search, null) }, label = { Text("Search") })
+                            NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.LibraryMusic, null) }, label = { Text("Library") })
+                            NavigationBarItem(selected = selectedTab == 3, onClick = { selectedTab = 3; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Radio, null) }, label = { Text("Radio") })
+                            NavigationBarItem(selected = selectedTab == 4, onClick = { selectedTab = 4; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Download, null) }, label = { Text("Offline") })
+                        }
                     }
-                    NavigationBar(containerColor = MuseColors.Surface) {
-                        NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Home, null) }, label = { Text("Home") })
-                        NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Search, null) }, label = { Text("Search") })
-                        NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.LibraryMusic, null) }, label = { Text("Library") })
-                        NavigationBarItem(selected = selectedTab == 3, onClick = { selectedTab = 3; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Radio, null) }, label = { Text("Radio") })
-                        NavigationBarItem(selected = selectedTab == 4, onClick = { selectedTab = 4; selectedAlbum = null; selectedPlaylist = null }, icon = { Icon(Icons.Rounded.Download, null) }, label = { Text("Offline") })
-                    }
-                }
-            },
-        ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding)) {
-                when {
-                    selectedAlbum != null -> AlbumDetailScreen(appState, selectedAlbum!!, onBack = { selectedAlbum = null })
-                    selectedPlaylist != null -> PlaylistDetailScreen(appState, selectedPlaylist!!, onBack = { selectedPlaylist = null })
-                    selectedTab == 0 -> HomeTabScreen(appState, onOpenAlbum = { selectedAlbum = it }, onOpenPlaylist = { selectedPlaylist = it })
-                    selectedTab == 1 -> SearchTabScreen(appState, onOpenAlbum = { selectedAlbum = it })
-                    selectedTab == 2 -> LibraryTabScreen(appState, onOpenAlbum = { selectedAlbum = it }, onOpenPlaylist = { selectedPlaylist = it })
-                    selectedTab == 3 -> RadioTabScreen(appState)
-                    else -> DownloadsAndAudioTabScreen(appState)
+                },
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding)) {
+                    centerStage()
                 }
             }
         }
 
         if (nowPlayingOpen) {
             NowPlayingOverlay(appState = appState, onDismiss = { nowPlayingOpen = false })
+        }
+
+        if (devicesOpen) {
+            DevicesAndJamDialog(appState = appState, onDismiss = { devicesOpen = false })
         }
 
         ui.toastMessage?.let { msg ->
@@ -153,6 +186,7 @@ private fun MiniPlayerBar(
     progress: Double,
     isLiked: Boolean,
     onExpand: () -> Unit,
+    onOpenDevices: () -> Unit,
 ) {
     val accent = MuseColors.accentFor(item.subtitle + item.title)
     Column(
@@ -167,12 +201,15 @@ private fun MiniPlayerBar(
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             ArtworkBox(url = item.coverUrl, seed = item.id, size = 42.dp, cornerRadius = 8.dp)
             Column(Modifier.weight(1f)) {
                 Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(item.subtitle, color = MuseColors.SecondaryText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = onOpenDevices) {
+                Icon(Icons.Rounded.SpeakerGroup, contentDescription = "Speakers & Jam", tint = MuseColors.Brand)
             }
             item.trackValue?.let { track ->
                 IconButton(onClick = { appState.toggleLike(track) }) {
@@ -197,6 +234,7 @@ private fun HomeTabScreen(
     appState: MuseAppState,
     onOpenAlbum: (SyncAlbumDto) -> Unit,
     onOpenPlaylist: (SyncPlaylistDto) -> Unit,
+    onOpenDevices: () -> Unit,
 ) {
     val ui by appState.uiState.collectAsState()
     LazyColumn(
@@ -209,8 +247,11 @@ private fun HomeTabScreen(
                     Text(ui.session?.serverName ?: "Muse Music", color = MuseColors.Brand, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     Text("Good listening", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     QualityBadgePill(ui.activeRoute.label, isLossless = ui.activeRoute.label == "LAN")
+                    IconButton(onClick = onOpenDevices) {
+                        Icon(Icons.Rounded.SpeakerGroup, contentDescription = "Speakers & Jam", tint = MuseColors.Brand)
+                    }
                     IconButton(onClick = { appState.syncNow() }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Sync", tint = Color.White)
                     }
@@ -502,7 +543,10 @@ private fun RadioTabScreen(appState: MuseAppState) {
 }
 
 @Composable
-private fun DownloadsAndAudioTabScreen(appState: MuseAppState) {
+private fun DownloadsAndAudioTabScreen(
+    appState: MuseAppState,
+    onOpenDevices: () -> Unit,
+) {
     val ui by appState.uiState.collectAsState()
     val audio by appState.player.state.collectAsState()
     val ctx = LocalContext.current
@@ -513,6 +557,25 @@ private fun DownloadsAndAudioTabScreen(appState: MuseAppState) {
     ) {
         item {
             Text("Downloads & Audio", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MuseColors.Surface), shape = RoundedCornerShape(14.dp)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Muse Connect & Multi-Room", color = MuseColors.Brand, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        "${ui.players.size} speakers detected · ${if (ui.activeJam != null) "In Jam ${ui.activeJam?.code}" else "No active Jam"}",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                    )
+                    Button(
+                        onClick = onOpenDevices,
+                        colors = ButtonDefaults.buttonColors(containerColor = MuseColors.Brand, contentColor = Color.Black),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Open Speakers & Muse Jam", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MuseColors.Surface), shape = RoundedCornerShape(14.dp)) {

@@ -16,6 +16,11 @@
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true">
 
+        <!-- Android Auto Media App Descriptor -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -31,5 +36,31 @@
                 <data android:scheme="musemusic" android:host="pair" />
             </intent-filter>
         </activity>
+
+        <!-- Android Auto & Lock Screen Media3 MediaLibraryService -->
+        <service
+            android:name=".automotive.MuseMediaLibraryService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+
+        <!-- Home Screen Now Playing Widget -->
+        <receiver
+            android:name=".widget.MuseWidgetProvider"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.muse360.music.widget.PLAY_PAUSE" />
+                <action android:name="com.muse360.music.widget.NEXT" />
+                <action android:name="com.muse360.music.widget.PREV" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/muse_widget_info" />
+        </receiver>
     </application>
 </manifest>
