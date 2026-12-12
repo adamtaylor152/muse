@@ -70,14 +70,16 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
     void load();
   }, [load]);
 
-  const saveConfig = async (overrides?: Partial<{ mode: RemoteMode; publicUrl: string; musicOnly: boolean }>) => {
+  const saveConfig = async (overrides?: Partial<{ mode: RemoteMode; publicUrl: string; musicOnly: boolean }>, onlyOverrides = false) => {
     setSaving(true);
     try {
-      const payload = {
-        mode: overrides?.mode ?? mode,
-        publicUrl: overrides?.publicUrl ?? publicUrl,
-        musicOnly: overrides?.musicOnly ?? musicOnly,
-      };
+      const payload = onlyOverrides && overrides
+        ? overrides
+        : {
+            mode: overrides?.mode ?? mode,
+            publicUrl: overrides?.publicUrl ?? publicUrl,
+            musicOnly: overrides?.musicOnly ?? musicOnly,
+          };
       const res = await api<{ ok: boolean; config: RemoteStatusResponse['config'] }>('/music/remote/config', {
         method: 'PUT',
         json: payload,
@@ -317,7 +319,7 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
           onChange={(e) => {
             const checked = e.target.checked;
             setMusicOnly(checked);
-            void saveConfig({ musicOnly: checked });
+            void saveConfig({ musicOnly: checked }, true);
           }}
           style={{ marginTop: 3 }}
         />

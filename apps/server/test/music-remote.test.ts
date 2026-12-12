@@ -69,6 +69,7 @@ describe('music remote access helpers (Tier 1 & Tier 2)', () => {
     assert.equal(isAllowedInMusicOnlyMode('/api/system/aggregator', 'GET'), false);
     assert.equal(isAllowedInMusicOnlyMode('/api/music/remote/config', 'PUT'), false);
     assert.equal(isAllowedInMusicOnlyMode('/api/music/remote/status', 'GET'), false);
+    assert.equal(isAllowedInMusicOnlyMode('/api/music/sonic/config', 'PUT'), false);
   });
 
   it('parses Tailscale status JSON cleanly', () => {

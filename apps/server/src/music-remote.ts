@@ -132,8 +132,8 @@ export function isAllowedInMusicOnlyMode(rawUrl: string, method: string): boolea
   if (path === '/api/img' && method === 'GET') return true;
   // Mobile auth & token rotation
   if (path.startsWith('/api/auth/mobile/')) return true;
-  // Remote access admin config itself stays LAN-only so remote clients cannot disable Music-Only Mode
-  if (path.startsWith('/api/music/remote/')) return false;
+  // Remote access & sidecar URL config stay LAN-only so remote clients cannot disable Music-Only Mode or point sidecars elsewhere
+  if (path.startsWith('/api/music/remote/') || path === '/api/music/sonic/config') return false;
   // All other music playback, delta sync, lyrics, radio, intelligence, connect, jam & offline APIs
   if (path === '/api/music' || path.startsWith('/api/music/')) return true;
   return false;
@@ -375,8 +375,8 @@ export function musicRemoteRoutes(
         }
         try {
           const resolved = await lookup(parsed.hostname, { all: true });
-          if (resolved.length > 0 && resolved.every((r) => isPrivateOrLoopbackIp(r.address))) {
-            return reply.code(400).send({ error: 'That hostname resolves only to a private LAN/loopback IP.' });
+          if (resolved.length === 0 || resolved.some((r) => isPrivateOrLoopbackIp(r.address))) {
+            return reply.code(400).send({ error: 'That hostname resolves to a private LAN or loopback IP.' });
           }
         } catch {
           return { reachable: false, https: parsed.protocol === 'https:', verifiedSelf: false, latencyMs: 0, error: `DNS lookup failed for ${parsed.hostname}` };
