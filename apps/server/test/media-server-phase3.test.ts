@@ -400,10 +400,10 @@ test('Phase 3: Plex clock-anchored incremental delta sync, WebSocket state-9 del
   let keys = (await db.query<{ key: string }>(`select key from media_item where server_id = $1 order by key`, [plexSrv!.id])).rows.map((r) => r.key);
   assert.deepEqual(keys, ['10', '20']);
 
-  // 2. Quick sync uses Plex's own clock cursor - 300 (1_700_000_200), NOT MUSE's 2026 clock, and preserves untouched item '10'!
+  // 2. Large-section quick sync uses Plex's own clock cursor - 300 (1_700_000_200), NOT MUSE's 2026 clock, and preserves untouched item '10'!
   sectionUpdatedAt = 1_700_000_500;
   plexUrls.length = 0;
-  await syncMediaServers(db, { serverId: plexSrv!.id, quick: true, fetch: fakeFetch });
+  await syncMediaServers(db, { serverId: plexSrv!.id, quick: true, deltaThreshold: 2, fetch: fakeFetch });
   assert.ok(plexUrls.some((c) => c.url.includes('updatedAt>>=1700000200')), 'quick sync must anchor updatedAt>>= to Plex server clock minus 300s');
   keys = (await db.query<{ key: string }>(`select key from media_item where server_id = $1 order by key`, [plexSrv!.id])).rows.map((r) => r.key);
   assert.deepEqual(keys, ['10', '20'], 'incremental quick sync must NOT delete untouched items');

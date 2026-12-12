@@ -322,8 +322,9 @@ async function readSubsonicCatalog(row: Pick<ServerRow, 'settings'>, fetchImpl?:
  */
 export async function syncMediaServers(
   db: pg.Pool,
-  opts: { importMissing?: boolean; quick?: boolean; forceDelta?: boolean; serverId?: string; fetch?: Fetch } = {},
+  opts: { importMissing?: boolean; quick?: boolean; forceDelta?: boolean; deltaThreshold?: number; serverId?: string; fetch?: Fetch } = {},
 ) {
+  const deltaThreshold = opts.deltaThreshold ?? 500;
   const { rows } = opts.serverId
     ? await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [opts.serverId])
     : await db.query<ServerRow>(`select id, kind, name, settings from media_server`);
@@ -341,7 +342,16 @@ export async function syncMediaServers(
     let machineId = row.settings.machineId;
     let subsonicErrors: string[] = [];
     if (row.kind === 'plex') {
-      const rawSeen = (await getSetting<Record<string, number | SectionSyncMeta>>(db, `media.sections:${row.id}`)) ?? {};
+      const [rawSeen, sectionCountRows] = await Promise.all([
+        getSetting<Record<string, number | SectionSyncMeta>>(db, `media.sections:${row.id}`).then((v) => v ?? {}),
+        opts.quick
+          ? db.query<{ section_key: string; n: number }>(
+            `select section_key, count(*)::int as n from media_item where server_id = $1 group by section_key`,
+            [row.id],
+          ).then((r) => r.rows)
+          : Promise.resolve([] as { section_key: string; n: number }[]),
+      ]);
+      const sectionCounts = new Map(sectionCountRows.map((r) => [r.section_key, r.n]));
       const seen: Record<string, SectionSyncMeta> = {};
       for (const [k, v] of Object.entries(rawSeen)) {
         seen[k] = typeof v === 'number'
@@ -362,9 +372,17 @@ export async function syncMediaServers(
             sectionState[section.key] = prev;
             continue;
           }
-          // Anchor incremental delta strictly to Plex's own clock (section.updatedAt / item updatedAt) to avoid host clock-skew misses.
+          // For large sections (>= deltaThreshold items) or explicit forceDelta, use Plex-clock-anchored incremental
+          // delta queries to avoid re-fetching tens of thousands of episodes on every quick sync; small sections stay
+          // full-scan (1-2 pages) so deletions are always caught immediately even if WebSocket was disconnected.
           const prevCursor = prev?.cursor;
-          const deltaSince = opts.quick && prevCursor && prevCursor > 0 ? Math.max(0, prevCursor - 300) : undefined;
+          const useDelta = Boolean(
+            opts.quick
+            && prevCursor
+            && prevCursor > 0
+            && (opts.forceDelta || (sectionCounts.get(section.key) ?? 0) >= deltaThreshold),
+          );
+          const deltaSince = useDelta ? Math.max(0, prevCursor! - 300) : undefined;
           const delta = deltaSince !== undefined ? { updatedSince: deltaSince } : {};
           synced.push(section.key);
           if (deltaSince === undefined) fullSyncedSections.push(section.key);
