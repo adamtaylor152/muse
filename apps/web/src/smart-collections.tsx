@@ -313,17 +313,26 @@ export function SmartCollectionsPanel() {
         <ul className="rows">
           {data.map((c) => (
             <li key={c.id} className="row row-wrap">
-              <div className="row-main">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <span className="row-title">{c.name}</span>
-                  <span className={`now-tag ${!c.enabled ? '' : c.inSeason ? 'now-tag-ok' : 'now-tag-warn'}`}>
-                    {!c.enabled ? 'Paused' : c.inSeason ? `${c.matchCount} titles` : 'Out of season'}
-                  </span>
+              <div className="row-main" style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
+                <a href={`api/smart-collections/${c.id}/poster.svg`} target="_blank" rel="noreferrer" title="Open dynamic collection poster SVG">
+                  <img
+                    src={`api/smart-collections/${c.id}/poster.svg`}
+                    alt=""
+                    style={{ width: 42, height: 63, borderRadius: 6, objectFit: 'cover', flexShrink: 0, border: '1px solid var(--border-subtle, rgba(255,255,255,0.12))' }}
+                  />
+                </a>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span className="row-title">{c.name}</span>
+                    <span className={`now-tag ${!c.enabled ? '' : c.inSeason ? 'now-tag-ok' : 'now-tag-warn'}`}>
+                      {!c.enabled ? 'Paused' : c.inSeason ? `${c.matchCount} titles` : 'Out of season'}
+                    </span>
+                  </div>
+                  <div className="now-tags" style={{ marginTop: '0.25rem' }}>
+                    {ruleChips(c).map((ch) => <span key={ch} className="now-tag">{ch}</span>)}
+                  </div>
+                  {c.lastSyncedAt && <small className="muted">Last synced {ago(c.lastSyncedAt)}</small>}
                 </div>
-                <div className="now-tags" style={{ marginTop: '0.25rem' }}>
-                  {ruleChips(c).map((ch) => <span key={ch} className="now-tag">{ch}</span>)}
-                </div>
-                {c.lastSyncedAt && <small className="muted">Last synced {ago(c.lastSyncedAt)}</small>}
               </div>
               <div className="row-actions">
                 <button className="pill pill-glass pill-sm" onClick={() => setInspectId(inspectId === c.id ? undefined : c.id)}>

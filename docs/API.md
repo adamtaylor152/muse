@@ -410,7 +410,8 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET | `/api/stats/wrapped` | `?year&account&tz`: personal (with `account`) or household Year in Review ("Muse Wrapped") with hours, Direct Play %, top movies/shows/artists/albums/genres, streaks, binge, taste twin, and top watchers. |
 | GET | `/api/me/recommended` | Personalized "Picked for you" unwatched library recommendations scored from the user's ratings, watch history, and watchlist with per-title reason tags. |
 | GET, POST, PUT, DELETE | `/api/smart-collections`, `/api/smart-collections/:id` | Rule-based smart collections (genres, resolution, HDR/DV, rating, years, unwatched, manual `workIds`, optional `seasonStart`/`seasonEnd` MM-DD seasonal pinning) synced to Plex Collections & Jellyfin/Emby BoxSets. |
-| GET, POST | `/api/smart-collections/:id/items`, `/preview`, `/sync` | Live rule evaluation preview and on-demand sync to media servers (admin). |
+| GET, POST | `/api/smart-collections/:id/items`, `/preview`, `/sync` | Live rule evaluation preview and cross-server sync to Plex Collections, Jellyfin BoxSets, and Emby Collections (admin). |
+| GET | `/api/smart-collections/:id/poster.svg` | Auto-generated dynamic 600×900 dark-cinema SVG collection cover poster seeded from the collection name, item count, and seasonal window. |
 | GET | `/api/webhooks/url` | The webhook path to paste into Plex/Jellyfin/Emby, secret included. |
 | POST | `/api/webhooks/media` | `?secret`: inbound play/watched events (public; checks the secret). |
 
@@ -648,6 +649,8 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/storage/autopilot/run` | Admin. `{ dryRun? }`: preview or execute a Storage Reclaim Autopilot pass immediately. |
 | GET, PUT | `/api/settings/household-notifications` | Admin. Configure Household Webhooks for Discord, Telegram, ntfy, and custom JSON endpoints across request, import, upgrade, and health events. |
 | POST | `/api/settings/household-notifications/test` | Admin. Send a live test payload to configured Household Webhook channels. |
+| GET | `/api/household/dropping-today` | `?date=YYYY-MM-DD`: list monitored movies hitting digital/theatrical release, TV episodes/premieres airing today, and tracked music albums dropping today. |
+| POST | `/api/household/dropping-today/notify` | Admin. `{ date?, force? }`: dispatch a formatted "Dropping Today" alert to enabled Household Webhooks (deduplicated per date unless `force: true`). |
 | POST | `/api/calendar/subscribe-key` | Generate or rotate a personal tokenized `.ics` / `webcal://` release calendar subscription key. |
 
 ### Cloud Metadata Cache & Direct Edge CDN Ops (`app.ts`)

@@ -26,7 +26,7 @@ const NOUNS: Record<CriterionKey, string> = {
 const LABELS: Record<string, string> = {
   remux: 'Remux', bluray: 'Blu-ray', webdl: 'WEB-DL', webrip: 'WEBRip', web: 'WEB', hdtv: 'HDTV', dvd: 'DVD',
   telesync: 'Telesync', cam: 'Cam',
-  dv: 'Dolby Vision', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', hlg: 'HLG', sdr: 'SDR',
+  dv: 'Dolby Vision', dvNoHdr: 'Dolby Vision Profile 5 (no HDR10)', hdr10plus: 'HDR10+', hdr10: 'HDR10', hdr: 'HDR', hlg: 'HLG', sdr: 'SDR',
   h265: 'H.265 (HEVC)', h264: 'H.264', av1: 'AV1', xvid: 'XviD', vc1: 'VC-1', mpeg2: 'MPEG-2',
   truehd: 'TrueHD', 'dts-hd-ma': 'DTS-HD MA', 'dts-x': 'DTS:X', 'dts-hd': 'DTS-HD', dts: 'DTS',
   ddp: 'Dolby Digital Plus', dd: 'Dolby Digital', aac: 'AAC', flac: 'FLAC', opus: 'Opus', pcm: 'PCM', mp3: 'MP3',
@@ -80,10 +80,16 @@ function factsOf(release: Release, title: string, ctx: Context, probedMusicForma
     languages.add('original');
     if (original) languages.add(original);
   }
+  const hdrValues: string[] = release.hdr.length ? [...release.hdr] : ['sdr'];
+  const dvOnly = release.dvProfile5
+    ?? (release.hdr.includes('dv')
+      && !release.hdr.some((h) => h === 'hdr10' || h === 'hdr10plus' || h === 'hdr')
+      && !/\b(?:p7|p8|profile[ ._-]?[78]|hybrid)\b/i.test(title));
+  if (dvOnly && !hdrValues.includes('dvNoHdr')) hdrValues.push('dvNoHdr');
   return {
     resolution: one(release.resolution),
     source: one(release.source),
-    hdr: release.hdr.length ? release.hdr : ['sdr'],
+    hdr: hdrValues,
     videoCodec: one(release.videoCodec),
     audio: [...audio],
     language: [...languages],
