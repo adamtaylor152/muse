@@ -586,4 +586,63 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/indexers/prowlarr/sync/run` | Admin. Run a live Prowlarr indexer sync immediately (add new, update changed keys/names, optionally disable removed). |
 | POST | `/api/indexers/test-search` | Admin. `{ query, kind?, targetId?, indexerIds? }`: query enabled indexers in parallel and compare latency, hit counts, and Quality Target verdicts side-by-side. |
 
+### Music Studio Cache, Local `.lrc` Lyrics & Sonic Intelligence (`music-discover.ts`, `music-power.ts`, `music-audio.ts`, `music-intelligence.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/music/lyrics` | `?artist&title&album?&duration?&fileId?`: resolves synced `.lrc` / plain lyrics in cascade order: local `.lrc` sidecar next to the audio file → MUSE Aggregator cloud cache → direct LRCLIB fallback. |
+| GET, PUT | `/api/music/lyrics/local/:fileId` | Read or save an editable local `.lrc` sidecar file directly next to an audio track (`{ text }`). |
+| PUT | `/api/music/lyrics/offset/:fileId` | `{ offsetMs }`: save per-track synced lyrics timing offset. |
+| GET | `/api/music/features/:mbid` | Fetch cached AcousticBrainz/Essentia audio features (BPM, musical key, energy, danceability, valence) for a recording MBID via the Aggregator API. |
+| GET | `/api/music/banners/:mbid` | Fetch Fanart.tv HD artist banners, clearlogos, and album CD art for an artist MBID via the Aggregator API. |
+| POST | `/api/music/radio/seed` | Build an infinite Smart Radio queue seeded from a track, artist, or album using sonic similarity and library taste. |
+| GET | `/api/music/mixes/expanded` | Extended personalized Smart Mixes and mood stations. |
+| GET | `/api/music/wrapped`, `/api/music/wrapped/card.svg` | `?period=month\|year\|all&year?`: listening Wrapped stats and shareable SVG summary card. |
+
+### OpenSubsonic Mobile Streaming, Two-Way Scrobbling & Daily Mixes (`opensubsonic.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, POST | `/rest/:op` | OpenSubsonic 1.16.1 API (`.view` suffix optional, XML/JSON/JSONP, salted MD5 token `t`/`s` + password `p` auth) for Symfonium, Amperfy, Substreamer, DSub, and Feishin (`ping`, `getOpenSubsonicExtensions`, `getArtists`, `getAlbumList2`, `search3`, `stream`, `download`, `getCoverArt`, `getLyricsBySongId`, `getPlaylists`, `star`/`unstar`, `scrobble`, and more). |
+| GET, POST, DELETE | `/api/me/subsonic-credentials` | View status, generate/set a dedicated Subsonic client app password (leaving your main login untouched), or revoke Subsonic access. |
+| GET, PUT | `/api/me/scrobble-services` | Read or configure per-user two-way ListenBrainz and Last.fm scrobbling tokens/sessions and auto-sync preferences. |
+| POST | `/api/music/scrobble/now-playing`, `/api/music/scrobble/submit` | Push "Now Playing" status or a completed track scrobble to enabled ListenBrainz and Last.fm accounts. |
+| POST | `/api/me/scrobble-services/sync-loved` | Two-way sync between Muse 360 liked tracks and ListenBrainz/Last.fm loved tracks. |
+| GET | `/api/music/daily-mixes` | Auto-generated personalized Daily Mix playlists refreshed from listening history and taste clusters. |
+| POST | `/api/music/daily-mixes/:mixId/save` | Snapshot a generated Daily Mix into a permanent editable user playlist. |
+
+### Home Assistant MQTT Auto-Discovery & Smart Home Room Presets (`smart-home.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET, PUT | `/api/smart-home/config` | Admin. Read or update Home Assistant MQTT broker connection (`brokerUrl`, `username`, sealed `password`, `discoveryPrefix`, `topicPrefix`, `enabled`) and publish status. |
+| POST | `/api/smart-home/mqtt/publish` | Admin. Immediately publish Home Assistant MQTT Auto-Discovery config payloads and current state for every speaker zone and household sensor. |
+| GET | `/api/smart-home/ha-export` | Admin. Download ready-to-paste Home Assistant `configuration.yaml` REST command & webhook snippets for configured Room Presets. |
+| GET, POST, DELETE | `/api/smart-home/presets`, `/api/smart-home/presets/:id` | List, create, or delete one-tap Room Presets (target speaker/group, volume, playlist/radio/station action, optional quiet-hours guard) with a unique webhook token. |
+| POST | `/api/smart-home/presets/:id/run` | Trigger a Room Preset immediately from the UI or API. |
+| GET, POST | `/api/smart-home/webhook/:token` | Token-authenticated trigger endpoint for Siri Shortcuts, Stream Deck, NFC tags, and Home Assistant automations. |
+
+### Household Request Rules, Activity Feed, Season Packs, Autopilot & `.ics` Feeds (`movies-tv-power.ts`, `household-notify.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/household/activity` | `?limit`: unified household activity timeline (requests, approvals, grabs, imports, upgrades, and watch milestones). |
+| GET, PUT | `/api/settings/request-rules` | Admin. Configure automated Request Rules Engine (auto-approve thresholds by IMDb/TMDB rating, release age, genre, role, and monthly per-user request budgets). |
+| GET | `/api/me/request-budget` | Current user's remaining monthly request allowance and active rule summary. |
+| POST | `/api/requests/evaluate-rule` | Admin. Dry-run evaluate a candidate movie/TV request against the Request Rules Engine to preview approve/hold/deny verdicts. |
+| GET | `/api/tv/season-pack-candidates` | Admin. List completed TV seasons currently stored as individual episode releases that are eligible for a cleaner Season-Pack upgrade. |
+| POST | `/api/tv/season-pack-upgrade/:workId/:season` | Admin. Queue an automated Season-Pack search and upgrade for a completed TV season. |
+| POST | `/api/franchises/:collectionId/request-missing` | Request all missing sequels/prequels in a TMDB movie franchise collection in one click (subject to user request rules/quotas). |
+| GET, PUT | `/api/storage/autopilot` | Admin. Read or configure Storage Reclaim Autopilot policy (disk low-water threshold %, auto-downgrade unwatched 4K remuxes to 1080p, idle window days, H&R and keep-forever guards). |
+| POST | `/api/storage/autopilot/run` | Admin. `{ dryRun? }`: preview or execute a Storage Reclaim Autopilot pass immediately. |
+| GET, PUT | `/api/settings/household-notifications` | Admin. Configure Household Webhooks for Discord, Telegram, ntfy, and custom JSON endpoints across request, import, upgrade, and health events. |
+| POST | `/api/settings/household-notifications/test` | Admin. Send a live test payload to configured Household Webhook channels. |
+| POST | `/api/calendar/subscribe-key` | Generate or rotate a personal tokenized `.ics` / `webcal://` release calendar subscription key. |
+
+### Cloud Metadata Cache & Direct Edge CDN Ops (`app.ts`)
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/system/aggregator` | Admin. Live MUSE Aggregator health, cache coverage, upstream quota telemetry, Cloudflare R2 mirrored image count, and `directImages` toggle status. |
+| PUT | `/api/system/aggregator/settings` | Admin. `{ directImages: boolean }`: enable or disable direct browser delivery of Cloudflare R2 edge artwork URLs (`img.ajtaylor.net` / `api.ajtaylor.net/v1/img`). |
+| POST | `/api/system/aggregator/refresh` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). `{ target }`: trigger an Aggregator maintenance/refresh job (`all`, `music`, `lists`, `anime`, `imdb`, `packs`, `hygiene`, `r2`, `art`, `evict`, `digest`). |
+| GET | `/api/system/aggregator/installs` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). List registered MUSE installs seen by the Aggregator, including daily/7-day active counts and flag/revocation status. |
+| POST | `/api/system/aggregator/installs/:id/unflag`, `/revoke` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). Clear an abusive-rate flag or revoke an install token (`{ reason? }`). |
+| POST | `/api/system/aggregator/digest` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). `?dryRun=1`: preview or send the Aggregator daily health digest webhook. |
+
 Everything outside `/api` serves the web app (`web.ts`).
