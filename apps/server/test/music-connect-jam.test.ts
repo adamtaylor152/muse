@@ -274,3 +274,162 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
     }
   }
 });
+
+test('Multi-room Whole House grouping, room checklist reconciliation, and Master Group Volume/Mute over Sonos UPnP', { skip: !url && 'DATABASE_URL not set' }, async () => {
+  const schema = `test_wholehouse_${process.pid}_${Date.now()}`;
+  let schemaCreated = false;
+  let pool: pg.Pool | undefined;
+  let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+  const mockServers: http.Server[] = [];
+
+  try {
+    const adminClient = new pg.Client({ connectionString: url });
+    await adminClient.connect();
+    try {
+      await adminClient.query(`create schema ${schema}`);
+      schemaCreated = true;
+    } finally {
+      await adminClient.end();
+    }
+
+    const sep = url!.includes('?') ? '&' : '?';
+    pool = new pg.Pool({ connectionString: `${url}${sep}options=-csearch_path=${schema},public` });
+    const client = await pool.connect();
+    try { await migrate(client); } finally { client.release(); }
+    const server = await buildApp({ db: pool, allowLoopbackSpeakers: true });
+    app = server;
+
+    const startMockSonos = async (roomName: string, rincon: string) => {
+      const calls: Array<{ action: string; body: string }> = [];
+      const srv = http.createServer((req, res) => {
+        if (req.url === '/xml/device_description.xml') {
+          res.writeHead(200, { 'content-type': 'text/xml' });
+          res.end(`<root><device><roomName>${roomName}</roomName><manufacturer>Sonos, Inc.</manufacturer><modelName>Sonos Era 100</modelName><UDN>uuid:${rincon}</UDN></device></root>`);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          calls.push({ action: String(req.headers.soapaction ?? ''), body: Buffer.concat(chunks).toString('utf8') });
+          res.writeHead(200, { 'content-type': 'text/xml' });
+          res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body/></s:Envelope>');
+        });
+      });
+      await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+      mockServers.push(srv);
+      return { port: (srv.address() as { port: number }).port, calls };
+    };
+
+    const living = await startMockSonos('Living Room', 'RINCON_000E5811111101400');
+    const kitchen = await startMockSonos('Kitchen', 'RINCON_000E5822222201400');
+    const bedroom = await startMockSonos('Bedroom', 'RINCON_000E5833333301400');
+
+    for (const [name, port] of [['Living Room', living.port], ['Kitchen', kitchen.port], ['Bedroom', bedroom.port]] as const) {
+      const addRes = await server.inject({
+        method: 'POST',
+        url: '/api/music/players/static',
+        payload: { protocol: 'sonos', name, host: '127.0.0.1', port },
+      });
+      assert.equal(addRes.statusCode, 201);
+    }
+
+    const list0 = (await app.inject({ method: 'GET', url: '/api/music/players' })).json().players as Array<{
+      id: string; name: string; volume: number; muted: boolean; groupCoordinatorId?: string | null; groupMemberIds?: string[];
+    }>;
+    const livingP = list0.find((p) => p.name === 'Living Room')!;
+    const kitchenP = list0.find((p) => p.name === 'Kitchen')!;
+    const bedroomP = list0.find((p) => p.name === 'Bedroom')!;
+    assert.ok(livingP && kitchenP && bedroomP);
+
+    // 1. Whole House grouping with Living Room as lead
+    const whRes = await app.inject({
+      method: 'POST',
+      url: '/api/music/players/group',
+      payload: { action: 'whole-house', coordinatorId: livingP.id, protocol: 'sonos' },
+    });
+    assert.equal(whRes.statusCode, 200);
+    assert.equal(whRes.json().result.coordinatorId, livingP.id);
+    assert.equal(whRes.json().result.memberIds.length, 3);
+    assert.ok(kitchen.calls.some((c) => c.action.includes('SetAVTransportURI') && c.body.includes('x-rincon:RINCON_000E5811111101400')));
+    assert.ok(bedroom.calls.some((c) => c.action.includes('SetAVTransportURI') && c.body.includes('x-rincon:RINCON_000E5811111101400')));
+
+    // 2. Set distinct per-room volumes, then verify Master Group Volume (proportional) preserves balance
+    await app.inject({ method: 'POST', url: `/api/music/players/${encodeURIComponent(livingP.id)}/command`, payload: { action: 'volume', volume: 0.6 } });
+    await app.inject({ method: 'POST', url: `/api/music/players/${encodeURIComponent(kitchenP.id)}/command`, payload: { action: 'volume', volume: 0.4 } });
+    await app.inject({ method: 'POST', url: `/api/music/players/${encodeURIComponent(bedroomP.id)}/command`, payload: { action: 'volume', volume: 0.5 } });
+
+    living.calls.length = 0;
+    kitchen.calls.length = 0;
+    bedroom.calls.length = 0;
+
+    const gvRes = await app.inject({
+      method: 'POST',
+      url: `/api/music/players/${encodeURIComponent(livingP.id)}/command`,
+      payload: { action: 'group-volume', volume: 0.75, volumeMode: 'proportional' },
+    });
+    assert.equal(gvRes.statusCode, 200);
+    assert.equal(gvRes.json().groupVolume.groupVolume, 0.75);
+    assert.ok(living.calls.some((c) => c.action.includes('#SetVolume') && c.body.includes('<DesiredVolume>80</DesiredVolume>')));
+    assert.ok(kitchen.calls.some((c) => c.action.includes('#SetVolume') && c.body.includes('<DesiredVolume>70</DesiredVolume>')));
+    assert.ok(bedroom.calls.some((c) => c.action.includes('#SetVolume') && c.body.includes('<DesiredVolume>75</DesiredVolume>')));
+
+    // 3. Sync Levels (absolute mode) + Master Group Mute
+    living.calls.length = 0;
+    kitchen.calls.length = 0;
+    bedroom.calls.length = 0;
+    const syncRes = await app.inject({
+      method: 'POST',
+      url: `/api/music/players/${encodeURIComponent(livingP.id)}/command`,
+      payload: { action: 'group-volume', volume: 0.5, volumeMode: 'absolute' },
+    });
+    assert.equal(syncRes.statusCode, 200);
+    assert.ok(living.calls.some((c) => c.body.includes('<DesiredVolume>50</DesiredVolume>')));
+    assert.ok(kitchen.calls.some((c) => c.body.includes('<DesiredVolume>50</DesiredVolume>')));
+    assert.ok(bedroom.calls.some((c) => c.body.includes('<DesiredVolume>50</DesiredVolume>')));
+
+    const muteRes = await app.inject({
+      method: 'POST',
+      url: `/api/music/players/${encodeURIComponent(livingP.id)}/command`,
+      payload: { action: 'group-mute', muted: true },
+    });
+    assert.equal(muteRes.statusCode, 200);
+    assert.ok(living.calls.some((c) => c.action.includes('#SetMute') && c.body.includes('<DesiredMute>1</DesiredMute>')));
+    assert.ok(kitchen.calls.some((c) => c.action.includes('#SetMute') && c.body.includes('<DesiredMute>1</DesiredMute>')));
+    assert.ok(bedroom.calls.some((c) => c.action.includes('#SetMute') && c.body.includes('<DesiredMute>1</DesiredMute>')));
+
+    // 4. Declarative room checklist reconciliation: drop Bedroom, keep Living Room + Kitchen
+    bedroom.calls.length = 0;
+    const setRes = await app.inject({
+      method: 'POST',
+      url: '/api/music/players/group',
+      payload: { action: 'set', coordinatorId: livingP.id, memberIds: [livingP.id, kitchenP.id], protocol: 'sonos' },
+    });
+    assert.equal(setRes.statusCode, 200);
+    assert.deepEqual(setRes.json().result.left, [bedroomP.id]);
+    assert.equal(setRes.json().result.memberIds.length, 2);
+    assert.ok(bedroom.calls.some((c) => c.action.includes('BecomeCoordinatorOfStandaloneGroup')));
+
+    // 5. Ungroup All dissolves remaining group cleanly
+    kitchen.calls.length = 0;
+    const unRes = await app.inject({
+      method: 'POST',
+      url: '/api/music/players/group',
+      payload: { action: 'ungroup-all', protocol: 'sonos' },
+    });
+    assert.equal(unRes.statusCode, 200);
+    assert.deepEqual(unRes.json().result.ungrouped, [kitchenP.id]);
+    assert.ok(kitchen.calls.some((c) => c.action.includes('BecomeCoordinatorOfStandaloneGroup')));
+    const afterPlayers = unRes.json().players as Array<{ id: string; groupCoordinatorId?: string | null }>;
+    assert.ok(afterPlayers.every((p) => !p.groupCoordinatorId));
+  } finally {
+    for (const s of mockServers) await new Promise<void>((r) => s.close(() => r()));
+    if (app) await app.close().catch(() => undefined);
+    if (pool) await pool.end().catch(() => undefined);
+    if (schemaCreated) {
+      const cleanup = new pg.Client({ connectionString: url });
+      await cleanup.connect().catch(() => undefined);
+      await cleanup.query(`drop schema if exists ${schema} cascade`).catch(() => undefined);
+      await cleanup.end().catch(() => undefined);
+    }
+  }
+});

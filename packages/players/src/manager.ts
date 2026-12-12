@@ -2,6 +2,7 @@
 // static cross-VLAN speakers, Connect clients, and unified playback / grouping / announcement control.
 import {
   mergePhysicalEndpoints,
+  protocolRank,
   type PlayerConfigOverride,
   type PlayerRuntimeOverlay,
 } from './merge.ts';
@@ -37,6 +38,93 @@ export type AnnouncePlaybackSnapshot = {
   queueIndex: number;
   positionSec: number;
 };
+
+export type GroupVolumeMode = 'proportional' | 'absolute';
+
+export type GroupOperationFailure = {
+  playerId: string;
+  name?: string;
+  error: string;
+};
+
+export type SetGroupMembersResult = {
+  coordinatorId: string;
+  memberIds: string[];
+  joined: string[];
+  left: string[];
+  failed: GroupOperationFailure[];
+};
+
+export type GroupAllResult = SetGroupMembersResult & {
+  protocol: PlayerProtocol;
+};
+
+export type UngroupAllResult = {
+  ungrouped: string[];
+  failed: GroupOperationFailure[];
+};
+
+export type GroupVolumeResult = {
+  groupVolume: number;
+  mode: GroupVolumeMode;
+  members: Array<{ playerId: string; volume: number }>;
+  failed: GroupOperationFailure[];
+};
+
+export type GroupMuteResult = {
+  muted: boolean;
+  memberIds: string[];
+  failed: GroupOperationFailure[];
+};
+
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, Math.round(v * 1000) / 1000));
+}
+
+/**
+ * Computes per-room target volumes for a multi-room group.
+ * - `proportional` (default): moves all rooms smoothly so their mean hits `targetVolume` exactly
+ *   while preserving relative room-to-room balance (scaling down toward 0 or up into remaining headroom).
+ * - `absolute`: sets every room to the exact `targetVolume` ("Sync Levels").
+ */
+export function computeGroupVolumes(
+  members: ReadonlyArray<{ id: string; volume: number }>,
+  targetVolume: number,
+  mode: GroupVolumeMode = 'proportional',
+): Map<string, number> {
+  const out = new Map<string, number>();
+  if (members.length === 0) return out;
+
+  const target = clamp01(targetVolume);
+  if (mode === 'absolute' || target === 0 || target === 1) {
+    for (const m of members) out.set(m.id, target);
+    return out;
+  }
+
+  const clamped = members.map((m) => ({ id: m.id, volume: clamp01(m.volume) }));
+  const avg = clamped.reduce((acc, m) => acc + m.volume, 0) / clamped.length;
+
+  if (avg <= 0.001 || (avg >= 0.999 && target >= avg)) {
+    for (const m of clamped) out.set(m.id, target);
+    return out;
+  }
+
+  if (Math.abs(target - avg) < 1e-6) {
+    for (const m of clamped) out.set(m.id, m.volume);
+    return out;
+  }
+
+  if (target < avg) {
+    const ratio = target / avg;
+    for (const m of clamped) out.set(m.id, clamp01(m.volume * ratio));
+    return out;
+  }
+
+  const ratio = (target - avg) / (1 - avg);
+  for (const m of clamped) out.set(m.id, clamp01(m.volume + (1 - m.volume) * ratio));
+  return out;
+}
 
 type ActiveAnnouncement = {
   seq: number;
@@ -229,6 +317,20 @@ export class PlayerManager {
     }
     this.discovered.clear();
     for (const [k, v] of next.entries()) this.discovered.set(k, v);
+    // Clear stale runtime group overlays for freshly discovered endpoints so physical topology
+    // (e.g. changes made in the Sonos / Home Assistant app) stays authoritative after a LAN scan.
+    const discoveredPlayers = mergePhysicalEndpoints([...this.discovered.values()], {
+      overrides: this.overrides,
+      knownIds: this.knownIds,
+      includeDisabled: true,
+    });
+    for (const dp of discoveredPlayers) {
+      const rt = this.runtime.get(dp.id);
+      if (rt && (rt.groupId !== undefined || rt.groupCoordinatorId !== undefined || rt.groupMemberIds !== undefined)) {
+        const { groupId: _g, groupCoordinatorId: _gc, groupMemberIds: _gm, ...rest } = rt;
+        this.runtime.set(dp.id, rest);
+      }
+    }
     const merged = this.listPlayers();
     this.notify(merged);
     return merged;
@@ -241,13 +343,17 @@ export class PlayerManager {
     if (probed) {
       return { ...probed, staticConfigId: staticConfigId ?? null };
     }
+    const fallbackCaps: DiscoveredEndpoint['capabilities'] = ['play', 'pause', 'stop', 'volume'];
+    if (provider?.seek) fallbackCaps.push('seek');
+    if (provider?.setMute) fallbackCaps.push('mute');
+    if (provider?.joinGroup) fallbackCaps.push('group');
     return {
       protocol,
       endpointId: `static:${protocol}:${host}:${port ?? 0}`,
       name: name?.trim() || `${protocol.toUpperCase()} (${host})`,
       host,
       port: port ?? DEFAULT_PORTS[protocol] ?? 80,
-      capabilities: ['play', 'pause', 'stop', 'volume'],
+      capabilities: fallbackCaps,
       staticConfigId: staticConfigId ?? null,
       lastSeenAt: new Date().toISOString(),
     };
@@ -416,26 +522,82 @@ export class PlayerManager {
     this.updateRuntime(playerId, { muted });
   }
 
-  async joinGroup(memberPlayerId: string, coordinatorPlayerId: string): Promise<void> {
+  findSharedGroupingProtocol(
+    member: MergedPlayer,
+    coordinator: MergedPlayer,
+    preferredProtocol?: PlayerProtocol,
+  ): { protocol: PlayerProtocol; memberEp: DiscoveredEndpoint; coordEp: DiscoveredEndpoint; provider: PlayerProvider } | null {
+    const candidates = preferredProtocol
+      ? member.endpoints.filter((e) => e.protocol === preferredProtocol)
+      : member.endpoints;
+    for (const mEp of candidates) {
+      const cEp = coordinator.endpoints.find((e) => e.protocol === mEp.protocol);
+      const prov = this.providers.get(mEp.protocol);
+      if (cEp && prov?.joinGroup) {
+        return { protocol: mEp.protocol, memberEp: mEp, coordEp: cEp, provider: prov };
+      }
+    }
+    return null;
+  }
+
+  /** Returns all members currently grouped with `playerId` (coordinator first, then rooms alphabetically). */
+  getGroupMembers(playerId: string): MergedPlayer[] {
+    const players = this.listPlayers();
+    const target = players.find((p) => p.id === playerId);
+    if (!target) return [];
+    const coordId = target.groupCoordinatorId;
+    if (!coordId) return [target];
+
+    const memberSet = new Set<string>([target.id]);
+    for (const mId of target.groupMemberIds ?? []) memberSet.add(mId);
+    for (const p of players) {
+      if (p.id === coordId || p.groupCoordinatorId === coordId) {
+        memberSet.add(p.id);
+      }
+    }
+    const members = players.filter((p) => memberSet.has(p.id));
+    members.sort((a, b) => {
+      if (a.id === coordId) return -1;
+      if (b.id === coordId) return 1;
+      return a.name.localeCompare(b.name);
+    });
+    return members.length ? members : [target];
+  }
+
+  async joinGroup(memberPlayerId: string, coordinatorPlayerId: string, preferredProtocol?: PlayerProtocol): Promise<void> {
+    if (memberPlayerId === coordinatorPlayerId) return;
     const member = this.getPlayer(memberPlayerId);
     const coord = this.getPlayer(coordinatorPlayerId);
     if (!member || !coord) throw new Error('Both member and coordinator players must exist');
-    for (const mEp of member.endpoints) {
-      const cEp = coord.endpoints.find((e) => e.protocol === mEp.protocol);
-      const prov = this.providers.get(mEp.protocol);
-      if (cEp && prov?.joinGroup) {
-        await prov.joinGroup(mEp, cEp);
-        this.updateRuntime(memberPlayerId, { groupCoordinatorId: coordinatorPlayerId });
-        return;
-      }
+    const shared = this.findSharedGroupingProtocol(member, coord, preferredProtocol);
+    if (!shared) {
+      throw new Error(`No shared grouping protocol between "${member.name}" and "${coord.name}"`);
     }
-    throw new Error(`No shared grouping protocol between "${member.name}" and "${coord.name}"`);
+    // If the chosen coordinator is itself following another coordinator, promote it standalone first.
+    if (coord.groupCoordinatorId && coord.groupCoordinatorId !== coordinatorPlayerId) {
+      await this.leaveGroup(coordinatorPlayerId);
+    }
+    await shared.provider.joinGroup!(shared.memberEp, shared.coordEp);
+    const coordRt = this.runtime.get(coordinatorPlayerId);
+    if (coordRt?.groupCoordinatorId === null) {
+      const { groupId: _g, groupCoordinatorId: _gc, groupMemberIds: _gm, ...rest } = coordRt;
+      this.runtime.set(coordinatorPlayerId, rest);
+    }
+    this.updateRuntime(memberPlayerId, {
+      groupCoordinatorId: coordinatorPlayerId,
+      groupId: `group:${coordinatorPlayerId}`,
+      groupMemberIds: undefined,
+    });
   }
 
   async leaveGroup(memberPlayerId: string): Promise<void> {
     const member = this.getPlayer(memberPlayerId);
     if (!member) throw new Error('Player not found');
-    for (const ep of member.endpoints) {
+    const orderedEndpoints = [
+      ...member.endpoints.filter((e) => e.protocol === member.primaryProtocol),
+      ...member.endpoints.filter((e) => e.protocol !== member.primaryProtocol),
+    ];
+    for (const ep of orderedEndpoints) {
       const prov = this.providers.get(ep.protocol);
       if (prov?.leaveGroup) {
         await prov.leaveGroup(ep);
@@ -444,6 +606,238 @@ export class PlayerManager {
       }
     }
     throw new Error(`Player "${member.name}" does not support ungrouping`);
+  }
+
+  /**
+   * Declaratively reconciles the multi-room group led by `coordinatorPlayerId` to match `memberPlayerIds`
+   * (always implicitly including the coordinator). Joins newly selected rooms and ungroups deselected rooms.
+   */
+  async setGroupMembers(
+    coordinatorPlayerId: string,
+    memberPlayerIds: string[],
+    preferredProtocol?: PlayerProtocol,
+  ): Promise<SetGroupMembersResult> {
+    const coord = this.getPlayer(coordinatorPlayerId);
+    if (!coord) throw new Error('Coordinator player not found');
+
+    const desiredSet = new Set<string>([coordinatorPlayerId, ...memberPlayerIds]);
+    const joined: string[] = [];
+    const left: string[] = [];
+    const failed: GroupOperationFailure[] = [];
+
+    // Promote coordinator if it is currently following a different room.
+    if (coord.groupCoordinatorId && coord.groupCoordinatorId !== coordinatorPlayerId) {
+      try {
+        await this.leaveGroup(coordinatorPlayerId);
+      } catch (err) {
+        throw new Error(`Could not promote "${coord.name}" to group coordinator: ${(err as Error).message}`);
+      }
+    }
+
+    const currentMembers = this.getGroupMembers(coordinatorPlayerId);
+    const toLeave = currentMembers.filter((m) => m.id !== coordinatorPlayerId && !desiredSet.has(m.id));
+    const currentMemberIdSet = new Set(currentMembers.map((m) => m.id));
+    const toJoinIds = [...desiredSet].filter((id) => id !== coordinatorPlayerId && !currentMemberIdSet.has(id));
+
+    await Promise.all([
+      ...toLeave.map(async (m) => {
+        try {
+          await this.leaveGroup(m.id);
+          left.push(m.id);
+        } catch (err) {
+          failed.push({ playerId: m.id, name: m.name, error: (err as Error).message });
+        }
+      }),
+      ...toJoinIds.map(async (id) => {
+        const candidate = this.getPlayer(id);
+        if (!candidate) {
+          failed.push({ playerId: id, error: 'Player not found' });
+          return;
+        }
+        try {
+          await this.joinGroup(id, coordinatorPlayerId, preferredProtocol);
+          joined.push(id);
+        } catch (err) {
+          failed.push({ playerId: id, name: candidate.name, error: (err as Error).message });
+        }
+      }),
+    ]);
+
+    const finalMembers = this.getGroupMembers(coordinatorPlayerId).map((m) => m.id);
+    return {
+      coordinatorId: coordinatorPlayerId,
+      memberIds: finalMembers,
+      joined,
+      left,
+      failed,
+    };
+  }
+
+  /**
+   * "Whole House" grouping: joins every speaker sharing a native grouping protocol onto one coordinator.
+   * When `coordinatorId` / `protocol` are omitted, picks the ecosystem with the most speakers and prefers
+   * a currently playing/paused room as coordinator.
+   */
+  async groupAll(opts: { coordinatorId?: string; protocol?: PlayerProtocol } = {}): Promise<GroupAllResult> {
+    const players = this.listPlayers();
+    const canGroupWithProto = (p: MergedPlayer, proto: PlayerProtocol) =>
+      p.endpoints.some((ep) => ep.protocol === proto && Boolean(this.providers.get(proto)?.joinGroup));
+
+    let chosenProtocol: PlayerProtocol | undefined = opts.protocol;
+    let coordinator: MergedPlayer | undefined = opts.coordinatorId
+      ? players.find((p) => p.id === opts.coordinatorId)
+      : undefined;
+
+    if (opts.coordinatorId && !coordinator) {
+      throw new Error('Coordinator player not found');
+    }
+
+    if (coordinator && !chosenProtocol) {
+      const coordGroupEp = coordinator.endpoints.find((ep) => Boolean(this.providers.get(ep.protocol)?.joinGroup));
+      chosenProtocol = coordGroupEp?.protocol;
+    }
+
+    if (!chosenProtocol) {
+      // Group players by every protocol whose provider supports joinGroup and pick the largest cluster.
+      const clusters = new Map<PlayerProtocol, MergedPlayer[]>();
+      for (const p of players) {
+        for (const ep of p.endpoints) {
+          if (!this.providers.get(ep.protocol)?.joinGroup) continue;
+          const list = clusters.get(ep.protocol) ?? [];
+          if (!list.some((x) => x.id === p.id)) list.push(p);
+          clusters.set(ep.protocol, list);
+        }
+      }
+      const ranked = [...clusters.entries()]
+        .filter(([, list]) => list.length >= 2)
+        .sort(([protoA, listA], [protoB, listB]) => {
+          if (listB.length !== listA.length) return listB.length - listA.length;
+          const aPlaying = listA.some((p) => p.state === 'playing' || p.state === 'paused') ? 0 : 1;
+          const bPlaying = listB.some((p) => p.state === 'playing' || p.state === 'paused') ? 0 : 1;
+          if (aPlaying !== bPlaying) return aPlaying - bPlaying;
+          return protocolRank(protoA) - protocolRank(protoB);
+        });
+      if (!ranked.length) {
+        throw new Error('Need at least 2 compatible speakers to form a Whole House group');
+      }
+      chosenProtocol = ranked[0]![0];
+    }
+
+    const compatible = players.filter((p) => canGroupWithProto(p, chosenProtocol!));
+    if (compatible.length < 2) {
+      throw new Error(`Need at least 2 compatible ${chosenProtocol} speakers to form a group`);
+    }
+
+    if (!coordinator) {
+      coordinator = compatible.find((p) => p.state === 'playing')
+        ?? compatible.find((p) => p.state === 'paused')
+        ?? compatible[0]!;
+    } else if (!canGroupWithProto(coordinator, chosenProtocol)) {
+      throw new Error(`Player "${coordinator.name}" does not support grouping via ${chosenProtocol}`);
+    }
+
+    const res = await this.setGroupMembers(
+      coordinator.id,
+      compatible.map((p) => p.id),
+      chosenProtocol,
+    );
+    return { ...res, protocol: chosenProtocol };
+  }
+
+  /**
+   * Ungroups all grouped rooms (optionally scoped to a single coordinator's group or protocol).
+   * Detaches followers cleanly so the coordinator remains standalone without unnecessary handoffs.
+   */
+  async ungroupAll(opts: { coordinatorId?: string; protocol?: PlayerProtocol } = {}): Promise<UngroupAllResult> {
+    const players = this.listPlayers();
+    const playerIdSet = new Set(players.map((p) => p.id));
+
+    const candidates = players.filter((p) => {
+      if (!p.groupCoordinatorId) return false;
+      if (opts.coordinatorId && p.groupCoordinatorId !== opts.coordinatorId) return false;
+      if (opts.protocol && !p.protocols.includes(opts.protocol)) return false;
+      // Leave followers (and rooms attached to an external unknown coordinator);
+      // once all followers leave, the coordinator itself is automatically standalone.
+      const isKnownCoordinator = p.groupCoordinatorId === p.id && playerIdSet.has(p.id);
+      return !isKnownCoordinator;
+    });
+
+    const ungrouped: string[] = [];
+    const failed: GroupOperationFailure[] = [];
+
+    await Promise.all(
+      candidates.map(async (p) => {
+        try {
+          await this.leaveGroup(p.id);
+          ungrouped.push(p.id);
+        } catch (err) {
+          failed.push({ playerId: p.id, name: p.name, error: (err as Error).message });
+        }
+      }),
+    );
+
+    return { ungrouped, failed };
+  }
+
+  /**
+   * Master Group Volume: adjusts volume across all rooms in `playerId`'s group in lockstep,
+   * preserving relative room balance (`proportional`, default) or equalizing all rooms (`absolute`).
+   */
+  async setGroupVolume(
+    playerId: string,
+    targetVolume: number,
+    opts: { mode?: GroupVolumeMode } = {},
+  ): Promise<GroupVolumeResult> {
+    const allMembers = this.getGroupMembers(playerId);
+    if (!allMembers.length) throw new Error('Player not found');
+    const members = allMembers.filter((m) => m.capabilities.includes('volume'));
+    if (!members.length) throw new Error('Group has no volume-capable speakers');
+
+    const mode: GroupVolumeMode = opts.mode ?? 'proportional';
+    const plan = computeGroupVolumes(members, targetVolume, mode);
+    const updated: Array<{ playerId: string; volume: number }> = [];
+    const failed: GroupOperationFailure[] = [];
+
+    await Promise.all(
+      members.map(async (m) => {
+        const nextVol = plan.get(m.id) ?? clamp01(targetVolume);
+        try {
+          await this.setVolume(m.id, nextVol);
+          updated.push({ playerId: m.id, volume: nextVol });
+        } catch (err) {
+          failed.push({ playerId: m.id, name: m.name, error: (err as Error).message });
+        }
+      }),
+    );
+
+    const refreshed = this.getGroupMembers(playerId).filter((m) => m.capabilities.includes('volume'));
+    const groupVolume = refreshed.length
+      ? clamp01(refreshed.reduce((acc, m) => acc + m.volume, 0) / refreshed.length)
+      : clamp01(targetVolume);
+
+    return { groupVolume, mode, members: updated, failed };
+  }
+
+  /** Mutes or unmutes every speaker in `playerId`'s multi-room group. */
+  async setGroupMute(playerId: string, muted: boolean): Promise<GroupMuteResult> {
+    const members = this.getGroupMembers(playerId);
+    if (!members.length) throw new Error('Player not found');
+
+    const memberIds: string[] = [];
+    const failed: GroupOperationFailure[] = [];
+
+    await Promise.all(
+      members.map(async (m) => {
+        try {
+          await this.setMute(m.id, muted);
+          memberIds.push(m.id);
+        } catch (err) {
+          failed.push({ playerId: m.id, name: m.name, error: (err as Error).message });
+        }
+      }),
+    );
+
+    return { muted, memberIds, failed };
   }
 
   /**

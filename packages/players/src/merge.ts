@@ -263,6 +263,124 @@ export function mergePhysicalEndpoints(
     });
   }
 
+  // Canonicalize groupCoordinatorId & groupMemberIds across merged players:
+  // native discovery reports protocol-level IDs (Sonos RINCON, Snapcast clientId, BluOS host, HA entity_id)
+  // whereas runtime joinGroup uses canonical MergedPlayer IDs. Normalize both to canonical MergedPlayer IDs
+  // when the referenced player is present, while preserving unknown external coordinator IDs.
+  const playerById = new Map<string, MergedPlayer>(players.map((p) => [p.id, p]));
+  const refToPlayerId = new Map<string, string>();
+  const registerRef = (proto: PlayerProtocol, raw: string | null | undefined, playerId: string) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    refToPlayerId.set(`${proto}:${trimmed}`, playerId);
+    const noUuid = trimmed.replace(/^uuid:/i, '');
+    if (noUuid !== trimmed) refToPlayerId.set(`${proto}:${noUuid}`, playerId);
+  };
+
+  for (const p of players) {
+    for (const ep of p.endpoints) {
+      registerRef(ep.protocol, ep.endpointId, p.id);
+      registerRef(ep.protocol, ep.udn, p.id);
+      registerRef(ep.protocol, ep.metadata?.rinconId, p.id);
+      registerRef(ep.protocol, ep.metadata?.clientId, p.id);
+      registerRef(ep.protocol, ep.metadata?.playerId, p.id);
+      registerRef(ep.protocol, ep.metadata?.entityId, p.id);
+      if (ep.protocol === 'bluos' && ep.host) {
+        registerRef(ep.protocol, normalizeHost(ep.host), p.id);
+      }
+    }
+  }
+
+  const resolveGroupRef = (p: MergedPlayer, rawId: string): string => {
+    if (playerById.has(rawId)) return rawId;
+    const noUuid = rawId.replace(/^uuid:/i, '');
+    for (const ep of p.endpoints) {
+      const hit = refToPlayerId.get(`${ep.protocol}:${rawId}`)
+        ?? refToPlayerId.get(`${ep.protocol}:${noUuid}`)
+        ?? (ep.protocol === 'bluos' ? refToPlayerId.get(`${ep.protocol}:${normalizeHost(rawId)}`) : undefined);
+      if (hit) return hit;
+    }
+    return rawId;
+  };
+
+  for (const p of players) {
+    if (p.groupCoordinatorId) {
+      p.groupCoordinatorId = resolveGroupRef(p, p.groupCoordinatorId);
+    }
+    if (p.groupMemberIds?.length) {
+      p.groupMemberIds = [...new Set(p.groupMemberIds.map((m) => resolveGroupRef(p, m)))];
+    }
+  }
+
+  // Reconcile group membership sets across all known players so coordinators & followers
+  // always agree on `groupCoordinatorId` and `groupMemberIds`, and dissolved 1-room groups become standalone.
+  const membersByCoord = new Map<string, Set<string>>();
+  for (const p of players) {
+    const coordId = p.groupCoordinatorId;
+    if (!coordId || !playerById.has(coordId)) continue;
+    let set = membersByCoord.get(coordId);
+    if (!set) {
+      set = new Set<string>();
+      membersByCoord.set(coordId, set);
+    }
+    set.add(coordId);
+    set.add(p.id);
+    if (p.groupMemberIds) {
+      for (const mId of p.groupMemberIds) {
+        const mPlayer = playerById.get(mId);
+        if (!mPlayer) continue;
+        // Skip a member that was explicitly ungrouped or moved to another coordinator via runtime overlay.
+        const mRt = opts.runtime?.get(mId);
+        if (mRt?.groupCoordinatorId === null) continue;
+        if (mRt?.groupCoordinatorId && mRt.groupCoordinatorId !== coordId) continue;
+        set.add(mId);
+      }
+    }
+  }
+
+  // Apply reconciled membership sets
+  for (const [coordId, set] of membersByCoord.entries()) {
+    const coordRt = opts.runtime?.get(coordId);
+    const hasRuntimeFollower = [...set].some((mId) => mId !== coordId && opts.runtime?.get(mId)?.groupCoordinatorId === coordId);
+    if (coordRt?.groupCoordinatorId === null && !hasRuntimeFollower) {
+      // Coordinator explicitly left its discovered group; dissolve stale discovered followers too.
+      for (const mId of set) {
+        const m = playerById.get(mId);
+        if (m && m.groupCoordinatorId === coordId) {
+          m.groupCoordinatorId = null;
+          m.groupMemberIds = undefined;
+          m.groupId = null;
+        }
+      }
+      continue;
+    }
+    // Exclude any member whose resolved coordinator points elsewhere (or was explicitly cleared).
+    for (const mId of [...set]) {
+      if (mId === coordId) continue;
+      const mRt = opts.runtime?.get(mId);
+      if (mRt?.groupCoordinatorId === null || (mRt?.groupCoordinatorId && mRt.groupCoordinatorId !== coordId)) {
+        set.delete(mId);
+      }
+    }
+    if (set.size > 1) {
+      const ordered = [coordId, ...[...set].filter((id) => id !== coordId)];
+      for (const mId of ordered) {
+        const m = playerById.get(mId);
+        if (!m) continue;
+        m.groupCoordinatorId = coordId;
+        m.groupMemberIds = ordered;
+        m.groupId = m.groupId ?? `group:${coordId}`;
+      }
+    } else {
+      const solo = playerById.get(coordId);
+      if (solo && solo.groupCoordinatorId === coordId) {
+        solo.groupCoordinatorId = null;
+        solo.groupMemberIds = undefined;
+        solo.groupId = null;
+      }
+    }
+  }
+
   // Sort: playing/paused first, then Connect, then hardware speakers alphabetically.
   players.sort((a, b) => {
     const aActive = a.state === 'playing' || a.state === 'paused' ? 0 : 1;

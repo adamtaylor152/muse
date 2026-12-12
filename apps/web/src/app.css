@@ -4775,6 +4775,99 @@ span.row-poster { display: block; }
   flex: 1;
   accent-color: rgb(var(--player-accent, 139 92 246));
 }
+.connect-wholehouse-bar {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+.connect-wholehouse-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgb(var(--player-accent, 139 92 246) / 0.14), rgb(255 255 255 / 0.04));
+  border: 1px solid rgb(var(--player-accent, 139 92 246) / 0.35);
+}
+.connect-wholehouse-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.connect-groups-section {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.connect-group-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgb(var(--player-accent, 139 92 246) / 0.1);
+  border: 1px solid rgb(var(--player-accent, 139 92 246) / 0.42);
+}
+.connect-group-master-vol {
+  flex-wrap: wrap;
+}
+.connect-group-tag {
+  background: rgb(var(--player-accent, 139 92 246) / 0.22);
+  border-color: rgb(var(--player-accent, 139 92 246) / 0.45);
+}
+.connect-device-card.is-grouped {
+  border-color: rgb(var(--player-accent, 139 92 246) / 0.28);
+}
+.connect-group-editor {
+  padding: 12px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  background: rgb(0 0 0 / 0.38);
+  border: 1px solid rgb(var(--player-accent, 139 92 246) / 0.45);
+  display: grid;
+  gap: 10px;
+}
+.connect-group-editor-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.connect-room-checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px;
+}
+.connect-room-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgb(255 255 255 / 0.04);
+  border: 1px solid var(--hairline);
+  cursor: pointer;
+  font-size: 12.5px;
+  transition: border-color 0.12s, background 0.12s;
+}
+.connect-room-option.is-checked {
+  border-color: rgb(var(--player-accent, 139 92 246) / 0.5);
+  background: rgb(var(--player-accent, 139 92 246) / 0.12);
+}
+.connect-room-option-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connect-group-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
 .jam-panel {
   margin-top: 6px;
 }

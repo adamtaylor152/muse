@@ -26,6 +26,7 @@ import {
   SqueezelitePlayerProvider,
   WiiMPlayerProvider,
   type AnnouncePlaybackSnapshot,
+  type GroupVolumeMode,
   type HomeAssistantConfig,
   type PlayerProtocol,
   type QueueTrack,
@@ -873,11 +874,12 @@ export function musicConnectRoutes(
   app.post<{
     Params: { id: string };
     Body: {
-      action: 'play' | 'pause' | 'resume' | 'stop' | 'next' | 'prev' | 'seek' | 'volume' | 'mute' | 'transfer' | 'group' | 'ungroup';
+      action: 'play' | 'pause' | 'resume' | 'stop' | 'next' | 'prev' | 'seek' | 'volume' | 'mute' | 'group-volume' | 'group-mute' | 'transfer' | 'group' | 'ungroup';
       queue?: QueueTrack[];
       queueIndex?: number;
       positionSec?: number;
       volume?: number;
+      volumeMode?: GroupVolumeMode;
       muted?: boolean;
       coordinatorId?: string;
     };
@@ -889,11 +891,12 @@ export function musicConnectRoutes(
         required: ['action'],
         additionalProperties: false,
         properties: {
-          action: { enum: ['play', 'pause', 'resume', 'stop', 'next', 'prev', 'seek', 'volume', 'mute', 'transfer', 'group', 'ungroup'] },
+          action: { enum: ['play', 'pause', 'resume', 'stop', 'next', 'prev', 'seek', 'volume', 'mute', 'group-volume', 'group-mute', 'transfer', 'group', 'ungroup'] },
           queue: { type: 'array', maxItems: 250 },
           queueIndex: { type: 'integer', minimum: 0 },
           positionSec: { type: 'number', minimum: 0 },
           volume: { type: 'number', minimum: 0, maximum: 1 },
+          volumeMode: { enum: ['proportional', 'absolute'] },
           muted: { type: 'boolean' },
           coordinatorId: { type: 'string', minLength: 2, maxLength: 120 },
         },
@@ -954,15 +957,108 @@ export function musicConnectRoutes(
         await manager.setVolume(player.id, req.body.volume);
       } else if (action === 'mute') {
         await manager.setMute(player.id, Boolean(req.body.muted));
+      } else if (action === 'group-volume') {
+        if (typeof req.body.volume !== 'number') return reply.code(400).send({ error: 'volume (0..1) is required' });
+        const gv = await manager.setGroupVolume(player.id, req.body.volume, { mode: req.body.volumeMode });
+        if (gv.members.length === 0 && gv.failed.length > 0) {
+          return reply.code(502).send({ error: gv.failed.map((f) => `${f.name ?? f.playerId}: ${f.error}`).join('; '), failed: gv.failed });
+        }
+        return { ok: true, routed: player.primaryProtocol, player: manager.getPlayer(player.id), players: visiblePlayersFor(req), groupVolume: gv };
+      } else if (action === 'group-mute') {
+        const gm = await manager.setGroupMute(player.id, Boolean(req.body.muted));
+        if (gm.memberIds.length === 0 && gm.failed.length > 0) {
+          return reply.code(502).send({ error: gm.failed.map((f) => `${f.name ?? f.playerId}: ${f.error}`).join('; '), failed: gm.failed });
+        }
+        return { ok: true, routed: player.primaryProtocol, player: manager.getPlayer(player.id), players: visiblePlayersFor(req), groupMute: gm };
       } else if (action === 'group') {
         if (!req.body.coordinatorId) return reply.code(400).send({ error: 'coordinatorId is required to group speakers' });
         await manager.joinGroup(player.id, req.body.coordinatorId);
+        return { ok: true, routed: player.primaryProtocol, player: manager.getPlayer(player.id), players: visiblePlayersFor(req) };
       } else if (action === 'ungroup') {
         await manager.leaveGroup(player.id);
+        return { ok: true, routed: player.primaryProtocol, player: manager.getPlayer(player.id), players: visiblePlayersFor(req) };
       }
       return { ok: true, routed: player.primaryProtocol, player: manager.getPlayer(player.id) };
     } catch (err) {
       return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
+  const GROUPABLE_PROTOCOLS = ['sonos', 'sendspin', 'snapcast', 'squeezelite', 'wiim', 'heos', 'bluos', 'homeassistant'] as const;
+
+  app.post<{
+    Body: {
+      action: 'set' | 'whole-house' | 'ungroup-all';
+      coordinatorId?: string;
+      memberIds?: string[];
+      protocol?: (typeof GROUPABLE_PROTOCOLS)[number];
+    };
+  }>('/api/music/players/group', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['action'],
+        additionalProperties: false,
+        properties: {
+          action: { enum: ['set', 'whole-house', 'ungroup-all'] },
+          coordinatorId: { type: 'string', minLength: 2, maxLength: 120 },
+          memberIds: { type: 'array', maxItems: 64, items: { type: 'string', minLength: 2, maxLength: 120 } },
+          protocol: { enum: [...GROUPABLE_PROTOCOLS] },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    await ensureConfigLoaded();
+    try {
+      const { action } = req.body;
+      if (action === 'set') {
+        if (!req.body.coordinatorId) return reply.code(400).send({ error: 'coordinatorId is required for action "set"' });
+        if (!Array.isArray(req.body.memberIds)) return reply.code(400).send({ error: 'memberIds array is required for action "set"' });
+        if (!manager.getPlayer(req.body.coordinatorId)) return reply.code(404).send({ error: 'Coordinator player not found' });
+        const result = await manager.setGroupMembers(req.body.coordinatorId, req.body.memberIds, req.body.protocol);
+        if (result.joined.length === 0 && result.left.length === 0 && result.failed.length > 0) {
+          return reply.code(502).send({
+            error: result.failed.map((f) => `${f.name ?? f.playerId}: ${f.error}`).join('; '),
+            result,
+            players: visiblePlayersFor(req),
+          });
+        }
+        return { ok: true, result, players: visiblePlayersFor(req) };
+      }
+      if (action === 'whole-house') {
+        if (req.body.coordinatorId && !manager.getPlayer(req.body.coordinatorId)) {
+          return reply.code(404).send({ error: 'Coordinator player not found' });
+        }
+        const result = await manager.groupAll({
+          coordinatorId: req.body.coordinatorId,
+          protocol: req.body.protocol,
+        });
+        if (result.joined.length === 0 && result.left.length === 0 && result.failed.length > 0) {
+          return reply.code(502).send({
+            error: result.failed.map((f) => `${f.name ?? f.playerId}: ${f.error}`).join('; '),
+            result,
+            players: visiblePlayersFor(req),
+          });
+        }
+        return { ok: true, result, players: visiblePlayersFor(req) };
+      }
+      // ungroup-all
+      const result = await manager.ungroupAll({
+        coordinatorId: req.body.coordinatorId,
+        protocol: req.body.protocol,
+      });
+      if (result.ungrouped.length === 0 && result.failed.length > 0) {
+        return reply.code(502).send({
+          error: result.failed.map((f) => `${f.name ?? f.playerId}: ${f.error}`).join('; '),
+          result,
+          players: visiblePlayersFor(req),
+        });
+      }
+      return { ok: true, result, players: visiblePlayersFor(req) };
+    } catch (err) {
+      const msg = (err as Error).message;
+      const isClientErr = /not found|at least 2|does not support/i.test(msg);
+      return reply.code(isClientErr ? 400 : 502).send({ error: msg });
     }
   });
 
