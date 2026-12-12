@@ -701,6 +701,9 @@ export function PlayerConnectDrawer({
 
   // Home Assistant bridge admin config
   const [showHaConfig, setShowHaConfig] = useState(false);
+  const [haLoading, setHaLoading] = useState(false);
+  const [haLoaded, setHaLoaded] = useState(false);
+  const [haLoadError, setHaLoadError] = useState<string | null>(null);
   const [haEnabled, setHaEnabled] = useState(false);
   const [haUrl, setHaUrl] = useState('');
   const [haToken, setHaToken] = useState('');
@@ -829,18 +832,30 @@ export function PlayerConnectDrawer({
     }
   };
 
+  const loadHaConfig = async () => {
+    setHaLoading(true);
+    setHaLoadError(null);
+    setHaLoaded(false);
+    try {
+      const cfg = await api<{ enabled: boolean; url: string; ttsEntityId: string; hasToken: boolean }>('/music/players/homeassistant');
+      setHaEnabled(cfg.enabled);
+      setHaUrl(cfg.url);
+      setHaTtsEntity(cfg.ttsEntityId);
+      setHaHasToken(cfg.hasToken);
+      setHaToken('');
+      setHaLoaded(true);
+    } catch (err) {
+      setHaLoadError((err as Error).message || 'Could not load Home Assistant settings');
+    } finally {
+      setHaLoading(false);
+    }
+  };
+
   const openHaConfig = async () => {
     const next = !showHaConfig;
     setShowHaConfig(next);
     if (next && admin) {
-      try {
-        const cfg = await api<{ enabled: boolean; url: string; ttsEntityId: string; hasToken: boolean }>('/music/players/homeassistant');
-        setHaEnabled(cfg.enabled);
-        setHaUrl(cfg.url);
-        setHaTtsEntity(cfg.ttsEntityId);
-        setHaHasToken(cfg.hasToken);
-        setHaToken('');
-      } catch { /* ignore */ }
+      await loadHaConfig();
     }
   };
 
@@ -1004,14 +1019,29 @@ export function PlayerConnectDrawer({
 
           {showHaConfig && admin && (
             <form className="connect-static-form" style={{ marginBottom: 8 }} onSubmit={(e) => void saveHaBridge(e)}>
+              {haLoadError && (
+                <div className="toolbar" style={{ gap: 8, width: '100%' }}>
+                  <small style={{ color: 'var(--danger, #f87171)' }}>{haLoadError}</small>
+                  <button type="button" className="pill pill-glass pill-sm" disabled={haLoading} onClick={() => void loadHaConfig()}>
+                    Retry
+                  </button>
+                </div>
+              )}
+              {haLoading && <small className="muted">Loading Home Assistant settings…</small>}
               <label className="toolbar" style={{ gap: 6, fontSize: 12.5 }}>
-                <input type="checkbox" checked={haEnabled} onChange={(e) => setHaEnabled(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={haEnabled}
+                  disabled={!haLoaded || haLoading}
+                  onChange={(e) => setHaEnabled(e.target.checked)}
+                />
                 Home Assistant
               </label>
               <input
                 type="url"
                 placeholder="http://homeassistant.local:8123"
                 value={haUrl}
+                disabled={!haLoaded || haLoading}
                 onChange={(e) => setHaUrl(e.target.value)}
                 style={{ minWidth: 200 }}
               />
@@ -1019,6 +1049,7 @@ export function PlayerConnectDrawer({
                 type="password"
                 placeholder={haHasToken ? 'Saved token (leave blank to keep)' : 'Long-Lived Access Token'}
                 value={haToken}
+                disabled={!haLoaded || haLoading}
                 onChange={(e) => setHaToken(e.target.value)}
                 style={{ minWidth: 180 }}
               />
@@ -1026,13 +1057,23 @@ export function PlayerConnectDrawer({
                 type="text"
                 placeholder="TTS entity (optional, e.g. tts.piper)"
                 value={haTtsEntity}
+                disabled={!haLoaded || haLoading}
                 onChange={(e) => setHaTtsEntity(e.target.value)}
                 style={{ minWidth: 160 }}
               />
-              <button type="button" className="pill pill-glass pill-sm" disabled={busyId === 'ha-test'} onClick={() => void testHaBridge()}>
+              <button
+                type="button"
+                className="pill pill-glass pill-sm"
+                disabled={!haLoaded || haLoading || Boolean(haLoadError) || busyId === 'ha-test'}
+                onClick={() => void testHaBridge()}
+              >
                 {busyId === 'ha-test' ? 'Testing…' : 'Test'}
               </button>
-              <button type="submit" className="pill pill-white pill-sm" disabled={busyId === 'ha-save'}>
+              <button
+                type="submit"
+                className="pill pill-white pill-sm"
+                disabled={!haLoaded || haLoading || Boolean(haLoadError) || busyId === 'ha-save'}
+              >
                 Save
               </button>
             </form>

@@ -1,10 +1,171 @@
 // Milestone 4C — Live Internet Radio (Radio Browser directory search, saved household/user stations,
 // custom Icecast/SHOUTcast/HLS streams, and SSRF-safe server-side live audio stream relay).
 import { Readable } from 'node:stream';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { assertSafeSpeakerUrl, safeSpeakerFetch } from '@muse/players';
 import { can } from './auth.ts';
+
+const MAX_HLS_PLAYLIST_BYTES = 1024 * 1024; // 1 MiB cap for playlist rewriting
+
+const HLS_MIMES = new Set([
+  'application/vnd.apple.mpegurl',
+  'application/x-mpegurl',
+  'audio/mpegurl',
+  'audio/x-mpegurl',
+]);
+
+export function isAllowedAudioRelayMime(mime: string): boolean {
+  return (
+    mime.startsWith('audio/')
+    || mime === 'application/ogg'
+    || mime === 'application/octet-stream'
+    || HLS_MIMES.has(mime)
+    || mime === 'video/mp2t'
+    || mime === 'video/mp4'
+  );
+}
+
+async function readBoundedText(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error('Upstream playlist exceeded size limit');
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export function rewriteHlsPlaylist(text: string, baseUrl: string, relayPrefix: string): string {
+  const toRelay = (ref: string): string | null => {
+    try {
+      const abs = new URL(ref, baseUrl);
+      if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
+      return `${relayPrefix}${encodeURIComponent(abs.href)}`;
+    } catch {
+      return null;
+    }
+  };
+
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_match, ref: string) => {
+          const rewritten = toRelay(ref);
+          return rewritten ? `URI="${rewritten}"` : `URI="${ref}"`;
+        });
+      }
+      return toRelay(trimmed) ?? line;
+    })
+    .join('\n');
+}
+
+/**
+ * SSRF-safe live audio/HLS relay enforcing destination validation (including redirects),
+ * strict audio/HLS Content-Type allowlist, sandboxed headers, and HLS URI rewriting.
+ */
+export async function relayRemoteAudioStream(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  targetUrl: string,
+  opts: {
+    allowLoopback?: boolean;
+    relayPrefix?: string;
+    streamMode?: string;
+  } = {},
+) {
+  let safeUrl: URL;
+  try {
+    safeUrl = await assertSafeSpeakerUrl(targetUrl.trim(), { allowLoopback: opts.allowLoopback });
+  } catch (err) {
+    return reply.code(400).send({ error: (err as Error).message });
+  }
+
+  const ctrl = new AbortController();
+  const onClose = () => ctrl.abort();
+  req.raw.on('close', onClose);
+  let streaming = false;
+  try {
+    const { res, finalUrl } = await safeSpeakerFetch(safeUrl.href, {
+      method: 'GET',
+      headers: { 'user-agent': 'Muse360/1.0', icy_metadata: '0' },
+      signal: ctrl.signal,
+      timeoutMs: 12_000,
+    }, { allowLoopback: opts.allowLoopback });
+
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => undefined);
+      return reply.code(502).send({ error: `Upstream audio stream returned HTTP ${res.status}` });
+    }
+
+    const rawCt = res.headers.get('content-type') ?? '';
+    const mime = rawCt.split(';')[0]?.trim().toLowerCase() ?? '';
+    const parsedFinalUrl = new URL(finalUrl);
+    const looksLikeM3u8Path = parsedFinalUrl.pathname.toLowerCase().endsWith('.m3u8');
+    const isHlsByMime = HLS_MIMES.has(mime);
+    const maybeHlsText = looksLikeM3u8Path && (mime === '' || mime === 'text/plain' || mime === 'application/octet-stream');
+
+    reply.header('content-security-policy', "sandbox; default-src 'none'");
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('cache-control', 'no-store');
+    if (opts.streamMode) reply.header('x-muse-stream-mode', opts.streamMode);
+
+    if (isHlsByMime || maybeHlsText) {
+      const playlistText = await readBoundedText(
+        res.body as unknown as ReadableStream<Uint8Array>,
+        MAX_HLS_PLAYLIST_BYTES,
+      );
+      if (!isHlsByMime && !playlistText.trimStart().startsWith('#EXTM3U')) {
+        return reply.code(415).send({ error: `Unsupported upstream radio content type: ${mime || 'unknown'}` });
+      }
+      const prefix = opts.relayPrefix ?? '/api/music/radio/relay?url=';
+      const rewritten = rewriteHlsPlaylist(playlistText, parsedFinalUrl.href, prefix);
+      reply.header('content-type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      return reply.send(rewritten);
+    }
+
+    if (mime && !isAllowedAudioRelayMime(mime)) {
+      await res.body.cancel().catch(() => undefined);
+      return reply.code(415).send({ error: `Unsupported upstream radio content type: ${mime}` });
+    }
+
+    reply.header('content-type', mime || 'audio/mpeg');
+    const nodeStream = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream);
+    const onDisconnect = () => {
+      ctrl.abort();
+      nodeStream.destroy();
+    };
+    req.raw.off('close', onClose);
+    req.raw.on('close', onDisconnect);
+    const detach = () => req.raw.off('close', onDisconnect);
+    nodeStream.once('close', detach);
+    nodeStream.once('end', detach);
+    nodeStream.once('error', detach);
+    streaming = true;
+    return reply.send(nodeStream);
+  } catch (err) {
+    if (ctrl.signal.aborted) return;
+    return reply.code(502).send({ error: (err as Error).message });
+  } finally {
+    if (!streaming) req.raw.off('close', onClose);
+  }
+}
 
 const RADIO_BROWSER_MIRRORS = [
   'https://de1.api.radio-browser.info',
@@ -327,29 +488,32 @@ export function musicRadioRoutes(
     if (row.user_id !== uid && row.user_id !== 'local' && !isAdmin) {
       return reply.code(403).send({ error: 'Not allowed to access another user’s station' });
     }
+    return relayRemoteAudioStream(req, reply, row.stream_url, {
+      allowLoopback: allowLoopbackSpeakers,
+      relayPrefix: '/api/music/radio/relay?url=',
+      streamMode: 'radio-live',
+    });
+  });
 
-    const ctrl = new AbortController();
-    req.raw.on('close', () => ctrl.abort());
-    try {
-      const { res } = await safeSpeakerFetch(row.stream_url, {
-        method: 'GET',
-        headers: { 'user-agent': 'Muse360/1.0', icy_metadata: '0' },
-        signal: ctrl.signal,
-        timeoutMs: 12_000,
-      }, { allowLoopback: allowLoopbackSpeakers });
-      if (!res.ok || !res.body) {
-        return reply.code(502).send({ error: `Radio stream returned HTTP ${res.status}` });
-      }
-      const contentType = res.headers.get('content-type') || 'audio/mpeg';
-      reply.header('content-type', contentType);
-      reply.header('cache-control', 'no-store');
-      reply.header('x-muse-stream-mode', 'radio-live');
-      const nodeStream = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream);
-      req.raw.on('close', () => nodeStream.destroy());
-      return reply.send(nodeStream);
-    } catch (err) {
-      if (ctrl.signal.aborted) return;
-      return reply.code(502).send({ error: (err as Error).message });
-    }
+  /**
+   * Authenticated SSRF-safe audio/HLS relay for unsaved directory stations and rewritten HLS
+   * playlist sub-resources (variant playlists, segments, and keys).
+   */
+  app.get<{ Querystring: { url: string } }>('/api/music/radio/relay', {
+    schema: {
+      querystring: {
+        type: 'object',
+        required: ['url'],
+        properties: {
+          url: { type: 'string', minLength: 8, maxLength: 2048 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    return relayRemoteAudioStream(req, reply, req.query.url, {
+      allowLoopback: allowLoopbackSpeakers,
+      relayPrefix: '/api/music/radio/relay?url=',
+      streamMode: 'radio-live',
+    });
   });
 }

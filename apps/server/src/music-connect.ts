@@ -25,6 +25,7 @@ import {
   SonosPlayerProvider,
   SqueezelitePlayerProvider,
   WiiMPlayerProvider,
+  type AnnouncePlaybackSnapshot,
   type HomeAssistantConfig,
   type PlayerProtocol,
   type QueueTrack,
@@ -34,6 +35,7 @@ import { resolveBin } from './bins.ts';
 import { getSetting, publish, setSetting } from './jobs.ts';
 import { AUDIO_MIME } from './music.ts';
 import { sendAudioFileWithRange, streamAudioWithProfile, type TranscodeFormat } from './music-audio.ts';
+import { relayRemoteAudioStream } from './music-radio.ts';
 import { sealFields } from './secrets.ts';
 
 const JAM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -46,6 +48,7 @@ type HardwareStreamToken = {
   token: string;
   fileId?: string;
   tempFilePath?: string;
+  remoteRelayUrl?: string;
   contentType?: string;
   playerId: string;
   format?: TranscodeFormat;
@@ -133,9 +136,10 @@ async function synthesizeAnnouncementClip(opts: { text?: string; chime?: boolean
         } catch { /* try next */ }
       }
     }
+    throw new Error('Speech synthesis is unavailable on this host — install espeak-ng, or send a chime or audioUrl');
   }
 
-  // Fallback: pure-Node pleasant two-tone WAV chime (always succeeds with zero external dependencies).
+  // Chime-only synthesis: pure-Node pleasant two-tone WAV chime (always succeeds with zero external dependencies).
   await writeFile(wavPath, buildChimeWavBuffer());
   return { filePath: wavPath, ext: 'wav', contentType: 'audio/wav', durationSec: 2 };
 }
@@ -345,12 +349,7 @@ export function musicConnectRoutes(
       if (expectedSeq !== undefined && manager.getCommandSequence(playerId) !== expectedSeq) {
         return;
       }
-      for (const [k, v] of streamTokens.entries()) {
-        if (v.playerId === playerId) {
-          streamTokens.delete(k);
-          if (v.tempFilePath) void unlink(v.tempFilePath).catch(() => undefined);
-        }
-      }
+      revokePlayerTokens(playerId);
       manager.markTrackEnded(playerId, expectedSeq);
     },
   }));
@@ -407,12 +406,26 @@ export function musicConnectRoutes(
     }
   }
 
+  function deleteStreamToken(tokenKey: string) {
+    const entry = streamTokens.get(tokenKey);
+    if (!entry) return;
+    streamTokens.delete(tokenKey);
+    if (entry.tempFilePath) void unlink(entry.tempFilePath).catch(() => undefined);
+  }
+
+  function revokePlayerTokens(playerId: string, exceptToken?: string) {
+    for (const [k, v] of streamTokens.entries()) {
+      if (v.playerId === playerId && k !== exceptToken) {
+        deleteStreamToken(k);
+      }
+    }
+  }
+
   function pruneExpiredTokens() {
     const now = Date.now();
     for (const [k, v] of streamTokens.entries()) {
       if (v.expiresAt <= now) {
-        streamTokens.delete(k);
-        if (v.tempFilePath) void unlink(v.tempFilePath).catch(() => undefined);
+        deleteStreamToken(k);
       }
     }
   }
@@ -449,12 +462,38 @@ export function musicConnectRoutes(
       ext: needsCompatMp3 ? 'mp3' : (rawExt.replace(/^\./, '') || 'mp3'),
       contentType: needsCompatMp3 ? 'audio/mpeg' : rawMime,
       commit: () => {
-        for (const [k, v] of streamTokens.entries()) {
-          if (v.playerId === opts.playerId && k !== token) streamTokens.delete(k);
-        }
+        revokePlayerTokens(opts.playerId, token);
       },
       rollback: () => {
-        streamTokens.delete(token);
+        deleteStreamToken(token);
+      },
+    };
+  }
+
+  /**
+   * Mints a loopback-relayed hardware stream token for remote URLs played by the local server
+   * Jukebox (`ffplay`), so `ffplay` never follows untrusted external redirects or DNS rebinds directly.
+   */
+  function mintProvisionalRelayToken(opts: {
+    remoteRelayUrl: string;
+    playerId: string;
+    ttlMs?: number;
+  }) {
+    pruneExpiredTokens();
+    const token = randomBytes(32).toString('hex');
+    streamTokens.set(token, {
+      token,
+      remoteRelayUrl: opts.remoteRelayUrl,
+      playerId: opts.playerId,
+      expiresAt: Date.now() + (opts.ttlMs ?? STREAM_TOKEN_TTL_MS),
+    });
+    return {
+      token,
+      commit: () => {
+        revokePlayerTokens(opts.playerId, token);
+      },
+      rollback: () => {
+        deleteStreamToken(token);
       },
     };
   }
@@ -495,14 +534,46 @@ export function musicConnectRoutes(
     track: QueueTrack,
     startSec = 0,
     queueState?: { queue: QueueTrack[]; queueIndex: number },
-  ) {
+    playOpts?: { expectedSeq?: number; pauseAfterStart?: boolean },
+  ): Promise<boolean> {
     const player = manager.getPlayer(playerId);
     if (!player) throw new Error('Player not found');
 
     // Support direct Live Internet Radio streams on hardware speakers (SSRF-validated).
     if ((!track.fileId || !UUID_RE.test(track.fileId)) && typeof track.streamUrl === 'string' && track.streamUrl.trim()) {
       const safeRadio = await assertSafeSpeakerUrl(track.streamUrl.trim(), { allowLoopback: allowLoopbackSpeakers });
-      await manager.playStream(
+      if (player.primaryProtocol === 'jukebox') {
+        // Relay remote radio streams through Muse's SSRF-safe loopback endpoint so `ffplay`
+        // never follows untrusted external redirects or DNS rebinds directly.
+        const minted = mintProvisionalRelayToken({ remoteRelayUrl: safeRadio.href, playerId });
+        const baseUrl = `http://127.0.0.1:${(req.socket?.localPort || process.env.PORT || '4000')}`;
+        const relayUrl = `${baseUrl}/api/music/players/stream/${minted.token}.audio`;
+        try {
+          const applied = await manager.playStream(
+            playerId,
+            {
+              streamUrl: relayUrl,
+              contentType: 'audio/mpeg',
+              track,
+              startSec: 0,
+              volume: player.volume,
+            },
+            queueState,
+            playOpts,
+          );
+          if (!applied) {
+            minted.rollback();
+            return false;
+          }
+          minted.commit();
+          jukeboxSessionSeq.set(playerId, manager.getCommandSequence(playerId));
+          return true;
+        } catch (err) {
+          minted.rollback();
+          throw err;
+        }
+      }
+      return manager.playStream(
         playerId,
         {
           streamUrl: safeRadio.href,
@@ -512,8 +583,8 @@ export function musicConnectRoutes(
           volume: player.volume,
         },
         queueState,
+        playOpts,
       );
-      return;
     }
 
     if (!track.fileId || !UUID_RE.test(track.fileId)) {
@@ -536,7 +607,7 @@ export function musicConnectRoutes(
       : resolveLanBaseUrl(req);
     const streamUrl = `${baseUrl}/api/music/players/stream/${minted.token}.${minted.ext}`;
     try {
-      await manager.playStream(
+      const applied = await manager.playStream(
         playerId,
         {
           streamUrl,
@@ -546,11 +617,17 @@ export function musicConnectRoutes(
           volume: player.volume,
         },
         queueState,
+        playOpts,
       );
+      if (!applied) {
+        minted.rollback();
+        return false;
+      }
       minted.commit();
       if (player.primaryProtocol === 'jukebox') {
         jukeboxSessionSeq.set(playerId, manager.getCommandSequence(playerId));
       }
+      return true;
     } catch (err) {
       minted.rollback();
       throw err;
@@ -858,9 +935,7 @@ export function musicConnectRoutes(
       } else if (action === 'resume') {
         await manager.resume(player.id);
       } else if (action === 'stop') {
-        for (const [k, v] of streamTokens.entries()) {
-          if (v.playerId === player.id) streamTokens.delete(k);
-        }
+        revokePlayerTokens(player.id);
         await manager.stop(player.id);
       } else if (action === 'next') {
         const nextIdx = player.queueIndex + 1;
@@ -952,6 +1027,8 @@ export function musicConnectRoutes(
     await setSetting(db, 'music.homeassistant', sealFields(nextCfg));
     if (nextCfg.enabled) {
       await manager.discoverAll(2500).catch(() => undefined);
+    } else {
+      manager.removeDiscoveredByProtocol('homeassistant');
     }
     return {
       ok: true,
@@ -1078,7 +1155,33 @@ export function musicConnectRoutes(
     let contentType = 'audio/mpeg';
     let durationSec = req.body.durationSec;
 
+    const cleanupTemp = () => {
+      if (tempToken) {
+        const tok = tempToken;
+        tempToken = null;
+        deleteStreamToken(tok);
+      }
+      if (tempFilePath) {
+        const p = tempFilePath;
+        tempFilePath = null;
+        void unlink(p).catch(() => undefined);
+      }
+    };
+
     try {
+      // For local server Jukebox (`ffplay`), relay remote announcement URLs via Muse's SSRF-safe loopback stream endpoint.
+      if (streamUrl && player.primaryProtocol === 'jukebox') {
+        tempToken = randomBytes(32).toString('hex');
+        streamTokens.set(tempToken, {
+          token: tempToken,
+          remoteRelayUrl: streamUrl,
+          playerId: player.id,
+          expiresAt: Date.now() + 5 * 60 * 1000,
+        });
+        const baseUrl = `http://127.0.0.1:${(req.socket?.localPort || process.env.PORT || '4000')}`;
+        streamUrl = `${baseUrl}/api/music/players/stream/${tempToken}.audio`;
+      }
+
       // Synthesize a local TTS or chime clip if no audioUrl was provided (unless Home Assistant handles text natively).
       if (!streamUrl && !(player.primaryProtocol === 'homeassistant' && text)) {
         const clip = await synthesizeAnnouncementClip({ text, chime });
@@ -1099,20 +1202,20 @@ export function musicConnectRoutes(
         streamUrl = `${baseUrl}/api/music/players/stream/${tempToken}.${clip.ext}`;
       }
 
-      const prevTrack = player.currentTrack;
-      const prevQueue = player.queue;
-      const prevQueueIndex = player.queueIndex;
-
-      const cleanupTemp = () => {
-        if (tempToken) {
-          streamTokens.delete(tempToken);
-          tempToken = null;
-        }
-        if (tempFilePath) {
-          const p = tempFilePath;
-          tempFilePath = null;
-          void unlink(p).catch(() => undefined);
-        }
+      const restoreFromSnapshot = async (
+        snapshot: AnnouncePlaybackSnapshot,
+        expectedSeq: number,
+        pauseAfterStart: boolean,
+      ) => {
+        if (!snapshot.track) return;
+        await startHardwareTrack(
+          req,
+          player.id,
+          snapshot.track,
+          snapshot.positionSec,
+          { queue: snapshot.queue, queueIndex: snapshot.queueIndex },
+          { expectedSeq, pauseAfterStart },
+        );
       };
 
       const result = await manager.announce(player.id, {
@@ -1124,31 +1227,34 @@ export function musicConnectRoutes(
         durationSec,
         waitForRestore: req.body.waitForRestore,
         onDone: cleanupTemp,
-        resumePlayback: prevTrack
-          ? async (resumePosSec) => {
-              await startHardwareTrack(req, player.id, prevTrack, resumePosSec, {
-                queue: prevQueue,
-                queueIndex: prevQueueIndex,
-              });
-            }
-          : undefined,
+        resumePlayback: (snapshot, expectedSeq) => restoreFromSnapshot(snapshot, expectedSeq, false),
+        restorePaused: (snapshot, expectedSeq) => restoreFromSnapshot(snapshot, expectedSeq, true),
       });
       return { ok: true, routed: player.primaryProtocol, ...result };
     } catch (err) {
-      if (tempToken) streamTokens.delete(tempToken);
-      if (tempFilePath) void unlink(tempFilePath).catch(() => undefined);
+      cleanupTemp();
       return reply.code(502).send({ error: (err as Error).message });
     }
   });
 
   // ---------- 3. Scoped Capability Hardware Stream Endpoint (cookie-free for Sonos / Cast / DLNA) ----------
-  app.get<{ Params: { token: string } }>('/api/music/players/stream/:token', async (req, reply) => {
+  app.get<{ Params: { token: string }; Querystring: { sub?: string } }>('/api/music/players/stream/:token', async (req, reply) => {
     pruneExpiredTokens();
     const raw = req.params.token.split('.')[0] ?? '';
     const entry = streamTokens.get(raw);
     if (!entry || entry.expiresAt <= Date.now()) {
       reply.header('cache-control', 'no-store');
       return reply.code(404).send({ error: 'Stream token expired or invalid' });
+    }
+    if (entry.remoteRelayUrl) {
+      const targetUrl = typeof req.query.sub === 'string' && req.query.sub.trim()
+        ? req.query.sub.trim()
+        : entry.remoteRelayUrl;
+      return relayRemoteAudioStream(req, reply, targetUrl, {
+        allowLoopback: allowLoopbackSpeakers,
+        relayPrefix: `/api/music/players/stream/${entry.token}.m3u8?sub=`,
+        streamMode: 'jukebox-relay',
+      });
     }
     if (entry.tempFilePath) {
       return sendAudioFileWithRange(req, reply, entry.tempFilePath, entry.contentType ?? 'audio/wav', {

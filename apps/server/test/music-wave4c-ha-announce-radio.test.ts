@@ -87,8 +87,29 @@ test('Milestone 4C: Home Assistant bridge, TTS/chime announcement ducking & auto
     });
     sonosSrv = sonos.server;
 
-    // 3. Mock live radio stream server
-    const radio = await listenHttp((_req, res) => {
+    // 3. Mock live radio stream server (audio, HLS .m3u8 playlist, and malicious HTML endpoint)
+    const radio = await listenHttp((req, res) => {
+      if (req.url === '/malicious.html') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<script>alert(1)</script>');
+        return;
+      }
+      if (req.url === '/live/index.m3u8') {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+        res.end([
+          '#EXTM3U',
+          '#EXT-X-VERSION:3',
+          '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+          '#EXTINF:6.0,',
+          'seg0.ts',
+        ].join('\n'));
+        return;
+      }
+      if (req.url === '/live/seg0.ts') {
+        res.writeHead(200, { 'content-type': 'video/mp2t' });
+        res.end(Buffer.from('TS-SEGMENT-BYTES'));
+        return;
+      }
       res.writeHead(200, { 'content-type': 'audio/mpeg' });
       res.end(Buffer.from('ID3-MOCK-LIVE-RADIO-BYTES'));
     });
@@ -163,6 +184,19 @@ test('Milestone 4C: Home Assistant bridge, TTS/chime announcement ducking & auto
     assert.equal(haAnnounce.statusCode, 200);
     assert.equal(haAnnounce.json().nativeAnnounce, true);
     assert.ok(haCalls.some((c) => c.path === '/api/services/tts/speak' && c.body.message === 'Front door opened'));
+
+    // Disabling Home Assistant bridge immediately removes stale discovered HA players
+    const disableHa = await app.inject({
+      method: 'PUT',
+      url: '/api/music/players/homeassistant',
+      payload: { enabled: false, url: `http://127.0.0.1:${ha.port}` },
+    });
+    assert.equal(disableHa.statusCode, 200);
+    assert.equal(
+      (disableHa.json().players as Array<{ primaryProtocol: string }>).some((p) => p.primaryProtocol === 'homeassistant'),
+      false,
+      'Disabling Home Assistant bridge must clear discovered HA speakers immediately',
+    );
 
     // --- B. Hardware Speaker Chime Announcement Ducking & Auto-Resume ---
     const staticSonos = await app.inject({
@@ -244,7 +278,35 @@ test('Milestone 4C: Home Assistant bridge, TTS/chime announcement ducking & auto
     const proxyRes = await app.inject({ method: 'GET', url: `/api/music/radio/proxy/${stationId}` });
     assert.equal(proxyRes.statusCode, 200);
     assert.equal(proxyRes.headers['cache-control'], 'no-store');
+    assert.equal(proxyRes.headers['x-content-type-options'], 'nosniff');
+    assert.equal(proxyRes.headers['content-security-policy'], "sandbox; default-src 'none'");
     assert.equal(proxyRes.rawPayload.toString('utf8'), 'ID3-MOCK-LIVE-RADIO-BYTES');
+
+    // Relay rejects HTML/active content with HTTP 415
+    const htmlRelay = await app.inject({
+      method: 'GET',
+      url: `/api/music/radio/relay?url=${encodeURIComponent(`http://127.0.0.1:${radio.port}/malicious.html`)}`,
+    });
+    assert.equal(htmlRelay.statusCode, 415);
+
+    // Relay rewrites HLS .m3u8 relative segment & #EXT-X-KEY URIs to /api/music/radio/relay?url=...
+    const hlsRelay = await app.inject({
+      method: 'GET',
+      url: `/api/music/radio/relay?url=${encodeURIComponent(`http://127.0.0.1:${radio.port}/live/index.m3u8`)}`,
+    });
+    assert.equal(hlsRelay.statusCode, 200);
+    assert.ok(String(hlsRelay.headers['content-type']).includes('mpegurl'));
+    const hlsBody = hlsRelay.rawPayload.toString('utf8');
+    assert.ok(hlsBody.includes(`/api/music/radio/relay?url=${encodeURIComponent(`http://127.0.0.1:${radio.port}/live/key.bin`)}`));
+    assert.ok(hlsBody.includes(`/api/music/radio/relay?url=${encodeURIComponent(`http://127.0.0.1:${radio.port}/live/seg0.ts`)}`));
+
+    // Relay serves HLS MPEG-TS segments with sandboxed headers
+    const segRelay = await app.inject({
+      method: 'GET',
+      url: `/api/music/radio/relay?url=${encodeURIComponent(`http://127.0.0.1:${radio.port}/live/seg0.ts`)}`,
+    });
+    assert.equal(segRelay.statusCode, 200);
+    assert.equal(segRelay.rawPayload.toString('utf8'), 'TS-SEGMENT-BYTES');
 
     // Cast Live Radio directly to Sonos!
     sonosCalls.length = 0;

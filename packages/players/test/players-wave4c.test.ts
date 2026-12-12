@@ -3,6 +3,7 @@ import http from 'node:http';
 import { test } from 'node:test';
 import {
   HomeAssistantPlayerProvider,
+  mergePhysicalEndpoints,
   parseHaMediaPlayerState,
   PlayerManager,
   type DiscoveredEndpoint,
@@ -144,37 +145,132 @@ test('PlayerManager.announce ducks active playback, plays announcement, restores
   ops.length = 0;
 
   let resumedAt: number | null = null;
-  let cleanedUp = false;
+  let cleanedUp = 0;
   const res = await mgr.announce(pid, {
     streamUrl: 'http://192.168.1.2:4000/chime.wav',
     volume: 0.75,
     durationSec: 0.5,
     waitForRestore: true,
-    onDone: () => { cleanedUp = true; },
-    resumePlayback: async (pos) => {
-      resumedAt = pos;
-      ops.push(`resume:${pos}`);
+    onDone: () => { cleanedUp += 1; },
+    resumePlayback: async (snapshot) => {
+      resumedAt = snapshot.positionSec;
+      ops.push(`resume:${snapshot.positionSec}`);
     },
   });
 
   assert.equal(res.ducked, true);
   assert.equal(res.nativeAnnounce, false);
   assert.equal(resumedAt, 45);
-  assert.equal(cleanedUp, true);
+  assert.equal(cleanedUp, 1);
   assert.deepEqual(ops, ['pause', 'vol:0.75', 'play:http://192.168.1.2:4000/chime.wav', 'vol:0.40', 'resume:45']);
 
-  // Verify a newer Stop during an announcement cancels auto-resume cleanly
+  // Verify a manual Stop during a non-blocking announcement cancels auto-resume deterministically,
+  // invokes onDone exactly once, and still restores the previous speaker volume!
   ops.length = 0;
   let resumedAfterStop = false;
-  const announcePromise = mgr.announce(pid, {
+  let stopCleanupCount = 0;
+  await mgr.announce(pid, {
     streamUrl: 'http://192.168.1.2:4000/chime2.wav',
     volume: 0.8,
     durationSec: 0.6,
-    waitForRestore: true,
+    onDone: () => { stopCleanupCount += 1; },
     resumePlayback: async () => { resumedAfterStop = true; },
   });
-  setTimeout(() => { void mgr.stop(pid); }, 50);
-  await announcePromise;
+  await mgr.stop(pid);
+  assert.equal(stopCleanupCount, 1, 'Manual Stop must invoke announcement onDone exactly once');
   assert.equal(resumedAfterStop, false, 'Manual Stop during announcement must suppress auto-resume');
+  assert.ok(ops.includes('vol:0.40'), 'Manual Stop must restore temporary announcement volume');
+
+  // Verify a paused track is preserved via restorePaused instead of cleared to idle
+  ops.length = 0;
+  await mgr.playStream(pid, {
+    streamUrl: 'http://192.168.1.2:4000/track2.flac',
+    contentType: 'audio/flac',
+    track: { key: 't2', title: 'Paused Song', artist: 'Artist' },
+    startSec: 12,
+  });
+  await mgr.pause(pid);
+  ops.length = 0;
+  let restoredPausedKey: string | null = null;
+  await mgr.announce(pid, {
+    streamUrl: 'http://192.168.1.2:4000/chime3.wav',
+    volume: 0.7,
+    durationSec: 0.5,
+    waitForRestore: true,
+    restorePaused: async (snapshot) => {
+      restoredPausedKey = snapshot.track?.key ?? null;
+      ops.push(`restorePaused:${snapshot.track?.key}`);
+    },
+  });
+  assert.equal(restoredPausedKey, 't2');
+  assert.ok(ops.includes('restorePaused:t2'));
+  assert.ok(!ops.includes('stop'), 'Paused track restoration must not clear playback with stop');
+
   mgr.dispose();
+});
+
+test('Home Assistant multi-entity merging, strict /api/states validation, cross-origin redirect blocking, and MEDIA_ANNOUNCE fallback', async () => {
+  const ep1 = parseHaMediaPlayerState({
+    entity_id: 'media_player.office',
+    state: 'idle',
+    attributes: { friendly_name: 'Office', volume_level: 0.35, is_volume_muted: true, supported_features: 1 | 4 | 8 | 16384 },
+  }, '192.168.1.50', 8123)!;
+  const ep2 = parseHaMediaPlayerState({
+    entity_id: 'media_player.kitchen',
+    state: 'idle',
+    attributes: { friendly_name: 'Kitchen', volume_level: 0.8, is_volume_muted: false, supported_features: 1 | 4 | 8 | 16384 | 1048576 },
+  }, '192.168.1.50', 8123)!;
+
+  assert.ok(!ep1.capabilities.includes('announce'), 'Entity without MEDIA_ANNOUNCE bit should not advertise native announce');
+  assert.ok(ep2.capabilities.includes('announce'), 'Entity with MEDIA_ANNOUNCE bit should advertise native announce');
+
+  // Entities sharing the same HA bridge host MUST NOT merge into one speaker!
+  const merged = mergePhysicalEndpoints([ep1, ep2]);
+  assert.equal(merged.length, 2);
+  const office = merged.find((p) => p.name === 'Office')!;
+  const kitchen = merged.find((p) => p.name === 'Kitchen')!;
+  assert.equal(office.volume, 0.35);
+  assert.equal(office.muted, true);
+  assert.equal(kitchen.volume, 0.8);
+  assert.equal(kitchen.muted, false);
+
+  const haCheck = new HomeAssistantPlayerProvider({
+    allowLoopback: true,
+    getConfig: () => ({ enabled: true, url: 'http://127.0.0.1:8123', token: 'tok' }),
+  });
+  assert.equal(haCheck.supportsNativeAnnounce(ep1, { streamUrl: 'http://192.168.1.5:4000/chime.wav' }), false);
+  assert.equal(haCheck.supportsNativeAnnounce(ep2, { streamUrl: 'http://192.168.1.5:4000/chime.wav' }), true);
+  assert.equal(haCheck.supportsNativeAnnounce(ep1, { text: 'Hello' }), true);
+
+  // Non-array JSON on /api/states must be rejected
+  const badJson = await listenHttp((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ message: 'not an array' }));
+  });
+  // Cross-origin redirect must be rejected so Bearer token never leaves configured origin
+  const redirectTarget = await listenHttp((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('[]');
+  });
+  const redirector = await listenHttp((_req, res) => {
+    res.writeHead(302, { location: `http://127.0.0.1:${redirectTarget.port}/api/states` });
+    res.end();
+  });
+  try {
+    const haBad = new HomeAssistantPlayerProvider({
+      allowLoopback: true,
+      getConfig: () => ({ enabled: true, url: `http://127.0.0.1:${badJson.port}`, token: 'tok' }),
+    });
+    await assert.rejects(() => haBad.testConnection(), /did not return a JSON state list/i);
+
+    const haRedir = new HomeAssistantPlayerProvider({
+      allowLoopback: true,
+      getConfig: () => ({ enabled: true, url: `http://127.0.0.1:${redirector.port}`, token: 'secret-bearer' }),
+    });
+    await assert.rejects(() => haRedir.testConnection(), /cross-origin redirect/i);
+  } finally {
+    await new Promise<void>((r) => badJson.server.close(() => r()));
+    await new Promise<void>((r) => redirector.server.close(() => r()));
+    await new Promise<void>((r) => redirectTarget.server.close(() => r()));
+  }
 });

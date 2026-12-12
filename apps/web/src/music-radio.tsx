@@ -1,9 +1,9 @@
 // Milestone 4C — Live Internet Radio Studio View (Radio Browser directory search, genre tags,
 // saved favorite stations, custom Icecast/SHOUTcast/HLS streams, and one-click browser + multi-room playback).
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from './api.ts';
 import { toast } from './library.ts';
-import { playMusicQueue, togglePlayerConnect, useMusicPreview, type PlayableTrack } from './music-extras.tsx';
+import { playMusicQueue, stageTrackForCast, useMusicPreview, type PlayableTrack } from './music-extras.tsx';
 
 export type RadioStationDto = {
   id?: string;
@@ -36,11 +36,13 @@ const RADIO_GENRE_TAGS = [
 ];
 
 function stationToTrack(st: RadioStationDto): PlayableTrack {
-  // Use same-origin SSRF-safe proxy for saved HTTP stations to avoid mixed-content errors on HTTPS pages,
-  // while keeping the original streamUrl for hardware speaker casting (Sonos/Cast/AirPlay/WiiM/HA).
+  // Use same-origin SSRF-safe proxy/relay for HTTP stations on HTTPS pages to prevent mixed-content
+  // blocks, while always preserving the absolute upstream `streamUrl` for hardware speaker casting.
   const isHttpsPage = typeof window !== 'undefined' && window.location.protocol === 'https:';
-  const playUrl = st.proxyUrl && isHttpsPage && st.streamUrl.startsWith('http://')
-    ? `api${st.proxyUrl.replace(/^\/api/, '')}`
+  const browserStreamUrl = isHttpsPage && st.streamUrl.startsWith('http://')
+    ? (st.proxyUrl
+      ? `api${st.proxyUrl.replace(/^\/api/, '')}`
+      : `api/music/radio/relay?url=${encodeURIComponent(st.streamUrl)}`)
     : st.streamUrl;
   return {
     key: `radio:${st.id || st.stationUuid || st.streamUrl}`,
@@ -49,7 +51,8 @@ function stationToTrack(st: RadioStationDto): PlayableTrack {
     album: 'Live Internet Radio',
     coverUrl: st.favicon ?? null,
     fileId: null,
-    streamUrl: playUrl,
+    streamUrl: st.streamUrl,
+    browserStreamUrl,
     audioFormat: st.codec ? `LIVE ${st.codec}` : 'LIVE',
     bitrateKbps: st.bitrate ?? null,
     isLiveRadio: true,
@@ -69,6 +72,8 @@ export function LiveRadioView() {
   const [customUrl, setCustomUrl] = useState('');
   const [customTags, setCustomTags] = useState('');
   const [savingUrl, setSavingUrl] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
   const loadSaved = useCallback(async () => {
     try {
@@ -78,6 +83,10 @@ export function LiveRadioView() {
   }, []);
 
   const searchDirectory = useCallback(async (q: string, tag: string | null) => {
+    searchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    searchAbortRef.current = ctrl;
+    const seq = ++searchSeqRef.current;
     setLoadingDir(true);
     setDirError(null);
     try {
@@ -88,19 +97,27 @@ export function LiveRadioView() {
             limit: '24',
           }).toString()}`
         : '/music/radio/top?limit=24';
-      const res = await api<{ stations: RadioStationDto[] }>(path);
+      const res = await api<{ stations: RadioStationDto[] }>(path, { signal: ctrl.signal });
+      if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
       setDirectory(res.stations);
     } catch (e) {
+      if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
       setDirError((e as Error).message || 'Could not reach Radio Browser directory');
       setDirectory([]);
     } finally {
-      setLoadingDir(false);
+      if (seq === searchSeqRef.current) {
+        setLoadingDir(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadSaved();
     void searchDirectory('', null);
+    return () => {
+      searchSeqRef.current += 1;
+      searchAbortRef.current?.abort();
+    };
   }, [loadSaved, searchDirectory]);
 
   const savedByUrl = new Map(saved.map((s) => [s.streamUrl, s]));
@@ -165,9 +182,11 @@ export function LiveRadioView() {
 
   const playStation = (st: RadioStationDto, castAfter = false) => {
     const track = stationToTrack(st);
-    void playMusicQueue([track], 0).then((ok) => {
-      if (ok && castAfter) togglePlayerConnect(true);
-    });
+    if (castAfter) {
+      stageTrackForCast(track);
+      return;
+    }
+    void playMusicQueue([track], 0);
   };
 
   const renderStationCard = (st: RadioStationDto, key: string) => {
