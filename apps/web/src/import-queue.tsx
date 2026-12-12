@@ -90,6 +90,7 @@ export type ImportQueueItem = {
 };
 
 export type ImportQueueSnapshot = {
+  revision?: number;
   paused: boolean;
   activeId: string | null;
   summary: {
@@ -229,50 +230,60 @@ function statusLabel(status: ImportQueueStatus): string {
   return 'Cancelled';
 }
 
-/** Live hook subscribed to SSE `import-queue` events (updates directly from push payloads with zero extra polling). */
+/** Live hook subscribed to SSE `import-queue` events with monotonic revision guarding so older HTTP responses never overwrite newer live snapshots. */
 export function useImportQueue(enabled = true) {
   const [data, setData] = useState<ImportQueueSnapshot | null>(null);
   const [error, setError] = useState<string>();
   const completedCountRef = useRef<number | null>(null);
+  const latestRevRef = useRef(0);
+
+  const applySnapshot = useCallback((snap: ImportQueueSnapshot | null) => {
+    if (!snap) {
+      latestRevRef.current = 0;
+      setData(null);
+      return;
+    }
+    const rev = snap.revision ?? 0;
+    if (rev > 0 && rev < latestRevRef.current) return;
+    if (rev > latestRevRef.current) latestRevRef.current = rev;
+    setData(snap);
+    setError(undefined);
+    const prev = completedCountRef.current;
+    if (prev !== null && snap.summary.completed > prev) {
+      void reloadLibrary().catch(() => undefined);
+    }
+    completedCountRef.current = snap.summary.completed;
+  }, []);
 
   const reload = useCallback(async () => {
     if (!enabled) return;
     try {
       const snap = await api<ImportQueueSnapshot>('/import/queue');
-      setData(snap);
-      setError(undefined);
+      applySnapshot(snap);
     } catch (err) {
       setError((err as Error).message);
     }
-  }, [enabled]);
+  }, [enabled, applySnapshot]);
 
   useEffect(() => {
     if (!enabled) {
-      setData(null);
+      applySnapshot(null);
       return;
     }
     void reload();
-  }, [enabled, reload]);
+  }, [enabled, reload, applySnapshot]);
 
   useLive(
     useCallback(
       (type: string, payload: unknown) => {
         if (!enabled || type !== 'import-queue' || !payload || typeof payload !== 'object') return;
-        const snap = payload as ImportQueueSnapshot;
-        setData(snap);
-        setError(undefined);
-        // Refresh cached library data whenever an item finishes importing.
-        const prev = completedCountRef.current;
-        if (prev !== null && snap.summary.completed > prev) {
-          void reloadLibrary().catch(() => undefined);
-        }
-        completedCountRef.current = snap.summary.completed;
+        applySnapshot(payload as ImportQueueSnapshot);
       },
-      [enabled],
+      [enabled, applySnapshot],
     ),
   );
 
-  return { queue: data, error, reload, setQueue: setData };
+  return { queue: data, error, reload, setQueue: applySnapshot };
 }
 
 export function stagedToEnqueuePayload(items: StagedImportService[]) {
@@ -309,6 +320,7 @@ export function ServiceQueueCollector({
   staged,
   onStagedChange,
   onEnqueued,
+  busyExternal = false,
   compact = false,
 }: {
   detected?: DetectedImportApp[];
@@ -318,6 +330,7 @@ export function ServiceQueueCollector({
   staged: StagedImportService[];
   onStagedChange: (next: StagedImportService[]) => void;
   onEnqueued?: (queue: ImportQueueSnapshot) => void;
+  busyExternal?: boolean;
   compact?: boolean;
 }) {
   const orderedServices = useMemo(() => {
@@ -355,7 +368,14 @@ export function ServiceQueueCollector({
   const [customUserMap, setCustomUserMap] = useState<Record<string, boolean>>({});
 
   const urlTouchedRef = useRef(false);
+  const probeReqRef = useRef(0);
+  const locked = starting || busyExternal;
   const plexServers = useMemo(() => servers.filter((s) => s.kind === 'plex'), [servers]);
+
+  const disposeStage = (stageId?: string) => {
+    if (!stageId) return;
+    void api(`/import/tautulli/stage/${encodeURIComponent(stageId)}`, { method: 'DELETE' }).catch(() => undefined);
+  };
   const [serverId, setServerId] = useState(() => plexServers[0]?.id ?? '');
 
   const { data: users } = useApi<{ id: string; username: string; plexId?: string | null }[]>(
@@ -382,6 +402,9 @@ export function ServiceQueueCollector({
   const activeMeta = IMPORT_SERVICE_META.find((m) => m.id === activeApp)!;
 
   const selectService = (next: ImportAppId) => {
+    if (locked) return;
+    probeReqRef.current += 1;
+    if (pendingTautulli?.stageId) disposeStage(pendingTautulli.stageId);
     urlTouchedRef.current = false;
     setActiveApp(next);
     setLabel('');
@@ -391,6 +414,7 @@ export function ServiceQueueCollector({
     setPendingTautulli(null);
     setUserMap({});
     setCustomUserMap({});
+    setProbing(false);
     const hit = detected.find((d) => d.kind === next);
     setUrl(hit?.url ?? '');
   };
@@ -435,6 +459,8 @@ export function ServiceQueueCollector({
 
   const verifyAndStage = async (e: FormEvent) => {
     e.preventDefault();
+    if (locked) return;
+    const reqId = ++probeReqRef.current;
     setProbing(true);
     setError(undefined);
     try {
@@ -461,6 +487,7 @@ export function ServiceQueueCollector({
               };
 
       const res = await api<ImportProbeRes>('/import/probe', { json: body });
+      if (probeReqRef.current !== reqId) return;
       if (activeApp === 'tautulli' && res.unmatchedUsers && res.unmatchedUsers.length > 0) {
         setPendingTautulli({ probe: res, dbPath: dbPath.trim() });
         setUserMap({});
@@ -486,13 +513,15 @@ export function ServiceQueueCollector({
         warnings: res.warnings,
       });
     } catch (err) {
-      setError((err as Error).message);
+      if (probeReqRef.current === reqId) setError((err as Error).message);
     } finally {
-      setProbing(false);
+      if (probeReqRef.current === reqId) setProbing(false);
     }
   };
 
   const uploadTautulli = async (file: File) => {
+    if (locked) return;
+    const reqId = ++probeReqRef.current;
     setProbing(true);
     setError(undefined);
     try {
@@ -508,6 +537,10 @@ export function ServiceQueueCollector({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Upload failed');
       const probe = data as ImportProbeRes;
+      if (probeReqRef.current !== reqId) {
+        disposeStage(probe.stageId);
+        return;
+      }
       if (probe.unmatchedUsers && probe.unmatchedUsers.length > 0) {
         setPendingTautulli({ probe, stageId: probe.stageId, originalFilename: file.name });
         setUserMap({});
@@ -529,9 +562,9 @@ export function ServiceQueueCollector({
         warnings: probe.warnings,
       });
     } catch (err) {
-      setError((err as Error).message);
+      if (probeReqRef.current === reqId) setError((err as Error).message);
     } finally {
-      setProbing(false);
+      if (probeReqRef.current === reqId) setProbing(false);
     }
   };
 
@@ -563,6 +596,7 @@ export function ServiceQueueCollector({
   };
 
   const moveStaged = (idx: number, dir: -1 | 1) => {
+    if (locked) return;
     const target = idx + dir;
     if (target < 0 || target >= staged.length) return;
     const next = [...staged];
@@ -572,19 +606,31 @@ export function ServiceQueueCollector({
   };
 
   const removeStaged = (localId: string) => {
+    if (locked) return;
+    const victim = staged.find((x) => x.localId === localId);
+    if (victim?.stageId) disposeStage(victim.stageId);
     onStagedChange(staged.filter((x) => x.localId !== localId));
   };
 
+  const queuePaused = Boolean(liveQueue?.paused);
+  const hasLiveQueue = (liveQueue?.summary.running ?? 0) + (liveQueue?.summary.queued ?? 0) + (liveQueue?.summary.paused ?? 0) > 0;
+
   const launchStagedQueue = async () => {
-    if (!staged.length || starting) return;
+    if (!staged.length || locked) return;
     setStarting(true);
     setError(undefined);
     try {
+      // Preserve paused state when appending to an explicitly paused queue.
+      const shouldStartNow = !(hasLiveQueue && queuePaused);
       const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot }>('/import/queue', {
-        json: { items: stagedToEnqueuePayload(staged), startImmediately: true },
+        json: { items: stagedToEnqueuePayload(staged), startImmediately: shouldStartNow },
       });
       onStagedChange([]);
-      toast(`Queued ${res.added.length} service${res.added.length === 1 ? '' : 's'} — importing one after another in the background.`);
+      toast(
+        shouldStartNow
+          ? `Queued ${res.added.length} service${res.added.length === 1 ? '' : 's'} — importing one after another in the background.`
+          : `Appended ${res.added.length} service${res.added.length === 1 ? '' : 's'} to the paused queue.`,
+      );
       onEnqueued?.(res.queue);
     } catch (err) {
       setError((err as Error).message);
@@ -592,8 +638,6 @@ export function ServiceQueueCollector({
       setStarting(false);
     }
   };
-
-  const hasLiveQueue = (liveQueue?.summary.running ?? 0) + (liveQueue?.summary.queued ?? 0) > 0;
 
   return (
     <div className="import-collector">
@@ -697,8 +741,18 @@ export function ServiceQueueCollector({
               })}
             </div>
             <div className="form-actions">
-              <button type="button" className="pill pill-white" onClick={confirmPendingTautulli}>Add Tautulli to queue</button>
-              <button type="button" className="pill pill-glass" onClick={() => setPendingTautulli(null)}>Cancel</button>
+              <button type="button" className="pill pill-white" disabled={locked} onClick={confirmPendingTautulli}>Add Tautulli to queue</button>
+              <button
+                type="button"
+                className="pill pill-glass"
+                disabled={locked}
+                onClick={() => {
+                  if (pendingTautulli.stageId) disposeStage(pendingTautulli.stageId);
+                  setPendingTautulli(null);
+                }}
+              >
+                Cancel
+              </button>
             </div>
           </div>
         ) : activeApp === 'tautulli' && plexServers.length === 0 ? (
@@ -725,10 +779,10 @@ export function ServiceQueueCollector({
               </label>
               {error && <p className="form-error" role="alert">{error}</p>}
               <div className="toolbar">
-                <button className="pill pill-white" disabled={probing}>{probing ? 'Verifying…' : 'Verify & add to queue'}</button>
+                <button className="pill pill-white" disabled={probing || locked}>{probing ? 'Verifying…' : 'Verify & add to queue'}</button>
                 <label className="pill pill-glass file-pick">
                   Upload tautulli.db instead
-                  <input type="file" accept=".db,.sqlite,.sqlite3" disabled={probing} onChange={(e) => e.target.files?.[0] && void uploadTautulli(e.target.files[0])} />
+                  <input type="file" accept=".db,.sqlite,.sqlite3" disabled={probing || locked} onChange={(e) => e.target.files?.[0] && void uploadTautulli(e.target.files[0])} />
                 </label>
               </div>
             </form>
@@ -755,7 +809,7 @@ export function ServiceQueueCollector({
             </label>
             {error && <p className="form-error" role="alert">{error}</p>}
             <div className="form-actions">
-              <button className="pill pill-white" disabled={probing}>{probing ? 'Verifying…' : 'Verify & add to queue'}</button>
+              <button className="pill pill-white" disabled={probing || locked}>{probing ? 'Verifying…' : 'Verify & add to queue'}</button>
             </div>
           </form>
         ) : (
@@ -802,7 +856,7 @@ export function ServiceQueueCollector({
             </div>
             {error && <p className="form-error" role="alert">{error}</p>}
             <div className="form-actions">
-              <button className="pill pill-white" disabled={probing}>
+              <button className="pill pill-white" disabled={probing || locked}>
                 {probing ? 'Verifying connection…' : 'Verify & add to queue'}
               </button>
             </div>
@@ -822,12 +876,14 @@ export function ServiceQueueCollector({
                 Services run strictly one after another in this order. Put smaller libraries first if you want them in Muse 360 right away.
               </small>
             </div>
-            <button type="button" className="pill pill-brand" disabled={starting} onClick={() => void launchStagedQueue()}>
+            <button type="button" className="pill pill-brand" disabled={locked} onClick={() => void launchStagedQueue()}>
               {starting
                 ? 'Queuing…'
-                : hasLiveQueue
-                  ? `Append ${staged.length} to running queue`
-                  : `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'}`}
+                : hasLiveQueue && queuePaused
+                  ? `Append ${staged.length} to paused queue`
+                  : hasLiveQueue
+                    ? `Append ${staged.length} to running queue`
+                    : `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'}`}
             </button>
           </div>
 
@@ -855,7 +911,7 @@ export function ServiceQueueCollector({
                   <button
                     type="button"
                     className="pill pill-glass pill-sm"
-                    disabled={idx === 0 || starting}
+                    disabled={idx === 0 || locked}
                     aria-label={`Move ${item.label} up`}
                     onClick={() => moveStaged(idx, -1)}
                   >
@@ -864,7 +920,7 @@ export function ServiceQueueCollector({
                   <button
                     type="button"
                     className="pill pill-glass pill-sm"
-                    disabled={idx === staged.length - 1 || starting}
+                    disabled={idx === staged.length - 1 || locked}
                     aria-label={`Move ${item.label} down`}
                     onClick={() => moveStaged(idx, 1)}
                   >
@@ -873,7 +929,7 @@ export function ServiceQueueCollector({
                   <button
                     type="button"
                     className="pill pill-glass pill-sm"
-                    disabled={starting}
+                    disabled={locked}
                     onClick={() => removeStaged(item.localId)}
                   >
                     Remove

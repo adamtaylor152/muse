@@ -3,7 +3,7 @@
 // in a dedicated background loop so the setup wizard and main job worker never block.
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   probeLidarr,
@@ -20,7 +20,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { getSetting, logActivity, publish, setSetting } from './jobs.ts';
-import { dataDir } from './paths.ts';
+import { configDir } from './paths.ts';
 import {
   applyPlanSettings,
   applySeerrData,
@@ -31,9 +31,9 @@ import {
   probeTautulliDb,
   raiseSharedFolders,
   readSeerrConfig,
-  readTautulliDb,
   registerSyncSource,
   resolveTautulliServer,
+  streamTautulliDb,
 } from './routes-import.ts';
 import { sealFields } from './secrets.ts';
 
@@ -70,7 +70,7 @@ export type ImportQueueProgress = {
   maskedSecrets?: number;
   unsupported?: string[];
   warnings?: string[];
-  checkpoint?: { offset: number; settingsApplied?: boolean };
+  checkpoint?: { offset?: number; lastSourceId?: number; lastPlayId?: number; settingsApplied?: boolean };
 };
 
 type StoredSourceConfig = {
@@ -121,6 +121,7 @@ export type PublicImportQueueItem = {
 };
 
 export type ImportQueueSnapshot = {
+  revision: number;
   paused: boolean;
   activeId: string | null;
   summary: {
@@ -171,18 +172,51 @@ const APP_DEFAULT_LABELS: Record<ImportApp, string> = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PAUSED_SETTING_KEY = 'importQueue.paused';
+const ENQUEUE_LOCK_KEY = 'muse:import_queue:enqueue';
 
 const queueWake = new EventEmitter();
 queueWake.setMaxListeners(0);
 const activeControllers = new Map<string, AbortController>();
+let snapshotRevision = 0;
+let workerShuttingDown = false;
 
+/** Store staged Tautulli uploads inside configDir (/config in Docker) so they persist across container restarts. */
 function uploadsDir() {
-  return join(dataDir(), 'import-uploads');
+  return join(configDir(), 'import-uploads');
 }
 
 function stagedPathFor(stageId: string): string {
   if (!UUID_RE.test(stageId)) throw new Error('Invalid uploaded Tautulli file reference.');
   return join(uploadsDir(), `${stageId}.db`);
+}
+
+function validateAndSanitizeHttpUrl(rawUrl: string, serviceLabel: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Enter a valid http:// or https:// address for ${serviceLabel}.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Enter a valid http:// or https:// address for ${serviceLabel}.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Remove embedded username or password from the ${serviceLabel} URL and use the API key field instead.`);
+  }
+  return trimmed;
+}
+
+function safeDisplayUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString().replace(/\/$/, '');
+    }
+  } catch { /* fall back to raw */ }
+  return rawUrl;
 }
 
 function defaultProgress(raw?: Partial<ImportQueueProgress>): ImportQueueProgress {
@@ -227,7 +261,7 @@ function estimatedFileCount(app: ImportApp, counts?: Record<string, number>): nu
 }
 
 function sourceDisplayFrom(app: ImportApp, cfg: StoredSourceConfig): string {
-  if (cfg.url) return cfg.url;
+  if (cfg.url) return safeDisplayUrl(cfg.url);
   if (cfg.configDir) return cfg.configDir;
   if (cfg.dbPath) return cfg.dbPath;
   if (cfg.originalFilename) return cfg.originalFilename;
@@ -240,9 +274,11 @@ function normalizeSourceKey(app: ImportApp, cfg: StoredSourceConfig): string {
     ? cfg.url.trim().replace(/\/+$/, '').toLowerCase()
     : cfg.configDir
       ? cfg.configDir.trim().replace(/\/+$/, '')
-      : cfg.dbPath
-        ? cfg.dbPath.trim()
-        : cfg.stagedFile ?? '';
+      : cfg.stagedFile
+        ? `stage:${cfg.stagedFile}`
+        : cfg.dbPath
+          ? cfg.dbPath.trim()
+          : '';
   return `${app}:${raw}`;
 }
 
@@ -278,6 +314,7 @@ function toPublicItem(row: ImportQueueRow): PublicImportQueueItem {
 function sanitizeError(err: unknown, cfg?: StoredSourceConfig): string {
   let msg = err instanceof Error ? err.message : String(err || 'Import failed');
   msg = msg.replace(/postgres(?:ql)?:\/\/[^\s@]+@/gi, 'postgres://***@');
+  msg = msg.replace(/https?:\/\/[^\s/@]+@/gi, 'http://***@');
   if (cfg?.apiKey && cfg.apiKey.length >= 4) msg = msg.split(cfg.apiKey).join('***');
   if (cfg?.databaseUrlSecret && cfg.databaseUrlSecret.length >= 4) msg = msg.split(cfg.databaseUrlSecret).join('***');
   return msg.slice(0, 400);
@@ -339,7 +376,9 @@ export async function getImportQueueSnapshot(db: pg.Pool): Promise<ImportQueueSn
   else if (totalItems > 0) pct = Math.min(99, Math.round((processedItems / totalItems) * 100));
   else if (nonCancelled > 0) pct = Math.round((completed / nonCancelled) * 100);
 
+  snapshotRevision += 1;
   return {
+    revision: snapshotRevision,
     paused: Boolean(paused),
     activeId,
     summary: {
@@ -386,20 +425,19 @@ async function prepareServiceRow(db: pg.Pool, input: EnqueueServiceInput): Promi
 }> {
   const app = input.app;
   let config: StoredSourceConfig;
-  let defaultLabel = APP_DEFAULT_LABELS[app];
+  const defaultLabel = APP_DEFAULT_LABELS[app];
 
   if (app === 'sonarr' || app === 'radarr' || app === 'lidarr') {
-    const url = input.url?.trim() ?? '';
+    const url = validateAndSanitizeHttpUrl(input.url ?? '', defaultLabel);
     const apiKey = input.apiKey?.trim() ?? '';
-    if (!url || !/^https?:\/\//i.test(url)) throw new Error(`Enter a valid http:// or https:// address for ${defaultLabel}.`);
     if (!apiKey) throw new Error(`Enter the API key for ${defaultLabel}.`);
     config = { url, apiKey };
   } else if (app === 'seerr') {
-    const configDir = input.configDir?.trim() ?? '';
-    if (!configDir) throw new Error('Enter the Seerr / Overseerr config folder containing settings.json.');
+    const configDirPath = input.configDir?.trim() ?? '';
+    if (!configDirPath) throw new Error('Enter the Seerr / Overseerr config folder containing settings.json.');
     const databaseUrl = input.databaseUrl?.trim() ?? '';
     config = {
-      configDir,
+      configDir: configDirPath,
       ...(databaseUrl ? { databaseUrlSecret: databaseUrl } : {}),
     };
   } else {
@@ -407,6 +445,7 @@ async function prepareServiceRow(db: pg.Pool, input: EnqueueServiceInput): Promi
     const dbPath = input.dbPath?.trim() ?? '';
     const stageId = input.stageId?.trim() ?? '';
     if (!dbPath && !stageId) throw new Error('Provide the path to tautulli.db or upload a copy first.');
+    if (dbPath && stageId) throw new Error('Provide either a local path to tautulli.db or an uploaded copy, not both.');
     let stagedFile: string | undefined;
     if (stageId) {
       stagedFile = stagedPathFor(stageId);
@@ -449,7 +488,7 @@ async function prepareServiceRow(db: pg.Pool, input: EnqueueServiceInput): Promi
   };
 }
 
-/** Adds one or more services to the persistent sequential import queue. */
+/** Atomically adds one or more services to the persistent sequential import queue inside a single transaction. */
 export async function enqueueImportServices(
   db: pg.Pool,
   inputs: EnqueueServiceInput[],
@@ -459,37 +498,70 @@ export async function enqueueImportServices(
   const prepared = [];
   for (const item of inputs) prepared.push(await prepareServiceRow(db, item));
 
-  const { rows: existingActive } = await db.query<{ app: ImportApp; source_config: StoredSourceConfig }>(
-    `select app, source_config from import_queue where status in ('queued', 'running', 'paused')`,
-  );
-  const activeKeys = new Set(existingActive.map((r) => normalizeSourceKey(r.app, r.source_config ?? {})));
-  const batchKeys = new Set<string>();
-  for (const p of prepared) {
-    const key = normalizeSourceKey(p.app, p.config);
-    if (activeKeys.has(key) || batchKeys.has(key)) {
-      throw Object.assign(new Error(`${p.label} (${sourceDisplayFrom(p.app, p.config)}) is already in the import queue.`), { statusCode: 409 });
-    }
-    batchKeys.add(key);
-  }
-
-  const { rows: [posRow] } = await db.query<{ max: number }>(`select coalesce(max(position), 0)::int as max from import_queue`);
-  let nextPos = (posRow?.max ?? 0) + 1;
+  const startImmediately = opts.startImmediately !== false;
+  const client = await db.connect();
   const addedRows: ImportQueueRow[] = [];
+  try {
+    await client.query('begin');
+    await client.query(`select pg_advisory_xact_lock(hashtext($1))`, [ENQUEUE_LOCK_KEY]);
 
-  for (const p of prepared) {
-    const { rows: [inserted] } = await db.query<ImportQueueRow>(
-      `insert into import_queue (position, app, label, source_config, keep_syncing, status, phase, progress)
-       values ($1, $2, $3, $4, $5, 'queued', 'queued', $6)
-       returning id, position, app, label, source_config, keep_syncing, status, phase, progress, error, started_at, finished_at, created_at, updated_at`,
-      [nextPos++, p.app, p.label, sealFields(p.config), p.keepSyncing, JSON.stringify(p.progress)],
+    const { rows: existingRows } = await client.query<{ app: ImportApp; status: ImportQueueStatus; source_config: StoredSourceConfig }>(
+      `select app, status, source_config from import_queue`,
     );
-    addedRows.push(inserted!);
+    const activeKeys = new Set(
+      existingRows
+        .filter((r) => r.status === 'queued' || r.status === 'running' || r.status === 'paused')
+        .map((r) => normalizeSourceKey(r.app, r.source_config ?? {})),
+    );
+    const claimedStageFiles = new Set(
+      existingRows
+        .map((r) => r.source_config?.stagedFile)
+        .filter((f): f is string => Boolean(f)),
+    );
+
+    const batchKeys = new Set<string>();
+    const batchStages = new Set<string>();
+    for (const p of prepared) {
+      const key = normalizeSourceKey(p.app, p.config);
+      if (activeKeys.has(key) || batchKeys.has(key)) {
+        throw Object.assign(new Error(`${p.label} (${sourceDisplayFrom(p.app, p.config)}) is already in the import queue.`), { statusCode: 409 });
+      }
+      if (p.config.stagedFile && (claimedStageFiles.has(p.config.stagedFile) || batchStages.has(p.config.stagedFile))) {
+        throw Object.assign(new Error('That uploaded tautulli.db file is already claimed by another queue entry.'), { statusCode: 409 });
+      }
+      batchKeys.add(key);
+      if (p.config.stagedFile) batchStages.add(p.config.stagedFile);
+    }
+
+    const pausedNow = Boolean(await getSetting<boolean>(client, PAUSED_SETTING_KEY));
+    // When startImmediately is false: keep a paused queue paused (inserting as queued), or hold new items as paused if the queue is active.
+    const initialStatus: ImportQueueStatus = !startImmediately && !pausedNow ? 'paused' : 'queued';
+
+    const { rows: [posRow] } = await client.query<{ max: number }>(`select coalesce(max(position), 0)::int as max from import_queue`);
+    let nextPos = (posRow?.max ?? 0) + 1;
+
+    for (const p of prepared) {
+      const { rows: [inserted] } = await client.query<ImportQueueRow>(
+        `insert into import_queue (position, app, label, source_config, keep_syncing, status, phase, progress)
+         values ($1, $2, $3, $4, $5, $6, 'queued', $7)
+         returning id, position, app, label, source_config, keep_syncing, status, phase, progress, error, started_at, finished_at, created_at, updated_at`,
+        [nextPos++, p.app, p.label, sealFields(p.config), p.keepSyncing, initialStatus, JSON.stringify(p.progress)],
+      );
+      addedRows.push(inserted!);
+    }
+
+    if (startImmediately) {
+      await setSetting(client, PAUSED_SETTING_KEY, false);
+    }
+    await client.query('commit');
+  } catch (err) {
+    await client.query('rollback').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
   }
 
-  if (opts.startImmediately !== false) {
-    await setSetting(db, PAUSED_SETTING_KEY, false);
-    wakeImportQueue();
-  }
+  if (startImmediately) wakeImportQueue();
   const queue = await emitQueueSnapshot(db);
   return { added: addedRows.map(toPublicItem), queue };
 }
@@ -508,7 +580,30 @@ export async function recoverStuckImportQueue(db: pg.Pool): Promise<number> {
   return rowCount ?? 0;
 }
 
+/** Removes abandoned staged tautulli.db uploads older than 24h that are not referenced by any queue entry. */
+export async function pruneOrphanStagedImports(db: pg.Pool, maxAgeMs = 24 * 60 * 60 * 1000): Promise<number> {
+  const dir = uploadsDir();
+  const entries = await readdir(dir).catch(() => []);
+  if (!entries.length) return 0;
+  const { rows } = await db.query<{ source_config: StoredSourceConfig }>(`select source_config from import_queue`);
+  const referenced = new Set(rows.map((r) => r.source_config?.stagedFile).filter((f): f is string => Boolean(f)));
+  const cutoff = Date.now() - maxAgeMs;
+  let removed = 0;
+  for (const name of entries) {
+    if (!name.endsWith('.db')) continue;
+    const full = join(dir, name);
+    if (referenced.has(full)) continue;
+    const s = await stat(full).catch(() => null);
+    if (!s || s.mtimeMs < cutoff) {
+      await rm(full, { force: true }).catch(() => undefined);
+      removed++;
+    }
+  }
+  return removed;
+}
+
 async function checkItemControl(db: pg.Pool, id: string): Promise<StreamControl> {
+  if (workerShuttingDown) return 'pause';
   const [globalPaused, res] = await Promise.all([
     getSetting<boolean>(db, PAUSED_SETTING_KEY),
     db.query<{ status: ImportQueueStatus }>(`select status from import_queue where id = $1`, [id]),
@@ -529,13 +624,13 @@ async function cleanupStagedFile(cfg?: StoredSourceConfig) {
  * Returns true if an item was claimed and processed (even if it paused/failed/cancelled), false if idle.
  */
 export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch): Promise<boolean> {
-  if (await getSetting<boolean>(db, PAUSED_SETTING_KEY)) return false;
+  if (workerShuttingDown || (await getSetting<boolean>(db, PAUSED_SETTING_KEY))) return false;
 
   const client = await db.connect();
   let item: ImportQueueRow | undefined;
   try {
     await client.query('begin');
-    // Enforce strict sequential execution: never run two service imports at the same time.
+    // Serialize claim attempts across multiple processes; the partial unique index also enforces single running row.
     const active = await client.query<{ id: string }>(`select id from import_queue where status = 'running' limit 1 for update`);
     if (active.rowCount) {
       await client.query('rollback');
@@ -557,6 +652,8 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
     await client.query('commit');
   } catch (err) {
     await client.query('rollback').catch(() => undefined);
+    // Unique violation (23505) means another worker claimed the single running slot concurrently.
+    if ((err as { code?: string }).code === '23505') return false;
     throw err;
   } finally {
     client.release();
@@ -579,18 +676,19 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
     const now = Date.now();
     if (forceEmit || now - lastEmitAt >= 400) {
       lastEmitAt = now;
-      await emitQueueSnapshot(db);
+      await emitQueueSnapshot(db).catch(() => undefined);
     }
   };
 
-  await emitQueueSnapshot(db);
-
+  let committedComplete = false;
   try {
+    await emitQueueSnapshot(db).catch(() => undefined);
+
     let stopped: StreamControl = false;
     const sharedFolders: string[] = [];
 
     if (item.app === 'sonarr' || item.app === 'radarr' || item.app === 'lidarr') {
-      const startIndex = progress.checkpoint?.offset ?? 0;
+      const afterSourceId = progress.checkpoint?.lastSourceId;
       let settingsCtx: Awaited<ReturnType<typeof applyPlanSettings>> | null = null;
 
       const streamFn = item.app === 'sonarr' ? streamSonarr : item.app === 'radarr' ? streamRadarr : streamLidarr;
@@ -602,7 +700,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
           signal: ctrl.signal,
         },
         {
-          startIndex,
+          ...(afterSourceId !== undefined ? { afterSourceId } : {}),
           onSettings: async ({ plan, totalItems, totalFilesEstimate }) => {
             progress.totalItems = totalItems;
             if (totalFilesEstimate > 0) progress.totalFiles = Math.max(progress.totalFiles, totalFilesEstimate);
@@ -613,15 +711,14 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
               progress.downloadClients += settingsCtx.downloadClients;
               if (settingsCtx.unsupported.length) progress.unsupported = settingsCtx.unsupported;
               if (plan.warnings.length) progress.warnings = plan.warnings.slice(0, 50);
-              progress.checkpoint = { offset: startIndex, settingsApplied: true };
+              progress.checkpoint = { ...progress.checkpoint, settingsApplied: true };
               await persistProgress('importing', true);
             } else {
-              // On resume, rebuild lightweight root/target maps without re-creating integrations.
               settingsCtx = await applyPlanSettings(db, plan);
               await persistProgress('importing', true);
             }
           },
-          onBatch: async ({ works, processedItems, totalItems, lastTitle }) => {
+          onBatch: async ({ works, processedItems, totalItems, lastSourceId, lastTitle }) => {
             if (!settingsCtx) return;
             const res = await applyWorkBatch(db, works, {
               roots: settingsCtx.roots,
@@ -635,7 +732,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
             progress.processedFiles += res.files;
             if (progress.processedFiles > progress.totalFiles) progress.totalFiles = progress.processedFiles;
             progress.currentItem = lastTitle ?? null;
-            progress.checkpoint = { offset: processedItems, settingsApplied: true };
+            progress.checkpoint = { offset: processedItems, lastSourceId, settingsApplied: true };
             await persistProgress('importing');
           },
           shouldStop: () => checkItemControl(db, item!.id),
@@ -668,107 +765,147 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
     } else if (item.app === 'tautulli') {
       const filePath = cfg.stagedFile || cfg.dbPath;
       if (!filePath) throw new Error('Missing Tautulli database path.');
-      const serverId = await resolveTautulliServer(db, cfg.serverId);
+      // Strictly honor the Plex server chosen when the import was queued (never silently redirect plays).
+      const serverId = await resolveTautulliServer(db, cfg.serverId, { strict: Boolean(cfg.serverId) });
       await persistProgress('reading', true);
-      const plan = readTautulliDb(filePath);
-      progress.totalItems = plan.plays.length;
-      if (plan.warnings.length) progress.warnings = plan.warnings.slice(0, 50);
       await persistProgress('importing', true);
-      const res = await applyTautulli(db, plan, serverId, cfg.userMap ?? {}, {
-        startIndex: progress.checkpoint?.offset ?? 0,
-        onProgress: async (p) => {
-          progress.totalItems = p.totalItems;
-          progress.processedItems = p.processedItems;
-          progress.plays = p.imported;
-          progress.playsSkipped = p.skipped;
-          progress.checkpoint = { offset: p.processedItems, settingsApplied: true };
+      const streamRes = await streamTautulliDb(filePath, {
+        afterPlayId: progress.checkpoint?.lastPlayId,
+        pageSize: 2000,
+        shouldStop: () => checkItemControl(db, item!.id),
+        onPage: async ({ plan, totalRows, processedRows, lastPlayId }) => {
+          progress.totalItems = Math.max(progress.totalItems, totalRows);
+          const applied = await applyTautulli(db, plan, serverId, cfg.userMap ?? {}, {
+            shouldStop: () => checkItemControl(db, item!.id),
+          });
+          progress.plays += applied.imported;
+          progress.playsSkipped += applied.skipped;
+          progress.processedItems = processedRows;
+          if (!applied.stopped) {
+            progress.checkpoint = { offset: processedRows, lastPlayId, settingsApplied: true };
+          }
           await persistProgress('importing');
         },
-        shouldStop: () => checkItemControl(db, item!.id),
       });
-      stopped = res.stopped;
+      stopped = streamRes.stopped;
     }
 
-    // Re-check final DB status in case a user cancelled/paused right as the last batch finished.
-    const latestControl = stopped || (await checkItemControl(db, item.id));
+    // Re-read authoritative current control state so a stale pause never overwrites a newer Resume or Cancel.
+    const latestControl = await checkItemControl(db, item.id);
     if (latestControl === 'cancel') {
       await db.query(
-        `update import_queue set status = 'cancelled', phase = 'cancelled', progress = $2, finished_at = now(), updated_at = now() where id = $1`,
+        `update import_queue set status = 'cancelled', phase = 'cancelled', progress = $2, finished_at = coalesce(finished_at, now()), updated_at = now()
+         where id = $1 and status in ('running', 'cancelled')`,
         [item.id, JSON.stringify(progress)],
       );
-      await cleanupStagedFile(cfg);
-      await emitQueueSnapshot(db);
+      await emitQueueSnapshot(db).catch(() => undefined);
       return true;
     }
-    if (latestControl === 'pause') {
+    if (latestControl === 'pause' || (stopped === 'pause' && workerShuttingDown)) {
+      const targetStatus: ImportQueueStatus = workerShuttingDown ? 'queued' : 'paused';
+      const targetPhase: ImportQueuePhase = workerShuttingDown ? 'queued' : 'importing';
       await db.query(
-        `update import_queue set status = 'paused', phase = 'importing', progress = $2, updated_at = now() where id = $1`,
+        `update import_queue set status = $2, phase = $3, progress = $4, updated_at = now()
+         where id = $1 and status in ('running', 'paused')`,
+        [item.id, targetStatus, targetPhase, JSON.stringify(progress)],
+      );
+      await emitQueueSnapshot(db).catch(() => undefined);
+      return true;
+    }
+    if (stopped === 'pause') {
+      // User already resumed the item before the batch exited: leave as queued so next iteration resumes smoothly.
+      await db.query(
+        `update import_queue set status = 'queued', phase = 'queued', progress = $2, updated_at = now()
+         where id = $1 and status = 'running'`,
         [item.id, JSON.stringify(progress)],
       );
-      await emitQueueSnapshot(db);
+      await emitQueueSnapshot(db).catch(() => undefined);
       return true;
     }
 
     await persistProgress('finalizing', true);
-    if (item.keep_syncing && item.app !== 'tautulli') {
-      await registerSyncSource(db, {
-        app: item.app,
-        url: cfg.url,
-        apiKey: cfg.apiKey,
-        configDir: cfg.configDir,
-        databaseUrlSecret: cfg.databaseUrlSecret,
-      });
-    }
-
     progress.currentItem = null;
-    await db.query(
-      `update import_queue set status = 'completed', phase = 'completed', progress = $2, error = null, finished_at = now(), updated_at = now() where id = $1`,
+
+    // Atomically finalize only if we still own the running row (never overwrite a concurrent cancel/pause).
+    const doneRes = await db.query<{ id: string }>(
+      `update import_queue set status = 'completed', phase = 'completed', progress = $2, error = null, finished_at = now(), updated_at = now()
+       where id = $1 and status = 'running'
+       returning id`,
       [item.id, JSON.stringify(progress)],
     );
-    await cleanupStagedFile(cfg);
-
-    const elapsedSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
-    if (item.app === 'tautulli') {
-      await logActivity(db, {
-        kind: 'plays-imported',
-        message: `Imported ${progress.plays.toLocaleString()} plays from ${item.label}${progress.playsSkipped ? ` (${progress.playsSkipped.toLocaleString()} duplicates skipped)` : ''} (${elapsedSec}s)`,
-        data: progress,
-      });
-    } else {
-      const parts = [
-        progress.worksCreated && `${progress.worksCreated.toLocaleString()} titles added`,
-        progress.worksMatched && `${progress.worksMatched.toLocaleString()} already in MUSE`,
-        progress.processedFiles && `${progress.processedFiles.toLocaleString()} files`,
-        progress.indexers && `${progress.indexers} indexers`,
-        progress.downloadClients && `${progress.downloadClients} download clients`,
-        progress.users && `${progress.users} users`,
-        progress.requests && `${progress.requests} requests`,
-        progress.issues && `${progress.issues} issues`,
-      ].filter(Boolean);
-      await logActivity(db, {
-        kind: 'import',
-        message: `Imported from ${item.label}: ${parts.join(', ') || 'nothing new'} (${elapsedSec}s)`,
-        data: progress,
-      });
+    if (!doneRes.rowCount) {
+      await emitQueueSnapshot(db).catch(() => undefined);
+      return true;
     }
+    committedComplete = true;
 
-    await emitQueueSnapshot(db);
+    // Post-completion side effects are isolated so a transient reporting error never reverts a completed import to failed.
+    try {
+      if (item.keep_syncing && item.app !== 'tautulli') {
+        await registerSyncSource(db, {
+          app: item.app,
+          url: cfg.url,
+          apiKey: cfg.apiKey,
+          configDir: cfg.configDir,
+          databaseUrlSecret: cfg.databaseUrlSecret,
+        });
+      }
+      await cleanupStagedFile(cfg);
+
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+      if (item.app === 'tautulli') {
+        await logActivity(db, {
+          kind: 'plays-imported',
+          message: `Imported ${progress.plays.toLocaleString()} plays from ${item.label}${progress.playsSkipped ? ` (${progress.playsSkipped.toLocaleString()} duplicates skipped)` : ''} (${elapsedSec}s)`,
+          data: progress,
+        });
+      } else {
+        const parts = [
+          progress.worksCreated && `${progress.worksCreated.toLocaleString()} titles added`,
+          progress.worksMatched && `${progress.worksMatched.toLocaleString()} already in MUSE`,
+          progress.processedFiles && `${progress.processedFiles.toLocaleString()} files`,
+          progress.indexers && `${progress.indexers} indexers`,
+          progress.downloadClients && `${progress.downloadClients} download clients`,
+          progress.users && `${progress.users} users`,
+          progress.requests && `${progress.requests} requests`,
+          progress.issues && `${progress.issues} issues`,
+        ].filter(Boolean);
+        await logActivity(db, {
+          kind: 'import',
+          message: `Imported from ${item.label}: ${parts.join(', ') || 'nothing new'} (${elapsedSec}s)`,
+          data: progress,
+        });
+      }
+    } catch { /* keep completed status intact */ }
+
+    await emitQueueSnapshot(db).catch(() => undefined);
     return true;
   } catch (err) {
-    // If aborted due to cancel/pause/shutdown, respect the requested state instead of marking failed.
+    if (committedComplete) return true;
+
+    // If aborted due to cancel/pause/shutdown, honor the current requested state instead of marking failed.
     const control = await checkItemControl(db, item.id).catch(() => false as StreamControl);
-    if (ctrl.signal.aborted && control === 'cancel') {
+    if (workerShuttingDown) {
       await db.query(
-        `update import_queue set status = 'cancelled', phase = 'cancelled', progress = $2, finished_at = now(), updated_at = now() where id = $1`,
+        `update import_queue set status = 'queued', phase = 'queued', progress = $2, updated_at = now()
+         where id = $1 and status = 'running'`,
         [item.id, JSON.stringify(progress)],
       ).catch(() => undefined);
-      await cleanupStagedFile(cfg);
+      return true;
+    }
+    if (ctrl.signal.aborted && control === 'cancel') {
+      await db.query(
+        `update import_queue set status = 'cancelled', phase = 'cancelled', progress = $2, finished_at = coalesce(finished_at, now()), updated_at = now()
+         where id = $1 and status in ('running', 'cancelled')`,
+        [item.id, JSON.stringify(progress)],
+      ).catch(() => undefined);
       await emitQueueSnapshot(db).catch(() => undefined);
       return true;
     }
     if (ctrl.signal.aborted && control === 'pause') {
       await db.query(
-        `update import_queue set status = 'paused', phase = 'importing', progress = $2, updated_at = now() where id = $1`,
+        `update import_queue set status = 'paused', phase = 'importing', progress = $2, updated_at = now()
+         where id = $1 and status in ('running', 'paused')`,
         [item.id, JSON.stringify(progress)],
       ).catch(() => undefined);
       await emitQueueSnapshot(db).catch(() => undefined);
@@ -777,7 +914,8 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
 
     const msg = sanitizeError(err, cfg);
     await db.query(
-      `update import_queue set status = 'failed', phase = 'failed', progress = $2, error = $3, finished_at = now(), updated_at = now() where id = $1`,
+      `update import_queue set status = 'failed', phase = 'failed', progress = $2, error = $3, finished_at = now(), updated_at = now()
+       where id = $1 and status = 'running'`,
       [item.id, JSON.stringify(progress), msg],
     ).catch(() => undefined);
     await emitQueueSnapshot(db).catch(() => undefined);
@@ -789,11 +927,12 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
 
 /**
  * Starts the dedicated sequential background import queue worker.
- * Runs independently of the main job worker loop so multi-hour 300k-episode imports never block
- * download polling, RSS syncs, folder scans, or media server updates.
+ * Returns an async shutdown function that signals active imports to checkpoint cleanly
+ * and awaits loop termination before the Postgres pool is closed.
  */
-export function startImportQueueWorker(db: pg.Pool, fetchImpl?: Fetch): () => void {
+export function startImportQueueWorker(db: pg.Pool, fetchImpl?: Fetch): () => Promise<void> {
   let stopped = false;
+  workerShuttingDown = false;
   let resolveWait: (() => void) | null = null;
 
   const onWake = () => {
@@ -816,7 +955,7 @@ export function startImportQueueWorker(db: pg.Pool, fetchImpl?: Fetch): () => vo
       };
     });
 
-  void (async () => {
+  const loopDone = (async () => {
     await recoverStuckImportQueue(db).catch(() => undefined);
     while (!stopped) {
       const worked = await processNextImportQueueItem(db, fetchImpl).catch(() => false);
@@ -825,11 +964,13 @@ export function startImportQueueWorker(db: pg.Pool, fetchImpl?: Fetch): () => vo
     }
   })();
 
-  return () => {
+  return async () => {
     stopped = true;
+    workerShuttingDown = true;
     queueWake.off('wake', onWake);
     onWake();
     for (const ctrl of activeControllers.values()) ctrl.abort();
+    await loopDone.catch(() => undefined);
     activeControllers.clear();
   };
 }
@@ -903,14 +1044,15 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     try {
       if (b.app === 'sonarr' || b.app === 'radarr' || b.app === 'lidarr') {
         if (!b.url || !b.apiKey) return reply.code(400).send({ error: 'Give the address and API key (Settings → General in the old app).' });
+        const cleanUrl = validateAndSanitizeHttpUrl(b.url, APP_DEFAULT_LABELS[b.app]);
         const fn = b.app === 'sonarr' ? probeSonarr : b.app === 'radarr' ? probeRadarr : probeLidarr;
-        const res = await fn({ url: b.url.trim(), apiKey: b.apiKey.trim(), fetch: fetchImpl });
+        const res = await fn({ url: cleanUrl, apiKey: b.apiKey.trim(), fetch: fetchImpl });
         return {
           ok: true,
           app: b.app,
           label: b.label?.trim() || res.instanceName || APP_DEFAULT_LABELS[b.app],
           version: res.version,
-          from: b.url.trim(),
+          from: cleanUrl,
           counts: res.counts,
           maskedSecrets: res.maskedSecrets,
           unsupported: unsupportedFromProbe(res),
@@ -951,7 +1093,7 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     }
   });
 
-  /** Upload and stage tautulli.db on disk with fast SQLite probe so large watch histories can be queued asynchronously. */
+  /** Upload and stage tautulli.db on persistent storage with fast SQLite probe so large watch histories can be queued asynchronously. */
   app.post<{ Querystring: { serverId?: string; filename?: string } }>('/api/import/tautulli/stage', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const body = req.body as Buffer;
@@ -983,6 +1125,19 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
       await rm(dest, { force: true }).catch(() => undefined);
       return reply.code(400).send({ error: sanitizeError(err) });
     }
+  });
+
+  /** Explicitly dispose an unclaimed staged Tautulli upload when the user cancels or removes it before queuing. */
+  app.delete<{ Params: { stageId: string } }>('/api/import/tautulli/stage/:stageId', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    if (!UUID_RE.test(req.params.stageId)) return reply.code(400).send({ error: 'Invalid stage ID' });
+    const target = stagedPathFor(req.params.stageId);
+    const { rows } = await db.query<{ source_config: StoredSourceConfig }>(`select source_config from import_queue`);
+    if (rows.some((r) => r.source_config?.stagedFile === target)) {
+      return reply.code(409).send({ error: 'Uploaded file is attached to a queued import.' });
+    }
+    await rm(target, { force: true }).catch(() => undefined);
+    return reply.code(204).send();
   });
 
   /** List the persistent sequential import queue with live progress and summary stats. */
@@ -1110,12 +1265,17 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     if (!requireAdmin(req, reply)) return;
     if (!UUID_RE.test(req.params.id)) return reply.code(400).send({ error: 'Invalid queue item ID' });
     const { rows: [existing] } = await db.query<ImportQueueRow>(
-      `select id, status, progress from import_queue where id = $1`,
+      `select id, status, progress, source_config from import_queue where id = $1`,
       [req.params.id],
     );
     if (!existing) return reply.code(404).send({ error: 'Queue item not found' });
     if (existing.status !== 'failed' && existing.status !== 'cancelled') {
       return reply.code(400).send({ error: 'Only failed or cancelled imports can be retried' });
+    }
+    // Verify staged upload still exists before accepting retry.
+    if (existing.source_config?.stagedFile) {
+      const ok = await stat(existing.source_config.stagedFile).then((s) => s.isFile(), () => false);
+      if (!ok) return reply.code(400).send({ error: 'The uploaded tautulli.db file is no longer available. Upload a fresh copy to retry.' });
     }
     const reset = Boolean(req.body?.resetProgress) || existing.status === 'cancelled';
     const nextProgress = defaultProgress(existing.progress);
@@ -1133,23 +1293,21 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     return emitQueueSnapshot(db);
   });
 
-  /** Cancel a queued, paused, or running import item immediately. */
+  /** Cancel a queued, paused, or running import item immediately (keeps staged file so Retry still works until removed). */
   app.post<{ Params: { id: string } }>('/api/import/queue/:id/cancel', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     if (!UUID_RE.test(req.params.id)) return reply.code(400).send({ error: 'Invalid queue item ID' });
-    const { rows: [updated] } = await db.query<{ source_config: StoredSourceConfig }>(
+    const { rowCount } = await db.query(
       `update import_queue set status = 'cancelled', phase = 'cancelled', finished_at = now(), updated_at = now()
-       where id = $1 and status in ('queued', 'running', 'paused')
-       returning source_config`,
+       where id = $1 and status in ('queued', 'running', 'paused')`,
       [req.params.id],
     );
-    if (!updated) return reply.code(404).send({ error: 'Queue item not found or already finished' });
+    if (!rowCount) return reply.code(404).send({ error: 'Queue item not found or already finished' });
     activeControllers.get(req.params.id)?.abort();
-    await cleanupStagedFile(updated.source_config);
     return emitQueueSnapshot(db);
   });
 
-  /** Delete an item from the import queue (aborts if currently running). */
+  /** Delete an item from the import queue (aborts if currently running and removes any staged Tautulli file). */
   app.delete<{ Params: { id: string } }>('/api/import/queue/:id', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     if (!UUID_RE.test(req.params.id)) return reply.code(400).send({ error: 'Invalid queue item ID' });

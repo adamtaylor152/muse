@@ -124,7 +124,12 @@ export async function streamLidarr(opts: ArrOptions, cb: StreamCallbacks): Promi
 
   const totalFilesEstimate = sorted.reduce((sum, a) => sum + (a.statistics?.trackFileCount ?? 0), 0);
   const batchSize = Math.max(1, cb.batchSize ?? 20);
-  const startIndex = Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const startIndex =
+    cb.afterSourceId !== undefined
+      ? sorted.findIndex((a) => a.id > cb.afterSourceId!)
+      : Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const effectiveStart = startIndex < 0 ? sorted.length : startIndex;
+  let lastSourceId = cb.afterSourceId;
 
   await cb.onSettings?.({
     plan,
@@ -133,12 +138,12 @@ export async function streamLidarr(opts: ArrOptions, cb: StreamCallbacks): Promi
     exclusions: plan.exclusions,
   });
 
-  for (let i = startIndex; i < sorted.length; i += batchSize) {
+  for (let i = effectiveStart; i < sorted.length; i += batchSize) {
     const stop = (await cb.shouldStop?.()) ?? false;
-    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, plan };
+    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
 
     const slice = sorted.slice(i, i + batchSize);
-    const trackFiles = await mapLimit(slice, 4, (a) => api.get<LidarrTrackFile[]>(`trackfile?artistId=${a.id}`, { timeoutMs: 60_000 }));
+    const trackFiles = await mapLimit(slice, 4, (a, signal) => api.get<LidarrTrackFile[]>(`trackfile?artistId=${a.id}`, { timeoutMs: 60_000, signal }));
     const works: PlanWork[] = [];
     slice.forEach((artist, idx) => {
       works.push(mapArtistWork(artist, tagLabels));
@@ -155,15 +160,17 @@ export async function streamLidarr(opts: ArrOptions, cb: StreamCallbacks): Promi
     });
 
     const processedItems = i + slice.length;
+    lastSourceId = slice[slice.length - 1]?.id ?? lastSourceId;
     await cb.onBatch({
       works,
       processedItems,
       totalItems: sorted.length,
+      lastSourceId,
       lastTitle: slice[slice.length - 1]?.artistName,
     });
   }
 
-  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, plan };
+  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, lastSourceId, plan };
 }
 
 /** Reads a Lidarr instance through API v1: artists, albums (with track files) and metadata profiles. */

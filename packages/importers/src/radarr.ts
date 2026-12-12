@@ -91,7 +91,12 @@ export async function streamRadarr(opts: ArrOptions, cb: StreamCallbacks): Promi
   const sorted = [...movies].sort((a, b) => a.id - b.id);
   const totalFilesEstimate = sorted.filter((m) => Boolean(m.movieFile || m.hasFile)).length;
   const batchSize = Math.max(1, cb.batchSize ?? 50);
-  const startIndex = Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const startIndex =
+    cb.afterSourceId !== undefined
+      ? sorted.findIndex((m) => m.id > cb.afterSourceId!)
+      : Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const effectiveStart = startIndex < 0 ? sorted.length : startIndex;
+  let lastSourceId = cb.afterSourceId;
 
   await cb.onSettings?.({
     plan,
@@ -100,26 +105,28 @@ export async function streamRadarr(opts: ArrOptions, cb: StreamCallbacks): Promi
     exclusions: plan.exclusions,
   });
 
-  for (let i = startIndex; i < sorted.length; i += batchSize) {
+  for (let i = effectiveStart; i < sorted.length; i += batchSize) {
     const stop = (await cb.shouldStop?.()) ?? false;
-    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, plan };
+    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
 
     const slice = sorted.slice(i, i + batchSize);
-    const works = await mapLimit(slice, 4, async (m): Promise<PlanWork> => {
-      const files = m.movieFile ? [m.movieFile] : m.hasFile ? await api.get<ArrFile[]>(`moviefile?movieId=${m.id}`) : [];
+    const works = await mapLimit(slice, 4, async (m, signal): Promise<PlanWork> => {
+      const files = m.movieFile ? [m.movieFile] : m.hasFile ? await api.get<ArrFile[]>(`moviefile?movieId=${m.id}`, { signal }) : [];
       return mapMovieWork(m, files, tagLabels);
     });
 
     const processedItems = i + slice.length;
+    lastSourceId = slice[slice.length - 1]?.id ?? lastSourceId;
     await cb.onBatch({
       works,
       processedItems,
       totalItems: sorted.length,
+      lastSourceId,
       lastTitle: slice[slice.length - 1]?.title,
     });
   }
 
-  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, plan };
+  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, lastSourceId, plan };
 }
 
 /** Reads a Radarr v4+ instance through API v3: movies with their files, collections and exclusions. */

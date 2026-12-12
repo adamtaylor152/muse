@@ -39,6 +39,12 @@ function seriesFileCount(s: SonarrSeries): number {
   return (s.seasons ?? []).reduce((sum, season) => sum + (season.statistics?.episodeFileCount ?? 0), 0);
 }
 
+function seriesEpisodeCount(s: SonarrSeries): number {
+  if (typeof s.statistics?.totalEpisodeCount === 'number') return s.statistics.totalEpisodeCount;
+  if (typeof s.statistics?.episodeCount === 'number') return s.statistics.episodeCount;
+  return (s.seasons ?? []).reduce((sum, season) => sum + (season.statistics?.episodeCount ?? 0), 0);
+}
+
 function mapSeriesWork(
   s: SonarrSeries,
   files: ArrFile[],
@@ -83,15 +89,17 @@ export async function probeSonarr(opts: ArrOptions): Promise<ArrProbeResult> {
     api.get<SonarrSeries[]>('series', { timeoutMs: 90_000 }),
   ]);
   let seasons = 0;
+  let episodes = 0;
   let episodeFiles = 0;
   for (const s of series) {
     seasons += s.seasons?.length ?? s.statistics?.seasonCount ?? 0;
+    episodes += seriesEpisodeCount(s);
     episodeFiles += seriesFileCount(s);
   }
   return buildArrProbe('sonarr', plan, status, {
     series: series.length,
     seasons,
-    episodes: episodeFiles,
+    ...(episodes > 0 ? { episodes } : {}),
     files: episodeFiles,
   });
 }
@@ -112,11 +120,16 @@ export async function streamSonarr(
   ]);
   plan.exclusions = exclusions.map((x) => alias('tvdb', 'series', x.tvdbId)).filter((a) => a.length);
 
-  // Deterministic ordering by source ID makes startIndex checkpoints safe across pause/resume.
+  // Deterministic ordering by source ID + afterSourceId cursor ensures deletes/adds between pauses never skip shows.
   const sorted = [...series].sort((a, b) => a.id - b.id);
   const totalFilesEstimate = sorted.reduce((sum, s) => sum + seriesFileCount(s), 0);
   const batchSize = Math.max(1, cb.batchSize ?? 15);
-  const startIndex = Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const startIndex =
+    cb.afterSourceId !== undefined
+      ? sorted.findIndex((s) => s.id > cb.afterSourceId!)
+      : Math.max(0, Math.min(cb.startIndex ?? 0, sorted.length));
+  const effectiveStart = startIndex < 0 ? sorted.length : startIndex;
+  let lastSourceId = cb.afterSourceId;
 
   await cb.onSettings?.({
     plan,
@@ -125,29 +138,31 @@ export async function streamSonarr(
     exclusions: plan.exclusions,
   });
 
-  for (let i = startIndex; i < sorted.length; i += batchSize) {
+  for (let i = effectiveStart; i < sorted.length; i += batchSize) {
     const stop = (await cb.shouldStop?.()) ?? false;
-    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, plan };
+    if (stop) return { stopped: stop, processedItems: i, totalItems: sorted.length, lastSourceId, plan };
 
     const slice = sorted.slice(i, i + batchSize);
-    const works = await mapLimit(slice, 4, async (s): Promise<PlanWork> => {
+    const works = await mapLimit(slice, 4, async (s, signal): Promise<PlanWork> => {
       const [files, episodes] = await Promise.all([
-        api.get<ArrFile[]>(`episodefile?seriesId=${s.id}`, { timeoutMs: 60_000 }),
-        opts.includeEpisodes ? api.get<SonarrEpisode[]>(`episode?seriesId=${s.id}`, { timeoutMs: 60_000 }) : Promise.resolve([]),
+        api.get<ArrFile[]>(`episodefile?seriesId=${s.id}`, { timeoutMs: 60_000, signal }),
+        opts.includeEpisodes ? api.get<SonarrEpisode[]>(`episode?seriesId=${s.id}`, { timeoutMs: 60_000, signal }) : Promise.resolve([]),
       ]);
       return mapSeriesWork(s, files, episodes, tagLabels);
     });
 
     const processedItems = i + slice.length;
+    lastSourceId = slice[slice.length - 1]?.id ?? lastSourceId;
     await cb.onBatch({
       works,
       processedItems,
       totalItems: sorted.length,
+      lastSourceId,
       lastTitle: slice[slice.length - 1]?.title,
     });
   }
 
-  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, plan };
+  return { stopped: false, processedItems: sorted.length, totalItems: sorted.length, lastSourceId, plan };
 }
 
 /** Reads a Sonarr v3/v4 instance through API v3. Episodes are fetched per series only when `includeEpisodes` is set. */

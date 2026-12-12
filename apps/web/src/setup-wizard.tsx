@@ -820,29 +820,39 @@ function ImportStep({
 }) {
   const [launchingNext, setLaunchingNext] = useState(false);
   const [launchError, setLaunchError] = useState<string>();
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   const hasLiveWork = (queue?.summary.running ?? 0) + (queue?.summary.queued ?? 0) + (queue?.summary.paused ?? 0) > 0;
   const hasAnyQueued = (queue?.items.length ?? 0) > 0;
 
   const handleContinue = async () => {
+    if (launchingNext) return;
     if (staged.length === 0) {
       onNext();
       return;
     }
+    const snapshot = staged;
+    const sentIds = new Set(snapshot.map((s) => s.localId));
     setLaunchingNext(true);
     setLaunchError(undefined);
     try {
+      const shouldStartNow = !(hasLiveWork && queue?.paused);
       const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot }>('/import/queue', {
-        json: { items: stagedToEnqueuePayload(staged), startImmediately: true },
+        json: { items: stagedToEnqueuePayload(snapshot), startImmediately: shouldStartNow },
       });
-      onStagedChange([]);
+      onStagedChange(staged.filter((s) => !sentIds.has(s.localId)));
       onQueueChange(res.queue);
-      toast(`Queued ${res.added.length} service${res.added.length === 1 ? '' : 's'} — importing one after another in the background.`);
-      onNext();
+      toast(
+        shouldStartNow
+          ? `Queued ${res.added.length} service${res.added.length === 1 ? '' : 's'} — importing one after another in the background.`
+          : `Appended ${res.added.length} service${res.added.length === 1 ? '' : 's'} to the paused queue.`,
+      );
+      if (mountedRef.current) onNext();
     } catch (err) {
-      setLaunchError((err as Error).message);
+      if (mountedRef.current) setLaunchError((err as Error).message);
     } finally {
-      setLaunchingNext(false);
+      if (mountedRef.current) setLaunchingNext(false);
     }
   };
 
@@ -864,6 +874,7 @@ function ImportStep({
         staged={staged}
         onStagedChange={onStagedChange}
         onEnqueued={onQueueChange}
+        busyExternal={launchingNext}
       />
 
       <ImportQueuePanel

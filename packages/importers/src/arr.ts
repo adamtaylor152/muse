@@ -19,6 +19,8 @@ export type StreamControl = 'pause' | 'cancel' | false;
 export type StreamCallbacks = {
   batchSize?: number;
   startIndex?: number;
+  /** Deterministic resume cursor: skips items with source `id <= afterSourceId`. */
+  afterSourceId?: number;
   onSettings?: (info: {
     plan: ImportPlan;
     totalItems: number;
@@ -29,6 +31,7 @@ export type StreamCallbacks = {
     works: PlanWork[];
     processedItems: number;
     totalItems: number;
+    lastSourceId?: number;
     lastTitle?: string;
   }) => Promise<void> | void;
   shouldStop?: () => Promise<StreamControl> | StreamControl;
@@ -38,6 +41,7 @@ export type StreamResult = {
   stopped: StreamControl;
   processedItems: number;
   totalItems: number;
+  lastSourceId?: number;
   plan: ImportPlan;
 };
 
@@ -60,9 +64,11 @@ export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
   const base = `${opts.url.replace(/\/+$/, '')}/api/${version}/`;
   const defaultTimeout = opts.timeoutMs ?? 30_000;
 
-  async function get<T>(path: string, callOpts?: { timeoutMs?: number }): Promise<T> {
-    const timeout = AbortSignal.timeout(callOpts?.timeoutMs ?? defaultTimeout);
-    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  async function get<T>(path: string, callOpts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+    const signals: AbortSignal[] = [AbortSignal.timeout(callOpts?.timeoutMs ?? defaultTimeout)];
+    if (opts.signal) signals.push(opts.signal);
+    if (callOpts?.signal) signals.push(callOpts.signal);
+    const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
     const res = await fetchImpl(base + path, {
       headers: { 'X-Api-Key': opts.apiKey, accept: 'application/json' },
       signal,
@@ -102,17 +108,39 @@ export function arrClient(opts: ArrOptions, version: 'v1' | 'v3') {
 
 export type ArrClient = ReturnType<typeof arrClient>;
 
-/** Runs `fn` over items with at most `limit` in flight, preserving order. */
-export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+/**
+ * Runs `fn` over items with at most `limit` in flight, preserving order.
+ * On first failure, stops assigning new items, aborts the batch signal, and waits for all workers to settle before rejecting.
+ */
+export async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, signal: AbortSignal) => Promise<R>,
+): Promise<R[]> {
   const out: R[] = new Array(items.length);
+  const batchCtrl = new AbortController();
   let next = 0;
+  let firstError: unknown;
+  let failed = false;
+
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const i = next++;
-      out[i] = await fn(items[i]!);
+      try {
+        out[i] = await fn(items[i]!, batchCtrl.signal);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+          batchCtrl.abort();
+        }
+        return;
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+
+  await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failed) throw firstError;
   return out;
 }
 

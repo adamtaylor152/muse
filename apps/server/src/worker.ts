@@ -40,6 +40,7 @@ import { librarySnapshot } from './stats.ts';
 import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
 import { pruneLibraryImportSessions } from './library-import.ts';
+import { pruneOrphanStagedImports } from './import-queue.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
@@ -85,6 +86,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       await pruneJobs(db);
       await pruneApiCache(db);
       await pruneLibraryImportSessions(db);
+      await pruneOrphanStagedImports(db);
     },
     // RSS: each new release on an indexer's feed is judged on its own against the title it names (any of its names).
     'rss-sync': async (payload) => {

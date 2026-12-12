@@ -62,6 +62,9 @@ export async function readSeerrConfig(configDir: string, databaseUrl?: string): 
   return readSeerr({ settings, rows: rows as Parameters<typeof readSeerr>[0]['rows'] });
 }
 
+const SEERR_REQUIRED_TABLES = ['user', 'media', 'media_request', 'issue', 'issue_comment'] as const;
+const SEERR_OPTIONAL_TABLES = ['watchlist', 'blocklist', 'blacklist'] as const;
+
 /** Fast connection & table count probe for Seerr/Overseerr without loading every row into memory. */
 export async function probeSeerrConfig(configDir: string, databaseUrl?: string): Promise<{
   app: 'seerr';
@@ -76,11 +79,17 @@ export async function probeSeerrConfig(configDir: string, databaseUrl?: string):
     const client = new pg.Client({ connectionString: databaseUrl });
     await client.connect();
     try {
-      for (const t of ['user', 'media_request', 'issue', 'watchlist', 'blocklist', 'blacklist'] as const) {
-        const res = await client.query<{ n: number }>(`select count(*)::int as n from "${t}"`).catch(() => null);
-        if (res) {
+      for (const t of SEERR_REQUIRED_TABLES) {
+        const res = await client.query<{ n: number }>(`select count(*)::int as n from "${t}"`);
+        tableCounts[t] = res.rows[0]?.n ?? 0;
+      }
+      for (const t of SEERR_OPTIONAL_TABLES) {
+        try {
+          const res = await client.query<{ n: number }>(`select count(*)::int as n from "${t}"`);
           tableCounts[t] = res.rows[0]?.n ?? 0;
           if (t === 'blocklist' || t === 'blacklist') hasSeerrTables = true;
+        } catch (err) {
+          if ((err as { code?: string }).code !== '42P01') throw err;
         }
       }
     } finally {
@@ -90,8 +99,12 @@ export async function probeSeerrConfig(configDir: string, databaseUrl?: string):
     const sqlite = new DatabaseSync(join(configDir, 'db', 'db.sqlite3'), { readOnly: true });
     try {
       const have = new Set((sqlite.prepare(`select name from sqlite_master where type = 'table'`).all() as { name: string }[]).map((r) => r.name));
+      const missing = SEERR_REQUIRED_TABLES.filter((t) => !have.has(t));
+      if (missing.length) {
+        throw new Error(`That database doesn’t look like a Seerr / Overseerr database (missing table${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}).`);
+      }
       hasSeerrTables = have.has('blocklist') || have.has('blacklist');
-      for (const t of ['user', 'media_request', 'issue', 'watchlist'] as const) {
+      for (const t of [...SEERR_REQUIRED_TABLES, ...SEERR_OPTIONAL_TABLES] as const) {
         if (!have.has(t)) continue;
         const row = sqlite.prepare(`select count(*) as n from "${t}"`).get() as { n: number } | undefined;
         tableCounts[t] = Number(row?.n ?? 0);
@@ -345,18 +358,23 @@ export async function applySeerrData(
   let watchlistCount = 0;
 
   const users = new Map<number, string>();
-  for (const u of plan.users) {
-    const username = u.username || u.plexUsername || u.email || u.displayName;
-    const { rows: [row] } = await db.query<{ id: string }>(
-      `insert into app_user (username, email, plex_id, jellyfin_id, roles) values ($1, $2, $3, $4, $5)
-       on conflict (username) do update set email = coalesce(app_user.email, excluded.email) returning id`,
-      [username, u.email ?? null, u.plexId ? String(u.plexId) : null, u.jellyfinUserId ?? null, u.roles],
-    );
-    users.set(u.sourceId, row!.id);
-    usersCount++;
-    processed++;
+  for (let i = 0; i < plan.users.length; i += 100) {
+    const stop = (await opts.shouldStop?.()) ?? false;
+    if (stop) return { users: usersCount, requests: requestsCount, issues: issuesCount, watchlist: watchlistCount, stopped: stop };
+    const slice = plan.users.slice(i, i + 100);
+    for (const u of slice) {
+      const username = u.username || u.plexUsername || u.email || u.displayName;
+      const { rows: [row] } = await db.query<{ id: string }>(
+        `insert into app_user (username, email, plex_id, jellyfin_id, roles) values ($1, $2, $3, $4, $5)
+         on conflict (username) do update set email = coalesce(app_user.email, excluded.email) returning id`,
+        [username, u.email ?? null, u.plexId ? String(u.plexId) : null, u.jellyfinUserId ?? null, u.roles],
+      );
+      users.set(u.sourceId, row!.id);
+      usersCount++;
+      processed++;
+    }
+    await opts.onProgress?.({ processedItems: processed, totalItems, users: usersCount, requests: requestsCount, issues: issuesCount, watchlist: watchlistCount });
   }
-  await opts.onProgress?.({ processedItems: processed, totalItems, users: usersCount, requests: requestsCount, issues: issuesCount, watchlist: watchlistCount });
 
   for (let i = 0; i < plan.requests.length; i += 100) {
     const stop = (await opts.shouldStop?.()) ?? false;
@@ -383,14 +401,36 @@ export async function applySeerrData(
     for (const issue of slice) {
       const workId = await workForAliases(db, issue.aliases);
       if (workId) {
-        const { rows: [row] } = await db.query<{ id: string }>(
-          `insert into issue (work_id, user_id, kind, message, status, created_at) values ($1, $2, $3, $4, $5, coalesce($6::timestamptz, now())) returning id`,
-          [workId, issue.createdBy !== undefined ? users.get(issue.createdBy) ?? null : null, issue.type, issue.comments[0]?.message ?? 'Imported issue', issue.status, issue.createdAt ?? null],
+        const userId = issue.createdBy !== undefined ? users.get(issue.createdBy) ?? null : null;
+        const message = issue.comments[0]?.message ?? 'Imported issue';
+        // Idempotent issue lookup so pausing/resuming a Seerr import never duplicates issues or comments.
+        const existingIssue = await db.query<{ id: string }>(
+          `select id from issue
+           where work_id = $1 and user_id is not distinct from $2 and kind = $3 and message = $4
+             and ($5::timestamptz is null or created_at = $5::timestamptz)
+           limit 1`,
+          [workId, userId, issue.type, message, issue.createdAt ?? null],
         );
-        for (const c of issue.comments.slice(1)) {
-          await db.query(`insert into issue_comment (issue_id, user_id, message) values ($1, $2, $3)`, [row!.id, c.user !== undefined ? users.get(c.user) ?? null : null, c.message]);
+        let issueId = existingIssue.rows[0]?.id;
+        if (!issueId) {
+          const { rows: [row] } = await db.query<{ id: string }>(
+            `insert into issue (work_id, user_id, kind, message, status, created_at) values ($1, $2, $3, $4, $5, coalesce($6::timestamptz, now())) returning id`,
+            [workId, userId, issue.type, message, issue.status, issue.createdAt ?? null],
+          );
+          issueId = row!.id;
+          issuesCount++;
         }
-        issuesCount++;
+        for (const c of issue.comments.slice(1)) {
+          const commentUserId = c.user !== undefined ? users.get(c.user) ?? null : null;
+          await db.query(
+            `insert into issue_comment (issue_id, user_id, message)
+             select $1, $2, $3
+             where not exists (
+               select 1 from issue_comment where issue_id = $1 and user_id is not distinct from $2 and message = $3
+             )`,
+            [issueId, commentUserId, c.message],
+          );
+        }
       }
       processed++;
     }
@@ -442,15 +482,87 @@ export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyRes
 
 const TAUTULLI_TABLES = ['session_history', 'session_history_metadata', 'session_history_media_info', 'users'] as const;
 
-/** Reads Tautulli's SQLite database (tautulli.db) read-only into a normalized TautulliPlan. */
+/** Reads Tautulli's SQLite database (tautulli.db) read-only into a normalized TautulliPlan with deterministic ID order. */
 export function readTautulliDb(dbPath: string): TautulliPlan {
   const sqlite = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const have = new Set((sqlite.prepare(`select name from sqlite_master where type = 'table'`).all() as { name: string }[]).map((r) => r.name));
     if (!have.has('session_history')) throw new Error('That SQLite file doesn’t look like a Tautulli database (no session_history table).');
     const rows: Record<string, Row[]> = {};
-    for (const t of TAUTULLI_TABLES) if (have.has(t)) rows[t] = sqlite.prepare(`select * from "${t}"`).all() as Row[];
+    for (const t of TAUTULLI_TABLES) {
+      if (!have.has(t)) continue;
+      rows[t] = sqlite.prepare(t === 'session_history' ? `select * from "session_history" order by id asc` : `select * from "${t}"`).all() as Row[];
+    }
     return readTautulli({ rows: rows as Parameters<typeof readTautulli>[0]['rows'] });
+  } finally {
+    sqlite.close();
+  }
+}
+
+/**
+ * Streams a Tautulli SQLite database in bounded pages (`where id > ? order by id asc limit ?`)
+ * yielding to the event loop between pages so 500k+ play databases never block HTTP requests
+ * and resume deterministically by play ID even if older rows are deleted.
+ */
+export async function streamTautulliDb(
+  dbPath: string,
+  opts: {
+    afterPlayId?: number;
+    pageSize?: number;
+    onPage: (page: { plan: TautulliPlan; totalRows: number; processedRows: number; lastPlayId: number }) => Promise<void>;
+    shouldStop?: () => Promise<StreamControl> | StreamControl;
+  },
+): Promise<{ stopped: StreamControl; totalRows: number; processedRows: number; lastPlayId?: number }> {
+  const sqlite = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const have = new Set((sqlite.prepare(`select name from sqlite_master where type = 'table'`).all() as { name: string }[]).map((r) => r.name));
+    if (!have.has('session_history')) throw new Error('That SQLite file doesn’t look like a Tautulli database (no session_history table).');
+
+    const totalRow = sqlite.prepare(`select count(*) as n from "session_history"`).get() as { n: number } | undefined;
+    const totalRows = Number(totalRow?.n ?? 0);
+    const users = have.has('users') ? (sqlite.prepare(`select * from "users"`).all() as Row[]) : [];
+    const pageSize = Math.max(100, opts.pageSize ?? 2000);
+    let cursor = opts.afterPlayId ?? -1;
+    let processedRows = cursor >= 0
+      ? Number(((sqlite.prepare(`select count(*) as n from "session_history" where id <= ?`).get(cursor) as { n: number } | undefined)?.n ?? 0))
+      : 0;
+    let lastPlayId = opts.afterPlayId;
+
+    const historyStmt = sqlite.prepare(`select * from "session_history" where id > ? order by id asc limit ?`);
+    const metaStmt = have.has('session_history_metadata')
+      ? sqlite.prepare(`select * from "session_history_metadata" where id >= ? and id <= ?`)
+      : null;
+    const infoStmt = have.has('session_history_media_info')
+      ? sqlite.prepare(`select * from "session_history_media_info" where id >= ? and id <= ?`)
+      : null;
+
+    for (;;) {
+      const stop = (await opts.shouldStop?.()) ?? false;
+      if (stop) return { stopped: stop, totalRows, processedRows, lastPlayId };
+
+      const slice = historyStmt.all(cursor, pageSize) as Row[];
+      if (!slice.length) break;
+      const minId = Number(slice[0]!.id);
+      const maxId = Number(slice[slice.length - 1]!.id);
+      const metaRows = metaStmt ? (metaStmt.all(minId, maxId) as Row[]) : [];
+      const infoRows = infoStmt ? (infoStmt.all(minId, maxId) as Row[]) : [];
+      const plan = readTautulli({
+        rows: {
+          session_history: slice,
+          session_history_metadata: metaRows,
+          session_history_media_info: infoRows,
+          users,
+        },
+      });
+      cursor = maxId;
+      lastPlayId = maxId;
+      processedRows += slice.length;
+      await opts.onPage({ plan, totalRows, processedRows, lastPlayId: maxId });
+      // Yield to the Node event loop between SQLite pages so live HTTP/SSE requests stay responsive.
+      await new Promise<void>((r) => setImmediate(r));
+    }
+
+    return { stopped: false, totalRows, processedRows, lastPlayId };
   } finally {
     sqlite.close();
   }
@@ -545,10 +657,13 @@ export async function probeTautulliDb(db: pg.Pool, dbPath: string, serverId?: st
   };
 }
 
-export async function resolveTautulliServer(db: pg.Pool, serverId?: string): Promise<string> {
+export async function resolveTautulliServer(db: pg.Pool, serverId?: string, opts: { strict?: boolean } = {}): Promise<string> {
   if (serverId) {
     const { rows: [s] } = await db.query<{ id: string }>(`select id from media_server where id = $1`, [serverId]);
     if (s) return s.id;
+    if (opts.strict) {
+      throw new Error('The Plex server selected for this Tautulli import was removed. Choose a Plex server and queue a new import.');
+    }
   }
   const { rows: [s] } = await db.query<{ id: string }>(`select id from media_server where kind = 'plex' order by created_at limit 1`);
   if (!s) throw new Error('Connect a Plex server first (Settings → Plex and Jellyfin) so imported plays belong to it.');
@@ -852,18 +967,26 @@ async function readSource(b: PreviewBody, fetchImpl?: Fetch): Promise<ImportPlan
 
 /** Side-by-side mode: re-read each old app (read-only) and bring over anything new, until the user stops it. */
 export async function syncImportSources(db: pg.Pool, fetchImpl?: Fetch) {
-  const list = (await getSetting<SyncSource[]>(db, 'import.sync')) ?? [];
-  for (const src of list) {
+  const snapshot = (await getSetting<SyncSource[]>(db, 'import.sync')) ?? [];
+  const updates = new Map<string, { lastSyncAt: string; lastError: string | null }>();
+  for (const src of snapshot) {
+    let lastError: string | null = null;
     try {
       const r = await applyPlan(db, await readSource(src, fetchImpl));
-      src.lastError = null;
       if (r.works.created || r.files) await logActivity(db, { kind: 'import', message: `Synced from ${src.app}: ${r.works.created} new titles, ${r.files} files` });
     } catch (err) {
-      src.lastError = (err as Error).message.slice(0, 200);
+      lastError = (err as Error).message.slice(0, 200);
     }
-    src.lastSyncAt = new Date().toISOString();
+    updates.set(src.id, { lastSyncAt: new Date().toISOString(), lastError });
   }
-  await setSetting(db, 'import.sync', sealFields(list));
+  if (!updates.size) return;
+  // Re-read current storage and merge by ID so sources registered during network I/O are never lost.
+  const latest = (await getSetting<SyncSource[]>(db, 'import.sync')) ?? [];
+  const merged = latest.map((src) => {
+    const u = updates.get(src.id);
+    return u ? { ...src, lastSyncAt: u.lastSyncAt, lastError: u.lastError } : src;
+  });
+  await setSetting(db, 'import.sync', sealFields(merged));
 }
 
 export async function runImportJob(db: pg.Pool, id: string, opts: { kind?: string; userMap?: Record<string, string> } = {}) {

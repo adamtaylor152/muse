@@ -128,7 +128,7 @@ if (workerOn) app.watchRoots();
 // Live play recording from every Plex server.
 const stopActivity = workerOn ? startActivity(db) : () => {};
 // Dedicated sequential migration/import queue runner (never blocks main job worker).
-const stopImportQueue = workerOn ? startImportQueueWorker(db, outbound) : () => {};
+const stopImportQueue = workerOn ? startImportQueueWorker(db, outbound) : async () => {};
 
 // The built web app (pnpm build), served from the same port so one process is all a deployment needs.
 const bundledWeb = resolveServerAsset('web');
@@ -155,7 +155,7 @@ async function shutdown(signal: string) {
   const hardExit = setTimeout(() => process.exit(1), 8000);
   hardExit.unref();
   try {
-    stopImportQueue();
+    await stopImportQueue();
     stopWorker();
     stopActivity();
     unwatch();

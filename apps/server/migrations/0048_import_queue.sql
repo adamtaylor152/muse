@@ -20,3 +20,5 @@ create table if not exists import_queue (
 );
 
 create index if not exists import_queue_status_pos on import_queue (status, position, created_at);
+-- Enforce strict sequential execution across all worker processes at the database level.
+create unique index if not exists import_queue_single_running on import_queue ((1)) where status = 'running';

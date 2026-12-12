@@ -228,7 +228,7 @@ test('streamSonarr supports batched streaming, mid-stream pause, and determinist
     { url: URL_, apiKey: KEY, fetch },
     {
       batchSize: 1,
-      startIndex: paused.processedItems,
+      afterSourceId: paused.lastSourceId,
       onBatch: ({ works }) => {
         seenSecond.push(...works.map((w) => w.title));
       },
@@ -243,12 +243,20 @@ test('streamSonarr supports batched streaming, mid-stream pause, and determinist
 test('streamRadarr and streamLidarr stream works in chunks with artists before albums', async () => {
   const radarrStub = stubFetch(fixture('radarr'), '/api/v3/');
   const radarrTitles: string[] = [];
+  const radarrBatchSizes: number[] = [];
   const rRes = await streamRadarr(
     { url: 'http://radarr:7878', apiKey: KEY, fetch: radarrStub.fetch },
-    { batchSize: 2, onBatch: ({ works }) => { radarrTitles.push(...works.map((w) => w.title)); } },
+    {
+      batchSize: 2,
+      onBatch: ({ works }) => {
+        radarrBatchSizes.push(works.length);
+        radarrTitles.push(...works.map((w) => w.title));
+      },
+    },
   );
   assert.equal(rRes.stopped, false);
   assert.equal(rRes.processedItems, 3);
+  assert.deepEqual(radarrBatchSizes, [2, 1]);
   assert.equal(radarrTitles.length, 3);
 
   const lidarrStub = stubFetch(fixture('lidarr'), '/api/v1/');

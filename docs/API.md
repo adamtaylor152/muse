@@ -417,7 +417,8 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | Method | Path | What it does |
 |---|---|---|
 | POST | `/api/import/probe` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId?, label? }`: fast connection verification and lightweight library counts (~1 s even for 300k+ episode libraries, never pulls per-series/per-artist file lists). |
-| POST | `/api/import/tautulli/stage` | Admin. `?serverId&filename`: upload a raw `tautulli.db` (`application/octet-stream`), stage it on disk, and return a fast SQLite probe + `stageId` ready for the sequential import queue. |
+| POST | `/api/import/tautulli/stage` | Admin. `?serverId&filename`: upload a raw `tautulli.db` (`application/octet-stream`), stage it on persistent storage, and return a fast SQLite probe + `stageId` ready for the sequential import queue. |
+| DELETE | `/api/import/tautulli/stage/:stageId` | Admin. Dispose an unclaimed staged `tautulli.db` upload if the user cancels before queuing. |
 | GET | `/api/import/queue` | Admin. Current sequential background import queue snapshot (`{ paused, activeId, summary, items }`), updated live via SSE `import-queue` (credentials are never returned). |
 | POST | `/api/import/queue` | Admin. Queue one service or a batch (`{ items: [...], startImmediately? }`) in PostgreSQL `import_queue` (credentials encrypted at rest). Services stream in bounded chunks strictly one after another in a dedicated background runner that never blocks the main job worker. |
 | POST | `/api/import/queue/pause`, `/resume` | Admin. Pause the sequential import queue at the next safe batch checkpoint or resume it. |

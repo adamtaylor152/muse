@@ -40,8 +40,8 @@ function makeMockArrFetch(opts: { failSonarr?: boolean; episodeFilesPerSeries?: 
             monitored: true,
             path: '/tv/The Expanse',
             rootFolderPath: '/tv',
-            seasons: [{ seasonNumber: 1, monitored: true, statistics: { episodeFileCount: epCount } }],
-            statistics: { seasonCount: 1, episodeFileCount: epCount },
+            seasons: [{ seasonNumber: 1, monitored: true, statistics: { episodeFileCount: epCount, episodeCount: epCount + 5 } }],
+            statistics: { seasonCount: 1, episodeFileCount: epCount, totalEpisodeCount: epCount + 5 },
           },
           {
             id: 20,
@@ -52,8 +52,8 @@ function makeMockArrFetch(opts: { failSonarr?: boolean; episodeFilesPerSeries?: 
             monitored: true,
             path: '/tv/Andor',
             rootFolderPath: '/tv',
-            seasons: [{ seasonNumber: 1, monitored: true, statistics: { episodeFileCount: epCount } }],
-            statistics: { seasonCount: 1, episodeFileCount: epCount },
+            seasons: [{ seasonNumber: 1, monitored: true, statistics: { episodeFileCount: epCount, episodeCount: epCount + 5 } }],
+            statistics: { seasonCount: 1, episodeFileCount: epCount, totalEpisodeCount: epCount + 5 },
           },
         ]);
       }
@@ -125,8 +125,18 @@ test('fast probe, batch enqueue, reorder, sequential execution (with 600+ files 
   assert.equal(sp.ok, true);
   assert.equal(sp.label, 'Sonarr Main');
   assert.equal(sp.counts.series, 2);
-  assert.equal(sp.counts.episodes, 1100);
+  assert.equal(sp.counts.files, 1100);
+  assert.equal(sp.counts.episodes, 1110);
   assert.ok(!mock.calls.some((c) => c.includes('episodefile')), 'probe must never query episodefile');
+
+  // Reject embedded URL credentials cleanly
+  const badUrlRes = await app.inject({
+    method: 'POST',
+    url: '/api/import/probe',
+    payload: { app: 'sonarr', url: 'http://admin:hunter2@sonarr:8989', apiKey: 'key' },
+  });
+  assert.equal(badUrlRes.statusCode, 400);
+  assert.ok(!badUrlRes.body.includes('hunter2'));
 
   const probeRadarrRes = await app.inject({
     method: 'POST',
