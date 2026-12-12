@@ -122,8 +122,14 @@ struct LyricsSheetView: View {
             plainText = res.plainLyrics
             offsetMs = res.offsetMs ?? (localOff != 0 ? localOff : LyricsParser.parseOffsetMs(res.syncedLyrics))
         } catch {
-            lines = []
-            plainText = nil
+            if let cached = await appState.cachedOfflineLyrics(fileId: track.fileId) {
+                lines = LyricsParser.parse(cached.syncedLyrics)
+                plainText = cached.plainLyrics
+                offsetMs = cached.offsetMs ?? (localOff != 0 ? localOff : LyricsParser.parseOffsetMs(cached.syncedLyrics))
+            } else {
+                lines = []
+                plainText = nil
+            }
         }
     }
 
@@ -219,13 +225,19 @@ struct EqualizerSheetView: View {
 
 struct AudioSettingsAndDownloadsView: View {
     @Environment(AppState.self) private var appState
+    @State private var showDevices = false
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
 
     var body: some View {
+        @Bindable var state = appState
         @Bindable var player = appState.player
 
         NavigationStack {
             List {
-                Section("Server Connection") {
+                Section("Server & Multi-Room") {
                     if let s = appState.session {
                         LabeledContent("Server", value: s.serverName)
                         LabeledContent("Active Route", value: appState.activeRoute.rawValue.uppercased())
@@ -233,8 +245,115 @@ struct AudioSettingsAndDownloadsView: View {
                     }
                     LabeledContent("Synced Library", value: "\(appState.stats.totalTracks) tracks · \(appState.stats.totalAlbums) albums")
                     LabeledContent("Pending Scrobbles", value: "\(appState.stats.pendingScrobbles)")
+                    Button {
+                        showDevices = true
+                    } label: {
+                        Label("Speakers & Muse Jam (\(appState.players.count))", systemImage: "hifispeaker.2.fill")
+                    }
                     Button("Sync Library Now") {
                         Task { await appState.syncNow() }
+                    }
+                }
+
+                Section("Offline Downloads") {
+                    LabeledContent("Storage Used", value: "\(formatBytes(appState.offlineUsedBytes)) / \(appState.maxOfflineGb) GB")
+                    LabeledContent("Downloaded Tracks", value: "\(appState.downloadedFileIds.count)")
+
+                    if let prog = appState.downloadProgress {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Downloading \(prog.bundleTitle)")
+                                    .font(.caption.weight(.semibold))
+                                Spacer()
+                                Text("\(prog.completedTracks)/\(prog.totalTracks)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(MuseTheme.brand)
+                            }
+                            ProgressView(value: prog.fraction)
+                                .tint(MuseTheme.brand)
+                            if let active = prog.activeTrackTitle {
+                                Text(active)
+                                    .font(.caption2)
+                                    .foregroundStyle(MuseTheme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    let likedPinned = appState.isBundlePinned("liked")
+                    Button {
+                        Task {
+                            if likedPinned {
+                                await appState.unpinOffline(bundleKey: "liked")
+                            } else {
+                                await appState.pinOffline(items: [BatchOfflineManifestItemRequest(kind: "liked")])
+                            }
+                        }
+                    } label: {
+                        Label(
+                            likedPinned ? "Remove Liked Songs Download" : "Download All Liked Songs",
+                            systemImage: likedPinned ? "checkmark.circle.fill" : "arrow.down.circle.fill"
+                        )
+                    }
+                    .disabled(appState.downloadProgress != nil)
+
+                    Toggle("Download on Wi-Fi Only", isOn: $state.downloadWifiOnly)
+
+                    Picker("Download Quality", selection: $state.downloadProfile) {
+                        ForEach(MobileStreamProfile.allCases, id: \.self) { p in
+                            Text(p.displayName).tag(p)
+                        }
+                    }
+
+                    if appState.downloadProfile != .original {
+                        Picker("Transcode Format", selection: $state.downloadFormat) {
+                            Text("AAC (.m4a)").tag(MobileAudioFormat.aac)
+                            Text("Opus (.opus)").tag(MobileAudioFormat.opus)
+                            Text("MP3").tag(MobileAudioFormat.mp3)
+                        }
+                    }
+
+                    Picker("Max Cache Budget", selection: $state.maxOfflineGb) {
+                        ForEach([2, 4, 8, 16, 32], id: \.self) { gb in
+                            Text("\(gb) GB").tag(gb)
+                        }
+                    }
+                }
+
+                if !appState.offlineBundles.isEmpty {
+                    Section("Pinned Offline Bundles (\(appState.offlineBundles.count))") {
+                        ForEach(appState.offlineBundles) { bundle in
+                            HStack(spacing: 12) {
+                                ArtworkView(urlString: bundle.coverUrl, seed: bundle.bundleKey, size: 44, cornerRadius: 8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(bundle.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                    Text("\(bundle.fileIds.count) tracks · \(formatBytes(bundle.totalBytes))")
+                                        .font(.caption)
+                                        .foregroundStyle(MuseTheme.secondaryText)
+                                }
+                                Spacer()
+                                Button {
+                                    let subset = appState.tracks.filter { bundle.fileIds.contains($0.fileId) }
+                                    if !subset.isEmpty {
+                                        appState.player.playTracks(subset, startIndex: 0)
+                                    }
+                                } label: {
+                                    Image(systemName: "play.fill")
+                                        .foregroundStyle(MuseTheme.brand)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("Remove", role: .destructive) {
+                                    Task { await appState.unpinOffline(bundleKey: bundle.bundleKey) }
+                                }
+                            }
+                        }
+
+                        Button("Clear All Offline Downloads", role: .destructive) {
+                            Task { await appState.clearOfflineDownloads() }
+                        }
                     }
                 }
 
@@ -251,12 +370,6 @@ struct AudioSettingsAndDownloadsView: View {
                     }
                 }
 
-                Section("Offline Downloads (Milestone M8)") {
-                    Text("Background URLSession offline album/playlist downloads, rolling storage cache, CarPlay, Widgets, Live Activities, and Apple Watch arrive next in Wave 2 (Milestone M8).")
-                        .font(.footnote)
-                        .foregroundStyle(MuseTheme.secondaryText)
-                }
-
                 Section {
                     Button("Sign Out & Revoke Device", role: .destructive) {
                         Task { await appState.signOut() }
@@ -264,6 +377,7 @@ struct AudioSettingsAndDownloadsView: View {
                 }
             }
             .navigationTitle("Downloads & Audio")
+            .sheet(isPresented: $showDevices) { DevicesAndJamSheet() }
         }
     }
 }

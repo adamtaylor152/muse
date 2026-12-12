@@ -139,4 +139,36 @@ final class MuseCoreTests: XCTestCase {
         let base = await router.currentBaseUrl()
         XCTAssertEqual(base, "https://music.example.com")
     }
+
+    func testMuseSseParserHandlesConnectCommandsAnnouncementsAndJam() {
+        let upd = MuseSseParser.parse(eventName: "music-connect", dataLine: #"{"kind":"players-updated"}"#)
+        XCTAssertEqual(upd, .playersUpdated)
+
+        let cmd = MuseSseParser.parse(
+            eventName: "music-connect",
+            dataLine: #"{"kind":"command","targetClientId":"ios-123","fromUser":"alice","command":{"action":"pause"}}"#
+        )
+        if case .connectCommand(let target, let command, let user) = cmd {
+            XCTAssertEqual(target, "ios-123")
+            XCTAssertEqual(command.action, "pause")
+            XCTAssertEqual(user, "alice")
+        } else {
+            XCTFail("Expected connectCommand")
+        }
+
+        let ann = MuseSseParser.parse(
+            eventName: "music-connect",
+            dataLine: #"{"kind":"announce","targetClientId":"ios-123","text":"Dinner is ready","volume":0.8}"#
+        )
+        if case .connectAnnounce(let target, let payload) = ann {
+            XCTAssertEqual(target, "ios-123")
+            XCTAssertEqual(payload.text, "Dinner is ready")
+            XCTAssertEqual(payload.volume, 0.8)
+        } else {
+            XCTFail("Expected connectAnnounce")
+        }
+
+        let jam = MuseSseParser.parse(eventName: "music-jam", dataLine: #"{"kind":"queue","code":"ABCDEF"}"#)
+        XCTAssertEqual(jam, .jamUpdated(code: "ABCDEF", kind: "queue"))
+    }
 }

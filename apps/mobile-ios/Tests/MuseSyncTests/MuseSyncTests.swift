@@ -79,4 +79,26 @@ final class MuseSyncTests: XCTestCase {
         let remaining = try await store.pendingScrobbles()
         XCTAssertTrue(remaining.isEmpty)
     }
+
+    func testOfflineDownloadManagerStoresLocalFilesAndEnforcesStorageBudget() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("muse-offline-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mgr = try OfflineDownloadManager(directory: tmpDir)
+        let payload = Data(repeating: 0x41, count: 4096)
+        try await mgr.storeLocalTrack(fileId: "track-1", data: payload, etag: "etag-1", ext: "m4a")
+        try await mgr.storeLocalTrack(fileId: "track-2", data: payload, etag: "etag-2", ext: "m4a")
+
+        let url1 = await mgr.localAudioUrl(for: "track-1")
+        XCTAssertNotNil(url1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url1!.path))
+        let used = await mgr.totalUsedBytes()
+        XCTAssertEqual(used, 8192)
+
+        await mgr.clearAllDownloads()
+        let afterClear = await mgr.localAudioUrl(for: "track-1")
+        XCTAssertNil(afterClear)
+        let afterBytes = await mgr.totalUsedBytes()
+        XCTAssertEqual(afterBytes, 0)
+    }
 }

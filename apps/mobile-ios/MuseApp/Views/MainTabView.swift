@@ -4,12 +4,22 @@ import SwiftUI
 
 struct MainTabView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedTab = 0
+    @State private var showDevices = false
 
     var body: some View {
+        if horizontalSizeClass == .regular {
+            iPadStudioView()
+        } else {
+            compactPhoneLayout
+        }
+    }
+
+    private var compactPhoneLayout: some View {
         @Bindable var state = appState
 
-        ZStack(alignment: .bottom) {
+        return ZStack(alignment: .bottom) {
             TabView(selection: $selectedTab) {
                 HomeView(onOpenLibraryTab: { selectedTab = 2 })
                     .tabItem { Label("Home", systemImage: "house.fill") }
@@ -33,7 +43,7 @@ struct MainTabView: View {
             }
 
             if let current = appState.player.currentItem {
-                SwipeableMiniPlayer(item: current)
+                SwipeableMiniPlayer(item: current, onOpenDevices: { showDevices = true })
                     .padding(.horizontal, 10)
                     .padding(.bottom, 54)
             }
@@ -41,12 +51,16 @@ struct MainTabView: View {
         .sheet(isPresented: $state.nowPlayingPresented) {
             NowPlayingSheet()
         }
+        .sheet(isPresented: $showDevices) {
+            DevicesAndJamSheet()
+        }
     }
 }
 
 private struct SwipeableMiniPlayer: View {
     @Environment(AppState.self) private var appState
     let item: PlayableItem
+    let onOpenDevices: () -> Void
     @State private var dragX: CGFloat = 0
 
     var body: some View {
@@ -64,6 +78,12 @@ private struct SwipeableMiniPlayer: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                Button(action: onOpenDevices) {
+                    Image(systemName: "hifispeaker.2")
+                        .foregroundStyle(appState.activeJam != nil ? MuseTheme.brand : .white.opacity(0.8))
+                        .font(.system(size: 16))
+                }
+                .buttonStyle(.plain)
                 if let track = item.trackValue {
                     Button {
                         Task { await appState.toggleLike(track) }

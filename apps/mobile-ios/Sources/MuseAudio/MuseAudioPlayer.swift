@@ -204,8 +204,13 @@ public final class MuseAudioPlayer {
     public var wifiProfile: MobileStreamProfile = .original
     public var cellularProfile: MobileStreamProfile = .high
     public var activeConnectionRoute: ConnectionRoute = .lan
+    public private(set) var isPlayingOfflineFile = false
+    public private(set) var volume: Double = 1.0
+    public private(set) var muted: Bool = false
 
     public var onScrobbleReady: (@Sendable (OfflineScrobbleEntry) -> Void)?
+    public var localFileResolver: (@Sendable (String) async -> URL?)?
+    public var onStateChanged: (@MainActor () -> Void)?
 
     private var apiClient: MuseAPIClient?
     private var primaryPlayer: AVPlayer?
@@ -219,6 +224,8 @@ public final class MuseAudioPlayer {
     private var playSeq: Int = 0
     private var scrobbledPlaySeq: Int = -1
     private var activeGainLinear: Float = 1.0
+    private var activeDuckCount: Int = 0
+    private let speechSynthesizer = AVSpeechSynthesizer()
 
     // Optional AVAudioEngine 10-band graphic EQ + peak limiter configuration kept ready for local/PCM graph playback
     public let eqNode = AVAudioUnitEQ(numberOfBands: 10)
@@ -253,6 +260,8 @@ public final class MuseAudioPlayer {
         let transport: String
         if item?.isLiveRadio == true {
             transport = "Live Stream"
+        } else if isPlayingOfflineFile {
+            transport = "Offline · Local File"
         } else if effectiveProfile == .original {
             transport = "\(activeConnectionRoute.rawValue.uppercased()) · Direct"
         } else {
@@ -347,6 +356,19 @@ public final class MuseAudioPlayer {
         currentTimeSec = 0
         durationSec = 0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        onStateChanged?()
+    }
+
+    public func setVolume(_ value: Double) {
+        volume = max(0.0, min(1.0, value))
+        applyDspAndGain()
+        onStateChanged?()
+    }
+
+    public func setMuted(_ isMuted: Bool) {
+        muted = isMuted
+        applyDspAndGain()
+        onStateChanged?()
     }
 
     public func seek(to seconds: Double) {
@@ -489,6 +511,34 @@ public final class MuseAudioPlayer {
         }
     }
 
+    /// Ducks active playback, speaks text or plays an announcement audio URL, then restores volume cleanly.
+    public func handleRemoteAnnouncement(_ announce: ConnectAnnouncePayload) {
+        activeDuckCount += 1
+        applyDspAndGain()
+
+        let releaseDuck: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.activeDuckCount = max(0, self.activeDuckCount - 1)
+            self.applyDspAndGain()
+        }
+
+        if let text = announce.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            let utterance = AVSpeechUtterance(string: text)
+            utterance.volume = Float(max(0.1, min(1.0, announce.volume ?? 0.9)))
+            speechSynthesizer.speak(utterance)
+            let estSec = max(2.2, min(20.0, Double(text.split(separator: " ").count) * 0.48 + 1.2))
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(estSec))
+                releaseDuck()
+            }
+            return
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            releaseDuck()
+        }
+    }
+
     private func buildPlayerItem(for item: PlayableItem) async -> AVPlayerItem? {
         if preloadedItemId == item.id, let cached = preloadedPlayerItem {
             preloadedItemId = nil
@@ -497,6 +547,13 @@ public final class MuseAudioPlayer {
         }
         switch item {
         case .track(let track):
+            // 1. Prefer verified local offline downloaded file (100% Airplane Mode compatible!)
+            if let resolver = localFileResolver, let localUrl = await resolver(track.fileId) {
+                isPlayingOfflineFile = true
+                return AVPlayerItem(url: localUrl)
+            }
+            isPlayingOfflineFile = false
+            // 2. Fall back to authenticated network stream with LAN/WAN adaptive quality
             guard let apiClient else { return nil }
             let route = await apiClient.activeRoute()
             activeConnectionRoute = route
@@ -508,6 +565,7 @@ public final class MuseAudioPlayer {
             let asset = AVURLAsset(url: info.url, options: ["AVURLAssetHTTPHeaderFieldsKey": info.headers])
             return AVPlayerItem(asset: asset)
         case .radio(let station):
+            isPlayingOfflineFile = false
             guard let url = URL(string: station.streamUrl) else { return nil }
             let asset = AVURLAsset(url: url)
             return AVPlayerItem(asset: asset)
@@ -684,10 +742,11 @@ public final class MuseAudioPlayer {
         for i in 0..<min(10, eqNode.bands.count) {
             eqNode.bands[i].gain = Float(equalizerConfig.gainsDb[i])
         }
-        let gain = computeEffectiveGainLinear(for: currentItem)
-        activeGainLinear = gain
+        let gain = computeEffectiveGainLinear(for: currentItem) * Float(muted ? 0.0 : volume)
+        let duckedGain = activeDuckCount > 0 ? min(gain, max(0.02, gain * 0.2)) : gain
+        activeGainLinear = duckedGain
         if crossfadeTimer == nil {
-            primaryPlayer?.volume = gain
+            primaryPlayer?.volume = duckedGain
         }
     }
 
@@ -774,6 +833,7 @@ public final class MuseAudioPlayer {
     private func updateNowPlayingInfo() {
         guard let item = currentItem else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            onStateChanged?()
             return
         }
         var info: [String: Any] = [
@@ -790,5 +850,6 @@ public final class MuseAudioPlayer {
             info[MPMediaItemPropertyPlaybackDuration] = durationSec
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        onStateChanged?()
     }
 }

@@ -11,6 +11,7 @@ struct NowPlayingSheet: View {
     @State private var showQueue = false
     @State private var showEq = false
     @State private var showSignalPath = false
+    @State private var showDevices = false
 
     var body: some View {
         let player = appState.player
@@ -164,10 +165,15 @@ struct NowPlayingSheet: View {
                 }
                 .foregroundStyle(.white)
 
-                // Bottom Utility Row: AirPlay 2 | Lyrics | EQ | Queue
+                // Bottom Utility Row: AirPlay 2 | Speakers/Connect | Lyrics | EQ | Queue
                 HStack {
                     AirPlayRoutePicker()
-                        .frame(width: 34, height: 34)
+                        .frame(width: 30, height: 30)
+                    Spacer()
+                    Button { showDevices = true } label: {
+                        Label("Speakers", systemImage: "hifispeaker.2")
+                            .font(.caption.weight(.semibold))
+                    }
                     Spacer()
                     Button { showLyrics = true } label: {
                         Label("Lyrics", systemImage: "quote.bubble")
@@ -193,6 +199,7 @@ struct NowPlayingSheet: View {
         .sheet(isPresented: $showLyrics) { LyricsSheetView() }
         .sheet(isPresented: $showEq) { EqualizerSheetView() }
         .sheet(isPresented: $showQueue) { QueueSheetView() }
+        .sheet(isPresented: $showDevices) { DevicesAndJamSheet() }
     }
 
     private func fraction(of cueSec: Double?, in durationSec: Double) -> Double? {

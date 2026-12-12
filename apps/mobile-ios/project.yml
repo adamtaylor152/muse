@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: com.muse360
   deploymentTarget:
     iOS: "17.0"
+    watchOS: "10.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
 packages:
@@ -23,8 +24,27 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: MuseApp
+      - path: Shared
     info:
       path: MuseApp/Info.plist
+      properties:
+        CFBundleDisplayName: Muse Music
+        CFBundleURLTypes:
+          - CFBundleURLName: com.muse360.music.pair
+            CFBundleURLSchemes:
+              - musemusic
+        NSCameraUsageDescription: Muse Music uses the camera to scan your server's QR pairing code.
+        NSLocalNetworkUsageDescription: Muse Music connects to your home Muse server and LAN multi-room speakers.
+        NSSupportsLiveActivities: true
+        UIBackgroundModes:
+          - audio
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneClassName: CPTemplateApplicationScene
+                UISceneConfigurationName: CarPlayConfiguration
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.muse360.music
@@ -39,10 +59,66 @@ targets:
         product: MuseSync
       - package: MuseMobileKit
         product: MuseAudio
+      - target: MuseWidgets
+        embed: true
+
+  MuseWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: MuseWidgets
+      - path: Shared
+    info:
+      path: MuseWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Muse Music Widgets
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muse360.music.widgets
+        PRODUCT_NAME: MuseWidgets
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+    dependencies:
+      - package: MuseMobileKit
+        product: MuseCore
+
+  MuseWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: MuseWatch
+    info:
+      path: MuseWatch/Info.plist
+      properties:
+        CFBundleDisplayName: Muse Music
+        WKApplication: true
+        WKRunsIndependentlyOfCompanionApp: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muse360.music.watchkitapp
+        PRODUCT_NAME: MuseWatch
+        SWIFT_STRICT_CONCURRENCY: complete
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: MuseMobileKit
+        product: MuseCore
+
 schemes:
   MuseMusic:
     build:
       targets:
         MuseMusic: all
+        MuseWidgets: all
+    run:
+      config: Debug
+  MuseWatch:
+    build:
+      targets:
+        MuseWatch: all
     run:
       config: Debug
