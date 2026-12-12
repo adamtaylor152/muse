@@ -8,6 +8,7 @@ test('MUSE prefers shared aggregator Music Studio routes (/v1/music/lyrics, /fea
   const calls: string[] = [];
   try {
     const mbid = '11111111-2222-3333-4444-555555555555';
+    const aggHeaders = { 'content-type': 'application/json', 'x-muse-aggregator': '1' };
     const app = buildApp({
       db,
       aggregator: 'https://agg.example.test',
@@ -21,7 +22,7 @@ test('MUSE prefers shared aggregator Music Studio routes (/v1/music/lyrics, /fea
             syncedLyrics: '[00:05.00]<00:05.00>One <00:05.50>more time',
             plainLyrics: 'One more time',
             hasWordTiming: true,
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }), { status: 200, headers: aggHeaders });
         }
         if (u === `https://agg.example.test/v1/music/features/${mbid}`) {
           return new Response(JSON.stringify({
@@ -32,7 +33,7 @@ test('MUSE prefers shared aggregator Music Studio routes (/v1/music/lyrics, /fea
             scale: 'major',
             replayGainDb: -6.2,
             loudnessDb: 0.88,
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }), { status: 200, headers: aggHeaders });
         }
         if (u === `https://agg.example.test/v1/music/banners/${mbid}`) {
           return new Response(JSON.stringify({
@@ -42,7 +43,7 @@ test('MUSE prefers shared aggregator Music Studio routes (/v1/music/lyrics, /fea
             logo: 'https://img.ajtaylor.net/img/cc/logo.png',
             thumb: null,
             backgrounds: ['https://img.ajtaylor.net/img/bb/bg.jpg'],
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }), { status: 200, headers: aggHeaders });
         }
         return new Response('{}', { status: 404 });
       },
