@@ -431,6 +431,7 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     });
     assert.equal(skipRes.statusCode, 200);
     assert.equal(skipRes.json().stats.playlistsImported, 0);
+    assert.equal(skipRes.json().stats.playlistsSkippedUnchanged, 1);
 
     playlistSnapshot = 'snap-v2';
     playlistTracks = [playlistTracks[0]!];

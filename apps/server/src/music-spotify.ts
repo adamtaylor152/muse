@@ -973,8 +973,11 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
 
   const completeAuthCallback = async (code: string, state: string): Promise<{ displayName: string; spotifyUserId: string }> => {
     const key = `spotify.pkce:${state}`;
-    const pending = await getSetting<PkcePending>(db, key);
-    await db.query(`delete from setting where key = $1`, [key]);
+    const { rows: [deleted] } = await db.query<{ value: PkcePending }>(
+      `delete from setting where key = $1 returning value`,
+      [key],
+    );
+    const pending = deleted?.value;
     if (!pending || pending.expiresAt < Date.now()) {
       throw new SpotifyApiError('Spotify sign-in link expired. Please start again.', 400);
     }
@@ -1157,7 +1160,11 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
     };
   };
 
-  const fetchSnapshot = async (ownerKey: string, userId: string | null, opts: SpotifyImportOptions): Promise<SpotifySnapshot> => {
+  const fetchSnapshot = async (
+    ownerKey: string,
+    userId: string | null,
+    opts: SpotifyImportOptions,
+  ): Promise<{ snapshot: SpotifySnapshot; skippedUnchanged: number }> => {
     const snap: SpotifySnapshot = {
       likedTracks: [],
       savedAlbums: [],
@@ -1165,6 +1172,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
       playlists: [],
       streamingHistory: [],
     };
+    let skippedUnchanged = 0;
 
     if (opts.importLiked !== false) {
       let next: string | null = '/me/tracks?limit=50';
@@ -1255,7 +1263,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
 
       for (const p of chosen) {
         if (opts.skipUnchangedPlaylists && p.snapshotId && existingSnaps.get(p.spotifyId) === p.snapshotId) {
-          // Keep marker with empty tracks? No, skip fetching items completely and let job track skipped count via options.
+          skippedUnchanged++;
           continue;
         }
         const tracks = await fetchPlaylistItems(ownerKey, userId, p.spotifyId);
@@ -1271,7 +1279,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
       }
     }
 
-    return dedupeSnapshot(snap);
+    return { snapshot: dedupeSnapshot(snap), skippedUnchanged };
   };
 
   return {
@@ -1600,6 +1608,7 @@ export async function runSpotifyImportJob(
               stats = $3::jsonb,
               unmatched = $4::jsonb,
               error = $5,
+              payload = case when $2 = 'done' then '{}'::jsonb else payload end,
               updated_at = now(),
               completed_at = case when $2 in ('done', 'error') then now() else completed_at end
         where id = $1`,
@@ -1623,7 +1632,9 @@ export async function runSpotifyImportJob(
       stats.stage = 'fetching';
       await persistProgress('running');
       const sp = spotifyClient(db, opts.agg, opts.fetch ?? fetch);
-      snapshot = await sp.fetchSnapshot(job.owner_key, job.user_id, impOpts);
+      const fetched = await sp.fetchSnapshot(job.owner_key, job.user_id, impOpts);
+      snapshot = fetched.snapshot;
+      stats.playlistsSkippedUnchanged = fetched.skippedUnchanged;
     } else {
       snapshot = {
         likedTracks: Array.isArray(job.payload?.likedTracks) ? job.payload.likedTracks : [],
@@ -2753,8 +2764,8 @@ export function musicSpotifyRoutes(
         [req.params.id],
       );
       if (!pl) return reply.code(404).send({ error: 'Playlist not found' });
-      if (pl.owner_id !== userId && !isAdminUser(req.user)) {
-        return reply.code(403).send({ error: 'Only the playlist owner can re-sync it' });
+      if (pl.owner_id !== userId) {
+        return reply.code(403).send({ error: 'Only the playlist owner can re-sync it with their Spotify account' });
       }
       if (pl.external_source !== 'spotify' || !pl.external_id || pl.external_id.startsWith('export:') || pl.external_id.startsWith('csv:')) {
         return reply.code(400).send({ error: 'This playlist is not linked to a live Spotify playlist ID' });

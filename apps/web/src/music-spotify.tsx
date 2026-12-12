@@ -194,12 +194,14 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
     window.history.replaceState({}, '', nextUrl);
   }, [reloadStatus]);
 
-  // Sync admin config fields when status loads
+  // Sync admin config fields once when status first loads (so clearing the input isn't overwritten on SSE refresh)
+  const didInitCfgRef = useRef(false);
   useEffect(() => {
-    if (!status) return;
-    if (status.app.clientId && !clientIdInput) setClientIdInput(status.app.clientId);
+    if (!status || didInitCfgRef.current) return;
+    didInitCfgRef.current = true;
+    if (status.app.clientId) setClientIdInput(status.app.clientId);
     if (!status.app.configured && isAdmin) setSetupOpen(true);
-  }, [status, isAdmin, clientIdInput]);
+  }, [status, isAdmin]);
 
   // Auto-load OAuth preview when connected
   useEffect(() => {
