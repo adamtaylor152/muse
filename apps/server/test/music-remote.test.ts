@@ -8,6 +8,7 @@ import {
   isRemoteRequest,
   normalizeRemoteOrigin,
   parseTailscaleStatus,
+  resolveEffectivePublicUrl,
 } from '../src/music-remote.ts';
 
 describe('music remote access helpers (Tier 1 & Tier 2)', () => {
@@ -70,6 +71,11 @@ describe('music remote access helpers (Tier 1 & Tier 2)', () => {
     assert.equal(isAllowedInMusicOnlyMode('/api/music/remote/config', 'PUT'), false);
     assert.equal(isAllowedInMusicOnlyMode('/api/music/remote/status', 'GET'), false);
     assert.equal(isAllowedInMusicOnlyMode('/api/music/sonic/config', 'PUT'), false);
+    assert.equal(isAllowedInMusicOnlyMode('/api/music/sonic/backfill', 'POST'), false);
+    assert.equal(isAllowedInMusicOnlyMode('/api/music/health/duplicates/clean', 'POST'), false);
+    assert.equal(isAllowedInMusicOnlyMode('/api/music/scan/trigger', 'POST'), false);
+    assert.equal(isAllowedInMusicOnlyMode('/api/music/folders', 'POST'), false);
+    assert.equal(isAllowedInMusicOnlyMode('/api/music/settings', 'PUT'), false);
   });
 
   it('parses Tailscale status JSON cleanly', () => {
@@ -98,9 +104,31 @@ describe('music remote access helpers (Tier 1 & Tier 2)', () => {
     assert.ok(blocked.retryAfterSec >= 55);
     assert.equal(limiter.check('1.2.3.4', 65_000).allowed, true);
 
+    // Trusted local/private proxy: honor validated Cloudflare / XFF client IP
     assert.equal(
       clientIpForRateLimit({ headers: { 'cf-connecting-ip': '203.0.113.5' }, ip: '127.0.0.1' }),
       '203.0.113.5',
     );
+    assert.equal(
+      clientIpForRateLimit({ headers: { 'x-forwarded-for': '198.51.100.42, 10.0.0.2' }, ip: '10.0.0.2' }),
+      '198.51.100.42',
+    );
+    // Direct public peer: MUST ignore spoofed forwarding headers
+    assert.equal(
+      clientIpForRateLimit({ headers: { 'cf-connecting-ip': '203.0.113.99', 'x-forwarded-for': '1.1.1.1' }, ip: '198.51.100.10' }),
+      '198.51.100.10',
+    );
+    // Malformed forwarding header even behind local proxy falls back to peer IP
+    assert.equal(
+      clientIpForRateLimit({ headers: { 'cf-connecting-ip': 'not-an-ip' }, ip: '127.0.0.1' }),
+      '127.0.0.1',
+    );
+  });
+
+  it('honors explicit mode=none over MUSE_PUBLIC_URL env fallback', () => {
+    assert.equal(resolveEffectivePublicUrl({ mode: 'none' }, '', 'https://env.example.com'), '');
+    assert.equal(resolveEffectivePublicUrl({ mode: 'none' }, 'https://saved.example.com', 'https://env.example.com'), '');
+    assert.equal(resolveEffectivePublicUrl(null, '', 'https://env.example.com/'), 'https://env.example.com');
+    assert.equal(resolveEffectivePublicUrl({ mode: 'custom' }, 'https://saved.example.com/', 'https://env.example.com'), 'https://saved.example.com');
   });
 });

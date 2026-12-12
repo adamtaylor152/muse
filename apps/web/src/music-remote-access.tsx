@@ -1,6 +1,6 @@
 // Tier 1 & Tier 2 Self-Hosted Remote Access Wizard (Custom Proxy, Tailscale / Funnel, Cloudflare Tunnel)
 // + Music-Only Remote Security Guard. Never proxies media through third-party Muse servers.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api.ts';
 import { toast } from './library.ts';
 
@@ -31,9 +31,11 @@ type RemoteStatusResponse = {
 };
 
 type RemoteTestResult = {
+  testedUrl?: string;
   reachable: boolean;
   https: boolean;
   verifiedSelf: boolean;
+  protocolCompatible?: boolean;
   latencyMs: number;
   serverName?: string | null;
   version?: string | null;
@@ -49,6 +51,8 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<RemoteTestResult | null>(null);
+  const latestUrlRef = useRef('');
+  latestUrlRef.current = publicUrl;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -102,18 +106,21 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
   };
 
   const testUrl = async () => {
+    const candidate = publicUrl;
     setTesting(true);
     setTestResult(null);
     try {
       const res = await api<RemoteTestResult>('/music/remote/test', {
         method: 'POST',
-        json: { url: publicUrl },
+        json: { url: candidate },
       });
-      setTestResult(res);
+      if (latestUrlRef.current !== candidate) return;
+      setTestResult({ ...res, testedUrl: candidate });
     } catch (e) {
-      setTestResult({ reachable: false, https: false, verifiedSelf: false, latencyMs: 0, error: (e as Error).message });
+      if (latestUrlRef.current !== candidate) return;
+      setTestResult({ testedUrl: candidate, reachable: false, https: false, verifiedSelf: false, latencyMs: 0, error: (e as Error).message });
     } finally {
-      setTesting(false);
+      if (latestUrlRef.current === candidate) setTesting(false);
     }
   };
 
@@ -234,7 +241,10 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
             <input
               type="url"
               value={publicUrl}
-              onChange={(e) => setPublicUrl(e.target.value)}
+              onChange={(e) => {
+                setPublicUrl(e.target.value);
+                setTestResult(null);
+              }}
               placeholder={mode === 'tailscale' ? 'https://muse.your-tailnet.ts.net' : 'https://music.yourdomain.com'}
               style={{ flex: '1 1 280px', minWidth: 220 }}
             />
@@ -260,7 +270,7 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
               Heads up: iOS requires HTTPS for non-LAN connections. Use HTTPS via Caddy, Nginx, Tailscale, or Cloudflare Tunnel.
             </small>
           )}
-          {testResult && (
+          {testResult && testResult.testedUrl === publicUrl && (
             <div
               style={{
                 padding: '8px 12px',
@@ -273,7 +283,11 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
               {testResult.reachable ? (
                 <span>
                   Reachable over {testResult.https ? 'HTTPS' : 'HTTP'} ({testResult.latencyMs} ms)
-                  {testResult.verifiedSelf ? ' · Verified this Muse 360 server' : ''}
+                  {testResult.verifiedSelf
+                    ? ' · Verified this Muse 360 server'
+                    : testResult.protocolCompatible
+                      ? ' · Muse Protocol v1 endpoint (different server ID)'
+                      : ''}
                   {testResult.version ? ` (v${testResult.version})` : ''}
                 </span>
               ) : (
@@ -316,9 +330,9 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
         <input
           type="checkbox"
           checked={musicOnly}
+          disabled={saving}
           onChange={(e) => {
             const checked = e.target.checked;
-            setMusicOnly(checked);
             void saveConfig({ musicOnly: checked }, true);
           }}
           style={{ marginTop: 3 }}

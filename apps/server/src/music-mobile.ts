@@ -47,7 +47,7 @@ import { authEvents, can, checkPassword, hashToken, USER_COLS, type User } from 
 import { getSetting, setSetting } from './jobs.ts';
 import { COVER, streamableAudioSql } from './music.ts';
 import { resolveLanBaseUrl } from './music-connect.ts';
-import { clientIpForRateLimit } from './music-remote.ts';
+import { clientIpForRateLimit, resolveEffectivePublicUrl, type StoredRemoteAccessMeta } from './music-remote.ts';
 
 const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PAIR_TTL_MINUTES = 5;
@@ -227,18 +227,20 @@ export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
   }
 
   async function buildDiscoveryInfo(req: FastifyRequest, overrides?: { serverName?: string; lanUrl?: string; publicUrl?: string | null }): Promise<ServerDiscoveryInfo> {
-    const [serverId, defaultName, savedPublic, userRow, oidcCfg, jfRes] = await Promise.all([
+    const [serverId, defaultName, savedPublic, remoteMeta, userRow, oidcCfg, jfRes] = await Promise.all([
       getOrCreateServerId(),
       getServerName(),
       getSetting<string>(db, 'publicUrl'),
+      getSetting<Partial<StoredRemoteAccessMeta>>(db, 'music.remote.config'),
       db.query<{ n: number }>(`select count(*)::int as n from app_user`),
       getSetting<{ issuer?: string }>(db, 'oidc'),
       db.query(`select 1 from media_server where kind in ('jellyfin', 'emby') limit 1`),
     ]);
     const lanUrl = normalizeHttpOrigin(overrides?.lanUrl) ?? resolveLanBaseUrl(req);
+    const effectivePublic = resolveEffectivePublicUrl(remoteMeta, savedPublic);
     const publicUrl = overrides?.publicUrl !== undefined
       ? normalizeHttpOrigin(overrides.publicUrl)
-      : (normalizeHttpOrigin(savedPublic) ?? normalizeHttpOrigin(process.env.MUSE_PUBLIC_URL));
+      : normalizeHttpOrigin(effectivePublic || null);
     return {
       protocolVersion: MUSIC_PROTOCOL_VERSION,
       serverId,

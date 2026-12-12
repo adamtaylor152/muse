@@ -3,6 +3,8 @@
 // 100% direct self-hosted — Muse never proxies or relays user media through third-party Muse servers.
 import { execFile } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { promisify } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -14,11 +16,15 @@ const execFileAsync = promisify(execFile);
 
 export type RemoteAccessMode = 'none' | 'custom' | 'tailscale' | 'cloudflare';
 
-export type RemoteAccessConfig = {
+/** Persisted under `music.remote.config`; the URL itself lives exclusively in the canonical `publicUrl` setting. */
+export type StoredRemoteAccessMeta = {
   mode: RemoteAccessMode;
-  publicUrl: string;
   musicOnly: boolean;
   updatedAt?: string;
+};
+
+export type RemoteAccessConfig = StoredRemoteAccessMeta & {
+  publicUrl: string;
 };
 
 export type TailscaleStatus = {
@@ -121,6 +127,19 @@ export function isRemoteRequest(
 }
 
 /**
+ * Music maintenance / destructive / admin-config routes that MUST stay LAN-only even when
+ * Music-Only Remote Mode is enabled.
+ */
+const LAN_ONLY_MUSIC_PATHS = [
+  /^\/api\/music\/remote(\/|$)/,
+  /^\/api\/music\/health(\/|$)/,
+  /^\/api\/music\/sonic\/(config|backfill)(\/|$)/,
+  /^\/api\/music\/scan(\/|$)/,
+  /^\/api\/music\/folders(\/|$)/,
+  /^\/api\/music\/settings(\/|$)/,
+];
+
+/**
  * Paths permitted over remote connections when Music-Only Remote Mode is enabled.
  * Note: Fastify's rewriteUrl converts `/api/v1/*` -> `/api/*` before `onRequest`.
  */
@@ -132,9 +151,9 @@ export function isAllowedInMusicOnlyMode(rawUrl: string, method: string): boolea
   if (path === '/api/img' && method === 'GET') return true;
   // Mobile auth & token rotation
   if (path.startsWith('/api/auth/mobile/')) return true;
-  // Remote access & sidecar URL config stay LAN-only so remote clients cannot disable Music-Only Mode or point sidecars elsewhere
-  if (path.startsWith('/api/music/remote/') || path === '/api/music/sonic/config') return false;
-  // All other music playback, delta sync, lyrics, radio, intelligence, connect, jam & offline APIs
+  // Block LAN-only music maintenance, deletion, sidecar config, and remote settings
+  if (LAN_ONLY_MUSIC_PATHS.some((re) => re.test(path))) return false;
+  // Allow music playback, delta sync, lyrics, radio, intelligence, connect, jam & offline APIs
   if (path === '/api/music' || path.startsWith('/api/music/')) return true;
   return false;
 }
@@ -217,19 +236,95 @@ export function createRateLimiter({ maxAttempts = 15, windowMs = 10 * 60_000 }: 
   };
 }
 
+/**
+ * Resolves the client IP for rate-limiting.
+ * Uses the direct socket peer (`req.ip`) by default; only trusts sanitized `CF-Connecting-IP` or
+ * `X-Forwarded-For` headers when the direct socket peer is a verified local/private reverse proxy
+ * (loopback or RFC1918/Docker bridge) so direct clients cannot spoof headers to bypass rate limits.
+ */
 export function clientIpForRateLimit(req: Pick<FastifyRequest, 'headers' | 'ip'>): string {
-  const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
-  if (cfIp) return cfIp;
-  const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',')[0]?.trim() : '';
-  if (xff) return xff;
-  return req.ip || 'unknown';
+  const peerIp = (req.ip || '').trim();
+  const fromTrustedLocalProxy = peerIp !== '' && isPrivateOrLoopbackIp(peerIp);
+  if (fromTrustedLocalProxy) {
+    const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
+    if (cfIp && net.isIP(cfIp)) return cfIp;
+    const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',')[0]?.trim() : '';
+    if (xff && net.isIP(xff)) return xff;
+  }
+  return peerIp || 'unknown';
+}
+
+/** Resolves effective remote publicUrl honoring explicit `mode: 'none'` (LAN-only) over MUSE_PUBLIC_URL env fallback. */
+export function resolveEffectivePublicUrl(
+  meta: Partial<StoredRemoteAccessMeta> | null | undefined,
+  savedPublic: string | null | undefined,
+  envPublic: string | undefined = process.env.MUSE_PUBLIC_URL,
+): string {
+  if (meta?.mode === 'none') return '';
+  const raw = (savedPublic ?? '').trim() || (envPublic ?? '').trim();
+  return raw.replace(/\/+$/, '');
+}
+
+/**
+ * Fetches JSON from a URL while pinning the TCP connection to an already-validated IP address
+ * (preserving HTTP Host header & TLS SNI servername, with zero redirects) to eliminate DNS rebinding SSRF.
+ */
+function fetchJsonPinned(
+  targetUrl: URL,
+  pinnedAddress: string,
+  pinnedFamily: number,
+  timeoutMs: number,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = targetUrl.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const req = mod.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (isHttps ? 443 : 80),
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: 'GET',
+        headers: { Host: targetUrl.host, Accept: 'application/json' },
+        ...(isHttps ? { servername: targetUrl.hostname } : {}),
+        lookup: ((_host: string, opts: unknown, cb: (err: NodeJS.ErrnoException | null, addr: unknown, fam?: number) => void) => {
+          if (opts && typeof opts === 'object' && (opts as { all?: boolean }).all) {
+            cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+          } else {
+            cb(null, pinnedAddress, pinnedFamily);
+          }
+        }) as unknown as typeof import('node:dns').lookup,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(new Error(`Unexpected redirect (HTTP ${status})`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 256 * 1024) {
+            req.destroy(new Error('Remote discovery response too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('Connection timed out')));
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 export function musicRemoteRoutes(
   app: FastifyInstance,
   { db, fetch: fx, exec = defaultExec }: { db: pg.Pool; fetch?: typeof fetch; exec?: ExecRunner },
 ) {
-  const f = fx ?? fetch;
   const serverPort = Number(process.env.PORT) || 4000;
 
   let guardCache: { musicOnly: boolean; publicHost: string | null; expiresAt: number } | null = null;
@@ -240,11 +335,11 @@ export function musicRemoteRoutes(
   async function loadGuardState(): Promise<{ musicOnly: boolean; publicHost: string | null }> {
     const now = Date.now();
     if (guardCache && now < guardCache.expiresAt) return guardCache;
-    const [cfg, savedPublic] = await Promise.all([
-      getSetting<Partial<RemoteAccessConfig>>(db, 'music.remote.config'),
+    const [meta, savedPublic] = await Promise.all([
+      getSetting<Partial<StoredRemoteAccessMeta>>(db, 'music.remote.config'),
       getSetting<string>(db, 'publicUrl'),
     ]);
-    const rawUrl = cfg?.publicUrl || savedPublic || process.env.MUSE_PUBLIC_URL || '';
+    const rawUrl = resolveEffectivePublicUrl(meta, savedPublic);
     let publicHost: string | null = null;
     if (rawUrl) {
       try {
@@ -253,7 +348,7 @@ export function musicRemoteRoutes(
         publicHost = null;
       }
     }
-    const state = { musicOnly: Boolean(cfg?.musicOnly), publicHost };
+    const state = { musicOnly: Boolean(meta?.musicOnly), publicHost };
     guardCache = { ...state, expiresAt: now + 5_000 };
     return state;
   }
@@ -274,22 +369,22 @@ export function musicRemoteRoutes(
     if (req.user && !can(req.user, 'admin')) {
       return reply.code(403).send({ error: 'Only admins can view remote access configuration' });
     }
-    const [cfg, savedPublic, tailscale, cloudflared] = await Promise.all([
-      getSetting<Partial<RemoteAccessConfig>>(db, 'music.remote.config'),
+    const [meta, savedPublic, tailscale, cloudflared] = await Promise.all([
+      getSetting<Partial<StoredRemoteAccessMeta>>(db, 'music.remote.config'),
       getSetting<string>(db, 'publicUrl'),
       detectTailscale(exec, serverPort),
       detectCloudflared(exec, serverPort),
     ]);
-    const publicUrl = (cfg?.publicUrl ?? savedPublic ?? process.env.MUSE_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
-    const inferredMode: RemoteAccessMode = cfg?.mode ?? (
+    const publicUrl = resolveEffectivePublicUrl(meta, savedPublic);
+    const inferredMode: RemoteAccessMode = meta?.mode ?? (
       !publicUrl ? 'none' : publicUrl.includes('.ts.net') ? 'tailscale' : 'custom'
     );
     return {
       config: {
         mode: inferredMode,
         publicUrl,
-        musicOnly: Boolean(cfg?.musicOnly),
-        updatedAt: cfg?.updatedAt ?? null,
+        musicOnly: Boolean(meta?.musicOnly),
+        updatedAt: meta?.updatedAt ?? null,
       },
       tailscale,
       cloudflared,
@@ -316,29 +411,39 @@ export function musicRemoteRoutes(
       if (req.user && !can(req.user, 'admin')) {
         return reply.code(403).send({ error: 'Only admins can update remote access settings' });
       }
-      const prev = (await getSetting<Partial<RemoteAccessConfig>>(db, 'music.remote.config')) ?? {};
-      const prevPublic = (await getSetting<string>(db, 'publicUrl')) ?? '';
+      const [prevMeta, prevPublic] = await Promise.all([
+        getSetting<Partial<StoredRemoteAccessMeta>>(db, 'music.remote.config'),
+        getSetting<string>(db, 'publicUrl'),
+      ]);
 
-      let normalizedUrl = prev.publicUrl ?? prevPublic;
+      let nextPublic = (prevPublic ?? '').trim().replace(/\/+$/, '');
       if (req.body.publicUrl !== undefined) {
         try {
-          normalizedUrl = normalizeRemoteOrigin(req.body.publicUrl);
+          nextPublic = normalizeRemoteOrigin(req.body.publicUrl);
         } catch (err) {
           return reply.code(400).send({ error: (err as Error).message });
         }
       }
-      const nextMode: RemoteAccessMode = req.body.mode ?? (normalizedUrl ? (prev.mode && prev.mode !== 'none' ? prev.mode : 'custom') : 'none');
-      const next: RemoteAccessConfig = {
-        mode: nextMode === 'none' ? 'none' : nextMode,
-        publicUrl: nextMode === 'none' ? '' : normalizedUrl,
-        musicOnly: req.body.musicOnly ?? Boolean(prev.musicOnly),
+      const nextMode: RemoteAccessMode = req.body.mode ?? (
+        nextPublic ? (prevMeta?.mode && prevMeta.mode !== 'none' ? prevMeta.mode : 'custom') : 'none'
+      );
+      if (nextMode === 'none') nextPublic = '';
+
+      const metaToStore: StoredRemoteAccessMeta = {
+        mode: nextMode,
+        musicOnly: req.body.musicOnly ?? Boolean(prevMeta?.musicOnly),
         updatedAt: new Date().toISOString(),
       };
 
-      await setSetting(db, 'music.remote.config', next);
-      await setSetting(db, 'publicUrl', next.publicUrl);
+      await setSetting(db, 'music.remote.config', metaToStore);
+      if (req.body.publicUrl !== undefined || req.body.mode === 'none') {
+        await setSetting(db, 'publicUrl', nextPublic);
+      }
       invalidateGuardCache();
-      return { ok: true, config: next };
+      return {
+        ok: true,
+        config: { ...metaToStore, publicUrl: nextPublic },
+      };
     },
   );
 
@@ -368,39 +473,70 @@ export function musicRemoteRoutes(
 
       const parsed = new URL(target);
       const isTailnetHost = parsed.hostname.endsWith('.ts.net');
-      // SSRF guard: reject loopback and private RFC1918 targets unless probing a Tailscale MagicDNS host
+      let pinned: { address: string; family: number } | null = null;
+
+      // SSRF & DNS-rebinding guard: verify EVERY resolved DNS address is public (unless probing a Tailscale MagicDNS host)
+      // and pin the validated IP for the actual socket connection.
       if (!isTailnetHost) {
-        if (net.isIP(parsed.hostname) && isPrivateOrLoopbackIp(parsed.hostname)) {
-          return reply.code(400).send({ error: 'Remote test requires a public hostname or Tailscale (*.ts.net) URL, not a private LAN IP.' });
-        }
-        try {
-          const resolved = await lookup(parsed.hostname, { all: true });
-          if (resolved.length === 0 || resolved.some((r) => isPrivateOrLoopbackIp(r.address))) {
-            return reply.code(400).send({ error: 'That hostname resolves to a private LAN or loopback IP.' });
+        const literalFamily = net.isIP(parsed.hostname);
+        if (literalFamily) {
+          if (isPrivateOrLoopbackIp(parsed.hostname)) {
+            return reply.code(400).send({ error: 'Remote test requires a public hostname or Tailscale (*.ts.net) URL, not a private LAN IP.' });
           }
-        } catch {
-          return { reachable: false, https: parsed.protocol === 'https:', verifiedSelf: false, latencyMs: 0, error: `DNS lookup failed for ${parsed.hostname}` };
+          pinned = { address: parsed.hostname, family: literalFamily };
+        } else {
+          try {
+            const resolved = await lookup(parsed.hostname, { all: true });
+            if (resolved.length === 0 || resolved.some((r) => isPrivateOrLoopbackIp(r.address))) {
+              return reply.code(400).send({ error: 'That hostname resolves to a private LAN or loopback IP.' });
+            }
+            pinned = { address: resolved[0]!.address, family: resolved[0]!.family };
+          } catch {
+            return { reachable: false, https: parsed.protocol === 'https:', verifiedSelf: false, protocolCompatible: false, latencyMs: 0, error: `DNS lookup failed for ${parsed.hostname}` };
+          }
         }
       }
 
       const ownServerId = await getSetting<string>(db, 'music.mobile.serverId');
+      const discoveryUrl = new URL(`${target}/api/v1/music/mobile/discovery`);
       const started = Date.now();
       try {
-        const res = await f(`${target}/api/v1/music/mobile/discovery`, {
-          method: 'GET',
-          redirect: 'error',
-          signal: AbortSignal.timeout(5000),
-        });
-        const latencyMs = Date.now() - started;
-        if (!res.ok) {
-          return { reachable: false, https: parsed.protocol === 'https:', verifiedSelf: false, latencyMs, error: `HTTP ${res.status} from remote endpoint` };
+        let status = 0;
+        let body = '';
+        if (fx) {
+          const res = await fx(discoveryUrl.toString(), {
+            method: 'GET',
+            redirect: 'error',
+            signal: AbortSignal.timeout(5000),
+          });
+          status = res.status;
+          body = await res.text();
+        } else if (pinned) {
+          const out = await fetchJsonPinned(discoveryUrl, pinned.address, pinned.family, 5000);
+          status = out.status;
+          body = out.body;
+        } else {
+          const res = await fetch(discoveryUrl.toString(), {
+            method: 'GET',
+            redirect: 'error',
+            signal: AbortSignal.timeout(5000),
+          });
+          status = res.status;
+          body = await res.text();
         }
-        const data = (await res.json()) as { protocolVersion?: number; serverId?: string; serverName?: string; version?: string };
-        const verifiedSelf = Boolean(ownServerId && data.serverId === ownServerId) || data.protocolVersion === 1;
+
+        const latencyMs = Date.now() - started;
+        if (status < 200 || status >= 300) {
+          return { reachable: false, https: parsed.protocol === 'https:', verifiedSelf: false, protocolCompatible: false, latencyMs, error: `HTTP ${status} from remote endpoint` };
+        }
+        const data = JSON.parse(body) as { protocolVersion?: number; serverId?: string; serverName?: string; version?: string };
+        const verifiedSelf = Boolean(ownServerId && data.serverId === ownServerId);
+        const protocolCompatible = data.protocolVersion === 1;
         return {
           reachable: true,
           https: parsed.protocol === 'https:',
           verifiedSelf,
+          protocolCompatible,
           latencyMs,
           serverName: data.serverName ?? null,
           version: data.version ?? null,
@@ -410,6 +546,7 @@ export function musicRemoteRoutes(
           reachable: false,
           https: parsed.protocol === 'https:',
           verifiedSelf: false,
+          protocolCompatible: false,
           latencyMs: Date.now() - started,
           error: (err as Error).message || 'Connection timed out',
         };
