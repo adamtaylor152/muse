@@ -34,6 +34,7 @@ import { musicConnectRoutes } from './music-connect.ts';
 import { musicIntelligenceRoutes } from './music-intelligence.ts';
 import { musicMobileRoutes } from './music-mobile.ts';
 import { musicRemoteRoutes } from './music-remote.ts';
+import { musicAlexaRoutes } from './music-alexa.ts';
 import { musicRadioRoutes } from './music-radio.ts';
 import { musicAutomationRoutes } from './music-automation.ts';
 import { moviesTvPowerRoutes } from './movies-tv-power.ts';
@@ -87,10 +88,11 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({
-  db, tmdb, fetch: fetchImpl, probeFetch, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers,
+  db, tmdb, fetch: fetchImpl, probeFetch, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert,
 }: {
   db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; probeFetch?: typeof fetch; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
   overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner; allowLoopbackSpeakers?: boolean;
+  alexaFetchCert?: (url: string) => Promise<string>;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
@@ -206,6 +208,7 @@ export function buildApp({
   musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });
   musicMobileRoutes(app, { db });
   musicRemoteRoutes(app, { db, fetch: fetchImpl });
+  musicAlexaRoutes(app, { db, allowLoopbackSpeakers, fetchCert: alexaFetchCert });
   smartHomeRoutes(app, { db, players: connect.manager, ensurePlayersLoaded: connect.ensureConfigLoaded });
   musicAutomationRoutes(app, { db, agg, fetch: musicFetch });
   openSubsonicAndScrobbleRoutes(app, { db, fetch: fetchImpl });

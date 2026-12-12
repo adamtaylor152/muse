@@ -8,6 +8,7 @@ import {
 } from '@muse/music-protocol';
 import { api } from './api.ts';
 import { toast } from './library.ts';
+import { AlexaSkillCard } from './music-alexa.tsx';
 import { RemoteAccessCard } from './music-remote-access.tsx';
 
 const PLATFORM_LABELS: Record<MobilePlatform, string> = {
@@ -72,6 +73,7 @@ export function MobilePairingCard() {
   const [loadingDevices, setLoadingDevices] = useState(true);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [remoteVersion, setRemoteVersion] = useState(0);
   const pairGenRef = useRef(0);
 
   const loadDevices = useCallback(async () => {
@@ -143,7 +145,8 @@ export function MobilePairingCard() {
 
   return (
     <>
-      <RemoteAccessCard onUpdated={() => { pairGenRef.current += 1; setPairing(null); setCreating(false); }} />
+      <RemoteAccessCard onUpdated={() => { pairGenRef.current += 1; setPairing(null); setCreating(false); setRemoteVersion((v) => v + 1); }} />
+      <AlexaSkillCard refreshKey={remoteVersion} />
       <section className="card" style={{ padding: '1.15rem 1.25rem', marginBottom: '1.25rem', display: 'grid', gap: '1rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
