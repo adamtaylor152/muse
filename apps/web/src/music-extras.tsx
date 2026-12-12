@@ -19,6 +19,8 @@ import {
   type MuseJamController,
 } from './music-connect.tsx';
 import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
+import { desktopBridge } from './desktop.ts';
+import { useMusicMiniPlayer, type MusicPipTrackSnapshot } from './music-pip.tsx';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
@@ -82,6 +84,7 @@ export type PlayerPrefs = {
   shuffle: boolean;
   volume: number;
   muted: boolean;
+  autoPip: boolean;
 };
 
 export type EqPresetName = 'flat' | 'bass' | 'vocal' | 'acoustic' | 'latenight' | 'custom';
@@ -325,7 +328,7 @@ export async function startMusicRadio(opts: { artistMbid?: string | null; artist
 
 const PREFS_KEY = 'muse.music.prefs';
 function loadPrefs(): PlayerPrefs {
-  const def: PlayerPrefs = { crossfadeSec: 0, streamProfile: 'original', repeat: 'off', shuffle: false, volume: 1, muted: false };
+  const def: PlayerPrefs = { crossfadeSec: 0, streamProfile: 'original', repeat: 'off', shuffle: false, volume: 1, muted: false, autoPip: true };
   if (typeof window === 'undefined') return def;
   try {
     const raw = JSON.parse(window.localStorage.getItem(PREFS_KEY) || '{}') as Partial<PlayerPrefs>;
@@ -339,7 +342,8 @@ function loadPrefs(): PlayerPrefs {
       : 'original';
     const rep = raw.repeat === 'all' || raw.repeat === 'one' ? raw.repeat : 'off';
     const vol = typeof raw.volume === 'number' && Number.isFinite(raw.volume) ? Math.max(0, Math.min(1, raw.volume)) : 1;
-    return { crossfadeSec: cf, streamProfile: sp, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted) };
+    const autoPip = typeof raw.autoPip === 'boolean' ? raw.autoPip : true;
+    return { crossfadeSec: cf, streamProfile: sp, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted), autoPip };
   } catch {
     return def;
   }
@@ -363,6 +367,12 @@ export const togglePlayerShuffle = () => savePrefs({ shuffle: !playerPrefs.shuff
 export const cyclePlayerRepeat = () => savePrefs({ repeat: playerPrefs.repeat === 'off' ? 'all' : playerPrefs.repeat === 'all' ? 'one' : 'off' });
 export const setPlayerVolume = (volume: number) => savePrefs({ volume: Math.max(0, Math.min(1, volume)), muted: volume <= 0 });
 export const togglePlayerMute = () => savePrefs({ muted: !playerPrefs.muted });
+export const setPlayerAutoPip = (autoPip: boolean) => savePrefs({ autoPip });
+export const togglePlayerAutoPip = () => {
+  const next = !playerPrefs.autoPip;
+  savePrefs({ autoPip: next });
+  toast(next ? 'Auto Picture-in-Picture enabled when switching tabs.' : 'Auto Picture-in-Picture disabled.');
+};
 
 export function musicStreamUrl(fileId: string, profile: StreamProfile = playerPrefs.streamProfile): string {
   const cached = getOfflineStreamUrl(fileId);
@@ -454,6 +464,7 @@ type PlayerState = {
   shuffle: boolean;
   volume: number;
   muted: boolean;
+  autoPip: boolean;
 };
 
 export type LrcWord = { timeSec: number; endSec?: number; text: string };
@@ -2421,6 +2432,21 @@ export function WaveformScrubber({
 function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: PlayerState; inline?: boolean }) {
   const rg = resolveAppliedReplayGain(cur, eq);
   const lufs = cur.audioMeta?.analysis?.trackLufs;
+  const desktop = desktopBridge();
+  const isDesktopMiniSupported = Boolean(desktop?.syncMusicState && desktop?.updateSettings);
+  const [desktopAutoMini, setDesktopAutoMini] = useState<boolean>(true);
+  useEffect(() => {
+    if (!isDesktopMiniSupported || !desktop) return;
+    let alive = true;
+    void desktop.getInfo()
+      .then((info) => {
+        if (alive && typeof info.miniPlayerOnMinimize === 'boolean') {
+          setDesktopAutoMini(info.miniPlayerOnMinimize);
+        }
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [isDesktopMiniSupported, desktop]);
   return (
     <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer eq-drawer'} role="region" aria-label="Audio engine, equalizer, loudness, and stream quality">
       <div className="lyrics-drawer-head">
@@ -2485,6 +2511,38 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
               <option value="low">{STREAM_PROFILE_LABELS.low}</option>
             </select>
           </label>
+          {isDesktopMiniSupported ? (
+            <button
+              type="button"
+              className={`pill ${desktopAutoMini ? 'pill-white' : 'pill-glass'} pill-sm`}
+              aria-pressed={desktopAutoMini}
+              title="Automatically float the Muse Desktop Mini Player when you minimize the window during music playback"
+              onClick={() => {
+                const next = !desktopAutoMini;
+                setDesktopAutoMini(next);
+                void desktop?.updateSettings?.({ miniPlayerOnMinimize: next })
+                  .then((res) => {
+                    if (typeof res?.info?.miniPlayerOnMinimize === 'boolean') {
+                      setDesktopAutoMini(res.info.miniPlayerOnMinimize);
+                    }
+                    toast(next ? 'Desktop Mini Player will auto-open when minimized.' : 'Auto Mini Player on minimize disabled.');
+                  })
+                  .catch(() => setDesktopAutoMini(!next));
+              }}
+            >
+              Auto Mini Player: {desktopAutoMini ? 'On' : 'Off'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`pill ${cur.autoPip ? 'pill-white' : 'pill-glass'} pill-sm`}
+              aria-pressed={cur.autoPip}
+              title="Automatically open Chrome Picture-in-Picture mini player when switching away from the playing tab"
+              onClick={togglePlayerAutoPip}
+            >
+              Auto PiP: {cur.autoPip ? 'On' : 'Off'}
+            </button>
+          )}
         </div>
       </div>
       <div className="eq-bands eq-bands-10">
@@ -3035,6 +3093,53 @@ export function MusicPreviewBar() {
     });
   }, [cur?.key, cur?.queueIndex, cur?.playing, cur?.loading, activeJamCode, activeJamTarget, selfPlayerId, jam.syncLocalPlayback]);
 
+  const liked = cur ? isTrackLiked(likes, cur) : false;
+  const hasQueue = cur ? cur.queue.length > 1 : false;
+  const hasPrev = Boolean(cur && hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3));
+  const hasNext = Boolean(cur && hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle));
+
+  const pipSnap: MusicPipTrackSnapshot | null = cur
+    ? {
+        key: cur.key,
+        title: cur.title,
+        artist: cur.artist,
+        album: cur.album ?? null,
+        coverUrl: cur.coverUrl ?? null,
+        playing: cur.playing,
+        loading: cur.loading,
+        error: cur.error ?? null,
+        currentTimeSec: cur.currentTimeSec,
+        durationSec: cur.durationSec,
+        progress: cur.progress,
+        liked,
+        hasPrev,
+        hasNext,
+        shuffle: cur.shuffle,
+        repeat: cur.repeat,
+        volume: cur.volume,
+        muted: cur.muted,
+        qualityLabel: formatQualityLabel(cur),
+        queueLength: cur.queue.length,
+        queueIndex: cur.queueIndex,
+        isLiveRadio: cur.isLiveRadio,
+        accentRgb,
+      }
+    : null;
+
+  const miniPlayer = useMusicMiniPlayer(pipSnap, cur?.autoPip ?? playerPrefs.autoPip, {
+    onTogglePlay: () => { void toggleCurrentPlayback(); },
+    onPrev: () => prevMusicTrack(),
+    onNext: () => nextMusicTrack(),
+    onSeek: (sec) => seekMusicPlayer(sec),
+    onToggleLike: () => { if (previewState) void toggleTrackLike(previewState); },
+    onToggleShuffle: () => togglePlayerShuffle(),
+    onCycleRepeat: () => cyclePlayerRepeat(),
+    onSetVolume: (vol) => setPlayerVolume(vol),
+    onToggleMute: () => togglePlayerMute(),
+    onStop: () => stopMusicPreview(),
+    onToggleAutoPip: () => togglePlayerAutoPip(),
+  });
+
   const isOpen = Boolean(cur);
   useEffect(() => {
     if (!isOpen) return;
@@ -3057,11 +3162,14 @@ export function MusicPreviewBar() {
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         togglePlayerStage();
+      } else if ((e.key === 'p' || e.key === 'P') && miniPlayer.supported) {
+        e.preventDefault();
+        void miniPlayer.toggleMiniPlayer();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen]);
+  }, [isOpen, miniPlayer.supported, miniPlayer.toggleMiniPlayer]);
 
   // Allow `#/music?jam=CODE` invite drawer to render even when no local track is playing yet.
   if (!cur) {
@@ -3079,14 +3187,11 @@ export function MusicPreviewBar() {
       </div>
     );
   }
-  const liked = isTrackLiked(likes, cur);
-  const hasQueue = cur.queue.length > 1;
-  const hasPrev = hasQueue && (cur.queueIndex > 0 || cur.currentTimeSec > 3);
-  const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   const analysis = cur.audioMeta?.analysis;
   const isCached = Boolean(cur.fileId && offline.cachedFileUrls[cur.fileId]);
   return (
     <>
+      {miniPlayer.portal}
       {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
       {cur.sheetOpen && (
         <MobilePlayerSheet
@@ -3313,6 +3418,18 @@ export function MusicPreviewBar() {
             <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
               Lyrics
             </button>
+            {miniPlayer.supported && (
+              <button
+                type="button"
+                className={`pill ${miniPlayer.isOpen ? 'pill-white' : 'pill-glass'} pill-sm`}
+                aria-pressed={miniPlayer.isOpen}
+                aria-label={miniPlayer.isDesktop ? 'Toggle Desktop Mini Player (P)' : 'Toggle Picture-in-Picture Mini Player (P)'}
+                title={miniPlayer.isDesktop ? 'Desktop Mini Player (P · auto-opens when minimized)' : 'Picture-in-Picture Mini Player (P · auto-opens when switching tabs)'}
+                onClick={() => void miniPlayer.toggleMiniPlayer()}
+              >
+                ⧉
+              </button>
+            )}
             <button type="button" className="pill pill-glass pill-sm" aria-label="Full-Screen Stage (F)" title="Full-Screen Stage (F)" onClick={() => togglePlayerStage(true)}>
               ⤢
             </button>
