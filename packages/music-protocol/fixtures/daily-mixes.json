@@ -1,0 +1,36 @@
+{
+  "mixes": [
+    {
+      "id": "heavy-rotation",
+      "title": "Heavy Rotation",
+      "subtitle": "Your most played tracks over the last 30 days",
+      "reason": "Built from your recent play history",
+      "accent": "#38bdf8",
+      "covers": [
+        "https://coverartarchive.org/release-group/f5093c06-23e3-404f-aeaa-40f72885ee3a/front-500"
+      ],
+      "tracks": [
+        {
+          "key": "file:11111111-1111-4111-8111-111111111111",
+          "fileId": "11111111-1111-4111-8111-111111111111",
+          "workId": "22222222-2222-4222-8222-222222222222",
+          "title": "Time",
+          "artist": "Pink Floyd",
+          "album": "The Dark Side of the Moon",
+          "coverUrl": "https://coverartarchive.org/release-group/f5093c06-23e3-404f-aeaa-40f72885ee3a/front-500",
+          "durationMs": 413000,
+          "year": 1973
+        }
+      ]
+    },
+    {
+      "id": "daily-shuffle",
+      "title": "Daily Shuffle",
+      "subtitle": "Fresh lossless mix seeded for today",
+      "reason": "Seeded from your library and liked songs",
+      "accent": "#a855f7",
+      "covers": [],
+      "tracks": []
+    }
+  ]
+}

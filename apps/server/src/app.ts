@@ -208,7 +208,7 @@ export function buildApp({
   const connect = musicConnectRoutes(app, { db, allowLoopbackSpeakers });
   musicRadioRoutes(app, { db, fetch: musicFetch, agg, allowLoopbackSpeakers });
   musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });
-  musicMobileRoutes(app, { db });
+  musicMobileRoutes(app, { db, aggregatorUrl: agg?.url });
   musicRemoteRoutes(app, { db, fetch: fetchImpl });
   musicAlexaRoutes(app, { db, allowLoopbackSpeakers, fetchCert: alexaFetchCert });
   smartHomeRoutes(app, { db, players: connect.manager, ensurePlayersLoaded: connect.ensureConfigLoaded });

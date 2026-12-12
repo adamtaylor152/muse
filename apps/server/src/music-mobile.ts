@@ -48,6 +48,7 @@ import { getSetting, setSetting } from './jobs.ts';
 import { COVER, streamableAudioSql } from './music.ts';
 import { resolveLanBaseUrl } from './music-connect.ts';
 import { clientIpForRateLimit, resolveEffectivePublicUrl, type StoredRemoteAccessMeta } from './music-remote.ts';
+import { buildDailyMixes } from './opensubsonic.ts';
 
 const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PAIR_TTL_MINUTES = 5;
@@ -183,7 +184,7 @@ function buildLyricsUrl(artist: string, title: string, fileId: string): string {
   return `/api/music/lyrics?${qs.toString()}`;
 }
 
-export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: { db: pg.Pool; aggregatorUrl?: string | null }) {
   let cachedServerId: string | null = null;
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -227,7 +228,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
   }
 
   async function buildDiscoveryInfo(req: FastifyRequest, overrides?: { serverName?: string; lanUrl?: string; publicUrl?: string | null }): Promise<ServerDiscoveryInfo> {
-    const [serverId, defaultName, savedPublic, remoteMeta, userRow, oidcCfg, jfRes] = await Promise.all([
+    const [serverId, defaultName, savedPublic, remoteMeta, userRow, oidcCfg, jfRes, savedDirect] = await Promise.all([
       getOrCreateServerId(),
       getServerName(),
       getSetting<string>(db, 'publicUrl'),
@@ -235,12 +236,14 @@ export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
       db.query<{ n: number }>(`select count(*)::int as n from app_user`),
       getSetting<{ issuer?: string }>(db, 'oidc'),
       db.query(`select 1 from media_server where kind in ('jellyfin', 'emby') limit 1`),
+      getSetting<boolean>(db, 'cache.directImages'),
     ]);
     const lanUrl = normalizeHttpOrigin(overrides?.lanUrl) ?? resolveLanBaseUrl(req);
     const effectivePublic = resolveEffectivePublicUrl(remoteMeta, savedPublic);
     const publicUrl = overrides?.publicUrl !== undefined
       ? normalizeHttpOrigin(overrides.publicUrl)
       : normalizeHttpOrigin(effectivePublic || null);
+    const directEnabled = Boolean(aggregatorUrl) && (savedDirect ?? (process.env.MUSE_DIRECT_IMAGES === '1'));
     return {
       protocolVersion: MUSIC_PROTOCOL_VERSION,
       serverId,
@@ -254,6 +257,11 @@ export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
         plex: true,
         jellyfin: (jfRes.rowCount ?? 0) > 0,
         oidc: Boolean(oidcCfg?.issuer),
+      },
+      imageCdn: {
+        enabled: directEnabled,
+        aggregatorUrl: directEnabled ? (aggregatorUrl ?? null) : null,
+        webpSupported: true,
       },
     };
   }
@@ -1694,6 +1702,16 @@ export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
       const nodes: AutomotiveBrowseNode[] = [
         { id: 'tab:home', kind: 'tab', title: 'Home', subtitle: 'Recently added & picks', artworkUrl: null, playable: false, browsable: true },
         {
+          id: 'tab:daily-mixes',
+          kind: 'folder',
+          title: 'Daily Mixes',
+          subtitle: 'Personalized auto-mixes',
+          artworkUrl: null,
+          playable: false,
+          browsable: true,
+          badge: 'Mix',
+        },
+        {
           id: 'tab:liked',
           kind: 'playlist',
           title: 'Liked Songs',
@@ -1738,6 +1756,50 @@ export function musicMobileRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
       ];
       const out: AutomotiveTreeResponse = { protocolVersion: MUSIC_PROTOCOL_VERSION, parentId: 'root', title: 'Muse Music', nodes };
       return out;
+    }
+
+    if (parentId === 'tab:daily-mixes') {
+      const mixes = await buildDailyMixes(db, req.user?.id ?? null);
+      return {
+        protocolVersion: MUSIC_PROTOCOL_VERSION,
+        parentId,
+        title: 'Daily Mixes',
+        nodes: mixes.slice(0, limit).map((m): AutomotiveBrowseNode => ({
+          id: `daily-mix:${m.id}`,
+          kind: 'playlist',
+          title: m.title,
+          subtitle: m.subtitle,
+          artworkUrl: m.covers[0] ?? null,
+          playable: m.tracks.length > 0,
+          browsable: true,
+          trackCount: m.tracks.length,
+          badge: 'Mix',
+        })),
+      };
+    }
+
+    if (parentId.startsWith('daily-mix:')) {
+      const mixId = parentId.slice('daily-mix:'.length);
+      const mixes = await buildDailyMixes(db, req.user?.id ?? null);
+      const mix = mixes.find((m) => m.id === mixId);
+      if (!mix) return reply.code(404).send({ error: 'Daily mix not found' });
+      return {
+        protocolVersion: MUSIC_PROTOCOL_VERSION,
+        parentId,
+        title: mix.title,
+        nodes: mix.tracks.slice(0, limit).map((t): AutomotiveBrowseNode => ({
+          id: `track:${t.fileId}`,
+          kind: 'track',
+          title: t.title,
+          subtitle: t.artist,
+          artworkUrl: t.coverUrl,
+          playable: true,
+          browsable: false,
+          fileId: t.fileId,
+          streamUrl: `/api/music/stream/${t.fileId}`,
+          durationMs: t.durationMs,
+        })),
+      };
     }
 
     if (parentId === 'tab:home') {

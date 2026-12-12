@@ -11,9 +11,11 @@ import {
   parseMobilePairingUri,
   type AutomotiveTreeResponse,
   type BatchOfflineManifestResponse,
+  type DailyMixesResponse,
   type MobileAuthSessionResponse,
   type MusicDeltaSyncResponse,
   type ServerDiscoveryInfo,
+  type SmartHomePresetsResponse,
 } from '../src/index.ts';
 
 const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures');
@@ -63,6 +65,8 @@ test('golden JSON fixtures match protocol v1 contracts for Server, Swift, and Ko
   assert.equal(discovery.protocolVersion, MUSIC_PROTOCOL_VERSION);
   assert.ok(discovery.serverId.length > 0);
   assert.equal(typeof discovery.authMethods.local, 'boolean');
+  assert.equal(discovery.imageCdn?.enabled, true);
+  assert.equal(discovery.imageCdn?.webpSupported, true);
 
   const session = readFixture<MobileAuthSessionResponse>('mobile-auth-session.json');
   assert.equal(session.protocolVersion, MUSIC_PROTOCOL_VERSION);
@@ -85,6 +89,17 @@ test('golden JSON fixtures match protocol v1 contracts for Server, Swift, and Ko
   assert.equal(tree.protocolVersion, MUSIC_PROTOCOL_VERSION);
   assert.equal(tree.parentId, 'root');
   assert.ok(tree.nodes.length >= 4);
+
+  const dailyMixes = readFixture<DailyMixesResponse>('daily-mixes.json');
+  assert.ok(dailyMixes.mixes.length >= 2);
+  assert.equal(dailyMixes.mixes[0]?.id, 'heavy-rotation');
+  assert.equal(dailyMixes.mixes[0]?.tracks[0]?.title, 'Time');
+
+  const presets = readFixture<SmartHomePresetsResponse>('smart-home-presets.json');
+  assert.equal(presets.presets.length, 1);
+  assert.equal(presets.presets[0]?.name, 'Morning Kitchen');
+  assert.equal(presets.presets[0]?.volume, 40);
+  assert.equal(presets.presets[0]?.sourceKind, 'daily_mix');
 });
 
 test('encodeQrMatrix produces valid ISO/IEC 18004 finder, timing, and dark-module geometry for pairing URIs', () => {
