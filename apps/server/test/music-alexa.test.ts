@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { sign as signCrypto } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,32 +22,38 @@ import { isAllowedInMusicOnlyMode } from '../src/music-remote.ts';
 import { testDb } from './db.ts';
 
 function generateSelfSignedAlexaCert(san = 'DNS:echo-api.amazon.com'): { privateKeyPem: string; certPem: string } {
-  const keyPem = execFileSync('openssl', ['genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  const certPem = execFileSync(
-    'openssl',
-    [
-      'req',
-      '-new',
-      '-x509',
-      '-key',
-      '/dev/stdin',
-      '-days',
-      '2',
-      '-subj',
-      '/CN=echo-api.amazon.com',
-      '-addext',
-      `subjectAltName=${san}`,
-    ],
-    {
-      input: keyPem,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'ignore'],
-    },
-  );
-  return { privateKeyPem: keyPem, certPem };
+  const dir = mkdtempSync(join(tmpdir(), 'muse-alexa-cert-'));
+  try {
+    const keyPath = join(dir, 'key.pem');
+    const certPath = join(dir, 'cert.pem');
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-x509',
+        '-days',
+        '2',
+        '-subj',
+        '/CN=echo-api.amazon.com',
+        '-addext',
+        `subjectAltName=${san}`,
+        '-out',
+        certPath,
+      ],
+      { stdio: ['ignore', 'ignore', 'ignore'] },
+    );
+    return {
+      privateKeyPem: readFileSync(keyPath, 'utf8'),
+      certPem: readFileSync(certPath, 'utf8'),
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 describe('Alexa Custom Skill security, parsing & model helpers', () => {
