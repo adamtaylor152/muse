@@ -6,6 +6,7 @@ function encodeValue(v: XmlRpcValue): string {
   if (typeof v === 'string') return `<value><string>${escapeXml(v)}</string></value>`;
   if (typeof v === 'boolean') return `<value><boolean>${v ? 1 : 0}</boolean></value>`;
   if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw new Error(`Cannot encode non-finite XML-RPC number: ${v}`);
     if (!Number.isInteger(v)) return `<value><double>${v}</double></value>`;
     return Math.abs(v) < 2 ** 31 ? `<value><i4>${v}</i4></value>` : `<value><i8>${v}</i8></value>`;
   }
@@ -25,8 +26,10 @@ function decodeValue(el: XmlElement): XmlRpcValue {
   if (!typed) return el.text;
   const t = typed.text.trim();
   switch (typed.name) {
-    case 'i4': case 'i8': case 'int': case 'double':
+    case 'i4': case 'i8': case 'ex:i8': case 'int': case 'double':
       return Number(t);
+    case 'nil': case 'ex:nil':
+      return '';
     case 'boolean':
       return t === '1';
     case 'base64':

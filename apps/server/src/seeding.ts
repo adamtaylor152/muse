@@ -1,8 +1,9 @@
 // Seeding, Ratio & Cross-Seed Manager (qbit_manage + cross-seed lite):
 // per-indexer seed ratio/time enforcement, orphaned & unregistered torrent detector, and one-click cross-seed search.
-import { access, link, mkdir } from 'node:fs/promises';
+import { access, link, lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { IndexerRelease, QueueItem } from '@muse/acquire';
+import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { activeIndexers, canSafelyDeleteDownloadData, clientFor, indexerFor, indexerOptions, mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
@@ -15,6 +16,7 @@ export { evaluateHitAndRun };
 
 const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
+const normPath = (p: string) => trimSlash(resolve(p)).replace(/\\/g, '/');
 
 /** Inverse of mapPath: translates a local Muse path into the client's remote path when a mapping matches. */
 function remotePathMatch(mappings: PathMapping[], clientId: string, local: string): { remote: string; matched: boolean } {
@@ -155,9 +157,10 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
   removed: number;
   skipped: number;
   removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number | null; reason: string }[];
+  warnings: string[];
   errors: string[];
 }> {
-  const [clientsRes, indexersRes, grabsRes, filesRes, mappings] = await Promise.all([
+  const [clientsRes, indexersRes, grabsRes, filesRes, rootsRes, mappings] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled`),
     db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
     db.query<{ id: string; work_id: string; client_id: string; client_item_id: string; release: IndexerRelease & { indexerId?: string } }>(
@@ -165,15 +168,11 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
        where status = 'imported' and client_id is not null and client_item_id is not null`,
     ),
     db.query<{ work_id: string; path: string }>(`select work_id, path from file`),
+    db.query<{ path: string }>(`select path from root_folder`),
     pathMappings(db),
   ]);
 
-  const filesByWork = new Map<string, string[]>();
-  for (const file of filesRes.rows) {
-    let list = filesByWork.get(file.work_id);
-    if (!list) { list = []; filesByWork.set(file.work_id, list); }
-    list.push(file.path);
-  }
+  const allLibraryPaths = [...filesRes.rows.map((f) => f.path), ...rootsRes.rows.map((r) => r.path)];
 
   const lookup = buildIndexerLookup(indexersRes.rows);
   const grabsByClient = new Map<string, Map<string, typeof grabsRes.rows[number]>>();
@@ -185,6 +184,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
 
   let checked = 0, removed = 0, skipped = 0;
   const removedItems: { clientName: string; name: string; ratio: number | null; seedingMinutes: number | null; reason: string }[] = [];
+  const warnings: string[] = [];
   const errors: string[] = [];
 
   for (const row of clientsRes.rows) {
@@ -227,7 +227,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
 
       if (!metRatio && !metTime) {
         if (timeLimitMin > 0 && seedingMinutes === null) {
-          errors.push(`${row.name}/${item.name}: seed time goal (${timeLimitMin}m) cannot be evaluated because ${row.implementation} did not report seeding duration`);
+          warnings.push(`${row.name}/${item.name}: seed time goal (${timeLimitMin}m) skipped because ${row.implementation} did not report active seeding duration`);
         }
         skipped++;
         continue;
@@ -238,7 +238,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
         : `seeded ${seedingMinutes}m (goal ${timeLimitMin}m)`;
 
       try {
-        const deleteData = canSafelyDeleteTorrentData(mappings, row.id, item, filesByWork.get(grabRow.work_id) ?? []);
+        const deleteData = canSafelyDeleteTorrentData(mappings, row.id, item, allLibraryPaths);
         await client.remove(item.id, deleteData);
         removed++;
         removedItems.push({ clientName: row.name, name: item.name, ratio: item.ratio ?? null, seedingMinutes, reason });
@@ -253,7 +253,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
     }
   }
 
-  return { checked, removed, skipped, removedItems, errors };
+  return { checked, removed, skipped, removedItems, warnings, errors };
 }
 
 export type AuditedTorrent = {
@@ -282,9 +282,14 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
   const [clientsRes, indexersRes, grabsRes, filesRes] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where enabled order by name`),
     db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
-    db.query<{ client_id: string; client_item_id: string; work_id: string; work_title: string; indexer: string | null; indexer_id: string | null }>(
-      `select g.client_id, g.client_item_id, g.work_id, w.title as work_title,
-              g.release->>'indexer' as indexer, g.release->>'indexerId' as indexer_id
+    db.query<{
+      client_id: string;
+      client_item_id: string;
+      work_id: string;
+      work_title: string;
+      release: (Partial<IndexerRelease> & { indexerId?: string | null }) | null;
+    }>(
+      `select g.client_id, g.client_item_id, g.work_id, w.title as work_title, g.release
        from grab g join work w on w.id = g.work_id where g.client_item_id is not null`,
     ),
     db.query<{ work_id: string; path: string; size: string; release_title: string | null }>(
@@ -293,23 +298,32 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
   ]);
   const lookup = buildIndexerLookup(indexersRes.rows);
 
-  const grabMap = new Map<string, { workId: string; workTitle: string; indexer: string | null; indexerId: string | null }>();
+  const grabMap = new Map<string, { workId: string; workTitle: string; release: (Partial<IndexerRelease> & { indexerId?: string | null }) | null }>();
   for (const g of grabsRes.rows) {
     grabMap.set(`${g.client_id}:${g.client_item_id.toLowerCase()}`, {
       workId: g.work_id,
       workTitle: g.work_title,
-      indexer: g.indexer,
-      indexerId: g.indexer_id,
+      release: g.release,
     });
   }
 
   const fileSizes = new Set<number>();
   const fileNames = new Set<string>();
+  const workDirTotals = new Map<string, number>();
   for (const file of filesRes.rows) {
     const sz = Number(file.size);
-    if (sz > 0) fileSizes.add(sz);
+    if (sz > 0) {
+      fileSizes.add(sz);
+      const dirKey = `${file.work_id}:${dirname(file.path)}`;
+      workDirTotals.set(dirKey, (workDirTotals.get(dirKey) ?? 0) + sz);
+    }
     fileNames.add(normName(basename(file.path)));
+    const parentName = normName(basename(dirname(file.path)));
+    if (parentName.length >= 6) fileNames.add(parentName);
     if (file.release_title) fileNames.add(normName(file.release_title));
+  }
+  for (const totalSz of workDirTotals.values()) {
+    if (totalSz > 0) fileSizes.add(totalSz);
   }
 
   const clients: { id: string; name: string; implementation: string; ok: boolean; error?: string }[] = [];
@@ -328,23 +342,32 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
       continue;
     }
 
-    let trackerProbes = 0;
+    // Probe trackers with bounded concurrency (5) for up to 50 eligible torrents.
+    const probeTargets = client.trackers
+      ? items.filter((it) => !it.trackerError && (it.state === 'seeding' || it.state === 'stalled' || it.state === 'completed' || it.state === 'failed')).slice(0, 50)
+      : [];
+    const trackerErrMap = new Map<string, string>();
+    let probeCursor = 0;
+    const probeWorker = async () => {
+      while (probeCursor < probeTargets.length) {
+        const it = probeTargets[probeCursor++]!;
+        const tr = await client.trackers!(it.id).catch(() => []);
+        if (tr.length > 0 && tr.every((t) => !t.working)) {
+          const msg = tr.find((t) => t.message && UNREGISTERED_PATTERN.test(t.message))?.message
+            ?? tr.find((t) => t.message)?.message
+            ?? 'Tracker not responding / unregistered';
+          trackerErrMap.set(it.id, msg);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(5, probeTargets.length) }, () => probeWorker()));
+
     for (const item of items) {
       const grabHit = grabMap.get(`${row.id}:${item.id.toLowerCase()}`);
       const nameNorm = normName(item.name);
       const matchesLibraryFile = Boolean(grabHit) || fileNames.has(nameNorm) || (item.sizeBytes > 0 && fileSizes.has(item.sizeBytes));
 
-      let trackerErr = item.trackerError ?? null;
-      if (!trackerErr && client.trackers && trackerProbes < 50 && (item.state === 'seeding' || item.state === 'stalled' || item.state === 'completed' || item.state === 'failed')) {
-        trackerProbes++;
-        const tr = await client.trackers(item.id).catch(() => []);
-        if (tr.length > 0 && tr.every((t) => !t.working)) {
-          const msg = tr.find((t) => t.message && UNREGISTERED_PATTERN.test(t.message))?.message
-            ?? tr.find((t) => t.message)?.message
-            ?? 'Tracker not responding / unregistered';
-          trackerErr = msg;
-        }
-      }
+      const trackerErr = item.trackerError ?? trackerErrMap.get(item.id) ?? null;
 
       const isActiveDownload = item.state === 'downloading' || item.state === 'queued';
       const issue: AuditedTorrent['issue'] = trackerErr
@@ -352,8 +375,8 @@ export async function auditTorrents(db: pg.Pool, f?: typeof fetch) {
         : (!matchesLibraryFile && !isActiveDownload ? 'orphaned' : null);
 
       const seedingMinutes = item.seedingSeconds !== undefined ? Math.floor(item.seedingSeconds / 60) : null;
-      const ixOpts = lookupIndexerOpts(lookup, grabHit ? { indexerId: grabHit.indexerId, indexer: grabHit.indexer ?? undefined } : null);
-      const resolvedIndexerName = (grabHit?.indexerId && lookup.byId.get(grabHit.indexerId)?.name) ?? grabHit?.indexer ?? null;
+      const ixOpts = lookupIndexerOpts(lookup, grabHit?.release ?? null);
+      const resolvedIndexerName = (grabHit?.release?.indexerId && lookup.byId.get(grabHit.release.indexerId)?.name) ?? grabHit?.release?.indexer ?? null;
       const hnr = evaluateHitAndRun(item.ratio, seedingMinutes ?? 0, ixOpts);
 
       torrents.push({
@@ -429,22 +452,36 @@ export async function findCrossSeeds(db: pg.Pool, workId: string, f?: typeof fet
   if (!file) throw Object.assign(new Error('This title has no library file to cross-seed'), { statusCode: 400 });
 
   const fileSize = Number(file.size);
-  const { rows: grabbed } = await db.query<{ indexer: string | null; indexer_id: string | null }>(
-    `select distinct release->>'indexer' as indexer, release->>'indexerId' as indexer_id from grab where work_id = $1`,
-    [workId],
-  );
+  const [{ rows: grabbed }, { rows: blockedRows }] = await Promise.all([
+    db.query<{ indexer: string | null; indexer_id: string | null }>(
+      `select distinct release->>'indexer' as indexer, release->>'indexerId' as indexer_id from grab where work_id = $1`,
+      [workId],
+    ),
+    db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [workId]),
+  ]);
   const existingIndexers = new Set(grabbed.map((g) => g.indexer).filter(Boolean));
   const existingIndexerIds = new Set(grabbed.map((g) => g.indexer_id).filter(Boolean));
+  const blockedTitles = new Set(blockedRows.map((b) => b.title.toLowerCase()));
+
+  const localParsed = parse(file.release_title || basename(file.path).replace(/\.[^.]+$/, ''));
+  const workTitleNorm = normName(work.title);
 
   const indexers = (await activeIndexers(db, 'interactive')).filter((i) => i.implementation === 'torznab');
   const query = work.kind === 'movie'
     ? { type: 'movie' as const, q: work.year ? `${work.title} ${work.year}` : work.title, imdbId: work.imdb ?? undefined }
     : work.kind === 'series'
-      ? { type: 'tvsearch' as const, q: work.title, tvdbId: work.tvdb ? Number(work.tvdb) : undefined }
+      ? {
+          type: 'tvsearch' as const,
+          q: work.title,
+          tvdbId: work.tvdb ? Number(work.tvdb) : undefined,
+          ...(localParsed.season !== undefined ? { season: localParsed.season } : {}),
+          ...(localParsed.episodes?.length === 1 ? { episode: localParsed.episodes[0] } : {}),
+        }
       : { type: 'music' as const, q: work.title };
 
   const localNorm = normName(file.release_title || basename(file.path).replace(/\.[^.]+$/, ''));
   const matches: CrossSeedMatch[] = [];
+  const seenKeys = new Set<string>();
   let searchedIndexers = 0;
 
   for (const ix of indexers) {
@@ -465,32 +502,46 @@ export async function findCrossSeeds(db: pg.Pool, workId: string, f?: typeof fet
     }
     for (const rel of releases) {
       if (rel.protocol !== 'torrent') continue;
+      if (blockedTitles.has(rel.title.toLowerCase())) continue;
+      const dedupeKey = rel.infoHash?.toLowerCase() || rel.downloadUrl;
+      if (seenKeys.has(dedupeKey)) continue;
+
       const relSize = rel.sizeBytes ?? 0;
       const delta = fileSize > 0 && relSize > 0 ? Math.abs(relSize - fileSize) : Number.POSITIVE_INFINITY;
       const deltaPct = fileSize > 0 && Number.isFinite(delta) ? (delta / fileSize) * 100 : 100;
       const relNorm = normName(rel.title);
+      const relParsed = parse(rel.title);
+      const relTitleNorm = normName(relParsed.title);
+      const titleMatches = !workTitleNorm || relTitleNorm === workTitleNorm || relNorm.includes(workTitleNorm);
+      const epMatches = work.kind !== 'series'
+        || (localParsed.season === undefined
+          ? true
+          : relParsed.season === localParsed.season
+            && (!localParsed.episodes?.length || Boolean(relParsed.episodes?.some((e) => localParsed.episodes!.includes(e)))));
 
       let matchKind: CrossSeedMatch['matchKind'] | null = null;
-      if (fileSize > 0 && relSize > 0 && delta <= 4096) {
+      if (fileSize > 0 && relSize > 0 && delta <= 4096 && titleMatches && epMatches) {
         matchKind = 'exact-size';
-      } else if (fileSize > 0 && relSize > 0 && deltaPct <= 0.5) {
-        matchKind = 'near-size';
       } else if (localNorm.length >= 12 && relNorm === localNorm) {
         matchKind = 'release-name';
+      } else if (fileSize > 0 && relSize > 0 && deltaPct <= 0.5 && titleMatches && epMatches) {
+        matchKind = 'near-size';
       }
 
       if (matchKind) {
+        seenKeys.add(dedupeKey);
         matches.push({
           release: rel,
           matchKind,
-          sizeDeltaBytes: Number.isFinite(delta) ? delta : 0,
-          sizeDeltaPct: Number.isFinite(deltaPct) ? Number(deltaPct.toFixed(3)) : 0,
+          sizeDeltaBytes: Number.isFinite(delta) ? delta : Number.MAX_SAFE_INTEGER,
+          sizeDeltaPct: Number.isFinite(deltaPct) ? Number(deltaPct.toFixed(3)) : 100,
         });
       }
     }
   }
 
-  matches.sort((a, b) => a.sizeDeltaBytes - b.sizeDeltaBytes);
+  const MATCH_RANK: Record<CrossSeedMatch['matchKind'], number> = { 'exact-size': 0, 'release-name': 1, 'near-size': 2 };
+  matches.sort((a, b) => MATCH_RANK[a.matchKind] - MATCH_RANK[b.matchKind] || a.sizeDeltaBytes - b.sizeDeltaBytes);
   return {
     work: { id: work.id, title: work.title, year: work.year, kind: work.kind },
     file: { id: file.id, path: file.path, sizeBytes: fileSize, releaseTitle: file.release_title },
@@ -532,8 +583,26 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         [req.params.clientId],
       );
       if (!row) return reply.code(404).send({ error: 'Download client not found' });
-      const deleteData = req.query.deleteData === 'true';
-      await clientFor(row, f).remove(req.params.hash, deleteData);
+      const client = clientFor(row, f);
+      const wantDeleteData = req.query.deleteData === 'true';
+      let deleteData = wantDeleteData;
+      if (wantDeleteData) {
+        const [items, mappings, filesRes, rootsRes] = await Promise.all([
+          client.list().catch(() => [] as QueueItem[]),
+          pathMappings(db),
+          db.query<{ path: string }>(`select path from file`),
+          db.query<{ path: string }>(`select path from root_folder`),
+        ]);
+        const targetItem = items.find((it) => it.id.toLowerCase() === req.params.hash.toLowerCase());
+        const libPaths = [...filesRes.rows.map((r) => r.path), ...rootsRes.rows.map((r) => r.path)];
+        if (!targetItem || !canSafelyDeleteTorrentData(mappings, row.id, targetItem, libPaths)) {
+          return reply.code(409).send({
+            error: 'Refused to delete torrent data because this torrent points to or overlaps a library folder. Remove the torrent without deleting data instead.',
+          });
+        }
+        deleteData = true;
+      }
+      await client.remove(req.params.hash, deleteData);
       await logActivity(db, {
         kind: 'seeding',
         message: `Removed torrent ${req.params.hash.slice(0, 12)} from ${row.name}${deleteData ? ' (with data)' : ' (kept data)'}`,
@@ -556,7 +625,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         required: ['downloadUrl', 'title'],
         additionalProperties: false,
         properties: {
-          downloadUrl: { type: 'string', minLength: 1, maxLength: 2000 },
+          downloadUrl: { type: 'string', minLength: 1, maxLength: 2000, pattern: '^(https?://|magnet:)' },
           title: { type: 'string', minLength: 1, maxLength: 500 },
           workId: { type: 'string', format: 'uuid' },
           fileId: { type: 'string', format: 'uuid' },
@@ -618,15 +687,55 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
             // Try staging a hardlink inside a client-visible mapped directory so the client can hash-verify existing bytes.
             let stagedRemote: string | undefined;
             try {
+              const { rows: siblingFiles } = await db.query<{ path: string }>(
+                `select path from file where work_id = $1`,
+                [file.work_id],
+              );
+              const fileDir = dirname(file.path);
+              const filesToStage = siblingFiles
+                .map((sf) => sf.path)
+                .filter((p) => dirname(p) === fileDir);
+              if (!filesToStage.includes(file.path)) filesToStage.unshift(file.path);
+
               await access(file.path);
+              // Only sweep unreferenced stale staging folders when we can verify active torrents across enabled torrent clients.
+              let activeLocalPaths: string[] | null = [];
+              for (const tc of torrentClients) {
+                try {
+                  const tcItems = await clientFor(tc, f).list();
+                  for (const t of tcItems) {
+                    if (t.savePath) activeLocalPaths.push(normPath(mapPath(mappings, tc.id, t.savePath)));
+                    if (t.contentPath) activeLocalPaths.push(normPath(mapPath(mappings, tc.id, t.contentPath)));
+                  }
+                } catch {
+                  // Cannot verify active torrents reliably; skip stale sweep to avoid deleting active seeds.
+                  activeLocalPaths = null;
+                  break;
+                }
+              }
+              const staleCutoff = Date.now() - 30 * 86_400_000;
               for (const m of clientMappings) {
-                const stagingDir = join(trimSlash(m.local), '.muse-cross-seed', file.work_id);
-                const stagedFile = join(stagingDir, basename(file.path));
+                const crossRoot = join(trimSlash(m.local), '.muse-cross-seed');
+                if (activeLocalPaths !== null) {
+                  for (const ent of await readdir(crossRoot, { withFileTypes: true }).catch(() => [])) {
+                    if (!ent.isDirectory() || ent.name === file.work_id) continue;
+                    const full = join(crossRoot, ent.name);
+                    const fullNorm = normPath(full);
+                    const isActiveSeed = activeLocalPaths.some((p) => p === fullNorm || p.startsWith(`${fullNorm}/`));
+                    if (isActiveSeed) continue;
+                    const st = await lstat(full).catch(() => null);
+                    if (st && st.mtimeMs < staleCutoff) await rm(full, { recursive: true, force: true }).catch(() => undefined);
+                  }
+                }
+                const stagingDir = join(crossRoot, file.work_id);
                 try {
                   await mkdir(stagingDir, { recursive: true });
-                  await link(file.path, stagedFile).catch((err: NodeJS.ErrnoException) => {
-                    if (err.code !== 'EEXIST') throw err;
-                  });
+                  for (const srcPath of filesToStage) {
+                    const stagedFile = join(stagingDir, basename(srcPath));
+                    await link(srcPath, stagedFile).catch((err: NodeJS.ErrnoException) => {
+                      if (err.code !== 'EEXIST') throw err;
+                    });
+                  }
                   stagedRemote = remotePathFor(mappings, target.id, stagingDir);
                   break;
                 } catch {

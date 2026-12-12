@@ -64,7 +64,7 @@ export async function canQueryIndexer(
     [indexerId],
   );
   if (!row) return { allowed: true };
-  if (row.cooldown_until && row.cooldown_until.getTime() > Date.now()) {
+  if (kind === 'api' && row.cooldown_until && row.cooldown_until.getTime() > Date.now()) {
     const mins = Math.max(1, Math.ceil((row.cooldown_until.getTime() - Date.now()) / 60_000));
     return { allowed: false, reason: `Cooling down (${mins}m remaining after repeated errors)` };
   }
@@ -101,6 +101,7 @@ export async function reserveIndexerSlot(
   );
   const col = kind === 'api' ? 'requests_today' : 'grabs_today';
   const otherCol = kind === 'api' ? 'grabs_today' : 'requests_today';
+  const cooldownClause = kind === 'api' ? 'and (cooldown_until is null or cooldown_until <= now())' : '';
   const { rowCount } = await db.query(
     `update indexer_health
      set ${col} = case when day = (now() at time zone 'utc')::date then ${col} + 1 else 1 end,
@@ -108,7 +109,7 @@ export async function reserveIndexerSlot(
          day = (now() at time zone 'utc')::date,
          updated_at = now()
      where indexer_id = $1
-       and (cooldown_until is null or cooldown_until <= now())
+       ${cooldownClause}
        and ($2::int <= 0 or (case when day = (now() at time zone 'utc')::date then ${col} else 0 end) < $2::int)`,
     [indexerId, limit],
   );
@@ -208,6 +209,9 @@ export async function listIndexerHealth(db: pg.Pool): Promise<IndexerHealthRow[]
     implementation: string;
     enabled: boolean;
     options: Record<string, unknown>;
+    disabled_until: Date | null;
+    failures: number | null;
+    idx_last_error: string | null;
     same_day: boolean | null;
     requests_today: number | null;
     grabs_today: number | null;
@@ -217,7 +221,7 @@ export async function listIndexerHealth(db: pg.Pool): Promise<IndexerHealthRow[]
     cooldown_until: Date | null;
     last_success_at: Date | null;
   }>(
-    `select i.id, i.name, i.implementation, i.enabled, i.options,
+    `select i.id, i.name, i.implementation, i.enabled, i.options, i.disabled_until, i.failures, i.last_error as idx_last_error,
             (h.day = (now() at time zone 'utc')::date) as same_day,
             h.requests_today, h.grabs_today, h.consecutive_failures, h.avg_latency_ms,
             h.last_error, h.cooldown_until, h.last_success_at
@@ -233,7 +237,11 @@ export async function listIndexerHealth(db: pg.Pool): Promise<IndexerHealthRow[]
     const grabs = r.same_day ? (r.grabs_today ?? 0) : 0;
     const apiLimit = Number(opts.dailyApiLimit ?? 0);
     const grabLimit = Number(opts.dailyGrabLimit ?? 0);
-    const inCooldown = Boolean(r.cooldown_until && r.cooldown_until.getTime() > now);
+    const effectiveCooldownMs = Math.max(
+      r.cooldown_until?.getTime() ?? 0,
+      r.disabled_until?.getTime() ?? 0,
+    );
+    const inCooldown = effectiveCooldownMs > now;
     const overBudget = (apiLimit > 0 && reqs >= apiLimit) || (grabLimit > 0 && grabs >= grabLimit);
     const status: IndexerHealthRow['status'] = !r.enabled
       ? 'disabled'
@@ -251,10 +259,10 @@ export async function listIndexerHealth(db: pg.Pool): Promise<IndexerHealthRow[]
       dailyApiLimit: apiLimit,
       grabsToday: grabs,
       dailyGrabLimit: grabLimit,
-      consecutiveFailures: r.consecutive_failures ?? 0,
+      consecutiveFailures: Math.max(r.consecutive_failures ?? 0, r.failures ?? 0),
       avgLatencyMs: r.avg_latency_ms ?? 0,
-      lastError: r.last_error,
-      cooldownUntil: inCooldown && r.cooldown_until ? r.cooldown_until.toISOString() : null,
+      lastError: r.last_error ?? r.idx_last_error,
+      cooldownUntil: inCooldown ? new Date(effectiveCooldownMs).toISOString() : null,
       lastSuccessAt: r.last_success_at ? r.last_success_at.toISOString() : null,
       status,
     };

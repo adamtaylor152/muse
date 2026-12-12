@@ -157,7 +157,8 @@ export class SabnzbdClient implements DownloadClient {
     } catch {
       // Old versions answer errors in plain text, e.g. "error: API Key Incorrect".
       if (/api key/i.test(text)) throw new Error(await this.diagnoseAuthError());
-      throw new Error(text.trim() || 'SABnzbd returned an empty response');
+      const cleaned = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+      throw new Error(cleaned || 'SABnzbd returned an invalid non-JSON response');
     }
     if (json.status === false || json.error) {
       const msg = json.error ?? 'SABnzbd rejected the request';
@@ -399,10 +400,8 @@ export class SabnzbdClient implements DownloadClient {
   }
 
   async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
-    // SABnzbd treats 1..100 as % of bandwidth_max, `<N>K` as absolute KB/s, and `0` as unlimited.
-    const value = limited
-      ? (limitKbps > 0 ? `${limitKbps}K` : '25')
-      : (limitKbps > 0 ? '0' : '100');
+    // SABnzbd treats `<N>K` as absolute KB/s and `0` as unlimited (works even when bandwidth_max is unset).
+    const value = limited ? `${limitKbps > 0 ? limitKbps : 2000}K` : '0';
     await this.api({ mode: 'config', name: 'speedlimit', value });
   }
 }

@@ -67,15 +67,92 @@ export const isSealed = (value: string) => value.startsWith(PREFIX);
 export const SECRET_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$/i;
 // Additional keys that are secrets inside integration/notification configs when redacting API responses.
 export const REDACT_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$|^auth$|^headers$|^urls$|^key$/i;
+// URL fields that may embed credentials (userinfo or query secrets) and should be sealed when sensitive and redacted on read.
+const SENSITIVE_URL_KEYS = /^(url|proxyUrl|flaresolverrUrl)$/i;
+const SENSITIVE_QUERY_PARAM = /^(apikey|api_key|token|password|secret|pass|key)$/i;
 
-const walk = (v: unknown, f: (s: string) => string, under = false): unknown =>
-  typeof v === 'string' ? (under ? f(v) : v)
+/** Returns true if a URL string embeds HTTP Basic credentials or sensitive query parameters. */
+export function hasUrlCredentials(raw: string): boolean {
+  if (!/^https?:\/\//i.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    if (u.username || u.password) return true;
+    for (const k of u.searchParams.keys()) {
+      if (SENSITIVE_QUERY_PARAM.test(k)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Redacts embedded password/userinfo and sensitive query parameters from a URL string for safe API output. */
+export function redactUrlCredentials(raw: string): string {
+  if (!/^https?:\/\//i.test(raw)) return raw;
+  try {
+    const u = new URL(raw);
+    let changed = false;
+    if (u.password) {
+      u.password = '***';
+      changed = true;
+    } else if (u.username) {
+      u.username = '***';
+      changed = true;
+    }
+    for (const k of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_PARAM.test(k)) {
+        u.searchParams.set(k, '***');
+        changed = true;
+      }
+    }
+    return changed ? u.toString() : raw;
+  } catch {
+    return raw;
+  }
+}
+
+/** Strips any embedded `?apikey=` (case-insensitive) from a settings `url` and moves it into `settings.apiKey` when unset. */
+export function normalizeSettingsUrlSecrets(settings: Record<string, unknown>): Record<string, unknown> {
+  const rawUrl = typeof settings.url === 'string' ? settings.url.trim() : '';
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return settings;
+  try {
+    const u = new URL(rawUrl);
+    let embeddedKey = '';
+    const keysToDelete: string[] = [];
+    for (const [k, v] of u.searchParams.entries()) {
+      if (k.toLowerCase() === 'apikey') {
+        if (!embeddedKey && v.trim()) embeddedKey = v.trim();
+        keysToDelete.push(k);
+      }
+    }
+    if (!keysToDelete.length) return settings;
+    for (const k of keysToDelete) u.searchParams.delete(k);
+    const existingKey = typeof settings.apiKey === 'string' ? settings.apiKey.trim() : '';
+    return {
+      ...settings,
+      url: u.toString(),
+      ...(!existingKey && embeddedKey ? { apiKey: embeddedKey } : {}),
+    };
+  } catch {
+    return settings;
+  }
+}
+
+const walk = (v: unknown, f: (s: string, key?: string, under?: boolean) => string, under = false, key?: string): unknown =>
+  typeof v === 'string' ? (under || (key && SENSITIVE_URL_KEYS.test(key)) ? f(v, key, under) : v)
   : Array.isArray(v) ? v.map((x) => walk(x, f, under))
-  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, f, under || SECRET_KEYS.test(k))]))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, f, under || SECRET_KEYS.test(k), k)]))
   : v;
 
-/** Seal every secret field (any depth) before saving settings. Already-sealed values stay as they are. */
-export const sealFields = <T>(settings: T): T => walk(settings, (s) => (s && !isSealed(s) ? seal(s) : s)) as T;
+/** Seal every secret field (and any URL field carrying credentials) before saving. Already-sealed values stay as they are. */
+export const sealFields = <T>(settings: T): T =>
+  walk(settings, (s, k, under) => {
+    if (!s || isSealed(s)) return s;
+    if (!under && k && SENSITIVE_URL_KEYS.test(k) && !SECRET_KEYS.test(k)) {
+      return hasUrlCredentials(s) ? seal(s) : s;
+    }
+    return seal(s);
+  }) as T;
 /** The reverse; run on every jsonb value read (app.ts), so code using settings sees plain values. */
 export const openFields = (v: unknown) => walk(v, (s) => (isSealed(s) ? unseal(s) : s));
 

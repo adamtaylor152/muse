@@ -48,6 +48,7 @@ export class RTorrentClient implements DownloadClient {
   private readonly endpoint: string;
   private readonly settings: ClientSettings;
   private readonly fetchFn: FetchFn;
+  private useDigest = false;
 
   constructor(settings: ClientSettings) {
     this.settings = settings;
@@ -59,15 +60,20 @@ export class RTorrentClient implements DownloadClient {
 
   private async call(method: string, ...params: XmlRpcValue[]): Promise<XmlRpcValue> {
     const body = encodeCall(method, params);
+    const initialHeaders: Record<string, string> = {
+      'content-type': 'text/xml',
+      ...(this.useDigest ? {} : basicAuth(this.settings.username, this.settings.password)),
+    };
     let res = await send(this.fetchFn, this.endpoint, {
       method: 'POST',
-      headers: { 'content-type': 'text/xml', ...basicAuth(this.settings.username, this.settings.password) },
+      headers: initialHeaders,
       body,
     });
     // Support HTTP Digest authentication (common on seedboxes / Nginx reverse proxies).
     if (res.status === 401 && (this.settings.username || this.settings.password)) {
       const challenge = res.headers.get('www-authenticate') ?? '';
       if (/^digest\s+/i.test(challenge)) {
+        this.useDigest = true;
         const u = new URL(this.endpoint);
         const digest = buildDigestAuthHeader(challenge, {
           method: 'POST',
@@ -124,13 +130,55 @@ export class RTorrentClient implements DownloadClient {
     };
   }
 
+  /** Retries post-load XML-RPC calls briefly because rTorrent registers `load.normal`/`load.raw` hashes asynchronously. */
+  private async callAfterLoad(method: string, ...params: XmlRpcValue[]): Promise<XmlRpcValue> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        return await this.call(method, ...params);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/could not find info-hash|-501/i.test(msg)) throw err;
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, Math.min(50 * (attempt + 1), 250)));
+      }
+    }
+    throw lastErr;
+  }
+
   async add(req: AddRequest): Promise<{ id: string }> {
     const src = await resolveTorrent(req, this.fetchFn);
-    const commands: string[] = [];
-    if (req.category) commands.push(`d.custom1.set=${encodeURIComponent(req.category)}`);
-    if (req.savePath) commands.push(`d.directory.set="${req.savePath.replace(/"/g, '')}"`);
-    if (src.kind === 'magnet') await this.call(req.paused ? 'load.normal' : 'load.start', '', src.uri, ...commands);
-    else await this.call(req.paused ? 'load.raw' : 'load.raw_start', '', src.data, ...commands);
+    const hash = src.hash.toUpperCase();
+    // Always load paused first and apply category/directory via typed XML-RPC <string> calls so untrusted paths
+    // or categories can never be parsed as rTorrent command syntax (preventing command injection).
+    if (src.kind === 'magnet') await this.call('load.normal', '', src.uri);
+    else await this.call('load.raw', '', src.data);
+
+    let firstPostLoad = true;
+    const postCall = (method: string, ...params: XmlRpcValue[]) => {
+      if (firstPostLoad) {
+        firstPostLoad = false;
+        return this.callAfterLoad(method, ...params);
+      }
+      return this.call(method, ...params);
+    };
+
+    try {
+      if (req.category) await postCall('d.custom1.set', hash, encodeURIComponent(req.category));
+      if (req.savePath) {
+        try {
+          await postCall('d.directory.set', hash, req.savePath);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Duplicate torrent already open/seeding cannot change directory; treat as non-fatal.
+          if (!/cannot change directory on an open download/i.test(msg)) throw err;
+        }
+      }
+      if (!req.paused) await postCall('d.start', hash);
+    } catch (err) {
+      await this.call('d.erase', hash).catch(() => undefined);
+      throw err;
+    }
     return { id: src.hash };
   }
 
@@ -167,7 +215,8 @@ export class RTorrentClient implements DownloadClient {
       if (label) item.category = safeDecode(String(label));
       if (message) item.errorMessage = String(message);
       const finishedSec = finishedAt !== undefined ? Number(finishedAt) : 0;
-      if (Number(complete) === 1 && Number.isFinite(finishedSec) && finishedSec > 0) {
+      // Only report elapsed seed time while the torrent is actively seeding (not paused/stopped).
+      if (Number(complete) === 1 && Number(active) === 1 && Number(open) === 1 && Number.isFinite(finishedSec) && finishedSec > 0) {
         item.seedingSeconds = Math.max(0, nowSec - finishedSec);
       }
       return item;

@@ -211,7 +211,10 @@ export class DelugeClient implements DownloadClient {
   async add(req: AddRequest): Promise<{ id: string }> {
     const src = await resolveTorrent(req, this.fetchFn);
     const options: Record<string, unknown> = { add_paused: Boolean(req.paused) };
-    if (req.savePath) options.download_location = req.savePath;
+    if (req.savePath) {
+      options.download_location = req.savePath;
+      options.move_completed = false;
+    }
     if (req.seedRatioLimit !== undefined && req.seedRatioLimit > 0) {
       options.stop_at_ratio = true;
       options.stop_ratio = req.seedRatioLimit;
@@ -265,7 +268,7 @@ export class DelugeClient implements DownloadClient {
     const st = await this.call<Pick<DeTorrent, 'trackers' | 'tracker_status'> | null>('core.get_torrent_status', [id, ['trackers', 'tracker_status']]);
     const list = st?.trackers ?? [];
     const statusText = st?.tracker_status?.trim() || '';
-    const isError = Boolean(statusText && /error|unregistered|failure|timed out|not found|banned|invalid/i.test(statusText));
+    const isError = Boolean(statusText && /error|unregistered|not registered|deleted|dead|truncated|failure|timed out|not found|banned|invalid/i.test(statusText));
     return list
       .filter((t) => /^https?:|^udp:/i.test(t.url))
       .map((t) => ({

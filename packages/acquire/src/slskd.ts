@@ -161,8 +161,17 @@ export function decodeSlskdUrl(url: string): { username: string; files: { filena
     const username = decodeURIComponent(u.hostname || u.pathname.replace(/^\/+/, ''));
     const raw = u.searchParams.get('f');
     if (!username || !raw) return null;
-    const files = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { filename: string; size: number }[];
-    if (!Array.isArray(files) || !files.length) return null;
+    const rawFiles = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as unknown;
+    if (!Array.isArray(rawFiles) || !rawFiles.length) return null;
+    const files: { filename: string; size: number }[] = [];
+    for (const entry of rawFiles) {
+      if (!entry || typeof entry !== 'object') return null;
+      const { filename, size } = entry as { filename?: unknown; size?: unknown };
+      if (typeof filename !== 'string' || !filename.trim() || typeof size !== 'number' || !Number.isFinite(size) || size < 0) {
+        return null;
+      }
+      files.push({ filename, size });
+    }
     return { username, files };
   } catch {
     return null;
@@ -618,10 +627,11 @@ export class SlskdClient implements DownloadClient {
     const lookupText = await lookupRes.text();
     const user = (lookupText ? JSON.parse(lookupText) : null) as RawTransferUser | null;
     if (!user) return;
+    const targetLower = target.toLowerCase();
     for (const dir of user.directories ?? []) {
-      const normDir = normPath(dir.directory);
+      const normDirLower = normPath(dir.directory).toLowerCase();
       for (const f of dir.files ?? []) {
-        if (f.id && (normPath(f.filename) === target || normDir === target)) {
+        if (f.id && (normPath(f.filename).toLowerCase() === targetLower || normDirLower === targetLower)) {
           const delRes = await send(
             this.#fetch,
             `${this.#base}/api/v0/transfers/downloads/${encodeURIComponent(username)}/${encodeURIComponent(f.id)}?remove=true`,

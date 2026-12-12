@@ -57,13 +57,13 @@ test('Streaming-aware Download Throttling: toggles qBittorrent/SABnzbd on remote
     assert.equal(s1?.limited, true);
     assert.equal(s1?.clientsUpdated, 2);
     assert.equal(qbitAltMode, 1);
-    assert.ok(calls.some((c) => c.includes('sab.local') && c.includes('speedlimit') && c.includes('value=25')));
+    assert.ok(calls.some((c) => c.includes('sab.local') && c.includes('speedlimit') && c.includes('value=2000K')));
 
     // No active streams restores full speed!
     const s2 = await syncStreamThrottle(db, [], mockFetch);
     assert.equal(s2?.limited, false);
     assert.equal(qbitAltMode, 0);
-    assert.ok(calls.some((c) => c.includes('sab.local') && c.includes('speedlimit') && c.includes('value=100')));
+    assert.ok(calls.some((c) => c.includes('sab.local') && c.includes('speedlimit') && c.includes('value=0')));
 
     // GET / POST /api/downloads/throttle manual override works
     const manual = await app.inject({ method: 'POST', url: '/api/downloads/throttle', payload: { limited: true } });

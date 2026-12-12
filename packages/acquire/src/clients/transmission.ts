@@ -110,7 +110,11 @@ export class TransmissionClient implements DownloadClient {
   }
 
   test(): Promise<TestResult> {
-    return runTest(async () => (await this.rpc<{ version?: string }>('session-get', { fields: ['version'] })).version);
+    return runTest(async () => {
+      const session = await this.rpc<{ version?: string; 'rpc-version'?: number }>('session-get', { fields: ['version', 'rpc-version'] });
+      if (typeof session['rpc-version'] === 'number') this.rpcVersion = session['rpc-version'];
+      return session.version;
+    });
   }
 
   async inspect(category?: string): Promise<ClientInfo> {
@@ -179,17 +183,36 @@ export class TransmissionClient implements DownloadClient {
     };
   }
 
+  private rpcVersionProbed = false;
+
+  private async ensureRpcVersion(): Promise<number | undefined> {
+    if (this.rpcVersion !== undefined || this.rpcVersionProbed) return this.rpcVersion;
+    this.rpcVersionProbed = true;
+    try {
+      const session = await this.rpc<{ 'rpc-version'?: number }>('session-get', { fields: ['rpc-version'] });
+      if (typeof session['rpc-version'] === 'number') this.rpcVersion = session['rpc-version'];
+    } catch {
+      // Older or mocked endpoints may omit session-get fields; fall back to conservative defaults.
+    }
+    return this.rpcVersion;
+  }
+
   async add(req: AddRequest): Promise<{ id: string }> {
     const src = await resolveTorrent(req, this.fetchFn);
+    const ver = req.category ? await this.ensureRpcVersion() : this.rpcVersion;
     const args: Record<string, unknown> = src.kind === 'magnet' ? { filename: src.uri } : { metainfo: toBase64(src.data) };
     if (req.savePath) args['download-dir'] = req.savePath;
     if (req.paused) args.paused = true;
-    if (req.category && (this.rpcVersion === undefined || this.rpcVersion >= 16)) args.labels = [req.category];
+    // Transmission 4.0+ (RPC v17+) supports `labels` in torrent-add; 3.x (RPC v16) requires a follow-up torrent-set.
+    if (req.category && (ver === undefined || ver >= 17)) args.labels = [req.category];
     if (req.priority !== undefined) args.bandwidthPriority = req.priority;
     const out = await this.rpc<Record<string, { hashString?: string; id?: number } | undefined>>('torrent-add', args);
     const added = out['torrent-added'] ?? out['torrent-duplicate'];
     const hash = (added?.hashString ?? src.hash).toLowerCase();
     const setArgs: Record<string, unknown> = {};
+    if (req.category && ver === 16) {
+      setArgs.labels = [req.category];
+    }
     if (req.seedRatioLimit !== undefined && req.seedRatioLimit > 0) {
       setArgs.seedRatioMode = 1;
       setArgs.seedRatioLimit = req.seedRatioLimit;
@@ -205,11 +228,12 @@ export class TransmissionClient implements DownloadClient {
   }
 
   async list(category?: string): Promise<QueueItem[]> {
-    const fields = this.rpcVersion !== undefined && this.rpcVersion < 16
+    const ver = category ? await this.ensureRpcVersion() : this.rpcVersion;
+    const fields = ver !== undefined && ver < 16
       ? FIELDS.filter((f) => f !== 'labels')
       : FIELDS;
     const { torrents } = await this.rpc<{ torrents: TrTorrent[] }>('torrent-get', { fields });
-    const canFilterLabels = this.rpcVersion === undefined || this.rpcVersion >= 16;
+    const canFilterLabels = ver === undefined || ver >= 16;
     return torrents
       .filter((t) => !category || !canFilterLabels || t.labels?.includes(category))
       .map((t) => {
