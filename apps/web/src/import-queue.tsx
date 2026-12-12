@@ -1,6 +1,6 @@
-// Shared multi-service API key collector, sequential background import queue monitor, and global progress banner.
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { api, useApi, useLive } from './api.ts';
+// Shared multi-service API key collector, sequential background import queue monitor, top setup banner, and next-login celebration.
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { api, bytes, useApi, useLive } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { StatusPill } from './settings.tsx';
@@ -89,10 +89,55 @@ export type ImportQueueItem = {
   updatedAt: string;
 };
 
+export type ImportCelebrationService = {
+  id: string;
+  app: ImportAppId;
+  label: string;
+  worksCreated: number;
+  worksMatched: number;
+  files: number;
+  plays: number;
+  requests: number;
+  indexers: number;
+  downloadClients: number;
+  elapsedSeconds: number;
+};
+
+export type ImportCelebration = {
+  id: string;
+  completedAt: string;
+  dismissedAt: string | null;
+  elapsedSeconds: number;
+  services: ImportCelebrationService[];
+  totals: {
+    services: number;
+    movies: number;
+    series: number;
+    artists: number;
+    albums: number;
+    files: number;
+    importedFiles: number;
+    plays: number;
+    requests: number;
+    indexers: number;
+    downloadClients: number;
+    totalSizeBytes: number;
+  };
+};
+
+export type ConnectedServersSummary = {
+  plex: number;
+  jellyfin: number;
+  emby: number;
+  subsonic: number;
+};
+
 export type ImportQueueSnapshot = {
   revision?: number;
   paused: boolean;
   activeId: string | null;
+  celebration?: ImportCelebration | null;
+  connectedServers?: ConnectedServersSummary;
   summary: {
     total: number;
     queued: number;
@@ -271,6 +316,9 @@ export function useImportQueue(enabled = true) {
       return;
     }
     void reload();
+    const onSignedIn = () => { void reload(); };
+    window.addEventListener('muse:signed-in', onSignedIn);
+    return () => { window.removeEventListener('muse:signed-in', onSignedIn); };
   }, [enabled, reload, applySnapshot]);
 
   useLive(
@@ -1200,25 +1248,109 @@ export function ImportQueuePanel({
   );
 }
 
-/** Compact non-intrusive global progress bar shown in the main Shell for admins while background imports run. */
-export function ImportQueueBanner() {
+const SAW_ACTIVE_KEY = 'muse.import.sawActive';
+const OPEN_CELEBRATION_EVENT = 'muse:open-import-celebration';
+
+const readSawActive = () => {
+  try { return sessionStorage.getItem(SAW_ACTIVE_KEY) === '1'; } catch { return false; }
+};
+
+const writeSawActive = (active: boolean) => {
+  try {
+    if (active) sessionStorage.setItem(SAW_ACTIVE_KEY, '1');
+    else sessionStorage.removeItem(SAW_ACTIVE_KEY);
+  } catch { /* ignore storage errors */ }
+};
+
+const NUDGE_APP_LABELS: Record<ImportAppId, string> = {
+  sonarr: 'Sonarr',
+  radarr: 'Radarr',
+  lidarr: 'Lidarr',
+  seerr: 'Seerr',
+  tautulli: 'Tautulli',
+};
+
+const NUDGE_APP_ORDER: ImportAppId[] = ['sonarr', 'radarr', 'lidarr', 'seerr', 'tautulli'];
+
+export type ImportQueueBannerProps = {
+  mode?: 'app' | 'wizard';
+  queue?: ImportQueueSnapshot | null;
+  onQueueChange?: (next: ImportQueueSnapshot) => void;
+  currentStep?: string;
+  onJumpStep?: (step: 'import' | 'server') => void;
+};
+
+/**
+ * Temporary full-width top banner with live progress bar shown during first-time setup and across the app
+ * while background imports run. Encourages connecting Plex, Jellyfin / Emby, or additional *arr apps,
+ * and flips to a live completion strip when imports finish in the current tab.
+ */
+export function ImportQueueBanner({
+  mode = 'app',
+  queue: externalQueue,
+  onQueueChange,
+  currentStep,
+  onJumpStep,
+}: ImportQueueBannerProps) {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const { queue, setQueue } = useImportQueue(admin);
-  const [dismissedAt, setDismissedAt] = useState<string | null>(null);
+  const managed = externalQueue !== undefined;
+  const internal = useImportQueue(admin && !managed);
+  const queue = managed ? externalQueue : internal.queue;
+  const setQueue = useCallback(
+    (next: ImportQueueSnapshot) => {
+      if (managed) onQueueChange?.(next);
+      else internal.setQueue(next);
+    },
+    [managed, onQueueChange, internal],
+  );
+
+  const [minimized, setMinimized] = useState(false);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const sawActiveRef = useRef(readSawActive());
 
-  if (!admin || !queue) return null;
-  const { summary, items, paused } = queue;
-  const hasWork = summary.running > 0 || summary.queued > 0 || summary.paused > 0;
-  const hasFailure = !hasWork && summary.failed > 0;
-  if (!hasWork && !hasFailure) return null;
+  const summary = queue?.summary;
+  const hasWork = Boolean(summary && (summary.running > 0 || summary.queued > 0 || summary.paused > 0));
+  const hasFailure = Boolean(summary && !hasWork && summary.failed > 0);
+  const celebration = queue?.celebration ?? null;
 
-  const latestKey = `${summary.running}:${summary.queued}:${summary.failed}:${summary.completed}`;
-  if (hasFailure && dismissedAt === latestKey) return null;
+  useEffect(() => {
+    if (hasWork) {
+      sawActiveRef.current = true;
+      writeSawActive(true);
+    }
+  }, [hasWork]);
 
-  const active = items.find((i) => i.status === 'running') ?? items.find((i) => i.status === 'queued') ?? items.find((i) => i.status === 'paused') ?? items.find((i) => i.status === 'failed');
+  if (!admin || !queue || !summary) return null;
+
+  // Show green live-completion banner when imports finished during this visit (next login auto-opens the modal instead).
+  const showLiveComplete = Boolean(!hasWork && !hasFailure && celebration && sawActiveRef.current);
+  if (!hasWork && !hasFailure && !showLiveComplete) return null;
+
+  const stateKey = showLiveComplete
+    ? `done:${celebration?.id ?? ''}`
+    : `${summary.running}:${summary.queued}:${summary.failed}:${summary.completed}`;
+  if ((hasFailure || showLiveComplete) && dismissedKey === stateKey) return null;
+
+  const { items, paused } = queue;
+  const active =
+    items.find((i) => i.status === 'running') ??
+    items.find((i) => i.status === 'queued') ??
+    items.find((i) => i.status === 'paused') ??
+    items.find((i) => i.status === 'failed');
   const eta = active ? estimateEta(active) : null;
+  const effectiveTotal = Math.max(1, summary.total - summary.cancelled);
+  const currentPosition = Math.min(effectiveTotal, summary.completed + (summary.running > 0 || summary.queued > 0 || summary.paused > 0 ? 1 : 0));
+  const barPct = hasWork ? Math.max(summary.running > 0 ? 3 : 0, summary.pct) : 100;
+
+  const connected = queue.connectedServers ?? { plex: 0, jellyfin: 0, emby: 0, subsonic: 0 };
+  const hasMediaServer = connected.plex + connected.jellyfin + connected.emby > 0;
+  const queuedApps = new Set(items.filter((i) => i.status !== 'cancelled').map((i) => i.app));
+  const missingApps = NUDGE_APP_ORDER.filter((app) => !queuedApps.has(app));
+  const showServerNudge = !hasMediaServer && !(mode === 'wizard' && currentStep === 'server');
+  const showArrNudges = missingApps.length > 0 && !(mode === 'wizard' && currentStep === 'import');
+  const suggestedApps = missingApps.slice(0, showServerNudge ? 3 : 4);
 
   const togglePause = async () => {
     setBusy(true);
@@ -1232,57 +1364,551 @@ export function ImportQueueBanner() {
     }
   };
 
+  const openCelebration = () => {
+    window.dispatchEvent(new Event(OPEN_CELEBRATION_EVENT));
+  };
+
+  const detailLine = showLiveComplete && celebration
+    ? [
+        `${celebration.totals.services} ${celebration.totals.services === 1 ? 'service' : 'services'} imported`,
+        celebration.totals.files > 0 ? `${celebration.totals.files.toLocaleString()} files` : null,
+        celebration.totals.totalSizeBytes > 0 ? bytes(celebration.totals.totalSizeBytes) : null,
+        `finished in ${formatDuration(celebration.elapsedSeconds)}`,
+      ].filter(Boolean).join(' · ')
+    : summary.running > 0 && active
+      ? [
+          active.progress.totalFiles > 0
+            ? `${active.progress.processedFiles.toLocaleString()} / ${active.progress.totalFiles.toLocaleString()} files`
+            : active.progress.totalItems > 0
+              ? `${active.progress.processedItems.toLocaleString()} / ${active.progress.totalItems.toLocaleString()} ${ITEM_UNIT[active.app]}`
+              : PHASE_LABEL[active.phase] ?? 'Starting…',
+          active.progress.currentItem ? active.progress.currentItem : null,
+          eta,
+        ].filter(Boolean).join(' · ')
+      : hasFailure && active?.error
+        ? active.error
+        : paused
+          ? 'Paused — resume anytime to continue sequentially where you left off'
+          : 'Importing sequentially in the background so you can keep setting up';
+
+  const headline = showLiveComplete
+    ? 'All first-time imports complete!'
+    : summary.running > 0 && active
+      ? `Importing ${active.label} (${currentPosition} of ${effectiveTotal}) · ${active.pct}%`
+      : paused
+        ? `Import queue paused · ${summary.queued + summary.paused} remaining`
+        : summary.queued > 0
+          ? `Preparing ${active?.label ?? 'next import'} (${summary.queued} queued)…`
+          : `${summary.failed} background import${summary.failed === 1 ? '' : 's'} need attention`;
+
+  const bannerCls = [
+    'import-top-banner',
+    mode === 'wizard' ? 'is-wizard' : 'is-app',
+    hasFailure ? 'is-error' : '',
+    showLiveComplete ? 'is-complete' : '',
+    minimized ? 'is-minimized' : '',
+  ].filter(Boolean).join(' ');
+
   return (
-    <aside className={`import-global-banner${hasFailure ? ' is-error' : ''}`} role="status" aria-live="polite" aria-label="Background import progress">
-      <div className="import-global-main">
-        <span className={`import-global-dot${summary.running > 0 ? ' is-live' : ''}`} aria-hidden="true" />
-        <div className="import-global-text">
-          <strong>
-            {summary.running > 0 && active
-              ? `Importing ${active.label} (${summary.completed + 1} of ${summary.total - summary.cancelled}) · ${active.pct}%`
-              : paused
-                ? `Import queue paused (${summary.queued + summary.paused} remaining)`
-                : summary.queued > 0
-                  ? `Starting ${active?.label ?? 'import'} (${summary.queued} queued)…`
-                  : `${summary.failed} background import${summary.failed === 1 ? '' : 's'} need attention`}
-          </strong>
-          <small className="muted">
-            {summary.running > 0 && active
-              ? [
-                  active.progress.totalFiles > 0
-                    ? `${active.progress.processedFiles.toLocaleString()} / ${active.progress.totalFiles.toLocaleString()} files`
-                    : active.progress.totalItems > 0
-                      ? `${active.progress.processedItems.toLocaleString()} / ${active.progress.totalItems.toLocaleString()} ${ITEM_UNIT[active.app]}`
-                      : null,
-                  active.progress.currentItem ? active.progress.currentItem : null,
-                  eta,
-                ].filter(Boolean).join(' · ')
-              : hasFailure && active?.error
-                ? active.error
-                : 'Running sequentially in the background'}
-          </small>
-        </div>
-      </div>
+    <aside className={bannerCls} role="status" aria-live="polite" aria-label="First-time setup import progress">
+      <div className="import-top-banner-inner">
+        <div className="import-top-row">
+          <div className="import-top-status">
+            <span
+              className={`import-global-dot${summary.running > 0 ? ' is-live' : ''}${showLiveComplete ? ' is-complete' : ''}${hasFailure ? ' is-error' : ''}`}
+              aria-hidden="true"
+            />
+            <div className="import-top-copy">
+              <div className="import-top-headline">
+                <strong>{headline}</strong>
+                {hasWork && effectiveTotal > 1 && !minimized && (
+                  <span className="import-top-pipeline" aria-label="Queued services">
+                    {items.filter((i) => i.status !== 'cancelled').map((it) => (
+                      <span
+                        key={it.id}
+                        className={`import-pipe-chip is-${it.status}`}
+                        title={`${it.label}: ${statusLabel(it.status)}${it.status === 'running' ? ` (${it.pct}%)` : ''}`}
+                      >
+                        <span aria-hidden="true">
+                          {it.status === 'completed' ? '✓' : it.status === 'running' ? '●' : it.status === 'paused' ? '❚❚' : it.status === 'failed' ? '!' : '○'}
+                        </span>
+                        {it.label}
+                      </span>
+                    ))}
+                  </span>
+                )}
+              </div>
+              {!minimized && <small className="muted">{detailLine}</small>}
+            </div>
+          </div>
 
-      {hasWork && (
-        <div className="import-progress-bar is-banner">
-          <div className={`import-progress-fill${summary.running > 0 ? ' is-active' : ''}`} style={{ width: `${summary.pct}%` }} />
+          <div className="import-top-actions">
+            {showLiveComplete && (
+              <>
+                <button type="button" className="pill pill-brand pill-sm" onClick={openCelebration}>
+                  View celebration &amp; stats
+                </button>
+                <button
+                  type="button"
+                  className="pill pill-glass pill-sm"
+                  onClick={() => setDismissedKey(stateKey)}
+                  aria-label="Hide completion banner"
+                >
+                  ×
+                </button>
+              </>
+            )}
+            {hasWork && (
+              <>
+                <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void togglePause()}>
+                  {paused ? 'Resume' : 'Pause'}
+                </button>
+                {mode === 'wizard' && onJumpStep ? (
+                  currentStep !== 'import' && (
+                    <button type="button" className="pill pill-glass pill-sm" onClick={() => onJumpStep('import')}>
+                      Queue
+                    </button>
+                  )
+                ) : (
+                  <a href="#/settings?s=import" className="pill pill-glass pill-sm">Queue</a>
+                )}
+                <button
+                  type="button"
+                  className="pill pill-glass pill-sm"
+                  aria-expanded={!minimized}
+                  onClick={() => setMinimized((v) => !v)}
+                  title={minimized ? 'Expand import banner' : 'Minimize import banner'}
+                >
+                  {minimized ? 'Expand' : 'Hide'}
+                </button>
+              </>
+            )}
+            {hasFailure && (
+              <>
+                {mode === 'wizard' && onJumpStep ? (
+                  <button type="button" className="pill pill-white pill-sm" onClick={() => onJumpStep('import')}>
+                    Review queue
+                  </button>
+                ) : (
+                  <a href="#/settings?s=import" className="pill pill-white pill-sm">Review queue</a>
+                )}
+                <button
+                  type="button"
+                  className="pill pill-glass pill-sm"
+                  onClick={() => setDismissedKey(stateKey)}
+                  aria-label="Dismiss import alert"
+                >
+                  ×
+                </button>
+              </>
+            )}
+          </div>
         </div>
-      )}
 
-      <div className="import-global-actions">
         {hasWork && (
-          <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => void togglePause()}>
-            {paused ? 'Resume' : 'Pause'}
-          </button>
+          <div className="import-top-progress-wrap">
+            <div className="import-progress-bar is-top">
+              <div className={`import-progress-fill${summary.running > 0 ? ' is-active' : ''}`} style={{ width: `${barPct}%` }} />
+            </div>
+            <span className="import-top-pct muted" aria-hidden="true">{summary.pct}%</span>
+          </div>
         )}
-        <a href="#/settings?s=import" className="pill pill-white pill-sm">View queue</a>
-        {hasFailure && (
-          <button type="button" className="pill pill-glass pill-sm" onClick={() => setDismissedAt(latestKey)} aria-label="Dismiss import alert">
-            ×
-          </button>
+
+        {hasWork && !minimized && (showServerNudge || showArrNudges) && (
+          <div className="import-top-nudge">
+            <span className="import-top-nudge-text">
+              {showServerNudge && showArrNudges
+                ? 'While this runs in the background, connect Plex or Jellyfin for playback & watch sync, or add more *arr apps:'
+                : showServerNudge
+                  ? 'All your *arr apps are queued — connect Plex or Jellyfin next for instant streaming & watch sync:'
+                  : 'Complete your import while this runs — queue another *arr app:'}
+            </span>
+            <div className="import-top-nudge-chips">
+              {showServerNudge && (
+                mode === 'wizard' && onJumpStep ? (
+                  <>
+                    <button type="button" className="import-nudge-chip is-server" onClick={() => onJumpStep('server')}>
+                      + Connect Plex
+                    </button>
+                    <button type="button" className="import-nudge-chip is-server" onClick={() => onJumpStep('server')}>
+                      + Connect Jellyfin / Emby
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <a href="#/settings?s=servers" className="import-nudge-chip is-server">+ Connect Plex</a>
+                    <a href="#/settings?s=servers" className="import-nudge-chip is-server">+ Connect Jellyfin / Emby</a>
+                  </>
+                )
+              )}
+              {showArrNudges && suggestedApps.map((app) => (
+                mode === 'wizard' && onJumpStep ? (
+                  <button key={app} type="button" className="import-nudge-chip" onClick={() => onJumpStep('import')}>
+                    + Add {NUDGE_APP_LABELS[app]}
+                  </button>
+                ) : (
+                  <a key={app} href="#/settings?s=import" className="import-nudge-chip">
+                    + Add {NUDGE_APP_LABELS[app]}
+                  </a>
+                )
+              ))}
+            </div>
+          </div>
         )}
       </div>
     </aside>
+  );
+}
+
+const CONFETTI_COLORS = ['#64d2ff', '#7d7aff', '#bf5af2', '#30d158', '#ffd60a', '#ff6b9d', '#ff9f0a', '#ffffff'];
+
+const CONFETTI_PIECES = Array.from({ length: 36 }, (_, i) => {
+  const shape = i % 5 === 0 ? 'sparkle' : i % 3 === 0 ? 'square' : 'ribbon';
+  return {
+    id: i,
+    shape,
+    x: ((i * 29 + 7) % 96) + 2,
+    delay: ((i * 17) % 28) * 0.12,
+    dur: 3.6 + ((i * 13) % 24) * 0.11,
+    drift: ((i % 2 === 0 ? 1 : -1) * (24 + ((i * 19) % 66))),
+    rot: (i % 2 === 0 ? 1 : -1) * (320 + ((i * 47) % 420)),
+    color: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
+  };
+});
+
+function CelebrationCrest() {
+  return (
+    <div className="import-celebration-crest" aria-hidden="true">
+      <svg width="88" height="88" viewBox="0 0 88 88" fill="none">
+        <defs>
+          <linearGradient id="muse-crest-grad" x1="12" y1="10" x2="76" y2="78" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#64d2ff" />
+            <stop offset="52%" stopColor="#7d7aff" />
+            <stop offset="100%" stopColor="#bf5af2" />
+          </linearGradient>
+          <linearGradient id="muse-crest-ring" x1="6" y1="6" x2="82" y2="82" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#64d2ff" stopOpacity="0.65" />
+            <stop offset="50%" stopColor="#30d158" stopOpacity="0.45" />
+            <stop offset="100%" stopColor="#bf5af2" stopOpacity="0.65" />
+          </linearGradient>
+        </defs>
+        <circle cx="44" cy="44" r="40" stroke="url(#muse-crest-ring)" strokeWidth="1.5" strokeDasharray="4 4" className="crest-orbit" />
+        <circle cx="44" cy="44" r="32" fill="url(#muse-crest-grad)" fillOpacity="0.16" stroke="url(#muse-crest-grad)" strokeWidth="2" />
+        <path
+          d="M31.5 44.5 40 53 57 35"
+          stroke="#ffffff"
+          strokeWidth="4.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path d="M70 16 71.7 20.3 76 22 71.7 23.7 70 28 68.3 23.7 64 22 68.3 20.3Z" fill="#ffd60a" />
+        <path d="M18 62 19.3 65.2 22.5 66.5 19.3 67.8 18 71 16.7 67.8 13.5 66.5 16.7 65.2Z" fill="#64d2ff" />
+        <circle cx="20" cy="21" r="2.5" fill="#bf5af2" />
+      </svg>
+    </div>
+  );
+}
+
+function serviceStatLine(svc: ImportCelebrationService): string {
+  const parts: string[] = [];
+  if (svc.files > 0) parts.push(`${svc.files.toLocaleString()} files`);
+  else if (svc.worksCreated + svc.worksMatched > 0) parts.push(`${(svc.worksCreated + svc.worksMatched).toLocaleString()} titles`);
+  if (svc.plays > 0) parts.push(`${svc.plays.toLocaleString()} plays`);
+  if (svc.requests > 0) parts.push(`${svc.requests.toLocaleString()} requests`);
+  if (svc.indexers + svc.downloadClients > 0) parts.push(`${svc.indexers + svc.downloadClients} integrations`);
+  parts.push(formatDuration(svc.elapsedSeconds));
+  return parts.join(' · ');
+}
+
+export function ImportCelebrationModal({
+  celebration,
+  connectedServers,
+  busy,
+  onDismiss,
+}: {
+  celebration: ImportCelebration;
+  connectedServers?: ConnectedServersSummary;
+  busy?: boolean;
+  onDismiss: (navigateTo?: string) => void;
+}) {
+  const primaryRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    primaryRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onDismiss();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onDismiss]);
+
+  const { totals, services } = celebration;
+  const hasMediaServer = Boolean(
+    connectedServers && (connectedServers.plex + connectedServers.jellyfin + connectedServers.emby > 0),
+  );
+
+  const stats: { label: string; value: string; hint?: string; accent?: string }[] = [];
+  if (totals.files > 0) {
+    stats.push({
+      label: totals.series > 0 && totals.movies === 0 ? 'Episodes & files' : 'Library files',
+      value: totals.files.toLocaleString(),
+      hint: totals.totalSizeBytes > 0 ? bytes(totals.totalSizeBytes) : undefined,
+      accent: 'cyan',
+    });
+  }
+  if (totals.totalSizeBytes > 0 && totals.files === 0) {
+    stats.push({ label: 'Library size', value: bytes(totals.totalSizeBytes), accent: 'cyan' });
+  }
+  if (totals.series > 0) {
+    stats.push({ label: 'TV shows', value: totals.series.toLocaleString(), accent: 'indigo' });
+  }
+  if (totals.movies > 0) {
+    stats.push({ label: 'Movies', value: totals.movies.toLocaleString(), accent: 'violet' });
+  }
+  if (totals.artists > 0 || totals.albums > 0) {
+    stats.push({
+      label: totals.artists > 0 ? 'Music artists' : 'Music albums',
+      value: (totals.artists > 0 ? totals.artists : totals.albums).toLocaleString(),
+      hint: totals.artists > 0 && totals.albums > 0 ? `${totals.albums.toLocaleString()} albums` : undefined,
+      accent: 'emerald',
+    });
+  }
+  if (totals.plays > 0) {
+    stats.push({ label: 'Watch history', value: totals.plays.toLocaleString(), hint: 'plays imported', accent: 'gold' });
+  }
+  if (totals.requests > 0) {
+    stats.push({ label: 'Requests', value: totals.requests.toLocaleString(), accent: 'pink' });
+  }
+  if (totals.indexers + totals.downloadClients > 0) {
+    stats.push({
+      label: 'Automations',
+      value: (totals.indexers + totals.downloadClients).toLocaleString(),
+      hint: [
+        totals.indexers > 0 ? `${totals.indexers} indexers` : null,
+        totals.downloadClients > 0 ? `${totals.downloadClients} clients` : null,
+      ].filter(Boolean).join(' · '),
+      accent: 'cyan',
+    });
+  }
+  if (stats.length < 2) {
+    stats.push({
+      label: 'Services imported',
+      value: totals.services.toLocaleString(),
+      hint: formatDuration(celebration.elapsedSeconds),
+      accent: 'indigo',
+    });
+  }
+
+  return (
+    <div
+      className="import-celebration-backdrop"
+      role="presentation"
+      onClick={(e) => { if (e.target === e.currentTarget) onDismiss(); }}
+    >
+      <div className="import-confetti-layer" aria-hidden="true">
+        {CONFETTI_PIECES.map((p) => (
+          <span
+            key={p.id}
+            className={`import-confetti-piece is-${p.shape}`}
+            style={{
+              '--x': `${p.x}%`,
+              '--delay': `${p.delay.toFixed(2)}s`,
+              '--dur': `${p.dur.toFixed(2)}s`,
+              '--drift': `${p.drift}px`,
+              '--rot': `${p.rot}deg`,
+              '--color': p.color,
+            } as CSSProperties}
+          />
+        ))}
+      </div>
+
+      <div
+        className="import-celebration-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="import-celebration-title"
+      >
+        <button
+          type="button"
+          className="import-celebration-close"
+          onClick={() => onDismiss()}
+          disabled={busy}
+          aria-label="Close congratulations"
+        >
+          ×
+        </button>
+
+        <CelebrationCrest />
+
+        <div className="import-celebration-head">
+          <span className="import-celebration-kicker">Import complete</span>
+          <h2 id="import-celebration-title">Congratulations — your library is ready!</h2>
+          <p className="muted">
+            {totals.services === 1
+              ? `Finished importing ${services[0]?.label ?? 'your service'} in ${formatDuration(celebration.elapsedSeconds)}.`
+              : `Finished importing all ${totals.services} services in ${formatDuration(celebration.elapsedSeconds)}.`}
+            {' '}Everything is indexed, matched, and ready to browse in Muse 360.
+          </p>
+        </div>
+
+        <div className="import-celebration-stats">
+          {stats.slice(0, 6).map((stat) => (
+            <div key={stat.label} className={`import-celebration-stat is-${stat.accent ?? 'cyan'}`}>
+              <strong>{stat.value}</strong>
+              <span>{stat.label}</span>
+              {stat.hint && <small className="muted">{stat.hint}</small>}
+            </div>
+          ))}
+        </div>
+
+        {services.length > 0 && (
+          <div className="import-celebration-services" aria-label="Imported services">
+            {services.map((svc) => (
+              <div key={svc.id} className="import-celebration-service-chip">
+                <span className="import-celebration-check" aria-hidden="true">✓</span>
+                <strong>{svc.label}</strong>
+                <small className="muted">{serviceStatLine(svc)}</small>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="import-celebration-actions">
+          <button
+            ref={primaryRef}
+            type="button"
+            className="pill pill-brand pill-lg"
+            disabled={busy}
+            onClick={() => onDismiss()}
+          >
+            Explore Muse 360
+          </button>
+          {!hasMediaServer ? (
+            <button
+              type="button"
+              className="pill pill-glass pill-lg"
+              disabled={busy}
+              onClick={() => onDismiss('#/settings?s=servers')}
+            >
+              Connect Plex / Jellyfin
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="pill pill-glass pill-lg"
+              disabled={busy}
+              onClick={() => onDismiss('#/stats')}
+            >
+              View Library Stats
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Mounted in the main Shell (and optionally in SetupWizard with autoOpen=false) to display
+ * the CSS-confetti congratulations modal automatically on next login / return visit after
+ * background imports finish, or immediately when triggered from the completion banner.
+ */
+export function ImportCelebrationHost({
+  autoOpen = true,
+  queue: externalQueue,
+  onQueueChange,
+}: {
+  autoOpen?: boolean;
+  queue?: ImportQueueSnapshot | null;
+  onQueueChange?: (next: ImportQueueSnapshot) => void;
+}) {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
+  const managed = externalQueue !== undefined;
+  const internal = useImportQueue(admin && !managed);
+  const queue = managed ? externalQueue : internal.queue;
+  const setQueue = useCallback(
+    (next: ImportQueueSnapshot) => {
+      if (managed) onQueueChange?.(next);
+      else internal.setQueue(next);
+    },
+    [managed, onQueueChange, internal],
+  );
+  const reload = internal.reload;
+
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const sawActiveRef = useRef(readSawActive());
+  const autoShownIdRef = useRef<string | null>(null);
+
+  const summary = queue?.summary;
+  const hasWork = Boolean(summary && (summary.running > 0 || summary.queued > 0 || summary.paused > 0));
+  const celebration = queue?.celebration ?? null;
+
+  useEffect(() => {
+    if (hasWork) {
+      sawActiveRef.current = true;
+      writeSawActive(true);
+    }
+  }, [hasWork]);
+
+  useEffect(() => {
+    const onSignedIn = () => {
+      sawActiveRef.current = false;
+      writeSawActive(false);
+      autoShownIdRef.current = null;
+      if (!managed) void reload();
+    };
+    const onOpenManual = () => {
+      setOpen(true);
+    };
+    window.addEventListener('muse:signed-in', onSignedIn);
+    window.addEventListener(OPEN_CELEBRATION_EVENT, onOpenManual);
+    return () => {
+      window.removeEventListener('muse:signed-in', onSignedIn);
+      window.removeEventListener(OPEN_CELEBRATION_EVENT, onOpenManual);
+    };
+  }, [managed, reload]);
+
+  useEffect(() => {
+    if (!autoOpen || !admin || hasWork || !celebration) return;
+    if (sawActiveRef.current) return;
+    if (autoShownIdRef.current === celebration.id) return;
+    autoShownIdRef.current = celebration.id;
+    setOpen(true);
+  }, [autoOpen, admin, hasWork, celebration]);
+
+  const dismiss = useCallback(async (navigateTo?: string) => {
+    setOpen(false);
+    writeSawActive(false);
+    if (celebration) {
+      setBusy(true);
+      try {
+        const res = await api<{ ok: true; queue: ImportQueueSnapshot }>('/import/celebration/dismiss', {
+          method: 'POST',
+          json: { id: celebration.id },
+        });
+        if (res.queue) setQueue(res.queue);
+      } catch {
+        /* ignore network errors on dismiss */
+      } finally {
+        setBusy(false);
+      }
+    }
+    if (navigateTo) location.hash = navigateTo;
+  }, [celebration, setQueue]);
+
+  if (!admin || !open || !celebration) return null;
+
+  return (
+    <ImportCelebrationModal
+      celebration={celebration}
+      connectedServers={queue?.connectedServers}
+      busy={busy}
+      onDismiss={(to) => void dismiss(to)}
+    />
   );
 }

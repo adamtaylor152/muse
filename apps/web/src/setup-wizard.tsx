@@ -5,6 +5,8 @@ import { absolute, api, ApiError, useApi } from './api.ts';
 import { canDo, plexPopup, useMe } from './auth.tsx';
 import { desktopBridge, type MuseDesktopInfo } from './desktop.ts';
 import {
+  ImportCelebrationHost,
+  ImportQueueBanner,
   ImportQueuePanel,
   ServiceQueueCollector,
   stagedToEnqueuePayload,
@@ -501,6 +503,27 @@ export function SetupWizard() {
           {finishing ? 'Saving…' : 'Skip to Muse 360'}
         </button>
       </header>
+
+      <ImportQueueBanner
+        mode="wizard"
+        queue={importQueue}
+        onQueueChange={setImportQueue}
+        currentStep={step}
+        onJumpStep={(target) => {
+          if (target === 'import' && path !== 'migrate') {
+            setPath('migrate');
+            goStep('import', 'migrate');
+          } else {
+            goStep(target);
+          }
+        }}
+      />
+
+      <ImportCelebrationHost
+        autoOpen={false}
+        queue={importQueue}
+        onQueueChange={setImportQueue}
+      />
 
       <div className="wizard-stage">
         {exitError && (

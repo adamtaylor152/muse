@@ -4,7 +4,7 @@ import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, img, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
 import { Face } from './history.tsx';
-import { ImportQueueBanner } from './import-queue.tsx';
+import { ImportCelebrationHost, ImportQueueBanner, useImportQueue } from './import-queue.tsx';
 import { entryToItem, remember, statusOf, toast, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
@@ -115,6 +115,8 @@ export function Shell() {
   const [scrolled, setScrolled] = useState(false);
   const more = useRef<HTMLDetailsElement>(null);
   const path = useLocation({ select: (l) => l.pathname });
+  const isSetup = path === '/setup';
+  const { queue: importQueue, setQueue: setImportQueue } = useImportQueue(admin && !isSetup);
   const section =
     path === '/' ? 'home'
       : path.startsWith('/movies') ? 'movie'
@@ -123,7 +125,6 @@ export function Shell() {
             : path.startsWith('/music') ? 'music'
               : 'utility';
   const closeMore = () => more.current?.removeAttribute('open');
-  const isSetup = path === '/setup';
   useEffect(() => {
     closeMore();
     setSheetOpen(false);
@@ -211,7 +212,7 @@ export function Shell() {
         </div>
       </header>
       <main id="main" data-section={section}>
-        <ImportQueueBanner />
+        <ImportQueueBanner mode="app" queue={importQueue} onQueueChange={setImportQueue} />
         <Outlet />
       </main>
       <footer className="footer">
@@ -298,6 +299,7 @@ export function Shell() {
       </nav>
       <Spotlight open={open} onClose={() => setOpen(false)} />
       <AutoOnboarding />
+      <ImportCelebrationHost queue={importQueue} onQueueChange={setImportQueue} />
       <MusicPreviewBar />
       <Toaster />
     </>
