@@ -698,7 +698,7 @@ export function computeRecommendedSpotifyRedirectUri(publicUrl: string | null | 
 }
 
 export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch = fetch) {
-  let cachedAggClient: { value: { clientId: string; redirectUri?: string } | null; at: number } | undefined;
+  let cachedAggClient: { value: { clientId: string; redirectUri?: string; pkce?: boolean } | null; at: number } | undefined;
 
   const getAppConfig = async (reqHost?: string | null): Promise<{
     configured: boolean;
@@ -706,6 +706,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
     clientId: string | null;
     redirectUri: string;
     recommendedRedirectUri: string;
+    pkceRelay: boolean;
   }> => {
     const publicUrl = await getSetting<string>(db, 'publicUrl');
     const recommendedRedirectUri = computeRecommendedSpotifyRedirectUri(publicUrl, reqHost);
@@ -718,6 +719,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
         clientId: saved.clientId.trim(),
         redirectUri: saved.redirectUri?.trim() || recommendedRedirectUri,
         recommendedRedirectUri,
+        pkceRelay: false,
       };
     }
 
@@ -729,15 +731,16 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
         clientId: envId,
         redirectUri: process.env.SPOTIFY_REDIRECT_URI?.trim() || recommendedRedirectUri,
         recommendedRedirectUri,
+        pkceRelay: false,
       };
     }
 
     if (agg) {
       if (!cachedAggClient || Date.now() - cachedAggClient.at > 600_000) {
         try {
-          const res = await agg.json<{ clientId?: string; redirectUri?: string }>('/v1/spotify/client');
+          const res = await agg.json<{ clientId?: string; redirectUri?: string; pkce?: boolean }>('/v1/spotify/client');
           cachedAggClient = {
-            value: res?.clientId ? { clientId: res.clientId, redirectUri: res.redirectUri } : null,
+            value: res?.clientId ? { clientId: res.clientId, redirectUri: res.redirectUri, pkce: Boolean(res.pkce) } : null,
             at: Date.now(),
           };
         } catch {
@@ -745,12 +748,14 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
         }
       }
       if (cachedAggClient.value?.clientId) {
+        const defaultAggRedirect = `${agg.url.replace(/\/+$/, '')}/spotify/callback`;
         return {
           configured: true,
           source: 'aggregator',
           clientId: cachedAggClient.value.clientId,
-          redirectUri: cachedAggClient.value.redirectUri || recommendedRedirectUri,
+          redirectUri: cachedAggClient.value.redirectUri || defaultAggRedirect,
           recommendedRedirectUri,
+          pkceRelay: Boolean(cachedAggClient.value.pkce),
         };
       }
     }
@@ -761,6 +766,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
       clientId: null,
       redirectUri: recommendedRedirectUri,
       recommendedRedirectUri,
+      pkceRelay: false,
     };
   };
 
@@ -1005,48 +1011,12 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
     throw new SpotifyApiError('Spotify API request failed', 502);
   };
 
-  const startAuth = async (ownerKey: string, userId: string | null, reqHost?: string | null) => {
-    const cfg = await getAppConfig(reqHost);
-    if (!cfg.configured || !cfg.clientId) {
-      throw new SpotifyApiError('Spotify Client ID is not configured yet. Add your Spotify Client ID in the setup panel first.', 400);
-    }
-    const state = randomBytes(24).toString('base64url');
-    const verifier = pkceVerifier();
-    const pending: PkcePending = {
-      ownerKey,
-      userId,
-      verifier: seal(verifier),
-      redirectUri: cfg.redirectUri,
-      clientId: cfg.clientId,
-      expiresAt: Date.now() + PKCE_TTL_MS,
-    };
-    await setSetting(db, `spotify.pkce:${state}`, pending);
-    const qs = new URLSearchParams({
-      response_type: 'code',
-      client_id: cfg.clientId,
-      scope: SPOTIFY_SCOPES,
-      redirect_uri: cfg.redirectUri,
-      state,
-      code_challenge_method: 'S256',
-      code_challenge: pkceChallenge(verifier),
-    });
-    return {
-      authUrl: `${SPOTIFY_AUTH_URL}?${qs.toString()}`,
-      redirectUri: cfg.redirectUri,
-      expiresIn: Math.round(PKCE_TTL_MS / 1000),
-    };
-  };
+  type RelayPending = PkcePending & { state: string };
 
-  const completeAuthCallback = async (code: string, state: string): Promise<{ displayName: string; spotifyUserId: string }> => {
-    const key = `spotify.pkce:${state}`;
-    const { rows: [deleted] } = await db.query<{ value: PkcePending }>(
-      `delete from setting where key = $1 returning value`,
-      [key],
-    );
-    const pending = deleted?.value;
-    if (!pending || pending.expiresAt < Date.now()) {
-      throw new SpotifyApiError('Spotify sign-in link expired. Please start again.', 400);
-    }
+  const exchangeCodeAndSave = async (
+    pending: Pick<PkcePending, 'ownerKey' | 'userId' | 'verifier' | 'redirectUri' | 'clientId'>,
+    code: string,
+  ): Promise<{ displayName: string; spotifyUserId: string }> => {
     const verifier = unseal(pending.verifier);
     const tokenRes = await f(SPOTIFY_TOKEN_URL, {
       method: 'POST',
@@ -1091,6 +1061,132 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
       expiresIn: tok.expires_in ?? 3600,
     });
     return { displayName, spotifyUserId: me.id };
+  };
+
+  const startAuth = async (ownerKey: string, userId: string | null, reqHost?: string | null) => {
+    const cfg = await getAppConfig(reqHost);
+    if (!cfg.configured || !cfg.clientId) {
+      throw new SpotifyApiError('Spotify Client ID is not configured yet. Add your Spotify Client ID in the setup panel first.', 400);
+    }
+    const verifier = pkceVerifier();
+
+    // When configured through the shared Muse Aggregator, use its zero-knowledge PKCE callback relay
+    // so tokens never touch the aggregator and self-hosted LAN installs need zero redirect setup.
+    if (cfg.source === 'aggregator' && cfg.pkceRelay && agg) {
+      const relay = await agg.json<{ state: string; redirectUri?: string; expiresIn?: number; interval?: number }>(
+        '/v1/spotify/pkce/start',
+        {},
+      ).catch(() => {
+        throw new SpotifyApiError('Spotify sign-in relay is unavailable right now. Try again shortly or upload an Export ZIP / CSV.', 503);
+      });
+      const redirectUri = relay.redirectUri || cfg.redirectUri;
+      const expiresIn = relay.expiresIn ?? 600;
+      const interval = relay.interval ?? 2;
+      const pending: RelayPending = {
+        state: relay.state,
+        ownerKey,
+        userId,
+        verifier: seal(verifier),
+        redirectUri,
+        clientId: cfg.clientId,
+        expiresAt: Date.now() + expiresIn * 1000,
+      };
+      await setSetting(db, `spotify.pkce.relay:${ownerKey}`, pending);
+      const qs = new URLSearchParams({
+        response_type: 'code',
+        client_id: cfg.clientId,
+        scope: SPOTIFY_SCOPES,
+        redirect_uri: redirectUri,
+        state: relay.state,
+        code_challenge_method: 'S256',
+        code_challenge: pkceChallenge(verifier),
+      });
+      return {
+        mode: 'pkce_relay' as const,
+        authUrl: `${SPOTIFY_AUTH_URL}?${qs.toString()}`,
+        redirectUri,
+        expiresIn,
+        interval,
+      };
+    }
+
+    const state = randomBytes(24).toString('base64url');
+    const pending: PkcePending = {
+      ownerKey,
+      userId,
+      verifier: seal(verifier),
+      redirectUri: cfg.redirectUri,
+      clientId: cfg.clientId,
+      expiresAt: Date.now() + PKCE_TTL_MS,
+    };
+    await setSetting(db, `spotify.pkce:${state}`, pending);
+    const qs = new URLSearchParams({
+      response_type: 'code',
+      client_id: cfg.clientId,
+      scope: SPOTIFY_SCOPES,
+      redirect_uri: cfg.redirectUri,
+      state,
+      code_challenge_method: 'S256',
+      code_challenge: pkceChallenge(verifier),
+    });
+    return {
+      mode: 'redirect' as const,
+      authUrl: `${SPOTIFY_AUTH_URL}?${qs.toString()}`,
+      redirectUri: cfg.redirectUri,
+      expiresIn: Math.round(PKCE_TTL_MS / 1000),
+    };
+  };
+
+  const completeAuthCallback = async (code: string, state: string): Promise<{ displayName: string; spotifyUserId: string }> => {
+    const key = `spotify.pkce:${state}`;
+    const { rows: [deleted] } = await db.query<{ value: PkcePending }>(
+      `delete from setting where key = $1 returning value`,
+      [key],
+    );
+    const pending = deleted?.value;
+    if (!pending || pending.expiresAt < Date.now()) {
+      throw new SpotifyApiError('Spotify sign-in link expired. Please start again.', 400);
+    }
+    return exchangeCodeAndSave(pending, code);
+  };
+
+  // One relay poll at a time per user so tab-focus + interval ticks never race on a one-time code.
+  const polling = new Map<string, Promise<{ state: 'pending' | 'connected' | 'denied' | 'expired' | 'failed'; displayName?: string; spotifyUserId?: string; error?: string }>>();
+
+  const pollAuth = (ownerKey: string): Promise<{ state: 'pending' | 'connected' | 'denied' | 'expired' | 'failed'; displayName?: string; spotifyUserId?: string; error?: string }> => {
+    let inflight = polling.get(ownerKey);
+    if (!inflight) {
+      inflight = (async (): Promise<{ state: 'pending' | 'connected' | 'denied' | 'expired' | 'failed'; displayName?: string; spotifyUserId?: string; error?: string }> => {
+        if (!agg) return { state: 'expired' };
+        const key = `spotify.pkce.relay:${ownerKey}`;
+        const pending = await getSetting<RelayPending>(db, key);
+        if (!pending || pending.expiresAt < Date.now()) {
+          await db.query(`delete from setting where key = $1`, [key]);
+          return { state: 'expired' };
+        }
+        const r = await agg.json<{ state: string; code?: string }>('/v1/spotify/pkce/poll', { state: pending.state }).catch((): { state: string; code?: string } => ({ state: 'pending' }));
+        if (r.state === 'pending' || r.state === 'slow_down') return { state: 'pending' };
+
+        // Consume local relay state atomically before exchanging the one-time authorization code.
+        const { rows: [consumed] } = await db.query<{ value: RelayPending }>(
+          `delete from setting where key = $1 returning value`,
+          [key],
+        );
+        if (!consumed?.value) return { state: 'expired' };
+        if (r.state === 'denied') return { state: 'denied' };
+        if (r.state === 'expired') return { state: 'expired' };
+        if (r.state !== 'ok' || !r.code) return { state: 'failed' };
+
+        try {
+          const acct = await exchangeCodeAndSave(consumed.value, r.code);
+          return { state: 'connected', displayName: acct.displayName, spotifyUserId: acct.spotifyUserId };
+        } catch (err) {
+          return { state: 'failed', error: err instanceof SpotifyApiError ? err.message : 'Could not complete Spotify sign-in' };
+        }
+      })().finally(() => { polling.delete(ownerKey); });
+      polling.set(ownerKey, inflight);
+    }
+    return inflight;
   };
 
   type RawSpotifyTrackObj = {
@@ -1358,6 +1454,7 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
     getAccount,
     disconnectAccount,
     startAuth,
+    pollAuth,
     completeAuthCallback,
     fetchOverview,
     fetchSnapshot,
@@ -2616,6 +2713,9 @@ export function musicSpotifyRoutes(
       throw err;
     }
   });
+
+  /** Polls an active aggregator PKCE relay sign-in session and exchanges the one-time code directly with Spotify. */
+  app.post('/api/music/spotify/auth/poll', async (req) => sp.pollAuth(ownerKeyOf(req.user)));
 
   /** Public OAuth callback verified via single-use cryptographic state token. */
   app.get<{ Querystring: { code?: string; state?: string; error?: string } }>('/api/music/spotify/callback', {
