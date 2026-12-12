@@ -212,6 +212,13 @@ export type Aggregator = ReturnType<typeof aggregator>;
 /** Where an install keeps the token the aggregator issued it. */
 export type TokenStore = { get(): Promise<string | null | undefined>; set(token: string | null): Promise<void> };
 
+const RADIO_BROWSER_HOSTS = new Set([
+  'de1.api.radio-browser.info',
+  'fi1.api.radio-browser.info',
+  'at1.api.radio-browser.info',
+  'all.api.radio-browser.info',
+]);
+
 /** Maps a public music-provider GET URL to its path under the aggregator's `/v1/music/*` namespace, or null if not proxied. */
 export function musicAggregatorPath(u: URL): string | null {
   if (u.hostname === 'musicbrainz.org' && u.pathname.startsWith('/ws/2/')) return `/v1/music/mb${u.pathname.slice(5)}${u.search}`;
@@ -221,6 +228,7 @@ export function musicAggregatorPath(u: URL): string | null {
   if (u.hostname === 'en.wikipedia.org' && u.pathname.startsWith('/api/rest_v1/')) return `/v1/music/wiki${u.pathname.slice(12)}${u.search}`;
   if (u.hostname === 'www.wikidata.org' && u.pathname.startsWith('/wiki/Special:EntityData/')) return `/v1/music/wikidata${u.pathname.slice(24)}${u.search}`;
   if (u.hostname === 'itunes.apple.com' && u.pathname === '/search') return `/v1/music/preview${u.search}`;
+  if (RADIO_BROWSER_HOSTS.has(u.hostname) && u.pathname.startsWith('/json/')) return `/v1/music/radio-browser${u.pathname.slice(5)}${u.search}`;
   return null;
 }
 
@@ -542,6 +550,82 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as { requested: number; items: Record<string, T | null> };
     },
+    /** Fetches collaborative similar artists (ListenBrainz/Last.fm) cached on the shared aggregator. */
+    async musicSimilarArtists(
+      mbid: string,
+      limit = 20,
+    ): Promise<{ artistMbid: string; similar: { mbid: string; name: string; score: number; comment?: string | null }[] } | undefined> {
+      const key = '/v1/music/similar/artists';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}?limit=${Math.max(1, Math.min(50, limit))}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { artistMbid: string; similar: { mbid: string; name: string; score: number; comment?: string | null }[] };
+    },
+    /** Fetches collaborative similar recordings cached on the shared aggregator. */
+    async musicSimilarRecordings(
+      mbid: string,
+      limit = 20,
+    ): Promise<{ recordingMbid: string; similar: { mbid: string; title: string; artist: string; artistMbid?: string | null; score: number }[] } | undefined> {
+      const key = '/v1/music/similar/recordings';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}?limit=${Math.max(1, Math.min(50, limit))}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { recordingMbid: string; similar: { mbid: string; title: string; artist: string; artistMbid?: string | null; score: number }[] };
+    },
+    /** Searches the live Internet Radio directory through the shared aggregator cache. */
+    async musicRadioDirectory<T = { stations: Record<string, unknown>[] }>(params: {
+      q?: string;
+      tag?: string;
+      country?: string;
+      limit?: number;
+    }): Promise<T | undefined> {
+      const key = '/v1/music/radio/directory';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams();
+      if (params.q) qs.set('q', params.q);
+      if (params.tag) qs.set('tag', params.tag);
+      if (params.country) qs.set('country', params.country);
+      if (params.limit) qs.set('limit', String(params.limit));
+      const res = await ask(`${root}${key}${qs.toString() ? `?${qs.toString()}` : ''}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as T;
+    },
+    /** Fetches synced/plain lyrics through the shared aggregator LRCLIB cache. */
+    async musicLyrics(params: {
+      artist: string;
+      title: string;
+      album?: string;
+      duration?: number;
+    }): Promise<{ syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean } | undefined> {
+      const key = '/v1/music/lyrics';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams({ artist: params.artist, title: params.title });
+      if (params.album) qs.set('album', params.album);
+      if (params.duration) qs.set('duration', String(Math.round(params.duration)));
+      const res = await ask(`${root}${key}?${qs.toString()}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean };
+    },
     /** Lists available subtitle providers from the aggregator; returns undefined if unavailable or not deployed yet. */
     async subtitlesProviders(): Promise<{ providers: { name: string; configured: boolean; available: boolean; cooldownRemainingSec: number }[] } | undefined> {
       const key = '/v1/subtitles/providers';
@@ -790,6 +874,10 @@ export const PROVIDER_RATES: Record<string, number> = {
   'feed.animetosho.org': 2,
   'assets.fanart.tv': 10,
   's4.anilist.co': 10,
+  'de1.api.radio-browser.info': 5,
+  'fi1.api.radio-browser.info': 5,
+  'at1.api.radio-browser.info': 5,
+  'all.api.radio-browser.info': 5,
 };
 
 export { assembleTitle, normTitle, sameTitle, type ImdbTitle, type Match, type Resolve, type Sources } from './title.ts';

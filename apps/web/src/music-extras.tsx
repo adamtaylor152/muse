@@ -1002,6 +1002,21 @@ function attachAudioListeners(el: HTMLAudioElement) {
         lyricsOpen: previewState.lyricsOpen,
         queueOpen: previewState.queueOpen,
       });
+    } else if (isAutoplayEnabled() && previewState.fileId && !previewState.isLiveRadio) {
+      const finishedState = previewState;
+      setPreview({ ...finishedState, playing: false, progress: 1 });
+      const recentIds = finishedState.queue.map((t) => t.fileId).filter((id): id is string => Boolean(id)).slice(-60);
+      void api<{ tracks: PlayableTrack[] }>('/music/autoplay/next', {
+        json: { seedFileId: finishedState.fileId, recentFileIds: recentIds, limit: 8 },
+      }).then((res) => {
+        if (!res.tracks?.length || !previewState || previewState.key !== finishedState.key) return;
+        const extended = [...finishedState.queue, ...res.tracks];
+        void startQueueIndex(extended, finishedState.queue.length, {
+          lyricsOpen: previewState.lyricsOpen,
+          queueOpen: previewState.queueOpen,
+        });
+        toast(`Infinite Autoplay · Queued ${res.tracks.length} related tracks`);
+      }).catch(() => undefined);
     } else {
       setPreview({ ...previewState, playing: false, progress: 1 });
     }
@@ -2068,7 +2083,27 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   );
 }
 
+const AUTOPLAY_KEY = 'muse.player.autoplay';
+let autoplayEnabled: boolean = typeof window === 'undefined' ? true : window.localStorage.getItem(AUTOPLAY_KEY) !== '0';
+const autoplayListeners = new Set<() => void>();
+export function isAutoplayEnabled(): boolean { return autoplayEnabled; }
+export function setAutoplayEnabled(next: boolean): void {
+  autoplayEnabled = next;
+  if (typeof window !== 'undefined') {
+    try { window.localStorage.setItem(AUTOPLAY_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+  }
+  autoplayListeners.forEach((fn) => fn());
+}
+function useAutoplayEnabled(): boolean {
+  return useSyncExternalStore(
+    (cb) => { autoplayListeners.add(cb); return () => autoplayListeners.delete(cb); },
+    () => autoplayEnabled,
+    () => true,
+  );
+}
+
 export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { queue: PlayableTrack[]; currentIndex: number; inline?: boolean }) {
+  const autoplay = useAutoplayEnabled();
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
   const [savingPl, setSavingPl] = useState(false);
   const playlistableTracks = queue.filter((t) => !t.isLiveRadio && (Boolean(t.fileId) || !t.streamUrl));
@@ -2116,6 +2151,18 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
           <small className="muted"> · {queue.length} {queue.length === 1 ? 'track' : 'tracks'}</small>
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
+          <button
+            type="button"
+            className="link-btn"
+            aria-pressed={autoplay}
+            title="Automatically queue sonically similar tracks when this queue finishes"
+            onClick={() => {
+              setAutoplayEnabled(!autoplay);
+              toast(!autoplay ? 'Infinite Autoplay enabled' : 'Infinite Autoplay paused');
+            }}
+          >
+            {autoplay ? '∞ Autoplay: On' : '∞ Autoplay: Off'}
+          </button>
           {queue.length > 0 && (
             <button
               type="button"
