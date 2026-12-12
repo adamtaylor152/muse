@@ -132,6 +132,7 @@ export function isRemoteRequest(
  */
 const LAN_ONLY_MUSIC_PATHS = [
   /^\/api\/music\/remote(\/|$)/,
+  /^\/api\/music\/alexa\/(config|model|activity|test-utterance|rotate-token)(\/|$)/,
   /^\/api\/music\/health(\/|$)/,
   /^\/api\/music\/sonic\/(config|backfill)(\/|$)/,
   /^\/api\/music\/scan(\/|$)/,
