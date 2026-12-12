@@ -7,6 +7,7 @@ import {
   type MobilePlatform,
 } from '@muse/music-protocol';
 import { api } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { AlexaSkillCard } from './music-alexa.tsx';
 import { RemoteAccessCard } from './music-remote-access.tsx';
@@ -67,6 +68,7 @@ function formatRemaining(expiresAtIso: string, nowMs: number): string {
 }
 
 export function MobilePairingCard() {
+  const admin = canDo(useMe(), 'admin');
   const [pairing, setPairing] = useState<MobilePairingCreateResponse | null>(null);
   const [creating, setCreating] = useState(false);
   const [devices, setDevices] = useState<MobileDeviceSummary[]>([]);
@@ -145,8 +147,8 @@ export function MobilePairingCard() {
 
   return (
     <>
-      <RemoteAccessCard onUpdated={() => { pairGenRef.current += 1; setPairing(null); setCreating(false); setRemoteVersion((v) => v + 1); }} />
-      <AlexaSkillCard refreshKey={remoteVersion} />
+      {admin && <RemoteAccessCard onUpdated={() => { pairGenRef.current += 1; setPairing(null); setCreating(false); setRemoteVersion((v) => v + 1); }} />}
+      {admin && <AlexaSkillCard refreshKey={remoteVersion} />}
       <section className="card" style={{ padding: '1.15rem 1.25rem', marginBottom: '1.25rem', display: 'grid', gap: '1rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>

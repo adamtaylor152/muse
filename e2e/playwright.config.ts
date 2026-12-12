@@ -8,6 +8,8 @@ const env = Object.fromEntries((existsSync(new URL('../.env', import.meta.url)) 
 const db = new URL(process.env.DATABASE_URL ?? env.DATABASE_URL!);
 db.pathname = '/muse_e2e';
 process.env.E2E_DATABASE_URL = db.href;
+const e2eSecretKey = process.env.MUSE_SECRET_KEY || 'muse-e2e-throwaway-secret-key';
+process.env.MUSE_SECRET_KEY = e2eSecretKey;
 
 export default defineConfig({
   testDir: '.',
@@ -15,6 +17,6 @@ export default defineConfig({
   use: { baseURL: 'http://127.0.0.1:4100', trace: 'retain-on-failure' },
   webServer: [
     { command: 'node e2e/mocks.ts', cwd: '..', port: 4200, reuseExistingServer: false },
-    { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '', MUSE_AGGREGATOR_URL: 'off' }, reuseExistingServer: false },
+    { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '', MUSE_AGGREGATOR_URL: 'off', MUSE_PLEX_TV_URL: 'http://127.0.0.1:4200/plextv', MUSE_SECRET_KEY: e2eSecretKey }, reuseExistingServer: false },
   ],
 });
