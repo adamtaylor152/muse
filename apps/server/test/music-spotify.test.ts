@@ -575,3 +575,106 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     await dropPool.end();
   }
 });
+
+test('Spotify Aggregator PKCE relay: start -> poll pending -> poll connected exchanges code directly with Spotify', { skip: !url && 'DATABASE_URL not set' }, async () => {
+  const schema = `test_sp_relay_${process.pid}_${Date.now()}`;
+  const adminPool = new pg.Pool({ connectionString: url });
+  await adminPool.query(`create schema ${schema}`);
+  await adminPool.end();
+
+  const db = new pg.Pool({ connectionString: url, options: `-c search_path=${schema},public` });
+  try {
+    const c = await db.connect();
+    try { await migrate(c); } finally { c.release(); }
+
+    const pw = await hashPassword('password123');
+    await db.query(
+      `insert into app_user (username, password_hash, roles, api_key) values ('alice', $1, '{admin}', $2)`,
+      [pw, hashToken('key-alice')],
+    );
+
+    let pollCount = 0;
+    let exchangedCode = '';
+    let exchangedVerifier = '';
+    const aggStub = {
+      url: 'https://api.ajtaylor.net',
+      json: async <T>(path: string, body?: unknown): Promise<T> => {
+        if (path === '/v1/spotify/client') {
+          return { clientId: 'sp-business-cid', redirectUri: 'https://api.ajtaylor.net/spotify/callback', pkce: true } as T;
+        }
+        if (path === '/v1/spotify/pkce/start') {
+          return { state: 'relay-state-1234567890abcdef', redirectUri: 'https://api.ajtaylor.net/spotify/callback', expiresIn: 600, interval: 2 } as T;
+        }
+        if (path === '/v1/spotify/pkce/poll') {
+          assert.equal((body as { state?: string })?.state, 'relay-state-1234567890abcdef');
+          pollCount++;
+          if (pollCount === 1) return { state: 'pending' } as T;
+          return { state: 'ok', code: 'sp-relay-code-xyz' } as T;
+        }
+        throw Object.assign(new Error('not found'), { statusCode: 404 });
+      },
+      musicFetch: (base: typeof fetch) => base,
+    } as unknown as Parameters<typeof buildApp>[0]['aggregator'];
+
+    const stubFetch: typeof fetch = async (input, init) => {
+      const rawUrl = input instanceof Request ? input.url : String(input);
+      if (rawUrl === 'https://accounts.spotify.com/api/token') {
+        const params = new URLSearchParams(String(init?.body ?? ''));
+        exchangedCode = params.get('code') ?? '';
+        exchangedVerifier = params.get('code_verifier') ?? '';
+        assert.equal(params.get('redirect_uri'), 'https://api.ajtaylor.net/spotify/callback');
+        assert.equal(params.get('client_id'), 'sp-business-cid');
+        return new Response(JSON.stringify({ access_token: 'sp-tok-relay', refresh_token: 'sp-ref-relay', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (rawUrl === 'https://api.spotify.com/v1/me') {
+        return new Response(JSON.stringify({ id: 'sp-alice-biz', display_name: 'Alice Biz' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+    };
+
+    const app = buildApp({ db, aggregator: aggStub, fetch: stubFetch });
+    const alice = { 'x-api-key': 'key-alice' };
+
+    const status = await app.inject({ method: 'GET', url: '/api/music/spotify/status', headers: alice });
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.json().app.configured, true);
+    assert.equal(status.json().app.source, 'aggregator');
+    assert.equal(status.json().app.redirectUri, 'https://api.ajtaylor.net/spotify/callback');
+
+    const start = await app.inject({ method: 'POST', url: '/api/music/spotify/auth/start', headers: alice, payload: {} });
+    assert.equal(start.statusCode, 200);
+    assert.equal(start.json().mode, 'pkce_relay');
+    assert.equal(start.json().interval, 2);
+    const authUrl = new URL(start.json().authUrl);
+    assert.equal(authUrl.searchParams.get('redirect_uri'), 'https://api.ajtaylor.net/spotify/callback');
+    assert.equal(authUrl.searchParams.get('state'), 'relay-state-1234567890abcdef');
+
+    const poll1 = await app.inject({ method: 'POST', url: '/api/music/spotify/auth/poll', headers: alice, payload: {} });
+    assert.equal(poll1.statusCode, 200);
+    assert.deepEqual(poll1.json(), { state: 'pending' });
+
+    const poll2 = await app.inject({ method: 'POST', url: '/api/music/spotify/auth/poll', headers: alice, payload: {} });
+    assert.equal(poll2.statusCode, 200);
+    assert.equal(poll2.json().state, 'connected');
+    assert.equal(poll2.json().displayName, 'Alice Biz');
+    assert.equal(exchangedCode, 'sp-relay-code-xyz');
+    assert.ok(exchangedVerifier && exchangedVerifier.length >= 32, 'local PKCE verifier sent directly to Spotify');
+
+    // Subsequent poll after consumption returns expired
+    const poll3 = await app.inject({ method: 'POST', url: '/api/music/spotify/auth/poll', headers: alice, payload: {} });
+    assert.deepEqual(poll3.json(), { state: 'expired' });
+
+    await app.close();
+  } finally {
+    await db.end();
+    const dropPool = new pg.Pool({ connectionString: url });
+    await dropPool.query(`drop schema if exists ${schema} cascade`);
+    await dropPool.end();
+  }
+});

@@ -137,6 +137,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
   const [redirectInput, setRedirectInput] = useState('');
   const [savingCfg, setSavingCfg] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [relayAuth, setRelayAuth] = useState<{ authUrl: string; intervalMs: number } | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
 
   // OAuth preview state
@@ -275,11 +276,81 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
     }
   }
 
+  // Poll aggregator PKCE relay when user opens Spotify sign-in in a new tab
+  useEffect(() => {
+    if (!relayAuth) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveErrors = 0;
+
+    const tick = async () => {
+      try {
+        const r = await api<{ state: 'pending' | 'connected' | 'denied' | 'expired' | 'failed'; displayName?: string; error?: string }>(
+          '/music/spotify/auth/poll',
+          { method: 'POST', json: {} },
+        );
+        if (cancelled) return;
+        consecutiveErrors = 0;
+        if (r.state === 'connected') {
+          setRelayAuth(null);
+          setConnecting(false);
+          toast(r.displayName ? `Connected Spotify as ${r.displayName}` : 'Connected your Spotify account');
+          reloadStatus();
+          return;
+        }
+        if (r.state === 'denied') {
+          setRelayAuth(null);
+          setConnecting(false);
+          toast('Spotify sign-in was cancelled');
+          return;
+        }
+        if (r.state === 'expired' || r.state === 'failed') {
+          setRelayAuth(null);
+          setConnecting(false);
+          toast(r.error || (r.state === 'expired' ? 'Spotify sign-in expired — please try again' : 'Could not complete Spotify sign-in'));
+          return;
+        }
+        timer = setTimeout(() => void tick(), relayAuth.intervalMs);
+      } catch {
+        if (cancelled) return;
+        consecutiveErrors++;
+        if (consecutiveErrors <= 5) {
+          timer = setTimeout(() => void tick(), Math.max(relayAuth.intervalMs, 3000));
+        } else {
+          setRelayAuth(null);
+          setConnecting(false);
+          toast('Lost contact while waiting for Spotify sign-in');
+        }
+      }
+    };
+
+    const onFocus = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      void tick();
+    };
+    window.addEventListener('focus', onFocus);
+    timer = setTimeout(() => void tick(), relayAuth.intervalMs);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      if (timer) clearTimeout(timer);
+    };
+  }, [relayAuth, reloadStatus]);
+
   async function startSpotifyOAuth() {
     setConnecting(true);
     try {
-      const res = await api<{ authUrl: string }>('/music/spotify/auth/start', { method: 'POST', json: {} });
-      window.location.href = res.authUrl;
+      const res = await api<{ mode?: 'redirect' | 'pkce_relay'; authUrl: string; interval?: number }>(
+        '/music/spotify/auth/start',
+        { method: 'POST', json: {} },
+      );
+      if (res.mode === 'pkce_relay') {
+        setRelayAuth({ authUrl: res.authUrl, intervalMs: Math.max(1500, (res.interval ?? 2) * 1000) });
+        window.open(res.authUrl, '_blank', 'noopener,noreferrer');
+      } else {
+        window.location.href = res.authUrl;
+      }
     } catch (err) {
       toast((err as Error).message || 'Could not start Spotify sign-in');
       setConnecting(false);
@@ -486,12 +557,13 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
               <h2 style={{ margin: 0, fontSize: 16 }}>Spotify Account Connection</h2>
               <p className="muted" style={{ margin: '3px 0 0', fontSize: 12.5 }}>
                 Uses OAuth 2.0 + PKCE (read-only library &amp; playlist scopes; tokens stay encrypted on your server).
+                {status?.app.source === 'aggregator' && ' Ready for one-click sign-in via Muse Cloud.'}
               </p>
             </div>
             <div className="toolbar" style={{ gap: 8 }}>
               {isAdmin && (
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => setSetupOpen((v) => !v)}>
-                  {setupOpen ? 'Hide app setup' : status?.app.configured ? 'Edit Client ID' : 'Configure Client ID'}
+                  {setupOpen ? 'Hide app setup' : status?.app.source === 'aggregator' ? 'Custom Client ID' : status?.app.configured ? 'Edit Client ID' : 'Configure Client ID'}
                 </button>
               )}
               {status?.account.connected ? (
@@ -510,11 +582,27 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
                   disabled={connecting || !status?.app.configured}
                   onClick={() => void startSpotifyOAuth()}
                 >
-                  {connecting ? 'Redirecting…' : 'Connect Spotify'}
+                  {relayAuth ? 'Waiting for Spotify…' : connecting ? 'Redirecting…' : 'Connect Spotify'}
                 </button>
               )}
             </div>
           </div>
+
+          {relayAuth && !status?.account.connected && (
+            <div className="spotify-setup-box" style={{ marginTop: '0.9rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 13 }}>
+                Approve Spotify access in the tab that opened — this page will connect automatically.
+              </span>
+              <div className="toolbar" style={{ gap: 8 }}>
+                <a className="pill pill-brand pill-sm" href={relayAuth.authUrl} target="_blank" rel="noopener noreferrer">
+                  Open Spotify sign-in ↗
+                </a>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => { setRelayAuth(null); setConnecting(false); }}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           {status?.account.connected && (
             <div className="spotify-account-bar" style={{ marginTop: '0.9rem' }}>
