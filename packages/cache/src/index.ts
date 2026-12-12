@@ -624,16 +624,16 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return undefined;
       }
     },
-    /** Fetches synced/plain lyrics through the shared aggregator LRCLIB cache. */
+    /** Fetches synced/plain lyrics (including word-level ELRC) through the shared aggregator LRCLIB cache. */
     async musicLyrics(params: {
       artist: string;
       title: string;
       album?: string;
       duration?: number;
-    }): Promise<{ syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean } | undefined> {
+    }): Promise<{ found?: boolean; syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean; hasWordTiming?: boolean } | undefined> {
       const key = '/v1/music/lyrics';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const qs = new URLSearchParams({ artist: params.artist, title: params.title });
+      const qs = new URLSearchParams({ artist: params.artist, track: params.title, title: params.title });
       if (params.album) qs.set('album', params.album);
       if (params.duration) qs.set('duration', String(Math.round(params.duration)));
       const res = await ask(`${root}${key}?${qs.toString()}`, undefined, { allow501: true });
@@ -646,7 +646,41 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       try {
         const parsed = (await res.json()) as { syncedLyrics?: unknown; plainLyrics?: unknown };
         if (!parsed || typeof parsed !== 'object') return undefined;
-        return parsed as { syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean };
+        return parsed as { found?: boolean; syncedLyrics: string | null; plainLyrics: string | null; instrumental?: boolean; hasWordTiming?: boolean };
+      } catch {
+        return undefined;
+      }
+    },
+    /** Fetches store-once audio features (BPM, musical key, scale, loudness, ReplayGain) from the aggregator. */
+    async musicFeatures(mbid: string): Promise<{ mbid: string; found: boolean; bpm: number | null; key: string | null; scale: string | null; replayGainDb: number | null; loudnessDb: number | null } | undefined> {
+      const key = '/v1/music/features';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      try {
+        return (await res.json()) as { mbid: string; found: boolean; bpm: number | null; key: string | null; scale: string | null; replayGainDb: number | null; loudnessDb: number | null };
+      } catch {
+        return undefined;
+      }
+    },
+    /** Fetches store-once HD artist banners, backgrounds, logos & thumbnails (R2-resolved) from the aggregator. */
+    async musicBanners(mbid: string): Promise<{ mbid: string; banner: string | null; background: string | null; logo: string | null; thumb: string | null; backgrounds: string[] } | undefined> {
+      const key = '/v1/music/banners';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}`, undefined, { allow501: true });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      try {
+        return (await res.json()) as { mbid: string; banner: string | null; background: string | null; logo: string | null; thumb: string | null; backgrounds: string[] };
       } catch {
         return undefined;
       }
