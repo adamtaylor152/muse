@@ -231,13 +231,14 @@ export function sliceQueueWindow<T>(queue: T[], queueIndex: number, limit = 150)
   };
 }
 
-export function getConnectClientId(): string {
+export function getConnectClientId(userId?: string): string {
   if (typeof window === 'undefined') return 'web_ssr';
+  const storageKey = userId ? `${CLIENT_ID_KEY}:${userId}` : CLIENT_ID_KEY;
   try {
-    const existing = window.sessionStorage.getItem(CLIENT_ID_KEY);
+    const existing = window.sessionStorage.getItem(storageKey);
     if (existing && /^[a-zA-Z0-9_-]{4,80}$/.test(existing)) return existing;
     const id = `web_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
-    window.sessionStorage.setItem(CLIENT_ID_KEY, id);
+    window.sessionStorage.setItem(storageKey, id);
     return id;
   } catch {
     return 'web_tab';
@@ -294,7 +295,8 @@ export function useMuseConnectClient(
   onRemoteCommand: (cmd: ConnectCommand, fromUser?: string) => void,
   onRemoteAnnounce?: (ev: ConnectAnnounceEvent) => void,
 ) {
-  const clientId = useMemo(() => getConnectClientId(), []);
+  const me = useMe();
+  const clientId = useMemo(() => getConnectClientId(me?.id), [me?.id]);
   const deviceInfo = useMemo(() => detectDeviceName(), []);
   const cmdRef = useRef(onRemoteCommand);
   cmdRef.current = onRemoteCommand;
