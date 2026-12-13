@@ -18,7 +18,7 @@ import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
 import { MusicAlbumPage, MusicArtistPage, MusicHub, MusicListPage, MusicSongPage } from './music.tsx';
 import { setOfflineSwStatus } from './music-offline.ts';
-import { MovieNightPage } from './power-intelligence-panels.tsx';
+import { MovieNightPage } from './movie-night.tsx';
 import { SetupWizard } from './setup-wizard.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
