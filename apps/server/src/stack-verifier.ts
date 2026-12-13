@@ -70,7 +70,7 @@ export type VerifiedMediaLocation = {
 };
 
 export type VerifiedDownloadClient = DownloadClientHealthReport & {
-  readWriteStatus: 'read-write' | 'read-only' | 'unreadable' | 'paused' | 'unreachable';
+  readWriteStatus: 'read-write' | 'read-only' | 'unreadable' | 'overlap' | 'paused' | 'unreachable';
   hardlinkReady: boolean | null;
 };
 
@@ -794,6 +794,7 @@ export async function verifyConnectedStack(
     if (!c.enabled) readWriteStatus = 'paused';
     else if (!c.reachable) readWriteStatus = 'unreachable';
     else if (c.directories.some((d) => d.status !== 'readable')) readWriteStatus = 'unreadable';
+    else if (c.directories.some((d) => Boolean(d.insideLibraryRoot))) readWriteStatus = 'overlap';
     else if (c.directories.some((d) => d.writable === false)) readWriteStatus = 'read-only';
 
     const clientDevs: number[] = [];
@@ -827,7 +828,7 @@ export async function verifyConnectedStack(
   const customLibrariesFound = mediaLocations.filter((l) => l.isCustomLibrary && !l.alreadyRootFolder && l.musePath !== null).length;
   const clientsReachable = verifiedClients.filter((c) => c.enabled && c.reachable).length;
   const clientsReadOnly = verifiedClients.filter((c) => c.readWriteStatus === 'read-only').length;
-  const clientsUnreadable = verifiedClients.filter((c) => c.readWriteStatus === 'unreadable').length;
+  const clientsUnreadable = verifiedClients.filter((c) => c.readWriteStatus === 'unreadable' || c.readWriteStatus === 'overlap').length;
 
   let pendingMappings = 0;
   for (const loc of mediaLocations) {

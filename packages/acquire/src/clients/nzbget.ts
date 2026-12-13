@@ -1,4 +1,4 @@
-import { basicAuth, joinRemotePath, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
+import { basicAuth, isRemoteAbsolute, joinRemotePath, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
 import {
   clamp01,
   normalizeCategoryList,
@@ -158,8 +158,20 @@ export class NzbgetClient implements DownloadClient {
     const categoryDirs: Record<string, string> = {};
     const resolvedCategoryDirs: string[] = [];
 
+    const resolveCategoryDestDir = (rawDestDir: string | undefined, catName: string): string | undefined => {
+      const trimmed = rawDestDir?.trim() ?? '';
+      if (trimmed) {
+        if (isRemoteAbsolute(trimmed)) return trimmed;
+        const cleanRel = trimmed.replace(/^(?:\.[\\/])+/, '');
+        if (!cleanRel) return defaultDownloadDir;
+        return defaultDownloadDir ? joinRemotePath(defaultDownloadDir, cleanRel) : cleanRel;
+      }
+      if (!defaultDownloadDir) return undefined;
+      return appendCat ? joinRemotePath(defaultDownloadDir, catName) : defaultDownloadDir;
+    };
+
     for (const c of catDefs.values()) {
-      const dir = c.destDir || (defaultDownloadDir ? (appendCat ? joinRemotePath(defaultDownloadDir, c.name) : defaultDownloadDir) : undefined);
+      const dir = resolveCategoryDestDir(c.destDir, c.name);
       if (dir) categoryDirs[c.name] = dir;
     }
 
@@ -176,8 +188,7 @@ export class NzbgetClient implements DownloadClient {
         });
       }
       if (matchedCat) matchedCats.push(matchedCat);
-      const dir = matchedCat?.destDir
-        || (defaultDownloadDir ? (appendCat ? joinRemotePath(defaultDownloadDir, matchedCat?.name ?? catName) : defaultDownloadDir) : undefined);
+      const dir = resolveCategoryDestDir(matchedCat?.destDir, matchedCat?.name ?? catName);
       if (dir) {
         categoryDirs[matchedCat?.name ?? catName] = dir;
         resolvedCategoryDirs.push(dir);

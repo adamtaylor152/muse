@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import { access, copyFile, link, lstat, mkdir, readdir, readFile, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
@@ -16,7 +16,7 @@ import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveInde
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
-import { sanitizeFilenameSegment } from './paths.ts';
+import { isPathInside, sanitizeFilenameSegment } from './paths.ts';
 import { mapFileUnits } from './scanner.ts';
 import { unpackDownloadArchives } from './unpack.ts';
 import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
@@ -1677,14 +1677,17 @@ export type PathMapping = { id: string; clientId: string | null; remote: string;
 export const pathMappings = async (db: pg.Pool) => (await getSetting<PathMapping[]>(db, 'pathMappings')) ?? [];
 
 const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
-/** The client's path as MUSE sees it: the longest matching mapping wins. Windows clients' backslashes become slashes. */
-export function mapPath(mappings: PathMapping[], clientId: string, remote: string) {
+
+/** Returns the winning PathMapping rule (longest matching prefix) for a client and remote path, if any. */
+export function findMatchingPathMapping(mappings: PathMapping[], clientId: string, remote: string): PathMapping | undefined {
   const normRemote = remote.replace(/\\/g, '/');
   const normRemoteLower = normRemote.toLowerCase();
   const isWinRemote = remote.includes('\\') || /^[a-zA-Z]:/.test(remote);
-  const m = mappings.filter((x) => (!x.clientId || x.clientId === clientId))
+  return mappings
+    .filter((x) => !x.clientId || x.clientId === clientId)
     .filter((x) => {
       const base = trimSlash(x.remote).replace(/\\/g, '/');
+      if (!base) return false;
       if (isWinRemote || x.remote.includes('\\') || /^[a-zA-Z]:/.test(x.remote)) {
         const baseLower = base.toLowerCase();
         return normRemoteLower === baseLower || normRemoteLower.startsWith(baseLower + '/');
@@ -1692,7 +1695,13 @@ export function mapPath(mappings: PathMapping[], clientId: string, remote: strin
       return normRemote === base || normRemote.startsWith(base + '/');
     })
     .sort((a, b) => b.remote.length - a.remote.length)[0];
+}
+
+/** The client's path as MUSE sees it: the longest matching mapping wins. Windows clients' backslashes become slashes. */
+export function mapPath(mappings: PathMapping[], clientId: string, remote: string) {
+  const m = findMatchingPathMapping(mappings, clientId, remote);
   if (!m) return remote;
+  const normRemote = remote.replace(/\\/g, '/');
   const tail = normRemote.slice(trimSlash(m.remote).replace(/\\/g, '/').length).replace(/^\/+/, '');
   return tail ? join(m.local, tail) : m.local;
 }
@@ -1700,44 +1709,163 @@ export function mapPath(mappings: PathMapping[], clientId: string, remote: strin
 export const localPath = async (db: pg.Pool, clientId: string, remote: string) => mapPath(await pathMappings(db), clientId, remote);
 
 const exists = (p: string) => access(p).then(() => true, () => false);
+const isDirPath = (p: string) => stat(p).then((s) => s.isDirectory(), () => false);
+
+const SYSTEM_MOUNT_PREFIXES = [
+  '/proc', '/sys', '/dev', '/etc', '/run', '/tmp', '/var', '/usr',
+  '/lib', '/lib64', '/bin', '/sbin', '/app', '/root', '/home', '/boot',
+];
+
+const DOWNLOAD_FOLDER_HINT_RE = /^(downloads?|dl|torrents?|usenet|nzb|sabnzbd|nzbget|qbittorrent|qbt|deluge|transmission|complete|completed|incomplete)$/i;
+
+/** Reads user-mounted volume paths from Linux `/proc/self/mountinfo` (excluding system/config/cache mounts). */
+async function readContainerUserMounts(): Promise<string[]> {
+  if (process.platform !== 'linux') return [];
+  const raw = await readFile('/proc/self/mountinfo', 'utf8').catch(() => '');
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const mounts: string[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    const cols = line.split(' ');
+    const mp = (cols[4] ?? '').replace(/\\040/g, ' ');
+    if (!mp || mp === '/' || mp === '/config' || mp === '/cache' || seen.has(mp)) continue;
+    if (SYSTEM_MOUNT_PREFIXES.some((p) => mp === p || mp.startsWith(`${p}/`))) continue;
+    seen.add(mp);
+    mounts.push(mp);
+  }
+  return mounts;
+}
 
 /**
- * Where a download MUSE can't see probably is: the same trailing folders under a folder MUSE can see (the library
- * folders' parents, or the usual Docker mounts). Returns the mapping that would fix it.
+ * Where a download MUSE can't see probably is: scans container mounts, download-named folders, and shared parent
+ * volumes to find the matching local folder. Strictly refuses to suggest any path that overlaps a library root folder.
  */
 export async function guessMapping(db: pg.Pool, remote: string, extra: string[] = []): Promise<{ remote: string; local: string } | undefined> {
-  const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => r.path);
-  const bases = [...new Set([...extra, ...roots.flatMap((r) => [dirname(r), dirname(dirname(r))]), '/media', '/data', '/downloads', '/mnt', '/srv', '/share', '/volume1'])]
-    .filter((b) => b && b !== '/' && b !== '.');
+  const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => resolvePath(r.path));
   const norm = remote.replace(/\\/g, '/').replace(/\/+$/, '');
   const isWin = remote.includes('\\') || /^[a-zA-Z]:/.test(remote);
   const parts = norm.split('/').filter(Boolean);
   if (!parts.length) return undefined;
 
-  // 1. Longest trailing match under a candidate base (e.g. /downloads/complete/Show -> base /mnt/data/downloads).
+  /**
+   * Ensures a suggested download mapping will NEVER land inside or contain a library root folder
+   * (e.g. refuses suggesting `/data/media/movies` or `/data/media` when `/data/media/movies` is a library root).
+   */
+  const isSafeLocalTarget = (localBase: string, mappedTarget: string): boolean => {
+    const resBase = resolvePath(localBase);
+    const resTarget = resolvePath(mappedTarget);
+    if (resBase === '/' || resBase === '/config' || resBase === '/cache') return false;
+    // Never map directly into a library root folder
+    if (roots.some((r) => isPathInside(r, resBase))) return false;
+    // Never let the resulting mapped download path overlap any library root folder (either inside or wrapping it)
+    if (roots.some((r) => isPathInside(r, resTarget) || isPathInside(resTarget, r))) return false;
+    return true;
+  };
+
+  const containerMounts = await readContainerUserMounts();
+  const nonLibraryMounts = containerMounts.filter((mp) => {
+    const res = resolvePath(mp);
+    return !roots.some((r) => isPathInside(r, res));
+  });
+
+  const parentScanSeeds = [
+    ...new Set([
+      ...extra,
+      ...nonLibraryMounts,
+      '/downloads',
+      '/media',
+      '/data',
+      '/mnt',
+      '/srv',
+      '/share',
+      '/volume1',
+      ...roots.flatMap((r) => [dirname(dirname(r)), dirname(r)]),
+    ]),
+  ].filter((b) => b && b !== '/' && b !== '.');
+
+  // Discover 1-level download-like subfolders under container mounts and common parents (e.g. /media/downloads, /data/downloads).
+  const headLower = parts[0]!.toLowerCase();
+  const discoveredDownloadDirs: string[] = [];
+  for (const seed of parentScanSeeds) {
+    const entries = await readdir(seed, { withFileTypes: true }).catch(() => null);
+    if (!entries) continue;
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      const lower = e.name.toLowerCase();
+      if (lower === headLower || DOWNLOAD_FOLDER_HINT_RE.test(e.name)) {
+        const sub = join(seed, e.name);
+        const resSub = resolvePath(sub);
+        if (!roots.some((r) => isPathInside(r, resSub) || isPathInside(resSub, r))) {
+          discoveredDownloadDirs.push(sub);
+        }
+      }
+    }
+  }
+
+  // Priority order: explicit extra bases -> non-library container mounts -> discovered download folders -> common mounts -> root parents.
+  const bases = [
+    ...new Set([
+      ...extra,
+      ...nonLibraryMounts,
+      ...discoveredDownloadDirs,
+      '/downloads',
+      '/media',
+      '/data',
+      '/mnt',
+      '/srv',
+      '/share',
+      '/volume1',
+      ...roots.flatMap((r) => [dirname(dirname(r)), dirname(r)]),
+    ]),
+  ].filter((b) => b && b !== '/' && b !== '.');
+
+  // 1. Longest trailing match under a candidate base (e.g. /downloads/torrents/movies -> base /media/downloads).
   for (let i = 1; i < parts.length; i++) {
     const tail = parts.slice(i).join('/');
+    const prefix = isWin ? parts.slice(0, i).join('\\') : `/${parts.slice(0, i).join('/')}`;
     for (const base of bases) {
       const candidate = join(base, tail);
       if (candidate === norm) continue;
+      if (!isSafeLocalTarget(base, candidate)) continue;
       if (await exists(candidate)) {
-        const prefix = isWin ? parts.slice(0, i).join('\\') : `/${parts.slice(0, i).join('/')}`;
         return { remote: prefix, local: base };
       }
     }
   }
 
-  // 2. Full-path or top-segment match under a shared parent mount (e.g. /downloads -> /media/downloads, or /downloads/complete/Show -> /media/downloads).
+  // 2. Parent-tail match when a category subfolder doesn't exist on disk yet
+  //    (e.g. /downloads/torrents/movies where /media/downloads/torrents already exists -> map /downloads -> /media/downloads).
+  if (parts.length >= 3) {
+    for (let i = 1; i < parts.length - 1; i++) {
+      const parentTail = parts.slice(i, -1).join('/');
+      const fullTail = parts.slice(i).join('/');
+      const prefix = isWin ? parts.slice(0, i).join('\\') : `/${parts.slice(0, i).join('/')}`;
+      for (const base of bases) {
+        const parentCandidate = join(base, parentTail);
+        const fullCandidate = join(base, fullTail);
+        if (fullCandidate === norm) continue;
+        if (!isSafeLocalTarget(base, fullCandidate) || !isSafeLocalTarget(base, parentCandidate)) continue;
+        if (await isDirPath(parentCandidate)) {
+          return { remote: prefix, local: base };
+        }
+      }
+    }
+  }
+
+  // 3. Full-path or top-segment match under a shared parent mount (e.g. /downloads -> /media/downloads).
   const head = parts[0]!;
+  const headPrefix = isWin ? head : `/${head}`;
   for (const base of bases) {
     const fullCandidate = join(base, parts.join('/'));
-    if (fullCandidate !== norm && await exists(fullCandidate)) {
-      return { remote: isWin ? head : `/${head}`, local: join(base, head) };
+    const headLocal = join(base, head);
+    if (fullCandidate !== norm && isSafeLocalTarget(headLocal, fullCandidate) && await exists(fullCandidate)) {
+      return { remote: headPrefix, local: headLocal };
     }
     if (parts.length > 1) {
-      const headCandidate = join(base, head);
-      if (headCandidate !== `/${head}` && await exists(headCandidate)) {
-        return { remote: isWin ? head : `/${head}`, local: headCandidate };
+      const mappedTarget = join(headLocal, parts.slice(1).join('/'));
+      if (headLocal !== `/${head}` && isSafeLocalTarget(headLocal, mappedTarget) && await isDirPath(headLocal)) {
+        return { remote: headPrefix, local: headLocal };
       }
     }
   }

@@ -1,4 +1,4 @@
-import { joinRemotePath, joinUrl, send, type FetchFn } from '../http.ts';
+import { isRemoteAbsolute, joinRemotePath, joinUrl, send, type FetchFn } from '../http.ts';
 import { resolveTorrent } from '../torrent.ts';
 import {
   clamp01,
@@ -93,6 +93,30 @@ function gteVersion(a: string | undefined, b: [number, number, number]): boolean
     if (pa[i]! !== b[i]!) return pa[i]! > b[i]!;
   }
   return true;
+}
+
+/** Resolves a qBittorrent category savePath or temp_path that may be relative to the default save_path. */
+function resolveQbRelativePath(
+  defaultDownloadDir: string | undefined,
+  rawPath: string | undefined,
+): string | undefined {
+  const trimmed = rawPath?.trim() ?? '';
+  if (!trimmed) return undefined;
+  if (isRemoteAbsolute(trimmed)) return trimmed;
+  const cleanRel = trimmed.replace(/^(?:\.[\\/])+/, '');
+  if (!cleanRel) return defaultDownloadDir;
+  return defaultDownloadDir ? joinRemotePath(defaultDownloadDir, cleanRel) : cleanRel;
+}
+
+function resolveQbCategoryDir(
+  defaultDownloadDir: string | undefined,
+  rawSavePath: string | undefined,
+  catName: string,
+  autoTmm?: boolean,
+): string | undefined {
+  const resolved = resolveQbRelativePath(defaultDownloadDir, rawSavePath);
+  if (resolved) return resolved;
+  return defaultDownloadDir && autoTmm ? joinRemotePath(defaultDownloadDir, catName) : defaultDownloadDir;
 }
 
 /** qBittorrent WebUI API v2 client (v4.x & v5.x, cookie session, re-login on 403). */
@@ -199,8 +223,7 @@ export class QBittorrentClient implements DownloadClient {
     if (categoriesMap) {
       for (const [key, cat] of Object.entries(categoriesMap)) {
         const name = cat?.name?.trim() || key;
-        const dir = cat?.savePath?.trim()
-          || (defaultDownloadDir && prefs?.auto_tmm_enabled ? joinRemotePath(defaultDownloadDir, name) : defaultDownloadDir);
+        const dir = resolveQbCategoryDir(defaultDownloadDir, cat?.savePath, name, prefs?.auto_tmm_enabled);
         if (dir) categoryDirs[name] = dir;
       }
       for (const catName of requestedCats) {
@@ -220,8 +243,7 @@ export class QBittorrentClient implements DownloadClient {
             resolvedCategoryDirs.push(predicted);
           }
         } else {
-          const dir = cat.savePath?.trim()
-            || (defaultDownloadDir && prefs?.auto_tmm_enabled ? joinRemotePath(defaultDownloadDir, cat.name || catName) : defaultDownloadDir);
+          const dir = resolveQbCategoryDir(defaultDownloadDir, cat.savePath, cat.name || catName, prefs?.auto_tmm_enabled);
           if (dir) {
             categoryDirs[cat.name || catName] = dir;
             resolvedCategoryDirs.push(dir);
@@ -230,6 +252,10 @@ export class QBittorrentClient implements DownloadClient {
       }
     }
     const categoryDownloadDir = resolvedCategoryDirs[0];
+
+    const incompleteDownloadDir = prefs?.temp_path_enabled
+      ? resolveQbRelativePath(defaultDownloadDir, prefs.temp_path)
+      : undefined;
 
     // Check auto-remove share limits (max_ratio_act: 0 = pause/stop, 1 = remove torrent, 2 = super-seed, 3 = remove + delete files).
     if (prefs) {
@@ -250,12 +276,12 @@ export class QBittorrentClient implements DownloadClient {
           suggestion: 'In qBittorrent → Options → BitTorrent → Seeding Limits, change “Then” to “Stop torrent” (or “Pause torrent”) and let Muse remove completed downloads after import.',
         });
       }
-      if (prefs.temp_path_enabled && prefs.temp_path?.trim()) {
+      if (incompleteDownloadDir) {
         diagnostics.push({
           code: 'qbt-temp-path',
           severity: 'info',
           title: 'Separate incomplete downloads folder enabled',
-          detail: `qBittorrent downloads into ${prefs.temp_path.trim()} first and moves completed files to ${categoryDownloadDir ?? defaultDownloadDir ?? 'the save path'}. Make sure both folders are on the same drive for instant moves.`,
+          detail: `qBittorrent downloads into ${incompleteDownloadDir} first and moves completed files to ${categoryDownloadDir ?? defaultDownloadDir ?? 'the save path'}. Make sure both folders are on the same drive for instant moves.`,
         });
       }
     }
@@ -283,7 +309,6 @@ export class QBittorrentClient implements DownloadClient {
       });
     }
 
-    const incompleteDownloadDir = prefs?.temp_path_enabled && prefs.temp_path?.trim() ? prefs.temp_path.trim() : undefined;
     const downloadDirs = [...new Set([...resolvedCategoryDirs, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,

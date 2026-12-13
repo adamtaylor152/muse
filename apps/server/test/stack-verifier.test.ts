@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildApp } from '../src/app.ts';
+import { guessMapping } from '../src/acquire.ts';
 import { saveStagedService } from '../src/import-queue.ts';
+import { setSetting } from '../src/jobs.ts';
 import { applyVerifiedStackMappings, sampleArrRootFolders, verifyConnectedStack } from '../src/stack-verifier.ts';
+import { buildStorageAudit } from '../src/storage-audit.ts';
 import { skip, testDb } from './db.ts';
 
 test('Cross-app verifier matches mismatched Plex, Sonarr, Radarr & qBittorrent paths by real files, detects custom libraries (/cartoons, /documentaries), checks R/W & temp dir, and applies mappings atomically', { skip }, async (t) => {
@@ -280,4 +283,148 @@ test('Cross-app verifier matches mismatched Plex, Sonarr, Radarr & qBittorrent p
   const stagedRes = (await app.inject({ url: '/api/import/staged' })).json() as { items: { app: string; rootFolderMap?: Record<string, string> }[] };
   assert.deepEqual(stagedRes.items.find((i) => i.app === 'sonarr')?.rootFolderMap, { '/tv-shows/animated': toonsDir });
   assert.deepEqual(stagedRes.items.find((i) => i.app === 'radarr')?.rootFolderMap, { '/arr-movies': filmsDir, '/arr-docs': docsDir });
+});
+
+test('Unraid layout regression: qBittorrent relative categories resolve via /downloads -> /media/downloads, guessMapping never suggests library roots, and poisoned overlapping mapping surfaces as 1-click Required Fix', { skip }, async (t) => {
+  const { db, drop } = await testDb('stack_verify_unraid_qbt');
+  const base = await mkdtemp(join(tmpdir(), 'muse-unraid-reg-'));
+  const mediaBase = join(base, 'data', 'media');
+  const moviesRoot = join(mediaBase, 'movies');
+  const tvRoot = join(mediaBase, 'tv');
+  const musicRoot = join(mediaBase, 'music');
+  const dlMount = join(base, 'media', 'downloads');
+  const dlTorrentsMovies = join(dlMount, 'torrents', 'movies');
+  const dlTorrentsTv = join(dlMount, 'torrents', 'tv');
+  const dlCompleteMovies = join(dlMount, 'complete', 'movies');
+
+  t.after(async () => {
+    await drop();
+    await rm(base, { recursive: true, force: true });
+  });
+
+  await Promise.all([
+    mkdir(moviesRoot, { recursive: true }),
+    mkdir(tvRoot, { recursive: true }),
+    mkdir(musicRoot, { recursive: true }),
+    mkdir(dlTorrentsMovies, { recursive: true }),
+    mkdir(dlTorrentsTv, { recursive: true }),
+    mkdir(dlCompleteMovies, { recursive: true }),
+  ]);
+
+  await db.query(`insert into root_folder (path, kind) values ($1, 'movie'), ($2, 'series'), ($3, 'music')`, [moviesRoot, tvRoot, musicRoot]);
+
+  // 1. guessMapping must NEVER suggest a library root folder (e.g. movies -> /data/media/movies)
+  const badRelGuess = await guessMapping(db, 'movies', [mediaBase]);
+  assert.equal(badRelGuess, undefined, 'must never suggest mapping a download folder onto a library root');
+
+  // 2. guessMapping finds /downloads -> <base>/media/downloads even for an uncreated category subdir (/downloads/torrents/lidarr)
+  const goodGuess = await guessMapping(db, '/downloads/torrents/lidarr', [join(base, 'media')]);
+  assert.deepEqual(goodGuess, { remote: '/downloads', local: dlMount });
+
+  // 3. Configure qBittorrent (relative categories + auto-remove hazard) and SABnzbd (poisoned overlapping mapping + valid fallback)
+  const { rows: [qbtRow] } = await db.query<{ id: string }>(
+    `insert into download_client (name, implementation, settings, options, enabled, category)
+     values ('qBittorrent', 'qbittorrent', $1, $2, true, 'movies') returning id`,
+    [
+      JSON.stringify({ url: 'http://qbt.test:8080', username: 'u', password: 'p' }),
+      JSON.stringify({ categories: { movie: 'movies', series: 'tv', music: 'lidarr' } }),
+    ],
+  );
+  const { rows: [sabRow] } = await db.query<{ id: string }>(
+    `insert into download_client (name, implementation, settings, options, enabled, category)
+     values ('SABnzbd', 'sabnzbd', $1, $2, true, 'movies') returning id`,
+    [
+      JSON.stringify({ url: 'http://sab.test:8080', apiKey: 'fullkey' }),
+      JSON.stringify({ categories: { movie: 'movies', series: 'tv', music: 'music' } }),
+    ],
+  );
+
+  // Save both the poisoned SABnzbd mapping (/downloads/complete -> /data/media) AND the good global mapping (/downloads -> /media/downloads)
+  await setSetting(db, 'pathMappings', [
+    { id: 'bad-sab-map', clientId: sabRow!.id, remote: '/downloads/complete', local: mediaBase },
+    { id: 'good-all-map', clientId: null, remote: '/downloads', local: dlMount },
+  ]);
+
+  const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.hostname === 'qbt.test') {
+      if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=1; Path=/' } });
+      if (u.pathname.endsWith('/app/version')) return new Response('v5.1.4');
+      if (u.pathname.endsWith('/app/webapiVersion')) return new Response('2.11.4');
+      if (u.pathname.endsWith('/app/preferences')) {
+        return new Response(JSON.stringify({
+          save_path: '/downloads/torrents',
+          temp_path_enabled: true,
+          temp_path: '/downloads/torrents/incomplete',
+          auto_tmm_enabled: true,
+          max_ratio_enabled: true,
+          max_ratio_act: 3,
+        }), { headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname.endsWith('/torrents/categories')) {
+        return new Response(JSON.stringify({
+          movies: { name: 'movies', savePath: 'movies' },
+          tv: { name: 'tv', savePath: 'tv' },
+          lidarr: { name: 'lidarr', savePath: 'lidarr' },
+        }), { headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname.endsWith('/transfer/info')) return new Response(JSON.stringify({ connection_status: 'connected' }));
+      if (u.pathname.endsWith('/sync/maindata')) return new Response(JSON.stringify({ server_state: { free_space_on_disk: 100 * 1024 ** 3 } }));
+    }
+    if (u.hostname === 'sab.test') {
+      const mode = u.searchParams.get('mode');
+      if (mode === 'version') return new Response(JSON.stringify({ version: '4.4.1' }));
+      if (mode === 'queue') return new Response(JSON.stringify({ queue: { paused: false, diskspace1: '100' } }));
+      if (mode === 'get_config') {
+        return new Response(JSON.stringify({
+          config: {
+            misc: { complete_dir: '/downloads/complete', download_dir: '/downloads/incomplete', history_retention: '-1' },
+            categories: [
+              { name: 'movies', dir: 'movies' },
+              { name: 'tv', dir: 'tv' },
+              { name: 'music', dir: 'music' },
+            ],
+            servers: [{ name: 's1', host: 'news.test', enable: 1 }],
+          },
+        }));
+      }
+      if (mode === 'warnings') return new Response(JSON.stringify({ warnings: [] }));
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  const audit = await buildStorageAudit(db, { fetch: fakeFetch });
+
+  // qBittorrent relative categories resolved cleanly to /downloads/torrents/* and mapped via /downloads -> dlMount!
+  const qbtAudit = audit.clients.find((c) => c.id === qbtRow!.id)!;
+  assert.ok(qbtAudit.directories.every((d) => d.status === 'readable' && !d.insideLibraryRoot), 'all qBittorrent category dirs resolve cleanly');
+  assert.ok(qbtAudit.directories.some((d) => d.remotePath === '/downloads/torrents/movies' && d.localPath === dlTorrentsMovies));
+
+  // SABnzbd poisoned mapping is caught on both the mapping audit and requiredFixes with 1-click removal + fallback preview!
+  const badMapAudit = audit.mappings.find((m) => m.id === 'bad-sab-map')!;
+  assert.equal(badMapAudit.hardlinkStatus, 'overlaps-library');
+  assert.ok(badMapAudit.overlapsLibraryRoot);
+
+  const removeFix = audit.requiredFixes.find((f) => f.category === 'bad-mapping');
+  assert.ok(removeFix, 'bad overlapping mapping appears in requiredFixes');
+  assert.deepEqual(removeFix.action, { kind: 'remove-mapping', mappingId: 'bad-sab-map', label: 'Remove bad mapping' });
+  assert.match(removeFix.instruction, /complete/);
+
+  // qBittorrent auto-remove hazard appears clearly in requiredFixes (not buried)
+  const qbtAutoRemoveFix = audit.requiredFixes.find((f) => f.id === `client-diag:${qbtRow!.id}:qbt-auto-remove`);
+  assert.ok(qbtAutoRemoveFix, 'qBittorrent auto-remove setting appears in requiredFixes');
+
+  // Verify no fake /path/on/host/data placeholder snippets anywhere!
+  for (const rec of audit.dockerRecommendations) {
+    assert.ok(!rec.composeSnippet?.includes('/path/on/host/data'), 'no fake /path/on/host/data placeholders');
+  }
+
+  // Once bad mapping is removed, SABnzbd resolves cleanly to dlMount/complete/* with zero bad-mapping errors!
+  await setSetting(db, 'pathMappings', [
+    { id: 'good-all-map', clientId: null, remote: '/downloads', local: dlMount },
+  ]);
+  const auditAfter = await buildStorageAudit(db, { fetch: fakeFetch });
+  const sabAfter = auditAfter.clients.find((c) => c.id === sabRow!.id)!;
+  assert.ok(sabAfter.directories.every((d) => d.status === 'readable' && !d.insideLibraryRoot), 'SABnzbd resolves cleanly after removing poisoned mapping');
+  assert.equal(auditAfter.requiredFixes.some((f) => f.category === 'bad-mapping'), false);
 });
