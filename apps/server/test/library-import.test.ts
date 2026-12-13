@@ -31,6 +31,7 @@ import {
   matchesIgnorePattern,
   matchMusicItem,
   matchVideoItem,
+  numeralVariantQueries,
   parseNfoContent,
   previewLibraryOrganize,
   pruneLibraryImportSessions,
@@ -1279,4 +1280,72 @@ test('Movie packs & studio/franchise collections parse, discover, and match clea
   const zsDisc = discovered.find((d) => /justice league/i.test(d.parsedTitle));
   assert.ok(zsDisc);
   assert.equal(zsDisc.fileCount, 2);
+});
+
+test('Roman and Arabic sequel numerals match bidirectionally across auto-matching and manual search (Superman II <-> Superman 2)', async () => {
+  assert.deepEqual(numeralVariantQueries('Superman 2'), ['Superman II']);
+  assert.deepEqual(numeralVariantQueries('Superman II'), ['Superman 2']);
+  assert.deepEqual(numeralVariantQueries('Rocky 4'), ['Rocky IV']);
+  assert.deepEqual(numeralVariantQueries('Rocky IV'), ['Rocky 4']);
+  assert.deepEqual(numeralVariantQueries('Dune: Part 2'), ['Dune: Part II', 'Dune: Part Two']);
+  assert.deepEqual(numeralVariantQueries('Dune: Part Two'), ['Dune: Part 2', 'Dune: Part II']);
+
+  // Guards: leading numbers & lowercase "v" must never be altered
+  assert.deepEqual(numeralVariantQueries('12 Angry Men'), []);
+  assert.deepEqual(numeralVariantQueries('8 Mile'), []);
+  assert.deepEqual(numeralVariantQueries('Batman v Superman'), []);
+
+  // Simulate strict TMDB search: "Superman 2" returns 0 results, ONLY "Superman II" returns the movie (and vice versa for "Rocky 4")
+  const tmdb = new Tmdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      if (q === 'superman ii') {
+        return new Response(JSON.stringify({
+          results: [{ id: 8536, title: 'Superman II', release_date: '1980-12-04', vote_count: 2300, popularity: 45 }],
+        }));
+      }
+      if (q === 'rocky 4') {
+        return new Response(JSON.stringify({
+          results: [{ id: 1374, title: 'Rocky 4', release_date: '1985-11-27', vote_count: 4200, popularity: 60 }],
+        }));
+      }
+      return new Response(JSON.stringify({ results: [] }));
+    },
+  });
+
+  // Auto-match: "Superman 2 (1980)" finds "Superman II (1980)" via Arabic -> Roman query!
+  const supMeta = extractFolderMeta('Superman 2 (1980)', 'movie');
+  const supMatch = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: supMeta.title,
+    parsedYear: supMeta.year,
+    parsedCountry: supMeta.country,
+    altTitles: supMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.equal(supMatch.confidence, 'exact');
+  assert.equal(supMatch.match?.id, '8536');
+
+  // Auto-match: "Rocky IV (1985)" finds "Rocky 4 (1985)" via Roman -> Arabic query!
+  const rockyMeta = extractFolderMeta('Rocky IV (1985)', 'movie');
+  const rockyMatch = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: rockyMeta.title,
+    parsedYear: rockyMeta.year,
+    parsedCountry: rockyMeta.country,
+    altTitles: rockyMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.equal(rockyMatch.confidence, 'exact');
+  assert.equal(rockyMatch.match?.id, '1374');
+
+  // Manual search: typing "Superman 2" or "Superman 2 1980" immediately returns "Superman II (1980)" #1!
+  const supSearch1 = await searchCandidates(tmdb, 'movie', 'Superman 2');
+  assert.equal(supSearch1[0]?.id, '8536');
+  const supSearch2 = await searchCandidates(tmdb, 'movie', 'Superman 2 1980');
+  assert.equal(supSearch2[0]?.id, '8536');
 });

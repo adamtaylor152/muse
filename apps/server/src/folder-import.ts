@@ -8,7 +8,7 @@ import { parseMusic } from '@muse/quality';
 import type pg from 'pg';
 import { ALT_TITLES_SQL, AUDIO, importFile, qualityLabel, refreshHook, VIDEO, workInfo, type ImportMode } from './acquire.ts';
 import { logActivity, raise } from './jobs.ts';
-import { stripMoviePackPrefix, stripOrderPrefix, stripSplitPartSuffix } from './library-import.ts';
+import { canonicalize, stripMoviePackPrefix, stripOrderPrefix, stripSplitPartSuffix } from './library-import.ts';
 import { mapMusicFiles } from './music.ts';
 
 export type Proposal = {
@@ -27,7 +27,7 @@ export type Proposal = {
 export type ImportItem = { path: string; workId: string; season?: number; episodes?: number[] };
 
 const MAX_FILES = 1000;
-const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
+const norm = (s: string) => canonicalize(s).replace(/^the\s+/, '').trim();
 const sxe = (s: number, eps: number[]) => `S${String(s).padStart(2, '0')}${eps.map((e) => `E${String(e).padStart(2, '0')}`).join('')}`;
 const RES_RANK: Record<string, number> = { '2160p': 4, '1080p': 3, '720p': 2, '576p': 1, '480p': 1 };
 

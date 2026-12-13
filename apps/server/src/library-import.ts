@@ -631,9 +631,91 @@ const ROMAN_MAP: Record<string, string> = {
   ii: '2', iii: '3', iv: '4', v: '5', vi: '6', vii: '7', viii: '8', ix: '9', x: '10', xi: '11', xii: '12',
 };
 
+const ARABIC_TO_ROMAN: Record<string, string> = {
+  '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI', '7': 'VII', '8': 'VIII', '9': 'IX', '10': 'X', '11': 'XI', '12': 'XII',
+};
+
 const WORD_NUM: Record<string, string> = {
   one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
 };
+
+const NUM_TO_WORD: Record<string, string> = {
+  '1': 'One', '2': 'Two', '3': 'Three', '4': 'Four', '5': 'Five', '6': 'Six', '7': 'Seven', '8': 'Eight', '9': 'Nine', '10': 'Ten',
+};
+
+const SEQUEL_LABEL_RE = /(?:^|[\s:–—-])(?:part|pt\.?|chapter|vol\.?|volume|episode|ep\.?|book|act)\s+$/i;
+
+/**
+ * Generates bidirectional sequel numeral variants for search queries:
+ * - "Superman 2" -> ["Superman II"]
+ * - "Superman II" -> ["Superman 2"]
+ * - "Dune: Part 2" -> ["Dune: Part II", "Dune: Part Two"]
+ * - "Dune: Part Two" -> ["Dune: Part 2", "Dune: Part II"]
+ * Never converts leading numbers ("12 Angry Men", "8 Mile") or lowercase "v" ("Batman v Superman").
+ */
+export function numeralVariantQueries(title: string): string[] {
+  const out: string[] = [];
+  const push = (cand: string) => {
+    const t = cand.replace(/\s+/g, ' ').trim();
+    if (t && t.toLowerCase() !== title.trim().toLowerCase() && !out.some((x) => x.toLowerCase() === t.toLowerCase())) {
+      out.push(t);
+    }
+  };
+
+  // 1. Arabic sequel number (2..12) -> Roman (II..XII) and word form after Part/Chapter/Vol/Book/Act
+  const toRoman = title.replace(/\b(1[0-2]|[2-9])\b/g, (full, num: string, offset: number) => {
+    if (offset === 0) return full;
+    const prevChar = title[offset - 1] ?? '';
+    if (/[$#:./]/.test(prevChar)) return full;
+    const nextChar = title[offset + full.length] ?? '';
+    if (nextChar === ':' && /^\d/.test(title.slice(offset + full.length + 1))) return full; // time like 2:30
+    return ARABIC_TO_ROMAN[num] ?? full;
+  });
+  push(toRoman);
+
+  const toWord = title.replace(/\b(10|[1-9])\b/g, (full, num: string, offset: number) => {
+    if (offset === 0) return full;
+    const before = title.slice(0, offset);
+    if (!SEQUEL_LABEL_RE.test(before)) return full;
+    return NUM_TO_WORD[num] ?? full;
+  });
+  push(toWord);
+
+  // 2. Roman sequel numeral (II..XII) -> Arabic (2..12) and word form after Part/Chapter/Vol/Book/Act
+  const toArabicFromRoman = title.replace(/\b(XII|XI|IX|VIII|VII|VI|IV|III|II|V|X)\b/gi, (full, rom: string, offset: number) => {
+    if (offset === 0) return full;
+    const lower = rom.toLowerCase();
+    // Single-letter V / X: only swap when uppercase and at end, before punctuation, or after Part/Vol/Chapter (not "Batman v Superman").
+    if (lower === 'v' || lower === 'x') {
+      if (rom !== rom.toUpperCase()) return full;
+      const before = title.slice(0, offset);
+      const after = title.slice(offset + full.length);
+      if (!SEQUEL_LABEL_RE.test(before) && !/^\s*(?:$|[:–—-])/.test(after)) return full;
+    }
+    return ROMAN_MAP[lower] ?? full;
+  });
+  push(toArabicFromRoman);
+
+  // 3. Spelled sequel number after Part/Chapter/Vol/Book/Act ("Dune: Part Two" -> "Dune: Part 2", "Dune: Part II")
+  const toArabicFromWord = title.replace(/\b(one|two|three|four|five|six|seven|eight|nine|ten)\b/gi, (full, word: string, offset: number) => {
+    if (offset === 0) return full;
+    const before = title.slice(0, offset);
+    if (!SEQUEL_LABEL_RE.test(before)) return full;
+    return WORD_NUM[word.toLowerCase()] ?? full;
+  });
+  if (toArabicFromWord !== title) {
+    push(toArabicFromWord);
+    const toRomanFromWord = toArabicFromWord.replace(/\b(1[0-2]|[2-9])\b/g, (full, num: string, offset: number) => {
+      if (offset === 0) return full;
+      const before = toArabicFromWord.slice(0, offset);
+      if (!SEQUEL_LABEL_RE.test(before)) return full;
+      return ARABIC_TO_ROMAN[num] ?? full;
+    });
+    push(toRomanFromWord);
+  }
+
+  return out;
+}
 
 const EDITION_NOISE = /\b(?:extended(?:\s+cut|\s+edition)?|director'?s?\s+cut|final\s+cut|theatrical(?:\s+cut|\s+edition)?|unrated|remastered|imax|criterion|special\s+edition|ultimate\s+edition|collector'?s?\s+edition|anniversary\s+edition|open\s+matte|uncut|complete(?:\s+series|\s+collection)?|multi|dual[\s._-]*audio|proper|repack|internal)\b/gi;
 const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|10bit|8bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|yts(?:\.[a-z]+)?|yify|rarbg|psa|qxr|tigole|amzn|nf|dsnp|atvp|hmax)\b/gi;
@@ -1290,6 +1372,9 @@ export async function matchVideoItem(
     }
     const dehyphen = item.parsedTitle.replace(/[-–—:]/g, ' ').replace(/\s+/g, ' ').trim();
     if (dehyphen.toLowerCase() !== item.parsedTitle.toLowerCase()) extraQueries.push({ q: dehyphen });
+    for (const v of numeralVariantQueries(item.parsedTitle)) {
+      extraQueries.push({ q: v, tryYearFirst: true });
+    }
     const romanNormalized = canonicalize(item.parsedTitle);
     if (romanNormalized !== item.parsedTitle.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()) {
       extraQueries.push({ q: romanNormalized });
@@ -3250,10 +3335,16 @@ export async function searchCandidates(
 
   // Query BOTH with the extracted year AND without the year in parallel so exact release years match immediately
   // while festival ±1 year offsets or remakes/re-releases are never lost to an empty year-filtered response.
+  const numeralAlts = numeralVariantQueries(queryTitle);
   const searchPromises: Promise<TmdbSearchRow[]>[] = [
     queryYear ? cachedTmdbSearch(tmdb, cache, type, queryTitle, queryYear) : Promise.resolve([]),
     cachedTmdbSearch(tmdb, cache, type, queryTitle, null),
   ];
+  // Bidirectional Roman/Arabic sequel lookup ("Superman 2" <-> "Superman II", "Rocky 4" <-> "Rocky IV", "Dune: Part 2" <-> "Dune: Part Two").
+  for (const numAlt of numeralAlts.slice(0, 2)) {
+    if (queryYear) searchPromises.push(cachedTmdbSearch(tmdb, cache, type, numAlt, queryYear));
+    searchPromises.push(cachedTmdbSearch(tmdb, cache, type, numAlt, null));
+  }
   if (hasValidTrailingYear && !trailingWasBracketed) {
     // Handles titles whose name literally ends in a year (e.g. "Wonder Woman 1984").
     searchPromises.push(cachedTmdbSearch(tmdb, cache, type, q, null));

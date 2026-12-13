@@ -374,7 +374,24 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       const cleanQ = ym ? ym[1]!.replace(/[\s,–—-]+$/, '').trim() : '';
       const hasYear = Boolean(ym && cleanQ.length >= 2 && yNum !== null && yNum >= 1900 && yNum <= maxYear);
 
-      if (!hasYear) {
+      const baseQuery = hasYear ? cleanQ : term;
+      const toRoman = baseQuery.replace(/\b(1[0-2]|[2-9])\b/g, (m, n: string, off: number) => {
+        if (off === 0) return m;
+        const map: Record<string, string> = { '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI', '7': 'VII', '8': 'VIII', '9': 'IX', '10': 'X', '11': 'XI', '12': 'XII' };
+        return map[n] ?? m;
+      });
+      const toArabic = baseQuery.replace(/\b(XII|XI|IX|VIII|VII|VI|IV|III|II)\b/gi, (m, r: string, off: number) => {
+        if (off === 0) return m;
+        const map: Record<string, string> = { ii: '2', iii: '3', iv: '4', vi: '6', vii: '7', viii: '8', ix: '9', xi: '11', xii: '12' };
+        return map[r.toLowerCase()] ?? m;
+      });
+      const altNumQuery = toRoman.toLowerCase() !== baseQuery.toLowerCase()
+        ? toRoman
+        : toArabic.toLowerCase() !== baseQuery.toLowerCase()
+          ? toArabic
+          : null;
+
+      if (!hasYear && !altNumQuery) {
         tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
           .then((r) => {
             if (!live) return;
@@ -385,10 +402,11 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       }
 
       void Promise.all([
-        tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`).catch(() => ({ results: [] })),
-        tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`).catch(() => ({ results: [] })),
-        tmdb<R>(`/search/multi?query=${encodeURIComponent(cleanQ)}`).catch(() => ({ results: [] })),
-      ]).then(([mYear, tYear, multi]) => {
+        hasYear ? tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
+        hasYear ? tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
+        tmdb<R>(`/search/multi?query=${encodeURIComponent(baseQuery)}`).catch(() => ({ results: [] })),
+        altNumQuery ? tmdb<R>(`/search/multi?query=${encodeURIComponent(altNumQuery)}`).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
+      ]).then(([mYear, tYear, multi, multiAlt]) => {
         if (!live) return;
         const merged: { row: TmdbRow; kind: 'movie' | 'tv'; rank: number }[] = [];
         const seen = new Set<string>();
@@ -397,13 +415,13 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
           if (seen.has(key)) return;
           seen.add(key);
           const yr = Number((row.release_date || row.first_air_date || '').slice(0, 4)) || null;
-          const titleHasYear = new RegExp(`\\b${yNum}\\b`).test(row.title ?? row.name ?? '');
-          const exactYear = yr === yNum ? 2 : titleHasYear ? 2 : yr !== null && Math.abs(yr - yNum!) <= 1 ? 1 : 0;
+          const titleHasYear = hasYear && new RegExp(`\\b${yNum}\\b`).test(row.title ?? row.name ?? '');
+          const exactYear = hasYear ? (yr === yNum ? 2 : titleHasYear ? 2 : yr !== null && Math.abs(yr - yNum!) <= 1 ? 1 : 0) : 0;
           merged.push({ row, kind, rank: exactYear * 1000 + (row.popularity ?? 0) });
         };
         for (const r of mYear.results) push(r, 'movie');
         for (const r of tYear.results) push(r, 'tv');
-        for (const r of multi.results) {
+        for (const r of [...multi.results, ...multiAlt.results]) {
           if (r.media_type === 'movie' || r.media_type === 'tv') push(r, r.media_type);
         }
         merged.sort((a, b) => b.rank - a.rank);
