@@ -19,8 +19,18 @@ export type DuplicateGroup = { id: string; workId: string; title: string; year: 
 const inside = (dir: string | null, p: string) => Boolean(dir) && p.startsWith(dir + sep);
 
 /**
+ * What a file's own name says it holds beyond the title: episode numbers (a series pack filed under a movie) and a part
+ * marker (CD1, Disc 2, Part 2, pt2). Files that differ here are different content, never copies of each other.
+ */
+export function contentKey(path: string, facts: Pick<Facts, 'season' | 'episodes' | 'absoluteEpisodes'>) {
+  const part = /(?:^|[^a-z])(?:cd|dis[ck]|part|pt)[ ._-]?(\d{1,2})(?!\d)/i.exec(basename(path))?.[1];
+  return [facts.season ?? '', (facts.episodes ?? []).join('-'), (facts.absoluteEpisodes ?? []).join('-'), part ? Number(part) : ''].join('/');
+}
+
+/**
  * Every set of copies of one movie or episode. A copy only joins a group when it holds exactly the same episodes, so
- * removing it never loses one (a season pack next to single episodes is left alone). Media server copies count only
+ * removing it never loses one (a season pack next to single episodes is left alone); likewise files whose names carry
+ * different episode or part numbers (see contentKey). Media server copies count only
  * when MUSE can reach the file through the folder mappings.
  * ponytail: reads every movie and episode file in one go; fine to a few hundred thousand, page by title if it isn't.
  */
@@ -50,7 +60,7 @@ export async function findDuplicates(db: pg.Pool): Promise<DuplicateGroup[]> {
     if (s?.isFile()) copies.set(path, { path, size: s.size, workId: e.workId, unitIds: e.unitIds, title: basename(path), facts: fileFacts(path), inFolder: inside(e.workPath, path) });
   }
 
-  const groups = [...Map.groupBy(copies.values(), (c) => [c.workId, [...c.unitIds].sort().join(','), c.facts.version ?? '', c.facts.edition ?? ''].join('|'))]
+  const groups = [...Map.groupBy(copies.values(), (c) => [c.workId, [...c.unitIds].sort().join(','), c.facts.version ?? '', c.facts.edition ?? '', contentKey(c.path, c.facts)].join('|'))]
     .filter(([, g]) => g.length > 1);
   if (!groups.length) return [];
   const ids = groups.map(([, g]) => g[0]!);
