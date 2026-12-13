@@ -601,8 +601,8 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 |---|---|---|
 | GET | `/api/discover/for-you` | Personalized unwatched library picks and "Because you watched" recommendations derived from real play history, respecting viewer rating caps (including TMDB recommendations). |
 | GET | `/api/movie-night/participants` | List household users and rating caps for Watch-Together selection. |
-| POST | `/api/movie-night/pick` | Household Movie Night picker: enforces strictest participant rating cap (MPAA and TV), filters unwatched-by-all, ranks by shared taste, and includes direct Plex/Jellyfin Play URLs. |
-| GET, POST | `/api/movie-night/sessions`, `/api/movie-night/sessions/:id/vote` | Create a shareable household Movie Night ballot (enforcing participant & viewer rating caps) and cast serialized live votes to pick tonight's winner. |
+| POST | `/api/movie-night/pick` | Household Movie Night picker: enforces strictest participant rating cap (MPAA and TV), filters unwatched-by-all, ranks by shared taste, and includes direct Plex/Jellyfin Play URLs. Optional `genres` (any match), `maxRuntimeMinutes`, and `excludeWorkIds` (titles already passed on tonight, up to 200). |
+| GET, POST | `/api/movie-night/sessions`, `/api/movie-night/sessions/:id/vote` | Create a shareable household Movie Night ballot (enforcing participant & viewer rating caps) and cast serialized live votes to pick tonight's winner. Ballot candidates carry `posterPath`. |
 
 ### Smart Backlog Hunter (`backlog-hunter.ts`)
 | Method | Path | What it does |
