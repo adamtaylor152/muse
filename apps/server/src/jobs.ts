@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type pg from 'pg';
+import { sanitizeErrorMessage } from './secrets.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type HandlerMeta = { attempts: number; maxAttempts: number };
@@ -132,14 +133,15 @@ export function plainDetail(detail: string) {
     .replace(/: (?=\.|$)/, '');
 }
 
-export async function raise(db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
+/** `cause` is the original error behind a detail that was rewritten for people: it goes to the log (secrets removed), never to the alert. */
+export async function raise(db: Db, a: { kind: string; title: string; detail?: string; cause?: unknown; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
   await db.query(
     `insert into attention (kind, tone, work_id, title, detail, actions, dedupe_key) values ($1, $2, $3, $4, $5, $6, $7)
      on conflict (dedupe_key) do update set title = excluded.title, detail = excluded.detail, actions = excluded.actions, resolved_at = null`,
     [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, plainDetail(a.detail ?? ''), JSON.stringify(a.actions ?? []), a.dedupeKey],
   );
   publish('attention', { dedupeKey: a.dedupeKey });
-  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, a.detail ? `${a.title} — ${a.detail}` : a.title);
+  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, `${a.detail ? `${a.title} — ${a.detail}` : a.title}${a.cause ? ` (original error: ${sanitizeErrorMessage(a.cause, 1000)})` : ''}`);
   if (a.tone !== 'info') healthHook.onRaise?.(db, a);
 }
 

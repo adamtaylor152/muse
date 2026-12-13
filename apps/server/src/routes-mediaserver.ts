@@ -642,7 +642,7 @@ export async function refreshMediaServers(db: pg.Pool, paths: string[], fetchImp
         await (connect(row, fetchImpl) as SubsonicServer).startScan();
       } else await (connect(row, fetchImpl) as JellyfinServer).refreshPaths(mapped);
     } catch (err) {
-      await raise(db, { kind: 'media-server-down', title: `Couldn’t reach ${row.name}`, detail: explainFailure(err, row.kind, row.name), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-down:${row.id}` });
+      await raise(db, { kind: 'media-server-down', title: `Couldn’t reach ${row.name}`, cause: err, detail: explainFailure(err, row.kind, row.name), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-down:${row.id}` });
     }
   }
 }

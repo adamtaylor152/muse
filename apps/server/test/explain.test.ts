@@ -12,6 +12,11 @@ test('network failures say what is wrong and where to look', () => {
     'Nothing is accepting connections at 10.0.0.5:8080. qBit may be stopped, or the port in Settings → Download clients may be wrong. In qBittorrent, the Web UI has to be switched on under Tools → Options → Web UI (its usual port is 8080).');
   assert.match(explainFailure(netErr('ENOTFOUND'), 'sabnzbd'), /^The address for SABnzbd couldn’t be found\. .*Docker container name/);
   assert.match(explainFailure(netErr('DEPTH_ZERO_SELF_SIGNED_CERT'), 'jellyfin', 'Den'), /^Den’s security certificate wasn’t accepted\./);
+  // Never steer anyone to plain http: the API key travels over that address.
+  assert.doesNotMatch(explainFailure(netErr('DEPTH_ZERO_SELF_SIGNED_CERT'), 'jellyfin', 'Den'), /http:/);
+  // An HTTP answer whose address or body mentions a certificate is still a sign-in failure, and Emby gets Emby's own guidance.
+  assert.match(explainFailure(new HttpError(401, 'https://certificate.example/System/Info', 'certificate required'), 'emby', 'Den'), /^Den rejected the sign-in\./);
+  assert.match(explainFailure(new HttpError(401, 'https://emby.example/System/Info', 'Unauthorized'), 'emby', 'Den'), /make a new one in Emby/);
   assert.match(explainFailure(netErr('ECONNRESET'), 'plex'), /http:\/\/ where https:\/\/ is needed/);
   assert.match(explainFailure(new Error('Timed out waiting for nas:9091'), 'transmission'), /^Transmission didn’t answer in time at nas:9091\./);
   // Only the text survived (a client's test() result): still useful, without a guessed cause.

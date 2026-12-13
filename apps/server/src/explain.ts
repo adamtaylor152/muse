@@ -170,8 +170,10 @@ export function explainFailure(err: unknown, app?: string, label?: string): stri
     for (const c of codes) { const f = explainFile(c, path); if (f) return f; }
   }
 
-  if (codes.some((c) => TLS.test(c)) || /certificate|self.signed/i.test(msg)) {
-    return `${name}’s security certificate wasn’t accepted${at}. If it uses a self-signed certificate, use its http:// address in ${a.where}, or give it a certificate from a trusted authority.`;
+  // An answer over HTTP means the connection itself was fine: a URL or body that mentions a certificate is not a certificate failure.
+  const answered = (err as { url?: unknown } | null)?.url !== undefined && typeof (err as { status?: unknown }).status === 'number';
+  if (codes.some((c) => TLS.test(c)) || (!answered && /certificate|self.signed/i.test(msg))) {
+    return `${name}’s security certificate wasn’t accepted${at}. Give it a certificate from a trusted authority, or have the machine MUSE runs on trust the authority that issued it.`;
   }
   if (codes.includes('ENOTFOUND') || codes.includes('EAI_AGAIN')) {
     return `The address for ${name}${host ? ` (${host})` : ''} couldn’t be found. Check the spelling in ${a.where}. A Docker container name only works when both containers share a network; otherwise use the machine’s IP address.`;
@@ -189,7 +191,7 @@ export function explainFailure(err: unknown, app?: string, label?: string): stri
     return `${name} didn’t answer in time${at}. It may be busy, asleep, or behind a firewall that drops the connection.`;
   }
 
-  const status = (err as { url?: unknown; status?: unknown } | null)?.url !== undefined && typeof (err as { status?: unknown }).status === 'number'
+  const status = answered
     ? (err as { status: number }).status
     : Number(msg.match(/\b(?:HTTP|answered|failed \(|error)\s?(\d{3})\b/)?.[1] ?? 0);
   if (status === 401 || /wrong username or password|api key rejected|incorrect user credentials/i.test(msg)) return `${name} rejected the sign-in. ${a.auth}`;

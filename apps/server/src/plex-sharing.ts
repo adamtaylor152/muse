@@ -712,7 +712,7 @@ export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
           kind: 'plex-expiry-failed',
           tone: 'info',
           title: `Couldn’t end expired Plex invite access for ${inv.email}`,
-          detail: explainFailure(e, 'plex'),
+          cause: e, detail: explainFailure(e, 'plex'),
           actions: [{ label: 'Dismiss', action: 'dismiss' }],
           dedupeKey: `plex-invite-expiry:${inv.id}`,
         });

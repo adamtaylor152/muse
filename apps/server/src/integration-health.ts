@@ -988,7 +988,7 @@ export async function auditIntegrations(
         await raise(db, {
           kind: 'client-down',
           title: `Can’t reach ${c.name}`,
-          detail: explainFailure(c.error ?? '', c.implementation, c.name),
+          cause: c.error, detail: explainFailure(c.error ?? '', c.implementation, c.name),
           actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=clients' } }, { label: 'Dismiss', action: 'dismiss' }],
           dedupeKey: `client:${c.id}`,
         });
@@ -1052,7 +1052,7 @@ export async function auditIntegrations(
         await raise(db, {
           kind: 'media-server-down',
           title: `Can’t reach ${ms.name}`,
-          detail: explainFailure(ms.error ?? '', ms.kind, ms.name),
+          cause: ms.error, detail: explainFailure(ms.error ?? '', ms.kind, ms.name),
           actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=servers' } }, { label: 'Dismiss', action: 'dismiss' }],
           dedupeKey: `ms-down:${ms.id}`,
         });

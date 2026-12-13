@@ -1857,7 +1857,7 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
   );
 }
 
-export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline = false }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean; inline?: boolean }) {
+export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline = false, hideTrack = false }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean; inline?: boolean; /** The caller shows the title and artist itself. */ hideTrack?: boolean }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const qs = useMemo(() => new URLSearchParams({
@@ -1991,11 +1991,10 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
     <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer'} role="region" aria-label={`Lyrics for ${track.title}`}>
       <div className="lyrics-drawer-head">
         <div>
-          {/* Inline, the panel above already shows the title and artist. */}
-          {!inline && <strong>{track.title}</strong>}
+          {!hideTrack && <strong>{track.title}</strong>}
           <small className="muted">
             {[
-              !inline && `${' '}· ${track.artist}`,
+              !hideTrack && `${' '}· ${track.artist}`,
               hasWordSync ? 'Word-synced ELRC' : parsed.length > 0 ? 'Synced lyrics' : '',
               lyrics?.source === 'local' ? 'Local .lrc' : '',
               offsetUnavailable ? 'Sync offset unavailable' : '',

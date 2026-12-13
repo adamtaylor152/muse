@@ -1354,7 +1354,7 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
 
           {tab === 'lyrics' && (
             <div className="studio-context-scroll studio-lyrics-scroll">
-              <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline />
+              <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline hideTrack />
             </div>
           )}
 

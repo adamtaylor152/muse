@@ -322,7 +322,7 @@ export function Blocklist() {
                 {b.workId ? <Link to="/work/$id" params={{ id: b.workId }}>{b.workTitle}</Link> : b.workTitle ?? 'Removed title'}
                 <span className="cell-sub release-title">{b.release}</span>
               </td>
-              <td className="nowrap muted">{b.reason}</td>
+              <td className="reason-cell muted">{b.reason}</td>
               <td className="col-fit num"><time dateTime={b.createdAt} title={new Date(b.createdAt).toLocaleString()}>{ago(b.createdAt)}</time></td>
               <td className="col-actions"><button className="pill pill-glass" onClick={() => remove({ ids: [b.id], search: true })}>Remove</button></td>
             </tr>
