@@ -1,6 +1,6 @@
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
-import { queueLabel, type AttentionRow, type QueueRow } from './activity.tsx';
+import { queueLabel, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, img, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
@@ -215,15 +215,15 @@ function Hero({ items }: { items: Item[] }) {
 
 function AttentionBanner() {
   const admin = canDo(useMe(), 'admin');
-  const { data } = useApi<AttentionRow[]>(admin ? '/attention' : null, ['attention']);
-  if (!data?.length) return null;
-  const problems = data.filter((a) => a.tone === 'problem').length;
+  const { data } = useApi<{ total: number; problems: number; preview: { title: string }[] }>(admin ? '/attention/summary' : null, ['attention']);
+  if (!data?.total) return null;
+  const problems = data.problems;
   return (
     <Link to="/attention" className="banner">
       <span className="banner-icon"><Icon.bell /></span>
       <span>
-        <strong>{problems ? `${problems} ${problems === 1 ? 'thing needs' : 'things need'} you` : `${data.length} updates`}</strong>
-        <span className="muted"> {data.map((a) => a.title).slice(0, 3).join(', ')}</span>
+        <strong>{problems ? `${problems.toLocaleString()} ${problems === 1 ? 'thing needs' : 'things need'} you` : `${data.total.toLocaleString()} updates`}</strong>
+        <span className="muted"> {data.preview.map((a) => a.title).slice(0, 3).join(', ')}</span>
       </span>
       <Icon.right />
     </Link>
