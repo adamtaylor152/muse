@@ -45,6 +45,20 @@ export function possibleDuplicates(works: DupCandidate[]) {
   return groups;
 }
 
+/**
+ * Wraps a heavy read so callers share it: one run at a time, and anyone arriving mid-run waits for the single next run
+ * (fresh data, never a pile-up). The web app re-asks on every activity event; unshared, 60 events meant 60 full-library
+ * reads at once and an out-of-memory crash.
+ */
+export function shared<T>(run: () => Promise<T>): () => Promise<T> {
+  let running: Promise<T> | undefined, next: Promise<T> | undefined;
+  const call = (): Promise<T> => {
+    if (!running) return (running = run().finally(() => { running = undefined; }));
+    return (next ??= running.then(() => undefined, () => undefined).then(() => { next = undefined; return call(); }));
+  };
+  return call;
+}
+
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 const notFound = (what: string) => Object.assign(new Error(`${what} not found`), { statusCode: 404 });
 
@@ -667,8 +681,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   });
 
   // ---------- Library health: what MUSE can't fully account for ----------
-  app.get('/api/library/health', async (req, reply) => {
-    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view library health' });
+  const libraryHealth = shared(async () => {
     const [unidentified, unmapped, orphaned, folders, duplicates] = await Promise.all([
       db.query(`select w.id, w.title, w.year, w.kind, w.path from work w where w.added_at is not null and w.status = 'active'
                 and not exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current' and e.provider in ('tmdb', 'tvdb', 'musicbrainz')) order by w.title limit 200`),
@@ -684,18 +697,27 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     // One directory listing per parent folder (a few per library), not a stat per title: 100k stats on a NAS take minutes.
     const missing: typeof folders.rows = [];
     for (const [dir, ws] of Map.groupBy(folders.rows, (w) => dirname(w.path))) {
+      if (missing.length >= 200) break; // only 200 are shown: don't stat tens of thousands of absent folders
       const names = await readdir(dir).then((n) => new Set(n)).catch(() => undefined);
       if (!names) { missing.push(...ws); continue; }
       // Not listed under that exact name: confirm with stat (case-insensitive drives).
-      for (const w of ws) if (!names.has(basename(w.path)) && !(await stat(w.path).catch(() => undefined))) missing.push(w);
+      for (const w of ws) {
+        if (missing.length >= 200) break;
+        if (!names.has(basename(w.path)) && !(await stat(w.path).catch(() => undefined))) missing.push(w);
+      }
     }
     return { unidentified: unidentified.rows, unmappedFiles: unmapped.rows, orphanedEpisodes: orphaned.rows, missingFolders: missing.slice(0, 200), duplicates: possibleDuplicates(duplicates.rows).slice(0, 200).map((g) => g.map(({ kind: _, ...w }) => w)) };
   });
+  app.get('/api/library/health', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view library health' });
+    return libraryHealth();
+  });
 
   /** Cleanup: extra copies of the same movie or episode, on disk or in Plex and Jellyfin, and which one stays. */
+  const duplicateCopies = shared(() => findDuplicates(db));
   app.get('/api/library/duplicates', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view library duplicates' });
-    const groups = await findDuplicates(db);
+    const groups = await duplicateCopies();
     return { groups, freeableBytes: groups.reduce((n, g) => n + g.remove.reduce((m, c) => m + c.size, 0), 0) };
   });
   /** Moves the extra copies to the recycle folder (all, or just `paths`); the best copy always stays. Undoable from Activity. */
