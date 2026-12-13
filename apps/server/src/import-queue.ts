@@ -1306,6 +1306,47 @@ async function toPublicStagedList(db: pg.Pool, stored: StoredStagedService[]): P
   );
 }
 
+/** Persists a verified service into server-side staged storage (sealed in Postgres); idempotent on duplicate source. */
+export async function saveStagedService(
+  db: pg.Pool,
+  input: EnqueueServiceInput & {
+    version?: string;
+    rootFolders?: string[];
+    downloadClients?: ArrProbeDownloadClient[];
+    remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
+  },
+): Promise<{ item: PublicStagedService; items: PublicStagedService[]; duplicate: boolean }> {
+  const prepared = await prepareServiceRow(db, input);
+  const current = await readStoredStaged(db);
+  const key = normalizeSourceKey(prepared.app, prepared.config);
+  const existingIdx = current.findIndex((x) => normalizeSourceKey(x.app, x.config) === key);
+  if (existingIdx >= 0) {
+    const pub = await toPublicStagedList(db, current);
+    return { item: pub[existingIdx]!, items: pub, duplicate: true };
+  }
+  const entry: StoredStagedService = {
+    id: randomUUID(),
+    app: prepared.app,
+    label: prepared.label,
+    from: sourceDisplayFrom(prepared.app, prepared.config),
+    ...(input.version ? { version: input.version } : {}),
+    config: prepared.config,
+    keepSyncing: prepared.keepSyncing,
+    counts: input.estimatedCounts ?? {},
+    ...(input.rootFolders?.length ? { rootFolders: input.rootFolders } : {}),
+    ...(input.downloadClients?.length ? { downloadClients: input.downloadClients } : {}),
+    ...(input.remotePathMappings?.length ? { remotePathMappings: input.remotePathMappings } : {}),
+    maskedSecrets: input.maskedSecrets ?? 0,
+    unsupported: input.unsupported ?? [],
+    warnings: input.warnings ?? [],
+    createdAt: new Date().toISOString(),
+  };
+  const next = [...current, entry];
+  await writeStoredStaged(db, next);
+  const pub = await toPublicStagedList(db, next);
+  return { item: pub[pub.length - 1]!, items: pub, duplicate: false };
+}
+
 export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { db: pg.Pool; fetch?: Fetch }) {
   const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
     if (!can(req.user, 'admin')) {
@@ -1438,33 +1479,11 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     try {
-      const prepared = await prepareServiceRow(db, req.body);
-      const current = await readStoredStaged(db);
-      const key = normalizeSourceKey(prepared.app, prepared.config);
-      if (current.some((x) => normalizeSourceKey(x.app, x.config) === key)) {
-        return reply.code(409).send({ error: `${prepared.label} (${sourceDisplayFrom(prepared.app, prepared.config)}) is already staged.` });
+      const saved = await saveStagedService(db, req.body);
+      if (saved.duplicate) {
+        return reply.code(409).send({ error: `${saved.item.label} (${saved.item.from}) is already staged.` });
       }
-      const entry: StoredStagedService = {
-        id: randomUUID(),
-        app: prepared.app,
-        label: prepared.label,
-        from: sourceDisplayFrom(prepared.app, prepared.config),
-        ...(req.body.version ? { version: req.body.version } : {}),
-        config: prepared.config,
-        keepSyncing: prepared.keepSyncing,
-        counts: req.body.estimatedCounts ?? {},
-        ...(req.body.rootFolders?.length ? { rootFolders: req.body.rootFolders } : {}),
-        ...(req.body.downloadClients?.length ? { downloadClients: req.body.downloadClients } : {}),
-        ...(req.body.remotePathMappings?.length ? { remotePathMappings: req.body.remotePathMappings } : {}),
-        maskedSecrets: req.body.maskedSecrets ?? 0,
-        unsupported: req.body.unsupported ?? [],
-        warnings: req.body.warnings ?? [],
-        createdAt: new Date().toISOString(),
-      };
-      const next = [...current, entry];
-      await writeStoredStaged(db, next);
-      const pub = await toPublicStagedList(db, next);
-      return reply.code(201).send({ item: pub[pub.length - 1], items: pub });
+      return reply.code(201).send({ item: saved.item, items: saved.items });
     } catch (err) {
       return reply.code(400).send({ error: sanitizeError(err) });
     }

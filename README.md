@@ -218,6 +218,8 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
 3. **Open Muse 360:**
    Visit **`http://localhost:4000`** (migrations run automatically).
 
+> **1-Click Docker Auto-Setup:** `compose.yaml` mounts `/var/run/docker.sock:/var/run/docker.sock:ro` by default so the first-time setup wizard can auto-detect sibling Sonarr, Radarr, Lidarr, Prowlarr, Jackett, Plex, Jellyfin, Emby, qBittorrent, SABnzbd, NZBGet, and Transmission containers, extract API keys server-side, and compute exact volume/path mappings automatically. Once setup completes, Muse 360 prompts you to remove that single volume line and run `docker compose --profile app up -d` to harden your container (or point `MUSE_DOCKER_HOST` at a read-only `docker-socket-proxy`).
+>
 > **Tip for instant hardlinks:** Mount your media library and download paths under the same container path (e.g., `/media`) so imports complete instantaneously with zero extra disk usage.
 >
 > **Reverse proxy subpath support:** Muse 360 uses hash-based client routing and relative API paths, so hosting under a subpath like `/muse` works cleanly behind Caddy, Nginx, Traefik, or Cloudflare Tunnel.

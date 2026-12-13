@@ -8,6 +8,13 @@ import { pathMappings, removeEmptyFolders } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { buildRedactedDiagnostics, checkReleaseUpdate, getLogs, museVersion } from './diagnostics.ts';
+import {
+  detectDockerSocketInfo,
+  discoverDockerStack,
+  runDockerAutoConfig,
+  type DockerAutoConfigOverride,
+  type DockerTransport,
+} from './docker-discovery.ts';
 import { accountToken } from './identity.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
@@ -370,7 +377,21 @@ async function listRecycledItems(bins: BinSpec[]): Promise<RecycledItem[]> {
 
 export function systemRoutes(
   app: FastifyInstance,
-  { db, fetch: f, probeFetch, hasTmdb = false, hasAggregator = false }: { db: pg.Pool; fetch?: typeof fetch; probeFetch?: typeof fetch; hasTmdb?: boolean; hasAggregator?: boolean },
+  {
+    db,
+    fetch: f,
+    probeFetch,
+    dockerTransport,
+    hasTmdb = false,
+    hasAggregator = false,
+  }: {
+    db: pg.Pool;
+    fetch?: typeof fetch;
+    probeFetch?: typeof fetch;
+    dockerTransport?: DockerTransport;
+    hasTmdb?: boolean;
+    hasAggregator?: boolean;
+  },
 ) {
   const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
     if (req.user && !can(req.user, 'admin')) {
@@ -804,6 +825,7 @@ export function systemRoutes(
       ...t,
       isMusicDefault: t.kind === 'music' && t.id === effectiveMusicId,
     }));
+    const dockerInfo = detectDockerSocketInfo();
     return {
       dismissed: Boolean(dismissed),
       complete: doneCount === required.length,
@@ -819,6 +841,9 @@ export function systemRoutes(
         hasAggregator: Boolean(hasAggregator),
         hasPlexToken: Boolean(plexTok),
         publicUrl: publicUrl?.trim() || null,
+        dockerSocketMounted: dockerInfo.socketMounted,
+        dockerViaProxy: dockerInfo.viaProxy,
+        dockerAvailable: Boolean(dockerTransport) || Boolean(dockerInfo.endpoint && (!dockerInfo.socketMounted || dockerInfo.readable)),
       },
       counts: c,
       summary: {
@@ -915,6 +940,54 @@ export function systemRoutes(
   app.get('/api/system/probe-local', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     return { services: await probeLocalServices(probeFetch ?? fetch) };
+  });
+
+  /** Admin: read-only Docker Engine sibling container discovery (never returns secrets to the browser). */
+  app.get('/api/system/docker-discover', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return discoverDockerStack(db, { transport: dockerTransport });
+  });
+
+  /** Admin: 1-click Docker auto-configuration using server-side secret extraction and exact host-mount math. */
+  app.post<{
+    Body?: {
+      containerIds?: string[];
+      overrides?: Record<string, DockerAutoConfigOverride>;
+      enqueueImports?: boolean;
+    };
+  }>('/api/system/docker-autoconfig', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          containerIds: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 128 } },
+          enqueueImports: { type: 'boolean' },
+          overrides: {
+            type: 'object',
+            maxProperties: 100,
+            additionalProperties: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                url: { type: 'string', maxLength: 500 },
+                username: { type: 'string', maxLength: 200 },
+                password: { type: 'string', maxLength: 500 },
+                apiKey: { type: 'string', maxLength: 500 },
+                category: { type: 'string', maxLength: 100 },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    try {
+      return await runDockerAutoConfig(db, req.body ?? {}, { transport: dockerTransport, fetch: f });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post<{ Body: { dismissed: boolean } }>('/api/system/onboarding/dismiss', {

@@ -30,12 +30,17 @@ services:
       OPENSUBTITLES_API_KEY: ${OPENSUBTITLES_API_KEY:-}
       ACOUSTID_KEY: ${ACOUSTID_KEY:-}
       MUSE_AGGREGATOR_URL: ${MUSE_AGGREGATOR_URL:-https://api.ajtaylor.net}
+      MUSE_DOCKER_HOST: ${MUSE_DOCKER_HOST:-} # Optional: point at tecnativa/docker-socket-proxy instead of mounting docker.sock
     ports: ["4000:4000"]
     # Mount your media and downloads at the same paths your download client uses, so hardlinks work.
     volumes:
       - config:/config
       - cache:/cache
       - ${MEDIA_DIR:-./media}:/media
+      # Temporary 1-click Docker auto-setup mount (read-only): lets Muse 360 auto-detect sibling
+      # *arr, indexer, download client, and media server containers & exact volume paths during setup.
+      # Remove this line and run `docker compose --profile app up -d` once setup finishes.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     restart: unless-stopped
 
 volumes:

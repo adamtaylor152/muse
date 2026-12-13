@@ -17,6 +17,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { clientFor, clientOptions, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
 import { can } from './auth.ts';
+import { detectDockerSocketInfo } from './docker-discovery.ts';
 import { listIndexerHealth } from './indexer-health.ts';
 import { getProwlarrSyncConfig } from './indexer-ops.ts';
 import { getSetting, raise, resolve as resolveAttention } from './jobs.ts';
@@ -800,8 +801,36 @@ export async function auditIntegrations(
     });
   }
 
+  // Security hygiene: nudge the admin to remove /var/run/docker.sock once first-time setup is finished,
+  // and auto-resolve the alert as soon as the mount is removed (or replaced with a socket proxy).
+  const sockInfo = detectDockerSocketInfo();
+  const rawWizard = await getSetting<{ status?: string }>(db, 'onboarding.wizard');
+  const wizardFinished = rawWizard?.status === 'completed' || rawWizard?.status === 'skipped';
+  const dockerSocketNeedsCleanup = sockInfo.socketMounted && !sockInfo.viaProxy && wizardFinished;
+  if (dockerSocketNeedsCleanup) {
+    globalDiagnostics.push({
+      code: 'docker-socket-cleanup',
+      severity: 'info',
+      title: 'Setup is complete — you can remove /var/run/docker.sock',
+      detail: 'Muse 360 only needs /var/run/docker.sock during first-time auto-setup. Removing it now hardens your container.',
+      suggestion: 'Delete `- /var/run/docker.sock:/var/run/docker.sock:ro` from compose.yaml (or your Unraid container template) and restart Muse 360.',
+    });
+  }
+
   // Optionally sync Needs Attention alerts so critical issues surface proactively and auto-resolve once fixed!
   if (opts.updateAttention) {
+    if (dockerSocketNeedsCleanup) {
+      await raise(db, {
+        kind: 'security',
+        tone: 'info',
+        title: 'Setup is complete — remove /var/run/docker.sock from Docker',
+        detail: 'Muse 360 only uses /var/run/docker.sock during first-time auto-setup. Remove `- /var/run/docker.sock:/var/run/docker.sock:ro` from compose.yaml or your Unraid template and restart Muse 360 to harden your container.',
+        actions: [{ label: 'Dismiss', action: 'dismiss' }],
+        dedupeKey: 'docker-socket-cleanup',
+      });
+    } else {
+      await resolveAttention(db, 'docker-socket-cleanup').catch(() => undefined);
+    }
     for (const c of clients) {
       if (!c.enabled) {
         await Promise.all([
