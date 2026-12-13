@@ -138,8 +138,15 @@ export function plainDetail(detail: string) {
  * machine's text in any format (JSON, XML, HTML) and can echo credentials under any name, so it is cut, not filtered.
  */
 export function diagnostic(cause: unknown) {
+  // An HTTP error object is rebuilt from its status and address, so no part of the body is used whatever its format.
+  const http = cause as { status?: unknown; url?: unknown } | null;
+  if (typeof http?.status === 'number' && typeof http.url === 'string') return sanitizeErrorMessage(`HTTP ${http.status} for ${http.url} [response body omitted]`, 400);
+  // Text only: cut everything after an HTTP status (and its address), and anything that starts like JSON, XML or HTML.
   const raw = cause instanceof Error ? cause.message : String(cause ?? '');
-  return sanitizeErrorMessage(raw.replace(/\s*(?:\{|<|\[\s*[{"]).*$/s, ' [response body omitted]'), 400);
+  return sanitizeErrorMessage(raw
+    .replace(/(\bHTTP \d{3} for \S+?):(?=\s|$).*$/s, '$1 [response body omitted]')
+    .replace(/(\(HTTP \d{3}\)|\bHTTP \d{3}):.*$/s, '$1 [response body omitted]')
+    .replace(/\s*(?:\{|<|\[\s*[{"\d]).*$/s, ' [response body omitted]'), 400);
 }
 
 /** `cause` is the original error behind a detail that was rewritten for people: it goes to the log (secrets removed), never to the alert. */

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { diagnostic, enqueue, plainDetail, raise, resolve, runOne } from '../src/jobs.ts';
+import { HttpError } from '@muse/mediaserver';
+import { diagnostic, enqueue, logHook, plainDetail, raise, resolve, runOne } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -59,4 +60,27 @@ test('the original error logged beside an alert keeps the status and address but
   }
   // Wording with no body, and an IPv6 address, come through whole.
   assert.equal(diagnostic(new Error("Can't reach [::1]:8096")), "Can't reach [::1]:8096");
+  // The same failures as text, where only the wording says a body follows.
+  for (const text of ['HTTP 500 for http://ms:8096/x: backup pin 123456', 'Home Assistant call failed (HTTP 500): s3cret', 'Indexer returned HTTP 500: [123456]', 'Bad answer [123456]']) {
+    assert.ok(!/s3cret|123456/.test(diagnostic(text)), `${text} leaked: ${diagnostic(text)}`);
+  }
+});
+
+test('raise logs the status and address of the original error and nothing of its body', async () => {
+  const logged: string[] = [];
+  const before = logHook.record;
+  logHook.record = (_level, _source, message) => { logged.push(message); };
+  const noDb = { query: async () => ({ rows: [] }) } as unknown as pg.Pool;
+  try {
+    for (const body of ['backup pin 123456 for admin', '[123456]', '{"pin":123456}', '<x authToken="123456"/>']) {
+      await raise(noDb, { kind: 'media-server-down', tone: 'info', title: 'Couldn’t reach Den', detail: 'Den ran into an error of its own (HTTP 500).', cause: new HttpError(500, 'http://ms:8096/Library/Refresh?api_key=123456', body), dedupeKey: 'ms-down:test' });
+    }
+  } finally {
+    logHook.record = before;
+  }
+  assert.equal(logged.length, 4);
+  for (const line of logged) {
+    assert.ok(!line.includes('123456'), `leaked: ${line}`);
+    assert.match(line, /original error: HTTP 500 for http:\/\/ms:8096\/Library\/Refresh\?api_key=\S*redacted\S* \[response body omitted\]\)$/);
+  }
 });
