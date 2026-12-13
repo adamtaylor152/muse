@@ -293,7 +293,6 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
         <section className={standalone ? 'seasons-band' : 'title-band seasons-band'} aria-labelledby="seasons-heading">
           <div className="band-head">
             <div className="band-title-group">
-              <span className="section-kicker">TV · Seasons</span>
               <div className="band-title-row">
                 <h2 id="seasons-heading">Seasons</h2>
                 {status && <span className="band-meta muted">{status}</span>}
@@ -339,7 +338,6 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       <section className={standalone ? 'library-hub' : 'title-band library-hub'} aria-label="Your copy">
         <div className="band-head">
           <div className="band-title-group">
-            <span className="section-kicker">Library · Media</span>
             <h2>{standalone ? 'Files & activity' : 'Your copy'}</h2>
           </div>
           <div className="hub-actions">
@@ -1061,7 +1059,6 @@ function Artist({ entry }: { entry: Entry }) {
     <div className="page">
       <div className="page-head">
         <div>
-          <span className="page-kicker kicker-music">Music · Artist</span>
           <h1 className="page-title">{entry.title}</h1>
           <p className="muted">{data ? `${data.albums.length} albums and EPs` : 'Loading…'}</p>
         </div>

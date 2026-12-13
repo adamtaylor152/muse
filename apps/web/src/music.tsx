@@ -351,7 +351,6 @@ export function MusicListPage() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker kicker-music">Music · {MUSIC_SOURCE[list.source]}</span>
         <h1 className="page-title">{list.title}</h1>
       </div>
       <p className="muted">
@@ -1461,7 +1460,6 @@ export function MusicArtistPage() {
         <section className="title-band" aria-labelledby="top-songs-heading">
           <div className="band-head">
             <div className="band-title-group">
-              <span className="section-kicker kicker-music">Music · Popular</span>
               <h2 id="top-songs-heading">Top songs</h2>
             </div>
           </div>
@@ -1525,7 +1523,6 @@ export function MusicArtistPage() {
       <section className="title-band" aria-labelledby="discography-heading">
         <div className="band-head">
           <div className="band-title-group">
-            <span className="section-kicker kicker-music">Music · Discography</span>
             <div className="band-title-row">
               <h2 id="discography-heading">Discography</h2>
               {lib?.albums && <span className="band-meta muted">{lib.albums.have} of {lib.albums.total} albums in library{lib.sizeOnDisk > 0 ? ` · ${bytes(lib.sizeOnDisk)}` : ''}</span>}
@@ -1602,7 +1599,6 @@ export function MusicArtistPage() {
 
       <section className="title-section about" aria-labelledby="artist-about-title">
         <div className="band-title-group">
-          <span className="section-kicker kicker-music">Details · Reference</span>
           <h2 id="artist-about-title">About</h2>
         </div>
         <div className="about-bento">
@@ -1886,7 +1882,6 @@ export function MusicAlbumPage() {
         <section className="title-band" aria-labelledby="tracklist-heading">
           <div className="band-head">
             <div className="band-title-group">
-              <span className="section-kicker kicker-music">Music · Tracks</span>
               <div className="band-title-row">
                 <h2 id="tracklist-heading">Tracklist</h2>
                 {lib?.tracks && lib.tracks.total > 0 && (
@@ -2009,7 +2004,6 @@ export function MusicAlbumPage() {
 
       <section className="title-section about" aria-labelledby="album-about-title">
         <div className="band-title-group">
-          <span className="section-kicker kicker-music">Details · Reference</span>
           <h2 id="album-about-title">About</h2>
         </div>
         <div className="about-bento">
@@ -2339,7 +2333,6 @@ export function MusicSongPage() {
 
       <section className="title-section about" aria-labelledby="song-about-title">
         <div className="band-title-group">
-          <span className="section-kicker kicker-music">Details · Reference</span>
           <h2 id="song-about-title">About</h2>
         </div>
         <div className="about-bento">

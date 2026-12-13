@@ -356,7 +356,6 @@ export function RadioAndDjsView() {
     <div className="studio-section" style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
       <div className="studio-section-head">
         <div>
-          <span className="page-kicker kicker-music">Own Your Algorithm · Tier 1 + Optional Sonic AI</span>
           <h1 className="studio-h1">Radio, Guest DJs &amp; Sonic Intelligence</h1>
         </div>
         <div className="toolbar" style={{ gap: 8 }}>
@@ -654,7 +653,6 @@ export function MuseWrappedView() {
     <div className="studio-section" style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       <div className="studio-section-head">
         <div>
-          <span className="page-kicker kicker-music">Muse Wrapped · Your Personal Listening Story</span>
           <h1 className="studio-h1">{data ? `${data.persona.title}` : 'Muse Wrapped'}</h1>
           {data && <p className="muted" style={{ marginTop: 4 }}>{data.persona.tagline}</p>}
         </div>

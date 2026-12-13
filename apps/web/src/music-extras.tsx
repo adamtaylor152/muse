@@ -3751,7 +3751,6 @@ export function ArtistConcertsBand({ mbid, artistName }: { mbid: string; artistN
     <section className="title-band" aria-labelledby="concerts-heading">
       <div className="band-head">
         <div className="band-title-group">
-          <span className="section-kicker kicker-music">Music · Live</span>
           <div className="band-title-row">
             <h2 id="concerts-heading">Upcoming shows</h2>
             <span className="band-meta muted">{data?.upcomingCount ?? shows.length} scheduled for {artistName}</span>
@@ -4015,7 +4014,6 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
         <div className="panel song-lyrics-card">
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <div>
-              <span className="section-kicker kicker-music">Lyrics · LRCLIB</span>
               <h3 style={{ margin: '0.15rem 0 0' }}>Lyrics</h3>
             </div>
             <div className="row-actions">
@@ -4065,7 +4063,6 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
 
         {credits.length > 0 && (
           <div className="panel song-credits-card">
-            <span className="section-kicker kicker-music">Credits · MusicBrainz</span>
             <h3 style={{ margin: '0.15rem 0 0.75rem' }}>Credits</h3>
             <dl className="credits-list">
               {[...Map.groupBy(credits, (c) => c.role).entries()].slice(0, 12).map(([role, people]) => (

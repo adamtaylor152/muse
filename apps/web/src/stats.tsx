@@ -62,9 +62,9 @@ function Delta({ now, before }: { now: number; before: number }) {
   return <span className={`delta ${pct > 0 ? 'up' : 'down'}`}>{pct > 0 ? '▲' : '▼'} {Math.abs(pct)}% <span className="muted">vs the period before</span></span>;
 }
 
-function Tile({ label, value, unit, now, before, accent }: { label: string; value: string; unit?: string; now: number; before: number; accent: 'cyan' | 'indigo' | 'violet' | 'mint' }) {
+function Tile({ label, value, unit, now, before }: { label: string; value: string; unit?: string; now: number; before: number }) {
   return (
-    <div className="tile" data-accent={accent}>
+    <div className="tile">
       <span className="tile-label">{label}</span>
       <span className="tile-value">{value}{unit && <small> {unit}</small>}</span>
       <Delta now={now} before={before} />
@@ -216,18 +216,6 @@ function Card({ title, lede, wide, children }: { title: string; lede?: string; w
   return <section className={`stat-card${wide ? ' wide' : ''}`}><h2>{title}</h2>{lede && <p className="muted">{lede}</p>}{children}</section>;
 }
 
-function Poster({ t, rank }: { t: Stats['titles'][number]; rank: number }) {
-  const body = (
-    <>
-      <div className="wall-art">{t.posterPath ? <img src={tmdbImg('w342', t.posterPath)} alt="" loading="lazy" /> : <span>{t.title}</span>}<b className="wall-rank">{rank}</b></div>
-      <span className="wall-title">{t.title}</span>
-      <small className="muted">{t.plays} {t.plays === 1 ? 'play' : 'plays'} · {fmtHours(t.watchedMs)} hr</small>
-      {t.watchers && <span className="watchers small">{t.watchers.map((w) => <span key={w.name} title={w.name}><Face name={w.name} avatar={w.avatar} size={22} /></span>)}</span>}
-    </>
-  );
-  return <li className="wall-item">{t.workId ? <Link to="/work/$id" params={{ id: t.workId }}>{body}</Link> : body}</li>;
-}
-
 function growthSeries(g: Stats['library']['growth']) {
   // From each file's arrival until the first snapshot, then the snapshots themselves.
   const first = g.snapshots[0]?.day;
@@ -258,7 +246,6 @@ export function StatsPage() {
     <div className="page stats-page">
       <div className="stats-head">
         <div className="page-title-block">
-          <span className="page-kicker">Analytics · Household</span>
           <h1 className="page-title">Stats</h1>
           <p className="lede">What everyone’s watching and listening to, and what your library holds.</p>
         </div>
@@ -274,10 +261,10 @@ export function StatsPage() {
         </div>
         <div className="chips chips-scroll" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
         {statsTab === 'overview' && people.length > 1 && (
-          <div className="chips chips-scroll" role="group" aria-label="Whose watching">
-            <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
-            {people.map((p) => <button key={p.account} aria-pressed={who === p.account} onClick={() => setWho(p.account)}>{p.name}</button>)}
-          </div>
+          <select className="select-pill" aria-label="Whose watching" value={who} onChange={(e) => setWho(e.target.value)}>
+            <option value="">Everyone</option>
+            {people.map((p) => <option key={p.account} value={p.account}>{p.name}</option>)}
+          </select>
         )}
       </div>
       {statsTab === 'music' ? <MusicStatsSection days={days} /> : <>
@@ -295,10 +282,10 @@ export function StatsPage() {
           )}
           {s.hidden && <p className="muted wide">Breakdowns by person show once at least three people share what they watch.</p>}
           <div className="tiles wide">
-            <Tile accent="cyan" label="Hours watched" value={fmtHours(s.totals.watchedMs)} now={s.totals.watchedMs} before={s.previous.watchedMs} />
-            <Tile accent="indigo" label="Plays" value={s.totals.plays.toLocaleString()} now={s.totals.plays} before={s.previous.plays} />
-            <Tile accent="violet" label="Titles" value={s.totals.titles.toLocaleString()} now={s.totals.titles} before={s.previous.titles} />
-            <Tile accent="mint" label={who ? 'Longest streak' : 'People watching'} value={String(who ? s.streaks.longest : s.totals.people)} unit={who ? 'days' : undefined} now={who ? 0 : s.totals.people} before={who ? 0 : s.previous.people} />
+            <Tile label="Hours watched" value={fmtHours(s.totals.watchedMs)} now={s.totals.watchedMs} before={s.previous.watchedMs} />
+            <Tile label="Plays" value={s.totals.plays.toLocaleString()} now={s.totals.plays} before={s.previous.plays} />
+            <Tile label="Titles" value={s.totals.titles.toLocaleString()} now={s.totals.titles} before={s.previous.titles} />
+            <Tile label={who ? 'Longest streak' : 'People watching'} value={String(who ? s.streaks.longest : s.totals.people)} unit={who ? 'days' : undefined} now={who ? 0 : s.totals.people} before={who ? 0 : s.previous.people} />
           </div>
 
           <Card title="Hours watched each day" wide>
@@ -309,19 +296,36 @@ export function StatsPage() {
           </Card>
 
           {s.titles.length > 0 && (
-            <Card title="Most watched" wide>
-              <ol className="wall">{s.titles.map((t, i) => <Poster key={`${t.workId ?? t.title}`} t={t} rank={i + 1} />)}</ol>
+            <Card title="Most watched">
+              <table className="data rank-list">
+                <tbody>
+                  {s.titles.map((t, i) => (
+                    <tr key={t.workId ?? t.title}>
+                      <td className="rank">{i + 1}</td>
+                      <td className="col-main">
+                        <span className="cell-title">
+                          {t.posterPath ? <img src={tmdbImg('w92', t.posterPath)} alt="" loading="lazy" /> : <span className="thumb" aria-hidden="true" />}
+                          {t.workId ? <Link to="/work/$id" params={{ id: t.workId }}>{t.title}</Link> : t.title}
+                        </span>
+                      </td>
+                      <td className="col-extra">{t.watchers && <span className="watchers small">{t.watchers.map((w) => <span key={w.name} title={w.name}><Face name={w.name} avatar={w.avatar} size={20} /></span>)}</span>}</td>
+                      <td className="num muted">{t.plays} {t.plays === 1 ? 'play' : 'plays'}</td>
+                      <td className="num">{fmtHours(t.watchedMs)} hr</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </Card>
           )}
-
-          <Card title="When people watch"><Heatmap cells={s.heatmap} /></Card>
-          <Card title="The last year"><Calendar days={s.calendar} streaks={s.streaks} /></Card>
 
           {!who && s.people.length > 0 && (
             <Card title="Who watches most">
               <Bars rows={s.people.map((p) => ({ key: p.account, lead: <Face name={p.name} avatar={p.avatar} size={28} />, label: <button className="link-btn" onClick={() => setWho(p.account)}>{p.name}</button>, value: p.watchedMs, text: `${fmtHours(p.watchedMs)} hr` }))} />
             </Card>
           )}
+
+          <Card title="When people watch"><Heatmap cells={s.heatmap} /></Card>
+          <Card title="The last year"><Calendar days={s.calendar} streaks={s.streaks} /></Card>
 
           <Card title={s.totals.musicMs ? 'Movies, TV and music' : 'Movies and TV'}>
             <Split parts={[
@@ -398,7 +402,9 @@ export function StatsPage() {
                 <div className="cleanup">
                   {([['Never watched, biggest first', s.cleanup.neverWatched, (c: Clean) => `added ${dayLabel(c.addedAt!.slice(0, 10), { month: 'short', year: 'numeric' })}`], ['Not watched in a year', s.cleanup.stale, (c: Clean) => `last ${dayLabel(c.lastAt!.slice(0, 10), { month: 'short', year: 'numeric' })}`]] as const).map(([h, list, sub]) => list.length > 0 && (
                     <div key={h}><h3>{h}</h3>
-                      <ol className="grouped plays">{list.map((c) => <li key={c.workId} className="play-row"><div className="row-main"><Link className="row-title" to="/work/$id" params={{ id: c.workId }}>{c.title}</Link><small className="muted">{sub(c)}</small></div><span>{bytes(c.bytes)}</span></li>)}</ol>
+                      <table className="data">
+                        <tbody>{list.map((c) => <tr key={c.workId}><td><Link to="/work/$id" params={{ id: c.workId }}>{c.title}</Link></td><td className="muted">{sub(c)}</td><td className="num">{bytes(c.bytes)}</td></tr>)}</tbody>
+                      </table>
                     </div>
                   ))}
                 </div>

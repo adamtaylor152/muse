@@ -931,7 +931,6 @@ export function MovieNightPage() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">Household · Watch Together</span>
         <h1 className="page-title">Movie Night Picker</h1>
       </div>
       <p className="lede">Select who’s watching tonight. Muse 360 automatically enforces the strictest rating cap in the room, skips titles anyone already finished, and picks something everyone will enjoy.</p>

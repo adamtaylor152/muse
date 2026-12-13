@@ -567,7 +567,6 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
     <div className="studio-section">
       <div className="studio-section-head">
         <div>
-          <span className="page-kicker kicker-music">Library Migration · Spotify</span>
           <h1 className="studio-h1">Import from Spotify</h1>
           <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
             Bring over your Liked Songs, Saved Albums, Followed Artists, Playlists, and Listening History via live Spotify OAuth or a zero-API Export ZIP / Exportify CSV.

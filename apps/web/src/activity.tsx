@@ -29,7 +29,6 @@ export function Activity() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">Activity · Log</span>
         <h1 className="page-title">Activity</h1>
       </div>
       <p className="lede">Every search, download and import, with the reason each release was picked or skipped. Anything that moved files can be undone.</p>
@@ -39,11 +38,13 @@ export function Activity() {
           <p className="empty">Nothing has happened yet. Add a title or connect a library folder to get started.</p>
         </div>
       ) : (
-        <ol className="timeline">
+        <table className="data data-page">
+          <thead><tr><th>When</th><th>What happened</th><th><span className="sr-only">Actions</span></th></tr></thead>
+          <tbody>
           {data.map((a) => (
-            <li key={a.id}>
-              <time dateTime={a.at}>{ago(a.at)}</time>
-              <div className="timeline-body">
+            <tr key={a.id}>
+              <td className="col-fit"><time dateTime={a.at} title={new Date(a.at).toLocaleString()}>{ago(a.at)}</time></td>
+              <td className="col-main">
                 <p>{a.message}</p>
                 {a.data?.top?.length ? (
                   <button className="link-btn" aria-expanded={open === a.id} onClick={() => setOpen(open === a.id ? undefined : a.id)}>
@@ -55,11 +56,12 @@ export function Activity() {
                     {a.data!.top!.map((t) => <li key={t.title} className={t.accepted ? 'ok' : 'no'}><span>{t.title}</span><small className="muted">{t.verdict}</small></li>)}
                   </ul>
                 )}
-              </div>
-              {a.undoable && <button className="pill pill-glass" onClick={() => undo(a)}>Undo</button>}
-            </li>
+              </td>
+              <td className="col-actions">{a.undoable && <button className="pill pill-glass" onClick={() => undo(a)}>Undo</button>}</td>
+            </tr>
           ))}
-        </ol>
+          </tbody>
+        </table>
       )}
     </div>
   );
@@ -106,7 +108,7 @@ const ATTENTION_KIND_LABELS: Record<string, string> = {
   'client-down': 'Download clients',
   'media-server-down': 'Media servers',
 };
-const kindLabel = (kind: string) => ATTENTION_KIND_LABELS[kind] ?? kind.replace(/-/g, ' ');
+const kindLabel = (kind: string) => ATTENTION_KIND_LABELS[kind] ?? kind.replace(/[-_]/g, ' ').replace(/^./, (c) => c.toUpperCase());
 const ATTENTION_PAGE_SIZE = 50;
 
 export function Attention() {
@@ -248,7 +250,6 @@ export function Attention() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">Activity · Attention</span>
         <h1 className="page-title">
           Needs attention
           {summary && summary.total > 0 && (
@@ -296,27 +297,20 @@ export function Attention() {
       )}
 
       {summary && summary.total > 0 && (
-        <div className="panel" style={{ marginBottom: '1rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+        <div className="attn-bar">
           {summary.byKind.length > 1 && (
-            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-              <button
-                className={selectedKind === 'all' ? 'pill pill-white' : 'pill pill-glass'}
-                onClick={() => { setSelectedKind('all'); setPage(0); }}
-              >
-                All ({summary.total.toLocaleString()})
+            <div className="chips" role="group" aria-label="Kind of problem">
+              <button aria-pressed={selectedKind === 'all'} onClick={() => { setSelectedKind('all'); setPage(0); }}>
+                All <span className="muted">{summary.total.toLocaleString()}</span>
               </button>
               {summary.byKind.map((g) => (
-                <button
-                  key={g.kind}
-                  className={selectedKind === g.kind ? 'pill pill-white' : 'pill pill-glass'}
-                  onClick={() => { setSelectedKind(g.kind); setPage(0); }}
-                >
-                  {kindLabel(g.kind)} ({g.count.toLocaleString()})
+                <button key={g.kind} aria-pressed={selectedKind === g.kind} onClick={() => { setSelectedKind(g.kind); setPage(0); }}>
+                  {kindLabel(g.kind)} <span className="muted">{g.count.toLocaleString()}</span>
                 </button>
               ))}
             </div>
           )}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div className="attn-bulk">
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
               {autoMatchableCount > 0 && (
                 <>
@@ -367,7 +361,7 @@ export function Attention() {
                 </>
               )}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <div className="attn-dismiss">
               {confirmDismiss ? (
                 <>
                   <span className="muted" style={{ fontSize: '0.85rem' }}>
@@ -683,7 +677,6 @@ export function Queue() {
     <div className="page">
       <div className="page-head">
         <div className="page-title-block">
-          <span className="page-kicker">Activity · Queue</span>
           <h1 className="page-title">Downloads</h1>
           <p className="lede">What Muse 360 is downloading right now — with why each release was chosen and one-click recovery.</p>
         </div>
@@ -904,7 +897,6 @@ export function Calendar() {
     <div className="page">
       <div className="page-head">
         <div className="page-title-block">
-          <span className="page-kicker">Schedule · Upcoming</span>
           <h1 className="page-title">{view === 'radar' ? 'Release radar' : 'Calendar'}</h1>
         </div>
         <div className="chips chips-scroll cal-head-chips">

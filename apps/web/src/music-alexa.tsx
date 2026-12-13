@@ -242,7 +242,6 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
       {/* Header */}
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <span className="page-kicker kicker-music">Voice Streaming · Self-Hosted Alexa Skill</span>
           <h2 style={{ margin: '2px 0 0', fontSize: 19 }}>Amazon Alexa (Echo AudioPlayer)</h2>
           <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
             Stream your Muse library directly to Echo devices over your Cloudflare Tunnel, Tailscale Funnel, or HTTPS proxy.

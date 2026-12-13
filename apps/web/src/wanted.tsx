@@ -73,7 +73,6 @@ export function Wanted() {
       <div className="page-head">
         <div>
           <div className="page-title-block">
-            <span className="page-kicker">Activity · Wanted</span>
             <h1 className="page-title">{tab === 'audit' ? 'Quality audit' : 'Wanted'}</h1>
           </div>
           <p className="lede">
@@ -113,31 +112,42 @@ export function Wanted() {
           <p className="muted">{plural(data.total, 'title')}{tab === 'missing' ? '' : `, ${plural(data.items, 'file')} to improve`}. Newest first.
             {' '}<label className="pick-all"><input type="checkbox" checked={allPicked} onChange={() => setPicked(allPicked ? new Set() : new Set(searchable.map((r) => r.workId)))} /> Pick everything on this page</label>
           </p>
-          <ul className="rows">
+          <table className="data data-page">
+            <thead><tr><th><span className="sr-only">Pick</span></th><th>Title</th><th className="col-extra">Type</th><th>Status</th><th><span className="sr-only">Actions</span></th></tr></thead>
+            <tbody>
             {data.rows.map((r) => (
-              <li key={r.workId} className={`row${picked.has(r.workId) ? ' picked' : ''}`}>
-                <input type="checkbox" aria-label={`Pick ${r.title}`} checked={picked.has(r.workId)} disabled={Boolean(r.notOutUntil)} onChange={() => toggle(r.workId)} />
-                {r.posterPath ? <img className="row-poster" src={r.posterPath.startsWith('http') ? img(r.posterPath) : tmdbImg('w92', r.posterPath)} alt="" loading="lazy" /> : <span className="row-poster" aria-hidden="true" />}
-                <div className="row-main">
-                  <Link to="/work/$id" params={{ id: r.workId }} className="row-title">{r.title}{r.year ? ` (${r.year})` : ''}</Link>
-                  <small className="muted row-sub">
-                    {r.kind === 'series'
-                      ? `${plural(r.count, 'episode')}${tab === 'missing' && r.count > r.labels.length ? ', latest' : ''}: ${r.labels.join(', ')}${r.count > r.labels.length ? '…' : ''}`
-                      : tab === 'upgrades' ? `You have ${r.labels[0]}`
-                      : r.kind === 'album' ? 'Album' : 'Movie'}
-                  </small>
-                  <small className={r.notOutUntil ? 's-wanted' : r.downloading ? 's-available' : 'muted'}>
+              <tr key={r.workId} className={picked.has(r.workId) ? 'picked' : undefined}>
+                <td><input type="checkbox" aria-label={`Pick ${r.title}`} checked={picked.has(r.workId)} disabled={Boolean(r.notOutUntil)} onChange={() => toggle(r.workId)} /></td>
+                <td className="col-main">
+                  <span className="cell-title">
+                    {r.posterPath ? <img src={r.posterPath.startsWith('http') ? img(r.posterPath) : tmdbImg('w92', r.posterPath)} alt="" loading="lazy" /> : <span className="thumb" aria-hidden="true" />}
+                    <span>
+                      <Link to="/work/$id" params={{ id: r.workId }}>{r.title}{r.year ? ` (${r.year})` : ''}</Link>
+                      {(r.kind === 'series' || tab === 'upgrades') && (
+                        <span className="cell-sub">
+                          {r.kind === 'series'
+                            ? `${plural(r.count, 'episode')}${tab === 'missing' && r.count > r.labels.length ? ', latest' : ''}: ${r.labels.join(', ')}${r.count > r.labels.length ? '…' : ''}`
+                            : `You have ${r.labels[0]}`}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                </td>
+                <td className="col-fit col-extra">{r.kind === 'series' ? 'TV' : r.kind === 'album' ? 'Album' : 'Movie'}</td>
+                <td className={`nowrap ${r.notOutUntil ? 's-wanted' : r.downloading ? 's-available' : 'muted'}`}>
                     {r.downloading ? (r.kind === 'series' && tab === 'missing' ? (r.downloading >= r.count ? 'Downloading all of them now' : `Downloading ${r.downloading} of them now`) : 'Downloading now')
                       : r.notOutUntil === 'unknown' ? 'No release date yet: Muse 360 starts looking once there is one.'
                       : r.notOutUntil ? `Not out yet. Muse 360 starts looking on ${new Date(r.notOutUntil).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}.`
                       : r.lastSearchAt ? `Last searched ${ago(r.lastSearchAt)}` : 'Not searched yet'}
-                  </small>
-                </div>
-                {r.downloading > 0 && r.downloading >= r.count ? <Link to="/downloads" className="pill pill-glass">See download</Link>
-                  : !r.notOutUntil && <button className="pill pill-glass" onClick={() => search({ workIds: [r.workId] }, r.title)}>Search</button>}
-              </li>
+                </td>
+                <td className="col-actions">
+                  {r.downloading > 0 && r.downloading >= r.count ? <Link to="/downloads" className="pill pill-glass">See download</Link>
+                    : !r.notOutUntil && <button className="pill pill-glass" onClick={() => search({ workIds: [r.workId] }, r.title)}>Search</button>}
+                </td>
+              </tr>
             ))}
-          </ul>
+            </tbody>
+          </table>
           {data.total > PAGE && (
             <div className="toolbar pager">
               <button className="pill pill-glass" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>Previous</button>
@@ -283,7 +293,6 @@ export function Blocklist() {
       <div className="page-head">
         <div>
           <div className="page-title-block">
-            <span className="page-kicker">Activity · Blocklist</span>
             <h1 className="page-title">Blocklist</h1>
           </div>
           <p className="lede">Releases Muse 360 won’t download again, because they failed or you turned them down. Remove one to let Muse 360 pick it again.</p>
@@ -303,19 +312,23 @@ export function Blocklist() {
           <p className="empty">{term ? `Nothing matches “${term}”.` : 'Nothing is blocked. When a download fails, its release lands here so Muse 360 tries a different one.'}</p>
         </div>
       ) : (
-        <ul className="rows">
+        <table className="data data-page">
+          <thead><tr><th><span className="sr-only">Pick</span></th><th>Title and release</th><th>Why</th><th className="num">Blocked</th><th><span className="sr-only">Actions</span></th></tr></thead>
+          <tbody>
           {data.rows.map((b) => (
-            <li key={b.id} className="row">
-              <input type="checkbox" aria-label={`Pick ${b.release}`} checked={picked.has(b.id)} onChange={() => setPicked((p) => { const n = new Set(p); if (n.has(b.id)) n.delete(b.id); else n.add(b.id); return n; })} />
-              <div className="row-main">
-                {b.workId ? <Link to="/work/$id" params={{ id: b.workId }} className="row-title">{b.workTitle}</Link> : <span className="row-title">{b.workTitle ?? 'Removed title'}</span>}
-                <small className="release-title">{b.release}</small>
-                <small className="muted">{b.reason}, {ago(b.createdAt)}</small>
-              </div>
-              <button className="pill pill-glass" onClick={() => remove({ ids: [b.id], search: true })}>Remove</button>
-            </li>
+            <tr key={b.id} className={picked.has(b.id) ? 'picked' : undefined}>
+              <td><input type="checkbox" aria-label={`Pick ${b.release}`} checked={picked.has(b.id)} onChange={() => setPicked((p) => { const n = new Set(p); if (n.has(b.id)) n.delete(b.id); else n.add(b.id); return n; })} /></td>
+              <td className="col-main">
+                {b.workId ? <Link to="/work/$id" params={{ id: b.workId }}>{b.workTitle}</Link> : b.workTitle ?? 'Removed title'}
+                <span className="cell-sub release-title">{b.release}</span>
+              </td>
+              <td className="nowrap muted">{b.reason}</td>
+              <td className="col-fit num"><time dateTime={b.createdAt} title={new Date(b.createdAt).toLocaleString()}>{ago(b.createdAt)}</time></td>
+              <td className="col-actions"><button className="pill pill-glass" onClick={() => remove({ ids: [b.id], search: true })}>Remove</button></td>
+            </tr>
           ))}
-        </ul>
+          </tbody>
+        </table>
       )}
     </div>
   );
@@ -407,7 +420,6 @@ export function ImportFiles() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">Activity · Import</span>
         <h1 className="page-title">Import files</h1>
       </div>
       <p className="lede">Bring in movies, TV episodes, or music albums you already have from any folder Muse 360 can see. Muse 360 flags potential downgrades and maps tracks automatically.</p>

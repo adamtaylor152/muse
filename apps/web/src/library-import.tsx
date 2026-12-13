@@ -1501,7 +1501,6 @@ export function LibraryImportPage() {
   return (
     <div className="page libimp-page">
       <div className="page-title-block">
-        <span className="page-kicker">Library · From Disk</span>
         <h1 className="page-title">Import existing library</h1>
       </div>
       <p className="lede">

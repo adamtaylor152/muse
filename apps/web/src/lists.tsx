@@ -173,7 +173,6 @@ export function ListsPage() {
       <div className="page-head lists-head">
         <div>
           <div className="page-title-block">
-            <span className={`page-kicker${tab === 'music' ? ' kicker-music' : ''}`}>{tab === 'music' ? 'Music · Charts & Series' : 'Discover · Curated'}</span>
             <h1 className="page-title">{tab === 'smart' ? 'Smart collections' : tab === 'music' ? 'Music lists' : 'Lists'}</h1>
           </div>
           <p className="lede">
@@ -304,7 +303,6 @@ export function ListPage() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">Discover · {SOURCE[list.source]}</span>
         <h1 className="page-title">{cleanTitle(list.title)}</h1>
       </div>
       <p className="muted">

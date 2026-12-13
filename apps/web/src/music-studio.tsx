@@ -316,7 +316,6 @@ function FocusTracksView() {
     <div className="studio-section">
       <div className="studio-section-head">
         <div>
-          <span className="page-kicker kicker-music">Focus Library</span>
           <h1 className="studio-h1">Your Tracks</h1>
           <p className="muted" style={{ fontSize: 13, marginTop: 2 }}>
             {data ? `${data.filteredTotal.toLocaleString()} of ${data.total.toLocaleString()} streamable tracks` : 'Loading library…'}
@@ -589,7 +588,6 @@ function OfflineDownloadsView() {
     <div className="studio-section">
       <div className="studio-section-head">
         <div>
-          <span className="page-kicker kicker-music">PWA Cache Storage · Offline Playback</span>
           <h1 className="studio-h1">Offline Downloads</h1>
           <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
             Pin playlists, albums, or Liked Songs to this device — audio, waveforms, EBU R128 loudness, cover art, and synced lyrics all work offline.
@@ -841,7 +839,6 @@ function LikedSongsView() {
       <div className="studio-hero studio-hero-liked">
         <div className="studio-hero-art studio-liked-art" aria-hidden="true">♥</div>
         <div className="studio-hero-meta">
-          <span className="page-kicker kicker-music">Personal Collection</span>
           <h1 className="studio-h1">Liked Songs</h1>
           <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
             {all.length} {all.length === 1 ? 'song' : 'songs'} · Synced to your Muse profile
@@ -1805,7 +1802,6 @@ export function MusicStudio({
             <div className="studio-section">
               <div className="studio-section-head">
                 <div>
-                  <span className="page-kicker kicker-music">Muse Music Studio · Local Lossless Service</span>
                   <h1 className="studio-h1">{greetingLabel()}</h1>
                 </div>
                 {homeData && (
