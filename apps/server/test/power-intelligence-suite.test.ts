@@ -373,6 +373,16 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     assert.equal(pickRes.json().tonightsPick.workId, mKeep!.id);
     assert.ok(!pickRes.json().candidates.some((c: { workId: string }) => c.workId === mR!.id), 'R-rated movie excluded by kid rating cap');
 
+    // "Not this one": passed titles never come back in the next pick
+    const passRes = await app.inject({
+      method: 'POST',
+      url: '/api/movie-night/pick',
+      headers: authHeaders,
+      payload: { userIds: [uAdult!.id, uKid!.id], kind: 'movie', excludeWorkIds: [mKeep!.id] },
+    });
+    assert.equal(passRes.statusCode, 200);
+    assert.ok(!passRes.json().candidates.some((c: { workId: string }) => c.workId === mKeep!.id), 'passed title excluded');
+
     // Household ballot creation & voting (enforces participant + viewer rating caps)
     const badBallot = await app.inject({
       method: 'POST',

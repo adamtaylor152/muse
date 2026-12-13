@@ -6380,3 +6380,77 @@ span.row-poster { display: block; }
   gap: 3px;
   font-size: 12.5px;
 }
+
+/* ---------- Movie night ---------- */
+.mn { gap: 28px; }
+.mn-setup { display: grid; gap: 22px; justify-items: start; }
+.mn-ask { display: grid; gap: 10px; }
+.mn-ask h2, .mn-others h2 { font-size: 1.05rem; font-weight: 600; letter-spacing: -0.01em; }
+.mn-faces { display: flex; flex-wrap: wrap; gap: 6px; }
+.mn-face {
+  display: grid; justify-items: center; gap: 4px; min-width: 88px; padding: 10px 10px 8px; border-radius: 18px;
+  color: var(--muted); transition: background 0.15s, color 0.15s;
+}
+.mn-face .avatar { opacity: 0.45; filter: saturate(0.4); transition: opacity 0.2s, filter 0.2s, transform 0.2s var(--ease), box-shadow 0.2s; }
+.mn-face:hover { background: var(--glass); }
+.mn-face[aria-pressed='true'] { color: var(--text); }
+.mn-face[aria-pressed='true'] .avatar { opacity: 1; filter: none; transform: scale(1.06); box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--brand-cyan); }
+.mn-face-name { font-size: 14px; font-weight: 600; margin-top: 4px; }
+.mn-face-cap { font-size: 12px; color: var(--muted); }
+.mn-chip-gap { width: 12px; }
+.mn-go { margin-top: 4px; min-width: min(100%, 260px); }
+
+.mn-stage {
+  position: relative; isolation: isolate; overflow: hidden; scroll-margin-top: 96px;
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: clamp(20px, 4vw, 48px);
+  min-height: 420px; padding: clamp(20px, 4vw, 44px); border-radius: 28px;
+  background: var(--surface-1); border: 1px solid var(--hairline); box-shadow: var(--rim), var(--shadow-card);
+}
+.mn-backdrop {
+  position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%; object-fit: cover; opacity: 0.42;
+  -webkit-mask-image: linear-gradient(90deg, rgb(0 0 0 / 0.25), #000 70%); mask-image: linear-gradient(90deg, rgb(0 0 0 / 0.25), #000 70%);
+  animation: mn-fade 0.9s ease both;
+}
+.mn-stage::after { content: ''; position: absolute; inset: 0; z-index: -1; background: linear-gradient(0deg, rgb(5 5 9 / 0.85), transparent 55%); }
+.mn-reel {
+  width: clamp(170px, 22vw, 270px); aspect-ratio: 2 / 3; overflow: hidden; border-radius: 18px; background: var(--surface-2);
+  box-shadow: 0 0 0 1px var(--hairline-strong), 0 30px 70px rgb(0 0 0 / 0.7);
+}
+.mn-reel-cell { aspect-ratio: 2 / 3; }
+/* The strip rests on its last poster (tonight's pick); the animation only supplies the run-up, so reduced motion shows the pick at once. */
+.mn-reel-strip { transform: translateY(calc(-100% * (var(--n) - 1) / var(--n))); animation: mn-reel 1.9s cubic-bezier(0.16, 0.84, 0.18, 1) both; }
+@keyframes mn-reel { from { transform: translateY(0); filter: blur(3px); } 70% { filter: blur(0); } }
+@keyframes mn-fade { from { opacity: 0; } }
+@keyframes mn-land { from { opacity: 0; transform: translateY(14px); } }
+.mn-swap { animation: mn-land 0.35s var(--ease) both; }
+.mn-pick { display: grid; gap: 12px; justify-items: start; animation: mn-land 0.5s var(--ease) both; }
+.mn-stage[data-reveal='spin'] .mn-pick, .mn-stage[data-reveal='spin'] .mn-backdrop { animation-delay: 1.55s; }
+.mn-tonight { font-size: 15px; font-weight: 600; color: var(--brand-cyan); }
+.mn-title { font-size: clamp(2rem, 4.6vw, 3.6rem); font-weight: 800; letter-spacing: -0.035em; line-height: 1; text-wrap: balance; }
+.mn-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 15px; color: rgb(245 245 247 / 0.82); }
+.mn-cert { padding: 1px 7px; border: 1px solid var(--hairline-strong); border-radius: 6px; font-size: 13px; font-weight: 600; }
+.mn-overview { max-width: 62ch; font-size: 16px; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.mn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
+.mn-fine { font-size: 13px; }
+.mn-none { grid-column: 1 / -1; display: grid; gap: 10px; justify-items: start; }
+
+.mn-others, .mn-vote { display: grid; gap: 14px; }
+.mn-others-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.mn-strip { display: flex; gap: 16px; overflow-x: auto; padding: 6px 2px 10px; scroll-snap-type: x proximity; }
+.mn-strip .poster-card { flex: none; text-align: left; scroll-snap-align: start; }
+.mn-ballot-card[aria-pressed='true'] .card-frame { outline: 3px solid var(--brand-cyan); outline-offset: 2px; }
+.mn-lead {
+  position: absolute; left: 8px; top: 8px; padding: 3px 9px; border-radius: 999px;
+  background: var(--wanted); color: var(--on-wanted); font-size: 12px; font-weight: 700;
+}
+.mn-tally { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.mn-tally-bar { height: 4px; border-radius: 2px; background: var(--glass); overflow: hidden; }
+.mn-tally-bar span { display: block; height: 100%; background: var(--brand-grad-h); transition: width 0.3s var(--ease); }
+
+@media (max-width: 700px) {
+  .mn-stage { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; }
+  .mn-pick { justify-items: center; }
+  .mn-facts, .mn-actions { justify-content: center; }
+  .mn-backdrop { -webkit-mask-image: none; mask-image: none; opacity: 0.3; }
+  .mn-go { width: 100%; }
+}
