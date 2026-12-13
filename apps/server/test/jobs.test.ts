@@ -40,3 +40,12 @@ test('attention items dedupe and resolve', { skip }, async () => {
   const { rows } = await db.query(`select title, resolved_at is not null as done from attention`);
   assert.deepEqual(rows, [{ title: 'One again', done: true }]);
 });
+
+test('a logged error never carries credentials from a URL, a header or a JSON response body', async () => {
+  const { sanitizeErrorMessage } = await import('../src/secrets.ts');
+  const out = sanitizeErrorMessage('HTTP 500 for http://ms/x?X-Plex-Token=tok1&a=1: {"api_key":"key2","AccessToken": "tok3","user":{"Password":"pw\\"4"},"message":"scan failed"} Bearer tok5', 1000);
+  for (const secret of ['tok1', 'key2', 'tok3', 'pw', 'tok5']) assert.ok(!out.includes(secret), `${secret} leaked: ${out}`);
+  assert.match(out, /"message":"scan failed"/);
+  // A body cut off mid-value (HttpError keeps only the start) is still redacted.
+  assert.ok(!sanitizeErrorMessage('{"api_key":"abcdef').includes('abcdef'));
+});

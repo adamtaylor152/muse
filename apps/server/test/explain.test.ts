@@ -17,6 +17,9 @@ test('network failures say what is wrong and where to look', () => {
   // An HTTP answer whose address or body mentions a certificate is still a sign-in failure, and Emby gets Emby's own guidance.
   assert.match(explainFailure(new HttpError(401, 'https://certificate.example/System/Info', 'certificate required'), 'emby', 'Den'), /^Den rejected the sign-in\./);
   assert.match(explainFailure(new HttpError(401, 'https://emby.example/System/Info', 'Unauthorized'), 'emby', 'Den'), /make a new one in Emby/);
+  // The same holds when the client has already turned the answer into text.
+  assert.match(explainFailure('API key rejected (certificate required)', 'newznab', 'NZBgeek'), /^NZBgeek rejected the sign-in\./);
+  assert.match(explainFailure('Indexer returned HTTP 500: certificate store unavailable', 'newznab', 'NZBgeek'), /error of its own \(HTTP 500\)/);
   assert.match(explainFailure(netErr('ECONNRESET'), 'plex'), /http:\/\/ where https:\/\/ is needed/);
   assert.match(explainFailure(new Error('Timed out waiting for nas:9091'), 'transmission'), /^Transmission didn’t answer in time at nas:9091\./);
   // Only the text survived (a client's test() result): still useful, without a guessed cause.

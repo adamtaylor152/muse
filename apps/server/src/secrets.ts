@@ -177,5 +177,7 @@ export function sanitizeErrorMessage(err: unknown, maxLen = 200): string {
   return raw
     .replace(/([?&](?:X-Plex-Token|api_key|apikey|token|secret|pin|password|key)=)[^&\s)'"]+/gi, '$1[redacted]')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    // A response body can echo credentials back as JSON fields: "api_key":"…", "AccessToken": "…".
+    .replace(/("[\w-]*(?:token|api_?key|secret|password|passwd|pin|credential)[\w-]*"\s*:\s*)"(?:[^"\\]|\\.)*"?/gi, '$1"[redacted]"')
     .slice(0, maxLen);
 }

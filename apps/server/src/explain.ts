@@ -172,7 +172,11 @@ export function explainFailure(err: unknown, app?: string, label?: string): stri
 
   // An answer over HTTP means the connection itself was fine: a URL or body that mentions a certificate is not a certificate failure.
   const answered = (err as { url?: unknown } | null)?.url !== undefined && typeof (err as { status?: unknown }).status === 'number';
-  if (codes.some((c) => TLS.test(c)) || (!answered && /certificate|self.signed/i.test(msg))) {
+  const status = answered
+    ? (err as { status: number }).status
+    : Number(msg.match(/\b(?:HTTP|answered|failed \(|error)\s?(\d{3})\b/)?.[1] ?? 0);
+  const signIn = status === 401 || /wrong username or password|api key rejected|incorrect user credentials/i.test(msg);
+  if (codes.some((c) => TLS.test(c)) || (!status && !signIn && /certificate|self.signed/i.test(msg))) {
     return `${name}’s security certificate wasn’t accepted${at}. Give it a certificate from a trusted authority, or have the machine MUSE runs on trust the authority that issued it.`;
   }
   if (codes.includes('ENOTFOUND') || codes.includes('EAI_AGAIN')) {
@@ -191,10 +195,7 @@ export function explainFailure(err: unknown, app?: string, label?: string): stri
     return `${name} didn’t answer in time${at}. It may be busy, asleep, or behind a firewall that drops the connection.`;
   }
 
-  const status = answered
-    ? (err as { status: number }).status
-    : Number(msg.match(/\b(?:HTTP|answered|failed \(|error)\s?(\d{3})\b/)?.[1] ?? 0);
-  if (status === 401 || /wrong username or password|api key rejected|incorrect user credentials/i.test(msg)) return `${name} rejected the sign-in. ${a.auth}`;
+  if (signIn) return `${name} rejected the sign-in. ${a.auth}`;
   if (status === 403) return `${name} refused the request. ${a.forbidden ?? a.auth}`;
   if (status === 404) return `Something answered${at}, but not where ${name} was expected. ${a.notFound ?? `Check the URL in ${a.where}, including any base path.`}`;
   if (status === 429) return `${name} is limiting how often MUSE can ask. MUSE slows down on its own; this clears without you doing anything unless it keeps coming back.`;
