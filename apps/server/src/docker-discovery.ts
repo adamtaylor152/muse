@@ -154,7 +154,7 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DOCKER_TIMEOUT_MS = 4000;
 const DEFAULT_SOCKET = '/var/run/docker.sock';
 
-const CONFIG_DEST_RE = /^\/(config|cache|app\/config|var\/run\/docker\.sock|etc|tmp|dev|proc|sys)(\/|$)/i;
+const CONFIG_DEST_RE = /^(?:\/(?:config|cache|app\/config|var\/run\/docker\.sock|etc|dev|proc|sys|transcode)(?:\/|$)|\/tmp\/?$)/i;
 
 /** Checks whether `/var/run/docker.sock` is mounted or a Docker proxy URL is configured via env. */
 export function detectDockerSocketInfo(env: Record<string, string | undefined> = process.env): {
