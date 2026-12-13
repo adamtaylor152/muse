@@ -240,6 +240,8 @@ export function spotifyOpenUrl(
 }
 
 const SPOTIFY_CDN_HOST_RE = /(?:^|\.)(?:scdn\.co|spotifycdn\.com)$/i;
+/** Host-only PostgreSQL regex matching Spotify CDN artwork URLs without matching path segments on custom domains. */
+const SPOTIFY_CDN_HOST_SQL_RE = String.raw`^https?://([^/?#]*\.)?(scdn\.co|spotifycdn\.com)([:/?#]|$)`;
 
 /** Returns null if the URL points to Spotify's CDN so Spotify artwork is never persisted detached from Spotify attribution. */
 function nonSpotifyCoverUrl(url: string | null | undefined): string | null {
@@ -1450,20 +1452,23 @@ export function spotifyClient(db: pg.Pool, agg: Aggregator | undefined, f: Fetch
       const allowIds = opts.selectedPlaylistIds !== undefined ? new Set(opts.selectedPlaylistIds) : null;
       const chosen = allowIds ? allPl.filter((p) => allowIds.has(p.spotifyId)) : allPl;
 
-      const existingSnaps = new Map<string, string | null>();
+      const existingSnaps = new Map<string, { snapshotId: string | null; hasLegacyArt: boolean }>();
       if (opts.skipUnchangedPlaylists) {
-        const { rows } = await db.query<{ external_id: string; external_snapshot_id: string | null }>(
-          `select external_id, external_snapshot_id
-             from music_playlist
-            where coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
-              and external_source = 'spotify' and external_id is not null`,
-          [userId],
+        const { rows } = await db.query<{ external_id: string; external_snapshot_id: string | null; has_legacy_art: boolean }>(
+          `select p.external_id, p.external_snapshot_id,
+                  (coalesce(p.cover_url ~* $2, false)
+                   or exists (select 1 from music_playlist_track t where t.playlist_id = p.id and t.cover_url ~* $2)) as has_legacy_art
+             from music_playlist p
+            where coalesce(p.owner_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+              and p.external_source = 'spotify' and p.external_id is not null`,
+          [userId, SPOTIFY_CDN_HOST_SQL_RE],
         );
-        for (const r of rows) existingSnaps.set(r.external_id, r.external_snapshot_id);
+        for (const r of rows) existingSnaps.set(r.external_id, { snapshotId: r.external_snapshot_id, hasLegacyArt: r.has_legacy_art });
       }
 
       for (const p of chosen) {
-        if (opts.skipUnchangedPlaylists && p.snapshotId && existingSnaps.get(p.spotifyId) === p.snapshotId) {
+        const ex = existingSnaps.get(p.spotifyId);
+        if (opts.skipUnchangedPlaylists && p.snapshotId && ex && ex.snapshotId === p.snapshotId && !ex.hasLegacyArt) {
           skippedUnchanged++;
           continue;
         }
@@ -2147,18 +2152,20 @@ export async function runSpotifyImportJob(
       await db.query(
         `insert into music_like (
            owner_key, user_id, kind, target_id, title, artist_name, album_title,
-           cover_url, file_id, work_id, mbid, album_mbid, duration_ms
-         ) values ($1, $2, 'track', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           cover_url, file_id, work_id, mbid, album_mbid, duration_ms, spotify_id, explicit
+         ) values ($1, $2, 'track', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          on conflict (owner_key, kind, target_id) do update set
            title = excluded.title,
            artist_name = coalesce(excluded.artist_name, music_like.artist_name),
            album_title = coalesce(excluded.album_title, music_like.album_title),
-           cover_url = case when music_like.cover_url ~* '(scdn\.co|spotifycdn\.com)' then excluded.cover_url else coalesce(excluded.cover_url, music_like.cover_url) end,
+           cover_url = case when music_like.cover_url ~* $15 then excluded.cover_url else coalesce(excluded.cover_url, music_like.cover_url) end,
            file_id = coalesce(excluded.file_id, music_like.file_id),
            work_id = coalesce(excluded.work_id, music_like.work_id),
            mbid = coalesce(excluded.mbid, music_like.mbid),
            album_mbid = coalesce(excluded.album_mbid, music_like.album_mbid),
-           duration_ms = coalesce(excluded.duration_ms, music_like.duration_ms)`,
+           duration_ms = coalesce(excluded.duration_ms, music_like.duration_ms),
+           spotify_id = coalesce(excluded.spotify_id, music_like.spotify_id),
+           explicit = (music_like.explicit or excluded.explicit)`,
         [
           job.owner_key,
           job.user_id,
@@ -2172,6 +2179,9 @@ export async function runSpotifyImportJob(
           r.mbid,
           r.albumMbid,
           r.track.durationMs ?? null,
+          r.track.spotifyId ?? null,
+          Boolean(r.track.explicit),
+          SPOTIFY_CDN_HOST_SQL_RE,
         ],
       );
       if (r.matchedBy === 'none') {
@@ -2207,15 +2217,16 @@ export async function runSpotifyImportJob(
       const targetId = existingAlb?.target_id ?? preferredTarget;
       await db.query(
         `insert into music_like (
-           owner_key, user_id, kind, target_id, title, artist_name, cover_url, work_id, mbid, album_mbid
-         ) values ($1, $2, 'album', $3, $4, $5, $6, $7, $8, $9)
+           owner_key, user_id, kind, target_id, title, artist_name, cover_url, work_id, mbid, album_mbid, spotify_id
+         ) values ($1, $2, 'album', $3, $4, $5, $6, $7, $8, $9, $10)
          on conflict (owner_key, kind, target_id) do update set
            title = excluded.title,
            artist_name = coalesce(excluded.artist_name, music_like.artist_name),
-           cover_url = case when music_like.cover_url ~* '(scdn\.co|spotifycdn\.com)' then excluded.cover_url else coalesce(excluded.cover_url, music_like.cover_url) end,
+           cover_url = case when music_like.cover_url ~* $11 then excluded.cover_url else coalesce(excluded.cover_url, music_like.cover_url) end,
            work_id = coalesce(excluded.work_id, music_like.work_id),
            mbid = coalesce(excluded.mbid, music_like.mbid),
-           album_mbid = coalesce(excluded.album_mbid, music_like.album_mbid)`,
+           album_mbid = coalesce(excluded.album_mbid, music_like.album_mbid),
+           spotify_id = coalesce(excluded.spotify_id, music_like.spotify_id)`,
         [
           job.owner_key,
           job.user_id,
@@ -2226,6 +2237,8 @@ export async function runSpotifyImportJob(
           r.workId,
           r.mbid,
           r.mbid,
+          r.album.spotifyId ?? null,
+          SPOTIFY_CDN_HOST_SQL_RE,
         ],
       );
       if (r.matchedBy === 'none') {
@@ -2251,14 +2264,15 @@ export async function runSpotifyImportJob(
       const targetId = existingArt?.target_id ?? preferredTarget;
       await db.query(
         `insert into music_like (
-           owner_key, user_id, kind, target_id, title, cover_url, work_id, mbid
-         ) values ($1, $2, 'artist', $3, $4, $5, $6, $7)
+           owner_key, user_id, kind, target_id, title, cover_url, work_id, mbid, spotify_id
+         ) values ($1, $2, 'artist', $3, $4, $5, $6, $7, $8)
          on conflict (owner_key, kind, target_id) do update set
            title = excluded.title,
-           cover_url = case when music_like.cover_url ~* '(scdn\.co|spotifycdn\.com)' then excluded.cover_url else coalesce(excluded.cover_url, music_like.cover_url) end,
+           cover_url = case when music_like.cover_url ~* $9 then excluded.cover_url else coalesce(excluded.cover_url, music_like.cover_url) end,
            work_id = coalesce(excluded.work_id, music_like.work_id),
-           mbid = coalesce(excluded.mbid, music_like.mbid)`,
-        [job.owner_key, job.user_id, targetId, r.artist.name.slice(0, 300), r.coverUrl, r.workId, r.mbid],
+           mbid = coalesce(excluded.mbid, music_like.mbid),
+           spotify_id = coalesce(excluded.spotify_id, music_like.spotify_id)`,
+        [job.owner_key, job.user_id, targetId, r.artist.name.slice(0, 300), r.coverUrl, r.workId, r.mbid, r.artist.spotifyId ?? null, SPOTIFY_CDN_HOST_SQL_RE],
       );
       if (r.matchedBy === 'none') {
         pushUnmatched({ kind: 'artist', source: 'Followed Artists', title: r.artist.name, spotifyId: r.artist.spotifyId ?? null, reason: 'No local or MusicBrainz match' });
@@ -2268,15 +2282,17 @@ export async function runSpotifyImportJob(
     // 3d. Playlists -> transactional music_playlist + music_playlist_track upsert (private by default on new imports)
     for (const { playlist: p, tracks } of resolvedPlaylists) {
       const extId = p.spotifyId || `import:${sha256Hex(p.name.toLowerCase()).slice(0, 16)}`;
-      const { rows: [existing] } = await db.query<{ id: string; external_snapshot_id: string | null }>(
-        `select id, external_snapshot_id
-           from music_playlist
-          where coalesce(owner_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
-            and external_source = 'spotify'
-            and external_id = $2`,
-        [job.user_id, extId],
+      const { rows: [existing] } = await db.query<{ id: string; external_snapshot_id: string | null; has_legacy_art: boolean }>(
+        `select p.id, p.external_snapshot_id,
+                (coalesce(p.cover_url ~* $3, false)
+                 or exists (select 1 from music_playlist_track t where t.playlist_id = p.id and t.cover_url ~* $3)) as has_legacy_art
+           from music_playlist p
+          where coalesce(p.owner_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+            and p.external_source = 'spotify'
+            and p.external_id = $2`,
+        [job.user_id, extId, SPOTIFY_CDN_HOST_SQL_RE],
       );
-      if (existing && impOpts.skipUnchangedPlaylists && p.snapshotId && existing.external_snapshot_id === p.snapshotId) {
+      if (existing && impOpts.skipUnchangedPlaylists && p.snapshotId && existing.external_snapshot_id === p.snapshotId && !existing.has_legacy_art) {
         stats.playlistsSkippedUnchanged++;
         continue;
       }
@@ -2293,12 +2309,12 @@ export async function runSpotifyImportJob(
             `update music_playlist
                 set title = $2,
                     description = coalesce($3, description),
-                    cover_url = case when cover_url ~* '(scdn\.co|spotifycdn\.com)' then $4 else coalesce($4, cover_url) end,
+                    cover_url = case when cover_url ~* $6 then $4 else coalesce(cover_url, $4) end,
                     external_snapshot_id = $5,
                     last_synced_at = now(),
                     updated_at = now()
               where id = $1`,
-            [playlistId, p.name.slice(0, 120), p.description?.slice(0, 500) ?? null, coverUrl, p.snapshotId ?? null],
+            [playlistId, p.name.slice(0, 120), p.description?.slice(0, 500) ?? null, coverUrl, p.snapshotId ?? null, SPOTIFY_CDN_HOST_SQL_RE],
           );
           await plClient.query(`delete from music_playlist_track where playlist_id = $1`, [playlistId]);
         } else {
@@ -2319,8 +2335,8 @@ export async function runSpotifyImportJob(
           await plClient.query(
             `insert into music_playlist_track (
                playlist_id, position, work_id, file_id, mbid, album_mbid,
-               title, artist_name, album_title, cover_url, duration_ms, added_by
-             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+               title, artist_name, album_title, cover_url, duration_ms, added_by, spotify_id, explicit
+             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
             [
               playlistId,
               i,
@@ -2334,6 +2350,8 @@ export async function runSpotifyImportJob(
               t.coverUrl,
               t.track.durationMs ?? null,
               job.user_id,
+              t.track.spotifyId ?? null,
+              Boolean(t.track.explicit),
             ],
           );
         }
@@ -2450,34 +2468,40 @@ export async function runSpotifyImportJob(
       if (job.policy === 'wantlist') {
         if (job.user_id) {
           for (const a of missingAlbums) {
-            const { rowCount } = await db.query(
+            const { rows: [w] } = await db.query<{ inserted: boolean }>(
               `insert into music_watchlist_item (user_id, kind, mbid, title, artist_name, year, cover_url, source)
                values ($1, 'album', $2, $3, $4, $5, $6, 'spotify')
-               on conflict (user_id, kind, mbid) do nothing`,
-              [job.user_id, a.mbid!, a.album.title.slice(0, 300), a.album.artistName.slice(0, 300), a.album.year ?? null, a.coverUrl],
+               on conflict (user_id, kind, mbid) do update set
+                 cover_url = case when music_watchlist_item.cover_url ~* $7 then excluded.cover_url else music_watchlist_item.cover_url end
+               returning (xmax = 0) as inserted`,
+              [job.user_id, a.mbid!, a.album.title.slice(0, 300), a.album.artistName.slice(0, 300), a.album.year ?? null, a.coverUrl, SPOTIFY_CDN_HOST_SQL_RE],
             );
-            if (rowCount) stats.wantlistAdded++;
+            if (w?.inserted) stats.wantlistAdded++;
           }
           for (const a of missingArtists) {
-            const { rowCount } = await db.query(
+            const { rows: [w] } = await db.query<{ inserted: boolean }>(
               `insert into music_watchlist_item (user_id, kind, mbid, title, cover_url, source)
                values ($1, 'artist', $2, $3, $4, 'spotify')
-               on conflict (user_id, kind, mbid) do nothing`,
-              [job.user_id, a.mbid!, a.artist.name.slice(0, 300), a.coverUrl],
+               on conflict (user_id, kind, mbid) do update set
+                 cover_url = case when music_watchlist_item.cover_url ~* $5 then excluded.cover_url else music_watchlist_item.cover_url end
+               returning (xmax = 0) as inserted`,
+              [job.user_id, a.mbid!, a.artist.name.slice(0, 300), a.coverUrl, SPOTIFY_CDN_HOST_SQL_RE],
             );
-            if (rowCount) stats.wantlistAdded++;
+            if (w?.inserted) stats.wantlistAdded++;
           }
           for (const t of missingTracks) {
             const isRec = Boolean(t.mbid && UUID_RE.test(t.mbid));
             const kind = isRec ? 'track' : 'album';
             const mbid = isRec ? t.mbid! : t.albumMbid!;
-            const { rowCount } = await db.query(
+            const { rows: [w] } = await db.query<{ inserted: boolean }>(
               `insert into music_watchlist_item (user_id, kind, mbid, title, artist_name, cover_url, source)
                values ($1, $2, $3, $4, $5, $6, 'spotify')
-               on conflict (user_id, kind, mbid) do nothing`,
-              [job.user_id, kind, mbid, t.track.title.slice(0, 300), t.track.artistName.slice(0, 300), t.coverUrl],
+               on conflict (user_id, kind, mbid) do update set
+                 cover_url = case when music_watchlist_item.cover_url ~* $7 then excluded.cover_url else music_watchlist_item.cover_url end
+               returning (xmax = 0) as inserted`,
+              [job.user_id, kind, mbid, t.track.title.slice(0, 300), t.track.artistName.slice(0, 300), t.coverUrl, SPOTIFY_CDN_HOST_SQL_RE],
             );
-            if (rowCount) stats.wantlistAdded++;
+            if (w?.inserted) stats.wantlistAdded++;
           }
         }
       } else if (job.policy === 'acquire') {

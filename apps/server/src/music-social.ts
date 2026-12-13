@@ -64,6 +64,8 @@ type TrackRow = {
   album_title: string | null;
   cover_url: string | null;
   duration_ms: number | null;
+  spotify_id: string | null;
+  explicit: boolean;
   added_by: string | null;
   added_by_name: string | null;
   added_at: string;
@@ -106,6 +108,7 @@ async function fetchPlaylistDetail(db: pg.Pool, playlist: PlaylistRow, user: Use
               coalesce(t.file_id, rf.file_id) as file_id,
               t.mbid, t.album_mbid,
               t.title, t.artist_name, t.album_title, t.cover_url, t.duration_ms,
+              t.spotify_id, t.explicit,
               t.added_by, u.username as added_by_name, t.added_at
          from music_playlist_track t
          left join app_user u on u.id = t.added_by
@@ -180,6 +183,9 @@ async function fetchPlaylistDetail(db: pg.Pool, playlist: PlaylistRow, user: Use
       albumTitle: t.album_title,
       coverUrl: t.cover_url,
       durationMs: t.duration_ms,
+      spotifyId: t.spotify_id,
+      spotifyUrl: spotifyOpenUrl('track', t.spotify_id),
+      explicit: Boolean(t.explicit),
       addedBy: t.added_by,
       addedByName: t.added_by_name,
       addedAt: t.added_at,

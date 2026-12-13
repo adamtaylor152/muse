@@ -223,6 +223,7 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
           id: 'sp-ic',
           type: 'track',
           name: 'Instant Crush',
+          explicit: true,
           duration_ms: 337000,
           external_ids: { isrc: 'USQX91300105' },
           artists: [{ id: 'sp-dp', name: 'Daft Punk' }],
@@ -443,12 +444,23 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     );
     assert.equal(leakedCovers.length, 0, 'must never persist Spotify CDN cover URLs detached from Spotify attribution');
 
-    // Playlist detail API exposes Spotify attribution source & open.spotify.com link-back
+    // Playlist detail API exposes Spotify attribution source, open.spotify.com link-backs, and explicit flag on tracks
     const plDetail = await app.inject({ method: 'GET', url: `/api/music/playlists/${pls[0]!.id}`, headers: alice });
     assert.equal(plDetail.statusCode, 200);
     assert.equal(plDetail.json().externalSource, 'spotify');
     assert.equal(plDetail.json().externalId, 'sp-pl-1');
     assert.equal(plDetail.json().spotifyUrl, 'https://open.spotify.com/playlist/sp-pl-1');
+    const icPlTrack = plDetail.json().tracks.find((t: { title: string }) => t.title === 'Instant Crush');
+    assert.equal(icPlTrack?.spotifyUrl, 'https://open.spotify.com/track/sp-ic');
+    assert.equal(icPlTrack?.explicit, true);
+
+    // Likes API exposes spotifyUrl and explicit flag even when MusicBrainz-matched (target_id = mbid:...)
+    const likesRes = await app.inject({ method: 'GET', url: '/api/music/likes?kind=track', headers: alice });
+    assert.equal(likesRes.statusCode, 200);
+    const icLike = likesRes.json().items.find((t: { title: string }) => t.title === 'Instant Crush');
+    assert.equal(icLike?.spotifyId, 'sp-ic');
+    assert.equal(icLike?.spotifyUrl, 'https://open.spotify.com/track/sp-ic');
+    assert.equal(icLike?.explicit, true);
 
     // Empty selectedPlaylistIds ("Select none") must import 0 playlists
     const selectNone = await app.inject({
@@ -465,7 +477,8 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     assert.equal(selectNone.json().stats.playlistsTotal, 0);
     assert.equal(selectNone.json().stats.playlistsImported, 0);
 
-    // 5. Re-sync unchanged playlist skips cleanly; updated snapshot_id updates tracks idempotently
+    // 5. Re-sync unchanged playlist skips cleanly when compliant; legacy Spotify CDN cover triggers cleanup even on unchanged snapshot,
+    // while custom non-Spotify hosts whose path contains "scdn.co" are preserved.
     const skipRes = await app.inject({
       method: 'POST',
       url: `/api/music/spotify/playlists/${pls[0]!.id}/sync`,
@@ -475,6 +488,32 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     assert.equal(skipRes.statusCode, 200);
     assert.equal(skipRes.json().stats.playlistsImported, 0);
     assert.equal(skipRes.json().stats.playlistsSkippedUnchanged, 1);
+
+    await db.query(`update music_playlist set cover_url = 'https://i.scdn.co/image/legacy' where id = $1`, [pls[0]!.id]);
+    const scrubRes = await app.inject({
+      method: 'POST',
+      url: `/api/music/spotify/playlists/${pls[0]!.id}/sync`,
+      headers: alice,
+      payload: { force: false, runInline: true },
+    });
+    assert.equal(scrubRes.statusCode, 200);
+    assert.equal(scrubRes.json().stats.playlistsImported, 1, 'legacy Spotify CDN artwork must trigger cleanup even when snapshot is unchanged');
+    const { rows: [afterScrub] } = await db.query<{ cover_url: string | null }>(`select cover_url from music_playlist where id = $1`, [pls[0]!.id]);
+    assert.ok(!afterScrub?.cover_url || !/i\.scdn\.co/i.test(afterScrub.cover_url), 'legacy Spotify CDN cover scrubbed');
+
+    await db.query(`update music_playlist set cover_url = 'https://art.example/covers/scdn.co.jpg' where id = $1`, [pls[0]!.id]);
+    await db.query(`update music_watchlist_item set cover_url = 'https://i.scdn.co/image/legacy-want' where source = 'spotify'`);
+    const wantRescrub = await app.inject({
+      method: 'POST',
+      url: '/api/music/spotify/import/oauth',
+      headers: alice,
+      payload: { policy: 'wantlist', runInline: true, options: { selectedPlaylistIds: ['sp-pl-1'], skipUnchangedPlaylists: false } },
+    });
+    assert.equal(wantRescrub.statusCode, 200);
+    const { rows: wantLegacy } = await db.query(
+      `select mbid from music_watchlist_item where cover_url ~* '^https?://([^/?#]*\\.)?(scdn\\.co|spotifycdn\\.com)([:/?#]|$)'`,
+    );
+    assert.equal(wantLegacy.length, 0, 'wantlist conflict handler replaces legacy Spotify CDN artwork');
 
     playlistSnapshot = 'snap-v2';
     playlistTracks = [playlistTracks[0]!];
@@ -486,6 +525,8 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     });
     assert.equal(updRes.statusCode, 200);
     assert.equal(updRes.json().stats.playlistsImported, 1);
+    const { rows: [customCoverRow] } = await db.query<{ cover_url: string | null }>(`select cover_url from music_playlist where id = $1`, [pls[0]!.id]);
+    assert.equal(customCoverRow?.cover_url, 'https://art.example/covers/scdn.co.jpg', 'custom non-Spotify cover containing scdn.co in path is retained');
     const { rows: afterPl } = await db.query(`select id from music_playlist_track where playlist_id = $1`, [pls[0]!.id]);
     assert.equal(afterPl.length, 1);
 

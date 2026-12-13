@@ -140,6 +140,9 @@ type MusicLikeItem = {
   bitDepth: number | null;
   sampleRateKhz: number | null;
   lossless: boolean;
+  spotifyId?: string | null;
+  spotifyUrl?: string | null;
+  explicit?: boolean;
   createdAt: string;
 };
 
@@ -155,6 +158,9 @@ type PlaylistTrackRow = {
   albumTitle: string | null;
   coverUrl: string | null;
   durationMs: number | null;
+  spotifyId?: string | null;
+  spotifyUrl?: string | null;
+  explicit?: boolean;
   addedBy: string | null;
   addedByName: string | null;
   addedAt: string;
@@ -914,7 +920,12 @@ function LikedSongsView() {
                           <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
                         )}
                         <span className="studio-track-text">
-                          <strong className={active ? 'studio-accent-text' : undefined}>{item.title}</strong>
+                          <strong className={active ? 'studio-accent-text' : undefined}>
+                            {item.title}
+                            {item.explicit && (
+                              <span className="spotify-explicit-badge" title="Explicit content" aria-label="Explicit">E</span>
+                            )}
+                          </strong>
                           <small className="muted">{item.artistName ?? 'Unknown artist'}</small>
                         </span>
                       </button>
@@ -922,7 +933,7 @@ function LikedSongsView() {
                     <td className="studio-col-album muted">{item.albumTitle ?? '—'}</td>
                     <td className="studio-col-format">
                       {(() => {
-                        const spTrackUrl = !item.fileId ? spotifyTrackUrlFromTargetId(item.targetId) : null;
+                        const spTrackUrl = !item.fileId ? (item.spotifyUrl ?? spotifyTrackUrlFromTargetId(item.targetId)) : null;
                         if (spTrackUrl) {
                           return (
                             <a
@@ -1192,16 +1203,34 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
                           <span className="studio-track-art studio-track-art-ph" aria-hidden="true">♪</span>
                         )}
                         <span className="studio-track-text">
-                          <strong className={active ? 'studio-accent-text' : undefined}>{t.title}</strong>
+                          <strong className={active ? 'studio-accent-text' : undefined}>
+                            {t.title}
+                            {t.explicit && (
+                              <span className="spotify-explicit-badge" title="Explicit content" aria-label="Explicit">E</span>
+                            )}
+                          </strong>
                           <small className="muted">{t.artistName}</small>
                         </span>
                       </button>
                     </td>
                     <td className="studio-col-album muted">{t.albumTitle ?? '—'}</td>
                     <td className="studio-col-format">
-                      <span className={`studio-q-pill${t.fileId ? ' is-lossless' : ' is-preview'}`}>
-                        {t.fileId ? 'Owned' : '30s preview'}
-                      </span>
+                      {!t.fileId && t.spotifyUrl ? (
+                        <a
+                          className="spotify-open-link spotify-open-link-compact"
+                          href={t.spotifyUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <SpotifyMark size={21} tone="green" />
+                          <span>Open on Spotify ↗</span>
+                        </a>
+                      ) : (
+                        <span className={`studio-q-pill${t.fileId ? ' is-lossless' : ' is-preview'}`}>
+                          {t.fileId ? 'Owned' : '30s preview'}
+                        </span>
+                      )}
                     </td>
                     <td style={{ textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
                       <button

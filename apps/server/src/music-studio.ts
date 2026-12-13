@@ -7,6 +7,7 @@ import type pg from 'pg';
 import { can, type User } from './auth.ts';
 import { publish } from './jobs.ts';
 import { addAlbum, addTrack, COVER, musicBrainz, streamableAudioSql } from './music.ts';
+import { spotifyOpenUrl } from './music-spotify.ts';
 import { visibleTo } from './plays.ts';
 import { createMusicRequest } from './routes-people.ts';
 
@@ -57,6 +58,9 @@ export type MusicLikeItem = {
   bitDepth: number | null;
   sampleRateKhz: number | null;
   lossless: boolean;
+  spotifyId: string | null;
+  spotifyUrl: string | null;
+  explicit: boolean;
   createdAt: string;
 };
 
@@ -205,6 +209,8 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       bit_depth: number | null;
       sample_rate_khz: number | null;
       lossless: boolean;
+      spotify_id: string | null;
+      explicit: boolean;
       created_at: string;
     }>(
       `with ${resolvedLikedTrackFilesCte('$1')}
@@ -216,6 +222,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
               case when ef.id is not null then ${BIT_DEPTH_SQL.replace(/\bf\./g, 'ef.')} end as bit_depth,
               case when ef.id is not null then ${SAMPLE_RATE_SQL.replace(/\bf\./g, 'ef.')} end as sample_rate_khz,
               case when ef.id is not null then ${LOSSLESS_SQL.replace(/\bf\./g, 'ef.')} else false end as lossless,
+              ml.spotify_id, ml.explicit,
               ml.created_at
          from music_like ml
          left join file f on f.id = ml.file_id
@@ -245,6 +252,9 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       bitDepth: r.bit_depth,
       sampleRateKhz: r.sample_rate_khz,
       lossless: r.lossless,
+      spotifyId: r.spotify_id,
+      spotifyUrl: spotifyOpenUrl(r.kind, r.spotify_id),
+      explicit: Boolean(r.explicit),
       createdAt: r.created_at,
     }));
     return { items, total: items.length };
