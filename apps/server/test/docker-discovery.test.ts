@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import {
@@ -134,6 +136,26 @@ describe('docker-discovery unit parsers & mount math', () => {
     assert.equal(s.missingMounts.length, 1);
     assert.equal(s.missingMounts[0]?.hostSource, '/mnt/cache/usenet');
     assert.equal(s.missingMounts[0]?.peerPath, '/downloads');
+  });
+
+  it('docker-entrypoint.sh passes POSIX sh syntax check and applies valid/invalid UMASK cleanly', async () => {
+    if (process.platform === 'win32') return;
+    const execFileAsync = promisify(execFile);
+    const entrypoint = resolve(import.meta.dirname, '../../../docker-entrypoint.sh');
+    await execFileAsync('sh', ['-n', entrypoint]);
+
+    // Non-root execution applies UMASK and execs command directly.
+    const { stdout: out027 } = await execFileAsync('sh', [entrypoint, 'sh', '-c', 'umask'], {
+      env: { ...process.env, UMASK: '027' },
+    });
+    assert.equal(out027.trim().replace(/^0+/, ''), '27');
+
+    // Invalid UMASK falls back cleanly to 002 with a warning on stderr.
+    const { stdout: outBad, stderr: errBad } = await execFileAsync('sh', [entrypoint, 'sh', '-c', 'umask'], {
+      env: { ...process.env, UMASK: 'bad' },
+    });
+    assert.equal(outBad.trim().replace(/^0+/, ''), '2');
+    assert.match(errBad, /ignoring invalid UMASK/i);
   });
 });
 
