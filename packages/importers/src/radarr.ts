@@ -2,11 +2,13 @@ import {
   alias,
   arrClient,
   buildArrProbe,
+  extractArrArtwork,
   labels,
   mapFile,
   mapLimit,
   readCommon,
   type ArrFile,
+  type ArrImage,
   type ArrOptions,
   type ArrProbeResult,
   type StreamCallbacks,
@@ -28,6 +30,8 @@ type RadarrMovie = {
   tags?: number[];
   hasFile?: boolean;
   movieFile?: ArrFile;
+  overview?: string;
+  images?: ArrImage[];
 };
 type RadarrCollection = {
   title: string;
@@ -40,6 +44,7 @@ type RadarrCollection = {
 type RadarrExclusion = { tmdbId: number; movieTitle?: string; movieYear?: number };
 
 function mapMovieWork(m: RadarrMovie, files: ArrFile[], tagLabels: Map<number, string>): PlanWork {
+  const art = extractArrArtwork(m.images);
   return {
     kind: 'movie',
     title: m.title,
@@ -52,6 +57,8 @@ function mapMovieWork(m: RadarrMovie, files: ArrFile[], tagLabels: Map<number, s
     files: files.map((f) => mapFile(f, m.path)),
     tags: labels(m.tags, tagLabels),
     addedAt: m.added,
+    ...art,
+    ...(m.overview ? { overview: m.overview } : {}),
   };
 }
 

@@ -278,3 +278,83 @@ test('Needs attention summary, pagination, bulk auto-match (TVDB, title+year, du
     await app.close();
   }
 });
+
+test('Imported library cover art: viewport hydration on /api/library/page (TMDB, TVDB-only Sonarr, stale 404 recovery) & Music CAA fallback', { skip }, async () => {
+  await db.query(`delete from file; delete from unit; delete from external_id; delete from source_record; delete from job; delete from work`);
+
+  // 1. Imported Radarr movie with TMDB ID but no source_record / poster_path yet
+  const { rows: [m1] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Arrival', 2016, now()) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '329865', $1)`, [m1!.id]);
+  await db.query(`insert into job (kind, payload, dedupe_key, priority) values ('refresh-metadata', $1, $2, -10)`, [{ workId: m1!.id }, `refresh-metadata:${m1!.id}`]);
+
+  // 2. Imported Radarr movie with a STALE 404 TMDB ID 999999 that recovers by title+year to 438631
+  const { rows: [m2] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Dune', 2021, now() - interval '1 minute') returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '999999', $1)`, [m2!.id]);
+
+  // 3. Imported Sonarr series with ONLY a TVDB ID (no TMDB ID yet)
+  const { rows: [s1] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('series', 'Severance', 2022, now()) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tvdb', 'series', '371980', $1)`, [s1!.id]);
+
+  // 4. Imported Lidarr artist + album without work.metadata.poster_path (must fall back to Cover Art Archive via release_group MBID)
+  const { rows: [art] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at) values ('artist', 'Radiohead', now()) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'artist', 'a74b1b7f-71a5-4011-9441-d0b5e4122711', $1)`, [art!.id]);
+  const { rows: [alb] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, metadata) values ('album', 'OK Computer', 1997, now(), $1) returning id`,
+    [{ parentWorkId: art!.id, artistName: 'Radiohead' }],
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'release_group', 'b1392450-e666-3926-a536-22c65f834433', $1)`, [alb!.id]);
+
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/3/movie/329865') {
+        return Response.json({ id: 329865, title: 'Arrival', release_date: '2016-11-10', poster_path: '/arrival.jpg', backdrop_path: '/arrival-bg.jpg', overview: 'Linguist' });
+      }
+      if (u.pathname === '/3/movie/999999') {
+        return new Response(JSON.stringify({ status_message: 'Not found' }), { status: 404 });
+      }
+      if (u.pathname === '/3/search/movie' && (u.searchParams.get('query') ?? '').toLowerCase().includes('dune')) {
+        return Response.json({ results: [{ id: 438631, title: 'Dune', release_date: '2021-09-15', popularity: 90, vote_count: 10000 }] });
+      }
+      if (u.pathname === '/3/movie/438631') {
+        return Response.json({ id: 438631, title: 'Dune', release_date: '2021-09-15', poster_path: '/dune.jpg', backdrop_path: '/dune-bg.jpg', overview: 'Spice' });
+      }
+      if (u.pathname === '/3/find/371980' && u.searchParams.get('external_source') === 'tvdb_id') {
+        return Response.json({ movie_results: [], tv_results: [{ id: 95396, name: 'Severance' }] });
+      }
+      if (u.pathname === '/3/tv/95396') {
+        return Response.json({ id: 95396, name: 'Severance', first_air_date: '2022-02-18', poster_path: '/severance.jpg', backdrop_path: '/sev-bg.jpg', overview: 'Macrodata' });
+      }
+      return Response.json({ results: [] });
+    },
+  });
+
+  const app = buildApp({ db, tmdb });
+  try {
+    // Movies page immediately returns hydrated posters for BOTH valid TMDB ID and recovered 404 TMDB ID!
+    const moviesPage = (await app.inject({ url: '/api/library/page?type=movie' })).json();
+    const arrival = moviesPage.items.find((i: { id: string }) => i.id === m1!.id);
+    const dune = moviesPage.items.find((i: { id: string }) => i.id === m2!.id);
+    assert.equal(arrival?.posterPath, '/arrival.jpg');
+    assert.equal(arrival?.backdropPath, '/arrival-bg.jpg');
+    assert.equal(dune?.posterPath, '/dune.jpg');
+
+    // Queued refresh-metadata job for Arrival was marked done so the worker won't redo it
+    const jobState = (await db.query(`select status from job where dedupe_key = $1`, [`refresh-metadata:${m1!.id}`])).rows[0]?.status;
+    assert.equal(jobState, 'done');
+
+    // TV page immediately resolves TVDB-only Sonarr show to TMDB and returns its poster!
+    const tvPage = (await app.inject({ url: '/api/library/page?type=tv' })).json();
+    assert.equal(tvPage.items[0]?.posterPath, '/severance.jpg');
+    assert.equal(tvPage.items[0]?.tmdbId, 95396);
+
+    // Music album and artist immediately get Cover Art Archive cover art even without work.metadata.poster_path!
+    const albumPage = (await app.inject({ url: '/api/library/page?type=music&kind=album' })).json();
+    assert.equal(albumPage.items[0]?.posterPath, 'https://coverartarchive.org/release-group/b1392450-e666-3926-a536-22c65f834433/front-500');
+    const artistPage = (await app.inject({ url: '/api/library/page?type=music&kind=artist' })).json();
+    assert.equal(artistPage.items[0]?.posterPath, 'https://coverartarchive.org/release-group/b1392450-e666-3926-a536-22c65f834433/front-500');
+  } finally {
+    await app.close();
+  }
+});

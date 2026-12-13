@@ -16,7 +16,7 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 /** Higher runs first. Urgent: what a person is waiting on (downloads, imports). Bulk: work that can take hours after a big import. */
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
-  'refresh-metadata': -10, 'sync-episodes': -10, 'sync-album-tracks': -10, 'identify-artist': -10,
+  'refresh-metadata': -5, 'identify-artist': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
   'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
@@ -64,20 +64,31 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
   return true;
 }
 
-export function startWorker(db: pg.Pool, handlers: Record<string, Handler>, schedules: { kind: string; everyMs: number }[] = []) {
+export function startWorker(
+  db: pg.Pool,
+  handlers: Record<string, Handler>,
+  schedules: { kind: string; everyMs: number }[] = [],
+  opts: { concurrency?: number } = {},
+) {
   let stopped = false;
+  const concurrency = Math.max(1, Math.min(opts.concurrency ?? 4, 8));
   const timers = schedules.map((s) => {
     const tick = () => void enqueue(db, s.kind, {}, { dedupeKey: `schedule:${s.kind}` }).catch(() => undefined);
     tick();
     return setInterval(tick, s.everyMs);
   });
   void (async () => {
-    // Jobs left running by a crash go back to the queue.
+    // Jobs left running by a crash go back to the queue, and queued refresh-metadata jobs jump ahead of heavy episode syncs.
     await db.query(`update job set status = 'queued' where status = 'running'`).catch(() => undefined);
-    while (!stopped) {
-      const worked = await runOne(db, handlers).catch(() => false);
-      if (!worked) await new Promise((r) => setTimeout(r, 1000));
-    }
+    await db.query(`update job set priority = -5 where status = 'queued' and kind = 'refresh-metadata' and priority < -5`).catch(() => undefined);
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (!stopped) {
+          const worked = await runOne(db, handlers).catch(() => false);
+          if (!worked) await new Promise((r) => setTimeout(r, 1000));
+        }
+      }),
+    );
   })();
   return () => {
     stopped = true;

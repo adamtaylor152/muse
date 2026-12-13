@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
-import { addToLibrary, libraryIndex, libraryLookup, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
+import { addToLibrary, hydratePageArtwork, libraryIndex, libraryLookup, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
@@ -162,7 +162,10 @@ export function buildApp({
   }, async (req) => libraryLookup(db, req.body.keys, allowedRatings(req.user?.ratingCap)));
   app.get<{ Querystring: { q?: string; limit?: number } }>('/api/library/search', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
-  }, async (req) => librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap)));
+  }, async (req) => {
+    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap));
+    return hydratePageArtwork(db, tmdb, items, { inlineBudgetMs: 1200, inlineMax: 12 });
+  });
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
       type: { enum: ['movie', 'tv', 'music'] }, kind: { enum: ['artist', 'album', 'track'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
@@ -170,7 +173,10 @@ export function buildApp({
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },
-  }, async (req) => libraryPage(db, req.query, allowedRatings(req.user?.ratingCap)));
+  }, async (req) => {
+    const page = await libraryPage(db, req.query, allowedRatings(req.user?.ratingCap));
+    return { ...page, items: await hydratePageArtwork(db, tmdb, page.items) };
+  });
 
   app.post<{ Body: { type: TmdbType; tmdbId: number } }>(
     '/api/library',

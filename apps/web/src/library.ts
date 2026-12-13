@@ -203,7 +203,7 @@ export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
   overview: e.overview ?? '',
   audioFormat: e.audioFormat ?? undefined,
   poster: e.posterPath ? (e.posterPath.startsWith('http') ? img(tvdbThumb(e.posterPath)) : tmdbImg('w500', e.posterPath)) : undefined,
-  backdrop: e.backdropPath ? tmdbImg('w1280', e.backdropPath) : undefined,
+  backdrop: e.backdropPath ? (e.backdropPath.startsWith('http') ? img(e.backdropPath) : tmdbImg('w1280', e.backdropPath)) : undefined,
   status: e.status,
 });
 

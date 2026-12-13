@@ -403,3 +403,55 @@ export function buildArrProbe(
     warnings: plan.warnings,
   };
 }
+
+export type ArrImage = { coverType?: string; remoteUrl?: string; url?: string };
+
+const SAFE_ARTWORK_HOSTS = new Set([
+  'image.tmdb.org',
+  'artworks.thetvdb.com',
+  'thetvdb.com',
+  'www.thetvdb.com',
+  'coverartarchive.org',
+  'assets.fanart.tv',
+  'upload.wikimedia.org',
+  'thumb.wikimedia.org',
+  's4.anilist.co',
+]);
+
+function normalizeArrImageUrl(raw?: string): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return undefined;
+    if (u.hostname === 'image.tmdb.org') {
+      const m = /^\/t\/p\/[^/]+(\/[^?#]+)$/.exec(u.pathname);
+      if (m) return m[1]!;
+    }
+    if (SAFE_ARTWORK_HOSTS.has(u.hostname.toLowerCase())) {
+      return u.protocol === 'http:' ? `https://${u.host}${u.pathname}${u.search}` : u.href;
+    }
+  } catch {
+    // Ignore relative /MediaCover/... or malformed URLs that won't work after migration.
+  }
+  return undefined;
+}
+
+/** Extracts normalized poster & backdrop URLs/paths from Radarr, Sonarr, or Lidarr `images` arrays. */
+export function extractArrArtwork(images?: ArrImage[]): { posterPath?: string; backdropPath?: string } {
+  if (!Array.isArray(images) || !images.length) return {};
+  let posterPath: string | undefined;
+  let backdropPath: string | undefined;
+  for (const im of images) {
+    const type = (im.coverType ?? '').toLowerCase();
+    const url = normalizeArrImageUrl(im.remoteUrl) ?? normalizeArrImageUrl(im.url);
+    if (!url) continue;
+    if (!posterPath && (type === 'poster' || type === 'cover')) posterPath = url;
+    else if (!backdropPath && (type === 'fanart' || type === 'backdrop')) backdropPath = url;
+  }
+  return {
+    ...(posterPath ? { posterPath } : {}),
+    ...(backdropPath ? { backdropPath } : {}),
+  };
+}
