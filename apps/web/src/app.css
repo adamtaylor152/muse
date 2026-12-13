@@ -5216,12 +5216,15 @@ span.row-poster { display: block; }
 .studio-inline-panel .karaoke-list { max-height: none; }
 
 /* Now playing, Lyrics tab: large cover with the lyrics scrolling beneath it. Queue and Signal keep the compact card. */
-.studio-now-card.is-large { flex-direction: column; align-items: stretch; gap: 12px; padding-bottom: 0; border-bottom: 0; }
-/* The rest of the window (top bar, player, panel head, title, and about 150px of lyrics) takes roughly 520px; the cover gets what is left. */
-.studio-now-card.is-large .studio-now-art-btn { align-self: center; width: min(100%, max(72px, 100vh - 520px)); box-shadow: 0 14px 36px rgb(0 0 0 / 0.5); }
-.studio-now-card.is-large .studio-now-art { width: 100%; height: auto; aspect-ratio: 1; font-size: 48px; animation: now-art-in 0.45s var(--ease); }
-.studio-now-card.is-large .studio-now-title-row strong { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
-.studio-now-card.is-large .studio-now-meta small { font-size: 14px; }
+/* Under 640px of window height there is no room for both, so the Lyrics tab keeps the compact card too. Above that, the rest of the
+   window (top bar, player, panel head, title, and about 150px of lyrics) takes roughly 520px and the cover gets what is left. */
+@media (min-height: 641px) {
+  .studio-now-card.is-large { flex-direction: column; align-items: stretch; gap: 12px; padding-bottom: 0; border-bottom: 0; }
+  .studio-now-card.is-large .studio-now-art-btn { align-self: center; width: min(100%, max(72px, 100vh - 520px)); box-shadow: 0 14px 36px rgb(0 0 0 / 0.5); }
+  .studio-now-card.is-large .studio-now-art { width: 100%; height: auto; aspect-ratio: 1; font-size: 48px; animation: now-art-in 0.45s var(--ease); }
+  .studio-now-card.is-large .studio-now-title-row strong { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .studio-now-card.is-large .studio-now-meta small { font-size: 14px; }
+}
 @keyframes now-art-in { from { opacity: 0; transform: scale(0.96); } }
 
 .studio-lyrics-scroll {
