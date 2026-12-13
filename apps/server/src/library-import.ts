@@ -732,11 +732,17 @@ const LOOSE_LEADING_NUMBER_RE = /^\s*(?!007\b)\d{1,3}\s+(.+)$/;
 // Explicit numbered movie-pack prefixes: "Disney Classic - 13 - Alice In Wonderland", "MCU - 01 - Iron Man",
 // "Disney Classic #13 - Alice In Wonderland", "Disney Classic (13) - Alice In Wonderland".
 const PACK_INDEX_PREFIX_RE = /^\s*([^[\](){}\n]{2,60}?)(?:\s+[-–—]\s+#?\d{1,3}[a-z]?\s+[-–—]\s+|\s+#\d{1,3}[a-z]?\s+[-–—]\s+|\s+\(\s*#?\d{1,3}[a-z]?\s*\)\s+[-–—]\s+)(.+)$/i;
-// Unnumbered studio/collection pack prefixes with spaced dash (" - "):
-// "Disney Classics - Alice in Wonderland", "Studio Ghibli Collection - Spirited Away", "AFI Top 100 - The Godfather".
-const PACK_STUDIO_PREFIX_RE = /^\s*(?:(?:walt\s+disney|disney|pixar|dreamworks|studio\s+ghibli|ghibli|marvel|mcu|dc|dceu|criterion|a24|warner\s+bros\.?|universal|sony|fox|bbc|national\s+geographic|imax|007|james\s+bond)(?:\s+(?:animated|animation|classic|classics|short|shorts|film|films|movie|movies|collection|pack|anthology|cinematic\s+universe|universe|studios?|originals?|pictures))?|(?:[^-–—\n]{2,45}?\b(?:collection|pack|anthology|box[\s-]?set|trilogy|quadrilogy|classics|top\s+\d+|best\s+of\b[^-–—\n]{0,25})))\s+[-–—]\s+(.+)$/i;
+// Known studio, TV network, streamer, and category pack prefixes — safe with BOTH tight ("Hallmark-Title") and spaced ("Hallmark - Title") hyphens.
+const PACK_KNOWN_STUDIO_PREFIX_RE = /^\s*(?:(?:walt\s+disney|disney\+?|pixar|dreamworks|studio\s+ghibli|ghibli|marvel|mcu|dceu|criterion|a24|warner\s+bros\.?|universal|sony|national\s+geographic|imax|007|james\s+bond|hallmark(?:\s+(?:channel|movies(?:\s*&\s*mysteries)?|originals?))?|lifetime(?:\s+(?:movies?|originals?))?|ion(?:\s+(?:television|tv))?|abc\s+family|freeform|uptv|gac(?:\s+family)?|great\s+american\s+family|syfy|hbo(?:\s+max)?|showtime|netflix|amazon|hulu|apple\s+tv\+?|paramount\+?|peacock|lionsgate|miramax|blumhouse|shudder|tubi|cartoon\s+network|nickelodeon|movies?|films?|specials?|tv\s+movies?|hc\s+[a-z]{2}\s+subs?)(?:\s+(?:animated|animation|classic|classics|short|shorts|film|films|movie|movies|collection|pack|anthology|cinematic\s+universe|universe|studios?|originals?|pictures))?)\s*[-–—]\s*(.+)$/i;
+// Short uppercase network/studio acronyms with tight or spaced hyphen (e.g. "UP-Title", "NBC-Title", "DC-Title").
+// Case-sensitive so ordinary title words ("Up", "Fox") are never falsely stripped unless uppercase or spaced.
+const PACK_UPPER_NETWORK_PREFIX_RE = /^\s*(?:UP|DC|ABC|CBS|NBC|PBS|BBC|FOX|HBO|ION|TCM|MGM|ESPN)\s*[-–—]\s*(.+)$/;
+// Generic unnumbered collection prefixes — require a spaced dash (" - ") so hyphenated titles like "Scooby-Doo" or "Spider-Man" are never split.
+const PACK_GENERIC_COLLECTION_PREFIX_RE = /^\s*(?:(?:dc|fox|bbc)\s+[-–—]\s+|[^-–—\n]{2,45}?\b(?:collection|pack|anthology|box[\s-]?set|trilogy|quadrilogy|classics|top\s+\d+|best\s+of\b[^-–—\n]{0,25})\s+[-–—]\s+)(.+)$/i;
+// Trailing video file extensions when users paste full filenames into search or folder parsers.
+const TRAILING_VIDEO_EXT_RE = /\.(?:mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|flv|webm|mpg|mpeg|iso)$/i;
 
-/** Strips movie-pack / franchise-collection prefixes (e.g. `Disney Classic - 13 - Alice In Wonderland` -> `Alice In Wonderland`). */
+/** Strips movie-pack / network / franchise-collection prefixes (e.g. `Disney Classic - 13 - Alice In Wonderland` or `Hallmark-Hats Off to Christmas!`). */
 export function stripMoviePackPrefix(s: string): { stripped: string; hadPrefix: boolean; packName?: string } {
   const m1 = s.match(PACK_INDEX_PREFIX_RE);
   if (m1) {
@@ -746,7 +752,9 @@ export function stripMoviePackPrefix(s: string): { stripped: string; hadPrefix: 
       return { stripped: rest, hadPrefix: true, packName: pack };
     }
   }
-  const m2 = s.match(PACK_STUDIO_PREFIX_RE);
+  const m2 = s.match(PACK_KNOWN_STUDIO_PREFIX_RE)
+    ?? s.match(PACK_UPPER_NETWORK_PREFIX_RE)
+    ?? s.match(PACK_GENERIC_COLLECTION_PREFIX_RE);
   if (m2) {
     const rest = m2[1]!.trim();
     if (/[a-z]{2}/i.test(rest)) {
@@ -754,6 +762,30 @@ export function stripMoviePackPrefix(s: string): { stripped: string; hadPrefix: 
     }
   }
   return { stripped: s, hadPrefix: false };
+}
+
+/**
+ * Fallback helper for custom pack/network prefixes not in the known studio list
+ * (e.g. "80s Sci-Fi - Blade Runner" or "CustomLabel-Hats Off to Christmas!").
+ * Only invoked when primary matching fails; tight hyphens require a multi-word remainder
+ * so hyphenated titles like "Spider-Man" or "Half-Life" are never split.
+ */
+export function extractAfterDashFallback(title: string): string | null {
+  const spacedParts = title.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
+  if (spacedParts.length >= 2) {
+    const afterDash = stripOrderPrefix(spacedParts.at(-1)!).stripped;
+    if (afterDash.length >= 3 && /[a-z]{2}/i.test(afterDash) && afterDash.toLowerCase() !== title.toLowerCase()) {
+      return afterDash;
+    }
+  }
+  const tight = title.match(/^[^-–—\n]{2,30}?[-–—](.+)$/);
+  if (tight) {
+    const afterDash = stripOrderPrefix(tight[1]!.trim()).stripped;
+    if (afterDash.length >= 4 && /\S+\s+\S+/.test(afterDash) && /[a-z]{2}/i.test(afterDash) && afterDash.toLowerCase() !== title.toLowerCase()) {
+      return afterDash;
+    }
+  }
+  return null;
 }
 
 /** Strips trailing split-file markers like `- Part 2 of 2`, `Part 1/2`, `CD1`, or `Disc 2`. */
@@ -814,13 +846,19 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
   const maxYear = new Date().getFullYear() + 2;
 
   let work = rawName
+    .replace(TRAILING_VIDEO_EXT_RE, '')
     .replace(/[{\[](?:tmdb|tvdb|imdb|mb|mbid|musicbrainz)(?:id)?[-_:=][^}\]]+[}\]]/gi, ' ')
     .replace(/\{[^}]*\}/g, ' ')
     .replace(/\(\s*\)|\[\s*\]/g, ' ')
     .trim();
   work = work.replace(/^\[[^\]]+\]\s*/, '');
-  const packRes = kind === 'movie' ? stripMoviePackPrefix(work) : { stripped: work, hadPrefix: false };
-  work = stripOrderPrefix(packRes.stripped).stripped;
+  let packRes = kind === 'movie' ? stripMoviePackPrefix(work) : { stripped: work, hadPrefix: false };
+  const orderRes = stripOrderPrefix(packRes.stripped);
+  work = orderRes.stripped;
+  if (kind === 'movie' && !packRes.hadPrefix && orderRes.hadPrefix) {
+    packRes = stripMoviePackPrefix(work);
+    work = stripOrderPrefix(packRes.stripped).stripped;
+  }
 
   work = work.replace(/\(([A-Za-z]{2,3})\)/g, (full, code: string) => {
     const mapped = COUNTRY_TAGS[code.toLowerCase()];
@@ -1528,14 +1566,11 @@ export async function matchVideoItem(
     }
     const beforeSub = item.parsedTitle.split(/\s*[:–—-]\s*/)[0]?.trim();
     if (!ranked.length && beforeSub && beforeSub.length >= 4 && beforeSub !== item.parsedTitle) extraQueries.push({ q: beforeSub });
-    // Fallback for custom movie-pack prefixes ("80s Sci-Fi - Blade Runner", "Kids Night - Finding Nemo"):
-    // only tried when the full title didn't match strongly, using spaced dash (" - ") so hyphenated titles like "Spider-Man" stay untouched.
-    const dashParts = item.parsedTitle.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
-    if (dashParts.length >= 2) {
-      const afterDash = stripOrderPrefix(dashParts.at(-1)!).stripped;
-      if (afterDash.length >= 3 && /[a-z]{2}/i.test(afterDash) && afterDash.toLowerCase() !== item.parsedTitle.toLowerCase()) {
-        extraQueries.push({ q: afterDash, includeAsAlt: true, tryYearFirst: true });
-      }
+    // Fallback for custom movie-pack / network prefixes ("80s Sci-Fi - Blade Runner", "CustomLabel-Hats Off to Christmas!"):
+    // only tried when the full title didn't match strongly.
+    const afterDash = extractAfterDashFallback(item.parsedTitle);
+    if (afterDash) {
+      extraQueries.push({ q: afterDash, includeAsAlt: true, tryYearFirst: true });
     }
 
     const seenQ = new Set([item.parsedTitle.toLowerCase()]);
@@ -3545,9 +3580,13 @@ export async function searchCandidates(
     return out.slice(0, 12);
   }
 
+  // Strip trailing video extension when users paste a full filename (e.g. "Hallmark-Hats Off to Christmas! [2013].mkv").
+  const normalizedQ = q.replace(TRAILING_VIDEO_EXT_RE, '').trim();
+  const qBase = normalizedQ || q;
+
   // Parse trailing or embedded years cleanly across all common formats:
   // "The Thing 1982", "The Thing (1982)", "The Thing [1982]", "The Thing - 1982", "8b. Title - Part 2 of 2 (2021 - 1080p)".
-  const trailingYearMatch = q.match(/^(.*?)(?:[\s,–—-]+)?[(\[]?\s*((?:19|20)\d{2})\s*[)\]]?$/);
+  const trailingYearMatch = qBase.match(/^(.*?)(?:[\s,–—-]+)?[(\[]?\s*((?:19|20)\d{2})\s*[)\]]?$/);
   const trailingYearNum = trailingYearMatch ? Number(trailingYearMatch[2]) : null;
   const hasValidTrailingYear = Boolean(
     trailingYearMatch
@@ -3556,15 +3595,15 @@ export async function searchCandidates(
     && trailingYearNum >= 1900
     && trailingYearNum <= maxYear,
   );
-  const trailingWasBracketed = Boolean(trailingYearMatch && /[(\[]\s*(?:19|20)\d{2}\s*[)\]]$/.test(q));
+  const trailingWasBracketed = Boolean(trailingYearMatch && /[(\[]\s*(?:19|20)\d{2}\s*[)\]]$/.test(qBase));
 
   let queryTitle = hasValidTrailingYear
     ? trailingYearMatch![1]!.replace(/[\s,–—-]+$/, '').trim()
-    : q;
+    : qBase;
   let queryYear: number | null = hasValidTrailingYear ? trailingYearNum : null;
 
   // Also parse messy pasted filenames (e.g. "8b. ZACK SNYDER's Justice League - Part 2 of 2 (2021 - 1080p BluRay)").
-  const metaCleaned = extractFolderMeta(q, kind);
+  const metaCleaned = extractFolderMeta(qBase, kind);
   if (queryYear === null && metaCleaned.year !== null) queryYear = metaCleaned.year;
   if (metaCleaned.title && metaCleaned.title.toLowerCase() !== queryTitle.toLowerCase() && metaCleaned.title.length >= 2) {
     // Prefer the cleaned title when the raw query had folder/release noise, numbering prefixes, or split-part markers.
@@ -3577,7 +3616,7 @@ export async function searchCandidates(
   }
 
   const altQueryTitles: string[] = [];
-  if (hasValidTrailingYear && !trailingWasBracketed) altQueryTitles.push(q);
+  if (hasValidTrailingYear && !trailingWasBracketed) altQueryTitles.push(qBase);
   if (metaCleaned.title && canonicalize(metaCleaned.title) !== canonicalize(queryTitle)) altQueryTitles.push(metaCleaned.title);
   for (const a of metaCleaned.altTitles.slice(0, 2)) {
     if (canonicalize(a) !== canonicalize(queryTitle)) altQueryTitles.push(a);
@@ -3597,7 +3636,7 @@ export async function searchCandidates(
   }
   if (hasValidTrailingYear && !trailingWasBracketed) {
     // Handles titles whose name literally ends in a year (e.g. "Wonder Woman 1984").
-    searchPromises.push(cachedTmdbSearch(tmdb, cache, type, q, null));
+    searchPromises.push(cachedTmdbSearch(tmdb, cache, type, qBase, null));
   }
   const resultLists = await Promise.all(searchPromises);
   const deduped = new Map<number, TmdbSearchRow>();
@@ -3605,16 +3644,13 @@ export async function searchCandidates(
     for (const r of list) if (!deduped.has(r.id)) deduped.set(r.id, r);
   }
 
-  // Fallback for plain leading list numbers ("1 Iron Man 2008") or custom pack prefixes ("80s Sci-Fi - Blade Runner") if primary search returned nothing.
+  // Fallback for plain leading list numbers ("1 Iron Man 2008") or custom pack/network prefixes ("80s Sci-Fi - Blade Runner", "CustomTag-Hats Off to Christmas!") if primary search returned nothing.
   if (!deduped.size) {
     const fallbackCandidates: string[] = [];
     const looseNum = queryTitle.match(LOOSE_LEADING_NUMBER_RE)?.[1]?.trim();
     if (looseNum && looseNum.length >= 3 && /[a-z]{2}/i.test(looseNum)) fallbackCandidates.push(looseNum);
-    const dashParts = queryTitle.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
-    if (dashParts.length >= 2) {
-      const afterDash = stripOrderPrefix(dashParts.at(-1)!).stripped;
-      if (afterDash.length >= 3 && /[a-z]{2}/i.test(afterDash)) fallbackCandidates.push(afterDash);
-    }
+    const afterDash = extractAfterDashFallback(queryTitle);
+    if (afterDash) fallbackCandidates.push(afterDash);
     for (const fb of fallbackCandidates) {
       altQueryTitles.push(fb);
       const [yRows, anyRows] = await Promise.all([
