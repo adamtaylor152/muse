@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import { contentKey } from '../src/cleanup.ts';
 import { fromServerPath } from '../src/routes-mediaserver.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -18,6 +19,19 @@ test('server paths map back to MUSE paths', () => {
   assert.equal(fromServerPath('/data/movies/Dune/Dune.mkv', [{ from: '/mnt/movies', to: '/data/movies' }]), '/mnt/movies/Dune/Dune.mkv');
   assert.equal(fromServerPath('D:\\Movies\\Dune\\Dune.mkv', [{ from: '/mnt/movies', to: 'D:\\Movies' }]), '/mnt/movies/Dune/Dune.mkv');
   assert.equal(fromServerPath('/elsewhere/a.mkv', [{ from: '/mnt/movies', to: '/data/movies' }]), '/elsewhere/a.mkv');
+});
+
+test('episodes and discs filed under one movie are different content, not copies', () => {
+  const key = (name: string, facts: object = {}) => contentKey(`/movies/Pack/${name}`, facts);
+  assert.notEqual(key('Show - S1E02 1080p.mkv', { season: 1, episodes: [2] }), key('Show - S1E03 1080p.mkv', { season: 1, episodes: [3] }));
+  assert.notEqual(key('Show - S4E01 (pt1) 1080p.mkv', { season: 4, episodes: [1] }), key('Show - S4E01 (pt2) 1080p.mkv', { season: 4, episodes: [1] }));
+  assert.notEqual(key('Film.CD1.2000.DVDrip.mkv'), key('Film.CD2.2000.DVDrip.mkv'));
+  assert.notEqual(key('Film Disc 1.mkv'), key('Film Disc 2.mkv'));
+  // Same film, different release: still copies. A part number in the title matches itself; years and "Party" aren't parts.
+  assert.equal(key('Film (2021) WEBRip-720p.mp4'), key('Film.2021.1080p.BluRay.x264.mkv'));
+  assert.equal(key('Hallows Part 2 (2011) 720p.mp4'), key('Hallows.Part.2.2011.1080p.mkv'));
+  assert.equal(key('Party 7 (2000).mkv'), key('Party 7 2000 DVD.mkv'));
+  assert.equal(key('Party 7 (2000).mkv'), key('Other.mkv'));
 });
 
 before(async () => {
