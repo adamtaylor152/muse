@@ -30,6 +30,9 @@ export type PlanWork = {
   files?: PlanFile[];
   tags?: string[];
   addedAt?: string;
+  posterPath?: string;
+  backdropPath?: string;
+  overview?: string;
 };
 
 /** A setting the source app refused to reveal. */

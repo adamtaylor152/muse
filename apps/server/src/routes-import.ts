@@ -407,14 +407,17 @@ export async function applyWorkBatch(
     const seasons = Object.fromEntries((w.units ?? []).filter((u) => u.episode === undefined).map((u) => [u.season, u.monitored]));
     const rawTargetId = (w.qualityProfileSourceId !== undefined && ctx.targets.get(w.qualityProfileSourceId)) || null;
     const safeTargetId = rawTargetId && liveTargetIds.has(rawTargetId) ? rawTargetId : null;
+    const metaPatch = {
+      importedMonitoring: seasons,
+      ...(parentId ? { parentWorkId: parentId, artistName } : {}),
+      ...(w.posterPath ? { poster_path: w.posterPath } : {}),
+      ...(w.backdropPath ? { backdrop_path: w.backdropPath } : {}),
+      ...(w.overview ? { overview: w.overview } : {}),
+    };
     try {
       await db.query(
         `update work set metadata = metadata || $2::jsonb, target_id = coalesce(target_id, $3) where id = $1`,
-        [
-          upserted.id,
-          { importedMonitoring: seasons, ...(parentId ? { parentWorkId: parentId, artistName } : {}) },
-          safeTargetId,
-        ],
+        [upserted.id, metaPatch, safeTargetId],
       );
     } catch (err) {
       const pgErr = err as { code?: string; constraint?: string };
@@ -422,7 +425,7 @@ export async function applyWorkBatch(
         if (safeTargetId) liveTargetIds.delete(safeTargetId);
         await db.query(
           `update work set metadata = metadata || $2::jsonb where id = $1`,
-          [upserted.id, { importedMonitoring: seasons, ...(parentId ? { parentWorkId: parentId, artistName } : {}) }],
+          [upserted.id, metaPatch],
         );
       } else {
         throw err;

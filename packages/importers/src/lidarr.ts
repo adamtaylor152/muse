@@ -2,12 +2,14 @@ import {
   alias,
   arrClient,
   buildArrProbe,
+  extractArrArtwork,
   labels,
   mapFile,
   mapLimit,
   readCommon,
   yearOf,
   type ArrFile,
+  type ArrImage,
   type ArrOptions,
   type ArrProbeResult,
   type StreamCallbacks,
@@ -28,6 +30,8 @@ type LidarrArtist = {
   added?: string;
   tags?: number[];
   statistics?: { albumCount?: number; trackFileCount?: number; trackCount?: number; totalTrackCount?: number; sizeOnDisk?: number };
+  overview?: string;
+  images?: ArrImage[];
 };
 type LidarrAlbum = {
   id: number;
@@ -38,6 +42,8 @@ type LidarrAlbum = {
   monitored: boolean;
   releaseDate?: string;
   added?: string;
+  overview?: string;
+  images?: ArrImage[];
 };
 type LidarrTrackFile = ArrFile & { albumId?: number };
 type LidarrExclusion = { foreignId: string; artistName?: string };
@@ -51,6 +57,7 @@ function mbids(namespace: string, current: string, old: string[] = []): PlanAlia
 }
 
 function mapArtistWork(a: LidarrArtist, tagLabels: Map<number, string>): PlanWork {
+  const art = extractArrArtwork(a.images);
   return {
     kind: 'artist',
     title: a.artistName,
@@ -62,10 +69,14 @@ function mapArtistWork(a: LidarrArtist, tagLabels: Map<number, string>): PlanWor
     aliases: mbids('artist', a.foreignArtistId, a.oldForeignArtistIds),
     tags: labels(a.tags, tagLabels),
     addedAt: a.added,
+    ...art,
+    ...(a.overview ? { overview: a.overview } : {}),
   };
 }
 
 function mapAlbumWork(al: LidarrAlbum, artist: LidarrArtist, files: PlanFile[]): PlanWork {
+  const art = extractArrArtwork(al.images);
+  const caaPoster = al.foreignAlbumId ? `https://coverartarchive.org/release-group/${al.foreignAlbumId}/front-500` : undefined;
   return {
     kind: 'album',
     title: al.title,
@@ -75,6 +86,9 @@ function mapAlbumWork(al: LidarrAlbum, artist: LidarrArtist, files: PlanFile[]):
     aliases: mbids('release_group', al.foreignAlbumId, al.oldForeignAlbumIds),
     files,
     addedAt: al.added,
+    ...(art.posterPath || caaPoster ? { posterPath: art.posterPath ?? caaPoster } : {}),
+    ...(art.backdropPath ? { backdropPath: art.backdropPath } : {}),
+    ...(al.overview ? { overview: al.overview } : {}),
   };
 }
 

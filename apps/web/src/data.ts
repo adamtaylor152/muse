@@ -98,7 +98,8 @@ export const img = (url: string, opts?: { w?: number; fallback?: string | null }
   if (opts?.fallback && opts.fallback !== url) params.set('fallback', opts.fallback);
   return `api/img?${params}`;
 };
-export const tmdbImg = (size: string, path: string) => img(`${IMG}/${size}${path}`);
+export const tmdbImg = (size: string, path: string) =>
+  path.startsWith('http://') || path.startsWith('https://') ? img(path) : img(`${IMG}/${size}${path}`);
 
 function hash(s: string): number {
   let h = 2166136261;

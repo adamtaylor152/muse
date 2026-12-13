@@ -1,6 +1,6 @@
-import { detectRedirect, episodeOrderings, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
+import { detectRedirect, episodeOrderings, HttpError, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
-import { enqueue, logActivity } from './jobs.ts';
+import { enqueue, logActivity, publish } from './jobs.ts';
 
 export type TmdbType = 'movie' | 'tv';
 type Db = pg.Pool | pg.ClientBase;
@@ -95,7 +95,13 @@ const ARTIST_ALBUMS = `
            count(*) filter (where coalesce(afs.file_count, 0) > 0)::int as have,
            coalesce(sum(afs.size_on_disk), 0)::float8 as size,
            coalesce(sum(afs.file_count), 0)::int as files,
-           (select a2.metadata->>'poster_path' from work a2 left join work_file_stats a2fs on a2fs.work_id = a2.id where a2.kind = 'album' and a2.status = 'active' and a2.metadata->>'parentWorkId' = w.id::text and a2.metadata->>'poster_path' is not null order by (coalesce(a2fs.file_count, 0) > 0) desc, a2.year desc nulls last limit 1) as fallback_cover
+           (select coalesce(a2.metadata->>'poster_path', case when a2mb.value is not null then 'https://coverartarchive.org/release-group/' || a2mb.value || '/front-500' end)
+            from work a2
+            left join work_file_stats a2fs on a2fs.work_id = a2.id
+            left join external_id a2mb on a2mb.work_id = a2.id and a2mb.provider = 'musicbrainz' and a2mb.namespace = 'release_group' and a2mb.status = 'current'
+            where a2.kind = 'album' and a2.status = 'active' and a2.metadata->>'parentWorkId' = w.id::text
+              and (a2.metadata->>'poster_path' is not null or a2mb.value is not null)
+            order by (coalesce(a2fs.file_count, 0) > 0) desc, a2.year desc nulls last limit 1) as fallback_cover
     from work a
     left join work_file_stats afs on afs.work_id = a.id
     where w.kind = 'artist' and a.kind = 'album' and a.status = 'active' and a.metadata->>'parentWorkId' = w.id::text`;
@@ -124,7 +130,12 @@ const SELECT = `
          (w.metadata->>'lengthMs')::int as length_ms,
          w.metadata->>'parentWorkId' as parent_work_id,
          coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
-         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path', aa.fallback_cover) as poster_path,
+         coalesce(
+           s.payload->>'poster_path',
+           w.metadata->>'poster_path',
+           aa.fallback_cover,
+           case when w.kind = 'album' and mb.value is not null then 'https://coverartarchive.org/release-group/' || mb.value || '/front-500' end
+         ) as poster_path,
          coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
          (coalesce(fs.size_on_disk, 0) + coalesce(aa.size, 0))::float8 as size,
          (coalesce(fs.file_count, 0) + coalesce(aa.files, 0))::int as files,
@@ -318,12 +329,18 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
 /** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
 export async function libraryIndex(db: Db, allowed: Allowed = null) {
   const { rows } = await db.query<{ id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(
-    `select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id, coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+    `select w.id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id,
+            coalesce(
+              s.payload->>'poster_path',
+              w.metadata->>'poster_path',
+              case when w.kind = 'album' and mb.value is not null then 'https://coverartarchive.org/release-group/' || mb.value || '/front-500' end
+            ) as poster_path,
             coalesce(fs.files, 0) > 0 and coalesce(ep.total, 0) = coalesce(ep.have, 0) as available
      from work w
      left join (${ALL_FILES}) fs on fs.work_id = w.id
      left join (${ALL_EPISODES}) ep on ep.work_id = w.id
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join external_id mb on mb.work_id = w.id and mb.provider = 'musicbrainz' and mb.namespace = 'release_group' and mb.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
      where w.added_at is not null and w.status = 'active' and ${withinAllowed('$1')} order by w.added_at desc`, [allowed],
   );
@@ -386,6 +403,9 @@ type TmdbDetails = {
   id: number;
   title?: string;
   name?: string;
+  overview?: string | null;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
   release_date?: string;
   first_air_date?: string;
   external_ids?: { imdb_id?: string | null; tvdb_id?: number | null };
@@ -559,8 +579,190 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
   await attachAliases(db, workId, tmdbAliases(type, details));
   await saveTmdbRecord(db, type, details);
   const date = details.release_date || details.first_air_date;
-  await db.query(`update work set title = $2, year = coalesce($3, year), updated_at = now() where id = $1`, [workId, details.title ?? details.name, date ? Number(date.slice(0, 4)) : null]);
+  const metaPatch: Record<string, unknown> = {};
+  if (details.poster_path) metaPatch.poster_path = details.poster_path;
+  if (details.backdrop_path) metaPatch.backdrop_path = details.backdrop_path;
+  if (details.overview) metaPatch.overview = details.overview;
+  await db.query(
+    `update work set title = $2, year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
+    [workId, details.title ?? details.name, date ? Number(date.slice(0, 4)) : null, metaPatch],
+  );
   if (type === 'tv') await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+}
+
+type HydrationTracker = { inFlight: Set<string>; failedAt: Map<string, number> };
+const hydrationTrackers = new WeakMap<pg.Pool, HydrationTracker>();
+const HYDRATE_COOLDOWN_MS = 10 * 60_000;
+
+function trackerFor(db: pg.Pool): HydrationTracker {
+  let t = hydrationTrackers.get(db);
+  if (!t) {
+    t = { inFlight: new Set(), failedAt: new Map() };
+    hydrationTrackers.set(db, t);
+  }
+  return t;
+}
+
+async function hasPoster(db: pg.Pool, workId: string): Promise<boolean> {
+  const { rows: [r] } = await db.query<{ ok: boolean }>(
+    `select coalesce(
+       (select s.payload->>'poster_path' from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1),
+       w.metadata->>'poster_path'
+     ) is not null as ok from work w where w.id = $1`,
+    [workId],
+  );
+  return Boolean(r?.ok);
+}
+
+async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb, workId: string): Promise<boolean> {
+  try {
+    await refreshMetadata(db, tmdb, workId);
+    if (await hasPoster(db, workId)) {
+      await db.query(`update job set status = 'done', finished_at = now() where dedupe_key = $1 and status = 'queued'`, [`refresh-metadata:${workId}`]).catch(() => undefined);
+      return true;
+    }
+    // No TMDB/IMDb/TVDB hit yet (e.g. missing/unlinked IDs): try high-confidence rematch.
+    const { rematchWork } = await import('./changes.ts');
+    const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
+    if (rec.status === 'matched') {
+      await refreshMetadata(db, tmdb, workId);
+      await db.query(`update job set status = 'done', finished_at = now() where dedupe_key = $1 and status = 'queued'`, [`refresh-metadata:${workId}`]).catch(() => undefined);
+      return await hasPoster(db, workId);
+    }
+    return false;
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) {
+      // Stale TMDB ID (common in Radarr/Sonarr imports): try automatic recovery right away.
+      const { rows } = await db.query<{ namespace: string; value: string }>(
+        `select namespace, value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`,
+        [workId],
+      );
+      for (const r of rows) {
+        await db.query(
+          `update external_id set status = 'deleted', last_seen = now() where provider = 'tmdb' and namespace = $1 and value = $2`,
+          [r.namespace, r.value],
+        );
+      }
+      const { rematchWork } = await import('./changes.ts');
+      const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
+      if (rec.status === 'matched') {
+        await refreshMetadata(db, tmdb, workId);
+        await db.query(`update job set status = 'done', finished_at = now() where dedupe_key = $1 and status = 'queued'`, [`refresh-metadata:${workId}`]).catch(() => undefined);
+        return await hasPoster(db, workId);
+      }
+    }
+    return false;
+  }
+}
+
+/**
+ * On-demand artwork hydration for visible library pages: immediately hydrates missing posters/backdrops
+ * for the items the user is viewing (bounded inline wait so first paint already has cover art, with the
+ * rest of the page finishing in parallel and triggering an SSE reload) instead of waiting behind 100k+ queued jobs.
+ */
+export async function hydratePageArtwork(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  entries: LibraryEntry[],
+  opts: { inlineBudgetMs?: number; inlineMax?: number; concurrency?: number } = {},
+): Promise<LibraryEntry[]> {
+  if (!tmdb || !entries.length) return entries;
+  const tracker = trackerFor(db);
+  const now = Date.now();
+  const missingIds: string[] = [];
+  for (const e of entries) {
+    if (e.posterPath || (e.kind !== 'movie' && e.kind !== 'series')) continue;
+    if (tracker.inFlight.has(e.id)) continue;
+    const failed = tracker.failedAt.get(e.id);
+    if (failed && now - failed < HYDRATE_COOLDOWN_MS) continue;
+    missingIds.push(e.id);
+  }
+  if (!missingIds.length) return entries;
+
+  for (const id of missingIds) tracker.inFlight.add(id);
+
+  const inlineBudgetMs = opts.inlineBudgetMs ?? 1500;
+  const inlineMax = Math.max(1, opts.inlineMax ?? 18);
+  const concurrency = Math.max(1, Math.min(opts.concurrency ?? 6, 8));
+
+  const inlineIds = missingIds.slice(0, inlineMax);
+  const bgIds = missingIds.slice(inlineMax);
+  const hydratedInline: string[] = [];
+
+  const runPool = async (ids: string[], onDone: (id: string, ok: boolean) => void) => {
+    let idx = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
+        while (idx < ids.length) {
+          const id = ids[idx++]!;
+          let ok = false;
+          try {
+            ok = await hydrateOneWork(db, tmdb, id);
+          } finally {
+            tracker.inFlight.delete(id);
+            if (!ok) tracker.failedAt.set(id, Date.now());
+            else tracker.failedAt.delete(id);
+            onDone(id, ok);
+          }
+        }
+      }),
+    );
+  };
+
+  let inlineFinished = false;
+  let lateHydrated = 0;
+  const inlinePromise = runPool(inlineIds, (id, ok) => {
+    if (ok) {
+      if (!inlineFinished) hydratedInline.push(id);
+      else lateHydrated++;
+    }
+  });
+
+  if (inlineBudgetMs > 0) {
+    await Promise.race([
+      inlinePromise,
+      new Promise<void>((r) => setTimeout(r, inlineBudgetMs).unref()),
+    ]);
+  }
+  inlineFinished = true;
+
+  // Continue any in-flight inline work + remaining items on the visible page in the background,
+  // then notify open library views via SSE so the remaining posters pop in smoothly.
+  void (async () => {
+    await inlinePromise;
+    let bgHydrated = lateHydrated;
+    if (bgIds.length) {
+      await runPool(bgIds, (_id, ok) => { if (ok) bgHydrated++; });
+    }
+    if (bgHydrated > 0) publish('activity', { kind: 'artwork-hydrated', count: bgHydrated });
+  })().catch(() => undefined);
+
+  if (!hydratedInline.length) return entries;
+
+  const refreshed = (await db.query<{ id: string; poster_path: string | null; backdrop_path: string | null; overview: string | null; tmdb_id: string | null }>(
+    `select w.id,
+            coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+            coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
+            coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+            e.value as tmdb_id
+     from work w
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where w.id = any ($1::uuid[])`,
+    [hydratedInline],
+  )).rows;
+  const patchById = new Map(refreshed.map((r) => [r.id, r]));
+  return entries.map((e) => {
+    const p = patchById.get(e.id);
+    if (!p) return e;
+    return {
+      ...e,
+      posterPath: p.poster_path ?? e.posterPath,
+      backdropPath: p.backdrop_path ?? e.backdropPath,
+      overview: p.overview ?? e.overview,
+      tmdbId: p.tmdb_id ? Number(p.tmdb_id) : e.tmdbId,
+    };
+  });
 }
 
 type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };

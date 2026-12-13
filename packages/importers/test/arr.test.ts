@@ -361,3 +361,24 @@ test('arrClient retries transient HTTP 503/429 and network errors without retryi
   await assert.rejects(readSonarr({ url: URL_, apiKey: KEY, fetch: unauthFetch, maxRetries: 3, retryDelayMs: 5 }), /HTTP 401/);
   assert.equal(authAttempts, 1, 'HTTP 401 must not be retried');
 });
+
+test('extractArrArtwork normalizes TMDB paths, keeps trusted TVDB/CAA/Fanart URLs, and ignores local MediaCover paths', async () => {
+  const { extractArrArtwork } = await import('../src/arr.ts');
+  assert.deepEqual(extractArrArtwork([
+    { coverType: 'poster', url: '/MediaCover/1/poster.jpg', remoteUrl: 'https://image.tmdb.org/t/p/original/abc123.jpg' },
+    { coverType: 'fanart', url: '/MediaCover/1/fanart.jpg', remoteUrl: 'https://image.tmdb.org/t/p/original/bg999.jpg' },
+  ]), { posterPath: '/abc123.jpg', backdropPath: '/bg999.jpg' });
+
+  assert.deepEqual(extractArrArtwork([
+    { coverType: 'poster', remoteUrl: 'http://artworks.thetvdb.com/banners/posters/123.jpg' },
+    { coverType: 'fanart', remoteUrl: 'https://assets.fanart.tv/fanart/tv/123/showbackground/bg.jpg' },
+  ]), {
+    posterPath: 'https://artworks.thetvdb.com/banners/posters/123.jpg',
+    backdropPath: 'https://assets.fanart.tv/fanart/tv/123/showbackground/bg.jpg',
+  });
+
+  // Relative or untrusted LAN URLs are safely ignored
+  assert.deepEqual(extractArrArtwork([
+    { coverType: 'poster', url: '/MediaCover/1/poster.jpg', remoteUrl: 'http://192.168.1.50:7878/MediaCover/1/poster.jpg' },
+  ]), {});
+});

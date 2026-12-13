@@ -2,11 +2,13 @@ import {
   alias,
   arrClient,
   buildArrProbe,
+  extractArrArtwork,
   labels,
   mapFile,
   mapLimit,
   readCommon,
   type ArrFile,
+  type ArrImage,
   type ArrOptions,
   type ArrProbeResult,
   type StreamCallbacks,
@@ -30,6 +32,8 @@ type SonarrSeries = {
   tags?: number[];
   seasons?: { seasonNumber: number; monitored: boolean; statistics?: { episodeFileCount?: number; episodeCount?: number } }[];
   statistics?: { seasonCount?: number; episodeFileCount?: number; episodeCount?: number; totalEpisodeCount?: number; sizeOnDisk?: number };
+  overview?: string;
+  images?: ArrImage[];
 };
 type SonarrEpisode = { seasonNumber: number; episodeNumber: number; monitored: boolean; hasFile?: boolean };
 type SonarrExclusion = { tvdbId: number; title?: string };
@@ -66,6 +70,7 @@ function mapSeriesWork(
     hasFile: (season.statistics?.episodeFileCount ?? 0) > 0,
   }));
   for (const e of episodes) units.push({ season: e.seasonNumber, episode: e.episodeNumber, monitored: e.monitored, hasFile: e.hasFile });
+  const art = extractArrArtwork(s.images);
   return {
     kind: 'series',
     title: s.title,
@@ -84,6 +89,8 @@ function mapSeriesWork(
     files: files.map((f) => mapFile(f, s.path)),
     tags: labels(s.tags, tagLabels),
     addedAt: s.added,
+    ...art,
+    ...(s.overview ? { overview: s.overview } : {}),
   };
 }
 
