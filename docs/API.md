@@ -271,9 +271,10 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PATCH, DELETE | `/api/indexers/:id` | Change or remove. |
 | POST | `/api/indexers/:id/test` | Check it works. |
 | POST | `/api/indexers/prowlarr` | `{ url, apiKey }`: add every enabled Prowlarr indexer. |
-| GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, enabled?, priority?, category? }`. |
-| PATCH, DELETE | `/api/download-clients/:id` | Change or remove. |
-| POST | `/api/download-clients/:id/test` | Check it works. |
+| GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, options?: { priority?, addPaused?, removeCompleted?, categories?: { movie?, series?, music? } }, enabled?, category? }`. |
+| PATCH, DELETE | `/api/download-clients/:id` | Change (including per-media `options.categories` and fallback `category`) or remove. |
+| POST | `/api/download-clients/:id/test` | Check it works and audit all configured categories & download folders. |
+| POST | `/api/download-clients/inspect` | Admin. `{ id?, implementation?, settings? }`: probe a download client's live categories, per-category save dirs, and auto-matched Movies/TV/Music category suggestions. |
 | GET | `/api/quality/presets`, `/api/quality/group-lists` | Starting points for Quality Targets. |
 | GET, POST | `/api/quality/targets` | List; add `{ name, config, isDefault? }`. |
 | PUT, DELETE | `/api/quality/targets/:id` | Change or remove. |

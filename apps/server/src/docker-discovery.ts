@@ -10,7 +10,8 @@ import { posix } from 'node:path';
 import type pg from 'pg';
 import { jackettIndexers, prowlarrInspect } from '@muse/acquire';
 import { probeLidarr, probeRadarr, probeSonarr } from '@muse/importers';
-import { pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
+import { autoMatchCategories, clientCategories, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
+import { normalizeClientCategories } from './config.ts';
 import { auditDownloadClient } from './integration-health.ts';
 import { enqueueImportServices, saveStagedService, type EnqueueServiceInput } from './import-queue.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
@@ -1302,11 +1303,11 @@ export async function runDockerAutoConfig(
         if (username) settings.username = username;
         if (password) settings.password = password;
         if (apiKey) settings.apiKey = apiKey;
-        const category = override.category?.trim() || 'muse';
+        const explicitCategory = override.category?.trim();
         const cleanSettings = normalizeSettingsUrlSecrets(settings);
 
-        // Test live API before saving!
-        const testRow = { id: '', name: app.name, implementation: app.kind, settings: cleanSettings, options: {}, enabled: true, category } as IntegrationRow;
+        // Test live API before saving (and discover existing Movies/TV/Music categories automatically)!
+        const testRow = { id: '', name: app.name, implementation: app.kind, settings: cleanSettings, options: {}, enabled: true, category: explicitCategory ?? '' } as IntegrationRow;
         const report = await auditDownloadClient(db, testRow, fetchImpl);
         if (!report.reachable) {
           results.push({ containerId: app.containerId, name: app.name, kind: app.kind, category: app.category, status: 'failed', detail: report.error || `Could not reach ${app.name} at ${effectiveUrl}.` });
@@ -1314,22 +1315,32 @@ export async function runDockerAutoConfig(
           continue;
         }
 
+        const matchedCats = autoMatchCategories(report.availableCategories);
+        const hasMatchedCats = Object.keys(matchedCats).length > 0;
+        const fallbackCategory = explicitCategory || (hasMatchedCats ? '' : 'muse');
+
         // Upsert (unlock existing paused/imported client of same implementation/name, or insert new).
-        const existing = await db.query<{ id: string }>(
-          `select id from download_client where lower(implementation) = lower($1) order by enabled asc, created_at asc limit 1`,
+        const existing = await db.query<{ id: string; options: Record<string, unknown> | null; category: string | null }>(
+          `select id, options, category from download_client where lower(implementation) = lower($1) order by enabled asc, created_at asc limit 1`,
           [app.kind],
         );
         let clientId: string;
         if (existing.rows[0]) {
           clientId = existing.rows[0].id;
+          const prevCats = clientCategories({ options: existing.rows[0].options ?? undefined });
+          const mergedCats = normalizeClientCategories({ ...matchedCats, ...prevCats });
+          const nextOpts = Object.keys(mergedCats).length ? { categories: mergedCats } : {};
+          const nextCategory = explicitCategory
+            ?? (Object.keys(mergedCats).length >= 3 && existing.rows[0].category === 'muse' ? '' : (existing.rows[0].category || fallbackCategory));
           await db.query(
-            `update download_client set settings = $2, enabled = true, category = coalesce(nullif(category, ''), $3) where id = $1`,
-            [clientId, sealFields(cleanSettings), category],
+            `update download_client set settings = $2, enabled = true, category = $3, options = coalesce(options, '{}'::jsonb) || $4::jsonb where id = $1`,
+            [clientId, sealFields(cleanSettings), nextCategory, JSON.stringify(nextOpts)],
           );
         } else {
+          const initialOpts = hasMatchedCats ? { categories: matchedCats } : {};
           const { rows: [ins] } = await db.query<{ id: string }>(
-            `insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, '{}', true, $4) returning id`,
-            [app.name, app.kind, sealFields(cleanSettings), category],
+            `insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4::jsonb, true, $5) returning id`,
+            [app.name, app.kind, sealFields(cleanSettings), JSON.stringify(initialOpts), fallbackCategory],
           );
           clientId = ins!.id;
         }
@@ -1344,6 +1355,11 @@ export async function runDockerAutoConfig(
             }
           }
         }
+        const matchedCatSummary = [
+          matchedCats.movie ? `Movies→${matchedCats.movie}` : null,
+          matchedCats.series ? `TV→${matchedCats.series}` : null,
+          matchedCats.music ? `Music→${matchedCats.music}` : null,
+        ].filter(Boolean).join(', ');
         configuredCount++;
         results.push({
           containerId: app.containerId,
@@ -1352,7 +1368,7 @@ export async function runDockerAutoConfig(
           category: app.category,
           status: 'configured',
           pathMappingsAdded: addedMaps,
-          detail: `Connected ${app.name}${report.version ? ` (${report.version})` : ''}${addedMaps ? ` and auto-mapped ${addedMaps} download folder${addedMaps === 1 ? '' : 's'}` : ''}.`,
+          detail: `Connected ${app.name}${report.version ? ` (${report.version})` : ''}${matchedCatSummary ? ` · categories: ${matchedCatSummary}` : ''}${addedMaps ? ` · auto-mapped ${addedMaps} download folder${addedMaps === 1 ? '' : 's'}` : ''}.`,
         });
         continue;
       }

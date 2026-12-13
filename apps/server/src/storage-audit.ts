@@ -115,7 +115,7 @@ const SYSTEM_MOUNT_PREFIXES = [
   '/boot',
 ];
 
-const DEFAULT_SEARCH_BASES = ['/media', '/data', '/downloads', '/mnt', '/srv', '/share', '/volume1', '/Volumes'];
+const DEFAULT_SEARCH_BASES = ['/media', '/data', '/downloads', '/mnt', '/srv', '/share', '/volume1'];
 
 /** Safely probes a local folder path, distinguishing missing vs broken symlink vs permission denied vs case mismatch. */
 export async function probeLocalDirectory(rawPath: string): Promise<LocalPathProbe> {

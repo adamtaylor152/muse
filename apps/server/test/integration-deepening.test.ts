@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildApp } from '../src/app.ts';
-import { checkQueue, downloadRemotePath, findReleases, importDownload } from '../src/acquire.ts';
+import { allClientCategories, autoMatchCategories, checkQueue, clientCategoryFor, downloadRemotePath, findReleases, grab, importDownload } from '../src/acquire.ts';
 import { auditIntegrations } from '../src/integration-health.ts';
+import { applyPlanSettings } from '../src/routes-import.ts';
 import { probeLocalServices } from '../src/routes-system.ts';
 import { skip, testDb } from './db.ts';
 
@@ -310,4 +311,180 @@ test('Jackett individual import, live sync, local probe, /all/ warning, and pass
   assert.equal(decisions.length, 1);
   assert.equal(decisions[0]!.accepted, false);
   assert.ok(decisions[0]!.rejections.some((r) => /password-protected/i.test(r)));
+});
+
+test('Multi-category download clients: autoMatchCategories, inspect endpoint, per-media grab routing, queue polling, and *arr category merging', { skip }, async (t) => {
+  // Pure unit assertions on category matching & resolution
+  assert.deepEqual(autoMatchCategories(['movies', 'tv', 'music', 'other']), {
+    movie: 'movies',
+    series: 'tv',
+    music: 'music',
+  });
+  assert.deepEqual(autoMatchCategories(['radarr', 'tv-sonarr', 'lidarr-flac']), {
+    movie: 'radarr',
+    series: 'tv-sonarr',
+    music: 'lidarr-flac',
+  });
+  const sampleRow = { category: 'muse', options: { categories: { movie: 'movies', series: 'tv', music: 'music' } } };
+  assert.equal(clientCategoryFor(sampleRow, 'movie'), 'movies');
+  assert.equal(clientCategoryFor(sampleRow, 'series'), 'tv');
+  assert.equal(clientCategoryFor(sampleRow, 'album'), 'music');
+  assert.equal(clientCategoryFor(sampleRow, 'track'), 'music');
+  // When all 3 media types are mapped, unused fallback 'muse' is excluded from active audit list!
+  assert.deepEqual(allClientCategories(sampleRow), ['movies', 'tv', 'music']);
+  assert.deepEqual(
+    allClientCategories({ category: 'muse', options: { categories: { movie: 'movies' } } }),
+    ['movies', 'muse'],
+  );
+
+  const { db, drop } = await testDb('integ_multi_cat');
+  const dir = await mkdtemp(join(tmpdir(), 'muse-multicat-'));
+  t.after(async () => {
+    await drop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const mediaRoot = join(dir, 'library');
+  const dlComplete = join(dir, 'complete');
+  await mkdir(mediaRoot, { recursive: true });
+  await mkdir(join(dlComplete, 'movies'), { recursive: true });
+  await mkdir(join(dlComplete, 'tv'), { recursive: true });
+  await mkdir(join(dlComplete, 'music'), { recursive: true });
+  await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [mediaRoot]);
+
+  const grabbedCats: string[] = [];
+  let sabListCatParams: (string | null)[] = [];
+
+  const fakeFetch: typeof fetch = async (input) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.hostname === 'sab.multi') {
+      const mode = u.searchParams.get('mode');
+      if (mode === 'version') return Response.json({ version: '4.4.1' });
+      if (mode === 'warnings') return Response.json({ warnings: [] });
+      if (mode === 'get_config') {
+        return Response.json({
+          config: {
+            misc: { complete_dir: dlComplete },
+            categories: [
+              { name: '*', dir: '' },
+              { name: 'movies', dir: 'movies' },
+              { name: 'tv', dir: 'tv' },
+              { name: 'music', dir: 'music' },
+            ],
+            servers: [{ name: 'main', host: 'news.example', enable: 1 }],
+          },
+        });
+      }
+      if (mode === 'addurl') {
+        grabbedCats.push(u.searchParams.get('cat') ?? '');
+        return Response.json({ status: true, nzo_ids: [`nzo_${grabbedCats.length}`] });
+      }
+      if (mode === 'queue') {
+        sabListCatParams.push(u.searchParams.get('cat'));
+        return Response.json({
+          queue: {
+            paused: false,
+            diskspace2: '500.0',
+            slots: [
+              { nzo_id: 'nzo_1', filename: 'Movie.2024', cat: 'movies', mb: '100', mbleft: '50', percentage: '50', status: 'Downloading' },
+              { nzo_id: 'nzo_2', filename: 'Show.S01E01', cat: 'tv', mb: '100', mbleft: '50', percentage: '50', status: 'Downloading' },
+              { nzo_id: 'nzo_3', filename: 'Album.FLAC', cat: 'music', mb: '100', mbleft: '50', percentage: '50', status: 'Downloading' },
+            ],
+          },
+        });
+      }
+      if (mode === 'history') return Response.json({ history: { slots: [] } });
+      return Response.json({ status: true });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  const app = buildApp({ db, fetch: fakeFetch });
+  t.after(() => app.close());
+
+  // 1. Live inspect endpoint discovers client categories and auto-matches Movies/TV/Music before saving!
+  const inspectRes = await app.inject({
+    method: 'POST',
+    url: '/api/download-clients/inspect',
+    payload: { implementation: 'sabnzbd', settings: { url: 'http://sab.multi:8080', apiKey: 'sabkey' } },
+  });
+  assert.equal(inspectRes.statusCode, 200);
+  const inspected = inspectRes.json();
+  assert.equal(inspected.ok, true);
+  assert.deepEqual(inspected.categories, ['movies', 'tv', 'music']);
+  assert.deepEqual(inspected.suggested, { movie: 'movies', series: 'tv', music: 'music' });
+
+  // 2. Create download client with per-media categories (no forced 'muse' category warning!)
+  const createRes = await app.inject({
+    method: 'POST',
+    url: '/api/download-clients',
+    payload: {
+      name: 'SABnzbd Multi',
+      implementation: 'sabnzbd',
+      category: '',
+      options: { categories: { movie: 'movies', series: 'tv', music: 'music' } },
+      settings: { url: 'http://sab.multi:8080', apiKey: 'sabkey' },
+    },
+  });
+  assert.equal(createRes.statusCode, 201);
+  const created = createRes.json();
+  assert.equal(created.ok, true);
+  assert.equal((created.warnings ?? []).some((w: { code: string }) => w.code === 'sab-category-missing'), false);
+  assert.deepEqual(created.info.availableCategories, ['movies', 'tv', 'music']);
+  assert.deepEqual(created.info.categories, { movie: 'movies', series: 'tv', music: 'music' });
+
+  // 3. Onboarding and Storage Audit expose per-media categories and audit all 3 category directories!
+  const onb = (await app.inject({ url: '/api/system/onboarding' })).json();
+  assert.deepEqual(onb.summary.clients[0].categories, { movie: 'movies', series: 'tv', music: 'music' });
+  const audit = (await app.inject({ url: '/api/system/storage-audit' })).json();
+  assert.deepEqual(audit.clients[0].availableCategories, ['movies', 'tv', 'music']);
+  assert.equal(audit.clients[0].directories.length >= 3, true);
+  assert.equal(audit.clients[0].directories.every((d: { status: string }) => d.status === 'readable'), true);
+
+  // 4. grab() routes Movie -> 'movies', Series -> 'tv', Album -> 'music' on the SAME client!
+  const { rows: [movieW] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at, monitored) values ('movie', 'Dune', 2021, now(), true) returning id`);
+  const { rows: [tvW] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at, monitored) values ('series', 'Severance', 2022, now(), true) returning id`);
+  const { rows: [musicW] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at, monitored) values ('album', 'Random Access Memories', 2013, now(), true) returning id`);
+
+  await grab(db, movieW!.id, [], { release: { guid: 'm1', title: 'Dune.2021.1080p', downloadUrl: 'https://nzb.example/m1', protocol: 'usenet', categories: [2000], indexer: 'Geek' } }, fakeFetch);
+  await grab(db, tvW!.id, [], { release: { guid: 't1', title: 'Severance.S01E01.1080p', downloadUrl: 'https://nzb.example/t1', protocol: 'usenet', categories: [5000], indexer: 'Geek' } }, fakeFetch);
+  await grab(db, musicW!.id, [], { release: { guid: 'a1', title: 'Daft.Punk.RAM.FLAC', downloadUrl: 'https://nzb.example/a1', protocol: 'usenet', categories: [3000], indexer: 'Geek' } }, fakeFetch);
+  assert.deepEqual(grabbedCats, ['movies', 'tv', 'music']);
+
+  // 5. checkQueue polls unfiltered for multi-category clients and raises ZERO category-mismatch alerts!
+  sabListCatParams = [];
+  await checkQueue(db, fakeFetch);
+  assert.deepEqual(sabListCatParams, [null]);
+  const { rows: alerts } = await db.query<{ kind: string }>(`select kind from attention where kind = 'category-mismatch' and resolved_at is null`);
+  assert.equal(alerts.length, 0);
+
+  // 6. applyPlanSettings merges Radarr + Sonarr + Lidarr categories onto a shared download client!
+  const makePlan = (appKind: 'radarr' | 'sonarr' | 'lidarr', catField: string, catVal: string) => ({
+    source: { app: appKind, version: '5.0' },
+    rootFolders: [],
+    qualityProfiles: [],
+    customFormats: [],
+    indexers: [],
+    downloadClients: [{
+      name: 'Shared SAB',
+      implementation: 'Sabnzbd',
+      enabled: true,
+      settings: { host: 'sab.shared', port: 8080, apiKey: 'secret', [catField]: catVal },
+    }],
+    remotePathMappings: [],
+    works: [],
+    warnings: [],
+  });
+  await applyPlanSettings(db, makePlan('radarr', 'movieCategory', 'radarr-movies') as never);
+  await applyPlanSettings(db, makePlan('sonarr', 'tvCategory', 'sonarr-tv') as never);
+  await applyPlanSettings(db, makePlan('lidarr', 'musicCategory', 'lidarr-music') as never);
+
+  const { rows: [shared] } = await db.query<{ options: { categories?: Record<string, string> } }>(
+    `select options from download_client where name = 'Shared SAB'`,
+  );
+  assert.deepEqual(shared!.options.categories, {
+    movie: 'radarr-movies',
+    series: 'sonarr-tv',
+    music: 'lidarr-music',
+  });
 });

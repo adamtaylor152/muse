@@ -1,6 +1,7 @@
 import { basicAuth, joinRemotePath, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
 import {
   clamp01,
+  normalizeCategoryList,
   runTest,
   type AddRequest,
   type ClientDiagnostic,
@@ -114,7 +115,7 @@ export class NzbgetClient implements DownloadClient {
     return runTest(() => this.rpc<string>('version'));
   }
 
-  async inspect(category?: string): Promise<ClientInfo> {
+  async inspect(category?: string | string[]): Promise<ClientInfo> {
     const version = await this.rpc<string>('version');
     // Calling `status` also verifies the account isn't NZBGet's add-only `AddUsername` (which allows `version` but denies `status`).
     const [status, configList] = await Promise.all([
@@ -153,10 +154,18 @@ export class NzbgetClient implements DownloadClient {
       });
     }
 
-    const catName = category?.trim();
-    const matchedCat = catName ? catDefs.get(catName.toLowerCase()) : undefined;
-    let categoryDownloadDir: string | undefined;
-    if (catName) {
+    const requestedCats = normalizeCategoryList(category);
+    const categoryDirs: Record<string, string> = {};
+    const resolvedCategoryDirs: string[] = [];
+
+    for (const c of catDefs.values()) {
+      const dir = c.destDir || (defaultDownloadDir ? (appendCat ? joinRemotePath(defaultDownloadDir, c.name) : defaultDownloadDir) : undefined);
+      if (dir) categoryDirs[c.name] = dir;
+    }
+
+    const matchedCats: { name: string; destDir: string; unpack: string }[] = [];
+    for (const catName of requestedCats) {
+      const matchedCat = catDefs.get(catName.toLowerCase());
       if (configList && !matchedCat) {
         diagnostics.push({
           code: 'nzbget-category-missing',
@@ -166,16 +175,21 @@ export class NzbgetClient implements DownloadClient {
           suggestion: `Create category “${catName}” in NZBGet → Settings → Categories.`,
         });
       }
-      if (matchedCat?.destDir) {
-        categoryDownloadDir = matchedCat.destDir;
-      } else if (defaultDownloadDir) {
-        categoryDownloadDir = appendCat ? joinRemotePath(defaultDownloadDir, matchedCat?.name ?? catName) : defaultDownloadDir;
+      if (matchedCat) matchedCats.push(matchedCat);
+      const dir = matchedCat?.destDir
+        || (defaultDownloadDir ? (appendCat ? joinRemotePath(defaultDownloadDir, matchedCat?.name ?? catName) : defaultDownloadDir) : undefined);
+      if (dir) {
+        categoryDirs[matchedCat?.name ?? catName] = dir;
+        resolvedCategoryDirs.push(dir);
       }
     }
+    const categoryDownloadDir = resolvedCategoryDirs[0];
 
     const globalUnpack = (cfg.get('Unpack') ?? 'yes').toLowerCase();
-    const effectiveUnpack = matchedCat?.unpack || globalUnpack;
-    if (effectiveUnpack === 'no') {
+    const anyUnpackDisabled = matchedCats.length > 0
+      ? matchedCats.some((c) => (c.unpack || globalUnpack) === 'no')
+      : globalUnpack === 'no';
+    if (anyUnpackDisabled) {
       diagnostics.push({
         code: 'nzbget-unpack-disabled',
         severity: 'warning',
@@ -246,12 +260,13 @@ export class NzbgetClient implements DownloadClient {
       });
     }
 
-    const downloadDirs = [...new Set([categoryDownloadDir, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
+    const downloadDirs = [...new Set([...resolvedCategoryDirs, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,
       downloadDirs,
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
+      ...(Object.keys(categoryDirs).length ? { categoryDirs } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       paused,
       ...(categoryNames.length ? { categories: categoryNames } : {}),

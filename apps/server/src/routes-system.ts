@@ -4,7 +4,7 @@ import { copyFile, link, lstat, mkdir, readdir, realpath, rmdir, stat, statfs, u
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { pathMappings, removeEmptyFolders } from './acquire.ts';
+import { clientCategories, pathMappings, removeEmptyFolders } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { buildRedactedDiagnostics, checkReleaseUpdate, getLogs, museVersion } from './diagnostics.ts';
@@ -772,8 +772,8 @@ export function systemRoutes(
       db.query<{ id: string; name: string; implementation: string; enabled: boolean }>(
         `select id, name, implementation, enabled from indexer order by priority, name`,
       ),
-      db.query<{ id: string; name: string; implementation: string; enabled: boolean; category: string | null; settings: Record<string, unknown> | null }>(
-        `select id, name, implementation, enabled, category, settings from download_client order by name`,
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean; category: string | null; options: Record<string, unknown> | null; settings: Record<string, unknown> | null }>(
+        `select id, name, implementation, enabled, category, options, settings from download_client order by name`,
       ),
     ]);
     const c = counts.rows[0]!;
@@ -804,6 +804,7 @@ export function systemRoutes(
         implementation: cli.implementation,
         enabled: cli.enabled,
         category: cli.category ?? null,
+        categories: clientCategories({ options: cli.options ?? undefined }),
         url,
         needsAuth: !cli.enabled && !hasSecret,
       };

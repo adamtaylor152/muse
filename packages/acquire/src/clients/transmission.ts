@@ -2,6 +2,7 @@ import { basicAuth, joinUrl, send, toBase64, type FetchFn } from '../http.ts';
 import { resolveTorrent } from '../torrent.ts';
 import {
   clamp01,
+  normalizeCategoryList,
   runTest,
   type AddRequest,
   type ClientDiagnostic,
@@ -117,7 +118,7 @@ export class TransmissionClient implements DownloadClient {
     });
   }
 
-  async inspect(category?: string): Promise<ClientInfo> {
+  async inspect(category?: string | string[]): Promise<ClientInfo> {
     const session = await this.rpc<TrSession>('session-get', {
       fields: [
         'version',
@@ -146,13 +147,14 @@ export class TransmissionClient implements DownloadClient {
     }
 
     const diagnostics: ClientDiagnostic[] = [];
-    if (category?.trim() && this.rpcVersion !== undefined && this.rpcVersion < 16) {
+    const requestedCats = normalizeCategoryList(category);
+    if (requestedCats.length > 0 && this.rpcVersion !== undefined && this.rpcVersion < 16) {
       diagnostics.push({
         code: 'transmission-no-labels',
         severity: 'warning',
         title: `Transmission RPC v${this.rpcVersion} doesn’t support labels`,
-        detail: `Transmission added torrent labels in 3.0 (RPC v16). Category filtering (“${category}”) won’t work on older Transmission versions.`,
-        suggestion: 'Upgrade Transmission to 3.0+ or leave the category blank so Muse can track downloads cleanly.',
+        detail: `Transmission added torrent labels in 3.0 (RPC v16). Category filtering (${requestedCats.map((c) => `“${c}”`).join(', ')}) won’t work on older Transmission versions.`,
+        suggestion: 'Upgrade Transmission to 3.0+ or leave categories blank so Muse can track downloads cleanly.',
       });
     }
     if (session['incomplete-dir-enabled'] && session['incomplete-dir']?.trim()) {

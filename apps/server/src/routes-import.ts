@@ -23,7 +23,8 @@ import type { Fetch } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
-import { pathMappings, type PathMapping } from './acquire.ts';
+import { clientCategories, pathMappings, type PathMapping } from './acquire.ts';
+import { normalizeClientCategories, type ClientCategories } from './config.ts';
 import { can } from './auth.ts';
 import { registerImportQueueRoutes } from './import-queue.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
@@ -231,11 +232,29 @@ export async function applyPlanSettings(
         unsupported.push(`${p.name} (${p.implementation})`);
         continue;
       }
-      const existing = await db.query<{ id: string }>(`select id from ${table} where name = $1`, [p.name]);
+      const existing = table === 'download_client'
+        ? await db.query<{ id: string; options: Record<string, unknown> | null; category: string | null }>(`select id, options, category from download_client where name = $1`, [p.name])
+        : await db.query<{ id: string }>(`select id from ${table} where name = $1`, [p.name]);
       const settings = integrationSettings(p);
       if (existing.rowCount) {
-        if (table === 'download_client' && typeof settings.url === 'string') {
-          try { clientHostToId.set(new URL(settings.url).hostname.toLowerCase(), existing.rows[0]!.id); } catch { /* ignore */ }
+        if (table === 'download_client') {
+          const exRow = existing.rows[0] as { id: string; options: Record<string, unknown> | null; category: string | null };
+          if (typeof settings.url === 'string') {
+            try { clientHostToId.set(new URL(settings.url).hostname.toLowerCase(), exRow.id); } catch { /* ignore */ }
+          }
+          // Merge this *arr app's media-type category into options.categories[kind] so Radarr + Sonarr + Lidarr
+          // sharing one SABnzbd / qBittorrent client preserve all of their categories instead of losing later apps.
+          const incomingCat = typeof settings.category === 'string' ? settings.category.trim() : '';
+          if (incomingCat) {
+            const curCats = clientCategories({ options: exRow.options ?? undefined });
+            if (!curCats[kind]) {
+              const mergedCats: ClientCategories = normalizeClientCategories({ ...curCats, [kind]: incomingCat });
+              await db.query(
+                `update download_client set options = jsonb_set(coalesce(options, '{}'::jsonb), '{categories}', $2::jsonb, true) where id = $1`,
+                [exRow.id, JSON.stringify(mergedCats)],
+              );
+            }
+          }
         }
         continue;
       }
@@ -248,10 +267,12 @@ export async function applyPlanSettings(
         indexers++;
       } else {
         const { category, ...cleanClientSettings } = settings;
-        const catStr = typeof category === 'string' && category.trim() ? category.trim() : 'muse';
+        const catStr = typeof category === 'string' && category.trim() ? category.trim() : '';
+        const initialCats: ClientCategories = catStr ? { [kind]: catStr } : {};
+        const initialOptions = Object.keys(initialCats).length ? { categories: initialCats } : {};
         const { rows: [inserted] } = await db.query<{ id: string }>(
-          `insert into download_client (name, implementation, settings, enabled, category) values ($1, $2, $3, $4, $5) returning id`,
-          [p.name, implementation, sealFields(cleanClientSettings), p.enabled && !masked, catStr],
+          `insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`,
+          [p.name, implementation, sealFields(cleanClientSettings), initialOptions, p.enabled && !masked, catStr || 'muse'],
         );
         if (inserted && typeof cleanClientSettings.url === 'string') {
           try { clientHostToId.set(new URL(cleanClientSettings.url).hostname.toLowerCase(), inserted.id); } catch { /* ignore */ }

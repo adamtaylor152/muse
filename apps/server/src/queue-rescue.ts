@@ -8,7 +8,7 @@ import type { IndexerRelease } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { AUDIO, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
+import { allClientCategories, AUDIO, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, logActivity, publish, resolve as resolveAttention } from './jobs.ts';
@@ -111,7 +111,8 @@ async function resolveGrabLocalPath(
       [grab.client_id],
     );
     if (dc) {
-      const items = await clientFor(dc, f).list(dc.category).catch(() => []);
+      const cats = allClientCategories(dc);
+      const items = await clientFor(dc, f).list(cats.length === 1 ? cats[0] : undefined).catch(() => []);
       const hit = items.find((i) => i.id.toLowerCase() === grab.client_item_id!.toLowerCase());
       const remote = hit ? downloadRemotePath(hit) : null;
       if (remote) {
@@ -351,7 +352,8 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         [g.client_id],
       );
       if (dc) {
-        const items = await clientFor(dc, f).list(dc.category).catch(() => []);
+        const cats = allClientCategories(dc);
+        const items = await clientFor(dc, f).list(cats.length === 1 ? cats[0] : undefined).catch(() => []);
         const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
         if (hit && hit.state !== 'completed' && hit.state !== 'seeding') {
           return reply.code(409).send({ error: `Download is still ${hit.state} on ${dc.name} — wait until completed or pass force: true` });

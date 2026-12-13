@@ -1,10 +1,10 @@
-import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
+import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, normalizeClientCategories, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
 import { jackettIndexers, prowlarrInspect, type IndexerRelease } from '@muse/acquire';
 import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyDownloadThrottle, applyLibraryRename, applyRename, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
 import { auditDownloadClient } from './integration-health.ts';
@@ -73,6 +73,9 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
           apiVersion: report.apiVersion ?? undefined,
           defaultDownloadDir: report.defaultDownloadDir ?? undefined,
           categoryDownloadDir: report.categoryDownloadDir ?? undefined,
+          categories: report.categories,
+          availableCategories: report.availableCategories,
+          categoryDirs: report.categoryDirs,
           freeSpaceBytes: report.freeSpaceBytes ?? undefined,
           paused: report.paused,
           directories: report.directories,
@@ -111,10 +114,19 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       return reply.code(400).send({ error: 'slskd does not support adding downloads paused' });
     }
     const cleanSettings = normalizeSettingsUrlSecrets(stripClientCategory(req.body.settings));
+    const normalizedOptions: Record<string, unknown> = { ...(req.body.options ?? {}) };
+    if (table === 'download_client' && normalizedOptions.categories !== undefined) {
+      normalizedOptions.categories = normalizeClientCategories(normalizedOptions.categories);
+    }
+    const hasPerMediaCats = table === 'download_client'
+      && Object.keys(normalizeClientCategories(normalizedOptions.categories)).length > 0;
     const category = table === 'download_client'
-      ? (req.body.category?.trim() || (typeof req.body.settings.category === 'string' && req.body.settings.category.trim()) || 'muse')
+      ? (req.body.category !== undefined
+          ? req.body.category.trim()
+          : (typeof req.body.settings.category === 'string' && req.body.settings.category.trim())
+            || (hasPerMediaCats ? '' : 'muse'))
       : undefined;
-    const r = { id: '', enabled: true, ...req.body, settings: cleanSettings, ...(category !== undefined ? { category } : {}) } as IntegrationRow;
+    const r = { id: '', enabled: true, ...req.body, settings: cleanSettings, options: normalizedOptions, ...(category !== undefined ? { category } : {}) } as IntegrationRow;
     let result;
     try {
       result = await test(r);
@@ -122,7 +134,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       return reply.code(400).send({ error: (err as Error).message });
     }
     if (!result.ok) return reply.code(400).send({ error: result.error });
-    const sealedOptions = sealFields(req.body.options ?? {});
+    const sealedOptions = sealFields(normalizedOptions);
     const { rows: [row] } = table === 'indexer'
       ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, req.body.priority ?? 25])
       : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, category]);
@@ -161,6 +173,9 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     }
     const mergedSettings = normalizeSettingsUrlSecrets(stripClientCategory({ ...cur.settings, ...rawIncoming }));
     const incomingOpts: Record<string, unknown> = { ...(req.body.options ?? {}) };
+    if (table === 'download_client' && incomingOpts.categories !== undefined) {
+      incomingOpts.categories = normalizeClientCategories(incomingOpts.categories);
+    }
     for (const k of ['proxyUrl', 'flaresolverrUrl']) {
       if (typeof incomingOpts[k] === 'string' && typeof cur.options?.[k] === 'string' && incomingOpts[k] === redactUrlCredentials(cur.options[k] as string)) {
         incomingOpts[k] = cur.options[k];
@@ -179,7 +194,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     const needsTest = Boolean(
       req.body.settings
       || req.body.enabled === true
-      || (table === 'download_client' && req.body.category !== undefined && next.enabled)
+      || (table === 'download_client' && (req.body.category !== undefined || req.body.options?.categories !== undefined) && next.enabled)
       || (table === 'indexer' && (req.body.options?.flaresolverrUrl !== undefined || req.body.options?.proxyUrl !== undefined) && next.enabled),
     );
     if (needsTest) {
@@ -212,6 +227,64 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     const { rows: [r] } = await db.query<IntegrationRow>(`select ${selectRowCols} from ${table} where id = $1`, [req.params.id]);
     return r ? test(r) : reply.code(404).send({ error: 'Not found' });
   });
+
+  if (table === 'download_client') {
+    /** Probes a download client's live categories & save folders (either an existing client by ID or unsaved form values). */
+    app.post<{ Body: { id?: string; implementation?: string; settings?: Record<string, unknown> } }>(`${base}/inspect`, {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            implementation: { type: 'string', minLength: 1, maxLength: 60 },
+            settings: { type: 'object', properties: { url: { type: 'string', pattern: '^https?://' } } },
+          },
+        },
+      },
+    }, async (req, reply) => {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect download clients' });
+      let cur: IntegrationRow | undefined;
+      if (req.body.id) {
+        const { rows: [existing] } = await db.query<IntegrationRow>(`select ${selectRowCols} from download_client where id = $1`, [req.body.id]);
+        if (!existing) return reply.code(404).send({ error: 'Download client not found' });
+        cur = existing;
+      }
+      const impl = (req.body.implementation || cur?.implementation || '').toLowerCase();
+      if (!impl) return reply.code(400).send({ error: 'Download client implementation is required' });
+      const rawIncoming = stripClientCategory(
+        Object.fromEntries(Object.entries(req.body.settings ?? {}).filter(([k, v]) => !(SECRET_KEYS.test(k) && (v === '' || (typeof v === 'object' && v !== null))))),
+      );
+      if (cur && typeof rawIncoming.url === 'string' && typeof cur.settings.url === 'string' && rawIncoming.url === redactUrlCredentials(cur.settings.url)) {
+        rawIncoming.url = cur.settings.url;
+      }
+      const mergedSettings = normalizeSettingsUrlSecrets({ ...(cur?.settings ?? {}), ...rawIncoming });
+      if (typeof mergedSettings.url !== 'string' || !mergedSettings.url) {
+        return reply.code(400).send({ error: 'Download client URL is required' });
+      }
+      try {
+        const cli = clientFor({ id: cur?.id ?? '', name: cur?.name ?? impl, implementation: impl, settings: mergedSettings, options: {}, enabled: true }, f);
+        if (cli.inspect) {
+          const info = await cli.inspect();
+          const available = info.categories ?? [];
+          return {
+            ok: true,
+            version: info.version ?? null,
+            categories: available,
+            categoryDirs: info.categoryDirs ?? {},
+            suggested: autoMatchCategories(available),
+            defaultDownloadDir: info.defaultDownloadDir ?? null,
+            diagnostics: info.diagnostics,
+          };
+        }
+        const res = await cli.test();
+        if (!res.ok) return reply.code(400).send({ error: res.error });
+        return { ok: true, version: res.version ?? null, categories: [], categoryDirs: {}, suggested: {}, defaultDownloadDir: null, diagnostics: res.warnings ?? [] };
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
 }
 
 export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {

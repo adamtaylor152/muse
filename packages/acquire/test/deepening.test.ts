@@ -522,3 +522,74 @@ test('Jackett jackettIndexers discovers individual trackers via API-key-only end
   assert.equal(list[1]!.privacy, 'private');
   assert.deepEqual(list[1]!.categories, [2000, 5000]);
 });
+
+test('Multi-category inspect resolves every category dir and availableCategories across SABnzbd and qBittorrent', async () => {
+  const sabStub = stubFetch((req) => {
+    const p = Object.fromEntries(new URL(req.url).searchParams);
+    if (p.mode === 'version') return json({ version: '4.4.1' });
+    if (p.mode === 'queue') return json({ queue: { slots: [], paused: false, diskspace2: '120.0' } });
+    if (p.mode === 'get_config') {
+      return json({
+        config: {
+          misc: { complete_dir: '/downloads/complete' },
+          categories: [
+            { name: '*', dir: '' },
+            { name: 'movies', dir: 'movies' },
+            { name: 'tv', dir: 'tv' },
+            { name: 'music', dir: '/downloads/audio' },
+          ],
+          servers: [{ name: 's1', host: 'news.example', enable: 1 }],
+        },
+      });
+    }
+    if (p.mode === 'warnings') return json({ warnings: [] });
+    return json({ status: true });
+  });
+
+  const sab = new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'k', fetch: sabStub.fetch });
+  const sabInfo = await sab.inspect(['movies', 'tv', 'music']);
+  assert.deepEqual(sabInfo.categories, ['movies', 'tv', 'music']);
+  assert.deepEqual(sabInfo.categoryDirs, {
+    movies: '/downloads/complete/movies',
+    tv: '/downloads/complete/tv',
+    music: '/downloads/audio',
+  });
+  assert.deepEqual(sabInfo.downloadDirs, [
+    '/downloads/complete/movies',
+    '/downloads/complete/tv',
+    '/downloads/audio',
+    '/downloads/complete',
+  ]);
+  assert.equal(sabInfo.diagnostics.some((d) => d.code === 'sab-category-missing'), false);
+
+  const qbtStub = stubFetch((req) => {
+    const u = new URL(req.url);
+    if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=1; Path=/' } });
+    if (u.pathname.endsWith('/app/version')) return new Response('v5.0.3');
+    if (u.pathname.endsWith('/app/webapiVersion')) return new Response('2.11.2');
+    if (u.pathname.endsWith('/app/preferences')) return json({ save_path: '/data/torrents', auto_tmm_enabled: true });
+    if (u.pathname.endsWith('/torrents/categories')) {
+      return json({
+        radarr: { name: 'radarr', savePath: '/data/torrents/movies' },
+        sonarr: { name: 'sonarr', savePath: '/data/torrents/tv' },
+        lidarr: { name: 'lidarr', savePath: '' },
+      });
+    }
+    if (u.pathname.endsWith('/transfer/info')) return json({ connection_status: 'connected' });
+    if (u.pathname.endsWith('/sync/maindata')) return json({ server_state: { free_space_on_disk: 500 * 1024 * 1024 * 1024 } });
+    return new Response('', { status: 404 });
+  });
+
+  const qbt = new QBittorrentClient({ url: 'http://qbt:8080', username: 'admin', password: 'pw', fetch: qbtStub.fetch });
+  const qbtInfo = await qbt.inspect(['radarr', 'sonarr', 'missing-cat']);
+  assert.deepEqual(qbtInfo.categories, ['radarr', 'sonarr', 'lidarr']);
+  assert.deepEqual(qbtInfo.categoryDirs, {
+    radarr: '/data/torrents/movies',
+    sonarr: '/data/torrents/tv',
+    lidarr: '/data/torrents/lidarr',
+    'missing-cat': '/data/torrents/missing-cat',
+  });
+  const missingDiags = qbtInfo.diagnostics.filter((d) => d.code === 'qbt-category-missing');
+  assert.equal(missingDiags.length, 1);
+  assert.match(missingDiags[0]!.title, /missing-cat/);
+});
