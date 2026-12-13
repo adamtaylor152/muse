@@ -213,7 +213,7 @@ export const VIDEO_RE = /\.(mkv|mp4|m4v|avi|ts|m2ts|webm|wmv|mov|mpg|mpeg|flv|vo
 export const AUDIO_RE = /\.(flac|mp3|m4a|aac|ogg|opus|wav|alac|ape|wv|dsf|dff|aiff|wma)$/i;
 export const SAMPLE_RE = /(^|[ ._-])(sample|trailer|preview)([ ._-]|$)/i;
 const EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|subs?|subtitles?|sample|artwork|extrafanart|extrathumbs|certificate|audio_ts)$/i;
-const LOCAL_EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|bonus|subs?|subtitles?|artwork|extrafanart|extrathumbs)$/i;
+const LOCAL_EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|bonus|subs?|subtitles?(?:[\s._-]*\[[^\]]+\])?|artwork|cover[\s._-]*art(?:\s*[-–—]\s*screens?)?|extrafanart|extrathumbs)$/i;
 const ROOT_SIDECAR_RE = /^(poster|folder|cover|fanart|backdrop|banner|clearlogo|logo|disc|cdart|thumb|movie|tvshow)\.(jpg|jpeg|png|webp|nfo)$/i;
 const COMPILATION_DIR_RE = /^(?:various[\s._-]*artists?|va|compilations?|soundtracks?|ost|original[\s._-]*soundtracks?)$/i;
 const DISC_SUBDIR_RE = /^(?:cd|disc|disk|digital[\s._-]*media|(?:\d{1,2}["″]?\s*)?vinyl|cassette|tape|sacd|dvd|blu-?ray|bd|medium)[\s._-]*\d+$/i;
@@ -719,7 +719,7 @@ export function numeralVariantQueries(title: string): string[] {
 }
 
 const EDITION_NOISE = /\b(?:extended(?:\s+cut|\s+edition)?|director'?s?\s+cut|final\s+cut|theatrical(?:\s+cut|\s+edition)?|unrated|remastered|imax|criterion|special\s+edition|ultimate\s+edition|collector'?s?\s+edition|(?:\d+(?:st|nd|rd|th)\s+)?anniversary(?:\s+edition)?|open\s+matte|uncut|complete(?:\s+series|\s+collection)?|multi|dual[\s._-]*audio|proper|repack(?:\s*\d+)?|internal)\b/gi;
-const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10(?:\+|[\s._-]*plus)?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|xvid|divx|10[\s._-]*bit|8[\s._-]*bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|upscaled|eng(?:lish)?\s+subs?|yts(?:\.[a-z]+)?|yify|rarbg|psa|qxr|tigole|amzn|nf|dsnp|atvp|hmax)\b/gi;
+const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10(?:\+|[\s._-]*plus)?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|xvid|divx|10[\s._-]*bit|8[\s._-]*bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|upscaled|reseed|eng(?:lish)?\s+subs?|yts(?:\.[a-z]+)?|yify|rarbg|psa|qxr|tigole|amzn|nf|dsnp|atvp|hmax)\b/gi;
 // Split-file markers ("- Part 2 of 2", "Part 1/2", "CD1", "Disc 2", or hyphen-glued "-part1"/"-part2").
 // Leaves real sequel titles ("Dune: Part Two", "Part 2") intact.
 const SPLIT_PART_NOISE = /(?:(?:\s*[-–—]\s*|\s+)(?:(?:part|pt\.?|disc|disk|cd|dvd)\s*\d+\s*(?:of|\/)\s*\d+|(?:disc|disk|cd|dvd)\s*[._-]?\s*\d+)|-(?:part|pt|disc|disk|cd)\d+)\s*$/i;
@@ -736,11 +736,23 @@ const PACK_INDEX_PREFIX_RE = /^\s*([^[\](){}\n]{2,60}?)(?:\s+[-–—]\s+#?\d{1,
 const PACK_KNOWN_STUDIO_PREFIX_RE = /^\s*(?:(?:walt\s+disney|disney\+?|pixar|dreamworks|studio\s+ghibli|ghibli|marvel|mcu|dceu|criterion|a24|warner\s+bros\.?|universal|sony|national\s+geographic|imax|007|james\s+bond|hallmark(?:\s+(?:channel|movies(?:\s*&\s*mysteries)?|originals?))?|lifetime(?:\s+(?:movies?|originals?))?|ion(?:\s+(?:television|tv))?|abc\s+family|freeform|uptv|gac(?:\s+family)?|great\s+american\s+family|syfy|hbo(?:\s+max)?|showtime|netflix|amazon|hulu|apple\s+tv\+?|paramount\+?|peacock|lionsgate|miramax|blumhouse|shudder|tubi|cartoon\s+network|nickelodeon|movies?|films?|specials?|tv\s+movies?|hc\s+[a-z]{2}\s+subs?)(?:\s+(?:animated|animation|classic|classics|short|shorts|film|films|movie|movies|collection|pack|anthology|cinematic\s+universe|universe|studios?|originals?|pictures))?)\s*[-–—]\s*(.+)$/i;
 // Short uppercase network/studio acronyms with tight or spaced hyphen (e.g. "UP-Title", "NBC-Title", "DC-Title").
 // Case-sensitive so ordinary title words ("Up", "Fox") are never falsely stripped unless uppercase or spaced.
-const PACK_UPPER_NETWORK_PREFIX_RE = /^\s*(?:UP|DC|ABC|CBS|NBC|PBS|BBC|FOX|HBO|ION|TCM|MGM|ESPN)\s*[-–—]\s*(.+)$/;
+const PACK_UPPER_NETWORK_PREFIX_RE = /^\s*(?:UP|GMC|DC|ABC|CBS|NBC|PBS|BBC|FOX|HBO|ION|TCM|MGM|ESPN)\s*[-–—]\s*(.+)$/;
 // Generic unnumbered collection prefixes — require a spaced dash (" - ") so hyphenated titles like "Scooby-Doo" or "Spider-Man" are never split.
 const PACK_GENERIC_COLLECTION_PREFIX_RE = /^\s*(?:(?:dc|fox|bbc)\s+[-–—]\s+|[^-–—\n]{2,45}?\b(?:collection|pack|anthology|box[\s-]?set|trilogy|quadrilogy|classics|top\s+\d+|best\s+of\b[^-–—\n]{0,25})\s+[-–—]\s+)(.+)$/i;
 // Trailing video file extensions when users paste full filenames into search or folder parsers.
 const TRAILING_VIDEO_EXT_RE = /\.(?:mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|flv|webm|mpg|mpeg|iso)$/i;
+// Trailing standalone genre tag suffixes (e.g. "Title - Horror", "Title - Animation", "Title - Sci-Fi/Thriller").
+// Requires a spaced dash (" - ") and matches only standalone genre tags at the end so real subtitles ("Adventure Awaits") stay untouched.
+const GENRE_TOKEN = '(?:horror|comedy|action|drama|thriller|sci-?fi|science\\s+fiction|fantasy|romance|western|mystery|crime|animation|animated|family|documentary|musical|adventure|anime|classic|biopic|noir|slasher|suspense|holiday|christmas|war|sports?)';
+const TRAILING_GENRE_SUFFIX_RE = new RegExp(`\\s+[-–—]\\s+${GENRE_TOKEN}(?:\\s*[\\/&,+]\\s*${GENRE_TOKEN})*\\s*$`, 'i');
+
+/** Strips trailing standalone genre tags like ` - Horror`, ` - Animation`, or ` - Sci-Fi/Thriller`. */
+export function stripTrailingGenreSuffix(s: string): { stripped: string; hadSuffix: boolean } {
+  if (!TRAILING_GENRE_SUFFIX_RE.test(s)) return { stripped: s, hadSuffix: false };
+  const stripped = s.replace(TRAILING_GENRE_SUFFIX_RE, '').trim();
+  if (stripped.length < 2 || !/[a-z]{2}/i.test(stripped)) return { stripped: s, hadSuffix: false };
+  return { stripped, hadSuffix: true };
+}
 
 /** Strips movie-pack / network / franchise-collection prefixes (e.g. `Disney Classic - 13 - Alice In Wonderland` or `Hallmark-Hats Off to Christmas!`). */
 export function stripMoviePackPrefix(s: string): { stripped: string; hadPrefix: boolean; packName?: string } {
@@ -945,6 +957,14 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     clean = clean.replace(TV_PACK_FOLDER_NOISE, '').replace(/\s*[-–—,]\s*$/, '').trim();
   }
   clean = stripOrderPrefix(clean).stripped;
+  if (kind === 'movie') {
+    const genreRes = stripTrailingGenreSuffix(clean);
+    if (genreRes.hadSuffix) {
+      // Preserve the unstripped title as an altTitle in case a real title legitimately ends with " - <Genre>".
+      altTitles.push(fixTrailingArticle(clean));
+      clean = genreRes.stripped;
+    }
+  }
   if (kind === 'movie' && packRes.packName && clean.length >= 2) {
     // Keep "<Franchise> <Title>" as an altTitle so franchise packs like "Harry Potter - 3 - Prisoner of Azkaban"
     // match "Harry Potter and the Prisoner of Azkaban" while studio packs like "Disney Classic - 13 - Alice In Wonderland"
@@ -3610,6 +3630,7 @@ export async function searchCandidates(
     const hadNoise = metaCleaned.year !== null && !hasValidTrailingYear
       || stripOrderPrefix(queryTitle).hadPrefix
       || (kind === 'movie' && stripMoviePackPrefix(queryTitle).hadPrefix)
+      || (kind === 'movie' && stripTrailingGenreSuffix(queryTitle).hadSuffix)
       || stripSplitPartSuffix(queryTitle) !== queryTitle
       || /[[\]()]/.test(queryTitle);
     if (hadNoise) queryTitle = metaCleaned.title;
