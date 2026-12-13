@@ -168,6 +168,7 @@ html, body {
 }
 .pip-shell {
   position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -179,6 +180,21 @@ html, body {
     radial-gradient(120% 110% at 0% 0%, rgb(var(--pip-accent) / 0.34), transparent 62%),
     radial-gradient(90% 90% at 100% 100%, rgba(191, 90, 242, 0.18), transparent 65%),
     linear-gradient(180deg, #0d0e17 0%, #07070c 100%);
+}
+.pip-backdrop {
+  position: absolute;
+  inset: -24px;
+  width: calc(100% + 48px);
+  height: calc(100% + 48px);
+  object-fit: cover;
+  filter: blur(28px) saturate(1.3);
+  opacity: 0.28;
+  pointer-events: none;
+}
+.pip-top,
+.pip-scrub,
+.pip-controls {
+  position: relative;
 }
 .pip-top {
   display: flex;
@@ -257,6 +273,7 @@ html, body {
   gap: 4px;
 }
 .pip-icon-btn {
+  position: relative;
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
@@ -295,6 +312,14 @@ html, body {
 .pip-icon-btn.is-liked {
   color: #ff4f79;
 }
+.pip-btn-badge {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  font-size: 8px;
+  font-weight: 800;
+  line-height: 1;
+}
 .pip-scrub {
   display: flex;
   align-items: center;
@@ -325,9 +350,13 @@ html, body {
 .pip-scrub-rail {
   width: 100%;
   height: 4px;
+  transition: height 120ms ease;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.16);
   overflow: hidden;
+}
+.pip-scrub-track:not(.is-disabled):hover .pip-scrub-rail {
+  height: 6px;
 }
 .pip-scrub-fill {
   height: 100%;
@@ -336,10 +365,15 @@ html, body {
   transition: width 80ms linear;
 }
 .pip-controls {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+.pip-left {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  min-width: 0;
 }
 .pip-transport {
   display: flex;
@@ -351,8 +385,9 @@ html, body {
   border: none;
   background: #ffffff;
   color: #090910;
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
+  margin: 0 3px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
@@ -372,10 +407,13 @@ html, body {
 .pip-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
 }
 .pip-vol {
-  width: 58px;
+  width: 48px;
+  min-width: 0;
   accent-color: rgb(var(--pip-accent));
   cursor: pointer;
 }
@@ -400,6 +438,15 @@ html, body {
   background: rgb(var(--pip-accent) / 0.24);
   border-color: rgb(var(--pip-accent) / 0.5);
   color: #fff;
+}
+@media (max-width: 330px) {
+  .pip-vol,
+  .pip-left {
+    display: none;
+  }
+  .pip-controls {
+    grid-template-columns: 1fr auto;
+  }
 }
 @media (min-height: 290px) {
   .pip-shell {
