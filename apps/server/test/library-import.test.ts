@@ -1079,3 +1079,83 @@ test('extractFolderMeta & matchVideoItem handle numbered prefixes, split-part su
   assert.equal(angry.confidence, 'exact');
   assert.equal(angry.match?.id, '389');
 });
+
+test('searchCandidates & extractFolderMeta use trailing/embedded years to rank the right release without zero-match failures (remakes, re-releases, festival ±1 yr, in-title years, bare numeric titles)', async () => {
+  // Future sci-fi year in title must NOT be parsed as a release year
+  assert.deepEqual(extractFolderMeta('Blade Runner 2049', 'movie'), {
+    title: 'Blade Runner 2049', year: null, country: null, altTitles: [],
+  });
+
+  const tmdb = new Tmdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/3/movie/550') {
+        return new Response(JSON.stringify({ id: 550, title: 'Fight Club', release_date: '1999-10-15', vote_count: 28000, popularity: 95 }));
+      }
+      if (u.pathname === '/3/search/movie') {
+        const q = (u.searchParams.get('query') ?? '').toLowerCase();
+        const year = u.searchParams.get('year');
+        // Simulate real TMDB behavior: literal year glued inside `query` returns 0 hits!
+        if (q === 'the thing') {
+          const all = [
+            { id: 60935, title: 'The Thing', release_date: '2011-10-12', vote_count: 3200, popularity: 75 },
+            { id: 1091, title: 'The Thing', release_date: '1982-06-25', vote_count: 7200, popularity: 68 },
+          ];
+          return new Response(JSON.stringify({ results: year ? all.filter((m) => m.release_date.startsWith(year)) : all }));
+        }
+        if (q === 'anora') {
+          const all = [{ id: 1064213, title: 'Anora', release_date: '2024-10-14', vote_count: 2100, popularity: 140 }];
+          return new Response(JSON.stringify({ results: year ? all.filter((m) => m.release_date.startsWith(year)) : all }));
+        }
+        if (q === 'wonder woman 1984') {
+          return new Response(JSON.stringify({
+            results: [{ id: 464052, title: 'Wonder Woman 1984', release_date: '2020-12-16', vote_count: 8500, popularity: 90 }],
+          }));
+        }
+        if (q === 'wonder woman') {
+          const all = [{ id: 297762, title: 'Wonder Woman', release_date: '2017-05-30', vote_count: 19000, popularity: 110 }];
+          return new Response(JSON.stringify({ results: year ? all.filter((m) => m.release_date.startsWith(year)) : all }));
+        }
+        if (q === 'blade runner 2049') {
+          return new Response(JSON.stringify({
+            results: [{ id: 335984, title: 'Blade Runner 2049', release_date: '2017-10-04', vote_count: 13500, popularity: 92 }],
+          }));
+        }
+        if (q === '1917') {
+          return new Response(JSON.stringify({
+            results: [{ id: 530915, title: '1917', release_date: '2019-12-25', vote_count: 12000, popularity: 80 }],
+          }));
+        }
+        return new Response(JSON.stringify({ results: [] }));
+      }
+      return new Response(JSON.stringify({ results: [] }));
+    },
+  });
+
+  // 1. "The Thing 1982", "The Thing [1982]", "The Thing - 1982" all rank 1982 #1 above the 2011 remake
+  for (const q of ['The Thing 1982', 'The Thing (1982)', 'The Thing [1982]', 'The Thing - 1982']) {
+    const hits = await searchCandidates(tmdb, 'movie', q);
+    assert.ok(hits.length >= 1, `expected results for ${q}`);
+    assert.equal(hits[0]!.id, '1091', `1982 release must rank #1 for ${q}`);
+    assert.equal(hits[0]!.year, 1982);
+  }
+  const remakeHits = await searchCandidates(tmdb, 'movie', 'The Thing 2011');
+  assert.equal(remakeHits[0]!.id, '60935', '2011 remake must rank #1 for "The Thing 2011"');
+
+  // 2. Festival ±1 year ("Anora 2023") still finds Anora (2024) instead of returning zero matches!
+  const anoraHits = await searchCandidates(tmdb, 'movie', 'Anora 2023');
+  assert.equal(anoraHits[0]?.id, '1064213');
+
+  // 3. In-title years ("Blade Runner 2049", "Wonder Woman 1984") rank the exact movie #1!
+  const brHits = await searchCandidates(tmdb, 'movie', 'Blade Runner 2049');
+  assert.equal(brHits[0]?.id, '335984');
+  const wwHits = await searchCandidates(tmdb, 'movie', 'Wonder Woman 1984');
+  assert.equal(wwHits[0]?.id, '464052');
+
+  // 4. Bare numeric movie title "1917" finds the movie 1917 (2019), while bare TMDB ID "550" still finds Fight Club!
+  const y1917 = await searchCandidates(tmdb, 'movie', '1917');
+  assert.equal(y1917[0]?.id, '530915');
+  const id550 = await searchCandidates(tmdb, 'movie', '550');
+  assert.equal(id550[0]?.id, '550');
+});

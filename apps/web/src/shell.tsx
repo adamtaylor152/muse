@@ -364,13 +364,53 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   useEffect(() => {
     const term = q.trim();
     if (!catalog?.live || term.length < 2 || term.startsWith('#')) return setRemote([]);
+    let live = true;
     const t = setTimeout(() => {
-      type R = { results: (Parameters<typeof fromTmdb>[0] & { media_type: string })[] };
-      tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
-        .then((r) => setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 6).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv'))))
-        .catch(() => setRemote([]));
+      type TmdbRow = Parameters<typeof fromTmdb>[0] & { media_type?: string; release_date?: string; first_air_date?: string; popularity?: number };
+      type R = { results: TmdbRow[] };
+      const maxYear = new Date().getFullYear() + 2;
+      const ym = term.match(/^(.*?)(?:[\s,–—-]+)?[(\[]?\s*((?:19|20)\d{2})\s*[)\]]?$/);
+      const yNum = ym ? Number(ym[2]) : null;
+      const cleanQ = ym ? ym[1]!.replace(/[\s,–—-]+$/, '').trim() : '';
+      const hasYear = Boolean(ym && cleanQ.length >= 2 && yNum !== null && yNum >= 1900 && yNum <= maxYear);
+
+      if (!hasYear) {
+        tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
+          .then((r) => {
+            if (!live) return;
+            setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 6).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv')));
+          })
+          .catch(() => { if (live) setRemote([]); });
+        return;
+      }
+
+      void Promise.all([
+        tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`).catch(() => ({ results: [] })),
+        tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`).catch(() => ({ results: [] })),
+        tmdb<R>(`/search/multi?query=${encodeURIComponent(cleanQ)}`).catch(() => ({ results: [] })),
+      ]).then(([mYear, tYear, multi]) => {
+        if (!live) return;
+        const merged: { row: TmdbRow; kind: 'movie' | 'tv'; rank: number }[] = [];
+        const seen = new Set<string>();
+        const push = (row: TmdbRow, kind: 'movie' | 'tv') => {
+          const key = `${kind}:${row.id}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          const yr = Number((row.release_date || row.first_air_date || '').slice(0, 4)) || null;
+          const titleHasYear = new RegExp(`\\b${yNum}\\b`).test(row.title ?? row.name ?? '');
+          const exactYear = yr === yNum ? 2 : titleHasYear ? 2 : yr !== null && Math.abs(yr - yNum!) <= 1 ? 1 : 0;
+          merged.push({ row, kind, rank: exactYear * 1000 + (row.popularity ?? 0) });
+        };
+        for (const r of mYear.results) push(r, 'movie');
+        for (const r of tYear.results) push(r, 'tv');
+        for (const r of multi.results) {
+          if (r.media_type === 'movie' || r.media_type === 'tv') push(r, r.media_type);
+        }
+        merged.sort((a, b) => b.rank - a.rank);
+        setRemote(merged.slice(0, 6).map((x) => fromTmdb(x.row, x.kind)));
+      });
     }, 250);
-    return () => clearTimeout(t);
+    return () => { live = false; clearTimeout(t); };
   }, [q, catalog?.live]);
 
   useEffect(() => {

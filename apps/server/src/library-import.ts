@@ -748,8 +748,18 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
   const looksLikeRelease = /\.\d{4}\.|_\d{4}_|\b(?:2160p|1080p|720p|480p|bluray|web-?dl|webrip|remux|hdtv|x264|x265|hevc|s\d{2}e\d{2})\b/i.test(work);
   if (looksLikeRelease || year === null) {
     const parsed = parse(work);
-    if (year === null && parsed.year && parsed.title.length >= 2) {
-      year = parsed.year;
+    const parsedYearValid = parsed.year !== undefined && parsed.year >= 1900 && parsed.year <= maxYear;
+    if (year === null && parsedYearValid && parsed.title.length >= 2) {
+      // If the year was a bare trailing 4-digit number with no release tags (e.g. "Wonder Woman 1984"),
+      // keep the full unstripped title as an altTitle so in-title years still match if year-filtered search misses.
+      const bareTrailingYear = !looksLikeRelease && new RegExp(`\\s${parsed.year}\\s*$`).test(work.trim());
+      if (bareTrailingYear) {
+        const fullUnstripped = stripSplitPartSuffix(
+          work.replace(EDITION_NOISE, ' ').replace(TECH_NOISE, ' ').replace(/[._]/g, ' ').replace(/\s+/g, ' ').trim(),
+        );
+        if (fullUnstripped.length >= 4) altTitles.push(fixTrailingArticle(fullUnstripped));
+      }
+      year = parsed.year!;
       work = parsed.title;
     } else if (looksLikeRelease && parsed.title.length >= 2) {
       work = parsed.title;
@@ -964,8 +974,13 @@ export function scoreTmdbCandidate(
   }
 
   const effectiveYear = query.year ?? query.nfoYear ?? null;
+  // When the year itself is literally part of both query and candidate titles (e.g. "Wonder Woman 1984 (2020)"),
+  // don't penalize the candidate for a release-year delta against the title's embedded year.
+  const yearIsInTitle = effectiveYear !== null
+    && new RegExp(`\\b${effectiveYear}\\b`).test(bestQuery)
+    && new RegExp(`\\b${effectiveYear}\\b`).test(bestCand);
   let yearDelta: number | null = null;
-  if (effectiveYear !== null && candYear !== null) {
+  if (effectiveYear !== null && candYear !== null && !yearIsInTitle) {
     yearDelta = Math.abs(effectiveYear - candYear);
     if (yearDelta === 0) {
       score += 25;
@@ -981,7 +996,7 @@ export function scoreTmdbCandidate(
     } else {
       score -= 26;
     }
-  } else if (effectiveYear === null && candYear !== null) {
+  } else if ((effectiveYear === null || yearIsInTitle) && candYear !== null) {
     score += 4;
   }
 
@@ -3092,9 +3107,10 @@ export async function searchCandidates(
   const type = kind === 'movie' ? 'movie' : 'tv';
   const cache = createMatchCache();
 
-  const tmdbId = q.match(/^(?:tmdb[:#-]?)?(\d{1,8})$/i)?.[1];
-  if (tmdbId) {
-    const d = await cachedTmdbDetail(tmdb, cache, type, tmdbId);
+  const maxYear = new Date().getFullYear() + 2;
+  const explicitTmdbId = q.match(/^tmdb[:#-]?(\d{1,8})$/i)?.[1];
+  if (explicitTmdbId) {
+    const d = await cachedTmdbDetail(tmdb, cache, type, explicitTmdbId);
     if (d) return [toTmdbCandidate(d, kind, 100)];
   }
   const imdbId = q.match(/^(?:imdb[:#-]?)?(tt\d{6,10})$/i)?.[1]?.toLowerCase();
@@ -3122,18 +3138,108 @@ export async function searchCandidates(
     }
   }
 
-  const yearMatch = q.match(/^(.*?)\s*\(?((?:19|20)\d{2})\)?$/);
-  const queryTitle = yearMatch && yearMatch[1]!.trim().length >= 2 ? yearMatch[1]!.trim() : q;
-  const queryYear = yearMatch && yearMatch[1]!.trim().length >= 2 ? Number(yearMatch[2]) : null;
+  // Bare numeric queries (e.g. "1917", "300", "2012", or a pasted TMDB ID like "550"):
+  // search TMDB by title first and also include the direct ID lookup when not a realistic release year.
+  if (/^\d{1,8}$/.test(q)) {
+    const asNum = Number(q);
+    const looksLikeYearTitle = q.length === 4 && asNum >= 1900 && asNum <= maxYear;
+    const [titleHits, directHit] = await Promise.all([
+      cachedTmdbSearch(tmdb, cache, type, q, null),
+      looksLikeYearTitle ? Promise.resolve(null) : cachedTmdbDetail(tmdb, cache, type, q),
+    ]);
+    const scoredTitleHits = titleHits
+      .map((r) => {
+        const s = scoreTmdbCandidate({ title: q, altTitles: [], year: null, country: null }, r, kind);
+        return toTmdbCandidate(r, kind, s.score);
+      })
+      .sort((a, b) => b.score - a.score);
+    const out: MatchCandidate[] = [];
+    const seenIds = new Set<string>();
+    for (const c of scoredTitleHits) {
+      if (!seenIds.has(c.id)) { seenIds.add(c.id); out.push(c); }
+    }
+    if (directHit && !seenIds.has(String(directHit.id))) {
+      // Exact numeric title matches (like "300") stay ahead of an unrelated ID match,
+      // while pasting a bare TMDB ID (like "550") puts the ID match at the top.
+      const idCand = toTmdbCandidate(directHit, kind, scoredTitleHits[0]?.score && scoredTitleHits[0].score >= 85 ? 84 : 100);
+      if (idCand.score === 100) out.unshift(idCand);
+      else out.push(idCand);
+    }
+    return out.slice(0, 12);
+  }
 
-  const rows = await cachedTmdbSearch(tmdb, cache, type, queryTitle, queryYear);
-  const fallback = queryYear && rows.length < 3 ? await cachedTmdbSearch(tmdb, cache, type, queryTitle, null) : [];
+  // Parse trailing or embedded years cleanly across all common formats:
+  // "The Thing 1982", "The Thing (1982)", "The Thing [1982]", "The Thing - 1982", "8b. Title - Part 2 of 2 (2021 - 1080p)".
+  const trailingYearMatch = q.match(/^(.*?)(?:[\s,–—-]+)?[(\[]?\s*((?:19|20)\d{2})\s*[)\]]?$/);
+  const trailingYearNum = trailingYearMatch ? Number(trailingYearMatch[2]) : null;
+  const hasValidTrailingYear = Boolean(
+    trailingYearMatch
+    && trailingYearMatch[1]!.replace(/[\s,–—-]+$/, '').trim().length >= 2
+    && trailingYearNum !== null
+    && trailingYearNum >= 1900
+    && trailingYearNum <= maxYear,
+  );
+  const trailingWasBracketed = Boolean(trailingYearMatch && /[(\[]\s*(?:19|20)\d{2}\s*[)\]]$/.test(q));
+
+  let queryTitle = hasValidTrailingYear
+    ? trailingYearMatch![1]!.replace(/[\s,–—-]+$/, '').trim()
+    : q;
+  let queryYear: number | null = hasValidTrailingYear ? trailingYearNum : null;
+
+  // Also parse messy pasted filenames (e.g. "8b. ZACK SNYDER's Justice League - Part 2 of 2 (2021 - 1080p BluRay)").
+  const metaCleaned = extractFolderMeta(q, kind);
+  if (queryYear === null && metaCleaned.year !== null) queryYear = metaCleaned.year;
+  if (metaCleaned.title && metaCleaned.title.toLowerCase() !== queryTitle.toLowerCase() && metaCleaned.title.length >= 2) {
+    // Prefer the cleaned title when the raw query had folder/release noise, numbering prefixes, or split-part markers.
+    const hadNoise = metaCleaned.year !== null && !hasValidTrailingYear
+      || stripOrderPrefix(queryTitle).hadPrefix
+      || stripSplitPartSuffix(queryTitle) !== queryTitle
+      || /[[\]()]/.test(queryTitle);
+    if (hadNoise) queryTitle = metaCleaned.title;
+  }
+
+  const altQueryTitles: string[] = [];
+  if (hasValidTrailingYear && !trailingWasBracketed) altQueryTitles.push(q);
+  if (metaCleaned.title && canonicalize(metaCleaned.title) !== canonicalize(queryTitle)) altQueryTitles.push(metaCleaned.title);
+
+  // Query BOTH with the extracted year AND without the year in parallel so exact release years match immediately
+  // while festival ±1 year offsets or remakes/re-releases are never lost to an empty year-filtered response.
+  const searchPromises: Promise<TmdbSearchRow[]>[] = [
+    queryYear ? cachedTmdbSearch(tmdb, cache, type, queryTitle, queryYear) : Promise.resolve([]),
+    cachedTmdbSearch(tmdb, cache, type, queryTitle, null),
+  ];
+  if (hasValidTrailingYear && !trailingWasBracketed) {
+    // Handles titles whose name literally ends in a year (e.g. "Wonder Woman 1984").
+    searchPromises.push(cachedTmdbSearch(tmdb, cache, type, q, null));
+  }
+  const resultLists = await Promise.all(searchPromises);
   const deduped = new Map<number, TmdbSearchRow>();
-  for (const r of [...rows, ...fallback]) if (!deduped.has(r.id)) deduped.set(r.id, r);
-  return [...deduped.values()].slice(0, 12).map((r) => {
-    const s = scoreTmdbCandidate({ title: queryTitle, altTitles: [], year: queryYear, country: null }, r, kind);
-    return toTmdbCandidate(r, kind, s.score);
-  });
+  for (const list of resultLists) {
+    for (const r of list) if (!deduped.has(r.id)) deduped.set(r.id, r);
+  }
+
+  // Fallback for plain leading list numbers ("1 Iron Man 2008") if primary search returned nothing.
+  if (!deduped.size) {
+    const looseNum = queryTitle.match(LOOSE_LEADING_NUMBER_RE)?.[1]?.trim();
+    if (looseNum && looseNum.length >= 3 && /[a-z]{2}/i.test(looseNum)) {
+      altQueryTitles.push(looseNum);
+      const [yRows, anyRows] = await Promise.all([
+        queryYear ? cachedTmdbSearch(tmdb, cache, type, looseNum, queryYear) : Promise.resolve([]),
+        cachedTmdbSearch(tmdb, cache, type, looseNum, null),
+      ]);
+      for (const r of [...yRows, ...anyRows]) if (!deduped.has(r.id)) deduped.set(r.id, r);
+    }
+  }
+
+  // Score ALL candidates BEFORE slicing and sort highest-scoring matches first so the requested year ranks #1!
+  return [...deduped.values()]
+    .map((r) => {
+      const s = scoreTmdbCandidate({ title: queryTitle, altTitles: altQueryTitles, year: queryYear, country: metaCleaned.country }, r, kind);
+      return { cand: toTmdbCandidate(r, kind, s.score), votes: r.vote_count ?? 0, pop: r.popularity ?? 0 };
+    })
+    .sort((a, b) => b.cand.score - a.cand.score || b.votes - a.votes || b.pop - a.pop)
+    .slice(0, 12)
+    .map((x) => x.cand);
 }
 
 // ---------- Safe Server Folder Browser ----------
