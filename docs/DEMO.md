@@ -34,7 +34,7 @@ Start each server below in its own terminal (or background process when running 
 
    # Terminal 2 — preview-server (port 4110)
    set -a; . ./.env; set +a
-   DATABASE_URL="${DATABASE_URL%/*}/muse_preview" MUSE_PLEX_TV_URL=http://127.0.0.1:4180/plextv PORT=4110 node apps/server/src/main.ts
+   DATABASE_URL="${DATABASE_URL%/*}/muse_preview" MUSE_SECRET_KEY=muse-preview-throwaway-secret-key MUSE_PLEX_TV_URL=http://127.0.0.1:4180/plextv PORT=4110 node apps/server/src/main.ts
 
    # Terminal 3 — preview-web (port 5176)
    MUSE_API=http://127.0.0.1:4110 pnpm --filter @muse/web exec vite --port 5176 --strictPort --bypass-lock
@@ -45,6 +45,7 @@ Good pages to check: a movie with a 4K file (Dune: Part Two, `/#/title/movie-693
 
 Things to know:
 
+- **The preview has its own encryption key.** The seed script and `preview-server` both set `MUSE_SECRET_KEY=muse-preview-throwaway-secret-key`, so the stand-in tokens in `muse_preview` open on any checkout. Start the server without it and the indexer, download client, media server and watchlist requests fail with "Internal error".
 - **Reseeding recreates the database**, so restart `preview-server` afterwards and sign in again (every session is gone).
 - **Server code changes need a `preview-server` restart.** Web changes reload on their own (Vite).
 - Files sit where an import would put them, named by the naming format (e.g. `Oppenheimer (2023) [1080p Blu-ray].mkv`). The release name and its facts (codec, audio, group) are kept in the database, as a real import does.
