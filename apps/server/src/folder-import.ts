@@ -8,7 +8,7 @@ import { parseMusic } from '@muse/quality';
 import type pg from 'pg';
 import { ALT_TITLES_SQL, AUDIO, importFile, qualityLabel, refreshHook, VIDEO, workInfo, type ImportMode } from './acquire.ts';
 import { logActivity, raise } from './jobs.ts';
-import { canonicalize, stripMoviePackPrefix, stripOrderPrefix, stripSplitPartSuffix } from './library-import.ts';
+import { canonicalize, extractAfterDashFallback, stripMoviePackPrefix, stripOrderPrefix, stripSplitPartSuffix } from './library-import.ts';
 import { mapMusicFiles } from './music.ts';
 
 export type Proposal = {
@@ -138,11 +138,8 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
       if (pack.packName && cleaned && byTitle.has(norm(`${pack.packName} ${cleaned}`))) return norm(`${pack.packName} ${cleaned}`);
       const loose = cleaned.match(/^\s*(?!007\b)\d{1,3}\s+(.+)$/)?.[1]?.trim();
       if (loose && byTitle.has(norm(loose))) return norm(loose);
-      const dashParts = cleaned.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
-      if (dashParts.length >= 2) {
-        const tail = stripOrderPrefix(dashParts.at(-1)!).stripped;
-        if (tail && byTitle.has(norm(tail))) return norm(tail);
-      }
+      const afterDash = extractAfterDashFallback(cleaned);
+      if (afterDash && byTitle.has(norm(afterDash))) return norm(afterDash);
       return undefined;
     };
     const named = sources.find((p) => Boolean(resolveTitleHit(p.title)));

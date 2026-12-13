@@ -1542,3 +1542,107 @@ test('Expanded TV, Movie, and Music schemas: year seasons, context episodes, TV 
   });
   assert.equal(extractFolderMeta('Classic Artist_ADMIN_Feb-02-014445-2018_Conflict', 'music').title, 'Classic Artist');
 });
+
+test('Tight-hyphen network/studio/category prefixes (Hallmark-, Movie-, Lifetime-, ION-, UP-, Specials-) & custom tight-hyphen fallback', async () => {
+  // 1. Known network/studio/category tight-hyphen prefixes + pasted video extensions
+  assert.deepEqual(extractFolderMeta('Hallmark-Hats Off to Christmas! [2013].mkv', 'movie'), {
+    title: 'Hats Off to Christmas!', year: 2013, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('Movie-Deck The Halls [2006]', 'movie'), {
+    title: 'Deck The Halls', year: 2006, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('Lifetime-Winter Romance [2014]', 'movie'), {
+    title: 'Winter Romance', year: 2014, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('ION-Winter Mystery [2014]', 'movie'), {
+    title: 'Winter Mystery', year: 2014, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('ABC Family-Winter Adventure [2013]', 'movie'), {
+    title: 'Winter Adventure', year: 2013, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('UP-Holiday Miracle [2013]', 'movie'), {
+    title: 'Holiday Miracle', year: 2013, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('NBC-Holiday Special [1993]', 'movie'), {
+    title: 'Holiday Special', year: 1993, country: null, altTitles: [],
+  });
+  assert.equal(extractFolderMeta('Specials-Winter Classic', 'movie').title, 'Winter Classic');
+  assert.deepEqual(extractFolderMeta('01. Hallmark-Hats Off to Christmas! [2013]', 'movie'), {
+    title: 'Hats Off to Christmas!', year: 2013, country: null, altTitles: [],
+  });
+
+  // 2. Real hyphenated movie titles must NEVER be broken
+  assert.equal(extractFolderMeta('The Best of The New Scooby-Doo Movies (2006)', 'movie').title, 'The Best of The New Scooby-Doo Movies');
+  assert.equal(extractFolderMeta('Spider-Man 2 (2004)', 'movie').title, 'Spider-Man 2');
+  assert.equal(extractFolderMeta('Half-Life (2001)', 'movie').title, 'Half-Life');
+  assert.equal(extractFolderMeta('Two-Factor (2020)', 'movie').title, 'Two-Factor');
+  assert.equal(extractFolderMeta('Up (2009)', 'movie').title, 'Up');
+
+  // 3. End-to-end auto-match & manual search (including unknown custom tight-hyphen prefix fallback)
+  const catalog = [
+    { id: 245001, title: 'Hats Off to Christmas!', release_date: '2013-12-14', popularity: 12, vote_count: 85 },
+    { id: 13197, title: 'Deck the Halls', release_date: '2006-11-22', popularity: 35, vote_count: 900 },
+  ];
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      const y = u.searchParams.get('year');
+      const results = catalog.filter((m) => {
+        const hit = m.title.toLowerCase().includes(q) || q === m.title.toLowerCase();
+        const yearOk = !y || m.release_date.startsWith(y);
+        return hit && yearOk;
+      });
+      return new Response(JSON.stringify({ results }), { headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const hallmarkMeta = extractFolderMeta('Hallmark-Hats Off to Christmas! [2013].mkv', 'movie');
+  const m1 = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: hallmarkMeta.title,
+    parsedYear: hallmarkMeta.year,
+    parsedCountry: null,
+    altTitles: hallmarkMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  }, createMatchCache());
+  assert.equal(m1.confidence, 'exact');
+  assert.equal(m1.match?.id, '245001');
+
+  const moviePrefixMeta = extractFolderMeta('Movie-Deck The Halls [2006]', 'movie');
+  const m2 = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: moviePrefixMeta.title,
+    parsedYear: moviePrefixMeta.year,
+    parsedCountry: null,
+    altTitles: moviePrefixMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  }, createMatchCache());
+  assert.equal(m2.confidence, 'exact');
+  assert.equal(m2.match?.id, '13197');
+
+  // Unknown custom tight-hyphen prefix ("HolidayPack-Hats Off to Christmas! [2013]") rescued via tight-hyphen fallback
+  const customMeta = extractFolderMeta('HolidayPack-Hats Off to Christmas! [2013]', 'movie');
+  const m3 = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: customMeta.title,
+    parsedYear: customMeta.year,
+    parsedCountry: null,
+    altTitles: customMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  }, createMatchCache());
+  assert.ok(m3.confidence === 'exact' || m3.confidence === 'high');
+  assert.equal(m3.match?.id, '245001');
+
+  // Manual search box with pasted filename & custom tight-hyphen prefix
+  const s1 = await searchCandidates(tmdb, 'movie', 'Hallmark-Hats Off to Christmas! [2013].mkv');
+  assert.equal(s1[0]?.id, '245001');
+  const s2 = await searchCandidates(tmdb, 'movie', 'Movie-Deck The Halls [2006]');
+  assert.equal(s2[0]?.id, '13197');
+  const s3 = await searchCandidates(tmdb, 'movie', 'HolidayPack-Hats Off to Christmas! [2013]');
+  assert.equal(s3[0]?.id, '245001');
+});
