@@ -237,14 +237,18 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me/, /^\/api\/push\//, /^\/api\/movie-night\//];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
   app.addHook('onRequest', async (req, reply) => {
-    if (!req.url.startsWith('/api/')) return;
+    // The router percent-decodes the path before matching, so decide on the decoded path and the matched route:
+    // a raw-prefix test would let /%61pi/users through unauthenticated.
+    const raw = req.url.split('?')[0]!;
+    let path = raw;
+    try { path = decodeURI(raw); } catch { /* the router answers a malformed path itself */ }
+    if (!path.startsWith('/api/') && !req.routeOptions.url?.startsWith('/api/')) return;
     req.user = await userFor(db, req);
-    const path = req.url.split('?')[0]!;
     if (PUBLIC.some((p) => p.test(path))) return;
     if (!req.user) {
       const n = await userCount(db);
@@ -362,7 +366,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.post<{ Body: { username: string; password: string } }>('/api/auth/login', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string' }, password: { type: 'string' } } } },
   }, async (req, reply) => {
-    const { rows: [u] } = await db.query<{ id: string; password_hash: string | null }>(`select id, password_hash from app_user where lower(username) = lower($1) or lower(email) = lower($1)`, [req.body.username]);
+    const { rows: [u] } = await db.query<{ id: string; password_hash: string | null }>(
+      // Emails aren't unique (a linked Plex account can share one): take an account that has a password, the username match first.
+      `select id, password_hash from app_user where (lower(username) = lower($1) or lower(email) = lower($1)) and password_hash is not null
+       order by (lower(username) = lower($1)) desc, created_at limit 1`, [req.body.username]);
     if (!u || !(await checkPassword(req.body.password, u.password_hash))) return reply.code(401).send({ error: 'Wrong username or password' });
     await startSession(db, reply, u.id);
     return { ok: true };
@@ -967,9 +974,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   const patchBody = { ...userBody, properties: { ...userBody.properties, avatar, plexId: { type: ['string', 'null'], maxLength: 40 }, jellyfinId: { type: ['string', 'null'], maxLength: 64 } } } as const;
   app.post<{ Body: { username: string; email?: string; password?: string; roles?: string[]; ratingCap?: string; quota?: object } }>('/api/users', { schema: { body: { ...userBody, required: ['username'] } } }, async (req, reply) => {
     const b = req.body;
-    const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota) values ($1, $2, $3, $4, $5, $6) returning id`,
-      [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}]);
-    return reply.code(201).send(u);
+    try {
+      const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota) values ($1, $2, $3, $4, $5, $6) returning id`,
+        [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}]);
+      return reply.code(201).send(u);
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: 'That username is taken.' });
+      throw e;
+    }
   });
   type UserPatch = { username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
   app.patch<{ Params: { id: string }; Body: UserPatch }>('/api/users/:id', { schema: { body: patchBody } }, async (req, reply) => {

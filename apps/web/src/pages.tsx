@@ -854,10 +854,12 @@ export function Title() {
     setDetails(undefined);
     setRefused(undefined);
     if (!c?.live || !/^\d+$/.test(tmdbId ?? '')) return;
+    let live = true; // a slower answer for the previous title must not land on this one
     // One call: the title assembled from every provider (TMDB details, cast, related titles, IDs, trailers, age ratings,
     // streaming services, plus IMDb / Rotten Tomatoes / Metacritic scores and TVDB's facts).
-    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`).then(setDetails)
-      .catch((e: Error) => { if (/limit of/.test(e.message)) setRefused(e.message); });
+    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`).then((d) => { if (live) setDetails(d); })
+      .catch((e: Error) => { if (live && /limit of/.test(e.message)) setRefused(e.message); });
+    return () => { live = false; };
   }, [type, tmdbId, c?.live]);
 
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);

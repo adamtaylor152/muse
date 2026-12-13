@@ -209,7 +209,7 @@ export async function assembleTitle(db: pg.Pool, kind: Kind, requested: number, 
 }
 
 async function rawOmdb(imdbId: string, key: string, f: typeof fetch): Promise<Omdb & { Title?: string; Year?: string; Runtime?: string }> {
-  const res = await f(`https://www.omdbapi.com/?i=${imdbId}&plot=full&apikey=${encodeURIComponent(key)}`);
+  const res = await f(`https://www.omdbapi.com/?i=${imdbId}&plot=full&apikey=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw Object.assign(new Error('OMDb request failed'), { status: res.status });
   return res.json();
 }

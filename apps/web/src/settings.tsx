@@ -2640,8 +2640,8 @@ function Backup() {
     setBusy(true);
     try {
       const res = await fetch('api/backup/restore', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
-      const r = (await res.json()) as { error?: string; safetyBackup?: string };
-      if (!res.ok) throw new Error(r.error);
+      const r = (await res.json().catch(() => ({}))) as { error?: string; safetyBackup?: string };
+      if (!res.ok) throw new Error(r.error || `Restore failed (${res.status})`);
       toast(`Restored. The previous state was saved to ${r.safetyBackup}.`);
       setTimeout(() => location.reload(), 1500);
     } catch (e) {
@@ -2660,7 +2660,7 @@ function Backup() {
           <a className="pill pill-white" href="api/backup" download>Download backup</a>
           <label className="pill pill-glass file-pick">
             {busy ? 'Restoring…' : 'Restore from a file'}
-            <input type="file" accept=".dump" disabled={busy} onChange={(e) => e.target.files?.[0] && restore(e.target.files[0])} />
+            <input type="file" accept=".dump" disabled={busy} onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void restore(file); }} />
           </label>
         </>
       }

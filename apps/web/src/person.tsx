@@ -20,7 +20,9 @@ export function PersonPage() {
     setPerson(undefined);
     setMore(false);
     if (!/^\d+$/.test(id)) return setPerson(null);
-    tmdb<Person>(`/person/${id}?append_to_response=combined_credits`).then(setPerson).catch(() => setPerson(null));
+    let live = true;
+    tmdb<Person>(`/person/${id}?append_to_response=combined_credits`).then((p) => { if (live) setPerson(p); }).catch(() => { if (live) setPerson(null); });
+    return () => { live = false; };
   }, [id]);
 
   if (person === undefined && (c?.live ?? true)) return <div className="hero hero-loading" aria-busy="true" />;

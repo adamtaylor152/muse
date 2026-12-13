@@ -700,7 +700,11 @@ let crossfadeTimer: ReturnType<typeof setInterval> | null = null;
 let crossfadingFromEl: HTMLAudioElement | null = null;
 let activeAnnounceCount = 0;
 let previewSeq = 0;
-let scrobbledSeq = -1;
+let scrobbledFileId: string | null = null;
+// The shuffled pick for the current track, so preload, crossfade and "ended" all agree on what plays next.
+let shufflePick: { from: number; len: number; to: number } | null = null;
+// The deck source a crossfade was last started from: one attempt per track, not one per timeupdate.
+let crossfadeTriedSrc = '';
 let lastPresenceAt = 0;
 let lastPresenceSig = '';
 let mediaSessionBound = false;
@@ -850,11 +854,13 @@ function syncMediaSession(state: PlayerState | null) {
 
 function maybeScrobbleCurrent(curSec: number, durSec: number, forceEnd = false) {
   if (!previewState || !previewState.isFullTrack || !previewState.fileId) return;
-  if (scrobbledSeq === previewSeq) return;
+  // Keyed on the file, not previewSeq (which also changes on a remote pause or a failed crossfade); a restart from the top is a new play.
+  if (curSec < 2) scrobbledFileId = null;
+  if (scrobbledFileId === previewState.fileId) return;
   const threshold = durSec > 0 ? Math.max(5, Math.min(30, durSec * 0.5)) : 30;
   if (!forceEnd && curSec < threshold) return;
   if (forceEnd && curSec < 5) return;
-  scrobbledSeq = previewSeq;
+  scrobbledFileId = previewState.fileId;
   const { fileId, title, artist, album } = previewState;
   const playId = generatePlayId();
   const payload = {
@@ -916,10 +922,12 @@ function resolveNextQueueIndex(state: PlayerState, manual = false): number {
   if (len <= 0) return -1;
   if (!manual && playerPrefs.repeat === 'one') return state.queueIndex;
   if (playerPrefs.shuffle && len > 1) {
+    if (shufflePick?.from === state.queueIndex && shufflePick.len === len) return shufflePick.to;
     let pick = state.queueIndex;
     for (let tries = 0; tries < 6 && pick === state.queueIndex; tries++) {
       pick = Math.floor(Math.random() * len);
     }
+    shufflePick = { from: state.queueIndex, len, to: pick };
     return pick;
   }
   if (state.queueIndex + 1 < len) return state.queueIndex + 1;
@@ -981,7 +989,7 @@ function attachAudioListeners(el: HTMLAudioElement) {
       : Math.max(10, playerPrefs.crossfadeSec + 4);
     if (remaining <= preloadWindow) maybePreloadNext(previewState);
     // Smooth dual-deck crossfade or Plexamp-style Sweet Fades when configured and next full track is ready.
-    if (!crossfadeTimer && previewState.playing && remaining > 0.35 && el === audioEl) {
+    if (!crossfadeTimer && crossfadeTriedSrc !== el.src && previewState.playing && remaining > 0.35 && el === audioEl) {
       const nextIdx = resolveNextQueueIndex(previewState, false);
       const nextTrack = nextIdx >= 0 ? previewState.queue[nextIdx] : undefined;
       if (nextTrack?.fileId && nextIdx !== previewState.queueIndex) {
@@ -993,6 +1001,7 @@ function attachAudioListeners(el: HTMLAudioElement) {
           fadeSecToUse = playerPrefs.crossfadeSec;
         }
         if (fadeSecToUse > 0) {
+          crossfadeTriedSrc = el.src;
           void crossfadeToIndex(previewState.queue, nextIdx, fadeSecToUse, {
             lyricsOpen: previewState.lyricsOpen,
             queueOpen: previewState.queueOpen,

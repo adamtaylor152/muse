@@ -279,6 +279,7 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       genres?: string[];
       maxRuntimeMinutes?: number;
       unwatchedByAll?: boolean;
+      excludeWorkIds?: string[];
       seed?: number;
       limit?: number;
     };
@@ -293,6 +294,7 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
           genres: { type: 'array', maxItems: 10, items: { type: 'string', maxLength: 50 } },
           maxRuntimeMinutes: { type: 'integer', minimum: 15, maximum: 600 },
           unwatchedByAll: { type: 'boolean' },
+          excludeWorkIds: { type: 'array', maxItems: 200, items: { type: 'string', format: 'uuid' } },
           seed: { type: 'integer' },
           limit: { type: 'integer', minimum: 1, maximum: 20 },
         },
@@ -333,7 +335,8 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
     const kinds = b.kind === 'movie' ? ['movie'] : b.kind === 'series' ? ['series'] : ['movie', 'series'];
     const wantedGenres = [...new Set((b.genres ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean))];
     const unwatchedByAll = b.unwatchedByAll ?? true;
-    const excludeWatched = unwatchedByAll ? [...watchedSet] : [];
+    // excludeWorkIds: titles the room already said "not this one" to tonight.
+    const excludeWatched = [...(unwatchedByAll ? watchedSet : []), ...(b.excludeWorkIds ?? [])];
 
     const { rows: pool } = await db.query<LibraryPickRow>(
       `select w.id, w.kind, w.title, w.year, coalesce(w.genres, '{}') as genres,
@@ -436,8 +439,9 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       return list ? new Set(list) : null;
     })();
 
-    const { rows: works } = await db.query<{ id: string; title: string; year: number | null; kind: string; certification: string | null }>(
+    const { rows: works } = await db.query<{ id: string; title: string; year: number | null; kind: string; certification: string | null; posterPath: string | null }>(
       `select w.id, w.title, w.year, w.kind,
+              coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as "posterPath",
               coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as certification
        from work w
        left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
@@ -456,7 +460,7 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       }
     }
 
-    const candidates = works.map((w) => ({ workId: w.id, title: w.title, year: w.year, kind: w.kind }));
+    const candidates = works.map((w) => ({ workId: w.id, title: w.title, year: w.year, kind: w.kind, posterPath: w.posterPath }));
     const { rows: [session] } = await db.query<{ id: string; title: string; created_at: Date }>(
       `insert into movie_night_session (title, created_by, participant_ids, candidates) values ($1, $2, $3, $4) returning id, title, created_at`,
       [req.body.title?.trim() || 'Movie Night', req.user?.id ?? null, participantIds, JSON.stringify(candidates)],

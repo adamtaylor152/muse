@@ -87,12 +87,16 @@ async function discoverLmsServers(timeoutMs = 1500): Promise<Array<{ host: strin
     sock.on('error', () => { clearTimeout(timer); finish(); });
     sock.on('message', (msg, rinfo) => {
       if (msg.length < 2 || msg[0] !== 0x45) return; // 'E' response
-      const text = msg.subarray(1).toString('utf8');
-      const portMatch = /JSON(\d+)/.exec(text);
-      const nameMatch = /NAME([^\x00]+)/.exec(text);
-      const httpPort = portMatch?.[1] ? Number(portMatch[1]) : 9000;
+      // The reply is TLV: a 4-character tag, one length byte, then the value.
+      const tlv: Record<string, string> = {};
+      for (let i = 1; i + 5 <= msg.length;) {
+        const len = msg[i + 4]!;
+        tlv[msg.toString('latin1', i, i + 4)] = msg.toString('utf8', i + 5, i + 5 + len);
+        i += 5 + len;
+      }
+      const httpPort = /^\d+$/.test(tlv.JSON ?? '') ? Number(tlv.JSON) : 9000;
       const key = `${rinfo.address}:${httpPort}`;
-      found.set(key, { host: rinfo.address, port: httpPort, name: nameMatch?.[1]?.trim() || `Lyrion (${rinfo.address})` });
+      found.set(key, { host: rinfo.address, port: httpPort, name: tlv.NAME?.trim() || `Lyrion (${rinfo.address})` });
     });
     sock.bind(0, () => {
       try {

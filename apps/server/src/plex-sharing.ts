@@ -59,7 +59,8 @@ const jfSaidNo = (e: unknown, label = 'Jellyfin/Emby') => {
 /** Maps MUSE rating cap strings to Jellyfin/Emby numeric US MaxParentalRating scores. */
 export function ratingCapToJellyfinMax(cap: string | null | undefined): number | null {
   if (!cap) return null;
-  const map: Record<string, number> = { G: 1, PG: 5, 'PG-13': 8, R: 9 };
+  // TV caps too: an unmapped cap would create the account with no parental limit at all.
+  const map: Record<string, number> = { G: 1, 'TV-Y': 1, 'TV-G': 1, 'TV-Y7': 4, PG: 5, 'TV-PG': 5, 'PG-13': 8, 'TV-14': 8, R: 9, 'TV-MA': 9, 'NC-17': 10 };
   return map[cap.toUpperCase()] ?? null;
 }
 

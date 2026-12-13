@@ -349,7 +349,8 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
         where p.share_token = $1`,
       [req.params.token],
     );
-    if (!p) return reply.code(404).send({ error: 'Shared playlist not found' });
+    // The link dies when the owner stops sharing (members and the owner can still open it).
+    if (!p || !(await resolveAccess(db, p, req.user)).canView) return reply.code(404).send({ error: 'Shared playlist not found' });
     return fetchPlaylistDetail(db, p, req.user);
   });
 
@@ -367,7 +368,7 @@ export function musicSocialRoutes(app: FastifyInstance, { db }: { db: pg.Pool })
         where p.share_token = $1`,
       [req.params.token],
     );
-    if (!src) return reply.code(404).send({ error: 'Shared playlist not found' });
+    if (!src || !(await resolveAccess(db, src, req.user)).canView) return reply.code(404).send({ error: 'Shared playlist not found' });
     const ownerId = req.user?.id ?? null;
     const title = req.body?.title?.trim() || `${src.title} (Copy)`;
     const client = await db.connect();

@@ -390,7 +390,7 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
 
       let makeDefault = Boolean(req.body?.setDefault);
       if (targetId) {
-        await client.query(`update quality_target set name = $2, config = $3, updated_at = now() where id = $1`, [targetId, targetName, JSON.stringify(config)]);
+        await client.query(`update quality_target set name = $2, config = $3 where id = $1`, [targetId, targetName, JSON.stringify(config)]);
       } else {
         const { rows: [dup] } = await client.query<{ id: string }>(`select id from quality_target where name = $1`, [targetName]);
         if (dup) {

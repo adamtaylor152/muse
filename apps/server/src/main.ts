@@ -123,7 +123,7 @@ app.watchRoots = () => {
   void db.query<RootFolder>(`select id, path, kind from root_folder`).then(({ rows }) => {
     unwatch();
     unwatch = watchRoots(db, rows);
-  });
+  }).catch((e: unknown) => app.log.error(e, 'could not re-arm the folder watcher'));
 };
 if (workerOn) app.watchRoots();
 // Live play recording from every Plex server.

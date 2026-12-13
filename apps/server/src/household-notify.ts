@@ -196,7 +196,7 @@ export type DroppingTodayReport = {
 
 /** Queries monitored movies hitting release/digital date, TV episodes/premieres airing today, and tracked albums dropping today. */
 export async function getDroppingToday(db: pg.Pool, dateIso?: string): Promise<DroppingTodayReport> {
-  const date = dateIso && /^\d{4}-\d{2}-\d{2}$/.test(dateIso) ? dateIso : new Date().toISOString().slice(0, 10);
+  const date = dateIso && /^\d{4}-\d{2}-\d{2}$/.test(dateIso) ? dateIso : new Date().toLocaleDateString('en-CA'); // the server's local day (YYYY-MM-DD), not UTC's
 
   const [moviesRes, episodesRes, albumsRes] = await Promise.all([
     db.query<{ id: string; title: string; year: number | null; digitalDate: string | null }>(
@@ -216,14 +216,14 @@ export async function getDroppingToday(db: pg.Pool, dateIso?: string): Promise<D
     ).catch(() => ({ rows: [] as { id: string; title: string; year: number | null; digitalDate: string | null }[] })),
     db.query<{ workId: string; showTitle: string; season: number; episode: number; episodeTitle: string | null }>(
       `select w.id as "workId", w.title as "showTitle",
-              coalesce(u.season, 1)::int as season,
-              coalesce(u.number, 1)::int as episode,
+              coalesce((u.numbering->'aired'->>'season')::int, 1) as season,
+              coalesce((u.numbering->'aired'->>'episode')::int, 1) as episode,
               u.title as "episodeTitle"
          from unit u
          join work w on w.id = u.work_id
         where u.kind = 'episode' and w.status = 'active' and (w.added_at is not null or w.monitored = true)
           and u.air_date::date = $1::date
-        order by (u.number = 1) desc, w.title, u.season, u.number
+        order by ((u.numbering->'aired'->>'episode')::int = 1) desc nulls last, w.title, (u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int
         limit 40`,
       [date],
     ).catch(() => ({ rows: [] as { workId: string; showTitle: string; season: number; episode: number; episodeTitle: string | null }[] })),

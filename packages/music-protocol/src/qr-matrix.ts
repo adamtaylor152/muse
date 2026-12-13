@@ -258,9 +258,12 @@ export function encodeQrMatrix(text: string): boolean[][] {
   }
 
   // Alignment patterns
+  // Skipped only where they would sit on a finder corner: from version 7 the ones on row/column 6 overlap the timing pattern and are still drawn.
+  const first = spec.align[0];
+  const last = spec.align.at(-1);
   for (const ar of spec.align) {
     for (const ac of spec.align) {
-      if (isFunc[ar]![ac]) continue;
+      if ((ar === first && ac === first) || (ar === first && ac === last) || (ar === last && ac === first)) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;

@@ -3105,7 +3105,8 @@ export async function saveSessionEdits(db: pg.Pool, id: string, patch: SessionEd
     if (patch.selected) Object.assign(s.edits.selected, patch.selected);
     if (patch.perItem) {
       for (const [k, v] of Object.entries(patch.perItem)) {
-        s.edits.perItem[k] = { ...(s.edits.perItem[k] ?? {}), ...v };
+        // null clears a field back to the import default (JSON can't carry undefined).
+        s.edits.perItem[k] = Object.fromEntries(Object.entries({ ...(s.edits.perItem[k] ?? {}), ...v }).filter(([, x]) => x !== null)) as PerItemOverride;
       }
     }
   }
@@ -3846,6 +3847,8 @@ async function computeNamingTargetPath(
     const season = facts.season ?? facts.seasons?.[0] ?? 1;
     const eps = facts.episodes ?? [];
     const showDir = join(rootPath, formatName(naming.seriesFolder, vars, colons) || sanitizeFolder(match.year ? `${match.title} (${match.year})` : match.title));
+    // No episode number in the file name: leave it where it is rather than rename it to a numberless "S01E".
+    if (!eps.length) return { dir: showDir, filePath };
     const seasonDir = join(showDir, formatName(naming.seasonFolder, { ...vars, season }, colons) || `Season ${String(season).padStart(2, '0')}`);
     let fileName = formatName(naming.episodeFile, { ...vars, season, episode: eps[0] }, colons);
     if (eps.length > 1) fileName = fileName.replace(/S\d+E\d+/i, multiEpisode(season, eps, multiStyle));

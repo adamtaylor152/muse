@@ -11,7 +11,11 @@ on:
     branches: [main]
     paths:
       - Dockerfile
+      - docker-entrypoint.sh
       - .dockerignore
+      - apps/**
+      - packages/**
+      - tsconfig.json
       - package.json
       - pnpm-lock.yaml
       - pnpm-workspace.yaml

@@ -140,7 +140,7 @@ export async function plexFriends(token: string, o: TokenOpts = {}): Promise<Ple
 /** Members of the owner's Plex Home, including managed users (who have no email or password of their own). The endpoint only speaks XML. */
 export async function plexHomeUsers(token: string, o: TokenOpts = {}): Promise<PlexHomeUser[]> {
   const url = `${PLEX_TV}/api/home/users`;
-  const res = await (o.fetch ?? fetch)(url, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }) });
+  const res = await (o.fetch ?? fetch)(url, { headers: plexHeaders({ ...o, product: o.product ?? 'MUSE', token }), signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new HttpError(res.status, url, await res.text());
   return [...(await res.text()).matchAll(/<User\b([^>]*)>/g)].map(([, attrs]) => {
     const a = xmlAttrs(attrs!);
@@ -169,7 +169,7 @@ const xmlAttrs = (attrs: string): Record<string, string> =>
 async function plexTvXml(token: string, path: string, o: TokenOpts, method = 'GET', body?: unknown) {
   const url = `${PLEX_TV}${path}`;
   const headers = { ...plexHeaders({ ...o, product: o.product ?? 'MUSE', token }), accept: 'application/xml', ...(body ? { 'content-type': 'application/json' } : {}) };
-  const res = await (o.fetch ?? fetch)(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const res = await (o.fetch ?? fetch)(url, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new HttpError(res.status, url, await res.text());
   return res.text();
 }
@@ -1139,6 +1139,7 @@ export class PlexServer {
       method: 'POST',
       headers: { ...this.#headers(), 'content-type': contentType },
       body: bytes as unknown as BodyInit,
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) throw new HttpError(res.status, url, await res.text());
   }

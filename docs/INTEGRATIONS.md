@@ -162,7 +162,12 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | Variable | Used for |
 |---|---|
 | `DATABASE_URL` | Postgres (required) |
-| `PORT` | Server port |
+| `PORT`, `HOST` | Server port (default 4000) and listen address (default `127.0.0.1`; `0.0.0.0` in Docker) |
+| `WEB_DIR` | Folder of the built web app to serve, when it isn't in the default place |
+| `MUSE_PUBLIC_URL`, `MUSE_LAN_URL` | The address clients should use to reach this server (remote access, mobile pairing, speaker streams, smart-home webhooks) when it can't be worked out from the request |
+| `MUSE_TRUST_PROXY` | `1` trusts reverse-proxy forwarded headers when working out that address |
+| `MUSE_SERVER_NAME` | Name shown to mobile apps when pairing |
+| `MUSE_SNAPCAST_PCM_TARGET` | Snapcast PCM input to play into (a FIFO path such as `/tmp/snapfifo`, or `tcp://host:4953`) |
 | `TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `OPENSUBTITLES_API_KEY` | Provider keys (optional with the aggregator; settings override) |
 | `ACOUSTID_KEY`, `FPCALC` | Audio fingerprinting |
 | `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI` | Optional default Spotify OAuth PKCE Client ID & Redirect URI for the Spotify library/playlist importer (Settings override; never use `http://localhost`, use `127.0.0.1` or `https://`) |
@@ -173,8 +178,8 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `MUSE_CACHE_DIR` | Downloaded posters and photos (defaults to OS cache dir: `~/Library/Caches/Muse 360`, `%LOCALAPPDATA%\Muse360\cache`, or `~/.cache/muse`) |
 | `MUSE_DATA_DIR`, `MUSE_LOG_DIR` | Persistent desktop data/embedded Postgres directory and log directory (OS-standard defaults) |
 | `MUSE_APP_DIR`, `MUSE_BIN_DIR` | Packaged server asset root (`migrations/`, `packs/`, `web/`) and bundled sidecar CLI tools directory |
-| `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing) |
-| `PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
+| `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_FFPLAY`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing) |
+| `PG_BIN`, `MUSE_PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
 | `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |
 | `COOKIE_SECURE` | `true` marks the session cookie Secure |
