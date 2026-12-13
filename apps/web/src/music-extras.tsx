@@ -1991,12 +1991,15 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
     <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer'} role="region" aria-label={`Lyrics for ${track.title}`}>
       <div className="lyrics-drawer-head">
         <div>
-          <strong>{track.title}</strong>
+          {/* Inline, the panel above already shows the title and artist. */}
+          {!inline && <strong>{track.title}</strong>}
           <small className="muted">
-            {' · '}{track.artist}
-            {hasWordSync ? ' · Word-synced ELRC' : parsed.length > 0 ? ' · Synced lyrics' : ''}
-            {lyrics?.source === 'local' ? ' · Local .lrc' : ''}
-            {offsetUnavailable ? ' · Sync offset unavailable' : ''}
+            {[
+              !inline && `${' '}· ${track.artist}`,
+              hasWordSync ? 'Word-synced ELRC' : parsed.length > 0 ? 'Synced lyrics' : '',
+              lyrics?.source === 'local' ? 'Local .lrc' : '',
+              offsetUnavailable ? 'Sync offset unavailable' : '',
+            ].filter(Boolean).join(' · ')}
           </small>
         </div>
         <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>

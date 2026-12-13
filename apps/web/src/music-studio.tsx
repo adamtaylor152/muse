@@ -45,6 +45,23 @@ import { SpotifyImportView, SpotifyMark, spotifyTrackUrlFromTargetId } from './m
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
 
+// One line-icon set for the side rail, drawn like the icons in ui.tsx (24px grid, round caps).
+const RAIL_ICON: Record<string, ReactNode> = {
+  home: <><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V20a1 1 0 0 0 1 1h4.5v-6h3v6H18a1 1 0 0 0 1-1V9.5" /></>,
+  discover: <><circle cx="12" cy="12" r="9" /><path d="m15.5 8.5-2 5-5 2 2-5z" /></>,
+  dj: <><circle cx="12" cy="12" r="2" /><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2" /></>,
+  radio: <><rect x="3" y="8" width="18" height="12" rx="2" /><path d="m7 8 9-5M14 12h4M14 16h4" /><circle cx="8" cy="14" r="2.5" /></>,
+  artists: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></>,
+  albums: <><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="2.5" /></>,
+  songs: <><path d="M9 18V5l10-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="16" cy="16" r="3" /></>,
+  lists: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
+  offline: <><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>,
+  focus: <><rect x="3.5" y="3.5" width="7" height="7" rx="1.8" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.8" /><rect x="3.5" y="13.5" width="7" height="7" rx="1.8" /><rect x="13.5" y="13.5" width="7" height="7" rx="1.8" /></>,
+  wrapped: <><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" /><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" /></>,
+  spotify: <><path d="M4 12h12M12 8l4 4-4 4" /><path d="M20 5v14" /></>,
+  health: <path d="M3 12h4l2.5-6 5 12 2.5-6h4" />,
+};
+
 export type StudioSection =
   | 'home'
   | 'focus'
@@ -1307,10 +1324,10 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
         </div>
       ) : (
         <div className="studio-context-body">
-          <div className="studio-now-card">
+          <div className={`studio-now-card${tab === 'lyrics' ? ' is-large' : ''}`}>
             <button type="button" className="studio-now-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
               {cur.coverUrl ? (
-                <img className="studio-now-art" src={img(cur.coverUrl, { w: 240 })} alt="" />
+                <img key={cur.coverUrl} className="studio-now-art" src={img(cur.coverUrl, { w: 640 })} alt="" />
               ) : (
                 <span className="studio-now-art studio-track-art-ph">♪</span>
               )}
@@ -1336,7 +1353,7 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
           </div>
 
           {tab === 'lyrics' && (
-            <div className="studio-context-scroll">
+            <div className="studio-context-scroll studio-lyrics-scroll">
               <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline />
             </div>
           )}
@@ -1615,37 +1632,33 @@ export function MusicStudio({
         <nav className="studio-rail-nav" aria-label="Music sections">
           {(
             [
-              ['home', '⌂', 'Home'],
-              ['focus', '⊞', 'Focus Library'],
-              ['dj', '〰️', 'Radio & DJs'],
-              ['wrapped', '✨', 'Muse Wrapped'],
-              ['radio', '📻', 'Live Radio'],
-              ['offline', '↓', offlineBundleCount > 0 ? `Offline (${offlineBundleCount})` : 'Offline'],
-              ['discover', '✦', 'Discover'],
-              ['artists', '🎤', 'Artists'],
-              ['albums', '◉', 'Albums'],
-              ['songs', '♪', 'Songs'],
-              ['lists', '☰', 'Lists & charts'],
-              ['spotify', '⇄', 'Import Spotify'],
-              ['health', '✚', 'Health & Mobile'],
+              [null, [['home', 'Home'], ['discover', 'Discover'], ['dj', 'Radio & DJs'], ['radio', 'Live Radio']]],
+              ['Library', [['artists', 'Artists'], ['albums', 'Albums'], ['songs', 'Songs'], ['lists', 'Lists & charts'], ['offline', 'Offline'], ['focus', 'Focus Library']]],
+              ['More', [['wrapped', 'Muse Wrapped'], ['spotify', 'Import Spotify'], ['health', 'Health & Mobile']]],
             ] as const
-          ).map(([id, icon, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`studio-rail-btn${section === id ? ' is-active' : ''}`}
-              aria-current={section === id ? 'page' : undefined}
-              onClick={() => onSelectSection(id)}
-            >
-              <span className="studio-rail-ico" aria-hidden="true">{icon}</span>
-              <span>{label}</span>
-            </button>
+          ).map(([group, items]) => (
+            <div key={group ?? 'top'} className="studio-rail-group" role="group" aria-label={group ?? 'Listen'}>
+              {group && <h2>{group}</h2>}
+              {items.map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`studio-rail-btn${section === id ? ' is-active' : ''}`}
+                  aria-current={section === id ? 'page' : undefined}
+                  onClick={() => onSelectSection(id)}
+                >
+                  <svg className="studio-rail-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{RAIL_ICON[id]}</svg>
+                  <span>{label}</span>
+                  {id === 'offline' && offlineBundleCount > 0 && <span className="studio-rail-count">{offlineBundleCount}</span>}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
 
         <div className="studio-rail-lib">
           <div className="studio-rail-lib-head">
-            <span>Your Library</span>
+            <span>Your library</span>
             <button
               type="button"
               className="queue-icon-btn"
@@ -1681,7 +1694,7 @@ export function MusicStudio({
               <span className="studio-pl-thumb studio-liked-art" aria-hidden="true">♥</span>
               <span className="studio-pl-text">
                 <strong>Liked Songs</strong>
-                <small className="muted">📌 {likedCount} {likedCount === 1 ? 'track' : 'tracks'}</small>
+                <small className="muted">Pinned · {likedCount} {likedCount === 1 ? 'track' : 'tracks'}</small>
               </span>
               <button
                 type="button"
@@ -1712,8 +1725,8 @@ export function MusicStudio({
                   <span className="studio-pl-text">
                     <strong>{p.title}</strong>
                     <small className="muted">
-                      {p.pinned ? '📌 ' : ''}
-                      {p.folderName ? `📁 ${p.folderName} · ` : ''}
+                      {p.pinned ? 'Pinned · ' : ''}
+                      {p.folderName ? `${p.folderName} · ` : ''}
                       {p.trackCount} {p.trackCount === 1 ? 'track' : 'tracks'}
                     </small>
                   </span>
@@ -1732,7 +1745,7 @@ export function MusicStudio({
 
           <div className="studio-rail-foot">
             <button type="button" className="link-btn" onClick={() => onSelectSection('health')}>
-              ✦ {homeData ? `${homeData.stats.losslessPct}% Lossless` : 'Health'}
+              {homeData ? `${homeData.stats.losslessPct}% lossless` : 'Health'}
             </button>
             <button
               type="button"
@@ -1740,7 +1753,7 @@ export function MusicStudio({
               onClick={() => setStandaloneMode((v) => !v)}
               title={standaloneMode ? 'Show Muse 360 top navigation' : 'Hide top nav for distraction-free Focus mode'}
             >
-              {standaloneMode ? 'Show Nav' : 'Focus Mode'}
+              {standaloneMode ? 'Show navigation' : 'Focus mode'}
             </button>
           </div>
         </div>
