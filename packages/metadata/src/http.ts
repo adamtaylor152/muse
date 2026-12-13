@@ -24,11 +24,13 @@ export function redactUrlSecrets(raw: string): string {
 export class HttpError extends Error {
   readonly status: number;
   readonly url: string;
-  constructor(status: number, url: string, body: string) {
+  readonly retryAfterSec?: number;
+  constructor(status: number, url: string, body: string, retryAfterSec?: number) {
     const safeUrl = redactUrlSecrets(url);
     super(`HTTP ${status} for ${safeUrl}: ${body.slice(0, 200)}`);
     this.status = status;
     this.url = safeUrl;
+    if (retryAfterSec !== undefined) this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -56,11 +58,12 @@ export async function requestJson<T>(fetchImpl: Fetch, url: string, init: Reques
       headers: { accept: 'application/json', ...init.headers },
     });
     if (res.ok) return (await res.json()) as T;
-    const retryable = res.status === 429 || res.status >= 500;
-    if (!retryable || i >= attempts) throw new HttpError(res.status, url, await res.text());
     const after = Number(res.headers.get('retry-after'));
-    const delayMs = Number.isFinite(after) && after > 0
-      ? Math.min(after * 1000, MAX_RETRY_AFTER_MS)
+    const retryAfterSec = Number.isFinite(after) && after > 0 ? after : undefined;
+    const retryable = res.status === 429 || res.status >= 500;
+    if (!retryable || i >= attempts) throw new HttpError(res.status, url, await res.text(), retryAfterSec);
+    const delayMs = retryAfterSec !== undefined
+      ? Math.min(retryAfterSec * 1000, MAX_RETRY_AFTER_MS)
       : Math.min(500 * 2 ** i, MAX_RETRY_AFTER_MS);
     await sleep(delayMs, init.signal);
   }

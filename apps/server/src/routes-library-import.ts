@@ -139,7 +139,7 @@ export function libraryImportRoutes(
     },
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    return searchCandidates(tmdb, req.query.kind, req.query.q, fetchImpl);
+    return searchCandidates(tmdb, req.query.kind, req.query.q, fetchImpl, db);
   });
 
   /** Lists recent persisted scan sessions so admins can resume a large review after refreshing. */

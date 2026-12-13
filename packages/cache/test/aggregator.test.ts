@@ -113,3 +113,72 @@ test('aggregator quotas failures do not trip the metadata circuit breaker', asyn
   assert.equal(tmdb.id, 99);
   assert.equal(calls.length, 2);
 });
+
+test('keyless tmdbFetch does not trip global breaker on 429/403, never falls back to api_key=none, and forwards x-muse-purpose', async () => {
+  const seenPurposes: (string | null)[] = [];
+  let mode: '429' | '403' | 'ok' | '502' = '429';
+  const aggFetch = (async (_input: string | URL, init?: RequestInit) => {
+    const hdrs = new Headers(init?.headers);
+    seenPurposes.push(hdrs.get('x-muse-purpose'));
+    if (mode === '429') {
+      return new Response(JSON.stringify({ error: 'Too many requests' }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '12', [AGGREGATOR_HEADER]: '1' },
+      });
+    }
+    if (mode === '403') {
+      return new Response(JSON.stringify({ error: 'Install blocked' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+      });
+    }
+    if (mode === '502') {
+      return new Response('bad gateway', { status: 502 });
+    }
+    return new Response(JSON.stringify({ results: [{ id: 550, title: 'Fight Club' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+    });
+  }) as typeof fetch;
+
+  let directCalls = 0;
+  const directFetch = (async () => {
+    directCalls++;
+    return new Response('{}', { status: 401 });
+  }) as typeof fetch;
+
+  const agg = aggregator('https://agg.test', { token: 'tok', fetch: aggFetch });
+  const tf = agg.tmdbFetch(directFetch, { hasDirectKey: false });
+
+  // 1. 429 returns the 429 Response directly (preserving Retry-After), never calls direct, and does NOT trip global downUntil.
+  const r429 = await tf('https://api.themoviedb.org/3/search/movie?query=matrix&api_key=none', {
+    headers: { 'x-muse-purpose': 'interactive' },
+  });
+  assert.equal(r429.status, 429);
+  assert.equal(r429.headers.get('retry-after'), '12');
+  assert.equal(directCalls, 0, 'keyless install must never fall back to direct TMDB');
+
+  // 2. Subsequent call still hits aggregator immediately because 429 did not trip global breaker.
+  mode = 'ok';
+  const rOk = await tf('https://api.themoviedb.org/3/search/movie?query=fight+club&api_key=none', {
+    headers: { 'x-muse-purpose': 'import' },
+  });
+  assert.equal(rOk.status, 200);
+  assert.equal(directCalls, 0);
+
+  // 3. 403 returns 403 directly without calling direct or locking out for an hour.
+  mode = '403';
+  const r403 = await tf('https://api.themoviedb.org/3/search/movie?query=alien&api_key=none');
+  assert.equal(r403.status, 403);
+  assert.equal(directCalls, 0);
+  mode = 'ok';
+  assert.equal((await tf('https://api.themoviedb.org/3/search/movie?query=alien&api_key=none')).status, 200);
+
+  // 4. Upstream aggregator outage returns 503 instead of calling direct with api_key=none.
+  mode = '502';
+  const r503 = await tf('https://api.themoviedb.org/3/search/movie?query=dune&api_key=none');
+  assert.equal(r503.status, 503);
+  assert.equal(directCalls, 0);
+
+  assert.deepEqual(seenPurposes.slice(0, 2), ['interactive', 'import']);
+});

@@ -458,6 +458,8 @@ function ConfirmMatchPopup({
 }) {
   const [query, setQuery] = useState('');
   const [searchHits, setSearchHits] = useState<MatchCandidate[] | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchRetryTick, setSearchRetryTick] = useState(0);
   const [searching, setSearching] = useState(false);
   const [inspectOpen, setInspectOpen] = useState(false);
   const [inspectLoading, setInspectLoading] = useState(false);
@@ -479,6 +481,7 @@ function ConfirmMatchPopup({
   useEffect(() => {
     setQuery(!suggested.length && item.parsedTitle ? (item.parsedYear ? `${item.parsedTitle} ${item.parsedYear}` : item.parsedTitle) : '');
     setSearchHits(null);
+    setSearchError(null);
     setInspectOpen(false);
     setInspectData(null);
     if (!suggested.length) inputRef.current?.focus();
@@ -548,19 +551,26 @@ function ConfirmMatchPopup({
     const term = query.trim();
     if (!term) {
       setSearchHits(null);
+      setSearchError(null);
       setSearching(false);
       return;
     }
     let live = true;
     const t = setTimeout(() => {
       setSearching(true);
+      setSearchError(null);
       api<MatchCandidate[]>(`/library-import/search?kind=${item.kind}&q=${encodeURIComponent(term)}`)
-        .then((res) => { if (live) setSearchHits(res); })
-        .catch(() => { if (live) setSearchHits([]); })
+        .then((res) => { if (live) { setSearchHits(res); setSearchError(null); } })
+        .catch((err: Error) => {
+          if (live) {
+            setSearchHits([]);
+            setSearchError(err.message || 'Metadata search failed. Try again shortly.');
+          }
+        })
         .finally(() => { if (live) setSearching(false); });
     }, 220);
     return () => { live = false; clearTimeout(t); };
-  }, [query, item.kind]);
+  }, [query, item.kind, searchRetryTick]);
 
   const needsConfirm = item.confidence === 'review' || item.confidence === 'unmatched';
 
@@ -687,6 +697,18 @@ function ConfirmMatchPopup({
               </div>
             </div>
           ))}
+        </div>
+      ) : searchError && isSearchingMode ? (
+        <div className="libimp-popup-empty" role="alert">
+          <p>{searchError}</p>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => setSearchRetryTick((n) => n + 1)}>
+              Retry search
+            </button>
+            <Link to="/settings" className="pill pill-glass pill-sm">
+              Open Settings
+            </Link>
+          </div>
         </div>
       ) : !cards.length ? (
         <p className="muted libimp-popup-empty">

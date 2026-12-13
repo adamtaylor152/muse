@@ -55,7 +55,8 @@ if (agg && !process.env.FEED_URL) process.env.FEED_URL = `${aggUrl.replace(/\/+$
 // Every TMDB and music read (title/artist/album pages, charts, adding to the library, refreshes, matching scanned files)
 // goes to the aggregator first; providers themselves only when it's away, paced because licences ask us not to hammer APIs.
 // With the aggregator, MUSE works without a TMDB key of its own.
-const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmdbFetch(paced) : paced }) : undefined;
+const hasDirectTmdbKey = Boolean(key);
+const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmdbFetch(paced, { hasDirectKey: hasDirectTmdbKey }) : paced }) : undefined;
 // Demo only (docs/DEMO.md): plex.tv calls go to the stand-in in scripts/preview/fakes.ts; other outbound calls stay paced.
 const plexTv = process.env.MUSE_PLEX_TV_URL;
 const outbound: typeof fetch = plexTv
@@ -65,7 +66,7 @@ const outbound: typeof fetch = plexTv
       return paced(input, init);
     }) as typeof fetch)
   : paced;
-const app = buildApp({ db, tmdb, aggregator: agg, fetch: outbound, probeFetch: fetch });
+const app = buildApp({ db, tmdb, hasDirectTmdbKey, aggregator: agg, fetch: outbound, probeFetch: fetch });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);

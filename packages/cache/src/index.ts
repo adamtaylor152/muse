@@ -270,12 +270,21 @@ export function musicAggregatorPath(u: URL): string | null {
   return null;
 }
 
-const hasAuthHeader = (headers?: HeadersInit) => {
-  if (!headers) return false;
-  if (headers instanceof Headers) return headers.has('authorization');
-  if (Array.isArray(headers)) return headers.some(([k]) => k.toLowerCase() === 'authorization');
-  return Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+const getHeaderValue = (headers: HeadersInit | undefined, name: string): string | undefined => {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  if (headers instanceof Headers) return headers.get(name) ?? undefined;
+  if (Array.isArray(headers)) {
+    const hit = headers.find(([k]) => k.toLowerCase() === target);
+    return hit?.[1];
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
 };
+
+const hasAuthHeader = (headers?: HeadersInit) => getHeaderValue(headers, 'authorization') !== undefined;
 
 export type AggregatorArtwork = {
   kind: 'movie' | 'tv' | 'artist' | 'album';
@@ -418,7 +427,18 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
   const ask = async (
     url: string,
     body?: object,
-    askOpts: { timeoutMs?: number; tripOnTimeout?: boolean; tripBreaker?: boolean; allow501?: boolean; signal?: AbortSignal } = {},
+    askOpts: {
+      timeoutMs?: number;
+      tripOnTimeout?: boolean;
+      tripBreaker?: boolean;
+      tripOn429?: boolean;
+      tripOn403?: boolean;
+      return429?: boolean;
+      return403?: boolean;
+      allow501?: boolean;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<Response | undefined> => {
     askOpts.signal?.throwIfAborted();
     const tripBreaker = askOpts.tripBreaker !== false;
@@ -426,7 +446,11 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     try {
       const t = await currentToken();
       askOpts.signal?.throwIfAborted();
-      const headers: Record<string, string> = { ...(t ? { authorization: `Bearer ${t}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) };
+      const headers: Record<string, string> = {
+        ...(askOpts.headers ?? {}),
+        ...(t ? { authorization: `Bearer ${t}` } : {}),
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      };
       const aggTimeout = timeout(askOpts.timeoutMs);
       const signal = askOpts.signal ? AbortSignal.any([askOpts.signal, aggTimeout]) : aggTimeout;
       const res = await f(url, { signal, headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
@@ -437,9 +461,17 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           token = undefined;
           return undefined;
         }
-        if (res.status === 429 || res.status === 403) {
-          if (tripBreaker) downUntil = Date.now() + (res.status === 403 ? 3_600_000 : 60_000);
-          return undefined;
+        if (res.status === 429) {
+          if (tripBreaker && askOpts.tripOn429 !== false) {
+            const after = Number(res.headers.get('retry-after'));
+            const waitMs = Number.isFinite(after) && after > 0 ? Math.min(after * 1000, 60_000) : 60_000;
+            downUntil = Date.now() + waitMs;
+          }
+          return askOpts.return429 ? res : undefined;
+        }
+        if (res.status === 403) {
+          if (tripBreaker && askOpts.tripOn403 !== false) downUntil = Date.now() + 3_600_000;
+          return askOpts.return403 ? res : undefined;
         }
         if (res.status < 500 || (askOpts.allow501 && res.status === 501)) return res;
       }
@@ -455,9 +487,29 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     /** Base URL of the aggregator (no trailing slash). */
     url: root,
     /** A GET, or with `body` a POST of it as JSON. Throws (with a statusCode) when the aggregator is away or answers an error. */
-    async json<T>(path: string, body?: object): Promise<T> {
-      const res = await ask(`${root}${path}`, body);
+    async json<T>(path: string, body?: object, jsonOpts?: { headers?: Record<string, string> }): Promise<T> {
+      const res = await ask(`${root}${path}`, body, {
+        headers: jsonOpts?.headers,
+        tripOn429: false,
+        tripOn403: false,
+        return429: true,
+        return403: true,
+      });
       if (!res) throw Object.assign(new Error('The MUSE aggregator is unavailable'), { statusCode: 502 });
+      if (res.status === 429) {
+        const after = Number(res.headers.get('retry-after'));
+        const retryAfterSec = Number.isFinite(after) && after > 0 ? after : undefined;
+        throw Object.assign(
+          new Error('Metadata search is temporarily rate limited. Please wait a moment and try again, or add your own TMDB API key in Settings → Media.'),
+          { statusCode: 429, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) },
+        );
+      }
+      if (res.status === 403) {
+        throw Object.assign(
+          new Error('Metadata service access is temporarily blocked. Check System → Aggregator or add your own TMDB API key in Settings → Media.'),
+          { statusCode: 403 },
+        );
+      }
       if (!res.ok) throw Object.assign(new Error(res.status === 404 ? 'Not found on TMDB' : `Aggregator answered ${res.status}`), { statusCode: res.status === 404 ? 404 : 502 });
       return (await res.json()) as T;
     },
@@ -883,15 +935,31 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     }) as typeof fetch,
     /**
      * A fetch for the TMDB client: its reads go to the aggregator, and to TMDB itself (with this install's key, through
-     * `direct`) only when the aggregator is away or won't serve that path.
+     * `direct`) only when the aggregator is away or won't serve that path AND this install has its own TMDB key.
      */
-    tmdbFetch: (direct: typeof fetch): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
+    tmdbFetch: (direct: typeof fetch, tmdbOpts?: { hasDirectKey?: boolean }): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
       const u = new URL(input instanceof Request ? input.url : String(input));
       if (u.hostname === 'api.themoviedb.org' && u.pathname.startsWith('/3/') && (reqInit?.method ?? 'GET') === 'GET') {
+        const hasDirectKey = tmdbOpts?.hasDirectKey ?? true;
         u.searchParams.delete('api_key');
         const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
-        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`, undefined, { signal: signal ?? undefined });
-        if (res && (res.ok || res.status === 404)) return res;
+        const reqHeaders = reqInit?.headers ?? (input instanceof Request ? input.headers : undefined);
+        const purpose = getHeaderValue(reqHeaders, 'x-muse-purpose');
+        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`, undefined, {
+          signal: signal ?? undefined,
+          headers: purpose ? { 'x-muse-purpose': purpose } : undefined,
+          tripOn429: hasDirectKey,
+          tripOn403: hasDirectKey,
+          return429: !hasDirectKey,
+          return403: !hasDirectKey,
+        });
+        if (res && (res.ok || res.status === 404 || (!hasDirectKey && (res.status === 429 || res.status === 403)))) return res;
+        if (!hasDirectKey) {
+          return new Response(
+            JSON.stringify({ status_message: 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.' }),
+            { status: 503, headers: { 'content-type': 'application/json' } },
+          );
+        }
       }
       return direct(input, reqInit);
     }) as typeof fetch,

@@ -329,6 +329,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
   const [q, setQ] = useState('');
   const [remote, setRemote] = useState<Item[]>([]);
+  const [remoteErr, setRemoteErr] = useState<string | null>(null);
   const [remoteMusic, setRemoteMusic] = useState<Item[]>([]);
   const [mine, setMine] = useState<Item[]>([]);
   const [tags, setTags] = useState<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>([]);
@@ -340,6 +341,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     if (open && !d.open) {
       setQ('');
       setRemote([]);
+      setRemoteErr(null);
       setRemoteMusic([]);
       setMine([]);
       setActive(0);
@@ -363,9 +365,14 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   useEffect(() => {
     const term = q.trim();
-    if (!catalog?.live || term.length < 2 || term.startsWith('#')) return setRemote([]);
+    if (!catalog?.live || term.length < 2 || term.startsWith('#')) {
+      setRemote([]);
+      setRemoteErr(null);
+      return;
+    }
     let live = true;
     const t = setTimeout(() => {
+      setRemoteErr(null);
       type TmdbRow = Parameters<typeof fromTmdb>[0] & { media_type?: string; release_date?: string; first_air_date?: string; popularity?: number };
       type R = { results: TmdbRow[] };
       const maxYear = new Date().getFullYear() + 2;
@@ -396,18 +403,39 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
           .then((r) => {
             if (!live) return;
             setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 6).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv')));
+            setRemoteErr(null);
           })
-          .catch(() => { if (live) setRemote([]); });
+          .catch((err: Error) => {
+            if (!live) return;
+            setRemote([]);
+            setRemoteErr(err.message || 'Online movie & TV search is temporarily unavailable.');
+          });
         return;
       }
 
-      void Promise.all([
-        hasYear ? tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
-        hasYear ? tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
-        tmdb<R>(`/search/multi?query=${encodeURIComponent(baseQuery)}`).catch(() => ({ results: [] })),
-        altNumQuery ? tmdb<R>(`/search/multi?query=${encodeURIComponent(altNumQuery)}`).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
-      ]).then(([mYear, tYear, multi, multiAlt]) => {
+      const reqs: (Promise<R> | null)[] = [
+        hasYear ? tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`) : null,
+        hasYear ? tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`) : null,
+        tmdb<R>(`/search/multi?query=${encodeURIComponent(baseQuery)}`),
+        altNumQuery ? tmdb<R>(`/search/multi?query=${encodeURIComponent(altNumQuery)}`) : null,
+      ];
+      void Promise.allSettled(reqs.map((p) => p ?? Promise.resolve<R | null>(null))).then((settled) => {
         if (!live) return;
+        const active = settled.filter((_, i) => reqs[i] !== null);
+        if (active.length > 0 && active.every((s) => s.status === 'rejected')) {
+          const firstErr = active.find((s): s is PromiseRejectedResult => s.status === 'rejected')?.reason as Error | undefined;
+          setRemote([]);
+          setRemoteErr(firstErr?.message || 'Online movie & TV search is temporarily unavailable.');
+          return;
+        }
+        const pick = (i: number): R => {
+          const s = settled[i];
+          return s && s.status === 'fulfilled' && s.value ? s.value : { results: [] };
+        };
+        const mYear = pick(0);
+        const tYear = pick(1);
+        const multi = pick(2);
+        const multiAlt = pick(3);
         const merged: { row: TmdbRow; kind: 'movie' | 'tv'; rank: number }[] = [];
         const seen = new Set<string>();
         const push = (row: TmdbRow, kind: 'movie' | 'tv') => {
@@ -426,6 +454,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
         }
         merged.sort((a, b) => b.rank - a.rank);
         setRemote(merged.slice(0, 6).map((x) => fromTmdb(x.row, x.kind)));
+        setRemoteErr(null);
       });
     }, 250);
     return () => { live = false; clearTimeout(t); };
@@ -625,9 +654,12 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
             {local.map((h, i) => renderItem(h, localOffset + i))}
             {discover.length > 0 && <li role="presentation" className="spotlight-group">Discover on TMDB</li>}
             {discover.map((h, i) => renderItem(h, discoverOffset + i))}
+            {remoteErr && !discover.length && (
+              <li role="status" className="spotlight-empty">{remoteErr}</li>
+            )}
             {discoverMusic.length > 0 && <li role="presentation" className="spotlight-group">Discover music</li>}
             {discoverMusic.map((h, i) => renderItem(h, discoverMusicOffset + i))}
-            {!rows.length && <li className="spotlight-empty">No matches for “{q}”. Try a title, #tag, setting, or task name.</li>}
+            {!rows.length && !remoteErr && <li className="spotlight-empty">No matches for “{q}”. Try a title, #tag, setting, or task name.</li>}
           </>
         )}
       </ul>

@@ -14,7 +14,8 @@ import { copyFile, mkdir, readdir, readFile, rename, stat, unlink } from 'node:f
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
-import { Tvdb, type Tmdb } from '@muse/metadata';
+import { cachedJson } from '@muse/cache';
+import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, removeEmptyFolders, type NamingFormat } from './acquire.ts';
@@ -1167,14 +1168,93 @@ export type MatchOutcome = {
 };
 
 type CacheBag = {
+  db?: pg.Pool;
+  purpose?: 'interactive' | 'import';
+  throwOnError?: boolean;
+  attempts?: number;
+  isCancelled?: () => boolean;
+  rateLimitedUntil: number;
   search: Map<string, Promise<TmdbSearchRow[]>>;
   find: Map<string, Promise<{ movie_results: TmdbSearchRow[]; tv_results: TmdbSearchRow[] }>>;
   detail: Map<string, Promise<TmdbSearchRow | null>>;
   altTitles: Map<string, Promise<string[]>>;
 };
 
-export function createMatchCache(): CacheBag {
-  return { search: new Map(), find: new Map(), detail: new Map(), altTitles: new Map() };
+export type MatchCacheOptions = {
+  db?: pg.Pool;
+  purpose?: 'interactive' | 'import';
+  throwOnError?: boolean;
+  attempts?: number;
+  isCancelled?: () => boolean;
+};
+
+export function createMatchCache(opts: MatchCacheOptions = {}): CacheBag {
+  return {
+    db: opts.db,
+    purpose: opts.purpose,
+    throwOnError: opts.throwOnError,
+    attempts: opts.attempts,
+    isCancelled: opts.isCancelled,
+    rateLimitedUntil: 0,
+    search: new Map(),
+    find: new Map(),
+    detail: new Map(),
+    altTitles: new Map(),
+  };
+}
+
+async function sleepCancelable(ms: number, isCancelled?: () => boolean): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (isCancelled?.()) return;
+    await new Promise((r) => setTimeout(r, Math.min(250, deadline - Date.now())));
+  }
+}
+
+function tmdbReqOpts(cache: CacheBag): { headers?: Record<string, string>; attempts?: number } | undefined {
+  const headers = cache.purpose ? { 'x-muse-purpose': cache.purpose } : undefined;
+  if (!headers && cache.attempts === undefined) return undefined;
+  return { ...(headers ? { headers } : {}), ...(cache.attempts !== undefined ? { attempts: cache.attempts } : {}) };
+}
+
+/**
+ * Runs a TMDB lookup with optional local Postgres `api_cache` reuse and shared 429 Retry-After backoff.
+ * Errors are never written into `api_cache`; interactive searches propagate non-404 errors instead of
+ * returning silent empty arrays.
+ */
+async function runTmdbCached<T>(
+  cache: CacheBag,
+  path: string,
+  query: Record<string, string>,
+  fetchFn: () => Promise<T>,
+  fallback: T,
+): Promise<T> {
+  const fetchWithBackoff = async (): Promise<T> => {
+    if (!cache.throwOnError && Date.now() < cache.rateLimitedUntil) {
+      await sleepCancelable(cache.rateLimitedUntil - Date.now(), cache.isCancelled);
+      if (cache.isCancelled?.()) throw Object.assign(new Error('Scan cancelled'), { cancelled: true });
+    }
+    try {
+      return await fetchFn();
+    } catch (err) {
+      if (!cache.throwOnError && err instanceof HttpError && err.status === 429 && !cache.isCancelled?.()) {
+        const waitMs = Math.min(Math.max(500, (err.retryAfterSec ?? 15) * 1000), 65_000);
+        cache.rateLimitedUntil = Math.max(cache.rateLimitedUntil, Date.now() + waitMs);
+        await sleepCancelable(cache.rateLimitedUntil - Date.now(), cache.isCancelled);
+        if (!cache.isCancelled?.()) return await fetchFn();
+      }
+      throw err;
+    }
+  };
+
+  try {
+    return cache.db
+      ? await cachedJson<T>(cache.db, path, query, fetchWithBackoff, 'tmdb')
+      : await fetchWithBackoff();
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) return fallback;
+    throw err;
+  }
 }
 
 async function cachedTmdbSearch(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv', query: string, year?: number | null): Promise<TmdbSearchRow[]> {
@@ -1185,9 +1265,21 @@ async function cachedTmdbSearch(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv
   if (!p) {
     const params: Record<string, string> = { query: q };
     if (year) params[type === 'movie' ? 'year' : 'first_air_date_year'] = String(year);
-    p = tmdb.get<{ results?: TmdbSearchRow[] }>(`/search/${type}`, params)
-      .then((r) => r.results ?? [])
-      .catch(() => []);
+    const reqOpts = tmdbReqOpts(cache);
+    p = runTmdbCached(
+      cache,
+      `/search/${type}`,
+      params,
+      () => tmdb.get<{ results?: TmdbSearchRow[] }>(`/search/${type}`, params, reqOpts),
+      { results: [] },
+    ).then(
+      (r) => r.results ?? [],
+      (err) => {
+        cache.search.delete(key);
+        if (cache.throwOnError) throw err;
+        return [];
+      },
+    );
     cache.search.set(key, p);
   }
   return p;
@@ -1197,12 +1289,24 @@ async function cachedTmdbFind(tmdb: Tmdb, cache: CacheBag, value: string, source
   const key = `${source}:${value}`;
   let p = cache.find.get(key);
   if (!p) {
-    p = tmdb.find(value, source)
-      .then((r) => ({
+    const reqOpts = tmdbReqOpts(cache);
+    p = runTmdbCached(
+      cache,
+      `/find/${encodeURIComponent(value)}`,
+      { external_source: source },
+      () => tmdb.find(value, source, reqOpts),
+      { movie_results: [], tv_results: [] },
+    ).then(
+      (r) => ({
         movie_results: (r.movie_results ?? []) as TmdbSearchRow[],
         tv_results: (r.tv_results ?? []) as TmdbSearchRow[],
-      }))
-      .catch(() => ({ movie_results: [], tv_results: [] }));
+      }),
+      (err) => {
+        cache.find.delete(key);
+        if (cache.throwOnError) throw err;
+        return { movie_results: [], tv_results: [] };
+      },
+    );
     cache.find.set(key, p);
   }
   return p;
@@ -1212,8 +1316,18 @@ async function cachedTmdbDetail(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv
   const key = `${type}:${id}`;
   let p = cache.detail.get(key);
   if (!p) {
-    p = tmdb.get<TmdbSearchRow>(`/${type}/${id}`)
-      .catch(() => null);
+    const reqOpts = tmdbReqOpts(cache);
+    p = runTmdbCached<TmdbSearchRow | null>(
+      cache,
+      `/${type}/${id}`,
+      {},
+      () => tmdb.get<TmdbSearchRow>(`/${type}/${id}`, {}, reqOpts),
+      null,
+    ).catch((err) => {
+      cache.detail.delete(key);
+      if (cache.throwOnError) throw err;
+      return null;
+    });
     cache.detail.set(key, p);
   }
   return p;
@@ -1223,9 +1337,21 @@ async function cachedTmdbAltTitles(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 
   const key = `${type}:${id}`;
   let p = cache.altTitles.get(key);
   if (!p) {
-    p = tmdb.get<{ titles?: { title?: string }[]; results?: { title?: string }[] }>(`/${type}/${id}/alternative_titles`)
-      .then((r) => [...(r.titles ?? []), ...(r.results ?? [])].map((t) => t.title ?? '').filter(Boolean))
-      .catch(() => []);
+    const reqOpts = tmdbReqOpts(cache);
+    p = runTmdbCached<{ titles?: { title?: string }[]; results?: { title?: string }[] }>(
+      cache,
+      `/${type}/${id}/alternative_titles`,
+      {},
+      () => tmdb.get<{ titles?: { title?: string }[]; results?: { title?: string }[] }>(`/${type}/${id}/alternative_titles`, {}, reqOpts),
+      {},
+    ).then(
+      (r) => [...(r.titles ?? []), ...(r.results ?? [])].map((t) => t.title ?? '').filter(Boolean),
+      (err) => {
+        cache.altTitles.delete(key);
+        if (cache.throwOnError) throw err;
+        return [];
+      },
+    );
     cache.altTitles.set(key, p);
   }
   return p;
@@ -3134,7 +3260,7 @@ async function runScanSession(
     session.items = new Array(discovered.length);
     emit(true);
 
-    const cache = createMatchCache();
+    const cache = createMatchCache({ db, purpose: 'import', isCancelled: () => session.cancelled });
     const msIndex = await buildMediaServerIndex(db, session.kind);
     const concurrency = session.kind === 'music' ? 1 : 6;
     let nextIdx = 0;
@@ -3205,6 +3331,7 @@ export async function searchCandidates(
   kind: ImportKind,
   rawQuery: string,
   fetchImpl?: typeof fetch,
+  db?: pg.Pool,
 ): Promise<MatchCandidate[]> {
   const q = rawQuery.trim();
   if (!q) return [];
@@ -3230,9 +3357,13 @@ export async function searchCandidates(
     }));
   }
 
-  if (!tmdb) return [];
+  if (!tmdb) {
+    throw Object.assign(new Error('TMDB metadata is not configured. Add a TMDB API key in Settings → Media.'), { statusCode: 503 });
+  }
   const type = kind === 'movie' ? 'movie' : 'tv';
-  const cache = createMatchCache();
+  // Interactive manual search: fail fast (attempts=1) and propagate non-404 errors (429/403/5xx)
+  // so the UI shows a clear error banner instead of silent empty results.
+  const cache = createMatchCache({ db, purpose: 'interactive', throwOnError: true, attempts: 1 });
 
   const maxYear = new Date().getFullYear() + 2;
   const explicitTmdbId = q.match(/^tmdb[:#-]?(\d{1,8})$/i)?.[1];
