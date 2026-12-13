@@ -928,6 +928,7 @@ function DockerAutoSetupPanel({
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [overrides, setOverrides] = useState<Record<string, { username?: string; password?: string; apiKey?: string; url?: string }>>({});
   const [enqueueImports, setEnqueueImports] = useState(true);
+  const enqueueTouchedRef = useRef(false);
   const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState<string>();
   const [runResult, setRunResult] = useState<DockerAutoConfigRes | null>(null);
@@ -961,6 +962,16 @@ function DockerAutoSetupPanel({
   useEffect(() => {
     void scan();
   }, [scan]);
+
+  // Automatically hold *arr background imports when any selected import app has unmounted host folders,
+  // unless the user explicitly overrides the toggle.
+  useEffect(() => {
+    if (!report?.available || enqueueTouchedRef.current) return;
+    const selectedImportMissing = report.apps.some(
+      (a) => selected[a.containerId] && a.category === 'import' && a.missingMounts.length > 0,
+    );
+    setEnqueueImports(!selectedImportMissing);
+  }, [report, selected]);
 
   if (loading && !report) return null;
   if (!report) return null;
@@ -1013,6 +1024,9 @@ function DockerAutoSetupPanel({
 
   const chosenApps = report.apps.filter((a) => selected[a.containerId]);
   const hasSelectedImport = chosenApps.some((a) => a.category === 'import');
+  const chosenMissingMountCount = chosenApps.reduce((n, a) => n + a.missingMounts.length, 0);
+  const chosenImportHasMissingMounts = chosenApps.some((a) => a.category === 'import' && a.missingMounts.length > 0);
+  const effectiveEnqueueImports = hasSelectedImport && enqueueImports;
 
   const updateOverride = (containerId: string, patch: { username?: string; password?: string; apiKey?: string; url?: string }) => {
     setOverrides((cur) => ({ ...cur, [containerId]: { ...(cur[containerId] ?? {}), ...patch } }));
@@ -1043,7 +1057,7 @@ function DockerAutoSetupPanel({
         json: {
           containerIds: chosenApps.map((a) => a.containerId),
           ...(Object.keys(cleanOverrides).length ? { overrides: cleanOverrides } : {}),
-          enqueueImports: hasSelectedImport && enqueueImports,
+          enqueueImports: effectiveEnqueueImports,
         },
       });
       setRunResult(res);
@@ -1051,7 +1065,7 @@ function DockerAutoSetupPanel({
       await scan();
       const parts: string[] = [];
       if (res.summary.configured > 0) parts.push(`${res.summary.configured} connected`);
-      if (res.summary.staged > 0) parts.push(`${res.summary.staged} ${hasSelectedImport && enqueueImports ? 'queued for import' : 'staged'}`);
+      if (res.summary.staged > 0) parts.push(`${res.summary.staged} ${effectiveEnqueueImports ? 'queued for import' : 'staged'}`);
       if (res.summary.pathMappingsAdded > 0) parts.push(`${res.summary.pathMappingsAdded} path mapping${res.summary.pathMappingsAdded === 1 ? '' : 's'} added`);
       toast(parts.length ? `Docker auto-setup complete: ${parts.join(' · ')}.` : 'Docker auto-setup finished.');
     } catch (err) {
@@ -1180,11 +1194,29 @@ function DockerAutoSetupPanel({
         </div>
 
         {report.dockerComposeFixes.length > 0 && (
-          <div className="callout callout-warn">
-            <strong>{report.dockerComposeFixes[0]!.title}</strong>
-            <small>{report.dockerComposeFixes[0]!.detail}</small>
-            <CopyBox value={report.dockerComposeFixes[0]!.composeSnippet} label="Docker Compose fix" />
-            <small className="muted">{report.dockerComposeFixes[0]!.unraidHint} Your setup progress is saved automatically across container restarts.</small>
+          <div className="wizard-docker-fixes">
+            <div className="callout callout-warn">
+              <div className="subcard-head">
+                <strong>
+                  Recommended before Auto-Configure: update Docker ({report.dockerComposeFixes.length} fix{report.dockerComposeFixes.length === 1 ? '' : 'es'}) &amp; restart Muse 360
+                </strong>
+                <button type="button" className="pill pill-white pill-sm" disabled={loading || running} onClick={() => void scan()}>
+                  {loading ? 'Rescanning…' : 'I restarted Docker — Rescan now'}
+                </button>
+              </div>
+              <small>
+                <strong>Step A:</strong> Apply the Docker change{report.dockerComposeFixes.length === 1 ? '' : 's'} below and recreate Muse 360 (your setup progress is saved automatically).{' '}
+                <strong>Step B:</strong> Click <em>Rescan now</em> so red missing-mount badges turn green, then click <em>Auto-Configure</em>.
+              </small>
+            </div>
+            {report.dockerComposeFixes.map((fix, idx) => (
+              <div key={`${fix.title}-${idx}`} className="callout callout-warn">
+                <strong>{fix.title}</strong>
+                <small>{fix.detail}</small>
+                <CopyBox value={fix.composeSnippet} label="Docker Compose fix" />
+                <small className="muted">{fix.unraidHint}</small>
+              </div>
+            ))}
           </div>
         )}
 
@@ -1192,15 +1224,25 @@ function DockerAutoSetupPanel({
 
         <div className="wizard-docker-actions">
           {hasSelectedImport && (
-            <label className="wizard-docker-toggle">
-              <input
-                type="checkbox"
-                checked={enqueueImports}
-                disabled={running}
-                onChange={(e) => setEnqueueImports(e.target.checked)}
-              />
-              <span>Start *arr background imports automatically</span>
-            </label>
+            <div className="wizard-docker-toggle-wrap">
+              <label className="wizard-docker-toggle">
+                <input
+                  type="checkbox"
+                  checked={enqueueImports}
+                  disabled={running}
+                  onChange={(e) => {
+                    enqueueTouchedRef.current = true;
+                    setEnqueueImports(e.target.checked);
+                  }}
+                />
+                <span>Start *arr background imports automatically</span>
+              </label>
+              {chosenImportHasMissingMounts && !enqueueImports && (
+                <small className="muted">
+                  Held automatically while missing host mounts remain — *arr apps will be staged safely without importing unmapped paths until you mount them.
+                </small>
+              )}
+            </div>
           )}
           <div className="toolbar">
             <button
@@ -1211,7 +1253,9 @@ function DockerAutoSetupPanel({
             >
               {running
                 ? 'Auto-configuring…'
-                : `Auto-Configure ${chosenApps.length} Selected App${chosenApps.length === 1 ? '' : 's'}`}
+                : chosenMissingMountCount > 0 && hasSelectedImport && !enqueueImports
+                  ? `Stage & Auto-Configure ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'} (Hold Imports)`
+                  : `Auto-Configure ${chosenApps.length} Selected App${chosenApps.length === 1 ? '' : 's'}`}
             </button>
           </div>
         </div>

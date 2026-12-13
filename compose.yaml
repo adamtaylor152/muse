@@ -23,6 +23,9 @@ services:
     environment:
       DATABASE_URL: postgres://muse:muse@db:5432/muse
       TZ: ${TZ:-UTC} # your time zone, e.g. America/Chicago, so "aired today" means your today
+      PUID: ${PUID:-1000} # host user ID for file ownership & hardlinks (e.g. 99 on Unraid)
+      PGID: ${PGID:-1000} # host group ID for file ownership & hardlinks (e.g. 100 on Unraid)
+      UMASK: ${UMASK:-002} # file creation mask (002 = group-writable for shared media/download stacks)
       MUSE_SECRET_KEY: ${MUSE_SECRET_KEY:-}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       TVDB_API_KEY: ${TVDB_API_KEY:-}

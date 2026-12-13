@@ -5886,6 +5886,17 @@ span.row-poster { display: block; }
   font-size: 13px;
   cursor: pointer;
 }
+.wizard-docker-toggle-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 480px;
+}
+.wizard-docker-fixes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 .wizard-docker-results {
   display: flex;
   flex-direction: column;
