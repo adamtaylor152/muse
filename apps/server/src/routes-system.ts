@@ -20,6 +20,7 @@ import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
 import { isRunningInContainer } from './paths.ts';
 import { redactUrlCredentials } from './secrets.ts';
+import { applyVerifiedStackMappings, verifyConnectedStack, type ApplyStackMappingsInput } from './stack-verifier.ts';
 import { buildStorageAudit, detectContainerMounts, probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
 
 export type WizardStatus = 'in_progress' | 'completed' | 'skipped';
@@ -986,6 +987,91 @@ export function systemRoutes(
     if (!requireAdmin(req, reply)) return;
     try {
       return await runDockerAutoConfig(db, req.body ?? {}, { transport: dockerTransport, fetch: f });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  /** Admin: Cross-app live directory, file-signature & R/W permissions verifier across Plex/Jellyfin, staged *arr apps, and download clients. */
+  app.post('/api/system/verify-stack', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    try {
+      return await verifyConnectedStack(db, { fetch: f, dockerTransport });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  /** Admin: Atomically apply verified cross-app root folders, media server folder maps, *arr rootFolderMaps, and download path mappings. */
+  app.post<{ Body: ApplyStackMappingsInput }>('/api/system/verify-stack/apply', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          addRootFolders: {
+            type: 'array',
+            maxItems: 100,
+            items: {
+              type: 'object',
+              required: ['path', 'kind'],
+              additionalProperties: false,
+              properties: {
+                path: { type: 'string', minLength: 1, maxLength: 1000 },
+                kind: { enum: ['movie', 'series', 'music'] },
+              },
+            },
+          },
+          mediaServerMappings: {
+            type: 'array',
+            maxItems: 200,
+            items: {
+              type: 'object',
+              required: ['serverId', 'from', 'to'],
+              additionalProperties: false,
+              properties: {
+                serverId: { type: 'string', format: 'uuid' },
+                from: { type: 'string', minLength: 1, maxLength: 1000 },
+                to: { type: 'string', minLength: 1, maxLength: 1000 },
+              },
+            },
+          },
+          arrRootFolderMaps: {
+            type: 'array',
+            maxItems: 200,
+            items: {
+              type: 'object',
+              required: ['stagedId', 'remotePath', 'musePath'],
+              additionalProperties: false,
+              properties: {
+                stagedId: { type: 'string', minLength: 1, maxLength: 100 },
+                remotePath: { type: 'string', minLength: 1, maxLength: 1000 },
+                musePath: { type: 'string', minLength: 1, maxLength: 1000 },
+              },
+            },
+          },
+          downloadPathMappings: {
+            type: 'array',
+            maxItems: 200,
+            items: {
+              type: 'object',
+              required: ['remote', 'local'],
+              additionalProperties: false,
+              properties: {
+                clientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] },
+                remote: { type: 'string', minLength: 1, maxLength: 1000 },
+                local: { type: 'string', minLength: 1, maxLength: 1000 },
+              },
+            },
+          },
+          startStagedImports: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    try {
+      return await applyVerifiedStackMappings(db, req.body ?? {});
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }

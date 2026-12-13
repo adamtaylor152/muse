@@ -30,10 +30,22 @@ export type DirectoryCheck = {
   localPath: string;
   mapped: boolean;
   status: 'readable' | 'unreadable' | 'permission-denied' | 'not-a-directory';
+  writable?: boolean;
   errorCode?: string;
   hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
   insideLibraryRoot?: string;
   suggestedMapping?: { remote: string; local: string };
+};
+
+export type IncompleteDirCheck = {
+  remotePath: string;
+  localPath: string;
+  mapped: boolean;
+  visibleInMuse: boolean;
+  readable: boolean;
+  writable: boolean;
+  sameFsAsComplete: boolean | null;
+  insideLibraryRoot?: string;
 };
 
 export type DownloadClientHealthReport = {
@@ -55,6 +67,8 @@ export type DownloadClientHealthReport = {
   freeSpaceBytes: number | null;
   defaultDownloadDir: string | null;
   categoryDownloadDir: string | null;
+  incompleteDownloadDir: string | null;
+  incompleteDirCheck?: IncompleteDirCheck | null;
   directories: DirectoryCheck[];
   diagnostics: ClientDiagnostic[];
 };
@@ -224,6 +238,7 @@ export async function checkClientDirectories(
           : null;
         if (parentStat?.isDirectory()) {
           const pDev = Number(parentStat.dev);
+          const parentWritable = await access(parentDir, fsConstants.W_OK).then(() => true, () => false);
           let hardlinkStatus: DirectoryCheck['hardlinkStatus'] = 'unknown';
           if (existingRoots.length > 0) {
             hardlinkStatus = existingRoots.every((r) => r.dev === pDev) ? 'same-filesystem' : 'different-filesystem';
@@ -233,13 +248,14 @@ export async function checkClientDirectories(
             localPath,
             mapped,
             status: 'readable',
+            writable: parentWritable,
             hardlinkStatus,
           });
           diagnostics.push({
             code: 'download-dir-subdir-pending',
             severity: 'info',
             title: `${clientRow.name} category subfolder ${localPath} doesn’t exist yet`,
-            detail: `Parent folder ${parentDir} is readable by Muse (${hardlinkStatus === 'same-filesystem' ? 'hardlink-ready' : hardlinkStatus === 'different-filesystem' ? 'different filesystem from library' : 'mounted'}). ${clientRow.name} will create ${localPath} on its first download.`,
+            detail: `Parent folder ${parentDir} is readable${parentWritable ? ' & writable' : ' (read-only)'} by Muse (${hardlinkStatus === 'same-filesystem' ? 'hardlink-ready' : hardlinkStatus === 'different-filesystem' ? 'different filesystem from library' : 'mounted'}). ${clientRow.name} will create ${localPath} on its first download.`,
           });
           continue;
         }
@@ -268,7 +284,19 @@ export async function checkClientDirectories(
       continue;
     }
 
-    // Readable directory: check for library folder overlap and cross-filesystem hardlinks.
+    // Readable directory: check write permission, library folder overlap, and cross-filesystem hardlinks.
+    const writable = await access(localPath, fsConstants.W_OK).then(() => true, () => false);
+    if (!writable) {
+      diagnostics.push({
+        code: 'download-dir-readonly',
+        severity: 'warning',
+        title: `Muse has read-only access to ${clientRow.name}’s download folder`,
+        detail: `Muse can read ${localPath}, but cannot write to it. Importing works, but removing completed downloads, deleting failed files, or unpacking archives into this folder will fail.`,
+        suggestion: inContainer
+          ? 'Mount the download volume read-write (remove :ro) and verify PUID/PGID/UMASK match your download client.'
+          : 'Grant the Muse user write permission on this download directory.',
+      });
+    }
     const resolvedLocal = resolvePath(localPath);
     const overlap = rootStats.find((r) => isPathInside(r.path, resolvedLocal) || isPathInside(resolvedLocal, r.path));
     if (overlap) {
@@ -310,6 +338,7 @@ export async function checkClientDirectories(
       localPath,
       mapped,
       status: 'readable',
+      writable,
       hardlinkStatus,
       ...(overlap ? { insideLibraryRoot: overlap.path } : {}),
     });
@@ -347,6 +376,8 @@ export async function auditDownloadClient(
     freeSpaceBytes: null,
     defaultDownloadDir: null,
     categoryDownloadDir: null,
+    incompleteDownloadDir: null,
+    incompleteDirCheck: null,
     directories: [],
     diagnostics: [],
   };
@@ -366,6 +397,7 @@ export async function auditDownloadClient(
       base.freeSpaceBytes = info.freeSpaceBytes ?? null;
       base.defaultDownloadDir = info.defaultDownloadDir ?? null;
       base.categoryDownloadDir = info.categoryDownloadDir ?? null;
+      base.incompleteDownloadDir = info.incompleteDownloadDir ?? null;
       base.availableCategories = info.categories ?? [];
       base.categoryDirs = info.categoryDirs ?? {};
       base.diagnostics.push(...info.diagnostics);
@@ -405,6 +437,63 @@ export async function auditDownloadClient(
     const dirCheck = await checkClientDirectories(db, row, info.downloadDirs);
     base.directories = dirCheck.directories;
     base.diagnostics.push(...dirCheck.diagnostics);
+  }
+
+  // Audit temporary / incomplete download directory separately (clients almost always use a separate temp dir).
+  if (info?.incompleteDownloadDir?.trim()) {
+    const remoteInc = info.incompleteDownloadDir.trim();
+    const [mappings, rootsRes] = await Promise.all([
+      pathMappings(db),
+      db.query<{ path: string; kind: string }>(`select path, kind from root_folder order by path`),
+    ]);
+    const localInc = mapPath(mappings, row.id, remoteInc);
+    const mapped = localInc !== remoteInc;
+    const incStat = await stat(localInc).catch(() => null);
+    const visibleInMuse = Boolean(incStat?.isDirectory());
+    const readable = visibleInMuse && await access(localInc, fsConstants.R_OK).then(() => true, () => false);
+    const writable = visibleInMuse && await access(localInc, fsConstants.W_OK).then(() => true, () => false);
+    const resolvedInc = visibleInMuse ? resolvePath(localInc) : null;
+    const overlap = resolvedInc
+      ? rootsRes.rows.find((r) => isPathInside(r.path, resolvedInc) || isPathInside(resolvedInc, r.path))
+      : undefined;
+
+    let sameFsAsComplete: boolean | null = null;
+    if (incStat?.isDirectory()) {
+      const firstReadableComplete = base.directories.find((d) => d.status === 'readable');
+      if (firstReadableComplete) {
+        const compStat = await stat(firstReadableComplete.localPath).catch(() => null);
+        if (compStat) sameFsAsComplete = Number(compStat.dev) === Number(incStat.dev);
+      }
+    }
+
+    base.incompleteDirCheck = {
+      remotePath: remoteInc,
+      localPath: localInc,
+      mapped,
+      visibleInMuse,
+      readable,
+      writable,
+      sameFsAsComplete,
+      ...(overlap ? { insideLibraryRoot: overlap.path } : {}),
+    };
+
+    if (overlap) {
+      base.diagnostics.push({
+        code: 'incomplete-dir-inside-library',
+        severity: 'error',
+        title: `${row.name}’s temporary/incomplete folder overlaps a library root`,
+        detail: `In-progress downloads in ${localInc} overlap ${overlap.path}. Media servers will scan broken partial files while downloading.`,
+        suggestion: 'Move the client’s temporary/incomplete folder outside your media library folders.',
+      });
+    } else if (sameFsAsComplete === false) {
+      base.diagnostics.push({
+        code: 'incomplete-dir-cross-fs',
+        severity: 'info',
+        title: `${row.name}’s temporary and completed download folders are on different volumes`,
+        detail: `Incomplete folder ${localInc} is on a different filesystem from completed downloads, so finished downloads must be copied instead of moved instantly.`,
+        suggestion: 'Place incomplete and completed folders on the same volume (or keep temp on fast NVMe cache intentionally for Usenet unpacking).',
+      });
+    }
   }
 
   const opts = clientOptions(row);

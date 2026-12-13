@@ -204,12 +204,16 @@ export class DelugeClient implements DownloadClient {
       });
     }
 
+    const incompleteDownloadDir = moveCompletedDir && defaultDownloadDir && moveCompletedDir !== defaultDownloadDir
+      ? defaultDownloadDir
+      : undefined;
     const downloadDirs = [...new Set([moveCompletedDir, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,
       downloadDirs,
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(moveCompletedDir ? { categoryDownloadDir: moveCompletedDir } : {}),
+      ...(incompleteDownloadDir ? { incompleteDownloadDir } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       ...(existingLabels && existingLabels.length ? { categories: existingLabels } : {}),
       diagnostics,

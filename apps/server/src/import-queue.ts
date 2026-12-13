@@ -1306,6 +1306,30 @@ async function toPublicStagedList(db: pg.Pool, stored: StoredStagedService[]): P
   );
 }
 
+/** Reads persisted staged services with unsealed credentials for server-side cross-app directory verification (never return raw to browser). */
+export async function loadStoredStagedServices(db: pg.Pool): Promise<StoredStagedService[]> {
+  return readStoredStaged(db);
+}
+
+/** Updates a persisted staged service's rootFolderMap atomically (used by the Cross-App Directory Verifier). */
+export async function updateStagedServiceRootFolderMap(
+  db: pg.Pool,
+  id: string,
+  rootFolderMap: Record<string, string>,
+): Promise<boolean> {
+  const current = await readStoredStaged(db);
+  const idx = current.findIndex((s) => s.id === id);
+  if (idx < 0) return false;
+  const clean = normalizeRootFolderMap(rootFolderMap);
+  const cur = current[idx]!;
+  const nextConfig = { ...cur.config };
+  if (clean && Object.keys(clean).length) nextConfig.rootFolderMap = clean;
+  else delete nextConfig.rootFolderMap;
+  current[idx] = { ...cur, config: nextConfig };
+  await writeStoredStaged(db, current);
+  return true;
+}
+
 /** Persists a verified service into server-side staged storage (sealed in Postgres); idempotent on duplicate source. */
 export async function saveStagedService(
   db: pg.Pool,

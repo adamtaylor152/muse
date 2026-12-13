@@ -453,11 +453,38 @@ export async function buildStorageAudit(
   const dockerRecommendations: DockerRecommendation[] = [];
 
   const unreachableRoots = roots.filter((r) => !r.probe.readable);
+  const readOnlyRoots = roots.filter((r) => r.probe.readable && !r.probe.writable);
+  const readOnlyClientDirs = clients.flatMap((c) =>
+    c.enabled && c.reachable
+      ? c.directories.filter((d) => d.status === 'readable' && d.writable === false).map((d) => ({ client: c, dir: d }))
+      : [],
+  );
   const permDeniedPaths: string[] = [
     ...roots.filter((r) => r.probe.status === 'permission-denied').map((r) => r.path),
     ...mappingAudits.filter((m) => m.probe.status === 'permission-denied').map((m) => m.local),
     ...clients.flatMap((c) => c.directories.filter((d) => d.status === 'permission-denied').map((d) => d.localPath)),
   ];
+
+  if (readOnlyRoots.length > 0 || readOnlyClientDirs.length > 0) {
+    const paths = [
+      ...readOnlyRoots.map((r) => r.path),
+      ...readOnlyClientDirs.map((x) => x.dir.localPath),
+    ];
+    dockerRecommendations.push({
+      id: 'storage-readonly-permission',
+      severity: readOnlyRoots.length > 0 ? 'error' : 'warning',
+      code: 'storage-readonly-permission',
+      title: `Muse 360 has read-only access to ${paths.length} folder${paths.length === 1 ? '' : 's'}`,
+      detail: `Muse can read ${paths.slice(0, 4).join(', ')}${paths.length > 4 ? ` (+${paths.length - 4} more)` : ''}, but cannot write to ${paths.length === 1 ? 'it' : 'them'}. Importing, renaming, and hardlinking new downloads require read + write permissions.`,
+      composeSnippet: inContainer
+        ? `services:\n  muse:\n    environment:\n      - PUID=${uid ?? 1000}\n      - PGID=${gid ?? 1000}\n      - UMASK=002\n    volumes:\n      - /path/on/host/data:/media   # ensure mount is NOT :ro`
+        : undefined,
+      unraidHint: inContainer
+        ? 'On Unraid, set the Muse360 volume Access Mode to Read/Write (not Read Only) and ensure PUID=99, PGID=100, UMASK=002.'
+        : undefined,
+      canFixInApp: false,
+    });
+  }
 
   // (a) Unreachable library root folders (e.g. Radarr/Sonarr imported `/movies` while Muse uses `/media/movies`)
   if (unreachableRoots.length > 0) {

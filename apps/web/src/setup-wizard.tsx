@@ -255,10 +255,22 @@ type StorageAuditDirectory = {
   localPath: string;
   mapped: boolean;
   status: 'readable' | 'unreadable' | 'permission-denied' | 'not-a-directory';
+  writable?: boolean;
   errorCode?: string;
   hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
   insideLibraryRoot?: string;
   suggestedMapping?: { remote: string; local: string };
+};
+
+type IncompleteDirCheck = {
+  remotePath: string;
+  localPath: string;
+  mapped: boolean;
+  visibleInMuse: boolean;
+  readable: boolean;
+  writable: boolean;
+  sameFsAsComplete: boolean | null;
+  insideLibraryRoot?: string;
 };
 
 type StorageAuditClient = {
@@ -281,8 +293,77 @@ type StorageAuditClient = {
   freeSpaceBytes: number | null;
   defaultDownloadDir: string | null;
   categoryDownloadDir: string | null;
+  incompleteDownloadDir?: string | null;
+  incompleteDirCheck?: IncompleteDirCheck | null;
   directories: StorageAuditDirectory[];
   diagnostics: ClientDiagnostic[];
+};
+
+type VerifiedMediaLocation = {
+  id: string;
+  displayName: string;
+  kind: 'movie' | 'series' | 'music';
+  musePath: string | null;
+  alreadyRootFolder: boolean;
+  isCustomLibrary: boolean;
+  readWriteStatus: 'read-write' | 'read-only' | 'permission-denied' | 'missing';
+  readable: boolean;
+  writable: boolean;
+  dev: number | null;
+  hardlinkReady: boolean | null;
+  confidence: 'file-verified' | 'folder-verified' | 'docker-mount' | 'exact-path' | 'unmatched';
+  matchedFiles: number;
+  matchedTitles: string[];
+  mediaServers: {
+    serverId: string;
+    serverName: string;
+    serverKind: string;
+    libraryName: string;
+    libraryKind: 'movie' | 'series' | 'music' | null;
+    remotePath: string;
+    mapped: boolean;
+    confidence: string;
+    matchedFiles: number;
+    matchedTitles: string[];
+    sampleCount: number;
+  }[];
+  arrApps: {
+    stagedId: string;
+    app: 'sonarr' | 'radarr' | 'lidarr';
+    label: string;
+    remotePath: string;
+    mapped: boolean;
+    confidence: string;
+    matchedFiles: number;
+    matchedTitles: string[];
+    sampleCount: number;
+  }[];
+};
+
+type VerifiedDownloadClient = StorageAuditClient & {
+  readWriteStatus: 'read-write' | 'read-only' | 'unreadable' | 'paused' | 'unreachable';
+  hardlinkReady: boolean | null;
+};
+
+type StackVerificationReport = {
+  checkedAt: string;
+  environment: { inContainer: boolean; uid: number | null; gid: number | null; mounts: string[] };
+  summary: {
+    status: 'ready' | 'needs-review' | 'action-required';
+    mediaVerified: number;
+    mediaUnmatched: number;
+    mediaReadOnly: number;
+    customLibrariesFound: number;
+    clientsReachable: number;
+    clientsTotal: number;
+    clientsReadOnly: number;
+    clientsUnreadable: number;
+    pendingMappings: number;
+    stagedImportsWaiting: number;
+  };
+  mediaLocations: VerifiedMediaLocation[];
+  downloadClients: VerifiedDownloadClient[];
+  warnings: string[];
 };
 
 type ClientInspectRes = {
@@ -933,6 +1014,357 @@ const DOCKER_CATEGORY_LABEL: Record<DiscoveredDockerApp['category'], string> = {
   server: 'Media server',
 };
 
+function CrossAppVerifierCard({
+  autoRun = false,
+  onApplied,
+}: {
+  autoRun?: boolean;
+  onApplied?: () => void;
+}) {
+  const [report, setReport] = useState<StackVerificationReport | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState<string>();
+  const [selectedRoots, setSelectedRoots] = useState<Record<string, boolean>>({});
+  const [manualPaths, setManualPaths] = useState<Record<string, string>>({});
+  const autoRanRef = useRef(false);
+
+  const runVerify = useCallback(async () => {
+    setLoading(true);
+    setError(undefined);
+    try {
+      const res = await api<StackVerificationReport>('/system/verify-stack', { method: 'POST' });
+      setReport(res);
+      setSelectedRoots((prev) => {
+        const next = { ...prev };
+        for (const loc of res.mediaLocations) {
+          if (loc.musePath && !loc.alreadyRootFolder && next[loc.id] === undefined) {
+            next[loc.id] = true;
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      setError((err as Error).message || 'Could not verify connected directories.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (autoRun && !autoRanRef.current) {
+      autoRanRef.current = true;
+      void runVerify();
+    }
+  }, [autoRun, runVerify]);
+
+  const applyAll = async (startStagedImports: boolean) => {
+    if (!report || applying) return;
+    setApplying(true);
+    setError(undefined);
+    try {
+      const addRootFolders: { path: string; kind: 'movie' | 'series' | 'music' }[] = [];
+      const mediaServerMappings: { serverId: string; from: string; to: string }[] = [];
+      const arrRootFolderMaps: { stagedId: string; remotePath: string; musePath: string }[] = [];
+      const downloadPathMappings: { clientId: string | null; remote: string; local: string }[] = [];
+
+      for (const loc of report.mediaLocations) {
+        const effectiveMuse = (manualPaths[loc.id]?.trim() || loc.musePath || '').trim();
+        if (!effectiveMuse) continue;
+        if (!loc.alreadyRootFolder && selectedRoots[loc.id] !== false) {
+          addRootFolders.push({ path: effectiveMuse, kind: loc.kind });
+        }
+        for (const ms of loc.mediaServers) {
+          if (effectiveMuse !== ms.remotePath && !ms.mapped) {
+            mediaServerMappings.push({ serverId: ms.serverId, from: effectiveMuse, to: ms.remotePath });
+          }
+        }
+        for (const arr of loc.arrApps) {
+          if (effectiveMuse !== arr.remotePath && !arr.mapped) {
+            arrRootFolderMaps.push({ stagedId: arr.stagedId, remotePath: arr.remotePath, musePath: effectiveMuse });
+          }
+        }
+      }
+      for (const cli of report.downloadClients) {
+        for (const d of cli.directories) {
+          if (d.status !== 'readable' && d.suggestedMapping) {
+            downloadPathMappings.push({ clientId: cli.id, remote: d.suggestedMapping.remote, local: d.suggestedMapping.local });
+          }
+        }
+      }
+
+      const res = await api<{
+        rootsAdded: number;
+        serverMappingsSaved: number;
+        arrMapsUpdated: number;
+        downloadMappingsSaved: number;
+        stagedImportsStarted: number;
+      }>('/system/verify-stack/apply', {
+        json: {
+          addRootFolders,
+          mediaServerMappings,
+          arrRootFolderMaps,
+          downloadPathMappings,
+          startStagedImports,
+        },
+      });
+      const parts: string[] = [];
+      if (res.rootsAdded > 0) parts.push(`${res.rootsAdded} library folder${res.rootsAdded === 1 ? '' : 's'} added`);
+      if (res.serverMappingsSaved > 0) parts.push(`${res.serverMappingsSaved} media server mapping${res.serverMappingsSaved === 1 ? '' : 's'}`);
+      if (res.arrMapsUpdated > 0) parts.push(`${res.arrMapsUpdated} *arr path map${res.arrMapsUpdated === 1 ? '' : 's'}`);
+      if (res.downloadMappingsSaved > 0) parts.push(`${res.downloadMappingsSaved} download mapping${res.downloadMappingsSaved === 1 ? '' : 's'}`);
+      if (res.stagedImportsStarted > 0) parts.push(`${res.stagedImportsStarted} import${res.stagedImportsStarted === 1 ? '' : 's'} started`);
+      toast(parts.length ? `Applied verified paths: ${parts.join(' · ')}.` : 'All verified mappings are already applied.');
+      onApplied?.();
+      await runVerify();
+    } catch (err) {
+      setError((err as Error).message || 'Could not apply verified mappings.');
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const hasOverrides = Object.values(manualPaths).some((v) => v.trim().length > 0);
+  const canApply = Boolean(report && (report.summary.pendingMappings > 0 || hasOverrides));
+
+  return (
+    <div className="wizard-verify-card">
+      <div className="wizard-block-head">
+        <div>
+          <span className="page-kicker">Cross-App File &amp; Permissions Verification</span>
+          <h3 className="wizard-subhead" style={{ marginTop: 2 }}>
+            Verify real media files, custom Plex libraries &amp; R/W access
+            {report && (
+              <StatusPill tone={report.summary.status === 'ready' ? 'ok' : report.summary.status === 'needs-review' ? 'info' : 'bad'}>
+                {report.summary.status === 'ready'
+                  ? 'All verified'
+                  : report.summary.status === 'needs-review'
+                    ? `${report.summary.pendingMappings} mapping${report.summary.pendingMappings === 1 ? '' : 's'} ready to apply`
+                    : 'Action needed'}
+              </StatusPill>
+            )}
+          </h3>
+        </div>
+        <button type="button" className="pill pill-white pill-sm" disabled={loading || applying} onClick={() => void runVerify()}>
+          {loading ? 'Checking files across apps…' : report ? 'Re-verify stack' : 'Verify directories & files'}
+        </button>
+      </div>
+
+      <small className="muted">
+        Compares real media files and folder contents across Plex/Jellyfin (including custom libraries like <code>/cartoons</code> or <code>/documentaries</code>), Sonarr/Radarr/Lidarr, and your download clients’ completed + temporary folders — verifying Read/Write permissions on every path.
+      </small>
+
+      {error && <p className="form-error" role="alert">{error}</p>}
+
+      {report && report.warnings.length > 0 && (
+        <div className="callout callout-warn">
+          <strong>Some apps couldn’t be sampled</strong>
+          <small>{report.warnings.join(' · ')}</small>
+        </div>
+      )}
+
+      {report && report.mediaLocations.length > 0 && (
+        <div className="wizard-verify-list">
+          {report.mediaLocations.map((loc) => {
+            const bad = loc.readWriteStatus === 'missing' || loc.readWriteStatus === 'permission-denied';
+            const ro = loc.readWriteStatus === 'read-only';
+            const confLabel = loc.confidence === 'file-verified'
+              ? `File-verified (${loc.matchedFiles} file${loc.matchedFiles === 1 ? '' : 's'})`
+              : loc.confidence === 'folder-verified'
+                ? `Folder-verified (${loc.matchedTitles.length} title${loc.matchedTitles.length === 1 ? '' : 's'})`
+                : loc.confidence === 'docker-mount'
+                  ? 'Docker mount match'
+                  : loc.confidence === 'exact-path'
+                    ? 'Direct path'
+                    : 'Unmatched';
+
+            return (
+              <div key={loc.id} className={`wizard-verify-row${bad ? ' is-bad' : ro ? ' is-warn' : ''}`}>
+                <div className="wizard-verify-row-head">
+                  <div className="wizard-verify-row-title">
+                    {loc.musePath && !loc.alreadyRootFolder && (
+                      <input
+                        type="checkbox"
+                        checked={selectedRoots[loc.id] !== false}
+                        onChange={(e) => setSelectedRoots((cur) => ({ ...cur, [loc.id]: e.target.checked }))}
+                        title="Add this folder as a Muse 360 library root"
+                      />
+                    )}
+                    <KindTag kind={loc.kind} />
+                    <strong>{loc.displayName}</strong>
+                    {loc.isCustomLibrary && !loc.alreadyRootFolder && (
+                      <StatusPill tone="info">Custom library</StatusPill>
+                    )}
+                    {loc.musePath ? <code>{loc.musePath}</code> : <small className="muted">Not matched inside Muse yet</small>}
+                  </div>
+                  <div className="wizard-verify-badges">
+                    <StatusPill tone={loc.confidence === 'unmatched' ? 'bad' : 'ok'}>{confLabel}</StatusPill>
+                    <StatusPill tone={loc.readWriteStatus === 'read-write' ? 'ok' : ro ? 'warn' : 'bad'}>
+                      {loc.readWriteStatus === 'read-write'
+                        ? 'R/W ✓'
+                        : ro
+                          ? 'Read-only'
+                          : loc.readWriteStatus === 'permission-denied'
+                            ? 'No permission'
+                            : 'Missing'}
+                    </StatusPill>
+                    {loc.hardlinkReady !== null && (
+                      <StatusPill tone={loc.hardlinkReady ? 'ok' : 'warn'}>
+                        {loc.hardlinkReady ? 'Hardlink ✓' : 'Cross-volume'}
+                      </StatusPill>
+                    )}
+                  </div>
+                </div>
+
+                {(loc.mediaServers.length > 0 || loc.arrApps.length > 0 || loc.matchedTitles.length > 0) && (
+                  <div className="wizard-verify-links">
+                    {loc.mediaServers.map((ms) => (
+                      <div key={`${ms.serverId}:${ms.remotePath}`} className="wizard-verify-link-line">
+                        <strong>{ms.serverName} ({ms.libraryName}):</strong>
+                        <code>{ms.remotePath}</code>
+                        {loc.musePath && ms.remotePath !== loc.musePath && (
+                          <span>→ <code>{loc.musePath}</code> {ms.mapped ? '(mapped ✓)' : '(will map)'}</span>
+                        )}
+                      </div>
+                    ))}
+                    {loc.arrApps.map((arr) => (
+                      <div key={`${arr.stagedId}:${arr.remotePath}`} className="wizard-verify-link-line">
+                        <strong>{arr.label}:</strong>
+                        <code>{arr.remotePath}</code>
+                        {loc.musePath && arr.remotePath !== loc.musePath && (
+                          <span>→ <code>{loc.musePath}</code> {arr.mapped ? '(mapped ✓)' : '(will remap)'}</span>
+                        )}
+                      </div>
+                    ))}
+                    {loc.matchedTitles.length > 0 && (
+                      <div className="wizard-verify-link-line">
+                        <span>Matched samples: {loc.matchedTitles.slice(0, 4).join(', ')}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!loc.musePath && (
+                  <div className="wizard-inline-add">
+                    <input
+                      className="input-mono"
+                      value={manualPaths[loc.id] ?? ''}
+                      onChange={(e) => setManualPaths((cur) => ({ ...cur, [loc.id]: e.target.value }))}
+                      placeholder="Enter Muse container path (e.g. /media/cartoons) or mount it in Docker"
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {report && report.downloadClients.filter((c) => c.enabled).length > 0 && (
+        <div className="wizard-verify-list">
+          {report.downloadClients.filter((c) => c.enabled).map((cli) => (
+            <div
+              key={cli.id}
+              className={`wizard-verify-row${cli.readWriteStatus === 'unreadable' || cli.readWriteStatus === 'unreachable' ? ' is-bad' : cli.readWriteStatus === 'read-only' ? ' is-warn' : ''}`}
+            >
+              <div className="wizard-verify-row-head">
+                <div className="wizard-verify-row-title">
+                  <strong>{cli.name}</strong>
+                  <small className="muted">{cli.implementation}</small>
+                  <ClientCategoryTags categories={cli.categories} fallback={cli.category} />
+                </div>
+                <div className="wizard-verify-badges">
+                  <StatusPill tone={cli.readWriteStatus === 'read-write' ? 'ok' : cli.readWriteStatus === 'read-only' ? 'warn' : 'bad'}>
+                    {cli.readWriteStatus === 'read-write'
+                      ? 'Downloads R/W ✓'
+                      : cli.readWriteStatus === 'read-only'
+                        ? 'Read-only'
+                        : cli.readWriteStatus === 'unreachable'
+                          ? 'Unreachable'
+                          : 'Path missing'}
+                  </StatusPill>
+                  {cli.hardlinkReady !== null && (
+                    <StatusPill tone={cli.hardlinkReady ? 'ok' : 'warn'}>
+                      {cli.hardlinkReady ? 'Hardlink ✓' : 'Cross-volume'}
+                    </StatusPill>
+                  )}
+                </div>
+              </div>
+              <div className="wizard-verify-links">
+                {cli.directories.map((d) => (
+                  <div key={`${d.remotePath}:${d.localPath}`} className="wizard-verify-link-line">
+                    <strong>Completed:</strong>
+                    <code>{d.remotePath}</code>
+                    {d.mapped && <span>→ <code>{d.localPath}</code></span>}
+                    <StatusPill tone={d.status !== 'readable' ? 'bad' : d.writable === false ? 'warn' : 'ok'}>
+                      {d.status !== 'readable' ? 'Not found in Muse' : d.writable === false ? 'Read-only' : 'R/W ✓'}
+                    </StatusPill>
+                  </div>
+                ))}
+                {cli.incompleteDirCheck && (
+                  <div className="wizard-verify-link-line">
+                    <strong>Temp / Incomplete:</strong>
+                    <code>{cli.incompleteDirCheck.remotePath}</code>
+                    {cli.incompleteDirCheck.mapped && <span>→ <code>{cli.incompleteDirCheck.localPath}</code></span>}
+                    <StatusPill
+                      tone={
+                        cli.incompleteDirCheck.insideLibraryRoot
+                          ? 'bad'
+                          : cli.incompleteDirCheck.sameFsAsComplete === false
+                            ? 'warn'
+                            : 'info'
+                      }
+                    >
+                      {cli.incompleteDirCheck.insideLibraryRoot
+                        ? `Overlaps ${cli.incompleteDirCheck.insideLibraryRoot}!`
+                        : cli.incompleteDirCheck.sameFsAsComplete === true
+                          ? 'Same drive as complete (atomic move ✓)'
+                          : cli.incompleteDirCheck.sameFsAsComplete === false
+                            ? 'Different drive from complete (copies on finish)'
+                            : cli.incompleteDirCheck.visibleInMuse
+                              ? (cli.incompleteDirCheck.writable ? 'R/W ✓' : 'Read-only')
+                              : 'Client-only temp dir'}
+                    </StatusPill>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {report && (canApply || report.summary.stagedImportsWaiting > 0) && (
+        <div className="toolbar" style={{ justifyContent: 'flex-end' }}>
+          {canApply && (
+            <button
+              type="button"
+              className="pill pill-white pill-sm"
+              disabled={applying || loading}
+              onClick={() => void applyAll(false)}
+            >
+              {applying ? 'Applying…' : 'Apply verified mappings'}
+            </button>
+          )}
+          {report.summary.stagedImportsWaiting > 0 && (
+            <button
+              type="button"
+              className="pill pill-brand pill-sm"
+              disabled={applying || loading}
+              onClick={() => void applyAll(true)}
+            >
+              {applying
+                ? 'Applying & starting…'
+                : canApply
+                  ? `Apply mappings & start ${report.summary.stagedImportsWaiting} staged import${report.summary.stagedImportsWaiting === 1 ? '' : 's'} →`
+                  : `Start ${report.summary.stagedImportsWaiting} verified import${report.summary.stagedImportsWaiting === 1 ? '' : 's'} →`}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function DockerAutoSetupPanel({
   onAutoConfigured,
   onJumpStep,
@@ -946,7 +1378,7 @@ function DockerAutoSetupPanel({
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [overrides, setOverrides] = useState<Record<string, { username?: string; password?: string; apiKey?: string; url?: string }>>({});
-  const [enqueueImports, setEnqueueImports] = useState(true);
+  const [enqueueImports, setEnqueueImports] = useState(false);
   const [showMounts, setShowMounts] = useState(false);
   const [showFixSnippets, setShowFixSnippets] = useState(true);
   const enqueueTouchedRef = useRef(false);
@@ -985,16 +1417,6 @@ function DockerAutoSetupPanel({
   useEffect(() => {
     void scan();
   }, [scan]);
-
-  // Automatically hold *arr background imports when any selected import app has unmounted host folders,
-  // unless the user explicitly overrides the toggle.
-  useEffect(() => {
-    if (!report?.available || enqueueTouchedRef.current) return;
-    const selectedImportMissing = report.apps.some(
-      (a) => selected[a.containerId] && a.category === 'import' && a.missingMounts.length > 0,
-    );
-    setEnqueueImports(!selectedImportMissing);
-  }, [report, selected]);
 
   if (loading && !report) return null;
   if (!report) return null;
@@ -1048,7 +1470,6 @@ function DockerAutoSetupPanel({
   const chosenApps = report.apps.filter((a) => selected[a.containerId]);
   const hasSelectedImport = chosenApps.some((a) => a.category === 'import');
   const chosenMissingMountCount = chosenApps.reduce((n, a) => n + a.missingMounts.length, 0);
-  const chosenImportHasMissingMounts = chosenApps.some((a) => a.category === 'import' && a.missingMounts.length > 0);
   const effectiveEnqueueImports = hasSelectedImport && enqueueImports;
 
   const updateOverride = (containerId: string, patch: { username?: string; password?: string; apiKey?: string; url?: string }) => {
@@ -1272,11 +1693,11 @@ function DockerAutoSetupPanel({
                   setEnqueueImports(e.target.checked);
                 }}
               />
-              <span>Start *arr background imports automatically</span>
+              <span>Skip directory verification and start *arr imports immediately</span>
             </label>
-            {chosenImportHasMissingMounts && !enqueueImports && (
+            {!enqueueImports && (
               <small className="muted">
-                Held automatically until missing host mounts are added.
+                Recommended: links all API keys first, then verifies real files, custom Plex libraries &amp; R/W permissions before importing.
               </small>
             )}
           </div>
@@ -1289,9 +1710,11 @@ function DockerAutoSetupPanel({
         >
           {running
             ? 'Auto-configuring…'
-            : chosenMissingMountCount > 0 && hasSelectedImport && !enqueueImports
-              ? `Stage ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'} (Hold Imports)`
-              : `Auto-Configure ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'}`}
+            : !enqueueImports && hasSelectedImport
+              ? `Connect ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'} & Verify Directories`
+              : chosenMissingMountCount > 0 && hasSelectedImport
+                ? `Stage ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'}`
+                : `Auto-Configure ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'}`}
         </button>
       </div>
 
@@ -1312,7 +1735,7 @@ function DockerAutoSetupPanel({
                   {r.status === 'configured'
                     ? 'Connected'
                     : r.status === 'staged'
-                      ? 'Queued'
+                      ? 'Staged'
                       : r.status === 'already-configured'
                         ? 'Already set'
                         : r.status === 'needs-credentials'
@@ -1324,6 +1747,7 @@ function DockerAutoSetupPanel({
               </div>
             ))}
           </div>
+          <CrossAppVerifierCard autoRun onApplied={onAutoConfigured} />
           <div className="toolbar">
             {runResult.results.some((r) => r.category === 'import' && (r.status === 'staged' || r.status === 'already-configured')) && (
               <button type="button" className="pill pill-white pill-sm" onClick={() => onJumpStep('import', 'migrate')}>
@@ -3768,12 +4192,20 @@ function DownloadsStep({
         </div>
       )}
 
-      {/* TAB 3: Live Storage, Path Mapping & Hardlink Audit */}
+      {/* TAB 3: Live Cross-App Verification, Storage, Path Mapping & Hardlink Audit */}
       {dlTab === 'audit' && (
         <div className="wizard-block">
-          <div className="wizard-block-head">
+          <CrossAppVerifierCard
+            autoRun
+            onApplied={() => {
+              onChanged();
+              void refreshAudit();
+            }}
+          />
+
+          <div className="wizard-block-head" style={{ marginTop: 6 }}>
             <div className="toolbar">
-              <strong style={{ fontSize: 15 }}>Downloader API &amp; path verification</strong>
+              <strong style={{ fontSize: 15 }}>Detailed storage &amp; Docker audit</strong>
               {auditVerdict && (
                 <StatusPill tone={auditVerdict === 'ready' ? 'ok' : auditVerdict === 'warnings' ? 'warn' : 'bad'}>
                   {auditVerdict === 'ready' ? 'All checks passed' : auditVerdict === 'warnings' ? 'Warnings' : 'Action needed'}
