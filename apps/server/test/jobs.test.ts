@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { enqueue, plainDetail, raise, resolve, runOne } from '../src/jobs.ts';
+import { diagnostic, enqueue, plainDetail, raise, resolve, runOne } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -48,4 +48,15 @@ test('a logged error never carries credentials from a URL, a header or a JSON re
   assert.match(out, /"message":"scan failed"/);
   // A body cut off mid-value (HttpError keeps only the start) is still redacted.
   assert.ok(!sanitizeErrorMessage('{"api_key":"abcdef').includes('abcdef'));
+  assert.ok(!sanitizeErrorMessage('{"pin":123456,"ok":true}').includes('123456'));
+});
+
+test('the original error logged beside an alert keeps the status and address but no response body', () => {
+  for (const body of ['{"pin":123456}', '{"anything":"s3cret"}', '<MediaContainer authToken="s3cret"/>', '[{"k":"s3cret"}]', '<html><body>s3cret 123456</body></html>']) {
+    const out = diagnostic(new Error(`HTTP 500 for http://ms:8096/Library/Refresh?api_key=s3cret: ${body}`));
+    assert.ok(!/s3cret|123456/.test(out), `${body} leaked: ${out}`);
+    assert.match(out, /^HTTP 500 for http:\/\/ms:8096\/Library\/Refresh\?api_key=\[redacted\] \[response body omitted\]$/);
+  }
+  // Wording with no body, and an IPv6 address, come through whole.
+  assert.equal(diagnostic(new Error("Can't reach [::1]:8096")), "Can't reach [::1]:8096");
 });

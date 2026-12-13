@@ -133,6 +133,15 @@ export function plainDetail(detail: string) {
     .replace(/: (?=\.|$)/, '');
 }
 
+/**
+ * The original error as it may be logged: the status, address and wording, but never the response body. A body is another
+ * machine's text in any format (JSON, XML, HTML) and can echo credentials under any name, so it is cut, not filtered.
+ */
+export function diagnostic(cause: unknown) {
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '');
+  return sanitizeErrorMessage(raw.replace(/\s*(?:\{|<|\[\s*[{"]).*$/s, ' [response body omitted]'), 400);
+}
+
 /** `cause` is the original error behind a detail that was rewritten for people: it goes to the log (secrets removed), never to the alert. */
 export async function raise(db: Db, a: { kind: string; title: string; detail?: string; cause?: unknown; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
   await db.query(
@@ -141,7 +150,7 @@ export async function raise(db: Db, a: { kind: string; title: string; detail?: s
     [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, plainDetail(a.detail ?? ''), JSON.stringify(a.actions ?? []), a.dedupeKey],
   );
   publish('attention', { dedupeKey: a.dedupeKey });
-  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, `${a.detail ? `${a.title} — ${a.detail}` : a.title}${a.cause ? ` (original error: ${sanitizeErrorMessage(a.cause, 1000)})` : ''}`);
+  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, `${a.detail ? `${a.title} — ${a.detail}` : a.title}${a.cause ? ` (original error: ${diagnostic(a.cause)})` : ''}`);
   if (a.tone !== 'info') healthHook.onRaise?.(db, a);
 }
 
