@@ -1159,3 +1159,124 @@ test('searchCandidates & extractFolderMeta use trailing/embedded years to rank t
   const id550 = await searchCandidates(tmdb, 'movie', '550');
   assert.equal(id550[0]?.id, '550');
 });
+
+test('Movie packs & studio/franchise collections parse, discover, and match cleanly (including Disney Classic - 13 - Alice In Wonderland)', async (t) => {
+  // Exact user-reported movie-pack case
+  const alice = extractFolderMeta('Disney Classic - 13 - Alice In Wonderland', 'movie');
+  assert.equal(alice.title, 'Alice In Wonderland');
+  assert.equal(alice.year, null);
+
+  // Numbered & unnumbered studio/collection pack formats
+  assert.equal(extractFolderMeta('Disney Animated Classics - 01 - Snow White and the Seven Dwarfs (1937)', 'movie').title, 'Snow White and the Seven Dwarfs');
+  assert.equal(extractFolderMeta('Disney Animated Classics - 01 - Snow White and the Seven Dwarfs (1937)', 'movie').year, 1937);
+  assert.equal(extractFolderMeta('MCU - 01 - Iron Man (2008)', 'movie').title, 'Iron Man');
+  assert.equal(extractFolderMeta('Disney Classic #13 - Alice In Wonderland', 'movie').title, 'Alice In Wonderland');
+  assert.equal(extractFolderMeta('Disney Classic (13) - Alice In Wonderland', 'movie').title, 'Alice In Wonderland');
+  assert.equal(extractFolderMeta('Studio Ghibli Collection - Spirited Away (2001)', 'movie').title, 'Spirited Away');
+  assert.equal(extractFolderMeta('Criterion Collection - Seven Samurai (1954)', 'movie').title, 'Seven Samurai');
+  assert.equal(extractFolderMeta('The Matrix Trilogy - The Matrix Reloaded (2003)', 'movie').title, 'The Matrix Reloaded');
+  assert.equal(extractFolderMeta('AFI Top 100 - The Godfather (1972)', 'movie').title, 'The Godfather');
+
+  // Franchise packs preserve combined "<Franchise> <Title>" as altTitle
+  const hp = extractFolderMeta('Harry Potter - 3 - Prisoner of Azkaban (2004)', 'movie');
+  assert.equal(hp.title, 'Prisoner of Azkaban');
+  assert.equal(hp.year, 2004);
+  assert.ok(hp.altTitles.includes('Harry Potter Prisoner of Azkaban'));
+
+  // Real movies with colons/dashes/hashes must NOT be mangled
+  assert.equal(extractFolderMeta('Star Wars: Episode IV - A New Hope (1977)', 'movie').title, 'Star Wars: Episode IV - A New Hope');
+  assert.equal(extractFolderMeta('Mission: Impossible - Fallout (2018)', 'movie').title, 'Mission: Impossible - Fallout');
+  assert.equal(extractFolderMeta("The #1 Ladies' Detective Agency (2008)", 'movie').title, "The #1 Ladies' Detective Agency");
+  assert.equal(extractFolderMeta('Spider-Man: No Way Home (2021)', 'movie').title, 'Spider-Man: No Way Home');
+
+  // End-to-end matchVideoItem + searchCandidates for studio pack, franchise pack, and custom unknown pack
+  const tmdb = new Tmdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      if (q === 'alice in wonderland') {
+        return new Response(JSON.stringify({
+          results: [
+            { id: 12092, title: 'Alice in Wonderland', release_date: '1951-07-28', vote_count: 5800, popularity: 70 },
+          ],
+        }));
+      }
+      if (q.includes('prisoner of azkaban')) {
+        return new Response(JSON.stringify({
+          results: [
+            { id: 673, title: 'Harry Potter and the Prisoner of Azkaban', release_date: '2004-05-31', vote_count: 21000, popularity: 130 },
+          ],
+        }));
+      }
+      if (q === 'blade runner') {
+        return new Response(JSON.stringify({
+          results: [
+            { id: 78, title: 'Blade Runner', release_date: '1982-06-25', vote_count: 13500, popularity: 85 },
+          ],
+        }));
+      }
+      return new Response(JSON.stringify({ results: [] }));
+    },
+  });
+
+  const aliceMatch = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: alice.title,
+    parsedYear: alice.year,
+    parsedCountry: alice.country,
+    altTitles: alice.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.ok(aliceMatch.confidence === 'exact' || aliceMatch.confidence === 'high');
+  assert.equal(aliceMatch.match?.id, '12092');
+
+  const hpMatch = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: hp.title,
+    parsedYear: hp.year,
+    parsedCountry: hp.country,
+    altTitles: hp.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.ok(hpMatch.confidence === 'exact' || hpMatch.confidence === 'high');
+  assert.equal(hpMatch.match?.id, '673');
+
+  // Custom unknown pack name ("80s Sci-Fi - Blade Runner (1982)") rescued via afterDash fallback!
+  const customPack = extractFolderMeta('80s Sci-Fi - Blade Runner (1982)', 'movie');
+  const customMatch = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: customPack.title,
+    parsedYear: customPack.year,
+    parsedCountry: customPack.country,
+    altTitles: customPack.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.ok(customMatch.confidence === 'exact' || customMatch.confidence === 'high');
+  assert.equal(customMatch.match?.id, '78');
+
+  // Manual searchCandidates also handles pasted movie-pack filenames directly
+  const manualPackHits = await searchCandidates(tmdb, 'movie', 'Disney Classic - 13 - Alice In Wonderland');
+  assert.equal(manualPackHits[0]?.id, '12092');
+
+  // Discovery: movie pack folder splits into individual movies while split 2-part movie folder stays ONE movie!
+  const root = await mkdtemp(join(tmpdir(), 'muse-pack-disc-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'Disney Classics'), { recursive: true });
+  await writeFile(join(root, 'Disney Classics', 'Disney Classic - 01 - Snow White and the Seven Dwarfs (1937).mkv'), Buffer.alloc(1024));
+  await writeFile(join(root, 'Disney Classics', 'Disney Classic - 13 - Alice In Wonderland.mkv'), Buffer.alloc(1024));
+  await mkdir(join(root, "Zack Snyder's Justice League"), { recursive: true });
+  await writeFile(join(root, "Zack Snyder's Justice League", "8a. ZACK SNYDER's Justice League - Part 1 of 2 (2021 - 1080p BluRay).mkv"), Buffer.alloc(1024));
+  await writeFile(join(root, "Zack Snyder's Justice League", "8b. ZACK SNYDER's Justice League - Part 2 of 2 (2021 - 1080p BluRay).mkv"), Buffer.alloc(1024));
+
+  const discovered = await discoverLibraryItems(db, root, 'movie');
+  assert.equal(discovered.length, 3, '2 Disney pack movies + 1 grouped 2-part Justice League folder');
+  assert.ok(discovered.some((d) => d.parsedTitle === 'Snow White and the Seven Dwarfs' && d.parsedYear === 1937));
+  assert.ok(discovered.some((d) => d.parsedTitle === 'Alice In Wonderland'));
+  const zsDisc = discovered.find((d) => /justice league/i.test(d.parsedTitle));
+  assert.ok(zsDisc);
+  assert.equal(zsDisc.fileCount, 2);
+});
