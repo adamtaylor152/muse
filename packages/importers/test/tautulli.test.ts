@@ -51,3 +51,27 @@ test('readTautulli parses movies, episodes and tracks with exact paused-adjusted
   assert.equal(track!.albumTitle, 'In Rainbows');
   assert.equal(track!.player.product, 'Plexamp');
 });
+
+test('readTautulli handles millisecond view_offset without duration and clamps runaway watched/duration values within INT4', () => {
+  const plan = readTautulli({
+    rows: {
+      session_history: [
+        // Exact production crash case: view_offset = 2804465 (ms) with missing meta.duration -> must NOT multiply by 1000 into 2804465000!
+        { id: 10, reference_id: 10, started: 1_700_000_000, stopped: 1_700_002_805, paused_counter: 0, view_offset: 2_804_465, user_id: 1, user: 'owner', rating_key: 100, media_type: 'episode' },
+        // Corrupted/abandoned session spanning 45 days (stopped - started = 3,888,000s -> 3.888B ms > INT4 max)
+        { id: 11, reference_id: 11, started: 1_700_000_000, stopped: 1_703_888_000, paused_counter: 0, view_offset: 3_600, user_id: 1, user: 'owner', rating_key: 101, media_type: 'movie' },
+      ],
+      session_history_metadata: [
+        { id: 10, title: 'Missing Duration Ep', grandparent_title: 'Test Show', parent_media_index: 1, media_index: 2 },
+        { id: 11, title: 'Runaway Movie', duration: 9_999_999_999 },
+      ],
+    },
+  });
+
+  assert.equal(plan.plays.length, 2);
+  const [ep, movie] = plan.plays;
+  assert.equal(ep!.positionMs, 2_804_465, 'ms view_offset without duration must stay in ms, not overflow INT4');
+  assert.equal(ep!.watchedMs, 2_805_000);
+  assert.ok(movie!.watchedMs <= 2_147_483_647, 'runaway watchedMs must fit in Postgres INT4');
+  assert.ok((movie!.durationMs ?? 0) <= 2_147_483_647, 'corrupted durationMs must fit in Postgres INT4');
+});

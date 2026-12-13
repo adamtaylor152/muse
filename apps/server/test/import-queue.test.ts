@@ -7,6 +7,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { processNextImportQueueItem, recoverStuckImportQueue } from '../src/import-queue.ts';
+import { applyTautulli, applyWorkBatch } from '../src/routes-import.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -481,4 +482,90 @@ test('per-series HTTP 404 during queued Sonarr import records a warning and comp
   assert.ok(snap.celebration, 'celebration still recorded on resilient completion');
 
   await app.close();
+});
+
+test('applyWorkBatch survives deleted/remapped root_folder & target_id and applyTautulli clamps out-of-range INT4 values', { skip }, async () => {
+  // 1. Stale cached root_folder_id and quality_target_id must NOT trigger work_root_folder_id_fkey / work_target_id_fkey!
+  const staleRootId = '00000000-0000-4000-8000-000000000099';
+  const staleTargetId = '00000000-0000-4000-8000-000000000088';
+  const { rows: [liveRoot] } = await db.query<{ id: string }>(
+    `insert into root_folder (path, kind) values ('/media/tv-live', 'series') on conflict (path) do update set path = excluded.path returning id`,
+  );
+
+  const res = await applyWorkBatch(
+    db,
+    [
+      {
+        kind: 'series',
+        title: 'Deleted Root Show',
+        year: 2024,
+        aliases: [{ provider: 'tvdb', namespace: 'series', value: '9998881' }],
+        path: '/deleted-root/Deleted Root Show',
+        monitored: true,
+        qualityProfileSourceId: 77,
+        files: [],
+      },
+      {
+        kind: 'series',
+        title: 'Live Root Show',
+        year: 2024,
+        aliases: [{ provider: 'tvdb', namespace: 'series', value: '9998882' }],
+        path: '/media/tv-live/Live Root Show',
+        monitored: true,
+        qualityProfileSourceId: 77,
+        files: [],
+      },
+    ],
+    {
+      roots: new Map([['/deleted-root', staleRootId]]),
+      targets: new Map([[77, staleTargetId]]),
+      sharedFolders: [],
+    },
+  );
+  assert.equal(res.created, 2);
+
+  const works = await db.query<{ title: string; root_folder_id: string | null }>(
+    `select title, root_folder_id from work where title in ('Deleted Root Show', 'Live Root Show') order by title`,
+  );
+  assert.equal(works.rows.find((w) => w.title === 'Deleted Root Show')?.root_folder_id, null);
+  assert.equal(works.rows.find((w) => w.title === 'Live Root Show')?.root_folder_id, liveRoot!.id);
+
+  // 2. applyTautulli must safely clamp out-of-range INT4 ms values (like 2804465000) instead of failing!
+  const { rows: [srv] } = await db.query<{ id: string }>(
+    `insert into media_server (kind, name, settings) values ('plex', 'Tautulli Int4 Server', '{"url":"http://plex:32400"}') returning id`,
+  );
+  const applied = await applyTautulli(
+    db,
+    {
+      source: { app: 'tautulli' },
+      users: [],
+      counts: { plays: 1, movies: 0, episodes: 1, tracks: 0, users: 1, hours: 1 },
+      warnings: [],
+      plays: [
+        {
+          id: 999001,
+          referenceId: 999001,
+          ratingKey: 'rk-999001',
+          mediaType: 'episode',
+          title: 'Overflow Guard Ep',
+          showTitle: 'Test Show',
+          season: 1,
+          episode: 1,
+          aliases: [],
+          accountId: '1',
+          accountName: 'Owner',
+          startedAt: 1_700_050_000,
+          stoppedAt: 1_700_052_804,
+          positionMs: 2_804_465_000, // deliberately > Postgres INT4 max
+          durationMs: 3_000_000_000, // deliberately > Postgres INT4 max
+          watchedMs: 2_804_465_000,  // deliberately > Postgres INT4 max
+          player: {},
+          stream: {},
+        },
+      ],
+    },
+    srv!.id,
+    {},
+  );
+  assert.equal(applied.imported, 1);
 });

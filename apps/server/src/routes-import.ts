@@ -289,6 +289,14 @@ export async function applyPlanSettings(
 }
 
 const FILE_INSERT_CHUNK = 500;
+const MAX_PG_INT4 = 2_147_483_647;
+
+function clampPgInt4(v: number | null | undefined): number | null {
+  if (v === null || v === undefined || !Number.isFinite(v)) return null;
+  const r = Math.round(v);
+  if (r < 0) return 0;
+  return r > MAX_PG_INT4 ? MAX_PG_INT4 : r;
+}
 
 /** Applies a batch of works + their files (chunked so shows with thousands of episodes stay fast and safe). */
 export async function applyWorkBatch(
@@ -296,8 +304,27 @@ export async function applyWorkBatch(
   works: PlanWork[],
   ctx: { roots: Map<string, string>; targets: Map<number, string>; sharedFolders: string[]; rootFolderMap?: Record<string, string> },
 ): Promise<{ created: number; matched: number; files: number }> {
-  const rootEntries = [...ctx.roots];
+  // Re-validate live root_folder & quality_target IDs on every batch so a concurrent remap or delete
+  // during a long-running background import (e.g. 79k+ Sonarr shows) can never trigger a stale FK violation.
+  const loadLiveRoots = async () => {
+    const { rows } = await db.query<{ id: string; path: string }>(`select id, path from root_folder`);
+    const liveIds = new Set(rows.map((r) => r.id));
+    const entries: [string, string][] = rows.map((r) => [normalizeRootPath(r.path), r.id]);
+    for (const [p, id] of ctx.roots) {
+      if (liveIds.has(id) && !entries.some(([, existingId]) => existingId === id)) {
+        entries.push([normalizeRootPath(p), id]);
+      }
+    }
+    // Longest root path first so nested roots match before parent folders.
+    entries.sort((a, b) => b[0].length - a[0].length);
+    return entries;
+  };
+  let rootEntries = await loadLiveRoots();
   const rootFor = (p?: string) => rootEntries.find(([r]) => p && isPathInside(r, p))?.[1] ?? null;
+
+  const liveTargetIds = new Set(
+    (await db.query<{ id: string }>(`select id from quality_target`)).rows.map((r) => r.id),
+  );
   const artistTitleCache = new Map<string, string | undefined>();
   let created = 0;
   let matched = 0;
@@ -315,16 +342,37 @@ export async function applyWorkBatch(
         path = null;
       }
     }
-    const upserted = await upsertWork(db, {
-      kind: w.kind,
-      title: w.title,
-      year: w.year,
-      aliases: w.aliases,
-      path,
-      rootFolderId: rootFor(path ?? undefined),
-      monitored: w.monitored,
-      addedAt: w.addedAt,
-    });
+    let upserted: Awaited<ReturnType<typeof upsertWork>>;
+    try {
+      upserted = await upsertWork(db, {
+        kind: w.kind,
+        title: w.title,
+        year: w.year,
+        aliases: w.aliases,
+        path,
+        rootFolderId: rootFor(path ?? undefined),
+        monitored: w.monitored,
+        addedAt: w.addedAt,
+      });
+    } catch (err) {
+      const pgErr = err as { code?: string; constraint?: string };
+      if (pgErr.code === '23503' && pgErr.constraint === 'work_root_folder_id_fkey') {
+        // Root folder was deleted/remapped between our batch check and insert — refresh live roots and retry cleanly.
+        rootEntries = await loadLiveRoots();
+        upserted = await upsertWork(db, {
+          kind: w.kind,
+          title: w.title,
+          year: w.year,
+          aliases: w.aliases,
+          path,
+          rootFolderId: rootFor(path ?? undefined),
+          monitored: w.monitored,
+          addedAt: w.addedAt,
+        });
+      } else {
+        throw err;
+      }
+    }
     if (upserted.created) created++;
     else matched++;
 
@@ -336,14 +384,29 @@ export async function applyWorkBatch(
       artistName = artistTitleCache.get(parentId);
     }
     const seasons = Object.fromEntries((w.units ?? []).filter((u) => u.episode === undefined).map((u) => [u.season, u.monitored]));
-    await db.query(
-      `update work set metadata = metadata || $2::jsonb, target_id = coalesce(target_id, $3) where id = $1`,
-      [
-        upserted.id,
-        { importedMonitoring: seasons, ...(parentId ? { parentWorkId: parentId, artistName } : {}) },
-        (w.qualityProfileSourceId !== undefined && ctx.targets.get(w.qualityProfileSourceId)) || null,
-      ],
-    );
+    const rawTargetId = (w.qualityProfileSourceId !== undefined && ctx.targets.get(w.qualityProfileSourceId)) || null;
+    const safeTargetId = rawTargetId && liveTargetIds.has(rawTargetId) ? rawTargetId : null;
+    try {
+      await db.query(
+        `update work set metadata = metadata || $2::jsonb, target_id = coalesce(target_id, $3) where id = $1`,
+        [
+          upserted.id,
+          { importedMonitoring: seasons, ...(parentId ? { parentWorkId: parentId, artistName } : {}) },
+          safeTargetId,
+        ],
+      );
+    } catch (err) {
+      const pgErr = err as { code?: string; constraint?: string };
+      if (pgErr.code === '23503' && pgErr.constraint === 'work_target_id_fkey') {
+        if (safeTargetId) liveTargetIds.delete(safeTargetId);
+        await db.query(
+          `update work set metadata = metadata || $2::jsonb where id = $1`,
+          [upserted.id, { importedMonitoring: seasons, ...(parentId ? { parentWorkId: parentId, artistName } : {}) }],
+        );
+      } else {
+        throw err;
+      }
+    }
 
     const files = w.files ?? [];
     for (let i = 0; i < files.length; i += FILE_INSERT_CHUNK) {
@@ -784,17 +847,17 @@ export async function applyTautulli(
         title: p.title,
         show: p.showTitle ?? null,
         album: p.albumTitle ?? null,
-        season: p.season ?? null,
-        episode: p.episode ?? null,
+        season: clampPgInt4(p.season),
+        episode: clampPgInt4(p.episode),
         workId,
         unitId,
-        pos: p.positionMs,
-        dur: p.durationMs ?? null,
-        watched: p.watchedMs,
+        pos: clampPgInt4(p.positionMs) ?? 0,
+        dur: clampPgInt4(p.durationMs),
+        watched: clampPgInt4(p.watchedMs) ?? 0,
         decision: p.decision ?? null,
         player: p.player,
         stream: p.stream,
-        at: p.startedAt,
+        at: Math.round(Math.abs(p.startedAt) > 1e12 ? p.startedAt / 1000 : p.startedAt),
       });
     }
     const r = await db.query(
