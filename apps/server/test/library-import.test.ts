@@ -21,6 +21,7 @@ import {
   discoverLibraryItems,
   extractEmbeddedIds,
   extractFolderMeta,
+  extractSeasonNumberFromDir,
   getEnrichmentStatus,
   getIgnoredPaths,
   getIgnorePatterns,
@@ -33,6 +34,7 @@ import {
   matchMusicItem,
   matchVideoItem,
   numeralVariantQueries,
+  parseEpisodeInContext,
   parseNfoContent,
   previewLibraryOrganize,
   pruneLibraryImportSessions,
@@ -44,6 +46,7 @@ import {
   setIgnorePatterns,
   titleSimilarity,
 } from '../src/library-import.ts';
+import { parseMusicTrackFilename } from '../src/music.ts';
 import { scanRoot, type RootFolder } from '../src/scanner.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -1448,4 +1451,94 @@ test('library-import search surfaces 429/403/503 errors instead of blank [] and 
   }, cache);
   assert.equal(outcome.match?.id, '157336');
   assert.equal(bulkCalls, 2, 'bulk matcher backed off on 429 and succeeded on retry');
+});
+
+test('Expanded TV, Movie, and Music schemas: year seasons, context episodes, TV packs, empty parens, no-space prefixes, Lidarr tracks & multi-disc folders', () => {
+  // 1. Season folder extraction
+  assert.equal(extractSeasonNumberFromDir('Season 2'), 2);
+  assert.equal(extractSeasonNumberFromDir('Season 2023'), 2023);
+  assert.equal(extractSeasonNumberFromDir('Season 3a (1989)'), 3);
+  assert.equal(extractSeasonNumberFromDir('Show Name - Season 10'), 10);
+  assert.equal(extractSeasonNumberFromDir('Show.Name.Season.06'), 6);
+  assert.equal(extractSeasonNumberFromDir('Show Name S5'), 5);
+  assert.equal(extractSeasonNumberFromDir('Specials'), 0);
+  assert.equal(extractSeasonNumberFromDir('Season 1-4'), null);
+  assert.equal(extractSeasonNumberFromDir('Season 3b - Movie (1990)'), null);
+
+  // 2. Context-aware TV episode parsing
+  const yrEp = parseEpisodeInContext('/tv/News Show/Season 1998/News Show - S1998E04 - Feature WEBDL-480p.mkv');
+  assert.equal(yrEp.season, 1998);
+  assert.deepEqual(yrEp.episodes, [4]);
+
+  const folderEpWord = parseEpisodeInContext('/tv/Sitcom/Season 2/Episode 28 - Finale.mkv');
+  assert.equal(folderEpWord.season, 2);
+  assert.deepEqual(folderEpWord.episodes, [28]);
+
+  const singleSeasonPackEp = parseEpisodeInContext('/tv/Cartoon (1990-1991) - Complete Series, S01/Cartoon - Ep. 05 - Adventure.mkv');
+  assert.equal(singleSeasonPackEp.season, 1);
+  assert.deepEqual(singleSeasonPackEp.episodes, [5]);
+
+  const seeEp = parseEpisodeInContext('/tv/Ghost Show/Ghost Show S1/Ghost Show 103 Pilot [GRP].mkv');
+  assert.equal(seeEp.season, 1);
+  assert.deepEqual(seeEp.episodes, [3]);
+
+  const doubleSeeEp = parseEpisodeInContext('/tv/Ghost Show/Ghost Show S5/Ghost Show 511 Story A - 512 Story B [GRP].mkv');
+  assert.equal(doubleSeeEp.season, 5);
+  assert.deepEqual(doubleSeeEp.episodes, [11, 12]);
+
+  const leadAbs = parseEpisodeInContext('/tv/Cat Show/Cat.Show.Season.06/094 - Episode Title DVDRip.mkv');
+  assert.deepEqual(leadAbs.absoluteEpisodes, [94]);
+
+  const leadS1 = parseEpisodeInContext('/tv/Cat Show/Cat.Show.Season.01/002 - Second Episode DVDRip.mkv');
+  assert.equal(leadS1.season, 1);
+  assert.deepEqual(leadS1.episodes, [2]);
+
+  const eOnly = parseEpisodeInContext('/tv/Drama/Season 3/Drama - E04-E05 - Two Parter.mkv');
+  assert.equal(eOnly.season, 3);
+  assert.deepEqual(eOnly.episodes, [4, 5]);
+
+  // 3. Messy TV show pack folder names
+  assert.deepEqual(extractFolderMeta('Cartoon Show (2004) Season 1-3 S01-S03 (480p DVD x265 HEVC 10bit AAC 2.0 GRP)', 'series'), {
+    title: 'Cartoon Show', year: 2004, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('Family Sitcom S01-S08 (1987-)', 'series'), {
+    title: 'Family Sitcom', year: 1987, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('Classic Toon (1960) REPACK 2 Season 1-6 S01-S06 + Specials (1080p BluRay x265)', 'series'), {
+    title: 'Classic Toon', year: 1960, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('Space Family The Complete Season 1 (1962–1963)[Studio](WebRip-H264){Grp}[Tag]', 'series'), {
+    title: 'Space Family', year: 1962, country: null, altTitles: [],
+  });
+  assert.equal(extractFolderMeta('Cat Show+Specials', 'series').title, 'Cat Show');
+
+  // 4. Movie folder cleaning: empty parens, no-space numbered prefix, hyphen-glued part, HDRip, anniversary, junk
+  assert.equal(extractFolderMeta('Example Movie Part 2 ()', 'movie').title, 'Example Movie Part 2');
+  assert.deepEqual(extractFolderMeta('054)Outer Space Visitors [1953]', 'movie'), {
+    title: 'Outer Space Visitors', year: 1953, country: null, altTitles: [],
+  });
+  assert.equal(extractFolderMeta('50 - Holiday Special-part1', 'movie').title, 'Holiday Special');
+  assert.deepEqual(extractFolderMeta('Action Film - 15th Anniversary Edition (2002) UpScaled 2160p H265 10 bit Dolby Vision HDR10 Plus', 'movie'), {
+    title: 'Action Film', year: 2002, country: null, altTitles: [],
+  });
+  assert.equal(extractFolderMeta('Future City 2049.HDRip.XviD.AC3-GRP', 'movie').title, 'Future City 2049');
+  assert.equal(isSystemJunkDir('_gsdata_'), true);
+
+  // 5. Music: Lidarr track format, multi-medium disc subfolders, sync-conflict cleanup
+  assert.deepEqual(parseMusicTrackFilename('/music/Sample Band/First Album (2001)/Sample Band - First Album - 04 - Song Title.flac'), {
+    disc: null, track: 4, albumDirName: 'First Album (2001)',
+  });
+  assert.deepEqual(parseMusicTrackFilename('/music/Sample Artist/Deluxe LP (2014)/Digital Media 02/Sample Artist - Deluxe LP - 05 - Bonus Track.flac'), {
+    disc: 2, track: 5, albumDirName: 'Deluxe LP (2014)',
+  });
+  assert.deepEqual(parseMusicTrackFilename('/music/Hip Hop Duo/Classic LP (2000)/12 Vinyl 02/03 Track Name.mp3'), {
+    disc: 2, track: 3, albumDirName: 'Classic LP (2000)',
+  });
+  assert.deepEqual(parseMusicTrackFilename('/music/Pop Icon/Triple Album (1996)/CD 03/01 - Opening.flac'), {
+    disc: 3, track: 1, albumDirName: 'Triple Album (1996)',
+  });
+  assert.deepEqual(parseMusicTrackFilename('/music/Classic Singer/Greatest Hits/2-07 Track.mp3'), {
+    disc: 2, track: 7, albumDirName: 'Greatest Hits',
+  });
+  assert.equal(extractFolderMeta('Classic Artist_ADMIN_Feb-02-014445-2018_Conflict', 'music').title, 'Classic Artist');
 });
