@@ -2,8 +2,52 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { img } from './data.ts';
 import { toast } from './library.ts';
+
+/**
+ * Official Spotify Icon mark adhering to Spotify Design Guidelines:
+ * - Minimum digital icon size: 21px
+ * - Official colors only: #1ED760 (Spotify Green on dark/black) or #FFFFFF (monochrome white)
+ * - Always surrounded by clearspace >= half the icon height via .spotify-mark / link padding.
+ */
+export function SpotifyMark({ size = 22, tone = 'green' }: { size?: number; tone?: 'green' | 'white' }) {
+  const px = Math.max(21, size);
+  const fill = tone === 'white' ? '#FFFFFF' : '#1ED760';
+  return (
+    <svg
+      className="spotify-mark"
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill={fill}
+      aria-hidden="true"
+    >
+      <path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.72 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z" />
+    </svg>
+  );
+}
+
+/** Builds a canonical open.spotify.com link for Spotify attribution link-backs. */
+export function spotifyOpenUrl(
+  kind: 'track' | 'album' | 'artist' | 'playlist' | 'user',
+  id: string | null | undefined,
+): string | null {
+  if (!id) return null;
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.includes(':') || trimmed.length > 128) return null;
+  if (kind === 'user') {
+    return /^[A-Za-z0-9._-]+$/.test(trimmed) ? `https://open.spotify.com/user/${encodeURIComponent(trimmed)}` : null;
+  }
+  return /^[A-Za-z0-9_-]{4,64}$/.test(trimmed) ? `https://open.spotify.com/${kind}/${encodeURIComponent(trimmed)}` : null;
+}
+
+/** Extracts an open.spotify.com/track/<id> link from a music_like targetId when it holds a real Spotify ID (not a 20-char fallback hash). */
+export function spotifyTrackUrlFromTargetId(targetId: string | null | undefined): string | null {
+  if (!targetId || !targetId.startsWith('spotify:track:')) return null;
+  const id = targetId.slice('spotify:track:'.length);
+  if (/^[0-9a-f]{20}$/.test(id)) return null;
+  return spotifyOpenUrl('track', id);
+}
 
 type ImportPolicy = 'match_only' | 'wantlist' | 'acquire';
 
@@ -52,6 +96,8 @@ type ImportJobDetail = ImportJobSummary & {
     artistName?: string | null;
     albumTitle?: string | null;
     isrc?: string | null;
+    spotifyId?: string | null;
+    explicit?: boolean;
     reason: string;
   }[];
 };
@@ -69,6 +115,7 @@ type SpotifyStatusResponse = {
     spotifyUserId?: string;
     displayName?: string;
     avatarUrl?: string | null;
+    spotifyUrl?: string | null;
     expiresAt?: string;
   };
   recentImports: ImportJobSummary[];
@@ -80,6 +127,7 @@ type OAuthPreviewResponse = {
   followedArtistsCount: number;
   playlists: {
     spotifyId: string;
+    spotifyUrl?: string | null;
     name: string;
     description: string | null;
     coverUrl: string | null;
@@ -524,6 +572,18 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
           <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
             Bring over your Liked Songs, Saved Albums, Followed Artists, Playlists, and Listening History via live Spotify OAuth or a zero-API Export ZIP / Exportify CSV.
           </p>
+          <div className="spotify-attribution-bar" style={{ marginTop: 10 }}>
+            <SpotifyMark size={22} tone="green" />
+            <span className="muted" style={{ fontSize: 12.5 }}>Spotify library data supplied by Spotify</span>
+            <a
+              className="spotify-open-link"
+              href="https://open.spotify.com"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open Spotify ↗
+            </a>
+          </div>
         </div>
         <div className="toolbar" style={{ gap: 8 }}>
           <button
@@ -531,7 +591,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
             className={`pill pill-sm ${mode === 'oauth' ? 'pill-brand' : 'pill-glass'}`}
             onClick={() => setMode('oauth')}
           >
-            Connect Spotify (OAuth)
+            Connect with Spotify (OAuth)
           </button>
           <button
             type="button"
@@ -582,7 +642,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
                   disabled={connecting || !status?.app.configured}
                   onClick={() => void startSpotifyOAuth()}
                 >
-                  {relayAuth ? 'Waiting for Spotify…' : connecting ? 'Redirecting…' : 'Connect Spotify'}
+                  {relayAuth ? 'Waiting for Spotify…' : connecting ? 'Redirecting…' : 'Connect with Spotify'}
                 </button>
               )}
             </div>
@@ -595,7 +655,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
               </span>
               <div className="toolbar" style={{ gap: 8 }}>
                 <a className="pill pill-brand pill-sm" href={relayAuth.authUrl} target="_blank" rel="noopener noreferrer">
-                  Open Spotify sign-in ↗
+                  Open Spotify ↗
                 </a>
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => { setRelayAuth(null); setConnecting(false); }}>
                   Cancel
@@ -604,19 +664,31 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
             </div>
           )}
 
-          {status?.account.connected && (
-            <div className="spotify-account-bar" style={{ marginTop: '0.9rem' }}>
-              {status.account.avatarUrl ? (
-                <img className="spotify-avatar" src={status.account.avatarUrl} alt="" />
-              ) : (
-                <span className="spotify-avatar spotify-avatar-ph" aria-hidden="true">♪</span>
-              )}
-              <div>
-                <strong>{status.account.displayName}</strong>
-                <div className="muted" style={{ fontSize: 12 }}>Spotify ID: {status.account.spotifyUserId}</div>
+          {status?.account.connected && (() => {
+            const profileUrl = status.account.spotifyUrl ?? spotifyOpenUrl('user', status.account.spotifyUserId) ?? 'https://open.spotify.com';
+            return (
+              <div className="spotify-account-bar" style={{ marginTop: '0.9rem' }}>
+                {status.account.avatarUrl ? (
+                  <img className="spotify-avatar" src={status.account.avatarUrl} alt="" referrerPolicy="no-referrer" />
+                ) : (
+                  <span className="spotify-avatar spotify-avatar-ph" aria-hidden="true">♪</span>
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <strong>{status.account.displayName}</strong>
+                  <div className="muted" style={{ fontSize: 12 }}>Spotify ID: {status.account.spotifyUserId}</div>
+                </div>
+                <a
+                  className="spotify-open-link"
+                  href={profileUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <SpotifyMark size={21} tone="green" />
+                  <span>Open Spotify ↗</span>
+                </a>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {isAdmin && setupOpen && (
             <form className="spotify-setup-box" onSubmit={(e) => void saveAppConfig(e)} style={{ marginTop: '1rem' }}>
@@ -678,11 +750,19 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
 
           {oauthPreview && (
             <div style={{ marginTop: '1rem' }}>
-              <div className="studio-stat-pills" style={{ marginBottom: '0.9rem' }}>
-                <span className="studio-q-pill">♥ {oauthPreview.likedCount.toLocaleString()} Liked Songs</span>
-                <span className="studio-q-pill">◉ {oauthPreview.savedAlbumsCount.toLocaleString()} Saved Albums</span>
-                <span className="studio-q-pill">🎤 {oauthPreview.followedArtistsCount.toLocaleString()} Followed Artists</span>
-                <span className="studio-q-pill">☰ {oauthPreview.playlists.length} Playlists</span>
+              <div className="studio-stat-pills" style={{ marginBottom: '0.9rem', alignItems: 'center' }}>
+                <a className="studio-q-pill spotify-stat-link" href="https://open.spotify.com/collection/tracks" target="_blank" rel="noopener noreferrer">
+                  ♥ {oauthPreview.likedCount.toLocaleString()} Liked Songs ↗
+                </a>
+                <a className="studio-q-pill spotify-stat-link" href="https://open.spotify.com/collection/albums" target="_blank" rel="noopener noreferrer">
+                  ◉ {oauthPreview.savedAlbumsCount.toLocaleString()} Saved Albums ↗
+                </a>
+                <a className="studio-q-pill spotify-stat-link" href="https://open.spotify.com/collection/artists" target="_blank" rel="noopener noreferrer">
+                  🎤 {oauthPreview.followedArtistsCount.toLocaleString()} Followed Artists ↗
+                </a>
+                <a className="studio-q-pill spotify-stat-link" href="https://open.spotify.com/collection/playlists" target="_blank" rel="noopener noreferrer">
+                  ☰ {oauthPreview.playlists.length} Playlists ↗
+                </a>
               </div>
 
               {oauthPreview.playlists.length > 0 && (
@@ -697,6 +777,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
                   <div className="spotify-playlist-grid">
                     {oauthPreview.playlists.map((p) => {
                       const checked = selectedOAuthPl.has(p.spotifyId);
+                      const plUrl = p.spotifyUrl ?? spotifyOpenUrl('playlist', p.spotifyId);
                       return (
                         <label key={p.spotifyId} className={`spotify-pl-card${checked ? ' is-selected' : ''}`}>
                           <input
@@ -712,16 +793,41 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
                             }}
                           />
                           {p.coverUrl ? (
-                            <img className="studio-pl-thumb" src={img(p.coverUrl, { w: 96 })} alt="" loading="lazy" />
+                            plUrl ? (
+                              <a
+                                href={plUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                title={`Open ${p.name} on Spotify`}
+                                style={{ flexShrink: 0, lineHeight: 0 }}
+                              >
+                                <img className="spotify-live-cover" src={p.coverUrl} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                              </a>
+                            ) : (
+                              <img className="spotify-live-cover" src={p.coverUrl} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                            )
                           ) : (
                             <span className="studio-pl-thumb studio-track-art-ph" aria-hidden="true">♪</span>
                           )}
                           <span className="spotify-pl-info">
                             <strong>{p.name}</strong>
                             <small className="muted">
+                              {p.ownerName ? `By ${p.ownerName} · ` : ''}
                               {p.trackCount} {p.trackCount === 1 ? 'track' : 'tracks'}
                               {p.alreadyImported ? (p.changedSinceSync ? ' · Updated' : ' · Synced') : ''}
                             </small>
+                            {plUrl && (
+                              <a
+                                className="spotify-card-link"
+                                href={plUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                Open on Spotify ↗
+                              </a>
+                            )}
                           </span>
                         </label>
                       );
@@ -978,17 +1084,35 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
                         <th>Item</th>
                         <th>Artist</th>
                         <th>ISRC</th>
+                        <th>Spotify</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {jobDetail.unmatched.map((u, idx) => (
-                        <tr key={`${u.source}-${u.title}-${idx}`}>
-                          <td className="muted" style={{ fontSize: 12 }}>{u.source}</td>
-                          <td>{u.title}</td>
-                          <td className="muted">{u.artistName ?? '—'}</td>
-                          <td className="muted" style={{ fontSize: 12 }}>{u.isrc ?? '—'}</td>
-                        </tr>
-                      ))}
+                      {jobDetail.unmatched.map((u, idx) => {
+                        const spUrl = spotifyOpenUrl(u.kind, u.spotifyId);
+                        return (
+                          <tr key={`${u.source}-${u.title}-${idx}`}>
+                            <td className="muted" style={{ fontSize: 12 }}>{u.source}</td>
+                            <td>
+                              {u.title}
+                              {u.explicit && (
+                                <span className="spotify-explicit-badge" title="Explicit content" aria-label="Explicit">E</span>
+                              )}
+                            </td>
+                            <td className="muted">{u.artistName ?? '—'}</td>
+                            <td className="muted" style={{ fontSize: 12 }}>{u.isrc ?? '—'}</td>
+                            <td>
+                              {spUrl ? (
+                                <a className="spotify-card-link" href={spUrl} target="_blank" rel="noopener noreferrer">
+                                  Open on Spotify ↗
+                                </a>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1021,6 +1145,13 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
           </div>
         </div>
       )}
+
+      <footer className="spotify-disclaimer" aria-label="Spotify attribution and trademark notice">
+        <SpotifyMark size={21} tone="white" />
+        <span>
+          Muse 360 is an independent self-hosted application and is not affiliated with, endorsed, or sponsored by Spotify. Spotify and the Spotify logo are trademarks of Spotify AB.
+        </span>
+      </footer>
     </div>
   );
 }

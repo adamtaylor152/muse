@@ -18,6 +18,9 @@ export type SharedPlaylistSummary = {
   coverUrl: string | null;
   pinned?: boolean;
   folderName?: string | null;
+  externalSource?: string | null;
+  externalId?: string | null;
+  spotifyUrl?: string | null;
   artwork: string[];
   trackCount: number;
   collaboratorCount: number;

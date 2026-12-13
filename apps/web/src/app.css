@@ -5597,3 +5597,98 @@ span.row-poster { display: block; }
   border-color: var(--brand, #8b5cf6);
   background: rgb(var(--player-accent, 139 92 246) / 0.08);
 }
+/* Spotify Branding & Attribution Guidelines (MUSE-39) */
+.spotify-attribution-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 11px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.04);
+  border: 1px solid var(--hairline);
+}
+.spotify-mark {
+  display: inline-block;
+  flex-shrink: 0;
+  min-width: 21px;
+  min-height: 21px;
+}
+.spotify-open-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(30 215 96 / 0.12);
+  border: 1px solid rgb(30 215 96 / 0.35);
+  color: #f3f4f6;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.spotify-open-link:hover {
+  background: rgb(30 215 96 / 0.22);
+  border-color: #1ed760;
+}
+.spotify-open-link-compact {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+.spotify-stat-link {
+  text-decoration: none;
+  color: inherit;
+}
+.spotify-stat-link:hover {
+  border-color: #1ed760;
+}
+/* Unmodified Spotify cover art: clean rounded corners, zero overlays, blur, or filters */
+.spotify-live-cover {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  display: block;
+  flex-shrink: 0;
+}
+.spotify-card-link {
+  font-size: 11.5px;
+  color: #1ed760;
+  text-decoration: none;
+  font-weight: 600;
+  margin-top: 2px;
+  align-self: flex-start;
+}
+.spotify-card-link:hover {
+  text-decoration: underline;
+}
+.spotify-explicit-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.16);
+  color: #f3f4f6;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: middle;
+}
+.spotify-disclaimer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 1.25rem;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.025);
+  border: 1px solid var(--hairline);
+  color: var(--muted, #9ca3af);
+  font-size: 12px;
+  line-height: 1.45;
+}
