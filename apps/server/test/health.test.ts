@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import { shared } from '../src/routes-core.ts';
 import { mapFileUnits } from '../src/scanner.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -78,4 +79,19 @@ test('possible duplicates match titles the way people write them, a year apart, 
     w('g', 'Amélie', 2001), w('h', 'Amelie', null), w('i', 'Law & Order', 1990, 'series'), w('j', 'Law and Order', 1990, 'series'),
   ]);
   assert.deepEqual(groups.map((g) => g.map((x) => x.id).sort()).sort(), [['a', 'b'], ['e', 'f'], ['g', 'h'], ['i', 'j']]);
+});
+
+test('shared: a burst of callers costs one run plus one fresh rerun, never a pile-up', async () => {
+  let runs = 0, active = 0, peak = 0;
+  const read = shared(async () => {
+    runs++; peak = Math.max(peak, ++active);
+    await new Promise((r) => setTimeout(r, 10));
+    active--;
+    return runs;
+  });
+  const results = await Promise.all(Array.from({ length: 60 }, () => read()));
+  assert.equal(runs, 2);
+  assert.equal(peak, 1);
+  assert.deepEqual([...new Set(results)], [1, 2]); // the first caller got run 1; everyone who arrived mid-run got the fresh run 2
+  assert.equal(await read(), 3); // idle again: runs straight away
 });
