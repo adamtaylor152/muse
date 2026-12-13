@@ -1633,34 +1633,30 @@ export async function guessMapping(db: pg.Pool, remote: string, extra: string[] 
   const parts = norm.split('/').filter(Boolean);
   if (!parts.length) return undefined;
 
-  // 1. Longest suffix match (including full single-segment names like /downloads -> /media/downloads).
-  for (let i = 0; i < parts.length; i++) {
+  // 1. Longest trailing match under a candidate base (e.g. /downloads/complete/Show -> base /mnt/data/downloads).
+  for (let i = 1; i < parts.length; i++) {
     const tail = parts.slice(i).join('/');
     for (const base of bases) {
       const candidate = join(base, tail);
       if (candidate === norm) continue;
       if (await exists(candidate)) {
-        if (i === 0) {
-          // Entire remote path (e.g. /downloads or /downloads/complete) lives under `base` (e.g. /media/downloads).
-          return { remote: isWin ? norm.replace(/\//g, '\\') : norm, local: candidate };
-        }
-        const prefix = isWin
-          ? parts.slice(0, i).join('\\')
-          : `/${parts.slice(0, i).join('/')}`;
+        const prefix = isWin ? parts.slice(0, i).join('\\') : `/${parts.slice(0, i).join('/')}`;
         return { remote: prefix, local: base };
       }
     }
   }
 
-  // 2. Fallback: first segment matches a folder under a common mount (e.g. /downloads/complete -> /media/downloads when complete/ doesn't exist yet).
-  if (parts.length > 1) {
-    const head = parts[0]!;
-    for (const base of bases) {
-      const candidate = join(base, head);
-      if (candidate === `/${head}`) continue;
-      if (await exists(candidate)) {
-        const prefix = isWin ? head : `/${head}`;
-        return { remote: prefix, local: candidate };
+  // 2. Full-path or top-segment match under a shared parent mount (e.g. /downloads -> /media/downloads, or /downloads/complete/Show -> /media/downloads).
+  const head = parts[0]!;
+  for (const base of bases) {
+    const fullCandidate = join(base, parts.join('/'));
+    if (fullCandidate !== norm && await exists(fullCandidate)) {
+      return { remote: isWin ? head : `/${head}`, local: join(base, head) };
+    }
+    if (parts.length > 1) {
+      const headCandidate = join(base, head);
+      if (headCandidate !== `/${head}` && await exists(headCandidate)) {
+        return { remote: isWin ? head : `/${head}`, local: headCandidate };
       }
     }
   }
