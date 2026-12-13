@@ -142,10 +142,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/activity` | `?before&limit`: history, newest first. |
 | POST | `/api/activity/:id/undo` | Undo an action that can be undone (rename, delete and so on). |
 | GET | `/api/attention` | `?kind&limit&offset`: open items needing attention (paginated, admin-only). |
-| GET | `/api/attention/summary` | Lightweight open attention counts grouped by `kind` plus top preview titles (admin-only). |
-| GET | `/api/attention/bulk-status` | Live progress snapshot of the background bulk auto-match runner (admin-only). |
+| GET | `/api/attention/summary` | Lightweight open attention counts grouped by `kind`, `suggestedCount` of ready `Use <Title>` folder suggestions, plus top preview titles (admin-only). |
+| GET | `/api/attention/bulk-status` | Live progress snapshot of the background bulk auto-match / accept-suggestions runner (admin-only). |
 | POST | `/api/attention/bulk-rematch` | `{ kind?, onUnmatched? }`: start a background bulk auto-match across open `metadata-deleted` and/or `unmatched-folder` items (admin-only). |
-| POST | `/api/attention/bulk-cancel` | Stop an in-flight bulk auto-match run (admin-only). |
+| POST | `/api/attention/bulk-accept-suggestions` | Accept all open `unmatched-folder` items that already have a `Use <Title>` (`match-folder`) suggestion in the background with zero extra TMDB lookups (admin-only). |
+| POST | `/api/attention/bulk-cancel` | Stop an in-flight bulk auto-match or accept-suggestions run (admin-only). |
 | POST | `/api/attention/bulk-dismiss` | `{ kind? }`: bulk-resolve open attention items ("Keep as is", files untouched; admin-only). |
 | POST | `/api/attention/:id/actions/:index` | Run one of an item's suggested fixes (admin-only). |
 

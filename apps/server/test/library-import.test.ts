@@ -1704,3 +1704,82 @@ test('Trailing genre suffixes (- Horror, - Animation, - Sci-Fi/Thriller), GMC- p
   const searched = await searchCandidates(tmdb, 'movie', 'Final Destination 3 - Horror.mkv');
   assert.equal(searched[0]?.id, '9286');
 });
+
+test('unambiguous exact title matches without a year on disk and bracket-prefixed titles auto-match as high confidence while ties stay in review', async () => {
+  const shows = [
+    { id: 90260, name: 'mixed-ish', first_air_date: '2019-09-24', vote_count: 80, popularity: 8 },
+    { id: 85948, name: 'gen:LOCK', first_air_date: '2019-01-26', vote_count: 60, popularity: 7 },
+    { id: 127524, name: 'exception', first_air_date: '2022-10-13', vote_count: 40, popularity: 5 },
+    { id: 4512, name: 'dinnerladies', first_air_date: '1998-11-12', vote_count: 55, popularity: 6 },
+    { id: 45790, name: '[C] The Money of Soul and Possibility Control', first_air_date: '2011-04-15', vote_count: 90, popularity: 9 },
+    { id: 67634, name: "Zumbo's Just Desserts", first_air_date: '2016-08-22', vote_count: 25, popularity: 4 },
+    { id: 52310, name: 'Zou', first_air_date: '2012-09-01', vote_count: 12, popularity: 3 },
+    // Competing same-name shows (must stay in review when no year/country is on disk)
+    { id: 2316, name: 'The Office', first_air_date: '2005-03-24', vote_count: 4200, popularity: 120, origin_country: ['US'] },
+    { id: 2996, name: 'The Office', first_air_date: '2001-07-09', vote_count: 1600, popularity: 45, origin_country: ['GB'] },
+    // Zero-vote / zero-popularity stub (must stay in review)
+    { id: 999991, name: 'Obscure Zero Vote Show', first_air_date: '2020-01-01', vote_count: 0, popularity: 0.2 },
+  ];
+
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      const results = shows.filter((s) =>
+        s.name.toLowerCase().includes(q)
+        || canonicalize(s.name).includes(canonicalize(q)),
+      );
+      return new Response(JSON.stringify({ results }), { headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const cases: [string, string][] = [
+    ['mixed-ish', '90260'],
+    ['gen-LOCK', '85948'],
+    ['exception', '127524'],
+    ['dinnerladies', '4512'],
+    ['[C] The Money of Soul and Possibility Control', '45790'],
+    ["Zumbo's Just Desserts", '67634'],
+    ['Zou', '52310'],
+  ];
+
+  for (const [folderName, expectedId] of cases) {
+    const meta = extractFolderMeta(folderName, 'series');
+    const out = await matchVideoItem(tmdb, {
+      kind: 'series',
+      parsedTitle: meta.title,
+      parsedYear: meta.year,
+      parsedCountry: meta.country,
+      altTitles: meta.altTitles,
+      embeddedAliases: [],
+      nfoSource: false,
+    }, createMatchCache());
+    assert.ok(out.confidence === 'high' || out.confidence === 'exact', `${folderName} should auto-match (got ${out.confidence}: ${out.reason})`);
+    assert.equal(out.match?.id, expectedId, `${folderName} matched wrong id`);
+  }
+
+  // Competing exact-title shows without year/country stay in review.
+  const office = await matchVideoItem(tmdb, {
+    kind: 'series',
+    parsedTitle: 'The Office',
+    parsedYear: null,
+    parsedCountry: null,
+    altTitles: [],
+    embeddedAliases: [],
+    nfoSource: false,
+  }, createMatchCache());
+  assert.equal(office.confidence, 'review', 'ambiguous same-name TV shows must remain in review');
+
+  // 0-vote / 0-pop stub without year stays in review.
+  const stub = await matchVideoItem(tmdb, {
+    kind: 'series',
+    parsedTitle: 'Obscure Zero Vote Show',
+    parsedYear: null,
+    parsedCountry: null,
+    altTitles: [],
+    embeddedAliases: [],
+    nfoSource: false,
+  }, createMatchCache());
+  assert.equal(stub.confidence, 'review', 'zero-vote stub without year must remain in review');
+});

@@ -7,14 +7,16 @@ import type pg from 'pg';
 import { rematchWork } from './changes.ts';
 import { enqueue, logActivity, publish, type AttentionAction } from './jobs.ts';
 import { upsertWork } from './library.ts';
-import { createMatchCache, extractEmbeddedIds, extractFolderMeta, matchVideoItem } from './library-import.ts';
+import { buildMediaServerIndex, createMatchCache, extractEmbeddedIds, extractFolderMeta, lookupMediaServerHint, matchVideoItem } from './library-import.ts';
 
 export type BulkRematchKind = 'metadata-deleted' | 'unmatched-folder' | 'all';
 export type BulkUnmatchedPolicy = 'keep' | 'dismiss';
+export type BulkAttentionMode = 'rematch' | 'accept-suggestions';
 
 export type BulkRematchStatus = {
   running: boolean;
   cancelled: boolean;
+  mode: BulkAttentionMode;
   kind: BulkRematchKind;
   onUnmatched: BulkUnmatchedPolicy;
   total: number;
@@ -42,6 +44,7 @@ function idleStatus(): BulkRematchStatus {
   return {
     running: false,
     cancelled: false,
+    mode: 'rematch',
     kind: 'all',
     onUnmatched: 'keep',
     total: 0,
@@ -134,6 +137,7 @@ export async function startBulkAttentionRematch(
     status: {
       running: rows.length > 0,
       cancelled: false,
+      mode: 'rematch',
       kind,
       onUnmatched,
       total: rows.length,
@@ -156,8 +160,13 @@ export async function startBulkAttentionRematch(
     return { started: true, alreadyRunning: false, status: { ...state.status } };
   }
 
-  const rootRows = (await db.query<{ id: string; path: string; kind: string }>(`select id, path, kind from root_folder`)).rows;
-  const cache = createMatchCache({ purpose: 'import', attempts: 1 });
+  const [rootRowsRes, movieMsIndex, seriesMsIndex] = await Promise.all([
+    db.query<{ id: string; path: string; kind: string }>(`select id, path, kind from root_folder`),
+    buildMediaServerIndex(db, 'movie'),
+    buildMediaServerIndex(db, 'series'),
+  ]);
+  const rootRows = rootRowsRes.rows;
+  const cache = createMatchCache({ db, purpose: 'import', attempts: 1, isCancelled: () => state.cancelRequested });
 
   let cursor = 0;
   let lastBulkEmit = 0;
@@ -232,6 +241,7 @@ export async function startBulkAttentionRematch(
         const name = basename(dir);
         const embedded = extractEmbeddedIds(name, importKind);
         const meta = extractFolderMeta(name, importKind);
+        const msHint = lookupMediaServerHint(importKind === 'movie' ? movieMsIndex : seriesMsIndex, { path: dir, name, primaryFile: null });
         const outcome = await matchVideoItem(tmdb, {
           kind: importKind,
           parsedTitle: meta.title || name,
@@ -240,7 +250,7 @@ export async function startBulkAttentionRematch(
           altTitles: meta.altTitles,
           embeddedAliases: embedded,
           nfoSource: false,
-        }, cache);
+        }, { cache, mediaServerHint: msHint });
 
         if ((outcome.confidence === 'exact' || outcome.confidence === 'high') && outcome.match) {
           const m = outcome.match;
@@ -294,6 +304,145 @@ export async function startBulkAttentionRematch(
       }).catch(() => undefined);
     } catch (err) {
       state.status.error = (err as Error).message || 'Bulk auto-match failed';
+    } finally {
+      state.status.running = false;
+      state.status.currentTitle = null;
+      state.status.finishedAt = new Date().toISOString();
+      emitProgress(true);
+    }
+  };
+
+  state.promise = run();
+  return { started: true, alreadyRunning: false, status: { ...state.status } };
+}
+
+/**
+ * Bulk-accepts every open `unmatched-folder` Needs Attention row that already has a
+ * `match-folder` ("Use <Title>") suggestion. Requires zero TMDB API calls and streams
+ * live progress over the shared `attention-bulk` SSE channel.
+ */
+export async function startBulkAcceptSuggestions(
+  db: pg.Pool,
+  opts: { concurrency?: number } = {},
+): Promise<{ started: boolean; alreadyRunning: boolean; status: BulkRematchStatus }> {
+  const existing = runners.get(db);
+  if (existing?.status.running) {
+    return { started: false, alreadyRunning: true, status: { ...existing.status } };
+  }
+
+  const concurrency = Math.max(1, Math.min(opts.concurrency ?? 4, 8));
+  const { rows } = await db.query<AttentionRowDb>(
+    `select id, kind, title, work_id, actions, dedupe_key
+     from attention
+     where resolved_at is null
+       and kind = 'unmatched-folder'
+       and exists (
+         select 1 from jsonb_array_elements(coalesce(actions, '[]'::jsonb)) as a
+         where a->>'action' = 'match-folder'
+       )
+     order by created_at asc`,
+  );
+
+  const nowIso = new Date().toISOString();
+  const state: RunnerState = {
+    cancelRequested: false,
+    promise: null,
+    status: {
+      running: rows.length > 0,
+      cancelled: false,
+      mode: 'accept-suggestions',
+      kind: 'unmatched-folder',
+      onUnmatched: 'keep',
+      total: rows.length,
+      processed: 0,
+      matched: 0,
+      merged: 0,
+      unmatched: 0,
+      dismissed: 0,
+      failed: 0,
+      currentTitle: null,
+      startedAt: nowIso,
+      finishedAt: rows.length === 0 ? nowIso : null,
+      error: null,
+    },
+  };
+  runners.set(db, state);
+  publish('attention-bulk', { ...state.status });
+
+  if (rows.length === 0) {
+    return { started: true, alreadyRunning: false, status: { ...state.status } };
+  }
+
+  let cursor = 0;
+  let lastBulkEmit = 0;
+  let resolvedSinceEmit = 0;
+
+  const emitProgress = (force = false) => {
+    const now = Date.now();
+    if (force || now - lastBulkEmit >= 350) {
+      lastBulkEmit = now;
+      publish('attention-bulk', { ...state.status });
+    }
+    if (force || resolvedSinceEmit >= 25) {
+      resolvedSinceEmit = 0;
+      publish('attention', { bulk: true });
+    }
+  };
+
+  const processOne = async (row: AttentionRowDb) => {
+    state.status.currentTitle = row.title;
+    try {
+      const matchAction = (row.actions ?? []).find((a) => a.action === 'match-folder');
+      const p = matchAction?.payload as { dir?: unknown; rootId?: unknown; type?: unknown; tmdbId?: unknown } | undefined;
+      const dir = typeof p?.dir === 'string' && p.dir ? p.dir : null;
+      const rootId = typeof p?.rootId === 'string' && p.rootId ? p.rootId : null;
+      const type: 'movie' | 'tv' | null = p?.type === 'movie' || p?.type === 'tv' ? p.type : null;
+      const tmdbId = Number(p?.tmdbId);
+      if (!dir || !type || !Number.isInteger(tmdbId) || tmdbId <= 0) {
+        state.status.unmatched++;
+        return;
+      }
+      const labelTitle = typeof matchAction?.label === 'string' ? matchAction.label.replace(/^Use\s+/i, '').trim() : '';
+      const kind = type === 'movie' ? 'movie' : 'series';
+      const w = await upsertWork(db, {
+        kind,
+        title: labelTitle || basename(dir),
+        aliases: [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }],
+        path: dir,
+        rootFolderId: rootId,
+      });
+      await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
+      if (rootId) await enqueue(db, 'scan-folder', { rootId, dir }, { dedupeKey: `scan-folder:${dir}` });
+      await db.query(`update attention set resolved_at = now() where id = $1 and resolved_at is null`, [row.id]);
+      resolvedSinceEmit++;
+      state.status.matched++;
+    } catch {
+      state.status.failed++;
+    } finally {
+      state.status.processed++;
+      emitProgress(false);
+    }
+  };
+
+  const run = async () => {
+    try {
+      const workers = Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
+        while (!state.cancelRequested) {
+          const idx = cursor++;
+          if (idx >= rows.length) break;
+          await processOne(rows[idx]!);
+        }
+      });
+      await Promise.all(workers);
+      const parts: string[] = [];
+      if (state.status.matched) parts.push(`${state.status.matched.toLocaleString()} matched`);
+      if (state.status.failed) parts.push(`${state.status.failed.toLocaleString()} failed`);
+      await logActivity(db, {
+        kind: 'rematch',
+        message: `Accepted suggested matches ${state.cancelRequested ? '(stopped)' : ''} (${state.status.processed}/${state.status.total}): ${parts.join(', ') || 'nothing changed'}`.replace(/\s+/g, ' '),
+      }).catch(() => undefined);
+    } catch (err) {
+      state.status.error = (err as Error).message || 'Bulk accept failed';
     } finally {
       state.status.running = false;
       state.status.currentTitle = null;

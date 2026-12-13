@@ -863,7 +863,24 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     .replace(/\{[^}]*\}/g, ' ')
     .replace(/\(\s*\)|\[\s*\]/g, ' ')
     .trim();
-  work = work.replace(/^\[[^\]]+\]\s*/, '');
+  const leadingBracketMatch = work.match(/^\[([^\]]+)\]\s+(.+)$/);
+  if (leadingBracketMatch && /[a-z]/i.test(leadingBracketMatch[2]!.replace(/[(\[]\s*(?:19|20)\d{2}(?:\s*[-–—]\s*(?:(?:19|20)\d{2})?)?\s*[)\]]/g, ''))) {
+    const tag = leadingBracketMatch[1]!.trim();
+    // Preserve short alphanumeric bracketed title tokens (e.g. "[C] The Money of Soul and Possibility Control",
+    // "[REC]") as an altTitle while stripping release-group prefixes like "[YTS.MX]" or "[SubsPlease]" cleanly.
+    const isShortTitleToken = /^[A-Za-z0-9]{1,3}$/.test(tag) && !TECH_NOISE.test(tag);
+    TECH_NOISE.lastIndex = 0;
+    if (isShortTitleToken) {
+      const rawBracketTitle = work
+        .replace(/[(\[]\s*(?:19|20)\d{2}(?:\s*[-–—]\s*(?:(?:19|20)\d{2})?)?\s*[)\]]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (rawBracketTitle.length >= 2) altTitles.push(rawBracketTitle);
+    }
+    work = leadingBracketMatch[2]!.trim();
+  } else {
+    work = work.replace(/^\[[^\]]+\]\s*/, '');
+  }
   let packRes = kind === 'movie' ? stripMoviePackPrefix(work) : { stripped: work, hadPrefix: false };
   const orderRes = stripOrderPrefix(packRes.stripped);
   work = orderRes.stripped;
@@ -1731,13 +1748,26 @@ export async function matchVideoItem(
 
   const yearConflict = top.yearDelta !== null && top.yearDelta >= 2;
   const closeTie = second !== undefined && margin < 7 && top.score < 94;
+  const secondAlsoExact = second !== undefined && second.titleSim >= 0.94;
   const sequelConflict = top.signals.includes('Sequel mismatch');
   const countryConflict = top.signals.some((s) => s.startsWith('Country conflict'));
+  // Folders without a release year on disk (standard for TV libraries like "mixed-ish", "gen-LOCK",
+  // "dinnerladies", "Zumbo's Just Desserts", "Zou") cap at 69 + popBonus(0..10), so less-popular
+  // shows with an exact title match score 69-75 instead of >=76. Auto-accept unambiguous exact title
+  // matches when there is no year/sequel/country conflict and no competing exact-title candidate.
+  const unambiguousNoYearExact =
+    primaryYear === null
+    && top.titleSim >= 0.96
+    && top.score >= 66
+    && !sequelConflict
+    && !countryConflict
+    && !closeTie
+    && !(secondAlsoExact && margin < 12);
 
   if (top.score >= 92 && !yearConflict && !sequelConflict && !countryConflict && margin >= 6) {
     return { confidence: 'exact', match: topCand, alternatives, signals, reason: '' };
   }
-  if (top.score >= 76 && !yearConflict && !sequelConflict && !countryConflict && !closeTie) {
+  if ((top.score >= 76 && !yearConflict && !sequelConflict && !countryConflict && !closeTie) || unambiguousNoYearExact) {
     return {
       confidence: 'high',
       match: topCand,
