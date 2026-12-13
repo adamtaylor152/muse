@@ -982,3 +982,100 @@ test('v4 integration: Plex match rescue, flat music & compilations, local extras
   const unmappedAfter = (await app.inject({ method: 'GET', url: `/api/library-import/${sessId}/unmapped` })).json();
   assert.equal(unmappedAfter.groups[0]?.files.some((f: { name: string }) => f.name === 'special_bonus_ova.mkv') ?? false, false);
 });
+
+test('extractFolderMeta & matchVideoItem handle numbered prefixes, split-part suffixes, and mixed-parenthesis years without breaking number-titled movies', async () => {
+  // Exact user-reported case: numbered prefix + split-part suffix + mixed "(2021 - 1080p BluRay)" group
+  assert.deepEqual(
+    extractFolderMeta("8b. ZACK SNYDER's Justice League - Part 2 of 2 (2021 - 1080p BluRay)", 'movie'),
+    { title: "ZACK SNYDER's Justice League", year: 2021, country: null, altTitles: [] },
+  );
+
+  // Common collection/playlist numbering styles
+  assert.equal(extractFolderMeta('01. Iron Man (2008)', 'movie').title, 'Iron Man');
+  assert.equal(extractFolderMeta('02 - The Dark Knight (2008)', 'movie').title, 'The Dark Knight');
+  assert.equal(extractFolderMeta('03) Thor (2011)', 'movie').title, 'Thor');
+  assert.equal(extractFolderMeta('(04) Captain America (2011)', 'movie').title, 'Captain America');
+  assert.equal(extractFolderMeta('#5 Star Wars (1977)', 'movie').title, 'Star Wars');
+  assert.equal(extractFolderMeta('01 Iron Man (2008)', 'movie').title, 'Iron Man');
+  assert.equal(extractFolderMeta('01.Iron.Man.2008.1080p.BluRay', 'movie').title, 'Iron Man');
+  assert.equal(extractFolderMeta('Titanic (1997 - 1080p) - Disc 2', 'movie').title, 'Titanic');
+  assert.equal(extractFolderMeta('Titanic (1997 - 1080p) - Disc 2', 'movie').year, 1997);
+
+  // Real number-titled movies & real sequels must remain intact!
+  assert.equal(extractFolderMeta('1917 (2019)', 'movie').title, '1917');
+  assert.equal(extractFolderMeta('2001: A Space Odyssey (1968)', 'movie').title, '2001: A Space Odyssey');
+  assert.equal(extractFolderMeta('300 (2006)', 'movie').title, '300');
+  assert.equal(extractFolderMeta('12 Angry Men (1957)', 'movie').title, '12 Angry Men');
+  assert.equal(extractFolderMeta('12.Angry.Men.1957.1080p.BluRay', 'movie').title, '12 Angry Men');
+  assert.equal(extractFolderMeta('28 Days Later (2002)', 'movie').title, '28 Days Later');
+  assert.equal(extractFolderMeta('8 Mile (2002)', 'movie').title, '8 Mile');
+  assert.equal(extractFolderMeta('007 Casino Royale (2006)', 'movie').title, '007 Casino Royale');
+  assert.equal(extractFolderMeta('2nd Chance (2022)', 'movie').title, '2nd Chance');
+  assert.equal(extractFolderMeta('Dune: Part Two (2024)', 'movie').title, 'Dune: Part Two');
+  assert.equal(extractFolderMeta('Harry Potter and the Deathly Hallows - Part 2 (2011)', 'movie').title, 'Harry Potter and the Deathly Hallows - Part 2');
+
+  // End-to-end matchVideoItem check: both explicit prefix ("8b. ...") and loose plain number ("1 Iron Man") match cleanly,
+  // while "12 Angry Men" matches on its primary title without triggering any false strip.
+  const tmdb = new Tmdb({
+    apiKey: 'test',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      if (q.includes("zack snyder's justice league")) {
+        return new Response(JSON.stringify({
+          results: [{ id: 791373, title: "Zack Snyder's Justice League", release_date: '2021-03-18', vote_count: 9800, popularity: 110 }],
+        }));
+      }
+      if (q === 'iron man') {
+        return new Response(JSON.stringify({
+          results: [{ id: 1726, title: 'Iron Man', release_date: '2008-04-30', vote_count: 26000, popularity: 120 }],
+        }));
+      }
+      if (q === '12 angry men') {
+        return new Response(JSON.stringify({
+          results: [{ id: 389, title: '12 Angry Men', release_date: '1957-04-10', vote_count: 8500, popularity: 60 }],
+        }));
+      }
+      return new Response(JSON.stringify({ results: [] }));
+    },
+  });
+
+  const zsMeta = extractFolderMeta("8b. ZACK SNYDER's Justice League - Part 2 of 2 (2021 - 1080p BluRay)", 'movie');
+  const zs = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: zsMeta.title,
+    parsedYear: zsMeta.year,
+    parsedCountry: zsMeta.country,
+    altTitles: zsMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.equal(zs.confidence, 'exact');
+  assert.equal(zs.match?.id, '791373');
+
+  const looseNumMeta = extractFolderMeta('1 Iron Man (2008)', 'movie');
+  const looseNum = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: looseNumMeta.title,
+    parsedYear: looseNumMeta.year,
+    parsedCountry: looseNumMeta.country,
+    altTitles: looseNumMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.ok(looseNum.confidence === 'exact' || looseNum.confidence === 'high');
+  assert.equal(looseNum.match?.id, '1726');
+
+  const angryMeta = extractFolderMeta('12 Angry Men (1957)', 'movie');
+  const angry = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: angryMeta.title,
+    parsedYear: angryMeta.year,
+    parsedCountry: angryMeta.country,
+    altTitles: angryMeta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  });
+  assert.equal(angry.confidence, 'exact');
+  assert.equal(angry.match?.id, '389');
+});
