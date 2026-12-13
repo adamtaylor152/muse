@@ -175,11 +175,15 @@ export class TransmissionClient implements DownloadClient {
       });
     }
 
+    const incompleteDownloadDir = session['incomplete-dir-enabled'] && session['incomplete-dir']?.trim()
+      ? session['incomplete-dir'].trim()
+      : undefined;
     return {
       ...(session.version ? { version: session.version } : {}),
       ...(session['rpc-version-semver'] ? { apiVersion: session['rpc-version-semver'] } : session['rpc-version'] ? { apiVersion: String(session['rpc-version']) } : {}),
       downloadDirs: defaultDownloadDir ? [defaultDownloadDir] : [],
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
+      ...(incompleteDownloadDir ? { incompleteDownloadDir } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       diagnostics,
     };

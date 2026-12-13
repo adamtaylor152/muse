@@ -283,6 +283,7 @@ export class QBittorrentClient implements DownloadClient {
       });
     }
 
+    const incompleteDownloadDir = prefs?.temp_path_enabled && prefs.temp_path?.trim() ? prefs.temp_path.trim() : undefined;
     const downloadDirs = [...new Set([...resolvedCategoryDirs, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,
@@ -291,6 +292,7 @@ export class QBittorrentClient implements DownloadClient {
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
       ...(Object.keys(categoryDirs).length ? { categoryDirs } : {}),
+      ...(incompleteDownloadDir ? { incompleteDownloadDir } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       ...(categoryNames ? { categories: categoryNames } : {}),
       diagnostics,

@@ -72,6 +72,8 @@ export interface ClientInfo {
   categoryDownloadDir?: string;
   /** Resolved remote download directory per category name (for multi-category setups). */
   categoryDirs?: Record<string, string>;
+  /** Remote temporary / in-progress download directory (e.g. qBit temp_path, SAB download_dir, NZBGet InterDir, Transmission incomplete-dir). */
+  incompleteDownloadDir?: string;
   freeSpaceBytes?: number;
   paused?: boolean;
   categories?: string[];

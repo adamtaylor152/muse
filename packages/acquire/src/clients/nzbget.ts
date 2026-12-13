@@ -260,6 +260,7 @@ export class NzbgetClient implements DownloadClient {
       });
     }
 
+    const incompleteDownloadDir = cfg.get('InterDir')?.trim() || undefined;
     const downloadDirs = [...new Set([...resolvedCategoryDirs, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,
@@ -267,6 +268,7 @@ export class NzbgetClient implements DownloadClient {
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
       ...(Object.keys(categoryDirs).length ? { categoryDirs } : {}),
+      ...(incompleteDownloadDir ? { incompleteDownloadDir } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       paused,
       ...(categoryNames.length ? { categories: categoryNames } : {}),
