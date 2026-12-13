@@ -15,7 +15,8 @@ import {
 import type { JellyfinServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { clientFor, clientOptions, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
+import { allClientCategories, clientCategories, clientFor, clientOptions, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
+import type { ClientCategories } from './config.ts';
 import { can } from './auth.ts';
 import { detectDockerSocketInfo } from './docker-discovery.ts';
 import { listIndexerHealth } from './indexer-health.ts';
@@ -42,6 +43,9 @@ export type DownloadClientHealthReport = {
   protocol: string;
   enabled: boolean;
   category: string | null;
+  categories: ClientCategories;
+  availableCategories: string[];
+  categoryDirs: Record<string, string>;
   reachable: boolean;
   version: string | null;
   apiVersion: string | null;
@@ -322,6 +326,8 @@ export async function auditDownloadClient(
 ): Promise<DownloadClientHealthReport> {
   const cli = clientFor(row, f);
   const t0 = Date.now();
+  const configuredCats = allClientCategories(row);
+  const perMediaCats = clientCategories(row);
   const base: DownloadClientHealthReport = {
     id: row.id,
     name: row.name,
@@ -329,6 +335,9 @@ export async function auditDownloadClient(
     protocol: cli.protocol,
     enabled: row.enabled,
     category: row.category ?? null,
+    categories: perMediaCats,
+    availableCategories: [],
+    categoryDirs: {},
     reachable: false,
     version: null,
     apiVersion: null,
@@ -349,7 +358,7 @@ export async function auditDownloadClient(
   let info: ClientInfo | undefined;
   try {
     if (cli.inspect) {
-      info = await cli.inspect(row.category);
+      info = await cli.inspect(configuredCats.length > 1 ? configuredCats : configuredCats[0]);
       base.reachable = true;
       base.version = info.version ?? null;
       base.apiVersion = info.apiVersion ?? null;
@@ -357,9 +366,11 @@ export async function auditDownloadClient(
       base.freeSpaceBytes = info.freeSpaceBytes ?? null;
       base.defaultDownloadDir = info.defaultDownloadDir ?? null;
       base.categoryDownloadDir = info.categoryDownloadDir ?? null;
+      base.availableCategories = info.categories ?? [];
+      base.categoryDirs = info.categoryDirs ?? {};
       base.diagnostics.push(...info.diagnostics);
     } else {
-      const r = await cli.test(row.category);
+      const r = await cli.test(configuredCats[0]);
       if (!r.ok) {
         base.error = r.error;
         base.diagnostics.push({

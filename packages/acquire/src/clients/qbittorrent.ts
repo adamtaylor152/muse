@@ -2,6 +2,7 @@ import { joinRemotePath, joinUrl, send, type FetchFn } from '../http.ts';
 import { resolveTorrent } from '../torrent.ts';
 import {
   clamp01,
+  normalizeCategoryList,
   runTest,
   type AddRequest,
   type ClientDiagnostic,
@@ -178,7 +179,7 @@ export class QBittorrentClient implements DownloadClient {
     return runTest(async () => (await (await this.call('app/version')).text()).trim());
   }
 
-  async inspect(category?: string): Promise<ClientInfo> {
+  async inspect(category?: string | string[]): Promise<ClientInfo> {
     const version = (await (await this.call('app/version')).text()).trim();
     const [apiVersion, prefs, categoriesMap, transferInfo, maindata] = await Promise.all([
       this.getWebApiVersion(),
@@ -191,30 +192,44 @@ export class QBittorrentClient implements DownloadClient {
     const diagnostics: ClientDiagnostic[] = [];
     const defaultDownloadDir = prefs?.save_path?.trim() || undefined;
     const categoryNames = categoriesMap ? Object.keys(categoriesMap) : undefined;
-    const catName = category?.trim() || undefined;
+    const requestedCats = normalizeCategoryList(category);
+    const categoryDirs: Record<string, string> = {};
+    const resolvedCategoryDirs: string[] = [];
 
-    let categoryDownloadDir: string | undefined;
-    if (catName && categoriesMap) {
-      const cat = categoriesMap[catName];
-      if (!cat) {
-        diagnostics.push({
-          code: 'qbt-category-missing',
-          severity: 'info',
-          title: `Category “${catName}” does not exist yet in qBittorrent`,
-          detail: `qBittorrent doesn’t have a “${catName}” category yet. Muse will create it automatically on the next grab, or you can create it in qBittorrent with a dedicated save path.`,
-          suggestion: 'Create the category in qBittorrent if you want downloads saved in a custom folder.',
-        });
-        if (defaultDownloadDir && prefs?.auto_tmm_enabled) {
-          categoryDownloadDir = joinRemotePath(defaultDownloadDir, catName);
+    if (categoriesMap) {
+      for (const [key, cat] of Object.entries(categoriesMap)) {
+        const name = cat?.name?.trim() || key;
+        const dir = cat?.savePath?.trim()
+          || (defaultDownloadDir && prefs?.auto_tmm_enabled ? joinRemotePath(defaultDownloadDir, name) : defaultDownloadDir);
+        if (dir) categoryDirs[name] = dir;
+      }
+      for (const catName of requestedCats) {
+        const hitEntry = Object.entries(categoriesMap).find(([k, v]) => k.toLowerCase() === catName.toLowerCase() || v?.name?.toLowerCase() === catName.toLowerCase());
+        const cat = hitEntry?.[1];
+        if (!cat) {
+          diagnostics.push({
+            code: 'qbt-category-missing',
+            severity: 'info',
+            title: `Category “${catName}” does not exist yet in qBittorrent`,
+            detail: `qBittorrent doesn’t have a “${catName}” category yet. Muse will create it automatically on the next grab, or you can create it in qBittorrent with a dedicated save path.`,
+            suggestion: 'Create the category in qBittorrent if you want downloads saved in a custom folder.',
+          });
+          if (defaultDownloadDir && prefs?.auto_tmm_enabled) {
+            const predicted = joinRemotePath(defaultDownloadDir, catName);
+            categoryDirs[catName] = predicted;
+            resolvedCategoryDirs.push(predicted);
+          }
+        } else {
+          const dir = cat.savePath?.trim()
+            || (defaultDownloadDir && prefs?.auto_tmm_enabled ? joinRemotePath(defaultDownloadDir, cat.name || catName) : defaultDownloadDir);
+          if (dir) {
+            categoryDirs[cat.name || catName] = dir;
+            resolvedCategoryDirs.push(dir);
+          }
         }
-      } else if (cat.savePath?.trim()) {
-        categoryDownloadDir = cat.savePath.trim();
-      } else if (defaultDownloadDir && prefs?.auto_tmm_enabled) {
-        categoryDownloadDir = joinRemotePath(defaultDownloadDir, catName);
-      } else if (defaultDownloadDir) {
-        categoryDownloadDir = defaultDownloadDir;
       }
     }
+    const categoryDownloadDir = resolvedCategoryDirs[0];
 
     // Check auto-remove share limits (max_ratio_act: 0 = pause/stop, 1 = remove torrent, 2 = super-seed, 3 = remove + delete files).
     if (prefs) {
@@ -268,13 +283,14 @@ export class QBittorrentClient implements DownloadClient {
       });
     }
 
-    const downloadDirs = [...new Set([categoryDownloadDir, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
+    const downloadDirs = [...new Set([...resolvedCategoryDirs, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,
       ...(apiVersion ? { apiVersion } : {}),
       downloadDirs,
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
+      ...(Object.keys(categoryDirs).length ? { categoryDirs } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       ...(categoryNames ? { categories: categoryNames } : {}),
       diagnostics,

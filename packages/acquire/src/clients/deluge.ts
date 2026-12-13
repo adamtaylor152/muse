@@ -2,6 +2,7 @@ import { joinUrl, send, toBase64, type FetchFn } from '../http.ts';
 import { resolveTorrent } from '../torrent.ts';
 import {
   clamp01,
+  normalizeCategoryList,
   runTest,
   type AddRequest,
   type ClientDiagnostic,
@@ -132,7 +133,7 @@ export class DelugeClient implements DownloadClient {
     });
   }
 
-  async inspect(category?: string): Promise<ClientInfo> {
+  async inspect(category?: string | string[]): Promise<ClientInfo> {
     await this.login();
     const version = await this.raw<string>('daemon.info', []);
     const [cfg, plugins, freeSpace] = await Promise.all([
@@ -152,6 +153,10 @@ export class DelugeClient implements DownloadClient {
     const diagnostics: ClientDiagnostic[] = [];
     const defaultDownloadDir = cfg?.download_location?.trim() || undefined;
     const moveCompletedDir = cfg?.move_completed && cfg.move_completed_path?.trim() ? cfg.move_completed_path.trim() : undefined;
+    const hasLabelPlugin = Boolean(plugins && plugins.some((p) => p.toLowerCase() === 'label'));
+    const existingLabels = hasLabelPlugin
+      ? await this.call<string[]>('label.get_labels', []).catch(() => null)
+      : null;
 
     if (cfg?.remove_seed_at_ratio) {
       diagnostics.push({
@@ -163,25 +168,27 @@ export class DelugeClient implements DownloadClient {
       });
     }
 
-    const cat = category?.trim();
-    if (cat) {
-      const normalized = cat.toLowerCase();
-      if (!VALID_DELUGE_LABEL.test(normalized)) {
-        diagnostics.push({
-          code: 'deluge-invalid-label',
-          severity: 'warning',
-          title: `Category “${cat}” contains characters Deluge rejects`,
-          detail: 'Deluge’s Label plugin only allows lowercase letters, numbers, hyphens, and underscores (no spaces or special characters).',
-          suggestion: 'Change the category to a simple name like “muse” or “muse-tv”.',
-        });
+    const requestedCats = normalizeCategoryList(category);
+    if (requestedCats.length > 0) {
+      for (const cat of requestedCats) {
+        const normalized = cat.toLowerCase();
+        if (!VALID_DELUGE_LABEL.test(normalized)) {
+          diagnostics.push({
+            code: 'deluge-invalid-label',
+            severity: 'warning',
+            title: `Category “${cat}” contains characters Deluge rejects`,
+            detail: 'Deluge’s Label plugin only allows lowercase letters, numbers, hyphens, and underscores (no spaces or special characters).',
+            suggestion: 'Change the category to a simple name like “movies”, “tv”, or “muse”.',
+          });
+        }
       }
-      if (plugins && !plugins.some((p) => p.toLowerCase() === 'label')) {
+      if (plugins && !hasLabelPlugin) {
         diagnostics.push({
           code: 'deluge-label-plugin-disabled',
           severity: 'error',
           title: 'Deluge Label plugin is disabled',
-          detail: `Muse is configured to tag downloads with category “${cat}”, but Deluge’s built-in Label plugin is not enabled. Adding or filtering downloads by category will fail.`,
-          suggestion: 'Enable the “Label” plugin in Deluge → Preferences → Plugins (or clear the category in Muse).',
+          detail: `Muse is configured to tag downloads with ${requestedCats.length === 1 ? `category “${requestedCats[0]}”` : `categories (${requestedCats.join(', ')})`}, but Deluge’s built-in Label plugin is not enabled. Adding or filtering downloads by category will fail.`,
+          suggestion: 'Enable the “Label” plugin in Deluge → Preferences → Plugins (or clear the categories in Muse).',
         });
       }
     }
@@ -204,6 +211,7 @@ export class DelugeClient implements DownloadClient {
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(moveCompletedDir ? { categoryDownloadDir: moveCompletedDir } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
+      ...(existingLabels && existingLabels.length ? { categories: existingLabels } : {}),
       diagnostics,
     };
   }

@@ -70,10 +70,28 @@ export interface ClientInfo {
   downloadDirs: string[];
   defaultDownloadDir?: string;
   categoryDownloadDir?: string;
+  /** Resolved remote download directory per category name (for multi-category setups). */
+  categoryDirs?: Record<string, string>;
   freeSpaceBytes?: number;
   paused?: boolean;
   categories?: string[];
   diagnostics: ClientDiagnostic[];
+}
+
+/** Normalizes a single category string or array of category strings into a deduplicated non-empty list. */
+export function normalizeCategoryList(category?: string | string[]): string[] {
+  const raw = Array.isArray(category) ? category : category ? [category] : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 export type TestResult =
@@ -101,7 +119,7 @@ export interface DownloadClient {
   readonly protocol: Protocol;
   test(category?: string): Promise<TestResult>;
   /** Deeply inspects client configuration, download directories, free space, and misconfiguration warnings. */
-  inspect?(category?: string): Promise<ClientInfo>;
+  inspect?(category?: string | string[]): Promise<ClientInfo>;
   add(req: AddRequest): Promise<{ id: string }>;
   list(category?: string): Promise<QueueItem[]>;
   remove(id: string, deleteData: boolean): Promise<void>;

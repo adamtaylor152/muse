@@ -10,7 +10,7 @@ import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
-import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
+import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, normalizeClientCategories, type ClientCategories, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
@@ -375,7 +375,86 @@ export const indexerFor = (r: IntegrationRow, f?: Fetch) => {
   return createIndexer(r.implementation, { ...(r.settings as { url: string; apiKey: string }), name: r.name, fetch: wrapped });
 };
 export const indexerOptions = (r: IntegrationRow): IndexerOptions => ({ ...INDEXER_OPTIONS, ...r.options });
-export const clientOptions = (r: IntegrationRow): ClientOptions => ({ ...CLIENT_OPTIONS, ...r.options });
+export const clientOptions = (r: IntegrationRow): ClientOptions => ({
+  ...CLIENT_OPTIONS,
+  ...r.options,
+  categories: normalizeClientCategories(r.options?.categories),
+});
+
+/** Maps a work/root kind (movie, series, episode, album, track, artist, music) to a download category bucket. */
+export function normalizeCategoryKind(kind?: string | null): keyof ClientCategories | null {
+  if (!kind) return null;
+  const k = kind.toLowerCase();
+  if (k === 'movie') return 'movie';
+  if (k === 'series' || k === 'episode' || k === 'tv') return 'series';
+  if (k === 'music' || k === 'album' || k === 'track' || k === 'artist') return 'music';
+  return null;
+}
+
+/** Returns normalized per-media categories configured on a download client. */
+export function clientCategories(row: Pick<IntegrationRow, 'options'>): ClientCategories {
+  return normalizeClientCategories(row.options?.categories);
+}
+
+/** Resolves the category to use when grabbing or validating a specific work kind on a download client. */
+export function clientCategoryFor(
+  row: Pick<IntegrationRow, 'category' | 'options'>,
+  workKind?: string | null,
+): string | undefined {
+  const cats = clientCategories(row);
+  const bucket = normalizeCategoryKind(workKind);
+  if (bucket && cats[bucket]) return cats[bucket];
+  const fallback = row.category?.trim();
+  return fallback || undefined;
+}
+
+/** Returns all active categories configured on a download client (deduplicated, preserving order). */
+export function allClientCategories(row: Pick<IntegrationRow, 'category' | 'options'>): string[] {
+  const cats = clientCategories(row);
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const add = (val?: string | null) => {
+    const t = val?.trim();
+    if (!t) return;
+    const key = t.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.push(t);
+  };
+  add(cats.movie);
+  add(cats.series);
+  add(cats.music);
+  // Only include the default fallback category if at least one media type can still fall back to it.
+  const allKindsMapped = Boolean(cats.movie && cats.series && cats.music);
+  if (!allKindsMapped) add(row.category);
+  return ordered;
+}
+
+/** Auto-matches live client category names (e.g. movies/radarr, tv/sonarr, music/lidarr) to Muse media types. */
+export function autoMatchCategories(available: string[]): ClientCategories {
+  const clean = available.map((c) => c.trim()).filter(Boolean);
+  if (!clean.length) return {};
+  const pick = (exact: RegExp, loose: RegExp, exclude?: RegExp): string | undefined => {
+    const filtered = exclude ? clean.filter((c) => !exclude.test(c)) : clean;
+    return filtered.find((c) => exact.test(c)) ?? filtered.find((c) => loose.test(c));
+  };
+  const movie = pick(
+    /^(movies?|radarr|films?)$/i,
+    /^(movies?[-_ .].*|radarr[-_ .].*|.*[-_ .]movies?|.*[-_ .]radarr|4k[-_ .]?movies?|cinema)$/i,
+    /tv|sonarr|series|shows?|music|lidarr/i,
+  );
+  const series = pick(
+    /^(tv|sonarr|series|shows?|tv[-_ .]?shows?)$/i,
+    /^(tv[-_ .].*|sonarr[-_ .].*|.*[-_ .]tv|.*[-_ .]sonarr|television|anime)$/i,
+    /movies?|radarr|music|lidarr/i,
+  );
+  const music = pick(
+    /^(music|lidarr|audio)$/i,
+    /^(music[-_ .].*|lidarr[-_ .].*|.*[-_ .]music|.*[-_ .]lidarr|flac|albums?)$/i,
+    /movies?|radarr|tv|sonarr/i,
+  );
+  return normalizeClientCategories({ movie, series, music });
+}
 export type SearchMode = 'automatic' | 'interactive' | 'rss';
 const MODE_OPTION = { automatic: 'enableAutomaticSearch', interactive: 'enableInteractiveSearch', rss: 'enableRss' } as const;
 
@@ -1321,11 +1400,9 @@ export async function unitsFor(db: pg.Pool, workId: string, season?: number, epi
  * for every episode it holds, so the other episodes don't send the same release again.
  */
 export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { release: IndexerRelease; verdict?: string }, f?: Fetch, version: Version = null) {
-  if (version) {
-    const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [workId]);
-    if (wk && (isMusicKind(wk.kind) || wk.kind === 'artist')) {
-      throw Object.assign(new Error('Extra versions are not supported for music'), { statusCode: 400 });
-    }
+  const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [workId]);
+  if (version && wk && (isMusicKind(wk.kind) || wk.kind === 'artist')) {
+    throw Object.assign(new Error('Extra versions are not supported for music'), { statusCode: 400 });
   }
   const p = parse(d.release.title);
   const sceneRules = await getSceneMappings(db, workId).catch(() => []);
@@ -1366,10 +1443,11 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
       throw Object.assign(new Error(slot.reason ?? `Indexer ${d.release.indexer} daily grab limit reached`), { statusCode: 429 });
     }
   }
+  const resolvedCategory = clientCategoryFor(row, wk?.kind);
   const addReq: { url?: string; torrentFile?: Uint8Array; name?: string; category?: string; paused?: boolean } = {
     url: d.release.downloadUrl,
     name: d.release.title,
-    category: row.category,
+    ...(resolvedCategory ? { category: resolvedCategory } : {}),
     ...(clientOptions(row).addPaused ? { paused: true } : {}),
   };
   // When the source indexer uses FlareSolverr or a proxy, fetch .torrent links through its wrapped fetch before handing to the client.
@@ -1463,8 +1541,8 @@ const MISSING_GRACE_MS = 2 * 60_000;
 
 /** Polls download clients: updates progress, imports finished downloads, catches auto-removed/mismatched items, retries failed or stalled ones. */
 export async function checkQueue(db: pg.Pool, f?: Fetch) {
-  const { rows: grabs } = await db.query<{ id: string; work_id: string; title: string; client_id: string; client_item_id: string; status: string; release: IndexerRelease; grabbed_at: Date; updated_at: Date }>(
-    `select g.id, g.work_id, w.title, g.client_id, g.client_item_id, g.status, g.release, g.grabbed_at, g.updated_at from grab g join work w on w.id = g.work_id join download_client c on c.id = g.client_id
+  const { rows: grabs } = await db.query<{ id: string; work_id: string; work_kind: string; title: string; client_id: string; client_item_id: string; status: string; release: IndexerRelease; grabbed_at: Date; updated_at: Date }>(
+    `select g.id, g.work_id, w.kind as work_kind, w.title, g.client_id, g.client_item_id, g.status, g.release, g.grabbed_at, g.updated_at from grab g join work w on w.id = g.work_id join download_client c on c.id = g.client_id
      where g.status in ('grabbed', 'downloading')
         or (g.status = 'imported' and (c.options->>'removeCompleted')::boolean and g.updated_at > now() - interval '30 days')`,
   );
@@ -1481,9 +1559,11 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
     const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where id = $1`, [clientId]);
     if (!row) continue;
     const cli = clientFor(row, f);
+    const configuredCats = allClientCategories(row);
+    const singleFilterCat = configuredCats.length === 1 ? configuredCats[0] : undefined;
     let items: QueueItem[];
     try {
-      items = await cli.list(row.category);
+      items = await cli.list(singleFilterCat);
       await resolve(db, `client:${row.id}`);
     } catch (err) {
       await raise(db, { kind: 'client-down', title: `Can’t reach ${row.name}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `client:${row.id}` });
@@ -1492,7 +1572,7 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
     let unfilteredItems: QueueItem[] | null | undefined = undefined;
     const loadUnfiltered = async (): Promise<QueueItem[] | null> => {
       if (unfilteredItems !== undefined) return unfilteredItems;
-      if (!row.category) {
+      if (!singleFilterCat) {
         unfilteredItems = items;
         return unfilteredItems;
       }
@@ -1501,6 +1581,7 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
     };
 
     for (const g of gs) {
+      const expectedCat = clientCategoryFor(row, g.work_kind);
       let item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
       if (!item) {
         if (g.status === 'imported') continue;
@@ -1510,12 +1591,12 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
         const moved = allItems.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
         if (moved) {
           item = moved;
-          if (row.category && moved.category?.toLowerCase() !== row.category.toLowerCase()) {
+          if (expectedCat && moved.category?.toLowerCase() !== expectedCat.toLowerCase()) {
             await raise(db, {
               kind: 'category-mismatch',
               tone: 'info',
               title: `${row.name} put a download in the wrong category`,
-              detail: `Expected category “${row.category}” for ${g.release.title}, but ${row.name} reported “${moved.category || 'Default'}”. Make sure category “${row.category}” exists in ${row.name}.`,
+              detail: `Expected category “${expectedCat}” for ${g.release.title}, but ${row.name} reported “${moved.category || 'Default'}”. Make sure category “${expectedCat}” exists in ${row.name}.`,
               actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=clients' } }, { label: 'Dismiss', action: 'dismiss' }],
               dedupeKey: `category-mismatch:${row.id}`,
             });

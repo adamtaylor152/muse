@@ -118,10 +118,33 @@ export const INDEXER_OPTIONS = {
   /** Optional sync manager tag (e.g. 'prowlarr') for live automated indexer syncing. */
   managedBy: '',
 };
+/** Per-media-type category overrides on a download client (e.g. movies / tv / music). */
+export type ClientCategories = {
+  movie?: string;
+  series?: string;
+  music?: string;
+};
 /** Per-download-client options. Lower priority numbers are tried first among clients for the same protocol. */
-export const CLIENT_OPTIONS = { priority: 1, addPaused: false, removeCompleted: false };
+export const CLIENT_OPTIONS = {
+  priority: 1,
+  addPaused: false,
+  removeCompleted: false,
+  categories: {} as ClientCategories,
+};
 export type IndexerOptions = typeof INDEXER_OPTIONS;
 export type ClientOptions = typeof CLIENT_OPTIONS;
+
+/** Normalizes a client `categories` map by trimming whitespace and dropping blank keys. */
+export function normalizeClientCategories(raw: unknown): ClientCategories {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: ClientCategories = {};
+  for (const key of ['movie', 'series', 'music'] as const) {
+    const val = typeof src[key] === 'string' ? src[key].trim() : '';
+    if (val) out[key] = val;
+  }
+  return out;
+}
 
 export const optionsSchema = (table: 'indexer' | 'download_client') => ({
   type: 'object', additionalProperties: false,
@@ -142,5 +165,18 @@ export const optionsSchema = (table: 'indexer' | 'download_client') => ({
       flaresolverrUrl: { type: 'string', maxLength: 500, pattern: '^(|https?://.+)$' },
       managedBy: { type: 'string', maxLength: 40 },
     }
-    : { priority: { type: 'integer', minimum: 1, maximum: 50 }, addPaused: { type: 'boolean' }, removeCompleted: { type: 'boolean' } },
+    : {
+      priority: { type: 'integer', minimum: 1, maximum: 50 },
+      addPaused: { type: 'boolean' },
+      removeCompleted: { type: 'boolean' },
+      categories: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          movie: { type: 'string', maxLength: 120 },
+          series: { type: 'string', maxLength: 120 },
+          music: { type: 'string', maxLength: 120 },
+        },
+      },
+    },
 });

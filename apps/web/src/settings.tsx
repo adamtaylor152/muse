@@ -280,7 +280,7 @@ export function CopyBox({ value, label }: { value: string; label?: string }) {
 }
 
 /** `size` is a number of MB shown with an MB/GB picker. `zero` is what an empty number box means (0 is saved). `unit` follows the box. `example` shows what the value gives. */
-export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; group?: string; mono?: boolean; example?: (value: string) => string };
+export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; datalist?: string[]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; group?: string; mono?: boolean; example?: (value: string) => string };
 
 function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange: (mb: string) => void }) {
   const [gb, setGb] = useState(() => Number(mb) >= 1024 && Number(mb) % 1024 === 0);
@@ -356,7 +356,14 @@ export function Form({ fields, submit, onCancel, onSubmit, initial = {}, patch }
                 : f.type === 'select' ? <select value={v[f.name]} onChange={(e) => set(f.name, e.target.value)}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
                 : f.type === 'size' ? <SizeInput mb={v[f.name]!} zero={f.zero} onChange={(mb) => set(f.name, mb)} />
                 : f.unit ? <span className="with-unit"><input className={f.mono ? 'input-mono' : undefined} type={f.type ?? 'text'} min={f.type === 'number' ? 0 : undefined} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete="off" /><span>{f.unit}</span></span>
-                : <input className={f.mono ? 'input-mono' : undefined} type={f.type ?? 'text'} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />}
+                : <>
+                    <input className={f.mono ? 'input-mono' : undefined} type={f.type ?? 'text'} list={f.datalist?.length ? `${id}-${f.name}-dl` : undefined} required={f.required} placeholder={f.zero ?? f.placeholder} value={v[f.name]} onChange={(e) => set(f.name, e.target.value)} autoComplete={f.type === 'password' ? 'new-password' : 'off'} />
+                    {f.datalist?.length ? (
+                      <datalist id={`${id}-${f.name}-dl`}>
+                        {f.datalist.map((opt) => <option key={opt} value={opt} />)}
+                      </datalist>
+                    ) : null}
+                  </>}
               {(f.hint || f.example) && <small className="muted">{f.example && <code className="example">{f.example(v[f.name]!)}</code>}{f.hint}</small>}
             </label>
           </FragmentGroup>
@@ -864,6 +871,9 @@ type IntegrationTestRes = {
     categoryDownloadDir?: string;
     freeSpaceBytes?: number;
     paused?: boolean;
+    categories?: { movie?: string; series?: string; music?: string };
+    availableCategories?: string[];
+    categoryDirs?: Record<string, string>;
     directories?: DirectoryCheck[];
   };
 };
@@ -874,6 +884,9 @@ type IntegrationHealthItem = {
   version?: string | null;
   freeSpaceBytes?: number | null;
   paused?: boolean;
+  categories?: { movie?: string; series?: string; music?: string };
+  availableCategories?: string[];
+  categoryDirs?: Record<string, string>;
   directories?: DirectoryCheck[];
   diagnostics: ClientDiagnostic[];
 };
@@ -904,6 +917,19 @@ type Integration = {
 const safeHost = (url?: string): string => {
   if (!url) return 'not configured';
   try { return new URL(url).host || url; } catch { return url; }
+};
+
+const formatClientCategories = (r: Integration): string => {
+  const cats = (r.options?.categories && typeof r.options.categories === 'object')
+    ? (r.options.categories as { movie?: string; series?: string; music?: string })
+    : {};
+  const parts: string[] = [];
+  if (cats.movie) parts.push(`Movies: ${cats.movie}`);
+  if (cats.series) parts.push(`TV: ${cats.series}`);
+  if (cats.music) parts.push(`Music: ${cats.music}`);
+  const allThree = Boolean(cats.movie && cats.series && cats.music);
+  if (r.category && !allThree) parts.push(parts.length ? `Default: ${r.category}` : `category: ${r.category}`);
+  return parts.join(' · ');
 };
 
 function DiagnosticCallouts({
@@ -1047,7 +1073,10 @@ function IntegrationList({
               </span>
               <small className="muted">
                 {label(r)}
-                {r.category ? ` · category: ${r.category}` : ''}
+                {(() => {
+                  const catText = formatClientCategories(r);
+                  return catText ? ` · ${catText}` : '';
+                })()}
                 {liveHealth?.freeSpaceBytes != null ? ` · ${bytes(liveHealth.freeSpaceBytes)} free` : ''}
               </small>
               {failing && (
@@ -1301,6 +1330,13 @@ function Clients() {
         options={(r) => (r.implementation === 'slskd' ? CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused') : CLIENT_OPTION_FIELDS)}
         editFields={(r) => {
           const mode = CLIENTS.find((c) => c[0] === r.implementation)?.[2] ?? 'user';
+          const curCats = (r.options?.categories && typeof r.options.categories === 'object')
+            ? (r.options.categories as { movie?: string; series?: string; music?: string })
+            : {};
+          const availCats = healthById.get(r.id)?.availableCategories ?? [];
+          const availHint = availCats.length
+            ? `Available in ${r.name}: ${availCats.slice(0, 10).join(', ')}${availCats.length > 10 ? '…' : ''}.`
+            : 'Match the categories configured in your download client.';
           return {
             fields: [
               { name: 'name', label: 'Name', required: true },
@@ -1309,19 +1345,39 @@ function Clients() {
               ...(mode === 'key'
                 ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, placeholder: 'Leave blank to keep saved key' }]
                 : [{ name: 'password', label: 'Password', type: 'password' as const, placeholder: 'Leave blank to keep saved password' }]),
-              { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Must match the category configured in your client.' },
+              { group: 'Categories by media type', name: 'catMovie', label: 'Movies category', placeholder: 'e.g. movies or radarr', datalist: availCats, hint: availHint },
+              { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr', datalist: availCats },
+              { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr', datalist: availCats },
+              { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', datalist: availCats, hint: 'Used only for media types left blank above.' },
             ],
-            initial: { name: r.name, url: r.settings.url ?? '', username: r.settings.username ?? '', password: '', apiKey: '', category: r.category ?? '' },
-            buildPatch: (v) => ({
-              name: v.name,
-              category: v.category ?? '',
-              settings: clean({
-                url: v.url,
-                ...(mode === 'user' ? { username: v.username ?? '' } : {}),
-                ...(v.password ? { password: v.password } : {}),
-                ...(v.apiKey ? { apiKey: v.apiKey } : {}),
-              }),
-            }),
+            initial: {
+              name: r.name,
+              url: r.settings.url ?? '',
+              username: r.settings.username ?? '',
+              password: '',
+              apiKey: '',
+              catMovie: curCats.movie ?? '',
+              catSeries: curCats.series ?? '',
+              catMusic: curCats.music ?? '',
+              category: r.category ?? '',
+            },
+            buildPatch: (v) => {
+              const categories: { movie?: string; series?: string; music?: string } = {};
+              if (v.catMovie?.trim()) categories.movie = v.catMovie.trim();
+              if (v.catSeries?.trim()) categories.series = v.catSeries.trim();
+              if (v.catMusic?.trim()) categories.music = v.catMusic.trim();
+              return {
+                name: v.name,
+                category: (v.category ?? '').trim(),
+                options: { categories },
+                settings: clean({
+                  url: v.url,
+                  ...(mode === 'user' ? { username: v.username ?? '' } : {}),
+                  ...(v.password ? { password: v.password } : {}),
+                  ...(v.apiKey ? { apiKey: v.apiKey } : {}),
+                }),
+              };
+            },
           };
         }}
         emptyText="No download clients connected yet. Pick a torrent or Usenet client below to add one."
@@ -1342,13 +1398,22 @@ function Clients() {
               { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'http://192.168.1.10:8080' },
               ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
               ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
-              { name: 'category', label: 'Category', placeholder: 'muse', hint: 'Keeps Muse 360’s downloads apart from everything else.' },
+              { group: 'Categories by media type', name: 'catMovie', label: 'Movies category', placeholder: 'e.g. movies or radarr' },
+              { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr' },
+              { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr' },
+              { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', hint: 'Leave blank if you set categories by media type above.' },
             ]} onSubmit={async (v) => {
+              const categories: { movie?: string; series?: string; music?: string } = {};
+              if (v.catMovie?.trim()) categories.movie = v.catMovie.trim();
+              if (v.catSeries?.trim()) categories.series = v.catSeries.trim();
+              if (v.catMusic?.trim()) categories.music = v.catMusic.trim();
+              const hasPerMedia = Object.keys(categories).length > 0;
               const res = await api<IntegrationTestRes & { id?: string }>('/download-clients', {
                 json: {
                   name: v.name,
                   implementation: impl,
-                  category: v.category || undefined,
+                  category: v.category?.trim() || (hasPerMedia ? '' : undefined),
+                  ...(hasPerMedia ? { options: { categories } } : {}),
                   settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
                 },
               });

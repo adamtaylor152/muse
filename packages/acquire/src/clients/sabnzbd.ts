@@ -1,6 +1,7 @@
 import { isRemoteAbsolute, joinRemotePath, joinUrl, send, type FetchFn } from '../http.ts';
 import {
   clamp01,
+  normalizeCategoryList,
   runTest,
   type AddRequest,
   type ClientDiagnostic,
@@ -176,7 +177,7 @@ export class SabnzbdClient implements DownloadClient {
     });
   }
 
-  async inspect(category?: string): Promise<ClientInfo> {
+  async inspect(category?: string | string[]): Promise<ClientInfo> {
     const { version } = await this.api<{ version: string }>({ mode: 'version' });
     const [queueRes, cfgRes, warnRes] = await Promise.all([
       this.api<SabQueueResponse>({ mode: 'queue', limit: '1' }),
@@ -250,35 +251,50 @@ export class SabnzbdClient implements DownloadClient {
       });
     }
 
-    // Category & path resolution.
-    let categoryDownloadDir: string | undefined;
-    const catName = category?.trim();
+    // Category & path resolution (supports one or many configured categories).
+    const requestedCats = normalizeCategoryList(category);
     const defaultCat = categories.find((c) => c.name === '*');
-    if (catName && categories.length > 0) {
-      const hit = categories.find((c) => c.name.toLowerCase() === catName.toLowerCase());
-      if (!hit) {
-        diagnostics.push({
-          code: 'sab-category-missing',
-          severity: 'warning',
-          title: `Category “${catName}” does not exist in SABnzbd`,
-          detail: `SABnzbd silently moves unknown categories into Default (“*”), which means Muse’s category filter (“${catName}”) can miss completed downloads.`,
-          suggestion: `Create a “${catName}” category in SABnzbd → Config → Categories (or match an existing category name in Muse).`,
-        });
-        categoryDownloadDir = resolveCategoryDir(defaultDownloadDir, defaultCat?.dir).path;
-      } else {
-        const res = resolveCategoryDir(defaultDownloadDir, hit.dir || defaultCat?.dir);
-        categoryDownloadDir = res.path;
-        if (res.noJobDir) {
+    const categoryDirs: Record<string, string> = {};
+    const resolvedCategoryDirs: string[] = [];
+
+    for (const c of categories) {
+      if (!c.name || c.name === '*') continue;
+      const res = resolveCategoryDir(defaultDownloadDir, c.dir || defaultCat?.dir);
+      if (res.path) categoryDirs[c.name] = res.path;
+    }
+
+    if (requestedCats.length > 0 && categories.length > 0) {
+      for (const catName of requestedCats) {
+        const hit = categories.find((c) => c.name.toLowerCase() === catName.toLowerCase());
+        if (!hit) {
           diagnostics.push({
-            code: 'sab-category-no-job-dir',
+            code: 'sab-category-missing',
             severity: 'warning',
-            title: `SABnzbd category “${hit.name}” unpacks without per-download subfolders`,
-            detail: `The folder path for category “${hit.name}” ends with “*”, which tells SABnzbd to unpack files straight into the category folder without a per-job subfolder. Files from different downloads can mix together.`,
-            suggestion: `Remove the trailing “*” from category “${hit.name}” in SABnzbd → Config → Categories.`,
+            title: `Category “${catName}” does not exist in SABnzbd`,
+            detail: `SABnzbd silently moves unknown categories into Default (“*”), which means Muse’s category filter (“${catName}”) can miss completed downloads.`,
+            suggestion: `Create a “${catName}” category in SABnzbd → Config → Categories (or match an existing category name in Muse).`,
           });
+          const fallbackPath = resolveCategoryDir(defaultDownloadDir, defaultCat?.dir).path;
+          if (fallbackPath) resolvedCategoryDirs.push(fallbackPath);
+        } else {
+          const res = resolveCategoryDir(defaultDownloadDir, hit.dir || defaultCat?.dir);
+          if (res.path) {
+            categoryDirs[hit.name] = res.path;
+            resolvedCategoryDirs.push(res.path);
+          }
+          if (res.noJobDir) {
+            diagnostics.push({
+              code: 'sab-category-no-job-dir',
+              severity: 'warning',
+              title: `SABnzbd category “${hit.name}” unpacks without per-download subfolders`,
+              detail: `The folder path for category “${hit.name}” ends with “*”, which tells SABnzbd to unpack files straight into the category folder without a per-job subfolder. Files from different downloads can mix together.`,
+              suggestion: `Remove the trailing “*” from category “${hit.name}” in SABnzbd → Config → Categories.`,
+            });
+          }
         }
       }
     }
+    const categoryDownloadDir = resolvedCategoryDirs[0];
 
     // Queue paused / warnings / free disk space.
     const paused = Boolean(queueRes.queue?.paused);
@@ -316,12 +332,13 @@ export class SabnzbdClient implements DownloadClient {
       });
     }
 
-    const downloadDirs = [...new Set([categoryDownloadDir, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
+    const downloadDirs = [...new Set([...resolvedCategoryDirs, defaultDownloadDir].filter((d): d is string => Boolean(d)))];
     return {
       version,
       downloadDirs,
       ...(defaultDownloadDir ? { defaultDownloadDir } : {}),
       ...(categoryDownloadDir ? { categoryDownloadDir } : {}),
+      ...(Object.keys(categoryDirs).length ? { categoryDirs } : {}),
       ...(freeSpaceBytes !== undefined ? { freeSpaceBytes } : {}),
       paused,
       ...(categoryNames.length ? { categories: categoryNames } : {}),
