@@ -1,5 +1,5 @@
 // First-time guided setup wizard (#/setup): adapts to fresh installs, existing libraries, *arr migrations, and Desktop vs Docker.
-import { useNavigate } from '@tanstack/react-router';
+import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { absolute, api, ApiError, bytes, useApi } from './api.ts';
 import { canDo, plexPopup, useMe } from './auth.tsx';
@@ -496,8 +496,8 @@ const MEDIA_OPTIONS: { id: WizardMedia; label: string; hint: string }[] = [
   { id: 'music', label: 'Music', hint: 'Artists, albums & lossless audio' },
 ];
 
-function stepsFor(path: WizardPath | null): StepId[] {
-  return path === 'migrate'
+function stepsFor(path: WizardPath | null, hasImports = false): StepId[] {
+  return path === 'migrate' || hasImports
     ? ['start', 'import', 'server', 'library', 'downloads', 'ready']
     : ['start', 'server', 'library', 'downloads', 'ready'];
 }
@@ -516,6 +516,14 @@ export function SetupWizard() {
   const desktop = desktopBridge();
   const { data: onboarding, error: onboardingError, reload: reloadOnboarding } = useApi<OnboardingState>(admin ? '/system/onboarding' : null, ['activity']);
   const { data: presets } = useApi<Preset[]>(admin ? '/quality/presets' : null);
+  const { data: storageAudit, reload: reloadAudit } = useApi<StorageAuditReport>(admin ? '/system/storage-audit' : null);
+  // The Downloads step also checks files across apps; once it has run, its count replaces the lighter one above.
+  const [reportedPathIssues, setReportedPathIssues] = useState<number>();
+  // The step lives in the URL (#/setup?step=downloads) so the browser's Back button and links work.
+  const urlStep = useLocation({ select: (l): string => String((l.search as { step?: unknown }).step ?? '') });
+  const showStepInUrl = useCallback((next: StepId, replace = false) => {
+    void navigate({ to: '/setup', search: { step: next } as never, replace });
+  }, [navigate]);
   const { queue: importQueue, setQueue: setImportQueue, reload: reloadImportQueue } = useImportQueue(admin);
   const { staged: stagedImports, setStaged: setStagedImports, reload: reloadStagedImports } = usePersistedStagedImports(admin);
 
@@ -557,13 +565,16 @@ export function SetupWizard() {
       setPath(nextPath);
       if (w.media?.length) setMedia(w.media);
       if (typeof w.openInteractiveImport === 'boolean') setOpenInteractiveImport(w.openInteractiveImport);
-      const allowed = stepsFor(nextPath);
-      if ((w.status === 'in_progress' || w.status === 'skipped') && allowed.includes(w.step as StepId)) {
-        setStep(w.step as StepId);
-      }
+      const allowed = stepsFor(nextPath, true);
+      const saved = (w.status === 'in_progress' || w.status === 'skipped') && allowed.includes(w.step as StepId) ? (w.step as StepId) : 'start';
+      const first = allowed.includes(urlStep as StepId) ? (urlStep as StepId) : saved;
+      setStep(first);
+      if (urlStep !== first) showStepInUrl(first, true);
+    } else if (urlStep !== 'start') {
+      showStepInUrl('start', true);
     }
     setHydrated(true);
-  }, [onboarding, hydrated]);
+  }, [onboarding, hydrated, urlStep, showStepInUrl]);
 
   // Load Desktop runtime info (including any persisted pending LAN restart state).
   useEffect(() => {
@@ -591,8 +602,26 @@ export function SetupWizard() {
     if (admin) void runProbe();
   }, [admin, runProbe]);
 
-  const steps = useMemo(() => stepsFor(path), [path]);
+  const hasImports = (importQueue?.items.length ?? 0) > 0 || stagedImports.length > 0;
+  const steps = useMemo(() => stepsFor(path, hasImports), [path, hasImports]);
   const stepIdx = Math.max(0, steps.indexOf(step));
+  // Only once the queue has loaded: an Import step with nothing in it on the fresh path has nowhere to live.
+  useEffect(() => {
+    if (hydrated && importQueue && !steps.includes(step)) {
+      setStep('start');
+      showStepInUrl('start', true);
+    }
+  }, [hydrated, importQueue, steps, step, showStepInUrl]);
+  // Browser Back / Forward (or an edited link) changed the URL: follow it and save, as a click on the step would.
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  useEffect(() => {
+    if (!hydrated || terminatingRef.current || urlStep === stepRef.current) return;
+    if (!stepsFor('migrate').includes(urlStep as StepId)) return;
+    setStep(urlStep as StepId);
+    persistProgress({ step: urlStep as StepId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlStep, hydrated]);
 
   const saveWizardPatch = useCallback(
     (patch: Partial<{ status: WizardStatus; path: WizardPath | null; step: string; media: WizardMedia[]; openInteractiveImport: boolean; reopen: boolean }>, isTerminal = false): Promise<WizardState | null> => {
@@ -697,6 +726,7 @@ export function SetupWizard() {
     setExitError(undefined);
     setSyncNotice(undefined);
     persistProgress({ path: nextPath, step: next, media });
+    if (urlStep !== next) showStepInUrl(next);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -798,135 +828,222 @@ export function SetupWizard() {
   const detectedIndexers = detected.filter((d) => d.category === 'indexer');
   const detectedClients = detected.filter((d) => d.category === 'client');
 
+  // Live one-line status per step for the sidebar, so the list doubles as a checklist of what is connected.
+  const badRoots = (summary?.folders ?? []).filter((f) => f.readable === false).length;
+  const iq = importQueue?.summary;
+  const iqLive = (iq?.running ?? 0) + (iq?.queued ?? 0) + (iq?.paused ?? 0);
+  const pathIssues = reportedPathIssues ?? storageAudit?.requiredFixes?.length ?? 0;
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const stepStatus: Record<StepId, { state: 'done' | 'attention' | 'todo'; note: string }> = {
+    start: {
+      state: stepIdx > 0 ? 'done' : 'todo',
+      note: MEDIA_OPTIONS.filter((m) => media.includes(m.id)).map((m) => m.label).join(', '),
+    },
+    import: {
+      state: (iq?.failed ?? 0) > 0 ? 'attention' : (iq?.completed ?? 0) > 0 && iqLive === 0 ? 'done' : 'todo',
+      note: (iq?.failed ?? 0) > 0
+        ? `${plural(iq!.failed, 'import')} failed`
+        : iqLive > 0
+          ? `Importing, ${iq!.completed} of ${iq!.total - iq!.cancelled} done`
+          : (iq?.completed ?? 0) > 0
+            ? `${plural(iq!.completed, 'app')} imported`
+            : stagedImports.length > 0
+              ? `${plural(stagedImports.length, 'app')} waiting to start`
+              : 'Nothing queued',
+    },
+    server: {
+      state: (summary?.servers.length ?? 0) > 0 ? 'done' : 'todo',
+      note: summary?.servers.length
+        ? `${summary.servers[0]!.name}${summary.servers.length > 1 ? ` and ${summary.servers.length - 1} more` : ''}`
+        : 'Not connected',
+    },
+    library: {
+      state: badRoots > 0 ? 'attention' : (counts?.folders ?? 0) > 0 ? 'done' : 'todo',
+      note: badRoots > 0
+        ? `${plural(badRoots, 'folder')} unreachable`
+        : counts?.folders ? plural(counts.folders, 'folder') : 'No folders yet',
+    },
+    downloads: {
+      state: pathIssues > 0 ? 'attention' : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'done' : 'todo',
+      note: pathIssues > 0
+        ? `${pathIssues} folder ${pathIssues === 1 ? 'problem' : 'problems'} to fix`
+        : (counts?.indexers ?? 0) || (counts?.clients ?? 0)
+        ? `${plural(counts?.indexers ?? 0, 'indexer')}, ${plural(counts?.clients ?? 0, 'client')}`
+        : 'Not set up',
+    },
+    ready: { state: 'todo', note: 'Review and finish' },
+  };
+  const connectSteps = steps.filter((id) => id !== 'start' && id !== 'ready');
+  const connectedCount = connectSteps.filter((id) => stepStatus[id].state === 'done').length;
+
+  // Arrow keys move between steps when focus isn't in a field; the ref keeps the listener on the latest goStep.
+  const navRef = useRef<(delta: number) => void>(() => undefined);
+  navRef.current = (delta) => {
+    const next = steps[stepIdx + delta];
+    if (next && hydrated) goStep(next);
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.closest('[role="dialog"], dialog'))) return;
+      navRef.current(e.key === 'ArrowRight' ? 1 : -1);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Move focus to the new step's heading so keyboard and screen-reader users land at its top.
+  const mainRef = useRef<HTMLDivElement>(null);
+  const firstStepRef = useRef(true);
+  useEffect(() => {
+    if (!hydrated) return;
+    if (firstStepRef.current) { firstStepRef.current = false; return; }
+    const h = mainRef.current?.querySelector<HTMLElement>('.wizard-head h1');
+    if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
+  }, [step, hydrated]);
+
   return (
     <div className="wizard-shell">
-      <header className="wizard-topbar">
+      <aside className="wizard-side">
         <div className="wizard-brand">
-          <Logo height={26} />
-          <span className="wizard-pill-tag">Setup</span>
+          <Logo height={24} />
+          <span className="wizard-brand-tag">Setup</span>
         </div>
 
         <nav className="wizard-rail" aria-label="Setup steps">
-          {steps.map((id, i) => {
-            const current = id === step;
-            const past = i < stepIdx;
-            return (
-              <button
-                key={id}
-                type="button"
-                className={`wizard-rail-step${current ? ' is-current' : ''}${past ? ' is-done' : ''}`}
-                aria-label={STEP_LABELS[id]}
-                aria-current={current ? 'step' : undefined}
-                disabled={exitDisabled}
-                onClick={() => goStep(id)}
-              >
-                <span className="wizard-rail-num" aria-hidden="true">{past ? '✓' : i + 1}</span>
-                <span className="wizard-rail-label">{STEP_LABELS[id]}</span>
-              </button>
-            );
-          })}
+          <ol>
+            {steps.map((id, i) => {
+              const current = id === step;
+              const st = stepStatus[id];
+              return (
+                <li key={id}>
+                  <button
+                    type="button"
+                    className={`wizard-rail-step is-${st.state}${current ? ' is-current' : ''}`}
+                    aria-label={`${STEP_LABELS[id]}: ${st.note}`}
+                    aria-current={current ? 'step' : undefined}
+                    disabled={exitDisabled}
+                    onClick={() => goStep(id)}
+                  >
+                    <span className="wizard-rail-num" aria-hidden="true">{st.state === 'done' ? '✓' : st.state === 'attention' ? '!' : i + 1}</span>
+                    <span className="wizard-rail-text">
+                      <span className="wizard-rail-label">{STEP_LABELS[id]}</span>
+                      <span className="wizard-rail-note">{hydrated ? st.note : ''}</span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
         </nav>
 
-        <div className="wizard-topbar-right">
-          {hydrated && (
-            <span
-              className={`wizard-save-dot${savingProgress ? ' is-saving' : ''}`}
-              title="Every step saves automatically. You can edit Docker volumes, restart the container, and refresh to resume right here."
-            >
-              {savingProgress ? 'Saving…' : 'Saved'}
-            </span>
-          )}
-          <button type="button" className="pill pill-glass pill-sm" disabled={exitDisabled} onClick={() => void runTerminalExit('skipped')}>
-            {finishing ? 'Saving…' : 'Skip setup'}
-          </button>
-        </div>
-      </header>
-
-      <ImportQueueBanner
-        mode="wizard"
-        queue={importQueue}
-        onQueueChange={setImportQueue}
-        currentStep={step}
-        onJumpStep={(target) => {
-          if (target === 'import' && path !== 'migrate') {
-            setPath('migrate');
-            goStep('import', 'migrate');
-          } else {
-            goStep(target);
-          }
-        }}
-      />
-
-      <ImportCelebrationHost
-        autoOpen={false}
-        queue={importQueue}
-        onQueueChange={setImportQueue}
-      />
-
-      <div className="wizard-stage">
-        {exitError && (
-          <div className="wizard-card" role="alert">
-            <div className="callout callout-bad">
-              <strong>Couldn’t save setup progress</strong>
-              <small>{exitError}</small>
+        <div className="wizard-side-foot">
+          {hydrated && connectSteps.length > 0 && (
+            <div className="wizard-meter">
+              <progress value={connectedCount} max={connectSteps.length} aria-label="Setup progress" />
+              <small>{connectedCount} of {connectSteps.length} connected. Everything here is optional.</small>
             </div>
+          )}
+          <div className="wizard-side-actions">
+            {hydrated && (
+              <span
+                className={`wizard-save-dot${savingProgress ? ' is-saving' : ''}`}
+                title="Every step saves automatically. You can edit Docker volumes, restart the container, and refresh to resume right here."
+              >
+                {savingProgress ? 'Saving…' : 'Progress saved'}
+              </span>
+            )}
+            <button type="button" className="link-btn" disabled={exitDisabled} onClick={() => void runTerminalExit('skipped')}>
+              {finishing ? 'Saving…' : 'Skip setup'}
+            </button>
+          </div>
+          <small className="wizard-key-hint"><kbd>←</kbd> <kbd>→</kbd> move between steps</small>
+        </div>
+      </aside>
+
+      <div className="wizard-main" ref={mainRef}>
+        <ImportQueueBanner
+          mode="wizard"
+          queue={importQueue}
+          onQueueChange={setImportQueue}
+          currentStep={step}
+          onJumpStep={(target) => {
+            if (target === 'import' && path !== 'migrate') {
+              setPath('migrate');
+              goStep('import', 'migrate');
+            } else {
+              goStep(target);
+            }
+          }}
+        />
+
+        <ImportCelebrationHost
+          autoOpen={false}
+          queue={importQueue}
+          onQueueChange={setImportQueue}
+        />
+
+        {exitError && (
+          <div className="callout callout-bad" role="alert">
+            <strong>Couldn’t save setup progress</strong>
+            <small>{exitError}</small>
           </div>
         )}
 
         {syncNotice && (
-          <div className="wizard-card" role="status">
-            <div className="callout callout-warn">
-              <strong>Synced with another tab</strong>
-              <small>{syncNotice}</small>
-              <div className="toolbar">
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => setSyncNotice(undefined)}>Dismiss</button>
-              </div>
+          <div className="callout callout-warn" role="status">
+            <strong>Synced with another tab</strong>
+            <small>{syncNotice}</small>
+            <div className="toolbar">
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => setSyncNotice(undefined)}>Dismiss</button>
             </div>
           </div>
         )}
 
         {lanExitPrompt && desktopInfo && (
-          <div className="wizard-card" role="region" aria-label="Pending LAN change">
-            <div className="callout callout-warn">
-              <strong>Pending Desktop LAN change</strong>
-              <small>
-                You changed Wi-Fi / LAN access to <strong>{desktopInfo.lanAccess ? 'enabled' : 'disabled'}</strong>, but Muse 360 is still running with LAN <strong>{desktopInfo.lanAccessActive ? 'enabled' : 'disabled'}</strong>. Apply and restart now, or discard the change before leaving setup.
-              </small>
-              <div className="toolbar">
-                <button type="button" className="pill pill-brand pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'apply')}>
-                  Apply &amp; restart
-                </button>
-                <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'discard')}>
-                  Discard change &amp; skip
-                </button>
-                <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => setLanExitPrompt(false)}>
-                  Stay in setup
-                </button>
-              </div>
+          <div className="callout callout-warn" role="region" aria-label="Pending LAN change">
+            <strong>Pending Desktop LAN change</strong>
+            <small>
+              You changed Wi-Fi / LAN access to <strong>{desktopInfo.lanAccess ? 'enabled' : 'disabled'}</strong>, but Muse 360 is still running with LAN <strong>{desktopInfo.lanAccessActive ? 'enabled' : 'disabled'}</strong>. Apply and restart now, or discard the change before leaving setup.
+            </small>
+            <div className="toolbar">
+              <button type="button" className="pill pill-brand pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'apply')}>
+                Apply &amp; restart
+              </button>
+              <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'discard')}>
+                Discard change &amp; skip
+              </button>
+              <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => setLanExitPrompt(false)}>
+                Stay in setup
+              </button>
             </div>
           </div>
         )}
 
         {!hydrated ? (
-          <section className="wizard-card" aria-busy={!onboardingError}>
-            {onboardingError ? (
-              <div className="settings-stack">
-                <h1>Couldn’t load setup state</h1>
+          onboardingError ? (
+            <section className="wizard-step">
+              <div className="wizard-head">
+                <h1>Couldn’t load setup</h1>
                 <p className="muted">{onboardingError}</p>
-                <div className="toolbar">
-                  <button type="button" className="pill pill-white" onClick={reloadOnboarding}>Retry</button>
-                </div>
               </div>
-            ) : (
-              <div className="settings-stack">
-                <span className="page-kicker">First-time setup</span>
-                <h1>Loading your setup…</h1>
-                <p className="muted">Checking saved progress and connected services.</p>
+              <div className="toolbar">
+                <button type="button" className="pill pill-white" onClick={reloadOnboarding}>Try again</button>
               </div>
-            )}
-          </section>
+            </section>
+          ) : (
+            <section className="wizard-step wizard-skeleton" aria-busy="true" aria-label="Loading setup">
+              <span style={{ width: '46%', height: 34 }} />
+              <span style={{ width: '72%' }} />
+              <span style={{ width: '100%', height: 64 }} />
+              <span style={{ width: '100%', height: 64 }} />
+              <span style={{ width: '100%', height: 64 }} />
+            </section>
+          )
         ) : (
-          <>
+          <div key={step} className="wizard-step-in">
             {step === 'start' && (
               <StartStep
                 media={media}
@@ -974,7 +1091,7 @@ export function SetupWizard() {
                 servers={summary?.servers ?? []}
                 detected={detectedServers}
                 onChanged={reloadOnboarding}
-                onBack={() => goStep(path === 'migrate' ? 'import' : 'start')}
+                onBack={() => goStep(steps.includes('import') ? 'import' : 'start')}
                 onNext={() => goStep('library')}
               />
             )}
@@ -987,11 +1104,6 @@ export function SetupWizard() {
                 targets={summary?.targets ?? []}
                 presets={presets ?? []}
                 inContainer={Boolean(env?.inContainer)}
-                openInteractiveImport={openInteractiveImport}
-                onToggleInteractiveImport={(on) => {
-                  setOpenInteractiveImport(on);
-                  persistProgress({ openInteractiveImport: on });
-                }}
                 onChanged={() => { reloadOnboarding(); void reloadLibrary(); }}
                 onBack={() => goStep('server')}
                 onNext={() => goStep('downloads')}
@@ -1007,7 +1119,8 @@ export function SetupWizard() {
                 detectedIndexers={detectedIndexers}
                 detectedClients={detectedClients}
                 inContainer={Boolean(env?.inContainer)}
-                onChanged={reloadOnboarding}
+                onPathIssues={setReportedPathIssues}
+                onChanged={() => { reloadOnboarding(); void reloadAudit(); }}
                 onBack={() => goStep('library')}
                 onNext={() => goStep('ready')}
               />
@@ -1025,6 +1138,12 @@ export function SetupWizard() {
                 desktopSaving={desktopSaving}
                 onUpdateDesktop={updateDesktopSetting}
                 openInteractiveImport={openInteractiveImport}
+                onToggleInteractiveImport={(on) => {
+                  setOpenInteractiveImport(on);
+                  persistProgress({ openInteractiveImport: on });
+                }}
+                storageAudit={storageAudit}
+                pathIssues={pathIssues}
                 finishing={finishing}
                 onJumpStep={goStep}
                 onBack={() => goStep('downloads')}
@@ -1032,7 +1151,7 @@ export function SetupWizard() {
                 onChanged={reloadOnboarding}
               />
             )}
-          </>
+          </div>
         )}
       </div>
     </div>
@@ -1145,7 +1264,7 @@ function CrossAppVerifierCard({
       const parts: string[] = [];
       if (res.rootsAdded > 0) parts.push(`${res.rootsAdded} library folder${res.rootsAdded === 1 ? '' : 's'} added`);
       if (res.serverMappingsSaved > 0) parts.push(`${res.serverMappingsSaved} media server mapping${res.serverMappingsSaved === 1 ? '' : 's'}`);
-      if (res.arrMapsUpdated > 0) parts.push(`${res.arrMapsUpdated} *arr path map${res.arrMapsUpdated === 1 ? '' : 's'}`);
+      if (res.arrMapsUpdated > 0) parts.push(`${res.arrMapsUpdated} Sonarr/Radarr folder match${res.arrMapsUpdated === 1 ? '' : 'es'}`);
       if (res.downloadMappingsSaved > 0) parts.push(`${res.downloadMappingsSaved} download mapping${res.downloadMappingsSaved === 1 ? '' : 's'}`);
       if (res.stagedImportsStarted > 0) parts.push(`${res.stagedImportsStarted} import${res.stagedImportsStarted === 1 ? '' : 's'} started`);
       toast(parts.length ? `Applied verified paths: ${parts.join(' · ')}.` : 'All verified mappings are already applied.');
@@ -1165,9 +1284,8 @@ function CrossAppVerifierCard({
     <div className="wizard-verify-card">
       <div className="wizard-block-head">
         <div>
-          <span className="page-kicker">Cross-App File &amp; Permissions Verification</span>
-          <h3 className="wizard-subhead" style={{ marginTop: 2 }}>
-            Verify real media files, custom Plex libraries &amp; R/W access
+          <h3 className="wizard-subhead">
+            Check files and permissions across your apps
             {report && (
               <StatusPill tone={report.summary.status === 'ready' ? 'ok' : report.summary.status === 'needs-review' ? 'info' : 'bad'}>
                 {report.summary.status === 'ready'
@@ -1180,12 +1298,12 @@ function CrossAppVerifierCard({
           </h3>
         </div>
         <button type="button" className="pill pill-white pill-sm" disabled={loading || applying} onClick={() => void runVerify()}>
-          {loading ? 'Checking files across apps…' : report ? 'Re-verify stack' : 'Verify directories & files'}
+          {loading ? 'Checking…' : report ? 'Check again' : 'Check folders'}
         </button>
       </div>
 
       <small className="muted">
-        Compares real media files and folder contents across Plex/Jellyfin (including custom libraries like <code>/cartoons</code> or <code>/documentaries</code>), Sonarr/Radarr/Lidarr, and your download clients’ completed + temporary folders — verifying Read/Write permissions on every path.
+        Looks at real files in your media server, Sonarr, Radarr, Lidarr and download folders to confirm Muse 360 sees the same ones and can read and write to each.
       </small>
 
       {error && <p className="form-error" role="alert">{error}</p>}
@@ -1203,9 +1321,9 @@ function CrossAppVerifierCard({
             const bad = loc.readWriteStatus === 'missing' || loc.readWriteStatus === 'permission-denied';
             const ro = loc.readWriteStatus === 'read-only';
             const confLabel = loc.confidence === 'file-verified'
-              ? `File-verified (${loc.matchedFiles} file${loc.matchedFiles === 1 ? '' : 's'})`
+              ? `${loc.matchedFiles} file${loc.matchedFiles === 1 ? '' : 's'} matched`
               : loc.confidence === 'folder-verified'
-                ? `Folder-verified (${loc.matchedTitles.length} title${loc.matchedTitles.length === 1 ? '' : 's'})`
+                ? `${loc.matchedTitles.length} title${loc.matchedTitles.length === 1 ? '' : 's'} matched`
                 : loc.confidence === 'docker-mount'
                   ? 'Docker mount match'
                   : loc.confidence === 'exact-path'
@@ -1235,7 +1353,7 @@ function CrossAppVerifierCard({
                     <StatusPill tone={loc.confidence === 'unmatched' ? 'bad' : 'ok'}>{confLabel}</StatusPill>
                     <StatusPill tone={loc.readWriteStatus === 'read-write' ? 'ok' : ro ? 'warn' : 'bad'}>
                       {loc.readWriteStatus === 'read-write'
-                        ? 'R/W ✓'
+                        ? 'Can read and write'
                         : ro
                           ? 'Read-only'
                           : loc.readWriteStatus === 'permission-denied'
@@ -1244,7 +1362,7 @@ function CrossAppVerifierCard({
                     </StatusPill>
                     {loc.hardlinkReady !== null && (
                       <StatusPill tone={loc.hardlinkReady ? 'ok' : 'warn'}>
-                        {loc.hardlinkReady ? 'Hardlink ✓' : 'Cross-volume'}
+                        {loc.hardlinkReady ? 'Instant moves' : 'Copies between drives'}
                       </StatusPill>
                     )}
                   </div>
@@ -1257,7 +1375,7 @@ function CrossAppVerifierCard({
                         <strong>{ms.serverName} ({ms.libraryName}):</strong>
                         <code>{ms.remotePath}</code>
                         {loc.musePath && ms.remotePath !== loc.musePath && (
-                          <span>→ <code>{loc.musePath}</code> {ms.mapped ? '(mapped ✓)' : '(will map)'}</span>
+                          <span>→ <code>{loc.musePath}</code> {ms.mapped ? '(matched)' : '(will be matched)'}</span>
                         )}
                       </div>
                     ))}
@@ -1266,7 +1384,7 @@ function CrossAppVerifierCard({
                         <strong>{arr.label}:</strong>
                         <code>{arr.remotePath}</code>
                         {loc.musePath && arr.remotePath !== loc.musePath && (
-                          <span>→ <code>{loc.musePath}</code> {arr.mapped ? '(mapped ✓)' : '(will remap)'}</span>
+                          <span>→ <code>{loc.musePath}</code> {arr.mapped ? '(matched)' : '(will be matched)'}</span>
                         )}
                       </div>
                     ))}
@@ -1310,7 +1428,7 @@ function CrossAppVerifierCard({
                 <div className="wizard-verify-badges">
                   <StatusPill tone={cli.readWriteStatus === 'read-write' ? 'ok' : cli.readWriteStatus === 'read-only' ? 'warn' : 'bad'}>
                     {cli.readWriteStatus === 'read-write'
-                      ? 'Downloads R/W ✓'
+                      ? 'Can read and write'
                       : cli.readWriteStatus === 'overlap'
                         ? 'Overlaps library'
                         : cli.readWriteStatus === 'read-only'
@@ -1321,7 +1439,7 @@ function CrossAppVerifierCard({
                   </StatusPill>
                   {cli.hardlinkReady !== null && (
                     <StatusPill tone={cli.hardlinkReady ? 'ok' : 'warn'}>
-                      {cli.hardlinkReady ? 'Hardlink ✓' : 'Cross-volume'}
+                      {cli.hardlinkReady ? 'Instant moves' : 'Copies between drives'}
                     </StatusPill>
                   )}
                 </div>
@@ -1339,7 +1457,7 @@ function CrossAppVerifierCard({
                           ? 'Not found in Muse'
                           : d.writable === false
                             ? 'Read-only'
-                            : 'R/W ✓'}
+                            : 'Can read and write'}
                     </StatusPill>
                   </div>
                 ))}
@@ -1360,11 +1478,11 @@ function CrossAppVerifierCard({
                       {cli.incompleteDirCheck.insideLibraryRoot
                         ? `Overlaps ${cli.incompleteDirCheck.insideLibraryRoot}!`
                         : cli.incompleteDirCheck.sameFsAsComplete === true
-                          ? 'Same drive as complete (atomic move ✓)'
+                          ? 'Same drive as finished downloads'
                           : cli.incompleteDirCheck.sameFsAsComplete === false
                             ? 'Different drive from complete (copies on finish)'
                             : cli.incompleteDirCheck.visibleInMuse
-                              ? (cli.incompleteDirCheck.writable ? 'R/W ✓' : 'Read-only')
+                              ? (cli.incompleteDirCheck.writable ? 'Can read and write' : 'Read-only')
                               : 'Client-only temp dir'}
                     </StatusPill>
                   </div>
@@ -1473,7 +1591,7 @@ function DockerAutoSetupPanel({
           <div className="subcard-head">
             <strong>
               {report.reason === 'permission-denied'
-                ? 'Docker socket detected — group permission needed for 1-click auto-setup'
+                ? 'Muse 360 can see the Docker socket but isn’t allowed to use it'
                 : 'Docker auto-setup could not reach Docker Engine'}
             </strong>
             <button type="button" className="pill pill-glass pill-sm" disabled={loading} onClick={() => void scan()}>
@@ -1499,7 +1617,7 @@ function DockerAutoSetupPanel({
         <div className="wizard-meta-ok">
           <StatusPill tone="info">Docker connected</StatusPill>
           <small className="muted">
-            No sibling *arr, indexer, download client, or media server containers detected yet. You can continue below or rescan after starting them.
+            No other media apps are running in Docker yet. Carry on below, or scan again once they’re started.
           </small>
           <button type="button" className="link-btn" disabled={loading} onClick={() => void scan()}>
             {loading ? 'Scanning…' : 'Rescan Docker'}
@@ -1564,11 +1682,11 @@ function DockerAutoSetupPanel({
   return (
     <div className="wizard-docker-hero">
       <div className="wizard-block-head">
-        <div>
-          <span className="page-kicker">1-Click Docker Auto-Setup</span>
-          <h2 className="wizard-subhead">
-            Detected {report.apps.length} app{report.apps.length === 1 ? '' : 's'} in your Docker stack
-          </h2>
+        <div className="wizard-path-text">
+          <strong>Set up automatically from Docker</strong>
+          <span className="muted">
+            Found {report.apps.length} app{report.apps.length === 1 ? '' : 's'} running next to Muse 360. Connect them in one go, or pick a manual route below.
+          </span>
         </div>
         <div className="toolbar">
           <button type="button" className="link-btn" onClick={() => setShowMounts((v) => !v)}>
@@ -1580,8 +1698,8 @@ function DockerAutoSetupPanel({
         </div>
       </div>
 
-      <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-        Select the containers to connect. API keys stay server-side, categories auto-match from your download clients, and volume mounts map automatically.
+      <p className="muted wizard-block-note">
+        Tick the apps to connect. Their API keys stay on the server, and folder paths are matched up for you.
       </p>
 
       <div className="wizard-docker-list">
@@ -1634,7 +1752,7 @@ function DockerAutoSetupPanel({
                         .map((m) => (
                           <span key={`${m.peerPath}->${m.musePath}`} className={`wizard-docker-mount-chip${m.mappingNeeded ? ' is-mapped' : ' is-exact'}`}>
                             <code>{m.peerPath}</code> → <code>{m.musePath}</code>
-                            <small>{m.mappingNeeded ? 'Auto-map' : 'Exact'}</small>
+                            <small>{m.mappingNeeded ? 'Will be matched' : 'Same path'}</small>
                           </span>
                         ))}
                       {app.missingMounts.map((mm) => (
@@ -1735,11 +1853,11 @@ function DockerAutoSetupPanel({
                   setEnqueueImports(e.target.checked);
                 }}
               />
-              <span>Skip directory verification and start *arr imports immediately</span>
+              <span>Skip the folder check and start importing straight away</span>
             </label>
             {!enqueueImports && (
               <small className="muted">
-                Recommended: links all API keys first, then verifies real files, custom Plex libraries &amp; R/W permissions before importing.
+                Leave this off to connect everything first and check your folders before anything is imported.
               </small>
             )}
           </div>
@@ -1753,10 +1871,10 @@ function DockerAutoSetupPanel({
           {running
             ? 'Auto-configuring…'
             : !enqueueImports && hasSelectedImport
-              ? `Connect ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'} & Verify Directories`
+              ? `Connect ${chosenApps.length} app${chosenApps.length === 1 ? '' : 's'} and check folders`
               : chosenMissingMountCount > 0 && hasSelectedImport
-                ? `Stage ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'}`
-                : `Auto-Configure ${chosenApps.length} App${chosenApps.length === 1 ? '' : 's'}`}
+                ? `Stage ${chosenApps.length} app${chosenApps.length === 1 ? '' : 's'}`
+                : `Connect ${chosenApps.length} app${chosenApps.length === 1 ? '' : 's'}`}
         </button>
       </div>
 
@@ -1797,10 +1915,10 @@ function DockerAutoSetupPanel({
               </button>
             )}
             <button type="button" className="pill pill-glass pill-sm" onClick={() => onJumpStep('downloads')}>
-              Review Downloads &amp; Categories →
+              Review downloads →
             </button>
             <button type="button" className="pill pill-brand pill-sm" onClick={() => onJumpStep('ready')}>
-              Continue to Ready →
+              Go to review →
             </button>
           </div>
         </div>
@@ -1841,122 +1959,83 @@ function StartStep({
   isDesktop: boolean;
 }) {
   const [dockerAppCount, setDockerAppCount] = useState(0);
-  const [showManualPaths, setShowManualPaths] = useState(false);
   const totalLocal = detectedImports.length + detectedServers.length + detectedClients.length + detectedIndexers.length;
   const handleDockerApps = useCallback((count: number) => setDockerAppCount(count), []);
 
   return (
-    <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-start-title">
+    <section className="wizard-step" aria-labelledby="wiz-start-title">
       <div className="wizard-head">
-        <span className="page-kicker">
-          {isDesktop ? 'Muse 360 Desktop · Setup' : inContainer ? 'Docker · First-time setup' : 'First-time setup'}
-        </span>
-        <h1 id="wiz-start-title">Let’s set up Muse 360</h1>
+        <h1 id="wiz-start-title">Set up Muse 360</h1>
         <p className="muted">
-          Choose what you collect and how you’d like to begin. Every step is optional and saved automatically.
+          Pick what you collect, then how you want to begin. Every step is optional and saves as you go
+          {isDesktop ? ', so you can quit and pick up later.' : inContainer ? ', so you can restart the container and pick up where you left off.' : '.'}
         </p>
       </div>
 
-      {/* Compact single-row Media Focus bar */}
-      <div className="wizard-media-bar" role="group" aria-label="Media types">
-        <span className="wizard-media-bar-label">Library focus</span>
-        <div className="wizard-media-pills">
-          {MEDIA_OPTIONS.map((m) => {
-            const on = media.includes(m.id);
-            return (
+      <fieldset className="wizard-choices">
+        <legend className="wizard-subhead">What do you collect?</legend>
+        {MEDIA_OPTIONS.map((m) => {
+          const on = media.includes(m.id);
+          const last = on && media.length === 1;
+          return (
+            <label key={m.id} className={`wizard-choice${on ? ' is-on' : ''}`} title={last ? 'Keep at least one' : undefined}>
+              <input type="checkbox" checked={on} disabled={last} onChange={() => onToggleMedia(m.id)} />
+              <span className="wizard-choice-text">
+                <strong>{m.label}</strong>
+                <small className="muted">{m.hint}</small>
+              </span>
+            </label>
+          );
+        })}
+      </fieldset>
+
+      <div className="wizard-block">
+        <div className="wizard-block-head">
+          <h2 className="wizard-subhead">How do you want to begin?</h2>
+          <button type="button" className="link-btn" onClick={onReprobe} disabled={probing}>
+            {probing ? 'Scanning…' : totalLocal > 0 ? `${totalLocal} local app${totalLocal === 1 ? '' : 's'} detected · Rescan` : 'Scan this machine'}
+          </button>
+        </div>
+
+        <div className={`wizard-begin${dockerAppCount > 0 ? ' has-docker' : ''}`}>
+          <div className="wizard-docker-slot">
+            <DockerAutoSetupPanel onAutoConfigured={onAutoConfigured} onJumpStep={onJumpStep} onAppsDetected={handleDockerApps} />
+          </div>
+
+          <div className="wizard-path-list">
+            {([
+              {
+                id: 'fresh' as const,
+                title: 'Start fresh, or point at folders you already have',
+                body: 'Connect Plex, Jellyfin, Emby or Navidrome, choose your media folders and a quality goal, then set up downloads.',
+                found: detectedServers,
+              },
+              {
+                id: 'migrate' as const,
+                title: 'Move over from Sonarr, Radarr, Lidarr, Seerr or Tautulli',
+                body: 'Brings in libraries, quality profiles, indexers, download clients, requests and watch history. Imports run in the background while you finish setup.',
+                found: detectedImports,
+              },
+            ]).map((opt) => (
               <button
-                key={m.id}
+                key={opt.id}
                 type="button"
-                className={`wizard-media-pill${on ? ' is-on' : ''}`}
-                aria-pressed={on}
-                onClick={() => onToggleMedia(m.id)}
+                className={`wizard-path-row${(opt.id === 'migrate') === (detectedImports.length > 0) ? ' is-suggested' : ''}`}
+                onClick={() => onPickPath(opt.id)}
               >
-                <span aria-hidden="true">{on ? '✓' : '+'}</span>
-                <span>{m.label}</span>
+                <span className="wizard-path-text">
+                  <strong>{opt.title}</strong>
+                  <span className="muted">{opt.body}</span>
+                  {opt.found.length > 0 && (
+                    <small className="wizard-path-found">Found on this machine: {opt.found.map((f) => f.name).join(', ')}</small>
+                  )}
+                </span>
+                <span className="wizard-path-go" aria-hidden="true">→</span>
               </button>
-            );
-          })}
+            ))}
+          </div>
         </div>
       </div>
-
-      <DockerAutoSetupPanel onAutoConfigured={onAutoConfigured} onJumpStep={onJumpStep} onAppsDetected={handleDockerApps} />
-
-      {dockerAppCount > 0 && !showManualPaths ? (
-        <div className="wizard-alt-strip">
-          <div className="wizard-alt-strip-text">
-            <strong>Prefer step-by-step manual setup?</strong>
-            <small className="muted">Configure Plex, folders, *arr migrations, and download clients individually.</small>
-          </div>
-          <div className="toolbar">
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => onPickPath('fresh')}>
-              Fresh setup →
-            </button>
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => onPickPath('migrate')}>
-              Step-by-step migration →
-            </button>
-            <button type="button" className="link-btn" onClick={() => setShowManualPaths(true)}>
-              More options
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="wizard-block">
-          <div className="wizard-block-head">
-            <h2 className="wizard-subhead">How are you starting out?</h2>
-            <button type="button" className="link-btn" onClick={onReprobe} disabled={probing}>
-              {probing ? 'Scanning…' : totalLocal > 0 ? `${totalLocal} local app${totalLocal === 1 ? '' : 's'} detected · Rescan` : 'Scan this machine'}
-            </button>
-          </div>
-
-          <div className="wizard-path-grid">
-            <button
-              type="button"
-              className={`wizard-path-card${path === 'fresh' && detectedImports.length === 0 ? ' is-featured' : ''}`}
-              onClick={() => onPickPath('fresh')}
-            >
-              <div className="wizard-path-top">
-                <strong>Start fresh or connect existing folders</strong>
-                <StatusPill tone="info">Fastest</StatusPill>
-              </div>
-              <p className="muted">
-                Connect Plex, Jellyfin, Emby, or Navidrome, point at your media folders, pick quality presets, and configure downloads.
-              </p>
-              {detectedServers.length > 0 && (
-                <div className="wizard-detect-row">
-                  {detectedServers.map((s) => (
-                    <StatusPill key={s.id} tone="ok">{s.name}</StatusPill>
-                  ))}
-                </div>
-              )}
-              <span className="wizard-path-cta">Continue fresh →</span>
-            </button>
-
-            <button
-              type="button"
-              className={`wizard-path-card${detectedImports.length > 0 ? ' is-featured' : ''}`}
-              onClick={() => onPickPath('migrate')}
-            >
-              <div className="wizard-path-top">
-                <strong>Migrate from Sonarr, Radarr, Lidarr, Seerr or Tautulli</strong>
-                <StatusPill tone={detectedImports.length > 0 ? 'ok' : 'muted'}>
-                  {detectedImports.length > 0 ? 'Detected' : 'Migration'}
-                </StatusPill>
-              </div>
-              <p className="muted">
-                Import libraries, quality profiles, indexers, download clients, requests, and watch history in the background.
-              </p>
-              {detectedImports.length > 0 && (
-                <div className="wizard-detect-row">
-                  {detectedImports.map((s) => (
-                    <StatusPill key={s.id} tone="ok">{s.name}</StatusPill>
-                  ))}
-                </div>
-              )}
-              <span className="wizard-path-cta">Import existing apps →</span>
-            </button>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
@@ -2020,12 +2099,11 @@ function ImportStep({
   };
 
   return (
-    <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-import-title">
+    <section className="wizard-step" aria-labelledby="wiz-import-title">
       <div className="wizard-head">
-        <span className="page-kicker">Migration · Background sequential queue</span>
-        <h1 id="wiz-import-title">Connect your existing apps &amp; queue imports</h1>
+        <h1 id="wiz-import-title">Bring over your existing apps</h1>
         <p className="muted">
-          Enter the URL and API key for each service you want to bring over. We verify each connection in seconds and queue them strictly one after another in the background — even 300,000+ episode libraries won’t keep you waiting on this screen.
+          Add the address and API key for each app. Each connection is checked first, then the imports run one at a time in the background, so you can carry on with setup while a large library comes across.
         </p>
       </div>
 
@@ -2290,9 +2368,8 @@ function MediaServerStep({
   const connectedJf = servers.find((s) => s.kind === 'jellyfin' || s.kind === 'emby');
 
   return (
-    <section className="wizard-card" aria-labelledby="wiz-server-title">
+    <section className="wizard-step" aria-labelledby="wiz-server-title">
       <div className="wizard-head">
-        <span className="page-kicker">Playback &amp; watch history</span>
         <h1 id="wiz-server-title">Connect your media server</h1>
         <p className="muted">
           Muse 360 triggers instant library scans when new files land, tracks what your household watches, and puts <strong>Play</strong> links on every title.
@@ -2570,8 +2647,6 @@ function LibraryAndQualityStep({
   targets,
   presets,
   inContainer,
-  openInteractiveImport,
-  onToggleInteractiveImport,
   onChanged,
   onBack,
   onNext,
@@ -2582,8 +2657,6 @@ function LibraryAndQualityStep({
   targets: { id: string; name: string; isDefault: boolean; isMusicDefault?: boolean; kind: string | null }[];
   presets: Preset[];
   inContainer: boolean;
-  openInteractiveImport: boolean;
-  onToggleInteractiveImport: (on: boolean) => void;
   onChanged: () => void;
   onBack: () => void;
   onNext: () => void;
@@ -2840,9 +2913,8 @@ function LibraryAndQualityStep({
   ].filter(Boolean).join(' · ');
 
   return (
-    <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-lib-title">
+    <section className="wizard-step" aria-labelledby="wiz-lib-title">
       <div className="wizard-head">
-        <span className="page-kicker">Your collection</span>
         <h1 id="wiz-lib-title">Library folders &amp; quality</h1>
         <p className="muted">
           Point Muse 360 at your media folders and choose a plain-language quality goal.
@@ -2901,6 +2973,12 @@ function LibraryAndQualityStep({
             </button>
           </div>
         </div>
+
+        {folders.length === 0 && (
+          <p className="wizard-empty">
+            No folders yet. Add the folders where your films, shows and music already live, or where you want new ones to go. Type a path below or browse for it.
+          </p>
+        )}
 
         {folders.length > 0 && (
           <div className="wizard-folder-list">
@@ -3177,15 +3255,6 @@ function LibraryAndQualityStep({
         {folderHint && <small className="muted">{folderHint}</small>}
         {error && <p className="form-error" role="alert">{error}</p>}
 
-        {folders.length > 0 && (
-          <label className="setting-row is-switch switch wizard-switch-card">
-            <span className="setting-row-main">
-              <span className="setting-row-title">Open interactive cover-art Library Import when setup finishes</span>
-              <small className="muted">Recommended if your existing folders have messy filenames or you want to confirm matches before importing.</small>
-            </span>
-            <input type="checkbox" checked={openInteractiveImport} onChange={(e) => onToggleInteractiveImport(e.target.checked)} />
-          </label>
-        )}
       </div>
       )}
 
@@ -3263,16 +3332,19 @@ function LibraryAndQualityStep({
       )}
 
       <footer className="wizard-foot">
-        <button type="button" className="pill pill-glass" onClick={onBack}>← Back</button>
+        <button type="button" className="pill pill-glass" onClick={() => (subTab === 'quality' ? setSubTab('folders') : onBack())}>← Back</button>
         <div className="wizard-foot-right">
-          {subTab === 'folders' ? (
-            <>
-              <button type="button" className="pill pill-glass" onClick={() => setSubTab('quality')}>Review quality presets</button>
-              <button type="button" className="pill pill-white" onClick={onNext}>Continue →</button>
-            </>
-          ) : (
-            <button type="button" className="pill pill-white" onClick={onNext}>Continue →</button>
-          )}
+          <button
+            type="button"
+            className="pill pill-white"
+            onClick={() => {
+              if (subTab === 'folders') setSubTab('quality');
+              else onNext();
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            {subTab === 'folders' ? 'Next: quality →' : 'Continue →'}
+          </button>
         </div>
       </footer>
     </section>
@@ -3456,6 +3528,7 @@ function DownloadsStep({
   detectedIndexers,
   detectedClients,
   inContainer,
+  onPathIssues,
   onChanged,
   onBack,
   onNext,
@@ -3467,6 +3540,7 @@ function DownloadsStep({
   detectedIndexers: DetectedLocalService[];
   detectedClients: DetectedLocalService[];
   inContainer: boolean;
+  onPathIssues: (count: number) => void;
   onChanged: () => void;
   onBack: () => void;
   onNext: () => void;
@@ -3722,7 +3796,7 @@ function DownloadsStep({
           ...(Object.keys(settings).length ? { settings } : {}),
         },
       });
-      toast(`Saved & audited ${editingClient.name}.`);
+      toast(`Saved and checked ${editingClient.name}.`);
       setEditingClient(null);
       onChanged();
       void refreshAudit();
@@ -3815,8 +3889,8 @@ function DownloadsStep({
       });
       toast(
         res.warnings?.length
-          ? `Connected ${cliName} — check ${res.warnings.length} item${res.warnings.length === 1 ? '' : 's'} in Paths & Hardlinks.`
-          : `Connected ${cliName}. Auditing paths & hardlinks…`,
+          ? `Connected ${cliName} — check ${res.warnings.length} item${res.warnings.length === 1 ? '' : 's'} in Folder check.`
+          : `Connected ${cliName}. Checking folders…`,
       );
       setClientImpl(null);
       onChanged();
@@ -3937,7 +4011,7 @@ function DownloadsStep({
       const parts: string[] = [];
       if (res.rootsAdded > 0) parts.push(`${res.rootsAdded} library folder${res.rootsAdded === 1 ? '' : 's'} added`);
       if (res.serverMappingsSaved > 0) parts.push(`${res.serverMappingsSaved} media server mapping${res.serverMappingsSaved === 1 ? '' : 's'}`);
-      if (res.arrMapsUpdated > 0) parts.push(`${res.arrMapsUpdated} *arr path map${res.arrMapsUpdated === 1 ? '' : 's'}`);
+      if (res.arrMapsUpdated > 0) parts.push(`${res.arrMapsUpdated} Sonarr/Radarr folder match${res.arrMapsUpdated === 1 ? '' : 'es'}`);
       if (res.downloadMappingsSaved > 0) parts.push(`${res.downloadMappingsSaved} download mapping${res.downloadMappingsSaved === 1 ? '' : 's'}`);
       if (res.stagedImportsStarted > 0) parts.push(`${res.stagedImportsStarted} import${res.stagedImportsStarted === 1 ? '' : 's'} started`);
       toast(parts.length ? `Applied verified paths: ${parts.join(' · ')}.` : 'All verified mappings are already applied.');
@@ -3972,6 +4046,9 @@ function DownloadsStep({
   const totalRequiredCount = requiredFixes.length + unmatchedMediaLocs.length + readOnlyMediaLocs.length;
   const hasBlockingErrors = requiredFixes.some((f) => f.severity === 'error') || unmatchedMediaLocs.length > 0 || readOnlyMediaLocs.length > 0;
   const pausedClientsCount = clients.filter((c) => !c.enabled).length;
+  useEffect(() => {
+    if (audit) onPathIssues(totalRequiredCount);
+  }, [audit, totalRequiredCount, onPathIssues]);
   const auditBadgeText = auditLoading && !audit
     ? 'Checking…'
     : totalRequiredCount > 0
@@ -3980,7 +4057,7 @@ function DownloadsStep({
         ? 'Apply'
         : audit && (clients.length > 0 || audit.mappings.length > 0 || (stackReport?.mediaLocations.length ?? 0) > 0)
           ? 'Verified'
-          : 'Audit';
+          : 'Not checked';
   const auditBadgeClass = hasBlockingErrors
     ? ' is-bad'
     : totalRequiredCount > 0 || pendingMediaApply
@@ -3990,12 +4067,11 @@ function DownloadsStep({
         : '';
 
   return (
-    <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-dl-title">
+    <section className="wizard-step" aria-labelledby="wiz-dl-title">
       <div className="wizard-head">
-        <span className="page-kicker">Automation &amp; Downloads</span>
-        <h1 id="wiz-dl-title">Indexers, clients &amp; paths</h1>
+        <h1 id="wiz-dl-title">Set up downloads</h1>
         <p className="muted">
-          Connect your indexers, map per-media categories on your download clients, and verify hardlinks.
+          Add where Muse 360 searches (indexers) and what does the downloading (clients), then check it can reach the folders they save to.
         </p>
       </div>
 
@@ -4032,7 +4108,7 @@ function DownloadsStep({
           className={`wizard-seg-tab${dlTab === 'audit' ? ' is-active' : ''}`}
           onClick={() => { setDlTab('audit'); setError(undefined); }}
         >
-          <span>3. Paths &amp; hardlinks</span>
+          <span>3. Folder check</span>
           <span className={`wizard-seg-badge${auditBadgeClass}`}>{auditBadgeText}</span>
         </button>
       </div>
@@ -4194,7 +4270,7 @@ function DownloadsStep({
               </div>
               {!editingClient.enabled && (
                 <small className="muted">
-                  Imported from *arr with hidden credentials. Enter your {editClientMeta.auth === 'key' ? 'API key' : 'username/password'} so Muse 360 can read its categories and verify download paths.
+                  Imported from Sonarr or Radarr without its sign-in details. Enter your {editClientMeta.auth === 'key' ? 'API key' : 'username/password'} so Muse 360 can read its categories and verify download paths.
                 </small>
               )}
               <div className="field-grid">
@@ -4235,7 +4311,7 @@ function DownloadsStep({
 
               <div className="form-actions">
                 <button className="pill pill-brand" disabled={busy !== null}>
-                  {busy === `edit-client:${editingClient.id}` ? 'Saving & auditing…' : 'Test API, save & audit'}
+                  {busy === `edit-client:${editingClient.id}` ? 'Saving and checking…' : 'Test, save and check'}
                 </button>
                 <button type="button" className="pill pill-glass" onClick={() => setEditingClient(null)}>Cancel</button>
               </div>
@@ -4332,26 +4408,26 @@ function DownloadsStep({
         <div className="wizard-block">
           <div className="wizard-block-head">
             <div className="toolbar">
-              <strong style={{ fontSize: 15 }}>Paths, permissions &amp; hardlinks</strong>
+              <strong style={{ fontSize: 15 }}>Folder check</strong>
               {audit && (
                 <StatusPill tone={hasBlockingErrors ? 'bad' : totalRequiredCount > 0 || pendingMediaApply ? 'warn' : 'ok'}>
                   {totalRequiredCount > 0
                     ? `${totalRequiredCount} required fix${totalRequiredCount === 1 ? '' : 'es'}`
                     : pendingMediaApply
                       ? 'Mappings ready to apply'
-                      : 'All verified ✓'}
+                      : 'All good'}
                 </StatusPill>
               )}
             </div>
             <button type="button" className="pill pill-white pill-sm" disabled={auditLoading || busy !== null} onClick={() => void refreshAudit()}>
-              {auditLoading ? 'Verifying…' : 'Re-verify all'}
+              {auditLoading ? 'Checking…' : 'Check again'}
             </button>
           </div>
 
           {!clients.length && !folderCount ? (
             <div className="wizard-subpanel">
               <p className="muted" style={{ margin: 0 }}>
-                Connect at least one download client first so Muse 360 can inspect its real download folders and verify permissions.
+                There’s nothing to check yet. Add a download client first, then Muse 360 can confirm it can reach and write to the folders that client saves to.
               </p>
               <div className="toolbar">
                 <button type="button" className="pill pill-white pill-sm" onClick={() => setDlTab('clients')}>
@@ -4366,7 +4442,7 @@ function DownloadsStep({
               <strong>Couldn’t verify paths &amp; download clients</strong>
               <small>{auditError}</small>
               <div className="toolbar">
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshAudit()}>Retry verification</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshAudit()}>Check again</button>
               </div>
             </div>
           ) : audit ? (
@@ -4491,7 +4567,7 @@ function DownloadsStep({
                 </div>
               ) : (
                 <div className="wizard-verified-banner">
-                  <strong>All required paths &amp; permissions verified ✓</strong>
+                  <strong>Every folder is reachable and writable</strong>
                   <small className="muted">
                     Muse 360 has Read/Write access to every verified media library and download folder.
                   </small>
@@ -4512,9 +4588,9 @@ function DownloadsStep({
                     const bad = loc.readWriteStatus === 'missing' || loc.readWriteStatus === 'permission-denied';
                     const ro = loc.readWriteStatus === 'read-only';
                     const confLabel = loc.confidence === 'file-verified'
-                      ? `File-verified (${loc.matchedFiles} file${loc.matchedFiles === 1 ? '' : 's'})`
+                      ? `${loc.matchedFiles} file${loc.matchedFiles === 1 ? '' : 's'} matched`
                       : loc.confidence === 'folder-verified'
-                        ? `Folder-verified (${loc.matchedTitles.length} title${loc.matchedTitles.length === 1 ? '' : 's'})`
+                        ? `${loc.matchedTitles.length} title${loc.matchedTitles.length === 1 ? '' : 's'} matched`
                         : loc.confidence === 'docker-mount'
                           ? 'Docker mount match'
                           : loc.confidence === 'exact-path'
@@ -4543,7 +4619,7 @@ function DownloadsStep({
                             <StatusPill tone={loc.confidence === 'unmatched' ? 'bad' : 'ok'}>{confLabel}</StatusPill>
                             <StatusPill tone={loc.readWriteStatus === 'read-write' ? 'ok' : ro ? 'warn' : 'bad'}>
                               {loc.readWriteStatus === 'read-write'
-                                ? 'R/W ✓'
+                                ? 'Can read and write'
                                 : ro
                                   ? 'Read-only'
                                   : loc.readWriteStatus === 'permission-denied'
@@ -4559,7 +4635,7 @@ function DownloadsStep({
                                 <strong>{ms.serverName} ({ms.libraryName}):</strong>
                                 <code>{ms.remotePath}</code>
                                 {loc.musePath && ms.remotePath !== loc.musePath && (
-                                  <span>→ <code>{loc.musePath}</code> {ms.mapped ? '(mapped ✓)' : '(will map)'}</span>
+                                  <span>→ <code>{loc.musePath}</code> {ms.mapped ? '(matched)' : '(will be matched)'}</span>
                                 )}
                               </div>
                             ))}
@@ -4568,7 +4644,7 @@ function DownloadsStep({
                                 <strong>{arr.label}:</strong>
                                 <code>{arr.remotePath}</code>
                                 {loc.musePath && arr.remotePath !== loc.musePath && (
-                                  <span>→ <code>{loc.musePath}</code> {arr.mapped ? '(mapped ✓)' : '(will remap)'}</span>
+                                  <span>→ <code>{loc.musePath}</code> {arr.mapped ? '(matched)' : '(will be matched)'}</span>
                                 )}
                               </div>
                             ))}
@@ -4639,7 +4715,7 @@ function DownloadsStep({
                             ? 'Read-only'
                             : hasClientErr
                               ? 'Config fix needed'
-                              : 'Downloads R/W ✓';
+                              : 'Can read and write';
                     return (
                       <div key={c.id} className={`wizard-verify-row${clientTone === 'bad' ? ' is-bad' : clientTone === 'warn' ? ' is-warn' : ''}`}>
                         <div className="wizard-verify-row-head">
@@ -4670,8 +4746,8 @@ function DownloadsStep({
                                   : d.writable === false
                                     ? 'Read-only'
                                     : d.hardlinkStatus === 'same-filesystem'
-                                      ? 'R/W · Hardlink ✓'
-                                      : 'R/W ✓';
+                                      ? 'Can read and write · instant moves'
+                                      : 'Can read and write';
                             return (
                               <div key={`${d.remotePath}:${d.localPath}`} className="wizard-verify-link-line">
                                 <strong>Completed:</strong>
@@ -4718,11 +4794,11 @@ function DownloadsStep({
                                 {c.incompleteDirCheck.insideLibraryRoot
                                   ? `Overlaps ${c.incompleteDirCheck.insideLibraryRoot}!`
                                   : c.incompleteDirCheck.sameFsAsComplete === true
-                                    ? 'Same drive as complete ✓'
+                                    ? 'Same drive as finished downloads'
                                     : c.incompleteDirCheck.sameFsAsComplete === false
                                       ? 'Different drive from complete'
                                       : c.incompleteDirCheck.visibleInMuse
-                                        ? (c.incompleteDirCheck.writable ? 'R/W ✓' : 'Read-only')
+                                        ? (c.incompleteDirCheck.writable ? 'Can read and write' : 'Read-only')
                                         : 'Client-only temp dir'}
                               </StatusPill>
                             </div>
@@ -4760,7 +4836,7 @@ function DownloadsStep({
                                 : !m.probe.readable
                                   ? (m.probe.status === 'permission-denied' ? 'Permission denied' : 'Not found')
                                   : m.hardlinkStatus === 'hardlink-ready'
-                                    ? 'Hardlink ready'
+                                    ? 'Instant moves'
                                     : m.hardlinkStatus === 'copy-warning'
                                       ? 'Readable (copy)'
                                       : 'Readable'}
@@ -4828,7 +4904,7 @@ function DownloadsStep({
                       </div>
                       <div className="form-actions">
                         <button className="pill pill-brand" disabled={!mapRemote.trim() || !mapLocal.trim() || busy !== null}>
-                          {busy === 'mapping' ? 'Verifying & saving…' : 'Save path mapping'}
+                          {busy === 'mapping' ? 'Checking and saving…' : 'Save path mapping'}
                         </button>
                       </div>
                     </form>
@@ -4945,20 +5021,31 @@ function DownloadsStep({
       )}
 
       <footer className="wizard-foot">
-        <button type="button" className="pill pill-glass" onClick={onBack}>← Back</button>
+        <button
+          type="button"
+          className="pill pill-glass"
+          onClick={() => {
+            setError(undefined);
+            if (dlTab === 'audit') setDlTab('clients');
+            else if (dlTab === 'clients') setDlTab('indexers');
+            else onBack();
+          }}
+        >
+          ← Back
+        </button>
         <div className="wizard-foot-right">
-          {dlTab === 'indexers' && (
-            <button type="button" className="pill pill-glass" onClick={() => setDlTab('clients')}>
-              Next: Download clients →
-            </button>
-          )}
-          {dlTab === 'clients' && (
-            <button type="button" className="pill pill-glass" onClick={() => setDlTab('audit')}>
-              Check paths &amp; hardlinks →
-            </button>
-          )}
-          <button type="button" className="pill pill-white" onClick={onNext}>
-            {indexers.length > 0 || clients.length > 0 ? 'Continue →' : 'Skip for now →'}
+          <button
+            type="button"
+            className="pill pill-white"
+            onClick={() => {
+              setError(undefined);
+              if (dlTab === 'indexers') setDlTab('clients');
+              else if (dlTab === 'clients') setDlTab('audit');
+              else onNext();
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            {dlTab === 'indexers' ? 'Next: download clients →' : dlTab === 'clients' ? 'Next: check paths →' : 'Continue →'}
           </button>
         </div>
       </footer>
@@ -4979,6 +5066,9 @@ function ReadyStep({
   desktopSaving,
   onUpdateDesktop,
   openInteractiveImport,
+  onToggleInteractiveImport,
+  storageAudit,
+  pathIssues,
   finishing,
   onJumpStep,
   onBack,
@@ -4995,6 +5085,9 @@ function ReadyStep({
   desktopSaving: boolean;
   onUpdateDesktop: (patch: { lanAccess?: boolean; startAtLogin?: boolean }) => Promise<void>;
   openInteractiveImport: boolean;
+  onToggleInteractiveImport: (on: boolean) => void;
+  storageAudit?: StorageAuditReport;
+  pathIssues: number;
   finishing: boolean;
   onJumpStep: (step: StepId) => void;
   onBack: () => void;
@@ -5004,7 +5097,6 @@ function ReadyStep({
   const desktop = desktopBridge();
   const counts = onboarding?.counts;
   const env = onboarding?.environment;
-  const { data: storageAudit } = useApi<StorageAuditReport>('/system/storage-audit');
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [makingInvite, setMakingInvite] = useState(false);
   const [tmdbKey, setTmdbKey] = useState('');
@@ -5069,9 +5161,9 @@ function ReadyStep({
   const iqSummary = importQueue?.summary;
   const iqActive = (iqSummary?.running ?? 0) + (iqSummary?.queued ?? 0) + (iqSummary?.paused ?? 0);
   const badRoots = (onboarding?.summary?.folders ?? []).filter((f) => f.readable === false).length;
-  const storageIssues = storageAudit ? storageAudit.summary.errors : badRoots;
+  const storageIssues = Math.max(storageAudit ? storageAudit.summary.errors : badRoots, pathIssues);
   const storageWarnings = storageAudit ? storageAudit.summary.warnings : 0;
-  const summaryRows: { label: string; tone: 'ok' | 'warn' | 'bad' | 'muted'; badge: string; value: string; jump: StepId }[] = [
+  const summaryRows: { label: string; tone: 'ok' | 'warn' | 'bad' | 'muted'; badge: string; value: string; jump?: StepId }[] = [
     { label: 'Media focus', tone: 'ok', badge: 'Ready', value: media.map((m) => (m === 'movie' ? 'Movies' : m === 'tv' ? 'TV' : 'Music')).join(' · '), jump: 'start' },
     ...(path === 'migrate' || (iqSummary?.total ?? 0) > 0
       ? [{
@@ -5090,7 +5182,7 @@ function ReadyStep({
       label: 'Media servers',
       tone: (counts?.servers ?? 0) > 0 ? 'ok' : 'muted',
       badge: (counts?.servers ?? 0) > 0 ? 'Ready' : 'Later',
-      value: counts?.servers ? `${counts.servers} connected` : 'Skipped (connect anytime)',
+      value: counts?.servers ? `${counts.servers} connected` : 'None yet. Connect one any time.',
       jump: 'server',
     },
     {
@@ -5099,7 +5191,7 @@ function ReadyStep({
       badge: badRoots > 0 ? `${badRoots} unreachable` : (counts?.folders ?? 0) > 0 ? 'Ready' : 'Later',
       value: counts?.folders
         ? `${counts.folders} folder${counts.folders === 1 ? '' : 's'}${badRoots > 0 ? ` · ${badRoots} need remapping` : ''}`
-        : 'Skipped (add anytime)',
+        : 'None yet. Add them any time.',
       jump: 'library',
     },
     { label: 'Quality defaults', tone: 'ok', badge: 'Ready', value: qualitySummary || '1080p Balanced', jump: 'library' },
@@ -5108,23 +5200,30 @@ function ReadyStep({
       tone: storageIssues > 0 ? 'bad' : storageWarnings > 0 ? 'warn' : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'ok' : 'muted',
       badge: storageIssues > 0 ? `${storageIssues} fix${storageIssues === 1 ? '' : 'es'} needed` : storageWarnings > 0 ? `${storageWarnings} warning${storageWarnings === 1 ? '' : 's'}` : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'Verified' : 'Later',
       value: storageIssues > 0
-        ? 'Path or Docker mount fixes needed — click to review'
+        ? 'Path or Docker mount fixes needed'
         : (counts?.indexers ?? 0) || (counts?.clients ?? 0)
           ? `${counts?.indexers ?? 0} indexer${counts?.indexers === 1 ? '' : 's'} · ${counts?.clients ?? 0} client${counts?.clients === 1 ? '' : 's'}`
-          : 'Skipped (optional)',
+          : 'Not set up. Optional.',
       jump: badRoots > 0 && (counts?.clients ?? 0) === 0 ? 'library' : 'downloads',
+    },
+    {
+      label: 'Artwork & details',
+      tone: metadataLive ? 'ok' : 'warn',
+      badge: metadataLive ? 'Ready' : 'Needs a key',
+      value: metadataLive ? 'TMDB, TheTVDB and MusicBrainz' : 'Sample titles until you add a TMDB key',
     },
   ];
 
   const disableActions = finishing || desktopSaving;
 
   return (
-    <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-ready-title">
+    <section className="wizard-step" aria-labelledby="wiz-ready-title">
       <div className="wizard-head">
-        <span className="page-kicker">All set</span>
-        <h1 id="wiz-ready-title">Muse 360 is ready</h1>
+        <h1 id="wiz-ready-title">Review and finish</h1>
         <p className="muted">
-          Any folder scans, media server syncs, or queued app imports are already running in the background. You can watch live progress from the top bar or Settings at any time.
+          {(counts?.servers ?? 0) + (counts?.folders ?? 0) + (counts?.indexers ?? 0) + (counts?.clients ?? 0) + (iqSummary?.total ?? 0) === 0
+            ? 'Nothing is connected yet, and that’s fine. You can finish now and add a media server, folders and downloads later from Settings.'
+            : 'Folder scans, media server syncs and queued imports are already running in the background. You can follow them from the top bar or Settings.'}
         </p>
       </div>
 
@@ -5140,7 +5239,7 @@ function ReadyStep({
           </small>
           <div className="toolbar">
             <button type="button" className="pill pill-brand pill-sm" onClick={() => onJumpStep(badRoots > 0 ? 'library' : 'downloads')}>
-              Review path &amp; Docker audit →
+              Review folder problems →
             </button>
           </div>
         </div>
@@ -5162,23 +5261,57 @@ function ReadyStep({
         </div>
       )}
 
-      <div className="wizard-summary-grid">
+      <ul className="wizard-review" aria-label="What you set up">
         {summaryRows.map((r) => (
-          <button key={r.label} type="button" className="wizard-summary-tile" disabled={disableActions} onClick={() => onJumpStep(r.jump)}>
-            <span className="wizard-summary-head">
-              <small className="muted">{r.label}</small>
-              <StatusPill tone={r.tone}>{r.badge}</StatusPill>
-            </span>
-            <strong>{r.value}</strong>
-          </button>
+          <li key={r.label}>
+            {r.jump ? (
+              <button type="button" className="wizard-review-row" disabled={disableActions} onClick={() => onJumpStep(r.jump!)}>
+                <span className="wizard-review-label">{r.label}</span>
+                <strong>{r.value}</strong>
+                <StatusPill tone={r.tone}>{r.badge}</StatusPill>
+                <span className="wizard-review-edit">Change</span>
+              </button>
+            ) : (
+              <div className="wizard-review-row">
+                <span className="wizard-review-label">{r.label}</span>
+                <strong>{r.value}</strong>
+                <StatusPill tone={r.tone}>{r.badge}</StatusPill>
+              </div>
+            )}
+          </li>
         ))}
-      </div>
+      </ul>
 
-      {/* Desktop-only native controls (LAN Mobile PWA + Launch at Login) */}
-      {desktop && desktopInfo && (
-        <div className="wizard-block">
-          <h2 className="wizard-subhead">Muse 360 Desktop</h2>
-          <div className="wizard-subpanel settings-stack">
+      {!metadataLive && (
+        <form className="wizard-subpanel form" onSubmit={saveTmdbKey}>
+          <div className="subcard-head">
+            <strong>Live discovery needs a TMDB key</strong>
+            <StatusPill tone="warn">Offline mode</StatusPill>
+          </div>
+          <p className="muted">
+            The built-in metadata cache is disabled and no <code>TMDB_API_KEY</code> is set, so Muse 360 will show sample titles until you add a free TMDB API key.
+          </p>
+          <div className="wizard-inline-add">
+            <input type="password" value={tmdbKey} onChange={(e) => setTmdbKey(e.target.value)} placeholder="Paste TMDB API key" />
+            <button className="pill pill-white" disabled={!tmdbKey.trim() || savingKey}>{savingKey ? 'Saving…' : 'Save key'}</button>
+          </div>
+        </form>
+      )}
+
+      <div className="wizard-block">
+        <h2 className="wizard-subhead">Optional extras</h2>
+        <div className="settings-stack">
+          {(onboarding?.counts?.folders ?? 0) > 0 && (
+            <label className="setting-row is-switch switch">
+              <span className="setting-row-main">
+                <span className="setting-row-title">Check the matches for my existing files after I finish</span>
+                <small className="muted">Opens the library import next, so you can confirm each title with its cover art. Worth it if your filenames are messy.</small>
+              </span>
+              <input type="checkbox" checked={openInteractiveImport} disabled={disableActions} onChange={(e) => onToggleInteractiveImport(e.target.checked)} />
+            </label>
+          )}
+          {desktop && desktopInfo && (
+            <>
             <label className="setting-row is-switch switch">
               <span className="setting-row-main">
                 <span className="setting-row-title">Start Muse 360 at login</span>
@@ -5217,54 +5350,25 @@ function ReadyStep({
                 </small>
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {/* Metadata status (only prompts for a TMDB key if running offline without aggregator or env key) */}
-      <div className="wizard-block">
-        {metadataLive ? (
-          <div className="wizard-meta-ok">
-            <StatusPill tone="ok">Metadata active</StatusPill>
-            <small className="muted">
-              TMDB, TheTVDB, and MusicBrainz discovery &amp; artwork are ready out of the box. Optional OMDb ratings &amp; OpenSubtitles keys live in Settings → Metadata keys.
-            </small>
-          </div>
-        ) : (
-          <form className="wizard-subpanel form" onSubmit={saveTmdbKey}>
-            <div className="subcard-head">
-              <strong>Live discovery needs a TMDB key</strong>
-              <StatusPill tone="warn">Offline mode</StatusPill>
-            </div>
-            <p className="muted">
-              The built-in metadata cache is disabled and no <code>TMDB_API_KEY</code> is set, so Muse 360 will show sample titles until you add a free TMDB API key.
-            </p>
-            <div className="wizard-inline-add">
-              <input type="password" value={tmdbKey} onChange={(e) => setTmdbKey(e.target.value)} placeholder="Paste TMDB API key" />
-              <button className="pill pill-white" disabled={!tmdbKey.trim() || savingKey}>{savingKey ? 'Saving…' : 'Save key'}</button>
-            </div>
-          </form>
-        )}
-      </div>
-
-      {/* Quick Household Invite */}
-      <div className="wizard-block">
-        <div className="wizard-block-head">
-          <div>
-            <h2 className="wizard-subhead">Invite your household</h2>
-            <small className="muted">
-              {shareableBase
-                ? 'Create a 7-day single-use invite link so family or friends can request movies, shows, and music.'
-                : 'Enable Wi-Fi / LAN access above (and finish setup to restart) or configure a Public URL in Settings → Sign-in before creating shareable invite links.'}
-            </small>
-          </div>
-          {!inviteLink && shareableBase && (
-            <button type="button" className="pill pill-glass pill-sm" disabled={makingInvite || disableActions} onClick={() => void createQuickInvite()}>
-              {makingInvite ? 'Creating…' : 'Create invite link'}
-            </button>
+            </>
           )}
+          <div className="setting-row">
+            <span className="setting-row-main">
+              <span className="setting-row-title">Invite your household</span>
+              <small className="muted">
+                {shareableBase
+                  ? 'Creates a link that works once, for 7 days, so family or friends can request films, shows and music.'
+                  : 'Turn on Wi-Fi access above and finish setup, or set a public address in Settings → Sign-in, before creating invite links.'}
+              </small>
+            </span>
+            {!inviteLink && shareableBase && (
+              <button type="button" className="pill pill-glass pill-sm" disabled={makingInvite || disableActions} onClick={() => void createQuickInvite()}>
+                {makingInvite ? 'Creating…' : 'Create invite link'}
+              </button>
+            )}
+          </div>
+          {inviteLink && <CopyBox value={inviteLink} label="invite link" />}
         </div>
-        {inviteLink && <CopyBox value={inviteLink} label="invite link" />}
       </div>
 
       <footer className="wizard-foot">
