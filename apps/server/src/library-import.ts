@@ -216,14 +216,14 @@ const EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|de
 const LOCAL_EXTRA_DIR_RE = /^(extras?|featurettes?|behind[\s._-]*the[\s._-]*scenes?|deleted[\s._-]*scenes?|interviews?|scenes?|shorts?|trailers?|other|bonus|subs?|subtitles?|artwork|extrafanart|extrathumbs)$/i;
 const ROOT_SIDECAR_RE = /^(poster|folder|cover|fanart|backdrop|banner|clearlogo|logo|disc|cdart|thumb|movie|tvshow)\.(jpg|jpeg|png|webp|nfo)$/i;
 const COMPILATION_DIR_RE = /^(?:various[\s._-]*artists?|va|compilations?|soundtracks?|ost|original[\s._-]*soundtracks?)$/i;
-const DISC_SUBDIR_RE = /^(?:cd|disc|disk)[\s._-]*\d+$/i;
+const DISC_SUBDIR_RE = /^(?:cd|disc|disk|digital[\s._-]*media|(?:\d{1,2}["″]?\s*)?vinyl|cassette|tape|sacd|dvd|blu-?ray|bd|medium)[\s._-]*\d+$/i;
 const VARIOUS_ARTISTS_MBID = '89ad4ac3-39f7-470e-963a-56509c546377';
-const SEASON_DIR_RE = /^(season[\s._-]*\d+|s\d{1,2}|specials?|ova|extras?)$/i;
-const EPISODE_FILE_RE = /(?<![a-z0-9])(s\d{1,2}[ ._-]?e\d{1,4}|\d{1,2}x\d{2,3})(?![a-z0-9])|\s-\s\d{1,4}(?:v\d)?(?=\s|$|\[|\()/i;
+const SEASON_DIR_RE = /^(?:season[\s._-]*(?:(?:19|20)\d{2}|\d{1,2}[a-z]?)(?:\s*\([^)]*\))?|s(?:(?:19|20)\d{2}|\d{1,2})|specials?|ova|extras?)$/i;
+const EPISODE_FILE_RE = /(?<![a-z0-9])(s(?:(?:19|20)\d{2}|\d{1,2})[ ._-]?e\d{1,4}[a-d]?|\d{1,2}x\d{1,3}|(?:season[ ._-]*|s)(?:(?:19|20)\d{2}|\d{1,2})[ ._-]+(?:episode|ep\.?)[ ._-]*\d{1,4}|(?:episode|ep\.?)[ ._-]*\d{1,4})(?![a-z0-9])|\s-\s\d{1,4}(?:v\d)?(?=\s|$|\[|\()/i;
 const NFO_MAX_BYTES = 65_536;
 
-// Built-in NAS / OS junk folder filter (Synology, QNAP, Windows, macOS, Plex/arr internals).
-const SYSTEM_JUNK_RE = /^(@eaDir|#recycle|@Recycle|\$RECYCLE\.BIN|System Volume Information|lost\+found|\.@__thumb|Thumbs\.db|Plex Versions|_UNPACK_.*|_FAILED_.*|TemporaryItems|Network Trash Folder)$/i;
+// Built-in NAS / OS / backup-tool junk folder filter (Synology, QNAP, Windows, macOS, GoodSync, Plex/arr internals).
+const SYSTEM_JUNK_RE = /^(@eaDir|#recycle|@Recycle|\$RECYCLE\.BIN|System Volume Information|lost\+found|\.@__thumb|Thumbs\.db|Plex Versions|_UNPACK_.*|_FAILED_.*|_gsdata_|@transcode|TemporaryItems|Network Trash Folder)$/i;
 
 /** Returns true for dotfiles and Synology/QNAP/Windows/macOS system junk folders that should never be scanned as media. */
 export function isSystemJunkDir(name: string): boolean {
@@ -718,13 +718,16 @@ export function numeralVariantQueries(title: string): string[] {
   return out;
 }
 
-const EDITION_NOISE = /\b(?:extended(?:\s+cut|\s+edition)?|director'?s?\s+cut|final\s+cut|theatrical(?:\s+cut|\s+edition)?|unrated|remastered|imax|criterion|special\s+edition|ultimate\s+edition|collector'?s?\s+edition|anniversary\s+edition|open\s+matte|uncut|complete(?:\s+series|\s+collection)?|multi|dual[\s._-]*audio|proper|repack|internal)\b/gi;
-const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|10bit|8bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|yts(?:\.[a-z]+)?|yify|rarbg|psa|qxr|tigole|amzn|nf|dsnp|atvp|hmax)\b/gi;
-// Split-file markers ("- Part 2 of 2", "Part 1/2", "CD1", "Disc 2"). Leaves real sequel titles ("Dune: Part Two", "Part 2") intact.
-const SPLIT_PART_NOISE = /(?:\s*[-–—]\s*|\s+)(?:(?:part|pt\.?|disc|disk|cd|dvd)\s*\d+\s*(?:of|\/)\s*\d+|(?:disc|disk|cd|dvd)\s*[._-]?\s*\d+)\s*$/i;
-// Unambiguous collection/playlist order prefixes ("8b. ", "01. ", "02 - ", "3) ", "(04) ", "#5 ", "01 ", "8b ").
+const EDITION_NOISE = /\b(?:extended(?:\s+cut|\s+edition)?|director'?s?\s+cut|final\s+cut|theatrical(?:\s+cut|\s+edition)?|unrated|remastered|imax|criterion|special\s+edition|ultimate\s+edition|collector'?s?\s+edition|(?:\d+(?:st|nd|rd|th)\s+)?anniversary(?:\s+edition)?|open\s+matte|uncut|complete(?:\s+series|\s+collection)?|multi|dual[\s._-]*audio|proper|repack(?:\s*\d+)?|internal)\b/gi;
+const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10(?:\+|[\s._-]*plus)?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|xvid|divx|10[\s._-]*bit|8[\s._-]*bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|upscaled|eng(?:lish)?\s+subs?|yts(?:\.[a-z]+)?|yify|rarbg|psa|qxr|tigole|amzn|nf|dsnp|atvp|hmax)\b/gi;
+// Split-file markers ("- Part 2 of 2", "Part 1/2", "CD1", "Disc 2", or hyphen-glued "-part1"/"-part2").
+// Leaves real sequel titles ("Dune: Part Two", "Part 2") intact.
+const SPLIT_PART_NOISE = /(?:(?:\s*[-–—]\s*|\s+)(?:(?:part|pt\.?|disc|disk|cd|dvd)\s*\d+\s*(?:of|\/)\s*\d+|(?:disc|disk|cd|dvd)\s*[._-]?\s*\d+)|-(?:part|pt|disc|disk|cd)\d+)\s*$/i;
+// Unambiguous collection/playlist order prefixes ("8b. ", "01. ", "02 - ", "3) ", "054)Title", "(04) ", "#5 ", "01 ", "8b ").
 // Never strips 4-digit years ("1917", "2001"), "007", "3D"/"4K"/"8K", ordinals ("2nd", "3rd"), or plain-space titles ("12 Angry Men", "8 Mile").
-const EXPLICIT_ORDER_PREFIX_RE = /^(?:\s*#\s*\d{1,3}[a-z]?(?:[.)]|\s*[-–—])?\s+|\s*\(\s*#?\d{1,3}[a-z]?\s*\)\s+|\s*(?!3d\b|4k\b|8k\b|007\b)\d{1,3}[a-z]?(?:\.\s+|\)\s+|\s+[-–—]\s+)|\s*(?!007\b)0\d{1,2}[a-z]?[\s._-]+|\s*(?!3d\b|4k\b|8k\b)\d{1,3}[a-z][\s._-]+)/i;
+const EXPLICIT_ORDER_PREFIX_RE = /^(?:\s*#\s*\d{1,3}[a-z]?(?:[.)]|\s*[-–—])?\s+|\s*\(\s*#?\d{1,3}[a-z]?\s*\)\s+|\s*(?!3d\b|4k\b|8k\b|007\b)\d{1,3}[a-z]?(?:\.\s+|\)\s*|\s+[-–—]\s+)|\s*(?!007\b)0\d{1,2}[a-z]?[\s._-]+|\s*(?!3d\b|4k\b|8k\b)\d{1,3}[a-z][\s._-]+)/i;
+// TV multi-season / complete-series pack suffixes in show folder names (e.g. "Season 1-4 S01-04 + Specials", "The Complete ORIGINAL TV Series, Season 1,2,3,4 and Movie").
+const TV_PACK_FOLDER_NOISE = /(?:\s*[-–—,]\s*|\s+)(?:(?:the\s+)?complete(?:\s+(?:original|animated))?\s+(?:tv\s+)?(?:series|seasons?)(?:\b.*)?|(?:season|seasons)\s+\d+(?:\s*(?:[-–—,]|and|to)\s*\d+)*(?:\s+s\d{1,2}(?:[-–—]s?\d{1,2})?)?(?:\s*(?:\+|and)\s*(?:specials?|extras?|movies?|ova))?.*|s\d{1,2}\s*[-–—]\s*s?\d{1,2}(?:\s*(?:\+|and)\s*(?:specials?|extras?|movies?|ova))?.*|,\s*s\d{1,2}\b.*)|\s*\+\s*(?:specials?|extras?|movies?|ova)\b.*$/i;
 const LOOSE_LEADING_NUMBER_RE = /^\s*(?!007\b)\d{1,3}\s+(.+)$/;
 // Explicit numbered movie-pack prefixes: "Disney Classic - 13 - Alice In Wonderland", "MCU - 01 - Iron Man",
 // "Disney Classic #13 - Alice In Wonderland", "Disney Classic (13) - Alice In Wonderland".
@@ -796,7 +799,13 @@ export type ExtractedMeta = {
  */
 export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?: string): ExtractedMeta {
   if (kind === 'music') {
-    const clean = fixTrailingArticle(rawName.replace(/[{[][^}\]]*[}\]]/g, '').replace(/\s+/g, ' ').trim());
+    const clean = fixTrailingArticle(
+      rawName
+        .replace(/_[A-Za-z0-9-]+_(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2}-\d{6}-\d{4}_Conflict$/i, '')
+        .replace(/[{[][^}\]]*[}\]]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    );
     return { title: clean || rawName, year: null, country: null, altTitles: [] };
   }
 
@@ -804,7 +813,11 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
   const altTitles: string[] = [];
   const maxYear = new Date().getFullYear() + 2;
 
-  let work = rawName.replace(/[{\[](?:tmdb|tvdb|imdb|mb|mbid|musicbrainz)(?:id)?[-_:=][^}\]]+[}\]]/gi, ' ').trim();
+  let work = rawName
+    .replace(/[{\[](?:tmdb|tvdb|imdb|mb|mbid|musicbrainz)(?:id)?[-_:=][^}\]]+[}\]]/gi, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/\(\s*\)|\[\s*\]/g, ' ')
+    .trim();
   work = work.replace(/^\[[^\]]+\]\s*/, '');
   const packRes = kind === 'movie' ? stripMoviePackPrefix(work) : { stripped: work, hadPrefix: false };
   work = stripOrderPrefix(packRes.stripped).stripped;
@@ -819,7 +832,7 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
   });
 
   let year: number | null = null;
-  const parenYears = [...work.matchAll(/[(\[]\s*((?:19|20)\d{2})\s*[)\]]/g)];
+  const parenYears = [...work.matchAll(/[(\[]\s*((?:19|20)\d{2})(?:\s*[-–—]\s*(?:(?:19|20)\d{2})?)?\s*[)\]]/g)];
   if (parenYears.length) {
     const last = parenYears.at(-1)!;
     const candidateYear = Number(last[1]);
@@ -829,12 +842,13 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     }
   }
 
-  work = work.replace(/\(([^()]{2,80})\)/g, (_full, inner: string) => {
+  work = work.replace(/\(([^()]{1,80})\)/g, (_full, inner: string) => {
     const trimmed = inner.trim();
     const embeddedYear = extractYearFromGroup(trimmed, maxYear);
     if (year === null && embeddedYear !== null) year = embeddedYear;
     if (
-      !/^\d{4}$/.test(trimmed)
+      trimmed.length >= 2
+      && !/^\d{4}$/.test(trimmed)
       && !/^#?\d{1,3}[a-z]?$/i.test(trimmed)
       && embeddedYear === null
       && !TECH_NOISE.test(trimmed)
@@ -855,7 +869,11 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     return ' ';
   });
 
-  const looksLikeRelease = /\.\d{4}\.|_\d{4}_|\b(?:2160p|1080p|720p|480p|bluray|web-?dl|webrip|remux|hdtv|x264|x265|hevc|s\d{2}e\d{2})\b/i.test(work);
+  if (kind === 'series') {
+    work = work.replace(TV_PACK_FOLDER_NOISE, ' ').trim();
+  }
+
+  const looksLikeRelease = /\.\d{4}\.|_\d{4}_|\b(?:2160p|1080p|720p|480p|bluray|web-?dl|webrip|hdrip|remux|hdtv|dvdrip|x264|x265|hevc|xvid|divx|ac3|s(?:(?:19|20)\d{2}|\d{1,2})e\d{1,4})\b/i.test(work);
   if (looksLikeRelease || year === null) {
     const parsed = parse(work);
     const parsedYearValid = parsed.year !== undefined && parsed.year >= 1900 && parsed.year <= maxYear;
@@ -881,10 +899,13 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
       .replace(EDITION_NOISE, ' ')
       .replace(TECH_NOISE, ' ')
       .replace(/[._]/g, ' ')
-      .replace(/\s*[-–—]\s*$/, '')
+      .replace(/\s*[-–—,]\s*$/, '')
       .replace(/\s+/g, ' ')
       .trim(),
   );
+  if (kind === 'series') {
+    clean = clean.replace(TV_PACK_FOLDER_NOISE, '').replace(/\s*[-–—,]\s*$/, '').trim();
+  }
   clean = stripOrderPrefix(clean).stripped;
   if (kind === 'movie' && packRes.packName && clean.length >= 2) {
     // Keep "<Franchise> <Title>" as an altTitle so franchise packs like "Harry Potter - 3 - Prisoner of Azkaban"
@@ -1926,6 +1947,111 @@ export async function detectDiscRip(dir: string, subdirNames?: string[]): Promis
   return null;
 }
 
+/** Extracts a single season number from a TV directory name ("Season 2", "Season 2023", "Show - Season 10", "Show S1", "Specials" -> 0). Returns null for multi-season pack folders ("Season 1-4", "S01-S06"). */
+export function extractSeasonNumberFromDir(dirName: string): number | null {
+  const name = dirName.trim();
+  if (!name) return null;
+  if (/^(?:specials?|ova|ovas?)$/i.test(name)) return 0;
+  // Ignore multi-season pack folders ("Season 1-4", "S01-S06", "Season 1,2,3,4") or movie subdirs ("Season 3b - Movie")
+  if (/\b(?:movie|film)\b/i.test(name)) return null;
+  if (/\bseason[\s._-]*\d+\s*(?:[-–—,]|and|to)\s*\d+/i.test(name) || /\bs\d{1,2}\s*[-–—]\s*s?\d{1,2}\b/i.test(name)) return null;
+
+  const seasonWord = name.match(/(?:^|[\s._,-])season[\s._-]*((?:19|20)\d{2}|\d{1,2})[a-z]?(?:$|[\s._,()[\]-])/i);
+  if (seasonWord) return Number(seasonWord[1]);
+  const sShort = name.match(/(?:^|[\s._,-])s((?:19|20)\d{2}|\d{1,2})(?:$|[\s._,()[\]-])/i);
+  if (sShort) return Number(sShort[1]);
+  return null;
+}
+
+const EXCLUDED_SEE_NUMS = new Set([264, 265, 480, 576, 720]);
+
+/**
+ * Parses a TV episode filename using both `@muse/parser` and parent season-folder context:
+ * - Supports S2023E01, S04E03b, 8x1, Season 1 Episode 2, Episode 28, Ep. 01
+ * - Resolves folder-scoped `Season 2/Episode 28`, `Season 3/E04`, `Season 1/001 - Title`, and 3-digit `S1/Show 101` / `S5/Show 511 - 512`
+ */
+export function parseEpisodeInContext(filePath: string) {
+  const stem = basename(filePath, extname(filePath));
+  const f = parse(stem);
+  const parentDir = basename(dirname(filePath));
+  const folderSeason = extractSeasonNumberFromDir(parentDir);
+
+  if (f.season !== undefined && f.episodes?.length) return f;
+
+  // 1. Filename had "Episode 28" / "Ep. 01" (parsed as absoluteEpisodes) inside a single-season folder -> map to aired SxxEyy!
+  if (f.absoluteEpisodes?.length && folderSeason !== null) {
+    const first = f.absoluteEpisodes[0]!;
+    if (first >= 1 && first <= 50) {
+      return { ...f, season: folderSeason, episodes: [...f.absoluteEpisodes] };
+    }
+    return f;
+  }
+
+  if (f.airDate || f.absoluteEpisodes?.length) return f;
+
+  // 2. Standalone "E04" / "E04-E05" inside a season folder (no Sxx in filename)
+  if (folderSeason !== null) {
+    const eOnly = stem.match(/(?<![a-z0-9])e(\d{1,4})(?:[a-d])?(?:-e?(\d{1,4}))?(?![a-z0-9])/i);
+    if (eOnly) {
+      const a = Number(eOnly[1]);
+      const b = eOnly[2] ? Number(eOnly[2]) : a;
+      const eps = b > a && b - a <= 20 ? Array.from({ length: b - a + 1 }, (_, i) => a + i) : [a];
+      return { ...f, season: folderSeason, episodes: eps };
+    }
+  }
+
+  // 3. 3-digit SEE / double-SEE matching folder season ("Show S1/Show 101 Title", "Show S5/Show 511 Title - 512 Title")
+  if (folderSeason !== null && folderSeason >= 1 && folderSeason <= 9) {
+    const seeEps: number[] = [];
+    for (const m of stem.matchAll(/(?<![a-z0-9])([1-9]\d{2})(?![a-z0-9])/gi)) {
+      const num = Number(m[1]);
+      if (EXCLUDED_SEE_NUMS.has(num)) continue;
+      const after = stem.slice((m.index ?? 0) + m[0].length);
+      if (/^(?:p|i|k|fps|kbps|mbps|bit)/i.test(after)) continue;
+      if (Math.floor(num / 100) === folderSeason) {
+        const ep = num % 100;
+        if (ep >= 1 && ep <= 50 && !seeEps.includes(ep)) seeEps.push(ep);
+      }
+    }
+    if (seeEps.length) {
+      seeEps.sort((a, b) => a - b);
+      return { ...f, season: folderSeason, episodes: seeEps };
+    }
+  }
+
+  // 4. Leading episode number inside a season folder ("Season 01/001 - Title", "Season 06/094 - Title", "Season 2/05. Title")
+  const leadEp = stem.match(/^\s*(\d{1,3})\s*[-._)]\s+/);
+  if (leadEp) {
+    const rawNum = leadEp[1]!;
+    const n = Number(rawNum);
+    if (n >= 1 && n <= 999) {
+      // 3-digit zero-padded numbers in Season 2+ or > 35 (e.g. "Season 06/094 - Title") are absolute episode numbers!
+      if (rawNum.length === 3 && (folderSeason === null || folderSeason >= 2 || n > 35)) {
+        return { ...f, absoluteEpisodes: [n] };
+      }
+      if (folderSeason !== null && n <= 40) {
+        return rawNum.length === 3 && folderSeason === 1
+          ? { ...f, season: folderSeason, episodes: [n], absoluteEpisodes: [n] }
+          : { ...f, season: folderSeason, episodes: [n] };
+      }
+      return { ...f, absoluteEpisodes: [n] };
+    }
+  }
+
+  // 5. Bare anime/dash episode number without leading [Group]: "Show - 042 [1080p]"
+  const bareAbs = stem.match(/\s-\s(\d{1,4})(?:v\d)?(?=\s|$|\[|\()/);
+  if (bareAbs) {
+    const n = Number(bareAbs[1]);
+    if (n >= 1 && n <= 2000 && !(n >= 1900 && n <= new Date().getFullYear() + 2)) {
+      return folderSeason !== null && n <= 40
+        ? { ...f, season: folderSeason, episodes: [n], absoluteEpisodes: [n] }
+        : { ...f, absoluteEpisodes: [n] };
+    }
+  }
+
+  return f;
+}
+
 /** Analyzes TV episode files for numbering style (aired SxxEyy, anime absolute, daily) and unparseable files. */
 export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
   let aired = 0;
@@ -1936,13 +2062,13 @@ export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
 
   for (const p of filePaths) {
     const name = basename(p);
-    const stem = basename(p, extname(p));
-    const f = parse(stem);
+    const f = parseEpisodeInContext(p);
     if (f.season !== undefined && f.episodes?.length) {
       aired++;
       if (parsedSamples.length < 20) {
+        const sStr = f.season >= 1000 ? String(f.season) : String(f.season).padStart(2, '0');
         const eps = f.episodes.map((e) => `E${String(e).padStart(2, '0')}`).join('');
-        parsedSamples.push({ file: name, label: `S${String(f.season).padStart(2, '0')}${eps}` });
+        parsedSamples.push({ file: name, label: `S${sStr}${eps}` });
       }
     } else if (f.absoluteEpisodes?.length) {
       absolute++;
@@ -1952,15 +2078,8 @@ export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
     } else if (f.airDate) {
       daily++;
       if (parsedSamples.length < 20) parsedSamples.push({ file: name, label: f.airDate });
-    } else {
-      // Check anime-style bare episode number without leading [Group], e.g. "Show - 042 [1080p].mkv"
-      const bareAbs = stem.match(/\s-\s(\d{1,4})(?:v\d)?(?=\s|$|\[|\()/);
-      if (bareAbs) {
-        absolute++;
-        if (parsedSamples.length < 20) parsedSamples.push({ file: name, label: `Ep ${bareAbs[1]!.padStart(2, '0')}` });
-      } else if (unparsedSamples.length < 15) {
-        unparsedSamples.push(name);
-      }
+    } else if (unparsedSamples.length < 15) {
+      unparsedSamples.push(name);
     }
   }
 

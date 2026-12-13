@@ -41,9 +41,11 @@ const E = '(?![a-z0-9])'; // token end
 const tag = (src: string, flags = 'i') => new RegExp(`${B}(?:${src})${E}`, flags);
 
 const RESOLUTION = tag('(2160|1080|720|576|480)[pi]|4k|uhd');
-const SE = new RegExp(`${B}S(\\d{1,2})((?:[ ._-]?E\\d{1,4})+)(?:-(\\d{1,4}))?${E}`, 'i');
-const NXN = new RegExp(`${B}(\\d{1,2})x(\\d{2,3})${E}`, 'i');
-const SEASON_PACK = new RegExp(`${B}S(\\d{1,2})(?:-S?(\\d{1,2}))?${E}|${B}season[ ._]?(\\d{1,2})${E}`, 'i');
+const SE = new RegExp(`${B}S((?:19|20)\\d{2}|\\d{1,2})((?:[ ._-]?E\\d{1,4})+)(?:[a-d])?(?:-(\\d{1,4}))?${E}`, 'i');
+const NXN = new RegExp(`${B}(\\d{1,2})x(\\d{1,3})(?:-(\\d{1,3}))?${E}`, 'i');
+const SEASON_EPISODE = new RegExp(`${B}(?:season[ ._-]*|s)((?:19|20)\\d{2}|\\d{1,2})(?:[ ._-]|\\s*-\\s*)+(?:episode|ep\\.?)[ ._-]*(\\d{1,4})(?:-(\\d{1,4}))?${E}`, 'i');
+const EPISODE_WORD = new RegExp(`${B}(?:episode|ep\\.?)[ ._-]*(\\d{1,4})(?:-(\\d{1,4}))?${E}`, 'i');
+const SEASON_PACK = new RegExp(`${B}S((?:19|20)\\d{2}|\\d{1,2})(?:-S?(\\d{1,2}))?${E}|${B}season[ ._]?((?:19|20)\\d{2}|\\d{1,2})(?:-(\\d{1,2}))?${E}`, 'i');
 const AIR_DATE = /(?<!\d)((?:19|20)\d{2})[._ -](\d{2})[._ -](\d{2})(?!\d)/;
 const YEAR = new RegExp(`${B}((?:19|20)\\d{2})${E}`, 'gi');
 const ANIME_EPISODE = /\s-\s(\d{1,4})(?:v\d)?(?=\s|$|\[|\()/;
@@ -53,7 +55,7 @@ const SOURCES: [Source, RegExp][] = [
   ['remux', tag('remux')],
   ['bluray', tag('blu-?ray|bd-?rip|br-?rip|bd25|bd50')],
   ['webdl', tag('web-?dl')],
-  ['webrip', tag('web-?rip')],
+  ['webrip', tag('web-?rip|hd-?rip')],
   ['web', tag('web')],
   ['hdtv', tag('hdtv|pdtv|sdtv|tvrip')],
   ['dvd', tag('dvd-?rip|dvdr|dvd5|dvd9|dvd')],
@@ -205,10 +207,12 @@ export function parse(input: string): Release {
   const anime = lead ? name.match(ANIME_EPISODE) : null;
   const se = name.match(SE);
   const nxn = se ? null : name.match(NXN);
-  const pack = se || nxn ? null : name.match(SEASON_PACK);
+  const seWord = se || nxn ? null : name.match(SEASON_EPISODE);
+  const epWord = se || nxn || seWord ? null : name.match(EPISODE_WORD);
+  const pack = se || nxn || seWord ? null : name.match(SEASON_PACK);
   const date = name.match(AIR_DATE);
   const res = name.match(RESOLUTION);
-  for (const m of [anime, se, nxn, pack, date, res]) if (m?.index !== undefined) marks.push(m.index);
+  for (const m of [anime, se, nxn, seWord, epWord, pack, date, res]) if (m?.index !== undefined) marks.push(m.index);
   if (!marks.length) {
     for (const [, re] of [...SOURCES, ...CODECS]) {
       const i = name.search(re);
@@ -238,12 +242,22 @@ export function parse(input: string): Release {
     r.episodes = episodeList(se[2] + (se[3] ? `-${se[3]}` : ''));
   } else if (nxn) {
     r.season = Number(nxn[1]);
-    r.episodes = [Number(nxn[2])];
+    const first = Number(nxn[2]);
+    r.episodes = nxn[3] && Number(nxn[3]) > first ? range(first, Number(nxn[3])) : [first];
+  } else if (seWord) {
+    r.season = Number(seWord[1]);
+    const first = Number(seWord[2]);
+    r.episodes = seWord[3] && Number(seWord[3]) > first ? range(first, Number(seWord[3])) : [first];
   } else if (pack) {
     r.seasonPack = true;
     const from = Number(pack[1] ?? pack[3]);
-    if (pack[2]) r.seasons = range(from, Number(pack[2]));
+    const to = pack[2] ?? pack[4];
+    if (to && Number(to) > from) r.seasons = range(from, Number(to));
     else r.season = from;
+  }
+  if (epWord && !r.episodes?.length && !r.absoluteEpisodes?.length) {
+    const first = Number(epWord[1]);
+    r.absoluteEpisodes = epWord[2] && Number(epWord[2]) > first ? range(first, Number(epWord[2])) : [first];
   }
   if (date) r.airDate = `${date[1]}-${date[2]}-${date[3]}`;
 

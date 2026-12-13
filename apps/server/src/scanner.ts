@@ -16,6 +16,7 @@ import {
   isSystemJunkDir,
   matchesIgnorePattern,
   matchVideoItem,
+  parseEpisodeInContext,
   parseNfoContent,
 } from './library-import.ts';
 import { mediaInfoPatch, mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
@@ -325,10 +326,10 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   return result;
 }
 
-/** Facts from the file name, or its folder when the file name says little (e.g. "movie.mkv"). */
+/** Facts from the file name (with season-folder context for TV episodes), or its folder when the file name says little (e.g. "movie.mkv"). */
 export function fileFacts(path: string) {
-  const own = parse(basename(path).replace(/\.[^.]+$/, ''));
-  return own.resolution || own.episodes ? own : { ...parse(basename(dirname(path))), ...stripEmpty(own) };
+  const own = parseEpisodeInContext(path);
+  return own.resolution || own.episodes || own.absoluteEpisodes ? own : { ...parse(basename(dirname(path))), ...stripEmpty(own) };
 }
 
 const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length) && v !== false));

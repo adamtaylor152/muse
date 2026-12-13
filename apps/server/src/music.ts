@@ -578,11 +578,42 @@ async function cueFor(path: string): Promise<CueTrack[] | undefined> {
   return undefined;
 }
 
-const TRACK_NO = /^(?:(\d)[-. ])?(\d{1,3})[\s._-]/;
+const TRACK_NO = /^(?:(\d{1,2})[-. ])?(\d{1,3})[\s._-]/;
+// Lidarr/standard track format: "Artist - Album - 01 - Track Title.flac" or "Artist - Album - 1-01 - Track Title.flac"
+const LIDARR_TRACK_NO = /\s+-\s+(?:(\d{1,2})-)?(\d{1,3})\s+-\s+/;
+const MUSIC_DISC_DIR_RE = /^(?:cd|disc|disk|digital[\s._-]*media|(?:\d{1,2}["″]?\s*)?vinyl|cassette|tape|sacd|dvd|blu-?ray|bd|medium)[\s._-]*(\d+)$/i;
+
+/** Parses disc number, track number, and album folder name from a music file path (including Lidarr `Artist - Album - 01 - Track` and multi-medium disc folders like `Digital Media 01`, `12 Vinyl 02`, `CD 01`). */
+export function parseMusicTrackFilename(filePath: string): { disc: number | null; track: number | null; albumDirName: string } {
+  const parentDir = basename(dirname(filePath));
+  const discDirMatch = parentDir.match(MUSIC_DISC_DIR_RE);
+  const folderDisc = discDirMatch ? Number(discDirMatch[1]) : null;
+  const albumDirName = discDirMatch ? basename(dirname(dirname(filePath))) : parentDir;
+
+  const file = basename(filePath);
+  const stem = file.replace(/\.[^.]+$/, '');
+
+  // 1. Leading track/disc number: "1-07 Track", "02 Track", "05. Artist - Track"
+  const lead = stem.match(TRACK_NO);
+  if (lead) {
+    const disc = lead[1] ? Number(lead[1]) : folderDisc;
+    return { disc, track: Number(lead[2]), albumDirName };
+  }
+
+  // 2. Lidarr "Artist - Album - 01 - Track Title" or "Artist - Album - 2-04 - Track Title"
+  const lidarr = stem.match(LIDARR_TRACK_NO);
+  if (lidarr) {
+    const disc = lidarr[1] ? Number(lidarr[1]) : folderDisc;
+    return { disc, track: Number(lidarr[2]), albumDirName };
+  }
+
+  return { disc: folderDisc, track: null, albumDirName };
+}
 
 /**
- * Music folders are Artist/Album (Year)/NN Title.ext. Files the scanner put on the artist move to the album
- * whose title matches their folder, then map to tracks by number.
+ * Music folders are Artist/Album (Year)/NN Title.ext (or multi-disc subdirs like Digital Media 01 / CD 01 / 12 Vinyl 01,
+ * or Lidarr Artist - Album - NN - Title.ext). Files the scanner put on the artist move to the album whose title matches
+ * their folder, then map to tracks by number and disc.
  */
 export async function mapMusicFiles(db: pg.Pool, workId: string, fingerprint: Fingerprinter | null = envFingerprinter()) {
   const { rows: [w] } = await db.query<{ kind: string; parent: string | null }>(`select kind, metadata->>'parentWorkId' as parent from work where id = $1`, [workId]);
@@ -592,7 +623,8 @@ export async function mapMusicFiles(db: pg.Pool, workId: string, fingerprint: Fi
     const { rows: albums } = await db.query<{ id: string; title: string }>(`select id, title from work where kind = 'album' and metadata->>'parentWorkId' = $1`, [artistId]);
     const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [artistId]);
     for (const f of files) {
-      const folder = norm(basename(dirname(f.path)).replace(/\(?\b(19|20)\d{2}\b\)?/g, '').replace(/\[[^\]]*\]/g, ''));
+      const { albumDirName } = parseMusicTrackFilename(f.path);
+      const folder = norm(albumDirName.replace(/\(?\b(19|20)\d{2}\b\)?/g, '').replace(/\[[^\]]*\]/g, ''));
       const album = albums.find((a) => norm(a.title) === folder) ?? albums.find((a) => folder.includes(norm(a.title)));
       if (album) await db.query(`update file set work_id = $2 where id = $1`, [f.id, album.id]);
     }
@@ -610,12 +642,11 @@ export async function mapMusicFiles(db: pg.Pool, workId: string, fingerprint: Fi
         );
         continue;
       }
-      const m = basename(f.path).match(TRACK_NO);
-      if (!m) continue;
-      const disc = m[1] ? Number(m[1]) : null;
+      const { disc, track } = parseMusicTrackFilename(f.path);
+      if (track === null) continue;
       await db.query(
         `update file set unit_ids = coalesce((select array_agg(id) from unit where work_id = $2 and kind = 'track' and (numbering->>'track')::int = $3 and ($4::int is null or (numbering->>'disc')::int = $4)), '{}') where id = $1`,
-        [f.id, albumId, Number(m[2]), disc],
+        [f.id, albumId, track, disc],
       );
     }
     if (fingerprint) await fingerprintFiles(db, albumId, fingerprint);
