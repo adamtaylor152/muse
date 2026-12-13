@@ -85,7 +85,8 @@ self.addEventListener('fetch', (event) => {
   if (req.mode === 'navigate') {
     event.respondWith(
       fetch(req).then((res) => {
-        if (res.ok && res.status === 200) {
+        // Only the app's own HTML is the shell: a navigation to an API link (OpenAPI JSON, a backup download) must not replace it.
+        if (res.ok && res.status === 200 && !url.pathname.includes('/api/') && (res.headers.get('content-type') || '').includes('text/html')) {
           safeCachePut(SHELL_CACHE, self.registration.scope, res);
           safeCachePut(SHELL_CACHE, req, res);
         }

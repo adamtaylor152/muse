@@ -131,7 +131,7 @@ export async function evaluateSmartCollection(
     if (r.hdr.toLowerCase() === 'any') {
       ruleConds.push(`exists (select 1 from file f where f.work_id = w.id and jsonb_array_length(coalesce(f.facts->'hdr', '[]'::jsonb)) > 0)`);
     } else {
-      ruleConds.push(`exists (select 1 from file f, jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb)) h where lower(h) like '%' || lower(${p(r.hdr)}) || '%')`);
+      ruleConds.push(`exists (select 1 from file f, jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb)) h where f.work_id = w.id and lower(h) like '%' || lower(${p(r.hdr)}) || '%')`);
     }
   }
   if (typeof r.minRating === 'number' && r.minRating > 0) {
@@ -537,10 +537,10 @@ export function collectionRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
   app.get<{ Params: { id: string } }>('/api/smart-collections/:id/poster.svg', { schema: { params: uuidParam } }, async (req, reply) => {
     const { rows: [c] } = await db.query<SmartCollection>(`${COL_SELECT} where id = $1`, [req.params.id]);
     if (!c) return reply.code(404).send({ error: 'Smart collection not found' });
-    const items = await evaluateSmartCollection(db, c);
+    const items = await evaluateSmartCollection(db, c, allowedRatings(req.user?.ratingCap));
     return reply
       .type('image/svg+xml; charset=utf-8')
-      .header('cache-control', 'public, max-age=3600')
+      .header('cache-control', 'private, max-age=3600')
       .send(renderSmartCollectionPosterSvg(c, items));
   });
 

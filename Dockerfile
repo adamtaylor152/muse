@@ -30,14 +30,11 @@ RUN chmod +x /usr/local/bin/muse-entrypoint.sh
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=4000 \
-    PUID=1000 \
-    PGID=1000 \
-    UMASK=002 \
     MUSE_CONFIG_DIR=/config \
     MUSE_CACHE_DIR=/cache
 EXPOSE 4000
 VOLUME ["/config", "/cache"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD node -e "fetch('http://127.0.0.1:4000/api/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 4000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
 ENTRYPOINT ["/usr/local/bin/muse-entrypoint.sh"]
 CMD ["node", "apps/server/src/main.ts"]

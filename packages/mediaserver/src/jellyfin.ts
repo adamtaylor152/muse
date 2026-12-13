@@ -530,7 +530,7 @@ export class JellyfinServer {
   async downloadUserAvatar(userId: string, maxBytes = 150_000): Promise<{ bytes: Uint8Array; contentType: string } | null> {
     await this.ensureToken();
     const url = `${this.url}/Users/${encodeURIComponent(userId)}/Images/Primary?maxWidth=160&quality=85`;
-    const res = await this.#fetch(url, { headers: this.#headers() });
+    const res = await this.#fetch(url, { headers: this.#headers(), signal: AbortSignal.timeout(30_000) });
     if (res.status === 404) return null;
     if (!res.ok) throw new HttpError(res.status, url, await res.text());
     const contentLength = Number(res.headers.get('content-length') ?? 0);
@@ -806,7 +806,7 @@ export class JellyfinServer {
   async downloadImage(itemId: string, imageType: 'Primary' | 'Backdrop' = 'Primary'): Promise<{ bytes: Uint8Array; contentType: string } | null> {
     await this.ensureToken();
     const url = `${this.url}/Items/${encodeURIComponent(itemId)}/Images/${encodeURIComponent(imageType)}`;
-    const res = await this.#fetch(url, { headers: this.#headers() });
+    const res = await this.#fetch(url, { headers: this.#headers(), signal: AbortSignal.timeout(30_000) });
     if (res.status === 404) return null;
     if (!res.ok) throw new HttpError(res.status, url, await res.text());
     return {
@@ -824,6 +824,7 @@ export class JellyfinServer {
       method: 'POST',
       headers: { ...this.#headers(), 'content-type': contentType },
       body: base64Body,
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) throw new HttpError(res.status, url, await res.text());
   }

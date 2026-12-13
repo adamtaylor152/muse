@@ -376,7 +376,8 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
     await resolve(db, `loose-files:${root.id}`);
   }
   // Folders that disappeared: forget their files (the work stays, now wanted again).
-  const gone = await db.query<{ id: string; path: string }>(`select id, path from work where root_folder_id = $1 and path is not null`, [root.id]);
+  // A completely empty root is almost always a dropped mount, not a deleted library: forgetting every file would re-download it all.
+  const gone = entries.length ? await db.query<{ id: string; path: string }>(`select id, path from work where root_folder_id = $1 and path is not null`, [root.id]) : { rows: [] };
   for (const w of gone.rows) {
     if (isWorkExcludedFromScan(w.id)) continue;
     if (!(await stat(w.path).catch(() => undefined))) {

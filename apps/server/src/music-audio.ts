@@ -374,7 +374,9 @@ export async function analyzePendingAudioFiles(db: pg.Pool, limit = 15): Promise
        left join audio_analysis a on a.file_id = f.id
       where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
         and ${streamable}
-        and (a.file_id is null or (f.mtime is not null and a.file_mtime is not null and f.mtime > a.file_mtime))
+        and (a.file_id is null or (f.mtime is not null and a.file_mtime is not null and f.mtime > a.file_mtime)
+          -- ponytail: a failed pass (ffmpeg missing or timed out) stores no loudness; retry daily, add a backoff column if that churns
+          or (a.track_lufs is null and a.analyzed_at < now() - interval '1 day'))
       order by w.added_at desc, f.id asc
       limit $1`,
     [limit],
@@ -545,13 +547,9 @@ export async function sendAudioFileWithRange(
   }
   for (const [k, v] of Object.entries(opts.extraHeaders ?? {})) reply.header(k, v);
 
-  const rangeHeader = req.headers.range;
-  if (rangeHeader) {
-    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
-    if (!m || (!m[1] && !m[2])) {
-      reply.header('content-range', `bytes */${size}`);
-      return reply.code(416).send();
-    }
+  // A Range we don't support (multi-range, other units) is ignored and answered in full, as RFC 9110 allows.
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(req.headers.range?.trim() ?? '');
+  if (m && (m[1] || m[2])) {
     let start: number;
     let end: number;
     if (!m[1] && m[2]) {

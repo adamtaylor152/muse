@@ -477,6 +477,10 @@ export function smartHomeRoutes(
   app.addHook('onClose', async () => {
     bridge.disconnect();
   });
+  // Reconnect a saved, enabled broker at startup (otherwise it stays down until someone re-saves the settings).
+  void loadMqttConfig(db).then(async (cfg) => {
+    if (cfg.enabled && cfg.brokerUrl && (await bridge.connect(cfg)) && players) bridge.publishPlayers(players.listPlayers());
+  }).catch(() => undefined);
 
   async function executePreset(preset: RoomPreset, triggeredBy: string) {
     if (ensurePlayersLoaded) await ensurePlayersLoaded();

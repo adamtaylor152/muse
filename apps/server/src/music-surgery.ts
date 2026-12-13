@@ -268,14 +268,14 @@ export function musicSurgeryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     const { rows } = await db.query<SurgeryCandidateRow>(
       `select f.id as "fileId", w.id as "workId", f.path, w.path as "workPath",
               w.title as "albumTitle", w.metadata->>'artistName' as "artistName", w.year,
-              u.title as "trackTitle", u.number as "trackNumber",
+              u.title as "trackTitle", case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end as "trackNumber",
               a.track_gain_db as "trackGainDb", a.track_peak_db as "trackPeakDb"
          from file f
          join work w on w.id = f.work_id
          left join unit u on u.id = f.unit_ids[1]
          left join audio_analysis a on a.file_id = f.id
         where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
-        order by w.title, u.number nulls last
+        order by w.title, case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end nulls last
         limit $1`,
       [limit],
     );
@@ -344,7 +344,7 @@ export function musicSurgeryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
     const { rows } = await db.query<SurgeryCandidateRow>(
       `select f.id as "fileId", w.id as "workId", f.path, w.path as "workPath",
               w.title as "albumTitle", w.metadata->>'artistName' as "artistName", w.year,
-              u.title as "trackTitle", u.number as "trackNumber",
+              u.title as "trackTitle", case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end as "trackNumber",
               a.track_gain_db as "trackGainDb", a.track_peak_db as "trackPeakDb"
          from file f
          join work w on w.id = f.work_id

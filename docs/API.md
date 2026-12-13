@@ -94,7 +94,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
 | GET | `/api/library/duplicates` | Cleanup: `{ groups, freeableBytes }`. Each group is one movie or episode (same version and edition) held more than once, in MUSE's files or in Plex/Jellyfin's (mapped back through folder mappings, only files MUSE can reach): `{ id, workId, title, year, label, keep, remove[] }`, each copy `{ path, size, quality, servers, inLibrary }`, removals with `why`. The title's Quality Target picks the kept copy; ties keep the one in the title's folder, then the larger. Files holding different episodes are never grouped. |
 | POST | `/api/library/duplicates/clean` | `{ paths? }` (admin): moves the extra copies (all, or just these paths; kept copies are never moved) to the recycle folder and rescans the media servers. Returns `{ removed, freedBytes }`. One undoable Activity entry (`cleanup`) per title. |
-| GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. For someone with a rating cap (a kid's Plex Home profile, or set by an admin), lists of titles keep only those with a US rating within the cap; unrated titles are left out. |
+| GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. For someone with a rating cap (a kid's Plex Home profile, or set by an admin), lists of titles keep only those with a US rating within the cap; unrated titles are left out. A single title above the cap (`movie/<id>`, `tv/<id>` and anything under them) is 403. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. 403 when it's rated above the viewer's cap. |
 | GET | `/api/artwork/:kind/:id` | Transparent ClearLogos, Fanart.tv backdrops/banners, and HD artist portraits (`kind`: `movie \| tv \| artist \| album`, optional `?tmdb=` fallback for TV), cached locally from the shared aggregator. |
 | GET | `/api/anime/relations/:provider/:id` | AniList community score, studios, live next-episode countdown, and franchise watch order (`Prequel → Sequel → Movie → OVA`), annotated with TMDB links and local library status. |
@@ -580,7 +580,7 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | GET | `/api/queue/rescue` | Admin. List failed, stuck, or active grabs available for manual rescue. |
 | GET | `/api/queue/rescue/:grabId` | Admin. Inspect a grab's local download folder (`?path=` optional, `?unpack=1` stages archive contents with a `stagingId`) with guessed file-to-episode/work mappings. |
 | POST | `/api/queue/rescue/:grabId/import` | Admin. Manually import confirmed file-to-unit mappings (supports `stagingId` and `force` for active client downloads), mark the grab imported, finalize requests, and resolve attention items. |
-| POST | `/api/queue/rescue/:grabId/retry-next` | Admin. Blocklist the bad release, optionally remove it from the download client, and queue a fresh search for the next best release. |
+| POST | `/api/queue/rescue/:grabId/retry-next` | Admin. Blocklist the bad release, optionally remove it from the download client (its data is deleted only when it can't be a library file imported in place), and queue a fresh search for the next best release. 409 for a grab that was already imported. |
 
 ### Storage intelligence & disk runway (`storage-intel.ts`)
 | Method | Path | What it does |
