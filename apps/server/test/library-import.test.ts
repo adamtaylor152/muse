@@ -1646,3 +1646,61 @@ test('Tight-hyphen network/studio/category prefixes (Hallmark-, Movie-, Lifetime
   const s3 = await searchCandidates(tmdb, 'movie', 'HolidayPack-Hats Off to Christmas! [2013]');
   assert.equal(s3[0]?.id, '245001');
 });
+
+test('Trailing genre suffixes (- Horror, - Animation, - Sci-Fi/Thriller), GMC- prefix, and ReSeed noise match cleanly without breaking real subtitles', async () => {
+  // 1. Bare and embedded trailing genre suffixes
+  assert.deepEqual(extractFolderMeta('Final Destination 3 - Horror.mkv', 'movie'), {
+    title: 'Final Destination 3', year: null, country: null, altTitles: ['Final Destination 3 - Horror'],
+  });
+  assert.deepEqual(extractFolderMeta('Final Destination 3 (2006) - Horror.mkv', 'movie'), {
+    title: 'Final Destination 3', year: 2006, country: null, altTitles: ['Final Destination 3 - Horror'],
+  });
+  assert.deepEqual(extractFolderMeta('03 Final Destination 3 - Horror 2006 Eng Rus Subs 720p [H264-mp4].mp4', 'movie'), {
+    title: 'Final Destination 3', year: 2006, country: null, altTitles: ['Final Destination 3 - Horror'],
+  });
+  assert.deepEqual(extractFolderMeta('01 On Ice - Animation 1935 Eng Subs 1080p [H264-mp4]', 'movie'), {
+    title: 'On Ice', year: 1935, country: null, altTitles: ['On Ice - Animation'],
+  });
+  assert.equal(extractFolderMeta('Space Station - Sci-Fi/Thriller.mkv', 'movie').title, 'Space Station');
+  assert.deepEqual(extractFolderMeta('GMC-Winter Angel [2012]', 'movie'), {
+    title: 'Winter Angel', year: 2012, country: null, altTitles: [],
+  });
+  assert.deepEqual(extractFolderMeta('Lifetime-Winter Reunion [2012] ReSeed', 'movie'), {
+    title: 'Winter Reunion', year: 2012, country: null, altTitles: [],
+  });
+
+  // 2. Real subtitles that start with a genre word or aren't genres stay intact
+  assert.equal(extractFolderMeta("Star Wars Galaxy's Edge - Adventure Awaits (2019)", 'movie').title, "Star Wars Galaxy's Edge - Adventure Awaits");
+  assert.equal(extractFolderMeta('Mission Impossible - Fallout (2018)', 'movie').title, 'Mission Impossible - Fallout');
+
+  // 3. Auto-match and manual search succeed with exact confidence
+  const catalog = [
+    { id: 9286, title: 'Final Destination 3', release_date: '2006-02-09', popularity: 55, vote_count: 4200 },
+  ];
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      const y = u.searchParams.get('year');
+      const results = catalog.filter((m) => m.title.toLowerCase().includes(q) && (!y || m.release_date.startsWith(y)));
+      return new Response(JSON.stringify({ results }), { headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const meta = extractFolderMeta('03 Final Destination 3 - Horror 2006 Eng Rus Subs 720p [H264-mp4].mp4', 'movie');
+  const matched = await matchVideoItem(tmdb, {
+    kind: 'movie',
+    parsedTitle: meta.title,
+    parsedYear: meta.year,
+    parsedCountry: null,
+    altTitles: meta.altTitles,
+    embeddedAliases: [],
+    nfoSource: false,
+  }, createMatchCache());
+  assert.equal(matched.confidence, 'exact');
+  assert.equal(matched.match?.id, '9286');
+
+  const searched = await searchCandidates(tmdb, 'movie', 'Final Destination 3 - Horror.mkv');
+  assert.equal(searched[0]?.id, '9286');
+});

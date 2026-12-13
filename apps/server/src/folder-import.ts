@@ -8,7 +8,7 @@ import { parseMusic } from '@muse/quality';
 import type pg from 'pg';
 import { ALT_TITLES_SQL, AUDIO, importFile, qualityLabel, refreshHook, VIDEO, workInfo, type ImportMode } from './acquire.ts';
 import { logActivity, raise } from './jobs.ts';
-import { canonicalize, extractAfterDashFallback, stripMoviePackPrefix, stripOrderPrefix, stripSplitPartSuffix } from './library-import.ts';
+import { canonicalize, extractAfterDashFallback, stripMoviePackPrefix, stripOrderPrefix, stripSplitPartSuffix, stripTrailingGenreSuffix } from './library-import.ts';
 import { mapMusicFiles } from './music.ts';
 
 export type Proposal = {
@@ -133,7 +133,7 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
       if (!rawTitle) return undefined;
       if (byTitle.has(norm(rawTitle))) return norm(rawTitle);
       const pack = stripMoviePackPrefix(rawTitle);
-      const cleaned = stripSplitPartSuffix(stripOrderPrefix(pack.stripped).stripped);
+      const cleaned = stripTrailingGenreSuffix(stripSplitPartSuffix(stripOrderPrefix(pack.stripped).stripped)).stripped;
       if (cleaned && byTitle.has(norm(cleaned))) return norm(cleaned);
       if (pack.packName && cleaned && byTitle.has(norm(`${pack.packName} ${cleaned}`))) return norm(`${pack.packName} ${cleaned}`);
       const loose = cleaned.match(/^\s*(?!007\b)\d{1,3}\s+(.+)$/)?.[1]?.trim();
