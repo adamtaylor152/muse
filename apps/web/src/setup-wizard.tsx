@@ -70,6 +70,9 @@ export type OnboardingState = {
     hasAggregator: boolean;
     hasPlexToken: boolean;
     publicUrl?: string | null;
+    dockerSocketMounted?: boolean;
+    dockerViaProxy?: boolean;
+    dockerAvailable?: boolean;
   };
   counts?: {
     folders: number;
@@ -96,6 +99,81 @@ type DetectedLocalService = {
   name: string;
   url: string;
   detail?: string;
+};
+
+type DockerMountMapping = {
+  peerPath: string;
+  musePath: string | null;
+  hostSource: string;
+  mappingNeeded: boolean;
+  sameHostVolume: boolean;
+};
+
+type DiscoveredDockerApp = {
+  containerId: string;
+  containerName: string;
+  image: string;
+  kind: string;
+  category: 'import' | 'indexer' | 'server' | 'client';
+  name: string;
+  url: string | null;
+  networkStatus: 'shared-network' | 'same-host' | 'published-port' | 'separate-network';
+  sharedNetworks: string[];
+  peerNetworks: string[];
+  authStatus: 'key-extracted' | 'no-auth-needed' | 'needs-password' | 'needs-api-key' | 'config-path';
+  authHint: string;
+  extractedUsername?: string;
+  mounts: DockerMountMapping[];
+  missingMounts: { hostSource: string; peerPath: string; recommendedMusePath: string }[];
+  alreadyConfigured: boolean;
+  readyForAutoConfig: boolean;
+};
+
+type DockerComposeFix = {
+  title: string;
+  detail: string;
+  composeSnippet: string;
+  unraidHint: string;
+};
+
+type DockerDiscoveryReport = {
+  available: boolean;
+  socketMounted: boolean;
+  viaProxy: boolean;
+  reason?: 'not-mounted' | 'permission-denied' | 'unreachable';
+  error?: string;
+  hint?: string;
+  selfContainer: {
+    id: string;
+    name: string;
+    networks: string[];
+    mounts: { source: string; destination: string; rw: boolean }[];
+  } | null;
+  apps: DiscoveredDockerApp[];
+  dockerComposeFixes: DockerComposeFix[];
+};
+
+type DockerAutoConfigResultItem = {
+  containerId: string;
+  name: string;
+  kind: string;
+  category: 'import' | 'indexer' | 'server' | 'client';
+  status: 'configured' | 'staged' | 'already-configured' | 'needs-credentials' | 'failed';
+  detail: string;
+  pathMappingsAdded?: number;
+  rootFoldersMapped?: number;
+};
+
+type DockerAutoConfigRes = {
+  results: DockerAutoConfigResultItem[];
+  summary: {
+    configured: number;
+    staged: number;
+    pathMappingsAdded: number;
+    indexersAdded: number;
+    failed: number;
+  };
+  dockerComposeFixes: DockerComposeFix[];
 };
 
 type PlexServerInfo = {
@@ -304,8 +382,8 @@ export function SetupWizard() {
   const desktop = desktopBridge();
   const { data: onboarding, error: onboardingError, reload: reloadOnboarding } = useApi<OnboardingState>(admin ? '/system/onboarding' : null, ['activity']);
   const { data: presets } = useApi<Preset[]>(admin ? '/quality/presets' : null);
-  const { queue: importQueue, setQueue: setImportQueue } = useImportQueue(admin);
-  const { staged: stagedImports, setStaged: setStagedImports } = usePersistedStagedImports(admin);
+  const { queue: importQueue, setQueue: setImportQueue, reload: reloadImportQueue } = useImportQueue(admin);
+  const { staged: stagedImports, setStaged: setStagedImports, reload: reloadStagedImports } = usePersistedStagedImports(admin);
 
   const [hydrated, setHydrated] = useState(false);
   const [path, setPath] = useState<WizardPath>('fresh');
@@ -723,6 +801,12 @@ export function SetupWizard() {
                 path={path}
                 onToggleMedia={toggleMedia}
                 onPickPath={choosePathAndContinue}
+                onJumpStep={goStep}
+                onAutoConfigured={() => {
+                  reloadOnboarding();
+                  void reloadStagedImports();
+                  void reloadImportQueue();
+                }}
                 detectedImports={detectedImports}
                 detectedServers={detectedServers}
                 detectedClients={detectedClients}
@@ -823,13 +907,371 @@ export function SetupWizard() {
   );
 }
 
-// ---------- Step 1: Starting point & media focus ----------
+// ---------- Step 1: Starting point, 1-Click Docker Auto-Setup & media focus ----------
+
+const DOCKER_CATEGORY_LABEL: Record<DiscoveredDockerApp['category'], string> = {
+  import: 'Library import',
+  indexer: 'Indexer',
+  client: 'Download client',
+  server: 'Media server',
+};
+
+function DockerAutoSetupPanel({
+  onAutoConfigured,
+  onJumpStep,
+}: {
+  onAutoConfigured: () => void;
+  onJumpStep: (step: StepId, nextPath?: WizardPath) => void;
+}) {
+  const [report, setReport] = useState<DockerDiscoveryReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [overrides, setOverrides] = useState<Record<string, { username?: string; password?: string; apiKey?: string; url?: string }>>({});
+  const [enqueueImports, setEnqueueImports] = useState(true);
+  const [running, setRunning] = useState(false);
+  const [runError, setRunError] = useState<string>();
+  const [runResult, setRunResult] = useState<DockerAutoConfigRes | null>(null);
+
+  const scan = useCallback(async () => {
+    setLoading(true);
+    setRunError(undefined);
+    try {
+      const res = await api<DockerDiscoveryReport>('/system/docker-discover');
+      setReport(res);
+      if (res.available && res.apps.length > 0) {
+        setSelected((prev) => {
+          const next: Record<string, boolean> = {};
+          for (const a of res.apps) {
+            if (prev[a.containerId] !== undefined) {
+              next[a.containerId] = prev[a.containerId]!;
+            } else {
+              next[a.containerId] = !a.alreadyConfigured && (a.readyForAutoConfig || a.authStatus === 'needs-password');
+            }
+          }
+          return next;
+        });
+      }
+    } catch {
+      setReport(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void scan();
+  }, [scan]);
+
+  if (loading && !report) return null;
+  if (!report) return null;
+
+  // Silent when Docker socket isn't mounted (Desktop, bare-metal, or already hardened post-setup).
+  if (!report.available && report.reason === 'not-mounted') return null;
+
+  if (!report.available) {
+    return (
+      <div className="wizard-block">
+        <div className="callout callout-warn">
+          <div className="subcard-head">
+            <strong>
+              {report.reason === 'permission-denied'
+                ? 'Docker socket detected — group permission needed for 1-click auto-setup'
+                : 'Docker auto-setup could not reach Docker Engine'}
+            </strong>
+            <button type="button" className="pill pill-glass pill-sm" disabled={loading} onClick={() => void scan()}>
+              {loading ? 'Checking…' : 'Retry scan'}
+            </button>
+          </div>
+          <small>{report.error}</small>
+          {report.hint && <small className="muted">{report.hint}</small>}
+          {report.reason === 'permission-denied' && (
+            <CopyBox
+              label="compose.yaml permission snippet"
+              value={`# Find your host docker GID with: stat -c '%g' /var/run/docker.sock\nservices:\n  app:\n    group_add:\n      - "999"   # replace with your host docker GID`}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (report.apps.length === 0) {
+    return (
+      <div className="wizard-block">
+        <div className="wizard-meta-ok">
+          <StatusPill tone="info">Docker connected</StatusPill>
+          <small className="muted">
+            No sibling *arr, indexer, download client, or media server containers detected yet. You can continue below or rescan after starting them.
+          </small>
+          <button type="button" className="link-btn" disabled={loading} onClick={() => void scan()}>
+            {loading ? 'Scanning…' : 'Rescan Docker'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const chosenApps = report.apps.filter((a) => selected[a.containerId]);
+  const hasSelectedImport = chosenApps.some((a) => a.category === 'import');
+
+  const updateOverride = (containerId: string, patch: { username?: string; password?: string; apiKey?: string; url?: string }) => {
+    setOverrides((cur) => ({ ...cur, [containerId]: { ...(cur[containerId] ?? {}), ...patch } }));
+    // Auto-select the container as soon as the user types a credential into it.
+    if (patch.password || patch.apiKey) {
+      setSelected((cur) => ({ ...cur, [containerId]: true }));
+    }
+  };
+
+  const runAutoConfig = async () => {
+    if (running || chosenApps.length === 0) return;
+    setRunning(true);
+    setRunError(undefined);
+    try {
+      const cleanOverrides: Record<string, { username?: string; password?: string; apiKey?: string; url?: string }> = {};
+      for (const a of chosenApps) {
+        const ov = overrides[a.containerId];
+        if (!ov) continue;
+        const entry: { username?: string; password?: string; apiKey?: string; url?: string } = {};
+        if (ov.url?.trim()) entry.url = ov.url.trim();
+        if (ov.username?.trim()) entry.username = ov.username.trim();
+        if (ov.password) entry.password = ov.password;
+        if (ov.apiKey?.trim()) entry.apiKey = ov.apiKey.trim();
+        if (Object.keys(entry).length) cleanOverrides[a.containerId] = entry;
+      }
+      const res = await api<DockerAutoConfigRes>('/system/docker-autoconfig', {
+        method: 'POST',
+        json: {
+          containerIds: chosenApps.map((a) => a.containerId),
+          ...(Object.keys(cleanOverrides).length ? { overrides: cleanOverrides } : {}),
+          enqueueImports: hasSelectedImport && enqueueImports,
+        },
+      });
+      setRunResult(res);
+      onAutoConfigured();
+      await scan();
+      const parts: string[] = [];
+      if (res.summary.configured > 0) parts.push(`${res.summary.configured} connected`);
+      if (res.summary.staged > 0) parts.push(`${res.summary.staged} ${hasSelectedImport && enqueueImports ? 'queued for import' : 'staged'}`);
+      if (res.summary.pathMappingsAdded > 0) parts.push(`${res.summary.pathMappingsAdded} path mapping${res.summary.pathMappingsAdded === 1 ? '' : 's'} added`);
+      toast(parts.length ? `Docker auto-setup complete: ${parts.join(' · ')}.` : 'Docker auto-setup finished.');
+    } catch (err) {
+      setRunError((err as Error).message || 'Auto-configuration failed.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="wizard-block">
+      <div className="wizard-docker-hero">
+        <div className="wizard-block-head">
+          <div>
+            <span className="page-kicker">1-Click Docker Auto-Setup · Read-only</span>
+            <h2 className="wizard-subhead">
+              Found {report.apps.length} container{report.apps.length === 1 ? '' : 's'} in your Docker stack
+            </h2>
+          </div>
+          <button type="button" className="pill pill-glass pill-sm" disabled={loading || running} onClick={() => void scan()}>
+            {loading ? 'Scanning…' : 'Rescan Docker'}
+          </button>
+        </div>
+
+        <p className="muted">
+          Muse 360 inspected your sibling containers read-only, read API keys directly on the server (never sent to your browser), and matched your exact Docker volume mounts. Select what you want configured and click once — you can still review or edit everything manually afterwards.
+        </p>
+
+        <div className="wizard-docker-list">
+          {report.apps.map((app) => {
+            const isChecked = Boolean(selected[app.containerId]);
+            const ov = overrides[app.containerId] ?? {};
+            const needsInput = !app.alreadyConfigured && (app.authStatus === 'needs-password' || app.authStatus === 'needs-api-key');
+            const authBadge = app.alreadyConfigured
+              ? { tone: 'ok' as const, label: 'Already connected' }
+              : app.authStatus === 'key-extracted'
+                ? { tone: 'ok' as const, label: 'API key found ✓' }
+                : app.authStatus === 'no-auth-needed'
+                  ? { tone: 'ok' as const, label: 'Auth bypass ✓' }
+                  : app.authStatus === 'config-path'
+                    ? { tone: 'ok' as const, label: 'Config visible ✓' }
+                    : app.authStatus === 'needs-password'
+                      ? { tone: 'warn' as const, label: 'Password needed' }
+                      : { tone: 'warn' as const, label: app.kind === 'plex' ? 'Sign in with Plex' : 'API key needed' };
+
+            return (
+              <div key={app.containerId} className={`wizard-docker-app-row${isChecked ? ' is-selected' : ''}`}>
+                <label className="wizard-docker-app-main">
+                  <input
+                    type="checkbox"
+                    checked={isChecked}
+                    disabled={running}
+                    onChange={(e) => setSelected((cur) => ({ ...cur, [app.containerId]: e.target.checked }))}
+                  />
+                  <div className="wizard-docker-app-info">
+                    <div className="wizard-docker-app-top">
+                      <strong>{app.name}</strong>
+                      <StatusPill tone="muted">{DOCKER_CATEGORY_LABEL[app.category]}</StatusPill>
+                      <StatusPill tone={authBadge.tone}>{authBadge.label}</StatusPill>
+                      {app.networkStatus === 'separate-network' && (
+                        <StatusPill tone="bad">Separate Docker network</StatusPill>
+                      )}
+                    </div>
+                    <small className="muted">
+                      <code>{app.containerName}</code>
+                      {app.url ? <> · <code>{app.url}</code></> : ' · No shared network or published port'}
+                      {' · '}{app.authHint}
+                    </small>
+
+                    {(app.mounts.some((m) => m.musePath) || app.missingMounts.length > 0) && (
+                      <div className="wizard-docker-mounts">
+                        {app.mounts
+                          .filter((m) => Boolean(m.musePath))
+                          .map((m) => (
+                            <span key={`${m.peerPath}->${m.musePath}`} className={`wizard-docker-mount-chip${m.mappingNeeded ? ' is-mapped' : ' is-exact'}`}>
+                              <code>{m.peerPath}</code> → <code>{m.musePath}</code>
+                              <small>{m.mappingNeeded ? 'Auto-map' : 'Exact ✓'}</small>
+                            </span>
+                          ))}
+                        {app.missingMounts.map((mm) => (
+                          <span key={`${mm.hostSource}:${mm.peerPath}`} className="wizard-docker-mount-chip is-missing">
+                            Missing mount: <code>{mm.hostSource}</code> (<code>{mm.peerPath}</code>)
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </label>
+
+                {needsInput && (isChecked || app.authStatus === 'needs-password') && (
+                  <div className="wizard-docker-cred-row">
+                    {app.authStatus === 'needs-password' ? (
+                      <>
+                        <input
+                          type="text"
+                          value={ov.username ?? app.extractedUsername ?? ''}
+                          disabled={running}
+                          onChange={(e) => updateOverride(app.containerId, { username: e.target.value })}
+                          placeholder="Username (e.g. admin)"
+                          aria-label={`${app.name} username`}
+                        />
+                        <input
+                          type="password"
+                          value={ov.password ?? ''}
+                          disabled={running}
+                          onChange={(e) => updateOverride(app.containerId, { password: e.target.value })}
+                          placeholder={`Enter ${app.name} password`}
+                          aria-label={`${app.name} password`}
+                        />
+                      </>
+                    ) : (
+                      <input
+                        type="password"
+                        value={ov.apiKey ?? ''}
+                        disabled={running}
+                        onChange={(e) => updateOverride(app.containerId, { apiKey: e.target.value })}
+                        placeholder={app.kind === 'plex' ? 'Optional Plex token (or sign in on Media server step)' : `Paste ${app.name} API key`}
+                        aria-label={`${app.name} API key`}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {report.dockerComposeFixes.length > 0 && (
+          <div className="callout callout-warn">
+            <strong>{report.dockerComposeFixes[0]!.title}</strong>
+            <small>{report.dockerComposeFixes[0]!.detail}</small>
+            <CopyBox value={report.dockerComposeFixes[0]!.composeSnippet} label="Docker Compose fix" />
+            <small className="muted">{report.dockerComposeFixes[0]!.unraidHint} Your setup progress is saved automatically across container restarts.</small>
+          </div>
+        )}
+
+        {runError && <p className="form-error" role="alert">{runError}</p>}
+
+        <div className="wizard-docker-actions">
+          {hasSelectedImport && (
+            <label className="wizard-docker-toggle">
+              <input
+                type="checkbox"
+                checked={enqueueImports}
+                disabled={running}
+                onChange={(e) => setEnqueueImports(e.target.checked)}
+              />
+              <span>Start *arr background imports automatically</span>
+            </label>
+          )}
+          <div className="toolbar">
+            <button
+              type="button"
+              className="pill pill-brand"
+              disabled={running || chosenApps.length === 0}
+              onClick={() => void runAutoConfig()}
+            >
+              {running
+                ? 'Auto-configuring…'
+                : `Auto-Configure ${chosenApps.length} Selected App${chosenApps.length === 1 ? '' : 's'}`}
+            </button>
+          </div>
+        </div>
+
+        {runResult && (
+          <div className="wizard-docker-results" role="status">
+            <div className="wizard-docker-results-list">
+              {runResult.results.map((r) => (
+                <div key={r.containerId} className="wizard-docker-result-row">
+                  <StatusPill
+                    tone={
+                      r.status === 'configured' || r.status === 'staged' || r.status === 'already-configured'
+                        ? 'ok'
+                        : r.status === 'needs-credentials'
+                          ? 'warn'
+                          : 'bad'
+                    }
+                  >
+                    {r.status === 'configured'
+                      ? 'Connected'
+                      : r.status === 'staged'
+                        ? 'Queued'
+                        : r.status === 'already-configured'
+                          ? 'Already set'
+                          : r.status === 'needs-credentials'
+                            ? 'Needs login'
+                            : 'Failed'}
+                  </StatusPill>
+                  <strong>{r.name}</strong>
+                  <small className="muted">{r.detail}</small>
+                </div>
+              ))}
+            </div>
+            <div className="toolbar">
+              {runResult.results.some((r) => r.category === 'import' && (r.status === 'staged' || r.status === 'already-configured')) && (
+                <button type="button" className="pill pill-white pill-sm" onClick={() => onJumpStep('import', 'migrate')}>
+                  Review imports →
+                </button>
+              )}
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => onJumpStep('downloads')}>
+                Review Downloads &amp; Hardlinks →
+              </button>
+              <button type="button" className="pill pill-brand pill-sm" onClick={() => onJumpStep('ready')}>
+                Continue to Ready →
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function StartStep({
   media,
   path,
   onToggleMedia,
   onPickPath,
+  onJumpStep,
+  onAutoConfigured,
   detectedImports,
   detectedServers,
   detectedClients,
@@ -843,6 +1285,8 @@ function StartStep({
   path: WizardPath;
   onToggleMedia: (m: WizardMedia) => void;
   onPickPath: (p: WizardPath) => void;
+  onJumpStep: (step: StepId, nextPath?: WizardPath) => void;
+  onAutoConfigured: () => void;
   detectedImports: DetectedLocalService[];
   detectedServers: DetectedLocalService[];
   detectedClients: DetectedLocalService[];
@@ -864,6 +1308,8 @@ function StartStep({
           Tell us what you collect and how you’re starting out. Every step after this is optional, and you can skip straight into Muse 360 at any time.
         </p>
       </div>
+
+      <DockerAutoSetupPanel onAutoConfigured={onAutoConfigured} onJumpStep={onJumpStep} />
 
       <div className="wizard-block">
         <h2 className="wizard-subhead">1. What do you collect?</h2>
@@ -3389,6 +3835,22 @@ function ReadyStep({
               Review path &amp; Docker audit →
             </button>
           </div>
+        </div>
+      )}
+
+      {env?.dockerSocketMounted && !env?.dockerViaProxy && (
+        <div className="callout callout-warn">
+          <strong>Security step: remove <code>/var/run/docker.sock</code> now that setup is complete</strong>
+          <small>
+            Muse 360 only uses <code>/var/run/docker.sock</code> during first-time auto-setup. Now that your apps and volume mappings are configured, delete that single volume line and recreate the container so Muse 360 runs with zero Docker socket access.
+          </small>
+          <CopyBox
+            label="Remove docker.sock & restart"
+            value={`# In compose.yaml, delete the line:\n#   - /var/run/docker.sock:/var/run/docker.sock:ro\n# Then recreate Muse 360:\ndocker compose --profile app up -d`}
+          />
+          <small className="muted">
+            On Unraid: edit the Muse360 container, delete the <code>/var/run/docker.sock</code> Path entry, and click Apply. This reminder disappears automatically once removed.
+          </small>
         </div>
       )}
 

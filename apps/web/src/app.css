@@ -5780,3 +5780,128 @@ span.row-poster { display: block; }
   font-size: 12px;
   line-height: 1.45;
 }
+
+/* 1-Click Docker Auto-Setup Hero (Setup Wizard) */
+.wizard-docker-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  border: 1px solid rgb(125 122 255 / 0.35);
+  background: linear-gradient(135deg, rgb(100 210 255 / 0.08), rgb(125 122 255 / 0.12) 55%, rgb(191 90 242 / 0.08));
+}
+.wizard-docker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wizard-docker-app-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: rgb(12 12 22 / 0.55);
+  transition: border-color 0.15s, background 0.15s;
+}
+.wizard-docker-app-row.is-selected {
+  border-color: rgb(125 122 255 / 0.45);
+  background: rgb(125 122 255 / 0.08);
+}
+.wizard-docker-app-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  cursor: pointer;
+}
+.wizard-docker-app-main input[type='checkbox'] {
+  margin-top: 3px;
+  flex: none;
+}
+.wizard-docker-app-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.wizard-docker-app-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.wizard-docker-mounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.wizard-docker-mount-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: rgb(255 255 255 / 0.06);
+  border: 1px solid var(--hairline);
+}
+.wizard-docker-mount-chip.is-exact {
+  border-color: rgb(52 211 153 / 0.3);
+  background: rgb(52 211 153 / 0.08);
+}
+.wizard-docker-mount-chip.is-mapped {
+  border-color: rgb(100 210 255 / 0.35);
+  background: rgb(100 210 255 / 0.09);
+}
+.wizard-docker-mount-chip.is-missing {
+  border-color: rgb(248 113 113 / 0.38);
+  background: rgb(248 113 113 / 0.1);
+}
+.wizard-docker-cred-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-left: 26px;
+}
+.wizard-docker-cred-row input {
+  flex: 1;
+  min-width: 180px;
+}
+.wizard-docker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+}
+.wizard-docker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.wizard-docker-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.wizard-docker-results-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wizard-docker-result-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
