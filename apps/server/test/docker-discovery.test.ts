@@ -8,7 +8,10 @@ import { promisify } from 'node:util';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import {
+  classifyDockerContainer,
+  commonHostParent,
   computeMountMappings,
+  discoverDockerStack,
   extractSingleTarFile,
   parseArrConfigXml,
   parseJackettConfigJson,
@@ -17,6 +20,7 @@ import {
   parseQbittorrentConf,
   parseSabnzbdIni,
   parseTransmissionSettings,
+  resolvePeerUrl,
   type DockerContainerInspect,
   type DockerContainerSummary,
   type DockerTransport,
@@ -156,6 +160,59 @@ describe('docker-discovery unit parsers & mount math', () => {
     });
     assert.equal(outBad.trim().replace(/^0+/, ''), '2');
     assert.match(errBad, /ignoring invalid UMASK/i);
+  });
+
+  it('handles Unraid Binhex/Hotio images, br0 macvlan IPs, Gluetun VPN sidecars, and safe commonHostParent', () => {
+    // Unraid CA image classification
+    assert.equal(classifyDockerContainer('binhex/arch-plexpass:latest', 'binhex-plexpass')?.kind, 'plex');
+    assert.equal(classifyDockerContainer('binhex/arch-qbittorrentvpn:latest', 'binhex-qbittorrentvpn')?.kind, 'qbittorrent');
+    assert.equal(classifyDockerContainer('binhex/arch-sabnzbdvpn:latest', 'binhex-sabnzbdvpn')?.kind, 'sabnzbd');
+    assert.equal(classifyDockerContainer('haugene/transmission-openvpn:latest', 'transmission-vpn')?.kind, 'transmission');
+    assert.equal(classifyDockerContainer('ghcr.io/hotio/sonarr:release', 'sonarr')?.kind, 'sonarr');
+    assert.equal(classifyDockerContainer('qmcgaw/gluetun:latest', 'gluetun'), null);
+
+    // commonHostParent MUST NEVER recommend mounting all of Unraid /mnt/user or /mnt/cache or Synology /volume1
+    assert.equal(commonHostParent(['/mnt/user/movies', '/mnt/user/downloads']), null);
+    assert.equal(commonHostParent(['/mnt/cache/movies', '/mnt/cache/downloads']), null);
+    assert.equal(commonHostParent(['/volume1/movies', '/volume1/downloads']), null);
+    // Shared Unraid data share (/mnt/user/data) IS safe & ideal
+    assert.equal(commonHostParent(['/mnt/user/data/movies', '/mnt/user/data/downloads']), '/mnt/user/data');
+
+    // Unraid br0 macvlan shared network resolves by static LAN IP (no Docker DNS on macvlan!)
+    const selfBr0: DockerContainerInspect = {
+      Id: 'self1',
+      Name: '/Muse360',
+      NetworkSettings: { Networks: { br0: { IPAddress: '192.168.1.40' } } },
+    };
+    const plexBr0: DockerContainerInspect = {
+      Id: 'plex1',
+      Name: '/binhex-plexpass',
+      NetworkSettings: { Networks: { br0: { IPAddress: '192.168.1.50' } } },
+    };
+    const br0Res = resolvePeerUrl(selfBr0, plexBr0, 32400);
+    assert.equal(br0Res.url, 'http://192.168.1.50:32400');
+    assert.equal(br0Res.networkStatus, 'shared-network');
+
+    // VPN sidecar (--net=container:gluetun) resolves via the parent gluetun container's network stack!
+    const selfBridge: DockerContainerInspect = {
+      Id: 'self2',
+      Name: '/Muse360',
+      NetworkSettings: { Networks: { proxynet: { IPAddress: '172.18.0.2' } } },
+    };
+    const qbtVpn: DockerContainerInspect = {
+      Id: 'qbt1',
+      Name: '/qbittorrent',
+      HostConfig: { NetworkMode: 'container:gluetun-id' },
+      NetworkSettings: { Networks: {} },
+    };
+    const gluetun: DockerContainerInspect = {
+      Id: 'gluetun-id',
+      Name: '/gluetun',
+      NetworkSettings: { Networks: { proxynet: { IPAddress: '172.18.0.9' } } },
+    };
+    const vpnRes = resolvePeerUrl(selfBridge, qbtVpn, 8080, undefined, gluetun);
+    assert.equal(vpnRes.url, 'http://gluetun:8080');
+    assert.equal(vpnRes.networkStatus, 'shared-network');
   });
 });
 
@@ -509,5 +566,85 @@ describe('docker-discovery & 1-click auto-config routes', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('discovers Unraid Binhex PlexPass, Gluetun VPN sidecar, and flags /mnt/user vs /mnt/cache hardlink mismatch', async () => {
+    const containers: DockerContainerSummary[] = [
+      { Id: 'muse-unraid', Names: ['/Muse360'], Image: 'ghcr.io/adamtaylor152/muse:latest', State: 'running' },
+      { Id: 'gluetun-1', Names: ['/gluetun'], Image: 'qmcgaw/gluetun:latest', State: 'running' },
+      { Id: 'qbt-vpn', Names: ['/qbittorrent'], Image: 'lscr.io/linuxserver/qbittorrent:latest', State: 'running' },
+      { Id: 'plex-binhex', Names: ['/binhex-plexpass'], Image: 'binhex/arch-plexpass:latest', State: 'running' },
+      { Id: 'sab-cache', Names: ['/binhex-sabnzbdvpn'], Image: 'binhex/arch-sabnzbdvpn:latest', State: 'running' },
+    ];
+    const inspects: Record<string, DockerContainerInspect> = {
+      'muse-unraid': {
+        Id: 'muse-unraid',
+        Name: '/Muse360',
+        Config: { Image: 'ghcr.io/adamtaylor152/muse:latest' },
+        NetworkSettings: { Networks: { proxynet: { IPAddress: '172.18.0.2', Gateway: '172.18.0.1' } } },
+        Mounts: [{ Type: 'bind', Source: '/mnt/user/data', Destination: '/media', RW: true }],
+      },
+      'gluetun-1': {
+        Id: 'gluetun-1',
+        Name: '/gluetun',
+        NetworkSettings: { Networks: { proxynet: { IPAddress: '172.18.0.3' } } },
+      },
+      'qbt-vpn': {
+        Id: 'qbt-vpn',
+        Name: '/qbittorrent',
+        HostConfig: { NetworkMode: 'container:gluetun-1' },
+        NetworkSettings: { Networks: {} },
+        Mounts: [{ Type: 'bind', Source: '/mnt/user/data/torrents', Destination: '/downloads', RW: true }],
+      },
+      'plex-binhex': {
+        Id: 'plex-binhex',
+        Name: '/binhex-plexpass',
+        NetworkSettings: { Networks: { br0: { IPAddress: '192.168.1.50' } } },
+        Mounts: [{ Type: 'bind', Source: '/mnt/user/data/movies', Destination: '/media/movies', RW: true }],
+      },
+      'sab-cache': {
+        Id: 'sab-cache',
+        Name: '/binhex-sabnzbdvpn',
+        NetworkSettings: { Networks: { proxynet: { IPAddress: '172.18.0.5' } } },
+        Mounts: [{ Type: 'bind', Source: '/mnt/cache/data/usenet', Destination: '/data', RW: true }],
+      },
+    };
+    const archives: Record<string, Buffer> = {
+      '/containers/plex-binhex/archive?path=%2Fconfig%2FPlex%20Media%20Server%2FPreferences.xml': makeTar(
+        'Preferences.xml',
+        '<Preferences FriendlyName="Unraid Plex" PlexOnlineToken="UNRAID_PLEX_SECRET"/>',
+      ),
+      '/containers/sab-cache/archive?path=%2Fconfig%2Fsabnzbd.ini': makeTar(
+        'sabnzbd.ini',
+        '[misc]\napi_key = UNRAID_SAB_SECRET\nport = 8080\n',
+      ),
+    };
+    const transport: DockerTransport = {
+      async getJson<T>(path: string): Promise<T> {
+        if (path === '/containers/json') return containers as T;
+        const m = /^\/containers\/([^/]+)\/json$/.exec(path);
+        if (m && inspects[decodeURIComponent(m[1]!)]) return inspects[decodeURIComponent(m[1]!)] as T;
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async getBuffer(path: string): Promise<Buffer | null> {
+        return archives[path] ?? null;
+      },
+    };
+
+    const report = await discoverDockerStack(db, { transport, selfHostname: 'muse-unraid' });
+    assert.equal(report.available, true);
+    const qbt = report.apps.find((a) => a.kind === 'qbittorrent')!;
+    assert.equal(qbt.url, 'http://gluetun:8080');
+    assert.equal(qbt.networkStatus, 'shared-network');
+    assert.equal(qbt.mounts[0]?.musePath, '/media/torrents');
+
+    const plex = report.apps.find((a) => a.kind === 'plex')!;
+    assert.equal(plex.name, 'Unraid Plex');
+    assert.equal(plex.authStatus, 'key-extracted');
+    assert.equal(plex.url, 'http://192.168.1.50:32400');
+
+    // Flags /mnt/user vs /mnt/cache mismatch AND br0 custom network guidance
+    assert.ok(report.dockerComposeFixes.some((f) => f.title.includes('/mnt/user vs /mnt/cache')));
+    assert.ok(report.dockerComposeFixes.some((f) => f.title.includes('br0')));
   });
 });

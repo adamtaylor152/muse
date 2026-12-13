@@ -431,23 +431,23 @@ const APP_SPECS: {
   { kind: 'tautulli', category: 'import', name: 'Tautulli', defaultPort: 8181, match: /(?:^|[\/_-])tautulli(?:$|[\/_:-])/i },
   { kind: 'prowlarr', category: 'indexer', name: 'Prowlarr', defaultPort: 9696, match: /(?:^|[\/_-])prowlarr(?:$|[\/_:-])/i },
   { kind: 'jackett', category: 'indexer', name: 'Jackett', defaultPort: 9117, match: /(?:^|[\/_-])jackett(?:$|[\/_:-])/i },
-  { kind: 'plex', category: 'server', name: 'Plex Media Server', defaultPort: 32400, match: /(?:^|[\/_-])(?:plex|plexms|pms-docker|plex-media-server)(?:$|[\/_:-])/i },
+  { kind: 'plex', category: 'server', name: 'Plex Media Server', defaultPort: 32400, match: /(?:^|[\/_-])(?:plex(?:pass|ms)?|pms-docker|plex-media-server)(?:$|[\/_:-])/i },
   { kind: 'jellyfin', category: 'server', name: 'Jellyfin', defaultPort: 8096, match: /(?:^|[\/_-])jellyfin(?:$|[\/_:-])/i },
   { kind: 'emby', category: 'server', name: 'Emby', defaultPort: 8096, match: /(?:^|[\/_-])emby(?:server)?(?:$|[\/_:-])/i },
   { kind: 'subsonic', category: 'server', name: 'Navidrome', defaultPort: 4533, match: /(?:^|[\/_-])navidrome(?:$|[\/_:-])/i },
-  { kind: 'qbittorrent', category: 'client', name: 'qBittorrent', defaultPort: 8080, match: /(?:^|[\/_-])(?:qbittorrent|qbit|qbittorrentvpn|qbittorrentnox)(?:$|[\/_:-])/i },
-  { kind: 'sabnzbd', category: 'client', name: 'SABnzbd', defaultPort: 8080, match: /(?:^|[\/_-])sabnzbd(?:vpn)?(?:$|[\/_:-])/i },
+  { kind: 'qbittorrent', category: 'client', name: 'qBittorrent', defaultPort: 8080, match: /(?:^|[\/_-])(?:qbittorrent(?:[-_]?(?:vpn|nox))?|qbit)(?:$|[\/_:-])/i },
+  { kind: 'sabnzbd', category: 'client', name: 'SABnzbd', defaultPort: 8080, match: /(?:^|[\/_-])sabnzbd(?:[-_]?vpn)?(?:$|[\/_:-])/i },
   { kind: 'nzbget', category: 'client', name: 'NZBGet', defaultPort: 6789, match: /(?:^|[\/_-])nzbget(?:$|[\/_:-])/i },
-  { kind: 'transmission', category: 'client', name: 'Transmission', defaultPort: 9091, match: /(?:^|[\/_-])transmission(?:vpn)?(?:$|[\/_:-])/i },
-  { kind: 'deluge', category: 'client', name: 'Deluge', defaultPort: 8112, match: /(?:^|[\/_-])deluge(?:vpn)?(?:$|[\/_:-])/i },
-  { kind: 'rtorrent', category: 'client', name: 'rTorrent', defaultPort: 8000, match: /(?:^|[\/_-])(?:rtorrent|rutorrent)(?:vpn)?(?:$|[\/_:-])/i },
+  { kind: 'transmission', category: 'client', name: 'Transmission', defaultPort: 9091, match: /(?:^|[\/_-])transmission(?:[-_]?(?:open)?vpn)?(?:$|[\/_:-])/i },
+  { kind: 'deluge', category: 'client', name: 'Deluge', defaultPort: 8112, match: /(?:^|[\/_-])deluge(?:[-_]?vpn)?(?:$|[\/_:-])/i },
+  { kind: 'rtorrent', category: 'client', name: 'rTorrent', defaultPort: 8000, match: /(?:^|[\/_-])(?:rtorrent|rutorrent)(?:[-_]?vpn)?(?:$|[\/_:-])/i },
   { kind: 'slskd', category: 'client', name: 'Soulseek (slskd)', defaultPort: 5030, match: /(?:^|[\/_-])slskd(?:$|[\/_:-])/i },
 ];
 
 export function classifyDockerContainer(image: string, containerName: string): (typeof APP_SPECS)[number] | null {
-  // Never match postgres/redis/gluetun/proxy sidecars or Muse itself.
+  // Never match postgres/redis/gluetun/wireguard/proxy sidecars or Muse itself.
   const imgNoTag = image.split('@')[0]!.split(':')[0]!;
-  if (/(?:^|[\/_-])(muse|postgres|postgresql|redis|mariadb|mysql|flaresolverr|gluetun|socket-proxy)(?:$|[\/_-])/i.test(imgNoTag)) {
+  if (/(?:^|[\/_-])(muse|muse360|postgres|postgresql|redis|mariadb|mysql|flaresolverr|gluetun|wireguard|nordlynx|socket-proxy)(?:$|[\/_-])/i.test(imgNoTag)) {
     return null;
   }
   for (const spec of APP_SPECS) {
@@ -587,7 +587,9 @@ async function extractAppConfig(
   }
 
   if (spec.kind === 'jackett') {
-    const raw = await readContainerFile(transport, id, '/config/Jackett/ServerConfig.json');
+    const raw =
+      (await readContainerFile(transport, id, '/config/Jackett/ServerConfig.json'))
+      ?? (await readContainerFile(transport, id, '/config/ServerConfig.json'));
     if (raw) {
       const parsed = parseJackettConfigJson(raw);
       return { ...parsed, hint: parsed.apiKey ? 'API key read from ServerConfig.json' : 'Enter Jackett API key' };
@@ -596,7 +598,9 @@ async function extractAppConfig(
   }
 
   if (spec.kind === 'sabnzbd') {
-    const ini = await readContainerFile(transport, id, '/config/sabnzbd.ini');
+    const ini =
+      (await readContainerFile(transport, id, '/config/sabnzbd.ini'))
+      ?? (await readContainerFile(transport, id, '/config/config/sabnzbd.ini'));
     if (ini) {
       const parsed = parseSabnzbdIni(ini);
       return {
@@ -604,14 +608,16 @@ async function extractAppConfig(
         port: parsed.port,
         urlBase: parsed.urlBase,
         downloadDir: parsed.completeDir,
-        hint: parsed.apiKey ? 'API key read from /config/sabnzbd.ini' : 'Enter SABnzbd API key',
+        hint: parsed.apiKey ? 'API key read from sabnzbd.ini' : 'Enter SABnzbd API key',
       };
     }
     return { hint: 'Enter SABnzbd API key' };
   }
 
   if (spec.kind === 'nzbget') {
-    const conf = await readContainerFile(transport, id, '/config/nzbget.conf');
+    const conf =
+      (await readContainerFile(transport, id, '/config/nzbget.conf'))
+      ?? (await readContainerFile(transport, id, '/config/config/nzbget.conf'));
     if (conf) {
       const parsed = parseNzbgetConf(conf);
       return {
@@ -619,18 +625,19 @@ async function extractAppConfig(
         password: parsed.password,
         port: parsed.port,
         downloadDir: parsed.destDir,
-        hint: parsed.password ? 'Credentials read from /config/nzbget.conf' : 'Enter NZBGet ControlPassword',
+        hint: parsed.password ? 'Credentials read from nzbget.conf' : 'Enter NZBGet ControlPassword',
       };
     }
     return { hint: 'Enter NZBGet credentials' };
   }
 
   if (spec.kind === 'qbittorrent') {
-    const webPortEnv = env.get('WEBUI_PORT') ?? env.get('QBT_WEBUI_PORT');
-    const envPort = webPortEnv && /^\d+$/.test(webPortEnv) ? Number(webPortEnv) : undefined;
+    const rawPorts = env.get('WEBUI_PORT') ?? env.get('QBT_WEBUI_PORT') ?? env.get('WEBUI_PORTS')?.split(',')[0]?.split('/')[0];
+    const envPort = rawPorts && /^\d+$/.test(rawPorts.trim()) ? Number(rawPorts.trim()) : undefined;
     const conf =
       (await readContainerFile(transport, id, '/config/qBittorrent/qBittorrent.conf'))
-      ?? (await readContainerFile(transport, id, '/config/qBittorrent/config/qBittorrent.conf'));
+      ?? (await readContainerFile(transport, id, '/config/qBittorrent/config/qBittorrent.conf'))
+      ?? (await readContainerFile(transport, id, '/config/config/qBittorrent.conf'));
     if (conf) {
       const parsed = parseQbittorrentConf(conf);
       const bypass = parsed.localHostAuth === false || parsed.whitelistEnabled === true;
@@ -649,28 +656,32 @@ async function extractAppConfig(
   }
 
   if (spec.kind === 'transmission') {
-    const raw = await readContainerFile(transport, id, '/config/settings.json');
+    const envUser = env.get('USER') ?? env.get('TRANSMISSION_RPC_USERNAME');
+    const envPass = env.get('PASS') ?? env.get('TRANSMISSION_RPC_PASSWORD');
+    const raw =
+      (await readContainerFile(transport, id, '/config/settings.json'))
+      ?? (await readContainerFile(transport, id, '/data/transmission-home/settings.json'));
     if (raw) {
       const parsed = parseTransmissionSettings(raw);
       return {
-        username: parsed.username ?? env.get('USER'),
-        password: env.get('PASS'),
+        username: parsed.username ?? envUser,
+        password: envPass,
         port: parsed.port,
         downloadDir: parsed.downloadDir,
         authRequired: parsed.authRequired,
         authBypass: parsed.authRequired === false,
         hint: parsed.authRequired === false
           ? 'RPC auth disabled — ready to connect'
-          : env.get('PASS')
+          : envPass
             ? 'Credentials found in container env'
             : 'Enter Transmission RPC password',
       };
     }
     return {
-      username: env.get('USER'),
-      password: env.get('PASS'),
-      authRequired: !env.get('PASS'),
-      hint: env.get('PASS') ? 'Credentials found in container env' : 'Enter Transmission credentials',
+      username: envUser,
+      password: envPass,
+      authRequired: !envPass,
+      hint: envPass ? 'Credentials found in container env' : 'Enter Transmission credentials',
     };
   }
 
@@ -683,7 +694,11 @@ async function extractAppConfig(
   }
 
   if (spec.kind === 'plex') {
-    const xml = await readContainerFile(transport, id, '/config/Library/Application Support/Plex Media Server/Preferences.xml');
+    // Support LinuxServer/official, Binhex (/config/Plex Media Server/...), and Hotio (/config/Preferences.xml).
+    const xml =
+      (await readContainerFile(transport, id, '/config/Library/Application Support/Plex Media Server/Preferences.xml'))
+      ?? (await readContainerFile(transport, id, '/config/Plex Media Server/Preferences.xml'))
+      ?? (await readContainerFile(transport, id, '/config/Preferences.xml'));
     if (xml) {
       const parsed = parsePlexPreferencesXml(xml);
       return {
@@ -696,7 +711,9 @@ async function extractAppConfig(
   }
 
   if (spec.kind === 'seerr') {
-    const mapped = findConfigPathInMuse(selfMounts, insp.Mounts ?? [], '/app/config');
+    const mapped =
+      findConfigPathInMuse(selfMounts, insp.Mounts ?? [], '/app/config')
+      ?? findConfigPathInMuse(selfMounts, insp.Mounts ?? [], '/config');
     return {
       configPathInMuse: mapped ?? undefined,
       hint: mapped ? `Config folder reachable at ${mapped}` : 'Mount Seerr’s /app/config into Muse to import requests',
@@ -714,31 +731,52 @@ async function extractAppConfig(
   return { hint: `Detected ${spec.name} container` };
 }
 
-function resolvePeerUrl(
+const MACVLAN_NET_RE = /^(?:br|bond|eth|vhost)\d+(?:\.\d+)?$/i;
+const UNRAID_STORAGE_PREFIX_RE = /^\/mnt\/(user|user0|cache|disk\d+|remotes)\/([^/]+)(?:\/(.*))?$/i;
+
+function unraidShareInfo(hostPath: string): { root: string; share: string; tail: string } | null {
+  const m = normHostPath(hostPath).match(UNRAID_STORAGE_PREFIX_RE);
+  if (!m) return null;
+  return { root: `/mnt/${m[1]!.toLowerCase()}`, share: m[2]!, tail: m[3] ?? '' };
+}
+
+export function resolvePeerUrl(
   selfInsp: DockerContainerInspect | null,
   peerInsp: DockerContainerInspect,
   port: number,
   urlBase?: string,
+  networkHolderInsp?: DockerContainerInspect | null,
 ): { url: string | null; networkStatus: DiscoveredDockerApp['networkStatus']; sharedNetworks: string[]; peerNetworks: string[] } {
-  const peerName = peerInsp.Name.replace(/^\/+/, '');
+  // For VPN sidecars (`--net=container:gluetun` / `container:<id>`), inspect the parent container's network stack.
+  const netInsp = networkHolderInsp ?? peerInsp;
+  const peerName = netInsp.Name.replace(/^\/+/, '');
   const selfNets = selfInsp?.NetworkSettings?.Networks ?? {};
-  const peerNets = peerInsp.NetworkSettings?.Networks ?? {};
+  const peerNets = netInsp.NetworkSettings?.Networks ?? {};
   const selfNetNames = Object.keys(selfNets);
   const peerNetNames = Object.keys(peerNets);
   const sharedNetworks = selfNetNames.filter((n) => n in peerNets);
   const suffix = urlBase ? `/${urlBase.replace(/^\/+|\/+$/g, '')}` : '';
 
   const selfHostMode = selfInsp?.HostConfig?.NetworkMode === 'host' || selfNetNames.includes('host');
-  const peerHostMode = peerInsp.HostConfig?.NetworkMode === 'host' || peerNetNames.includes('host');
+  const peerHostMode = netInsp.HostConfig?.NetworkMode === 'host' || peerNetNames.includes('host');
 
   if (selfHostMode && peerHostMode) {
     return { url: `http://127.0.0.1:${port}${suffix}`, networkStatus: 'same-host', sharedNetworks: ['host'], peerNetworks: peerNetNames };
   }
 
   // Prefer user-defined shared bridge network (Docker embedded DNS resolves container name reliably).
-  const customShared = sharedNetworks.find((n) => n !== 'bridge' && n !== 'host' && n !== 'none');
-  if (customShared) {
+  // Note: Unraid macvlan/ipvlan networks (br0, bond0, eth0, vhost0) do NOT provide container-name DNS — use static IP!
+  const customBridgeShared = sharedNetworks.find((n) => n !== 'bridge' && n !== 'host' && n !== 'none' && !MACVLAN_NET_RE.test(n));
+  if (customBridgeShared) {
     return { url: `http://${peerName}:${port}${suffix}`, networkStatus: 'shared-network', sharedNetworks, peerNetworks: peerNetNames };
+  }
+
+  const macvlanShared = sharedNetworks.find((n) => MACVLAN_NET_RE.test(n));
+  if (macvlanShared) {
+    const ip = peerNets[macvlanShared]?.IPAddress;
+    if (ip) {
+      return { url: `http://${ip}:${port}${suffix}`, networkStatus: 'shared-network', sharedNetworks, peerNetworks: peerNetNames };
+    }
   }
 
   // Both on default `bridge`: Docker default bridge has no container-name DNS, so use container IP!
@@ -749,8 +787,8 @@ function resolvePeerUrl(
     }
   }
 
-  // Check if peer exposes a host-published port and use gateway IP (reachable from bridge containers on Linux/Docker Desktop).
-  const portBinding = peerInsp.NetworkSettings?.Ports?.[`${port}/tcp`]?.[0];
+  // Check if peer exposes a host-published port and use gateway IP (reachable from bridge containers on Linux/Unraid/Docker Desktop).
+  const portBinding = netInsp.NetworkSettings?.Ports?.[`${port}/tcp`]?.[0];
   const hostPort = portBinding?.HostPort ? Number(portBinding.HostPort) : undefined;
   const selfGateway = Object.values(selfNets).map((n) => n.Gateway).find(Boolean);
   if (hostPort && selfGateway) {
@@ -758,6 +796,17 @@ function resolvePeerUrl(
   }
   if (peerHostMode && selfGateway) {
     return { url: `http://${selfGateway}:${port}${suffix}`, networkStatus: 'same-host', sharedNetworks, peerNetworks: peerNetNames };
+  }
+
+  // Unraid custom br0/ipvlan static LAN IP: reachable when "Host access to custom networks" is enabled or from host mode.
+  const peerMacvlanNet = peerNetNames.find((n) => MACVLAN_NET_RE.test(n) && peerNets[n]?.IPAddress);
+  if (peerMacvlanNet && peerNets[peerMacvlanNet]?.IPAddress) {
+    return {
+      url: `http://${peerNets[peerMacvlanNet]!.IPAddress}:${port}${suffix}`,
+      networkStatus: selfHostMode ? 'published-port' : 'separate-network',
+      sharedNetworks,
+      peerNetworks: peerNetNames,
+    };
   }
 
   return {
@@ -780,7 +829,7 @@ function findSelfContainer(list: DockerContainerSummary[], selfHostname: string)
   });
 }
 
-function commonHostParent(paths: string[]): string | null {
+export function commonHostParent(paths: string[]): string | null {
   const clean = paths.map(normHostPath).filter((p) => p && p !== '/');
   if (!clean.length) return null;
   const split = clean.map((p) => p.split('/').filter(Boolean));
@@ -790,7 +839,13 @@ function commonHostParent(paths: string[]): string | null {
     if (split.every((s) => s[i] === first[i])) common.push(first[i]!);
     else break;
   }
-  return common.length >= 2 ? `/${common.join('/')}` : null;
+  if (common.length < 2) return null;
+  const candidate = `/${common.join('/')}`;
+  // Never recommend mounting all of Unraid's /mnt/user, /mnt/cache, /mnt/user0, /mnt/disk*, /mnt/remotes
+  // or Synology's /volume1 root (which exposes appdata, system, domains, etc.).
+  if (/^\/mnt\/(?:user|user0|cache|disk\d+|remotes)$/i.test(candidate)) return null;
+  if (/^\/volume\d+$/i.test(candidate)) return null;
+  return candidate;
 }
 
 /** Discovers sibling media, *arr, indexer, and downloader containers via Docker Engine API (read-only). */
@@ -863,6 +918,30 @@ export async function discoverDockerStack(
 
   const apps: DiscoveredDockerApp[] = [];
   const allMissingMounts: { appName: string; hostSource: string; peerPath: string; recommendedMusePath: string }[] = [];
+  const unraidMixedRoots: { appName: string; share: string; peerSource: string; museSource: string }[] = [];
+  const networkHolderCache = new Map<string, DockerContainerInspect | null>();
+
+  const resolveNetworkHolder = async (insp: DockerContainerInspect): Promise<DockerContainerInspect | null> => {
+    const mode = insp.HostConfig?.NetworkMode ?? '';
+    if (!mode.startsWith('container:')) return null;
+    const ref = mode.slice('container:'.length).trim();
+    if (!ref) return null;
+    if (networkHolderCache.has(ref)) return networkHolderCache.get(ref) ?? null;
+    const match = containers.find(
+      (x) =>
+        x.Id === ref
+        || x.Id.startsWith(ref)
+        || (x.Names ?? []).some((n) => n.replace(/^\/+/, '') === ref),
+    );
+    const holderId = match?.Id ?? ref;
+    const holder = await transport.getJson<DockerContainerInspect>(`/containers/${encodeURIComponent(holderId)}/json`).catch(() => null);
+    networkHolderCache.set(ref, holder);
+    return holder;
+  };
+
+  const selfMediaBinds = selfMounts
+    .filter((m) => m.Type === 'bind' && m.Source && m.Destination && !CONFIG_DEST_RE.test(m.Destination))
+    .map((m) => ({ source: normHostPath(m.Source), dest: normHostPath(m.Destination), unraid: unraidShareInfo(m.Source) }));
 
   for (const c of containers) {
     if (selfSummary && c.Id === selfSummary.Id) continue;
@@ -873,13 +952,29 @@ export async function discoverDockerStack(
     const insp = await transport.getJson<DockerContainerInspect>(`/containers/${encodeURIComponent(c.Id)}/json`).catch(() => null);
     if (!insp) continue;
 
+    const networkHolder = await resolveNetworkHolder(insp);
     const extracted = await extractAppConfig(transport, spec, insp, selfMounts);
     const port = extracted.port ?? spec.defaultPort;
-    const { url, networkStatus, sharedNetworks, peerNetworks } = resolvePeerUrl(selfInsp, insp, port, extracted.urlBase);
+    const { url, networkStatus, sharedNetworks, peerNetworks } = resolvePeerUrl(selfInsp, insp, port, extracted.urlBase, networkHolder);
     const { mounts, missingMounts } = computeMountMappings(selfMounts, insp.Mounts ?? []);
 
+    // Detect Unraid FUSE (/mnt/user/<share>) vs direct pool/disk (/mnt/cache/<share>, /mnt/user0/<share>, /mnt/diskN/<share>) mismatches.
     for (const mm of missingMounts) {
       allMissingMounts.push({ appName: extracted.instanceName || spec.name, ...mm });
+      const peerUnraid = unraidShareInfo(mm.hostSource);
+      if (peerUnraid) {
+        const sameShareSelf = selfMediaBinds.find(
+          (sb) => sb.unraid && sb.unraid.share.toLowerCase() === peerUnraid.share.toLowerCase() && sb.unraid.root !== peerUnraid.root,
+        );
+        if (sameShareSelf) {
+          unraidMixedRoots.push({
+            appName: extracted.instanceName || spec.name,
+            share: peerUnraid.share,
+            peerSource: mm.hostSource,
+            museSource: sameShareSelf.source,
+          });
+        }
+      }
     }
 
     let authStatus: DiscoveredDockerApp['authStatus'] = 'needs-api-key';
@@ -961,15 +1056,51 @@ export async function discoverDockerStack(
     }
   }
 
+  // Unraid-specific hardlink diagnostics:
+  // 1. Mixing /mnt/user/<share> (shfs FUSE) with /mnt/cache/<share> or /mnt/user0/<share> breaks hardlinks (EXDEV).
+  if (unraidMixedRoots.length > 0) {
+    const first = unraidMixedRoots[0]!;
+    const canonical = `/mnt/user/${first.share}`;
+    dockerComposeFixes.push({
+      title: `Unraid hardlink mismatch on share “${first.share}” (/mnt/user vs /mnt/cache or /mnt/user0)`,
+      detail: `Muse 360 mounts ${first.museSource}, while ${[...new Set(unraidMixedRoots.map((x) => x.appName))].join(', ')} mount${unraidMixedRoots.length === 1 ? 's' : ''} ${first.peerSource}. Mixing /mnt/user (FUSE) with /mnt/cache or /mnt/user0 crosses filesystem boundaries and forces slow full copies instead of instant hardlinks.`,
+      composeSnippet: `# Use the same Unraid host path across Muse 360 and ${first.appName}:\n- ${canonical}:/media`,
+      unraidHint: `On Unraid, set Host Path to ${canonical} on BOTH Muse360 and ${first.appName} (avoid mixing /mnt/user and /mnt/cache or /mnt/user0).`,
+    });
+  }
+
+  // 2. Separate /mnt/user/* mounts on Muse itself (e.g. /mnt/user/movies + /mnt/user/downloads) cannot hardlink across bind mounts.
+  const selfUnraidShares = selfMediaBinds.filter((b) => b.unraid && b.unraid.root === '/mnt/user');
+  if (selfUnraidShares.length >= 2) {
+    const distinctShares = [...new Set(selfUnraidShares.map((b) => b.unraid!.share))];
+    if (distinctShares.length >= 2) {
+      dockerComposeFixes.push({
+        title: 'Unraid hardlink tip: combine separate /mnt/user shares under one parent share',
+        detail: `Muse 360 has ${distinctShares.length} separate Unraid share mounts (${distinctShares.map((s) => `/mnt/user/${s}`).join(', ')}). Linux/Docker cannot create hardlinks across separate bind mounts — imports will copy instead of hardlinking.`,
+        composeSnippet: `# Recommended TRaSH Guides Unraid layout (one unified share):\n- /mnt/user/data:/media\n# With subfolders: /mnt/user/data/torrents, /mnt/user/data/usenet, /mnt/user/data/media/{movies,tv,music}`,
+        unraidHint: 'For instant zero-space hardlinks on Unraid, place downloads and media under one share (e.g. /mnt/user/data) and map /mnt/user/data → /media across Muse360 and your download clients.',
+      });
+    }
+  }
+
   const isolatedApps = apps.filter((a) => a.networkStatus === 'separate-network');
   if (isolatedApps.length > 0 && selfInsp) {
     const targetNet = isolatedApps[0]!.peerNetworks.find((n) => n !== 'bridge' && n !== 'host' && n !== 'none') ?? isolatedApps[0]!.peerNetworks[0];
     if (targetNet) {
+      const isMacvlan = MACVLAN_NET_RE.test(targetNet);
       dockerComposeFixes.push({
-        title: `Connect Muse 360 to Docker network “${targetNet}”`,
-        detail: `${isolatedApps.map((a) => a.name).join(', ')} run on Docker network “${targetNet}”, which Muse 360 is not attached to.`,
-        composeSnippet: `services:\n  muse:\n    networks:\n      - default\n      - ${targetNet}\n\nnetworks:\n  ${targetNet}:\n    external: true`,
-        unraidHint: `On Unraid, set Muse360’s Network Type to “${targetNet}” so it can reach ${isolatedApps.map((a) => a.containerName).join(', ')} by container name.`,
+        title: isMacvlan
+          ? `Unraid custom network “${targetNet}” detected for ${isolatedApps.map((a) => a.name).join(', ')}`
+          : `Connect Muse 360 to Docker network “${targetNet}”`,
+        detail: isMacvlan
+          ? `${isolatedApps.map((a) => a.name).join(', ')} use Unraid’s custom ${targetNet} (macvlan/ipvlan) network. Enable “Host access to custom networks” in Unraid Settings → Docker (or move containers to a shared custom bridge network).`
+          : `${isolatedApps.map((a) => a.name).join(', ')} run on Docker network “${targetNet}”, which Muse 360 is not attached to.`,
+        composeSnippet: isMacvlan
+          ? `# Unraid Settings -> Docker -> Host access to custom networks: Enabled\n# Or attach all media containers to one custom bridge network (e.g. docker network create media_net)`
+          : `services:\n  muse:\n    networks:\n      - default\n      - ${targetNet}\n\nnetworks:\n  ${targetNet}:\n    external: true`,
+        unraidHint: isMacvlan
+          ? `On Unraid, either enable “Host access to custom networks” (Settings → Docker) so bridge containers can reach ${targetNet} IPs, or set Network Type on Muse360 and your apps to a shared custom bridge.`
+          : `On Unraid, set Muse360’s Network Type to “${targetNet}” so it can reach ${isolatedApps.map((a) => a.containerName).join(', ')} by container name.`,
       });
     }
   }

@@ -75,12 +75,25 @@ else
   fi
 fi
 
-# 6. If /var/run/docker.sock is mounted with a non-root docker group GID, grant supplementary group access
-#    so 1-click Docker auto-setup works out of the box on Linux/Unraid without manual group_add.
+# 6. If /var/run/docker.sock is mounted, grant supplementary group access when needed so 1-click Docker
+#    auto-setup works out of the box on Linux (docker GID e.g. 999/281) and Unraid (root:root 0660)
+#    without manual group_add — and drops automatically once the socket mount is removed after setup.
 if [ -S /var/run/docker.sock ]; then
   SOCK_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo '')"
+  SOCK_MODE="$(stat -c '%a' /var/run/docker.sock 2>/dev/null || echo '')"
   case "$SOCK_GID" in
-    ''|0|*[!0-9]*) ;;
+    ''|*[!0-9]*) ;;
+    0)
+      # Unraid 6.12/7.0 & Docker Desktop expose /var/run/docker.sock as root:root 0660.
+      # Only add supplementary group 0 when the socket is not already world-accessible (666/777).
+      OTHER_PERM="$(printf '%s' "$SOCK_MODE" | awk '{ print substr($0, length($0), 1) }')"
+      if [ "$TARGET_GID" != "0" ] && [ "$OTHER_PERM" != "6" ] && [ "$OTHER_PERM" != "7" ]; then
+        SOCK_GROUP="$(awk -F: '$3 == 0 { print $1; exit }' /etc/group || true)"
+        if [ -n "$SOCK_GROUP" ]; then
+          usermod -aG "$SOCK_GROUP" "$RUN_USER" 2>/dev/null || true
+        fi
+      fi
+      ;;
     *)
       if [ "$SOCK_GID" != "$TARGET_GID" ]; then
         SOCK_GROUP="$(awk -F: -v gid="$SOCK_GID" '$3 == gid { print $1; exit }' /etc/group || true)"
