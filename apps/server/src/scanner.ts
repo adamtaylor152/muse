@@ -7,6 +7,7 @@ import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
 import { upsertWork, type Alias } from './library.ts';
 import {
+  canonicalize,
   compileIgnorePatterns,
   extractEmbeddedIds,
   extractFolderMeta,
@@ -42,7 +43,7 @@ export function folderAliases(name: string, kind: RootFolder['kind']): Alias[] {
   return extractEmbeddedIds(name, kind);
 }
 
-const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
+const norm = (s: string) => canonicalize(s).replace(/^the\s+/, '').trim();
 
 /** Title and year from a folder like "The Expanse (2015)" or "Dune.2021.2160p...". */
 export function folderTitle(name: string): { title: string; year?: number } {

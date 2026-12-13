@@ -466,7 +466,21 @@ export async function activeIndexers(db: pg.Pool, mode: SearchMode) {
 
 export const clientFor = (r: IntegrationRow, f?: Fetch) => createDownloadClient(r.implementation, { ...(r.settings as { url: string }), fetch: f });
 
-const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
+const ROMAN_NORM_MAP: Record<string, string> = {
+  ii: '2', iii: '3', iv: '4', v: '5', vi: '6', vii: '7', viii: '8', ix: '9', x: '10', xi: '11', xii: '12',
+};
+const norm = (s: string) =>
+  s
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/^the /, '')
+    .trim()
+    .split(/\s+/)
+    .map((tok, idx) => (idx > 0 && ROMAN_NORM_MAP[tok] ? ROMAN_NORM_MAP[tok]! : tok))
+    .join(' ');
 
 // ---------- Quality target for a work ----------
 /** Version: an extra quality target this work also keeps a copy at (e.g. 4K next to 1080p). Null is the main copy. */
