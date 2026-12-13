@@ -91,9 +91,9 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({
-  db, tmdb, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert,
+  db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert,
 }: {
-  db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; probeFetch?: typeof fetch; dockerTransport?: DockerTransport; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
+  db: pg.Pool; tmdb?: Tmdb; hasDirectTmdbKey?: boolean; fetch?: typeof fetch; probeFetch?: typeof fetch; dockerTransport?: DockerTransport; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
   overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner; allowLoopbackSpeakers?: boolean;
   alexaFetchCert?: (url: string) => Promise<string>;
 }) {
@@ -118,15 +118,33 @@ export function buildApp({
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof HttpError) {
-      // Upstream 404 means the title is gone from TMDB; anything else is an upstream failure.
-      return reply.code(err.status === 404 ? 404 : 502).send({ error: err.status === 404 ? 'Not found on TMDB' : 'TMDB request failed' });
+      // Upstream 404 means the title is gone from TMDB; 429/403 surface clear actionable feedback.
+      if (err.status === 404) return reply.code(404).send({ error: 'Not found on TMDB' });
+      if (err.status === 429) {
+        if (err.retryAfterSec) reply.header('retry-after', String(Math.ceil(err.retryAfterSec)));
+        return reply.code(429).send({
+          error: 'Metadata search is temporarily rate limited. Please wait a moment and try again, or add your own TMDB API key in Settings → Media.',
+        });
+      }
+      if (err.status === 403) {
+        return reply.code(403).send({
+          error: 'Metadata service access is temporarily blocked. Check System → Aggregator or add your own TMDB API key in Settings → Media.',
+        });
+      }
+      return reply.code(502).send({
+        error: err.status === 503
+          ? 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.'
+          : 'TMDB request failed',
+      });
     }
-    const status = (err as { statusCode?: number }).statusCode ?? 500;
+    const e = err as { statusCode?: number; retryAfterSec?: number; message?: string };
+    const status = e.statusCode ?? 500;
+    if (status === 429 && e.retryAfterSec) reply.header('retry-after', String(Math.ceil(e.retryAfterSec)));
     if (status >= 500) {
       app.log.error(err);
-      recordLog('error', 'http', (err as Error).message || 'Internal server error');
+      recordLog('error', 'http', e.message || 'Internal server error');
     }
-    return reply.code(status).send({ error: status >= 500 ? 'Internal error' : (err as Error).message });
+    return reply.code(status).send({ error: status >= 500 ? 'Internal error' : (e.message || 'Request failed') });
   });
 
   const needTmdb = () => {
@@ -269,12 +287,15 @@ export function buildApp({
   };
 
   // Discovery data: the local cache first, then the shared aggregator, then TMDB itself (if this install has a key).
-  const viaAggregator = async <T>(path: string, direct: () => Promise<T>): Promise<T> => {
+  const canDirectTmdb = hasDirectTmdbKey ?? Boolean(tmdb);
+  const viaAggregator = async <T>(path: string, direct: () => Promise<T>, aggOpts?: { headers?: Record<string, string> }): Promise<T> => {
     if (agg) {
       try {
-        return await agg.json<T>(path);
+        return await agg.json<T>(path, undefined, aggOpts);
       } catch (err) {
-        if ((err as { statusCode?: number }).statusCode === 404) throw err;
+        const status = (err as { statusCode?: number }).statusCode;
+        if (status === 404) throw err;
+        if (!canDirectTmdb && (status === 429 || status === 403)) throw err;
       }
     }
     return direct();
@@ -294,7 +315,17 @@ export function buildApp({
     }
     const qs = new URLSearchParams(req.query).toString();
     type Row = { id: number; media_type?: string };
-    const data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(db, `/${path}`, req.query, () => viaAggregator(`/v1/tmdb/${path}${qs ? `?${qs}` : ''}`, () => needTmdb().get(`/${path}`, req.query)));
+    const isInteractiveSearch = path.startsWith('search/');
+    const data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(
+      db,
+      `/${path}`,
+      req.query,
+      () => viaAggregator(
+        `/v1/tmdb/${path}${qs ? `?${qs}` : ''}`,
+        () => needTmdb().get(`/${path}`, req.query, isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' }, attempts: 1 } : undefined),
+        isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' } } : undefined,
+      ),
+    );
     if (!cap) return data;
     // A person's page keeps the person, but only their titles within the cap.
     const cc = data?.combined_credits;

@@ -322,7 +322,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/library-import/:id/export` | Admin. `?format=csv\|json&filter&q`: download filtered scan items (matches, duplicates, unmatched reasons) as RFC-4180 CSV or JSON. |
 | PATCH | `/api/library-import/:id/edits` | Admin. `{ overrides?, removeOverrides?, selected?, perItem?, bulkAction?: select-matched\|keep-best-duplicates\|deselect-all, replace? }`: persist delta edits or bulk selection actions on a session and return refreshed `{ stats, confirmQueueIds }`. |
 | DELETE | `/api/library-import/:id` | Admin. Cancel a running Library Import scan. |
-| GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. |
+| GET | `/api/library-import/search` | Admin. `?kind&q`: live manual match search supporting title, title + year, `tmdb:ID`, `tt…` IMDb IDs, `tvdb:ID`, and MusicBrainz artist names/MBIDs. Reuses local `api_cache` and surfaces upstream `429`/`403`/`502`/`503` errors cleanly. |
 | GET, DELETE | `/api/library-import/ignored` | Admin. List or remove (`?path`) persistently ignored folders skipped by Library Import and background scans. |
 | POST | `/api/library-import/ignore` | Admin. `{ path }`: permanently ignore a folder from Library Import and background root scans. |
 | GET, PUT | `/api/library-import/ignore-patterns` | Admin. List or replace (`{ patterns }`) custom glob ignore patterns (e.g. `*_sample.*`, `Trailers`, `Unsorted*`) skipped by Library Import and background root scans. |

@@ -18,14 +18,20 @@ export class Tmdb {
   }
 
   /** Raw GET for any v3 path, e.g. get('/trending/all/week'). */
-  get<T>(path: string, params: Record<string, string> = {}): Promise<T> {
-    return this.#get<T>(path, params);
+  get<T>(path: string, params: Record<string, string> = {}, opts?: { headers?: Record<string, string>; attempts?: number }): Promise<T> {
+    return this.#get<T>(path, params, opts);
   }
 
-  #get<T>(path: string, params: Record<string, string> = {}): Promise<T> {
+  #get<T>(path: string, params: Record<string, string> = {}, opts?: { headers?: Record<string, string>; attempts?: number }): Promise<T> {
     const bearer = this.#key.startsWith('eyJ');
     const q = new URLSearchParams({ language: this.#language, ...params, ...(bearer ? {} : { api_key: this.#key }) });
-    return requestJson<T>(this.#fetch, `${this.#base}${path}?${q}`, bearer ? { headers: { authorization: `Bearer ${this.#key}` } } : {});
+    const headers: Record<string, string> = { ...(opts?.headers ?? {}), ...(bearer ? { authorization: `Bearer ${this.#key}` } : {}) };
+    return requestJson<T>(
+      this.#fetch,
+      `${this.#base}${path}?${q}`,
+      Object.keys(headers).length ? { headers } : {},
+      opts?.attempts,
+    );
   }
 
   movie(id: number) {
@@ -36,8 +42,8 @@ export class Tmdb {
     return this.#get<{ id: number } & Record<string, unknown>>(`/tv/${id}`, { append_to_response: 'external_ids,alternative_titles,content_ratings,images', include_image_language: 'en,null' });
   }
 
-  find(externalId: string, source: 'imdb_id' | 'tvdb_id') {
-    return this.#get<{ movie_results: { id: number }[]; tv_results: { id: number }[] }>(`/find/${encodeURIComponent(externalId)}`, { external_source: source });
+  find(externalId: string, source: 'imdb_id' | 'tvdb_id', opts?: { headers?: Record<string, string>; attempts?: number }) {
+    return this.#get<{ movie_results: { id: number }[]; tv_results: { id: number }[] }>(`/find/${encodeURIComponent(externalId)}`, { external_source: source }, opts);
   }
 
   /** Which fields of one title changed in a window of at most 14 days. */

@@ -14,6 +14,7 @@ import {
   buildMediaServerIndex,
   canonicalize,
   compileIgnorePatterns,
+  createMatchCache,
   detectDiscRip,
   detectKindHint,
   detectMediaSubfolders,
@@ -1348,4 +1349,103 @@ test('Roman and Arabic sequel numerals match bidirectionally across auto-matchin
   assert.equal(supSearch1[0]?.id, '8536');
   const supSearch2 = await searchCandidates(tmdb, 'movie', 'Superman 2 1980');
   assert.equal(supSearch2[0]?.id, '8536');
+});
+
+test('library-import search surfaces 429/403/503 errors instead of blank [] and bulk matching backs off + reuses local api_cache', { skip }, async () => {
+  await db.query(`delete from api_cache where key like 'tmdb:/search/movie%'`);
+  let mode: '429' | '403' | 'ok' = '429';
+  let hits = 0;
+  const seenPurposes: (string | null)[] = [];
+
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input, init) => {
+      hits++;
+      const hdrs = new Headers(init?.headers);
+      seenPurposes.push(hdrs.get('x-muse-purpose'));
+      const u = new URL(String(input));
+      if (u.pathname === '/3/movie/99999999') {
+        return new Response(JSON.stringify({ status_message: 'Not found' }), { status: 404 });
+      }
+      if (mode === '429') {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '1' },
+        });
+      }
+      if (mode === '403') {
+        return new Response(JSON.stringify({ error: 'Blocked' }), { status: 403 });
+      }
+      const q = (u.searchParams.get('query') ?? '').toLowerCase();
+      if (!q.includes('matrix')) return new Response(JSON.stringify({ results: [] }));
+      return new Response(JSON.stringify({
+        results: [{ id: 603, title: 'The Matrix', release_date: '1999-03-30', popularity: 90, vote_count: 25000 }],
+      }));
+    },
+  });
+
+  const app = buildApp({ db, tmdb });
+  try {
+    // 1. Rate-limited manual search returns HTTP 429 (not HTTP 200 []) with Retry-After and actionable message.
+    const r429 = await app.inject({ url: '/api/library-import/search?kind=movie&q=The+Matrix' });
+    assert.equal(r429.statusCode, 429);
+    assert.equal(r429.headers['retry-after'], '1');
+    assert.match(r429.json().error, /rate limited/i);
+    assert.equal(seenPurposes.at(-1), 'interactive');
+
+    // 2. Blocked upstream returns HTTP 403 instead of blank [].
+    mode = '403';
+    const r403 = await app.inject({ url: '/api/library-import/search?kind=movie&q=The+Matrix' });
+    assert.equal(r403.statusCode, 403);
+    assert.match(r403.json().error, /blocked/i);
+
+    // 3. Direct TMDB ID 404 still returns HTTP 200 [] (genuine "not found", not an error).
+    mode = 'ok';
+    const r404 = await app.inject({ url: '/api/library-import/search?kind=movie&q=tmdb:99999999' });
+    assert.equal(r404.statusCode, 200);
+    assert.deepEqual(r404.json(), []);
+
+    // 4. Successful search is persisted in local api_cache so repeated searches hit Postgres without another upstream call.
+    const beforeCached = hits;
+    const ok1 = await app.inject({ url: '/api/library-import/search?kind=movie&q=The+Matrix' });
+    assert.equal(ok1.statusCode, 200);
+    assert.equal(ok1.json()[0]?.id, '603');
+    assert.equal(hits, beforeCached + 1);
+    const ok2 = await app.inject({ url: '/api/library-import/search?kind=movie&q=The+Matrix' });
+    assert.equal(ok2.statusCode, 200);
+    assert.equal(ok2.json()[0]?.id, '603');
+    assert.equal(hits, beforeCached + 1, 'second search served from local api_cache');
+  } finally {
+    await app.close();
+  }
+
+  // 5. Bulk matching backs off cleanly on 429 and retries once to match instead of marking unmatched.
+  let bulkCalls = 0;
+  const flakyTmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async () => {
+      bulkCalls++;
+      if (bulkCalls === 1) {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '1' },
+        });
+      }
+      return new Response(JSON.stringify({
+        results: [{ id: 157336, title: 'Interstellar', release_date: '2014-11-05', popularity: 120, vote_count: 34000 }],
+      }));
+    },
+  });
+  const cache = createMatchCache({ purpose: 'import', attempts: 1 });
+  const outcome = await matchVideoItem(flakyTmdb, {
+    kind: 'movie',
+    parsedTitle: 'Interstellar',
+    parsedYear: 2014,
+    parsedCountry: null,
+    altTitles: [],
+    embeddedAliases: [],
+    nfoSource: false,
+  }, cache);
+  assert.equal(outcome.match?.id, '157336');
+  assert.equal(bulkCalls, 2, 'bulk matcher backed off on 429 and succeeded on retry');
 });
