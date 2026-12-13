@@ -1,5 +1,5 @@
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
-import { applyChanges, feedSync, tmdbDirectChanges } from './changes.ts';
+import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
 import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, processPendingReleases, searchWork } from './acquire.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
@@ -224,8 +224,25 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         await refreshMetadata(db, tmdb, String(workId));
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 404)) throw err;
-        // Gone from TMDB: flag it (files untouched) instead of retrying forever.
-        const { rows } = await db.query<{ namespace: string; value: string }>(`select namespace, value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`, [workId]);
+        // Gone from TMDB: mark the stale TMDB ID deleted and try automatic recovery via IMDb, TVDB,
+        // or high-confidence title+year match before creating a Needs attention item.
+        const { rows } = await db.query<{ namespace: string; value: string }>(
+          `select namespace, value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`,
+          [workId],
+        );
+        for (const r of rows) {
+          await db.query(
+            `update external_id set status = 'deleted', last_seen = now() where provider = 'tmdb' and namespace = $1 and value = $2`,
+            [r.namespace, r.value],
+          );
+        }
+        const recovered = await rematchWork(db, String(workId), tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
+        if (recovered.status === 'matched') {
+          await refreshMetadata(db, tmdb, String(workId)).catch(() => undefined);
+          return;
+        }
+        if (recovered.status === 'merged' || recovered.status === 'skipped') return;
+        // Automatic recovery didn't find a confident replacement: flag it in Needs attention (files untouched).
         await applyChanges(db, rows.map((r) => ({ kind: 'deleted' as const, provider: 'tmdb', namespace: r.namespace, value: r.value, at: 0 })));
       }
     },

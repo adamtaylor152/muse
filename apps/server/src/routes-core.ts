@@ -8,7 +8,7 @@ import type pg from 'pg';
 import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
 import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
-import { enqueue, events, logActivity, resolve, type AttentionAction } from './jobs.ts';
+import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
@@ -843,15 +843,118 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     return { ok: true };
   });
 
-  app.get('/api/attention', async (req, reply) => {
+  app.get<{ Querystring: { kind?: string; limit?: string; offset?: string } }>('/api/attention', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view attention items' });
+    const kind = req.query.kind && req.query.kind !== 'all' ? req.query.kind : null;
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 200, 500));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
     return (await db.query(
       `select a.id, a.kind, a.tone, a.title, a.detail, a.actions, a.work_id as "workId", a.created_at as "createdAt"
-       from attention a where a.resolved_at is null order by a.tone = 'problem' desc, a.created_at desc`,
+       from attention a
+       where a.resolved_at is null and ($1::text is null or a.kind = $1)
+       order by a.tone = 'problem' desc, a.created_at desc
+       limit $2 offset $3`,
+      [kind, limit, offset],
     )).rows;
   });
 
+  app.get('/api/attention/summary', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view attention items' });
+    const [totalsRes, byKindRes, previewRes] = await Promise.all([
+      db.query<{ total: number; problems: number; info: number }>(
+        `select count(*)::int as total,
+                count(*) filter (where tone = 'problem')::int as problems,
+                count(*) filter (where tone <> 'problem')::int as info
+         from attention where resolved_at is null`,
+      ),
+      db.query<{ kind: string; count: number; tone: 'problem' | 'info' }>(
+        `select kind, count(*)::int as count,
+                case when bool_or(tone = 'problem') then 'problem' else 'info' end as tone
+         from attention where resolved_at is null
+         group by kind
+         order by count desc, kind asc`,
+      ),
+      db.query<{ id: string; kind: string; tone: 'problem' | 'info'; title: string }>(
+        `select id, kind, tone, title from attention
+         where resolved_at is null
+         order by tone = 'problem' desc, created_at desc
+         limit 5`,
+      ),
+    ]);
+    const t = totalsRes.rows[0] ?? { total: 0, problems: 0, info: 0 };
+    return {
+      total: t.total,
+      problems: t.problems,
+      info: t.info,
+      byKind: byKindRes.rows.map((r) => ({
+        ...r,
+        canAutoMatch: r.kind === 'metadata-deleted' || r.kind === 'unmatched-folder',
+      })),
+      preview: previewRes.rows,
+    };
+  });
+
+  app.get('/api/attention/bulk-status', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view bulk rematch status' });
+    const { getBulkAttentionStatus } = await import('./attention-bulk.ts');
+    return getBulkAttentionStatus(db);
+  });
+
+  app.post<{ Body: { kind?: 'metadata-deleted' | 'unmatched-folder' | 'all'; onUnmatched?: 'keep' | 'dismiss' } }>('/api/attention/bulk-rematch', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { enum: ['metadata-deleted', 'unmatched-folder', 'all'] },
+          onUnmatched: { enum: ['keep', 'dismiss'] },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can bulk auto-match attention items' });
+    const { startBulkAttentionRematch } = await import('./attention-bulk.ts');
+    const result = await startBulkAttentionRematch(db, tmdb, {
+      kind: req.body?.kind ?? 'all',
+      onUnmatched: req.body?.onUnmatched ?? 'keep',
+    });
+    if (result.error) return reply.code(400).send({ error: result.error, status: result.status });
+    return result;
+  });
+
+  app.post('/api/attention/bulk-cancel', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can cancel bulk rematch' });
+    const { cancelBulkAttentionRematch } = await import('./attention-bulk.ts');
+    return { ok: true, status: cancelBulkAttentionRematch(db) };
+  });
+
+  app.post<{ Body: { kind?: string } }>('/api/attention/bulk-dismiss', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { type: 'string', minLength: 1, maxLength: 80 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can dismiss attention items' });
+    const kind = req.body?.kind && req.body.kind !== 'all' ? req.body.kind : null;
+    const { rowCount } = await db.query(
+      `update attention set resolved_at = now() where resolved_at is null and ($1::text is null or kind = $1)`,
+      [kind],
+    );
+    const resolved = rowCount ?? 0;
+    if (resolved > 0) {
+      publish('attention', { bulkDismiss: true, kind: kind ?? 'all', resolved });
+      await logActivity(db, { kind: 'attention', message: `Dismissed ${resolved.toLocaleString()} attention item${resolved === 1 ? '' : 's'}${kind ? ` (${kind})` : ''}` });
+    }
+    return { ok: true, resolved };
+  });
+
   app.post<{ Params: { id: string; index: string } }>('/api/attention/:id/actions/:index', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can resolve attention items' });
     const { rows: [a] } = await db.query<{ actions: AttentionAction[]; dedupe_key: string }>(`select actions, dedupe_key from attention where id = $1 and resolved_at is null`, [req.params.id]);
     const action = a?.actions[Number(req.params.index)];
     if (!a || !action) return reply.code(404).send({ error: 'That fix is no longer available' });
@@ -881,7 +984,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     const sessionHash = req.sessionTokenHash;
     const send = (e: { type: string; data: unknown }) => {
       if (closed) return;
-      if (!isAdmin && (e.type === 'log' || e.type === 'attention' || e.type === 'queue' || e.type === 'library-import' || e.type === 'import-queue')) return;
+      if (!isAdmin && (e.type === 'log' || e.type === 'attention' || e.type === 'attention-bulk' || e.type === 'queue' || e.type === 'library-import' || e.type === 'import-queue')) return;
       if (e.type === 'music-connect' && e.data && typeof e.data === 'object' && 'ownerKey' in e.data) {
         const owner = (e.data as { ownerKey?: string | null }).ownerKey;
         if (owner && owner !== 'local' && owner !== viewerKey && !isAdmin) return;

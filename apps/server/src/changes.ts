@@ -3,6 +3,7 @@ import type { ChangeEvent, Tmdb } from '@muse/metadata';
 import { applyAttributePack, type AttributePack } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { createMatchCache, extractFolderMeta, matchVideoItem } from './library-import.ts';
 import { resolveServerAsset } from './paths.ts';
 import { attentionActions, undoActions } from './routes-core.ts';
 
@@ -174,20 +175,117 @@ export async function tmdbDirectChanges(db: pg.Pool, tmdb: Tmdb) {
   await setSetting(db, 'tmdb.changes.since', today);
 }
 
-attentionActions.rematch = async (db, p, tmdb) => {
-  const { rows: [w] } = await db.query<{ title: string; year: number | null; kind: string; imdb: string | null }>(
-    `select w.title, w.year, w.kind, (select value from external_id where work_id = w.id and provider = 'imdb' and status = 'current' limit 1) as imdb from work w where id = $1`, [p.workId],
+export type RematchResult = {
+  status: 'matched' | 'merged' | 'unmatched' | 'skipped';
+  tmdbId?: string;
+  mergedInto?: string;
+  message: string;
+};
+
+/**
+ * Re-matches a work whose TMDB ID was removed/stale using deterministic IMDb/TVDB lookups first,
+ * then high-confidence title+year matching via matchVideoItem. Merges duplicates cleanly when the
+ * newly discovered TMDB ID already belongs to another active work in the library.
+ */
+export async function rematchWork(
+  db: pg.Pool,
+  workId: string,
+  tmdb: Tmdb | undefined,
+  cache?: ReturnType<typeof createMatchCache>,
+  opts: { enqueueRefresh?: boolean } = {},
+): Promise<RematchResult> {
+  if (!tmdb) return { status: 'skipped', message: 'No TMDB client configured.' };
+  const { rows: [w] } = await db.query<{ id: string; title: string; year: number | null; kind: string; status: string }>(
+    `select id, title, year, kind, status from work where id = $1`,
+    [workId],
   );
-  if (!w || !tmdb) return 'Nothing to match.';
-  const type = w.kind === 'movie' ? 'movie' : 'tv';
-  // Prefer the IMDb ID (stable), then title and year.
-  let id = w.imdb ? (type === 'movie' ? (await tmdb.find(w.imdb, 'imdb_id')).movie_results : (await tmdb.find(w.imdb, 'imdb_id')).tv_results)[0]?.id : undefined;
-  if (!id) {
-    const r = await tmdb.get<{ results: { id: number }[] }>(`/search/${type}`, { query: w.title, ...(w.year ? { [type === 'movie' ? 'year' : 'first_air_date_year']: String(w.year) } : {}) });
-    id = r.results[0]?.id;
+  if (!w || w.status === 'merged' || (w.kind !== 'movie' && w.kind !== 'series')) {
+    return { status: 'skipped', message: 'Nothing to match.' };
   }
-  if (!id) return 'No match found on TMDB. Your files are untouched.';
-  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3) on conflict (provider, namespace, value) do nothing`, [type, String(id), p.workId]);
-  await enqueue(db, 'refresh-metadata', { workId: String(p.workId) }, { dedupeKey: `refresh-metadata:${p.workId}` });
-  return `Matched to TMDB ${id}.`;
+  const type = w.kind === 'movie' ? 'movie' : 'tv';
+  const extRows = (await db.query<{ provider: string; namespace: string; value: string; status: string }>(
+    `select provider, namespace, value, status from external_id where work_id = $1`,
+    [workId],
+  )).rows;
+
+  const deletedTmdbIds = new Set(
+    extRows.filter((r) => r.provider === 'tmdb' && r.status === 'deleted').map((r) => r.value),
+  );
+
+  // Step 1: Deterministic ID lookup via IMDb (most stable) then TVDB (critical for Sonarr TV imports).
+  let newId: string | undefined;
+  const lookupOrder = [
+    ...extRows.filter((r) => r.provider === 'imdb' && r.status === 'current').map((r) => ({ source: 'imdb_id' as const, value: r.value })),
+    ...extRows.filter((r) => r.provider === 'tvdb' && r.status === 'current').map((r) => ({ source: 'tvdb_id' as const, value: r.value })),
+    ...extRows.filter((r) => r.provider === 'imdb' && r.status !== 'current').map((r) => ({ source: 'imdb_id' as const, value: r.value })),
+    ...extRows.filter((r) => r.provider === 'tvdb' && r.status !== 'current').map((r) => ({ source: 'tvdb_id' as const, value: r.value })),
+  ];
+  for (const ref of lookupOrder) {
+    try {
+      const found = await tmdb.find(ref.value, ref.source);
+      const hits = type === 'movie' ? found.movie_results : found.tv_results;
+      const valid = hits.find((h) => !deletedTmdbIds.has(String(h.id)));
+      if (valid) {
+        newId = String(valid.id);
+        break;
+      }
+    } catch {
+      // Fall through to next ID or title search.
+    }
+  }
+
+  // Step 2: High-confidence title+year match via matchVideoItem (handles prefixes, numerals, genres, ±1 yr, 429 backoff & api_cache).
+  if (!newId) {
+    const importKind = w.kind === 'movie' ? 'movie' : 'series';
+    const meta = extractFolderMeta(w.title, importKind);
+    const matchCache = cache ?? createMatchCache({ purpose: 'import', attempts: 1 });
+    const outcome = await matchVideoItem(tmdb, {
+      kind: importKind,
+      parsedTitle: meta.title || w.title,
+      parsedYear: w.year ?? meta.year,
+      parsedCountry: meta.country,
+      altTitles: meta.altTitles,
+      embeddedAliases: [],
+      nfoSource: false,
+    }, matchCache);
+    if ((outcome.confidence === 'exact' || outcome.confidence === 'high') && outcome.match && !deletedTmdbIds.has(outcome.match.id)) {
+      newId = outcome.match.id;
+    } else if (outcome.match && deletedTmdbIds.has(outcome.match.id)) {
+      const alt = outcome.alternatives.find((c) => c.score >= 88 && !deletedTmdbIds.has(c.id));
+      if (alt) newId = alt.id;
+    }
+  }
+
+  if (!newId) return { status: 'unmatched', message: 'No match found on TMDB. Your files are untouched.' };
+
+  // Step 3: If another active work already owns this TMDB ID, merge cleanly (undoable in Activity).
+  const { rows: [owner] } = await db.query<{ work_id: string }>(
+    `select e.work_id from external_id e join work w on w.id = e.work_id
+     where e.provider = 'tmdb' and e.namespace = $1 and e.value = $2 and w.status <> 'merged'`,
+    [type, newId],
+  );
+  if (owner && owner.work_id !== workId) {
+    await mergeWorks(db, workId, owner.work_id, `Rematched to TMDB ${newId}`);
+    return { status: 'merged', tmdbId: newId, mergedInto: owner.work_id, message: `Merged into existing TMDB ${newId} entry.` };
+  }
+
+  // Mark any stale TMDB IDs on this work as deleted and attach the new current TMDB ID.
+  await db.query(
+    `update external_id set status = 'deleted', last_seen = now() where work_id = $1 and provider = 'tmdb' and namespace = $2 and value <> $3 and status = 'current'`,
+    [workId, type, newId],
+  );
+  await db.query(
+    `insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', $1, $2, $3, 'current')
+     on conflict (provider, namespace, value) do update set work_id = excluded.work_id, status = 'current', last_seen = now()`,
+    [type, newId, workId],
+  );
+  if (opts.enqueueRefresh !== false) {
+    await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
+  }
+  return { status: 'matched', tmdbId: newId, message: `Matched to TMDB ${newId}.` };
+}
+
+attentionActions.rematch = async (db, p, tmdb) => {
+  const res = await rematchWork(db, String(p.workId ?? ''), tmdb);
+  return res.message;
 };

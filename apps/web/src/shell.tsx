@@ -108,8 +108,8 @@ export function Credits() {
 export function Shell() {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const { data: attention } = useApi<unknown[]>(admin ? '/attention' : null, ['attention']);
-  const problems = attention?.length ?? 0;
+  const { data: attentionSummary } = useApi<{ total: number; problems: number }>(admin ? '/attention/summary' : null, ['attention']);
+  const problems = attentionSummary?.total ?? 0;
   const [open, setOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);

@@ -141,8 +141,13 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/root-folders/:id/scan` | Rescan it. |
 | GET | `/api/activity` | `?before&limit`: history, newest first. |
 | POST | `/api/activity/:id/undo` | Undo an action that can be undone (rename, delete and so on). |
-| GET | `/api/attention` | Things needing attention. |
-| POST | `/api/attention/:id/actions/:index` | Run one of an item's suggested fixes. |
+| GET | `/api/attention` | `?kind&limit&offset`: open items needing attention (paginated, admin-only). |
+| GET | `/api/attention/summary` | Lightweight open attention counts grouped by `kind` plus top preview titles (admin-only). |
+| GET | `/api/attention/bulk-status` | Live progress snapshot of the background bulk auto-match runner (admin-only). |
+| POST | `/api/attention/bulk-rematch` | `{ kind?, onUnmatched? }`: start a background bulk auto-match across open `metadata-deleted` and/or `unmatched-folder` items (admin-only). |
+| POST | `/api/attention/bulk-cancel` | Stop an in-flight bulk auto-match run (admin-only). |
+| POST | `/api/attention/bulk-dismiss` | `{ kind? }`: bulk-resolve open attention items ("Keep as is", files untouched; admin-only). |
+| POST | `/api/attention/:id/actions/:index` | Run one of an item's suggested fixes (admin-only). |
 
 ### Music (`music.ts`, `music-discover.ts`, `music-lists.ts`)
 | Method | Path | What it does |

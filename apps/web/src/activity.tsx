@@ -1,8 +1,8 @@
 // Activity, Needs attention, Downloads (queue) and Calendar: the live views of what Muse 360 is doing.
 import { localDay } from './ui.tsx';
 import { Link } from '@tanstack/react-router';
-import { useState } from 'react';
-import { absolute, ago, api, bytes, useApi } from './api.ts';
+import { useCallback, useEffect, useState } from 'react';
+import { absolute, ago, api, bytes, useApi, useLive } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
@@ -67,9 +67,141 @@ export function Activity() {
 
 // ---------- Needs attention ----------
 export type AttentionRow = { id: string; kind: string; tone: 'problem' | 'info'; title: string; detail: string | null; actions: { label: string; action: string; payload?: Record<string, unknown> }[]; workId: string | null };
+type AttentionSummary = {
+  total: number;
+  problems: number;
+  info: number;
+  byKind: { kind: string; count: number; tone: 'problem' | 'info'; canAutoMatch: boolean }[];
+  preview: { id: string; kind: string; tone: 'problem' | 'info'; title: string }[];
+};
+type BulkRematchStatus = {
+  running: boolean;
+  cancelled: boolean;
+  kind: 'metadata-deleted' | 'unmatched-folder' | 'all';
+  onUnmatched: 'keep' | 'dismiss';
+  total: number;
+  processed: number;
+  matched: number;
+  merged: number;
+  unmatched: number;
+  dismissed: number;
+  failed: number;
+  currentTitle: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+};
+
+const ATTENTION_KIND_LABELS: Record<string, string> = {
+  'metadata-deleted': 'Removed upstream',
+  'unmatched-folder': 'Unmatched folders',
+  'loose-files': 'Loose files',
+  'shared-folder': 'Shared folders',
+  'path-mismatch': 'Path mismatches',
+  'import-failed': 'Import failed',
+  'masked-secret': 'Re-enter secrets',
+  'indexer-failing': 'Indexers',
+  'client-down': 'Download clients',
+  'media-server-down': 'Media servers',
+};
+const kindLabel = (kind: string) => ATTENTION_KIND_LABELS[kind] ?? kind.replace(/-/g, ' ');
+const ATTENTION_PAGE_SIZE = 50;
 
 export function Attention() {
-  const { data, reload } = useApi<AttentionRow[]>('/attention', ['attention']);
+  const [selectedKind, setSelectedKind] = useState<string>('all');
+  const [page, setPage] = useState(0);
+  const [autoDismissUnmatched, setAutoDismissUnmatched] = useState(false);
+  const [confirmDismiss, setConfirmDismiss] = useState(false);
+  const [busyBulk, setBusyBulk] = useState(false);
+  const [bulk, setBulk] = useState<BulkRematchStatus | null>(null);
+
+  const { data: summary, reload: reloadSummary } = useApi<AttentionSummary>('/attention/summary', ['attention']);
+  const queryUrl = `/attention?limit=${ATTENTION_PAGE_SIZE}&offset=${page * ATTENTION_PAGE_SIZE}${selectedKind !== 'all' ? `&kind=${encodeURIComponent(selectedKind)}` : ''}`;
+  const { data, reload } = useApi<AttentionRow[]>(queryUrl, ['attention']);
+
+  // Load initial bulk auto-match state and subscribe to live SSE updates.
+  useEffect(() => {
+    void api<BulkRematchStatus>('/attention/bulk-status').then(setBulk).catch(() => undefined);
+  }, []);
+
+  const onLiveEvent = useCallback((type: string, payload: unknown) => {
+    if (type === 'attention-bulk' && payload && typeof payload === 'object') {
+      setBulk(payload as BulkRematchStatus);
+    }
+  }, []);
+  useLive(onLiveEvent);
+
+  // Keep selectedKind valid if all items of that kind just resolved.
+  useEffect(() => {
+    if (selectedKind !== 'all' && summary && !summary.byKind.some((k) => k.kind === selectedKind)) {
+      setSelectedKind('all');
+      setPage(0);
+    }
+    setConfirmDismiss(false);
+  }, [selectedKind, summary]);
+
+  const activeTotal = selectedKind === 'all'
+    ? (summary?.total ?? data?.length ?? 0)
+    : (summary?.byKind.find((k) => k.kind === selectedKind)?.count ?? 0);
+  const totalPages = Math.max(1, Math.ceil(activeTotal / ATTENTION_PAGE_SIZE));
+  useEffect(() => {
+    if (page >= totalPages) setPage(Math.max(0, totalPages - 1));
+  }, [page, totalPages]);
+
+  const autoMatchableCount = selectedKind === 'metadata-deleted' || selectedKind === 'unmatched-folder'
+    ? activeTotal
+    : (summary?.byKind.filter((k) => k.canAutoMatch).reduce((acc, k) => acc + k.count, 0) ?? 0);
+  const autoMatchKind: 'metadata-deleted' | 'unmatched-folder' | 'all' =
+    selectedKind === 'metadata-deleted' || selectedKind === 'unmatched-folder' ? selectedKind : 'all';
+
+  const startAutoMatch = async () => {
+    setBusyBulk(true);
+    try {
+      const res = await api<{ started: boolean; alreadyRunning: boolean; status: BulkRematchStatus }>('/attention/bulk-rematch', {
+        method: 'POST',
+        json: { kind: autoMatchKind, onUnmatched: autoDismissUnmatched ? 'dismiss' : 'keep' },
+      });
+      setBulk(res.status);
+      toast(res.alreadyRunning ? 'Auto-match is already running.' : `Auto-matching ${res.status.total.toLocaleString()} items in the background…`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyBulk(false);
+    }
+  };
+
+  const stopAutoMatch = async () => {
+    try {
+      const res = await api<{ status: BulkRematchStatus }>('/attention/bulk-cancel', { method: 'POST' });
+      setBulk(res.status);
+      toast('Stopping auto-match…');
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  const dismissAll = async () => {
+    if (activeTotal > 10 && !confirmDismiss) {
+      setConfirmDismiss(true);
+      return;
+    }
+    setBusyBulk(true);
+    try {
+      const res = await api<{ resolved: number }>('/attention/bulk-dismiss', {
+        method: 'POST',
+        json: selectedKind === 'all' ? {} : { kind: selectedKind },
+      });
+      setConfirmDismiss(false);
+      toast(`Kept ${res.resolved.toLocaleString()} item${res.resolved === 1 ? '' : 's'} as is. Your files were not touched.`);
+      reloadSummary();
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyBulk(false);
+    }
+  };
+
   const act = async (a: AttentionRow, i: number) => {
     const action = a.actions[i];
     if (action?.action === 'open' && typeof action.payload?.to === 'string') {
@@ -79,41 +211,174 @@ export function Attention() {
     try {
       const r = await api<{ message: string }>(`/attention/${a.id}/actions/${i}`, { method: 'POST' });
       toast(r.message);
+      reloadSummary();
       reload();
     } catch (e) {
       toast((e as Error).message);
     }
   };
+
+  const pct = bulk && bulk.total > 0 ? Math.min(100, Math.round((bulk.processed / bulk.total) * 100)) : 0;
+
   return (
     <div className="page">
       <div className="page-title-block">
         <span className="page-kicker">Activity · Attention</span>
-        <h1 className="page-title">Needs attention</h1>
+        <h1 className="page-title">
+          Needs attention
+          {summary && summary.total > 0 && (
+            <span className="muted" style={{ fontSize: '0.55em', fontWeight: 500, marginLeft: '0.5rem' }}>
+              ({summary.total.toLocaleString()})
+            </span>
+          )}
+        </h1>
       </div>
       <p className="lede">Things Muse 360 couldn’t settle on its own. Your files are never deleted to fix these.</p>
+
+      {bulk && (bulk.running || (bulk.total > 0 && bulk.finishedAt)) && (
+        <div className="panel" style={{ marginBottom: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <div>
+              <strong>
+                {bulk.running
+                  ? `Auto-matching ${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()} (${pct}%)`
+                  : bulk.cancelled
+                    ? `Auto-match stopped (${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()})`
+                    : `Auto-match complete (${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()})`}
+              </strong>
+              {bulk.currentTitle && bulk.running && (
+                <div className="muted" style={{ fontSize: '0.85rem', marginTop: '0.2rem' }}>{bulk.currentTitle}</div>
+              )}
+              {bulk.error && <div style={{ color: 'var(--danger, #f87171)', fontSize: '0.85rem', marginTop: '0.2rem' }}>{bulk.error}</div>}
+            </div>
+            {bulk.running ? (
+              <button className="pill pill-glass" onClick={stopAutoMatch}>Stop</button>
+            ) : (
+              <button className="pill pill-glass" onClick={() => setBulk(null)}>Hide</button>
+            )}
+          </div>
+          <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.1)', overflow: 'hidden', margin: '0.7rem 0' }}>
+            <div style={{ width: `${pct}%`, height: '100%', background: 'var(--accent, #fff)', transition: 'width 200ms ease' }} />
+          </div>
+          <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.85rem' }} className="muted">
+            <span>Matched: <strong style={{ color: 'inherit' }}>{bulk.matched.toLocaleString()}</strong></span>
+            {bulk.merged > 0 && <span>Merged duplicates: <strong style={{ color: 'inherit' }}>{bulk.merged.toLocaleString()}</strong></span>}
+            <span>Unmatched: <strong style={{ color: 'inherit' }}>{bulk.unmatched.toLocaleString()}</strong></span>
+            {bulk.dismissed > 0 && <span>Kept as is: <strong style={{ color: 'inherit' }}>{bulk.dismissed.toLocaleString()}</strong></span>}
+            {bulk.failed > 0 && <span>Errors: <strong style={{ color: 'inherit' }}>{bulk.failed.toLocaleString()}</strong></span>}
+          </div>
+        </div>
+      )}
+
+      {summary && summary.total > 0 && (
+        <div className="panel" style={{ marginBottom: '1rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          {summary.byKind.length > 1 && (
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <button
+                className={selectedKind === 'all' ? 'pill pill-white' : 'pill pill-glass'}
+                onClick={() => { setSelectedKind('all'); setPage(0); }}
+              >
+                All ({summary.total.toLocaleString()})
+              </button>
+              {summary.byKind.map((g) => (
+                <button
+                  key={g.kind}
+                  className={selectedKind === g.kind ? 'pill pill-white' : 'pill pill-glass'}
+                  onClick={() => { setSelectedKind(g.kind); setPage(0); }}
+                >
+                  {kindLabel(g.kind)} ({g.count.toLocaleString()})
+                </button>
+              ))}
+            </div>
+          )}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+              {autoMatchableCount > 0 && (
+                <>
+                  <button
+                    className="pill pill-white"
+                    disabled={busyBulk || Boolean(bulk?.running)}
+                    onClick={startAutoMatch}
+                  >
+                    {bulk?.running
+                      ? `Auto-matching (${pct}%)…`
+                      : `Auto-match all (${autoMatchableCount.toLocaleString()})`}
+                  </button>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }} className="muted">
+                    <input
+                      type="checkbox"
+                      checked={autoDismissUnmatched}
+                      disabled={Boolean(bulk?.running)}
+                      onChange={(e) => setAutoDismissUnmatched(e.target.checked)}
+                    />
+                    Keep unmatched as is if TMDB has no replacement
+                  </label>
+                </>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              {confirmDismiss ? (
+                <>
+                  <span className="muted" style={{ fontSize: '0.85rem' }}>
+                    Clear {activeTotal.toLocaleString()} alert{activeTotal === 1 ? '' : 's'}? (Files stay untouched)
+                  </span>
+                  <button className="pill pill-white" disabled={busyBulk} onClick={dismissAll}>
+                    Confirm keep all as is
+                  </button>
+                  <button className="pill pill-glass" disabled={busyBulk} onClick={() => setConfirmDismiss(false)}>
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button className="pill pill-glass" disabled={busyBulk || activeTotal === 0} onClick={dismissAll}>
+                  Keep all {selectedKind === 'all' ? '' : `${kindLabel(selectedKind).toLowerCase()} `}as is ({activeTotal.toLocaleString()})
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {!data ? <p className="empty">Loading…</p> : !data.length ? (
         <div className="empty-card">
           <LogoMark size={28} />
           <p className="empty">All clear. Nothing needs you right now.</p>
         </div>
       ) : (
-        <ul className="issues">
-          {data.map((a) => (
-            <li key={a.id} className={`issue issue-${a.tone}`}>
-              <div>
-                <h2>{a.title}</h2>
-                {a.detail && <p className="muted">{a.detail}</p>}
+        <>
+          <ul className="issues">
+            {data.map((a) => (
+              <li key={a.id} className={`issue issue-${a.tone}`}>
+                <div>
+                  <h2>{a.title}</h2>
+                  {a.detail && <p className="muted">{a.detail}</p>}
+                </div>
+                <div className="issue-actions">
+                  {a.actions.map((x, i) => (
+                    <button key={x.label} className={i === 0 && x.action !== 'dismiss' ? 'pill pill-white' : 'pill pill-glass'} onClick={() => act(a, i)}>
+                      {x.label}
+                    </button>
+                  ))}
+                </div>
+              </li>
+            ))}
+          </ul>
+          {activeTotal > ATTENTION_PAGE_SIZE && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '1rem', gap: '0.75rem', flexWrap: 'wrap' }}>
+              <span className="muted" style={{ fontSize: '0.85rem' }}>
+                Showing {(page * ATTENTION_PAGE_SIZE + 1).toLocaleString()}–{Math.min((page + 1) * ATTENTION_PAGE_SIZE, activeTotal).toLocaleString()} of {activeTotal.toLocaleString()}
+              </span>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <button className="pill pill-glass" disabled={page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))}>
+                  Previous
+                </button>
+                <button className="pill pill-glass" disabled={page + 1 >= totalPages} onClick={() => setPage((p) => p + 1)}>
+                  Next
+                </button>
               </div>
-              <div className="issue-actions">
-                {a.actions.map((x, i) => (
-                  <button key={x.label} className={i === 0 && x.action !== 'dismiss' ? 'pill pill-white' : 'pill pill-glass'} onClick={() => act(a, i)}>
-                    {x.label}
-                  </button>
-                ))}
-              </div>
-            </li>
-          ))}
-        </ul>
+            </div>
+          )}
+        </>
       )}
       <LibraryHealth />
     </div>

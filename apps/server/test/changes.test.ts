@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import { Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
-import { applyChanges, feedSync, reportRuleTags } from '../src/changes.ts';
+import { waitForBulkAttention } from '../src/attention-bulk.ts';
+import { applyChanges, feedSync, rematchWork, reportRuleTags } from '../src/changes.ts';
+import { raise } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -94,4 +97,128 @@ test('installs without a feed use the pack shipped with MUSE, including its grou
   assert.ok(lists.web.trusted.length > 10 && lists['low-quality'].blocked.length > 10);
   assert.ok(lists.web.trusted.every((g: string) => /^[A-Za-z0-9][A-Za-z0-9._&+-]*$/.test(g)));
   await app.close();
+});
+
+test('Needs attention summary, pagination, bulk auto-match (TVDB, title+year, duplicate merge, unmatched folder), and bulk dismiss', { skip }, async () => {
+  await db.query(`delete from attention`);
+
+  // 1. Series with stale TMDB ID 1111 but valid TVDB ID 77777 -> should recover to TMDB 2222 via TVDB lookup
+  const showTvdb = await work('Northern Lights', ['tmdb', 'tv', '1111'], '/tv/northern/s01e01.mkv');
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tvdb', 'series', '77777', $1)`, [showTvdb]);
+  await applyChanges(db, [{ kind: 'deleted', provider: 'tmdb', namespace: 'tv', value: '1111', at: 0 }]);
+
+  // 2. Movie with stale TMDB ID 3333 that recovers to TMDB 4444 ALREADY owned by another library movie -> should merge cleanly
+  const { rows: [canonRow] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Deck the Halls', 2006, now()) returning id`);
+  const canonId = canonRow!.id;
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '4444', $1)`, [canonId]);
+  const { rows: [staleDupRow] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Movie-Deck The Halls', 2006, now()) returning id`);
+  const staleDupId = staleDupRow!.id;
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '3333', $1)`, [staleDupId]);
+  await db.query(`insert into file (work_id, path, size) values ($1, '/movies/deck-dup.mkv', 1)`, [staleDupId]);
+  await applyChanges(db, [{ kind: 'deleted', provider: 'tmdb', namespace: 'movie', value: '3333', at: 0 }]);
+
+  // 3. Movie truly gone upstream (no TMDB match anywhere)
+  const { rows: [goneRow] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Nonexistent Obscure Film ZZZ', 1971, now()) returning id`);
+  const goneId = goneRow!.id;
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '5555', $1)`, [goneId]);
+  await applyChanges(db, [{ kind: 'deleted', provider: 'tmdb', namespace: 'movie', value: '5555', at: 0 }]);
+
+  // 4. Unmatched folder item with tight-hyphen prefix that our updated matcher can now identify
+  const { rows: [rootRow] } = await db.query<{ id: string }>(`insert into root_folder (path, kind) values ('/movies-bulk-test', 'movie') returning id`);
+  const rootId = rootRow!.id;
+  await raise(db, {
+    kind: 'unmatched-folder',
+    title: 'Couldn’t identify “Hallmark-Hats Off to Christmas! [2013]”',
+    detail: 'No TMDB match found.',
+    actions: [{ label: 'Ignore', action: 'dismiss' }],
+    dedupeKey: 'unmatched:/movies-bulk-test/Hallmark-Hats Off to Christmas! [2013]',
+  });
+
+  // 5. Unrelated info alert (must not be touched by metadata-deleted bulk actions)
+  await raise(db, {
+    kind: 'shared-folder',
+    tone: 'info',
+    title: 'Shared folder notice',
+    actions: [{ label: 'Dismiss', action: 'dismiss' }],
+    dedupeKey: 'shared-folder:test-bulk',
+  });
+
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/3/find/77777' && u.searchParams.get('external_source') === 'tvdb_id') {
+        return Response.json({ movie_results: [], tv_results: [{ id: 2222, name: 'Northern Lights' }] });
+      }
+      if (u.pathname === '/3/search/movie') {
+        const q = (u.searchParams.get('query') ?? '').toLowerCase();
+        if (q.includes('deck the halls')) {
+          return Response.json({ results: [{ id: 4444, title: 'Deck the Halls', release_date: '2006-11-22', popularity: 40, vote_count: 800 }] });
+        }
+        if (q.includes('hats off to christmas')) {
+          return Response.json({ results: [{ id: 6666, title: 'Hats Off to Christmas!', release_date: '2013-12-14', popularity: 15, vote_count: 90 }] });
+        }
+        return Response.json({ results: [] });
+      }
+      return Response.json({ results: [] });
+    },
+  });
+
+  const app = buildApp({ db, tmdb });
+  try {
+    // Summary & pagination work cleanly
+    const sum1 = (await app.inject({ url: '/api/attention/summary' })).json();
+    assert.equal(sum1.total, 5);
+    assert.equal(sum1.problems, 4);
+    assert.equal(sum1.info, 1);
+    assert.equal(sum1.byKind.find((k: { kind: string }) => k.kind === 'metadata-deleted')?.count, 3);
+    assert.equal(sum1.byKind.find((k: { kind: string }) => k.kind === 'metadata-deleted')?.canAutoMatch, true);
+
+    const page1 = (await app.inject({ url: '/api/attention?kind=metadata-deleted&limit=2&offset=0' })).json();
+    assert.equal(page1.length, 2);
+    const page2 = (await app.inject({ url: '/api/attention?kind=metadata-deleted&limit=2&offset=2' })).json();
+    assert.equal(page2.length, 1);
+
+    // Run bulk auto-match keeping unmatched items for review
+    const started = (await app.inject({
+      method: 'POST',
+      url: '/api/attention/bulk-rematch',
+      payload: { kind: 'all', onUnmatched: 'keep' },
+    })).json();
+    assert.equal(started.started, true);
+    assert.equal(started.status.total, 4);
+
+    const finalStatus = await waitForBulkAttention(db);
+    assert.equal(finalStatus.running, false);
+    assert.equal(finalStatus.processed, 4);
+    assert.equal(finalStatus.matched, 2, 'TVDB series + Hallmark unmatched folder both matched');
+    assert.equal(finalStatus.merged, 1, 'duplicate movie merged into canonical TMDB 4444 entry');
+    assert.equal(finalStatus.unmatched, 1, 'truly nonexistent movie remains unmatched');
+    assert.equal(finalStatus.failed, 0);
+
+    // Verify TVDB show got new TMDB ID 2222 and staleDup file moved to canon
+    const tvTmdb = (await db.query(`select value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`, [showTvdb])).rows[0];
+    assert.equal(tvTmdb?.value, '2222');
+    const canonFiles = (await db.query(`select count(*)::int as n from file where work_id = $1`, [canonId])).rows[0].n;
+    assert.equal(canonFiles, 1);
+    const folderWork = (await db.query(`select title from work where root_folder_id = $1`, [rootId])).rows[0];
+    assert.equal(folderWork?.title, 'Hats Off to Christmas!');
+
+    // Remaining open attention items: the 1 unmatched metadata-deleted + 1 unrelated shared-folder
+    const sum2 = (await app.inject({ url: '/api/attention/summary' })).json();
+    assert.equal(sum2.total, 2);
+
+    // Bulk dismiss only metadata-deleted leaves shared-folder untouched
+    const dis1 = (await app.inject({ method: 'POST', url: '/api/attention/bulk-dismiss', payload: { kind: 'metadata-deleted' } })).json();
+    assert.equal(dis1.resolved, 1);
+    const sum3 = (await app.inject({ url: '/api/attention/summary' })).json();
+    assert.equal(sum3.total, 1);
+    assert.equal(sum3.byKind[0]?.kind, 'shared-folder');
+
+    // Direct rematchWork helper also returns skipped on merged work
+    const skipped = await rematchWork(db, staleDupId, tmdb);
+    assert.equal(skipped.status, 'skipped');
+  } finally {
+    await app.close();
+  }
 });
