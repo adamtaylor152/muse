@@ -396,12 +396,17 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     assert.equal(ident?.username, 'Alice DJ');
     assert.notEqual(ident?.token, 'sp-access-1', 'token must be sealed at rest');
 
-    // 3. Preview live Spotify library
+    // 3. Preview live Spotify library (including canonical open.spotify.com link-back)
     const preview = await app.inject({ method: 'GET', url: '/api/music/spotify/preview', headers: alice });
     assert.equal(preview.statusCode, 200);
     assert.equal(preview.json().likedCount, 2);
     assert.equal(preview.json().playlists.length, 1);
     assert.equal(preview.json().playlists[0].alreadyImported, false);
+    assert.equal(preview.json().playlists[0].spotifyUrl, 'https://open.spotify.com/playlist/sp-pl-1');
+
+    // Status exposes canonical profile link-back
+    const statusConnected = await app.inject({ method: 'GET', url: '/api/music/spotify/status', headers: alice });
+    assert.equal(statusConnected.json().account.spotifyUrl, 'https://open.spotify.com/user/spotify-alice');
 
     // 4. Run OAuth import inline with wantlist policy
     const imp = await app.inject({
@@ -421,12 +426,29 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     assert.ok(impStats.wantlistAdded >= 2, 'missing MBID-matched track & album added to music_watchlist_item');
 
     // Verify playlist created in music_playlist with Spotify folder, private by default (is_shared = false)
-    const { rows: pls } = await db.query<{ id: string; title: string; is_shared: boolean; external_id: string; external_snapshot_id: string }>(
-      `select id, title, is_shared, external_id, external_snapshot_id from music_playlist where external_source = 'spotify'`,
+    const { rows: pls } = await db.query<{ id: string; title: string; is_shared: boolean; external_id: string; external_snapshot_id: string; cover_url: string | null }>(
+      `select id, title, is_shared, external_id, external_snapshot_id, cover_url from music_playlist where external_source = 'spotify'`,
     );
     assert.equal(pls.length, 1);
     assert.equal(pls[0]!.is_shared, false, 'imported Spotify playlists must be private by default');
     assert.equal(pls[0]!.external_snapshot_id, 'snap-v1');
+
+    // Spotify compliance: never persist Spotify CDN (scdn.co / spotifycdn.com) cover URLs into local tables
+    const { rows: leakedCovers } = await db.query<{ url: string }>(
+      `select cover_url as url from music_like where cover_url ~* '(scdn\\.co|spotifycdn\\.com)'
+       union all
+       select cover_url as url from music_playlist where cover_url ~* '(scdn\\.co|spotifycdn\\.com)'
+       union all
+       select cover_url as url from music_playlist_track where cover_url ~* '(scdn\\.co|spotifycdn\\.com)'`,
+    );
+    assert.equal(leakedCovers.length, 0, 'must never persist Spotify CDN cover URLs detached from Spotify attribution');
+
+    // Playlist detail API exposes Spotify attribution source & open.spotify.com link-back
+    const plDetail = await app.inject({ method: 'GET', url: `/api/music/playlists/${pls[0]!.id}`, headers: alice });
+    assert.equal(plDetail.statusCode, 200);
+    assert.equal(plDetail.json().externalSource, 'spotify');
+    assert.equal(plDetail.json().externalId, 'sp-pl-1');
+    assert.equal(plDetail.json().spotifyUrl, 'https://open.spotify.com/playlist/sp-pl-1');
 
     // Empty selectedPlaylistIds ("Select none") must import 0 playlists
     const selectNone = await app.inject({

@@ -41,7 +41,7 @@ import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
 import { ExpandedMixesShelf, MuseWrappedView, RadioAndDjsView } from './music-intelligence.tsx';
 import { LiveRadioView } from './music-radio.tsx';
 import { MobilePairingCard } from './music-mobile-pair.tsx';
-import { SpotifyImportView } from './music-spotify.tsx';
+import { SpotifyImportView, SpotifyMark, spotifyTrackUrlFromTargetId } from './music-spotify.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
 
@@ -920,7 +920,26 @@ function LikedSongsView() {
                       </button>
                     </td>
                     <td className="studio-col-album muted">{item.albumTitle ?? '—'}</td>
-                    <td className="studio-col-format"><QualityPill track={item} /></td>
+                    <td className="studio-col-format">
+                      {(() => {
+                        const spTrackUrl = !item.fileId ? spotifyTrackUrlFromTargetId(item.targetId) : null;
+                        if (spTrackUrl) {
+                          return (
+                            <a
+                              className="spotify-open-link spotify-open-link-compact"
+                              href={spTrackUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <SpotifyMark size={21} tone="green" />
+                              <span>Open on Spotify ↗</span>
+                            </a>
+                          );
+                        }
+                        return <QualityPill track={item} />;
+                      })()}
+                    </td>
                     <td style={{ textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
@@ -1071,6 +1090,7 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
           <span className="page-kicker kicker-music">
             {pl.collaborative ? 'Collaborative Playlist' : 'Playlist'}
             {pl.folderName ? ` · 📁 ${pl.folderName}` : ''}
+            {pl.externalSource === 'spotify' ? ' · Imported from Spotify' : ''}
           </span>
           <h1 className="studio-h1">{pl.title}</h1>
           {pl.description && <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>{pl.description}</p>}
@@ -1108,6 +1128,17 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
             <a className="pill pill-glass pill-sm" href={`api/music/playlists/${pl.id}/export.m3u8`} download>
               Export .m3u8
             </a>
+            {pl.externalSource === 'spotify' && pl.spotifyUrl && (
+              <a
+                className="spotify-open-link"
+                href={pl.spotifyUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <SpotifyMark size={21} tone="green" />
+                <span>Open on Spotify ↗</span>
+              </a>
+            )}
             {pl.shareToken && (
               <button type="button" className="pill pill-glass pill-sm" onClick={() => void copyShare()}>
                 Share link
