@@ -643,6 +643,32 @@ const SPLIT_PART_NOISE = /(?:\s*[-–—]\s*|\s+)(?:(?:part|pt\.?|disc|disk|cd|d
 // Never strips 4-digit years ("1917", "2001"), "007", "3D"/"4K"/"8K", ordinals ("2nd", "3rd"), or plain-space titles ("12 Angry Men", "8 Mile").
 const EXPLICIT_ORDER_PREFIX_RE = /^(?:\s*#\s*\d{1,3}[a-z]?(?:[.)]|\s*[-–—])?\s+|\s*\(\s*#?\d{1,3}[a-z]?\s*\)\s+|\s*(?!3d\b|4k\b|8k\b|007\b)\d{1,3}[a-z]?(?:\.\s+|\)\s+|\s+[-–—]\s+)|\s*(?!007\b)0\d{1,2}[a-z]?[\s._-]+|\s*(?!3d\b|4k\b|8k\b)\d{1,3}[a-z][\s._-]+)/i;
 const LOOSE_LEADING_NUMBER_RE = /^\s*(?!007\b)\d{1,3}\s+(.+)$/;
+// Explicit numbered movie-pack prefixes: "Disney Classic - 13 - Alice In Wonderland", "MCU - 01 - Iron Man",
+// "Disney Classic #13 - Alice In Wonderland", "Disney Classic (13) - Alice In Wonderland".
+const PACK_INDEX_PREFIX_RE = /^\s*([^[\](){}\n]{2,60}?)(?:\s+[-–—]\s+#?\d{1,3}[a-z]?\s+[-–—]\s+|\s+#\d{1,3}[a-z]?\s+[-–—]\s+|\s+\(\s*#?\d{1,3}[a-z]?\s*\)\s+[-–—]\s+)(.+)$/i;
+// Unnumbered studio/collection pack prefixes with spaced dash (" - "):
+// "Disney Classics - Alice in Wonderland", "Studio Ghibli Collection - Spirited Away", "AFI Top 100 - The Godfather".
+const PACK_STUDIO_PREFIX_RE = /^\s*(?:(?:walt\s+disney|disney|pixar|dreamworks|studio\s+ghibli|ghibli|marvel|mcu|dc|dceu|criterion|a24|warner\s+bros\.?|universal|sony|fox|bbc|national\s+geographic|imax|007|james\s+bond)(?:\s+(?:animated|animation|classic|classics|short|shorts|film|films|movie|movies|collection|pack|anthology|cinematic\s+universe|universe|studios?|originals?|pictures))?|(?:[^-–—\n]{2,45}?\b(?:collection|pack|anthology|box[\s-]?set|trilogy|quadrilogy|classics|top\s+\d+|best\s+of\b[^-–—\n]{0,25})))\s+[-–—]\s+(.+)$/i;
+
+/** Strips movie-pack / franchise-collection prefixes (e.g. `Disney Classic - 13 - Alice In Wonderland` -> `Alice In Wonderland`). */
+export function stripMoviePackPrefix(s: string): { stripped: string; hadPrefix: boolean; packName?: string } {
+  const m1 = s.match(PACK_INDEX_PREFIX_RE);
+  if (m1) {
+    const pack = m1[1]!.trim();
+    const rest = m1[2]!.trim();
+    if (/[a-z]{2}/i.test(rest)) {
+      return { stripped: rest, hadPrefix: true, packName: pack };
+    }
+  }
+  const m2 = s.match(PACK_STUDIO_PREFIX_RE);
+  if (m2) {
+    const rest = m2[1]!.trim();
+    if (/[a-z]{2}/i.test(rest)) {
+      return { stripped: rest, hadPrefix: true };
+    }
+  }
+  return { stripped: s, hadPrefix: false };
+}
 
 /** Strips trailing split-file markers like `- Part 2 of 2`, `Part 1/2`, `CD1`, or `Disc 2`. */
 export function stripSplitPartSuffix(s: string): string {
@@ -697,7 +723,8 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
 
   let work = rawName.replace(/[{\[](?:tmdb|tvdb|imdb|mb|mbid|musicbrainz)(?:id)?[-_:=][^}\]]+[}\]]/gi, ' ').trim();
   work = work.replace(/^\[[^\]]+\]\s*/, '');
-  work = stripOrderPrefix(work).stripped;
+  const packRes = kind === 'movie' ? stripMoviePackPrefix(work) : { stripped: work, hadPrefix: false };
+  work = stripOrderPrefix(packRes.stripped).stripped;
 
   work = work.replace(/\(([A-Za-z]{2,3})\)/g, (full, code: string) => {
     const mapped = COUNTRY_TAGS[code.toLowerCase()];
@@ -776,6 +803,12 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
       .trim(),
   );
   clean = stripOrderPrefix(clean).stripped;
+  if (kind === 'movie' && packRes.packName && clean.length >= 2) {
+    // Keep "<Franchise> <Title>" as an altTitle so franchise packs like "Harry Potter - 3 - Prisoner of Azkaban"
+    // match "Harry Potter and the Prisoner of Azkaban" while studio packs like "Disney Classic - 13 - Alice In Wonderland"
+    // match "Alice in Wonderland" directly on the primary title.
+    altTitles.push(`${packRes.packName} ${clean}`.replace(/\s+/g, ' ').trim());
+  }
 
   if (!clean) clean = rawName.replace(/[{\[][^}\]]*[}\]]/g, '').replace(/\((?:19|20)\d{2}\)/g, '').replace(/[._]/g, ' ').trim();
 
@@ -1263,6 +1296,15 @@ export async function matchVideoItem(
     }
     const beforeSub = item.parsedTitle.split(/\s*[:–—-]\s*/)[0]?.trim();
     if (!ranked.length && beforeSub && beforeSub.length >= 4 && beforeSub !== item.parsedTitle) extraQueries.push({ q: beforeSub });
+    // Fallback for custom movie-pack prefixes ("80s Sci-Fi - Blade Runner", "Kids Night - Finding Nemo"):
+    // only tried when the full title didn't match strongly, using spaced dash (" - ") so hyphenated titles like "Spider-Man" stay untouched.
+    const dashParts = item.parsedTitle.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
+    if (dashParts.length >= 2) {
+      const afterDash = stripOrderPrefix(dashParts.at(-1)!).stripped;
+      if (afterDash.length >= 3 && /[a-z]{2}/i.test(afterDash) && afterDash.toLowerCase() !== item.parsedTitle.toLowerCase()) {
+        extraQueries.push({ q: afterDash, includeAsAlt: true, tryYearFirst: true });
+      }
+    }
 
     const seenQ = new Set([item.parsedTitle.toLowerCase()]);
     for (const entry of extraQueries) {
@@ -1648,8 +1690,8 @@ function areDistinctMovies(files: string[]): boolean {
   if (files.length <= 1) return false;
   const stems = new Set<string>();
   for (const f of files) {
-    const p = parse(basename(f, extname(f)));
-    const c = canonicalize(p.title.replace(/\b(?:cd|disc|disk|part|pt)\s*\d+$/i, '').trim());
+    const meta = extractFolderMeta(basename(f, extname(f)), 'movie');
+    const c = canonicalize(meta.title.replace(/\b(?:cd|disc|disk|part|pt)\s*\d+$/i, '').trim());
     if (c) stems.add(c);
   }
   return stems.size >= 2;
@@ -3193,6 +3235,7 @@ export async function searchCandidates(
     // Prefer the cleaned title when the raw query had folder/release noise, numbering prefixes, or split-part markers.
     const hadNoise = metaCleaned.year !== null && !hasValidTrailingYear
       || stripOrderPrefix(queryTitle).hadPrefix
+      || (kind === 'movie' && stripMoviePackPrefix(queryTitle).hadPrefix)
       || stripSplitPartSuffix(queryTitle) !== queryTitle
       || /[[\]()]/.test(queryTitle);
     if (hadNoise) queryTitle = metaCleaned.title;
@@ -3201,6 +3244,9 @@ export async function searchCandidates(
   const altQueryTitles: string[] = [];
   if (hasValidTrailingYear && !trailingWasBracketed) altQueryTitles.push(q);
   if (metaCleaned.title && canonicalize(metaCleaned.title) !== canonicalize(queryTitle)) altQueryTitles.push(metaCleaned.title);
+  for (const a of metaCleaned.altTitles.slice(0, 2)) {
+    if (canonicalize(a) !== canonicalize(queryTitle)) altQueryTitles.push(a);
+  }
 
   // Query BOTH with the extracted year AND without the year in parallel so exact release years match immediately
   // while festival ±1 year offsets or remakes/re-releases are never lost to an empty year-filtered response.
@@ -3218,16 +3264,24 @@ export async function searchCandidates(
     for (const r of list) if (!deduped.has(r.id)) deduped.set(r.id, r);
   }
 
-  // Fallback for plain leading list numbers ("1 Iron Man 2008") if primary search returned nothing.
+  // Fallback for plain leading list numbers ("1 Iron Man 2008") or custom pack prefixes ("80s Sci-Fi - Blade Runner") if primary search returned nothing.
   if (!deduped.size) {
+    const fallbackCandidates: string[] = [];
     const looseNum = queryTitle.match(LOOSE_LEADING_NUMBER_RE)?.[1]?.trim();
-    if (looseNum && looseNum.length >= 3 && /[a-z]{2}/i.test(looseNum)) {
-      altQueryTitles.push(looseNum);
+    if (looseNum && looseNum.length >= 3 && /[a-z]{2}/i.test(looseNum)) fallbackCandidates.push(looseNum);
+    const dashParts = queryTitle.split(/\s+[-–—]\s+/).map((p) => p.trim()).filter(Boolean);
+    if (dashParts.length >= 2) {
+      const afterDash = stripOrderPrefix(dashParts.at(-1)!).stripped;
+      if (afterDash.length >= 3 && /[a-z]{2}/i.test(afterDash)) fallbackCandidates.push(afterDash);
+    }
+    for (const fb of fallbackCandidates) {
+      altQueryTitles.push(fb);
       const [yRows, anyRows] = await Promise.all([
-        queryYear ? cachedTmdbSearch(tmdb, cache, type, looseNum, queryYear) : Promise.resolve([]),
-        cachedTmdbSearch(tmdb, cache, type, looseNum, null),
+        queryYear ? cachedTmdbSearch(tmdb, cache, type, fb, queryYear) : Promise.resolve([]),
+        cachedTmdbSearch(tmdb, cache, type, fb, null),
       ]);
       for (const r of [...yRows, ...anyRows]) if (!deduped.has(r.id)) deduped.set(r.id, r);
+      if (deduped.size) break;
     }
   }
 
