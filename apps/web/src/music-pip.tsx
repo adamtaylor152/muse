@@ -52,6 +52,45 @@ export type MusicPipActions = {
   onToggleAutoPip: () => void;
 };
 
+// Shared transport icons for the player dock and the Picture-in-Picture window (inline SVG, so they
+// render the same in the PiP document, which has none of the app's stylesheets or fonts).
+const GLYPHS = {
+  play: { fill: true, d: 'M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z' },
+  pause: { fill: true, d: 'M6.5 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM14.5 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z' },
+  prev: { fill: true, d: 'M5 5h2.5v14H5zM20 5.6v12.8a.8.8 0 0 1-1.24.67L9 12.67a.8.8 0 0 1 0-1.34l9.76-6.4A.8.8 0 0 1 20 5.6z' },
+  next: { fill: true, d: 'M16.5 5H19v14h-2.5zM4 5.6v12.8a.8.8 0 0 0 1.24.67L15 12.67a.8.8 0 0 0 0-1.34L5.24 4.93A.8.8 0 0 0 4 5.6z' },
+  retry: { fill: false, d: 'M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7' },
+  shuffle: { fill: false, d: 'M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5' },
+  repeat: { fill: false, d: 'm17 2 4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3' },
+  heart: { fill: false, d: 'M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z' },
+  heartFilled: { fill: true, d: 'M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z' },
+  volume: { fill: false, d: 'M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13' },
+  volumeLow: { fill: false, d: 'M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7' },
+  volumeMuted: { fill: false, d: 'M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6' },
+  expand: { fill: false, d: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7' },
+  close: { fill: false, d: 'M6 6l12 12M18 6 6 18' },
+  pip: { fill: false, d: 'M21 10V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h6M14 14h7v5h-7z' },
+} as const;
+
+export function PlayerGlyph({ name, size = 16 }: { name: keyof typeof GLYPHS; size?: number }) {
+  const g = GLYPHS[name];
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      fill={g.fill ? 'currentColor' : 'none'}
+      stroke={g.fill ? 'none' : 'currentColor'}
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={g.d} />
+    </svg>
+  );
+}
+
 export function renderCanvasPipFrame(
   ctx: CanvasRenderingContext2D,
   snap: MusicPipTrackSnapshot,
@@ -178,6 +217,7 @@ function MusicPipPortalView({
       aria-label="Muse Music mini player"
       style={{ ['--pip-accent' as string]: normalizeAccentRgb(snap.accentRgb) }}
     >
+      {coverHref && <img className="pip-backdrop" src={coverHref} alt="" aria-hidden="true" />}
       <div className="pip-top">
         <button
           type="button"
@@ -206,7 +246,7 @@ function MusicPipPortalView({
             title={snap.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
             onClick={actions.onToggleLike}
           >
-            {snap.liked ? '♥' : '♡'}
+            <PlayerGlyph name={snap.liked ? 'heartFilled' : 'heart'} size={15} />
           </button>
           <button
             type="button"
@@ -215,7 +255,7 @@ function MusicPipPortalView({
             title="Return to Muse Music tab"
             onClick={onReturnToTab}
           >
-            ⤢
+            <PlayerGlyph name="expand" size={14} />
           </button>
         </div>
       </div>
@@ -263,6 +303,17 @@ function MusicPipPortalView({
       </div>
 
       <div className="pip-controls">
+        <div className="pip-left">
+          <button
+            type="button"
+            className={`pip-chip${autoPip ? ' is-active' : ''}`}
+            aria-pressed={autoPip}
+            title={autoPip ? 'Auto Picture-in-Picture on tab switch: On' : 'Auto Picture-in-Picture on tab switch: Off'}
+            onClick={actions.onToggleAutoPip}
+          >
+            Auto
+          </button>
+        </div>
         <div className="pip-transport">
           {snap.queueLength > 1 && (
             <button
@@ -273,7 +324,7 @@ function MusicPipPortalView({
               title={snap.shuffle ? 'Shuffle on' : 'Shuffle off'}
               onClick={actions.onToggleShuffle}
             >
-              ⇄
+              <PlayerGlyph name="shuffle" size={14} />
             </button>
           )}
           <button
@@ -284,7 +335,7 @@ function MusicPipPortalView({
             disabled={!snap.hasPrev}
             onClick={actions.onPrev}
           >
-            ‹‹
+            <PlayerGlyph name="prev" size={15} />
           </button>
           <button
             type="button"
@@ -293,7 +344,7 @@ function MusicPipPortalView({
             title={snap.playing ? 'Pause (Space)' : 'Play (Space)'}
             onClick={actions.onTogglePlay}
           >
-            {snap.loading ? '…' : snap.playing ? '❚❚' : '▶'}
+            {snap.loading ? '…' : <PlayerGlyph name={snap.playing ? 'pause' : 'play'} size={16} />}
           </button>
           <button
             type="button"
@@ -303,7 +354,7 @@ function MusicPipPortalView({
             disabled={!snap.hasNext}
             onClick={actions.onNext}
           >
-            ››
+            <PlayerGlyph name="next" size={15} />
           </button>
           <button
             type="button"
@@ -313,7 +364,8 @@ function MusicPipPortalView({
             title={`Repeat: ${snap.repeat}`}
             onClick={actions.onCycleRepeat}
           >
-            {snap.repeat === 'one' ? '↻1' : '↻'}
+            <PlayerGlyph name="repeat" size={14} />
+            {snap.repeat === 'one' && <span className="pip-btn-badge">1</span>}
           </button>
         </div>
 
@@ -325,7 +377,7 @@ function MusicPipPortalView({
             title={snap.muted ? 'Unmute (M)' : 'Mute (M)'}
             onClick={actions.onToggleMute}
           >
-            {snap.muted || snap.volume === 0 ? '🔇' : snap.volume < 0.5 ? '🔉' : '🔊'}
+            <PlayerGlyph name={snap.muted || snap.volume === 0 ? 'volumeMuted' : snap.volume < 0.5 ? 'volumeLow' : 'volume'} size={14} />
           </button>
           <input
             type="range"
@@ -337,15 +389,6 @@ function MusicPipPortalView({
             value={snap.muted ? 0 : snap.volume}
             onChange={(e) => actions.onSetVolume(Number(e.target.value))}
           />
-          <button
-            type="button"
-            className={`pip-chip${autoPip ? ' is-active' : ''}`}
-            aria-pressed={autoPip}
-            title={autoPip ? 'Auto Picture-in-Picture on tab switch: On' : 'Auto Picture-in-Picture on tab switch: Off'}
-            onClick={actions.onToggleAutoPip}
-          >
-            Auto
-          </button>
         </div>
       </div>
     </div>
