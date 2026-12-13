@@ -110,11 +110,33 @@ export async function logActivity(db: Db, a: { kind: string; message: string; wo
 export type AttentionAction = { label: string; action: string; payload?: Record<string, unknown> };
 export const healthHook: { onRaise?: (db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info' }) => void } = {};
 
+/**
+ * What a person reads in Needs attention. Callers pass error messages straight through, and the HTTP clients'
+ * read `HTTP 401 for https://host/path?query: {"Error":…}`: say which service answered and how, and drop the URL
+ * and the response body. The log keeps the original.
+ */
+export function plainDetail(detail: string) {
+  return detail
+    .replace(/HTTP (\d{3}) for (https?:\/\/\S+?): ([{[<].*[}\]>]|[{[<].*$)?/s, (_m, code: string, url: string, markup?: string) => {
+      const status = Number(code);
+      let host = 'The service';
+      try { host = new URL(url).hostname; } catch { /* keep the generic name */ }
+      const what = status === 401 || status === 403 ? 'rejected the sign-in'
+        : status === 404 ? 'couldn’t find what was asked for'
+        : status === 429 ? 'is limiting requests'
+        : status >= 500 ? 'had a problem of its own'
+        : 'answered with an error';
+      // A plain-text body is usually the service's own explanation: keep it after a colon.
+      return `${host} ${what} (HTTP ${status})${markup === undefined ? ': ' : ''}`;
+    })
+    .replace(/: (?=\.|$)/, '');
+}
+
 export async function raise(db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
   await db.query(
     `insert into attention (kind, tone, work_id, title, detail, actions, dedupe_key) values ($1, $2, $3, $4, $5, $6, $7)
      on conflict (dedupe_key) do update set title = excluded.title, detail = excluded.detail, actions = excluded.actions, resolved_at = null`,
-    [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, a.detail ?? '', JSON.stringify(a.actions ?? []), a.dedupeKey],
+    [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, plainDetail(a.detail ?? ''), JSON.stringify(a.actions ?? []), a.dedupeKey],
   );
   publish('attention', { dedupeKey: a.dedupeKey });
   logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, a.detail ? `${a.title} — ${a.detail}` : a.title);

@@ -1,3 +1,4 @@
+import { explainFailure } from './explain.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import {
@@ -641,7 +642,7 @@ export async function refreshMediaServers(db: pg.Pool, paths: string[], fetchImp
         await (connect(row, fetchImpl) as SubsonicServer).startScan();
       } else await (connect(row, fetchImpl) as JellyfinServer).refreshPaths(mapped);
     } catch (err) {
-      await raise(db, { kind: 'media-server-down', title: `Couldn’t reach ${row.name}`, detail: (err as Error).message.replace(/X-Plex-Token=[^&\s]+/g, ''), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-down:${row.id}` });
+      await raise(db, { kind: 'media-server-down', title: `Couldn’t reach ${row.name}`, detail: explainFailure(err, row.kind, row.name), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-down:${row.id}` });
     }
   }
 }
@@ -778,7 +779,7 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
       else if (row.kind === 'subsonic') await (connect(row, fetchImpl) as SubsonicServer).ping();
       else await (connect(row, fetchImpl) as JellyfinServer).system();
     } catch (err) {
-      return reply.code(400).send({ error: `Couldn’t connect to ${req.body.name}: ${sanitizeErrorMessage(err, 160)}` });
+      return reply.code(400).send({ error: explainFailure(err, req.body.kind, req.body.name) });
     }
     const { rows: [saved] } = await db.query(`insert into media_server (kind, name, settings) values ($1, $2, $3) returning id, kind, name`, [row.kind, row.name, sealFields(settings)]);
     await enqueue(db, 'media-sync', {}, { dedupeKey: 'media-sync' });

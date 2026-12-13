@@ -1,3 +1,4 @@
+import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
 import { access, copyFile, link, lstat, mkdir, readdir, readFile, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import http from 'node:http';
@@ -754,7 +755,7 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
          returning failures`,
         [row.id, msg],
       );
-      await raise(db, { kind: 'indexer-failing', title: `${row.name} isn’t answering`, detail: `${msg}. MUSE will try it again later (${r?.failures ?? 1} failures in a row).`, actions: [{ label: 'Try now', action: 'indexer-retry', payload: { id: row.id } }, { label: 'Dismiss', action: 'dismiss' }], dedupeKey: `indexer:${row.id}` });
+      await raise(db, { kind: 'indexer-failing', title: `${row.name} isn’t answering`, detail: `${explainFailure(err, row.implementation, row.name)} MUSE will try it again later (${r?.failures ?? 1} failures in a row).`, actions: [{ label: 'Try now', action: 'indexer-retry', payload: { id: row.id } }, { label: 'Dismiss', action: 'dismiss' }], dedupeKey: `indexer:${row.id}` });
     }
   }));
   return out;
@@ -1580,7 +1581,7 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
       items = await cli.list(singleFilterCat);
       await resolve(db, `client:${row.id}`);
     } catch (err) {
-      await raise(db, { kind: 'client-down', title: `Can’t reach ${row.name}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `client:${row.id}` });
+      await raise(db, { kind: 'client-down', title: `Can’t reach ${row.name}`, detail: explainFailure(err, row.implementation, row.name), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `client:${row.id}` });
       continue;
     }
     let unfilteredItems: QueueItem[] | null | undefined = undefined;
@@ -2414,7 +2415,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
         return;
       }
       await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, (err as Error).message]);
-      await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+      await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: explainFailure(err), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
       return;
     }
   }

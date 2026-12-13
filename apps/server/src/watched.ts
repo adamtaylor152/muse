@@ -1,5 +1,6 @@
 // Marking things watched or unwatched in MUSE: kept as plays in MUSE (so rings, history and stats show it) and sent to
 // the person's own Plex account, with their own token, so Plex agrees. And the other way: what people mark on Plex comes in.
+import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
 import { HttpError, plexResources, type Fetch, type JellyfinServer, type PlexResource } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
@@ -290,7 +291,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
         await resolve(db, `plex-watched:${u.id}`);
       } else {
         const { server, err } = failed;
-        await raise(db, { kind: 'watchlist', title: `Can’t read what ${u.username} watched on ${server}`, detail: err instanceof TypeError ? `It couldn’t be reached (${err.message}). MUSE tries again in 30 minutes.` : `${err.message}. Signing in with Plex again usually fixes this.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `plex-watched:${u.id}` });
+        await raise(db, { kind: 'watchlist', title: `Can’t read what ${u.username} watched on ${server}`, detail: `${explainFailure(err, 'plex-user', server)}${err instanceof TypeError ? ' MUSE tries again in 30 minutes.' : ''}`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `plex-watched:${u.id}` });
       }
     }
   }
@@ -390,7 +391,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
       if (!failed) await resolve(db, `jf-watched:${u.id}`);
       else {
         const { server, err } = failed;
-        await raise(db, { kind: 'watchlist', title: `Can’t read what ${u.username} watched on ${server}`, detail: err instanceof TypeError ? `It couldn’t be reached (${err.message}). MUSE tries again in 30 minutes.` : err.message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `jf-watched:${u.id}` });
+        await raise(db, { kind: 'watchlist', title: `Can’t read what ${u.username} watched on ${server}`, detail: `${explainFailure(err, 'jellyfin', server)}${err instanceof TypeError ? ' MUSE tries again in 30 minutes.' : ''}`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `jf-watched:${u.id}` });
       }
     }
   }

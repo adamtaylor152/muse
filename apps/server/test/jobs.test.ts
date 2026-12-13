@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { enqueue, raise, resolve, runOne } from '../src/jobs.ts';
+import { enqueue, plainDetail, raise, resolve, runOne } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -19,6 +19,18 @@ test('queue runs jobs once, dedupes, retries failures with backoff', { skip }, a
   assert.deepEqual(seen, [{ n: 1 }], 'deduped');
   const { rows: [b] } = await db.query(`select status, attempts, error, run_after > now() as later from job where kind = 'boom'`);
   assert.deepEqual(b, { status: 'queued', attempts: 1, error: 'nope', later: true });
+});
+
+test('attention detail says which service failed, without the URL or response body', () => {
+  assert.equal(
+    plainDetail('HTTP 401 for https://discover.provider.plex.tv/library/sections/watchlist/all?includeGuids=1: {"Error":{"error":"Unauthorized","message":"Invalid token","statusCode":401}}. Signing in with Plex again usually fixes this.'),
+    'discover.provider.plex.tv rejected the sign-in (HTTP 401). Signing in with Plex again usually fixes this.',
+  );
+  assert.equal(plainDetail('HTTP 502 for http://nas:32400/library: <html><body>Bad Gateway</body></html>'), 'nas had a problem of its own (HTTP 502)');
+  assert.equal(plainDetail('HTTP 500 for http://nas:8096/Items: {"truncated":"bod'), 'nas had a problem of its own (HTTP 500)');
+  assert.equal(plainDetail('HTTP 429 for https://api.trakt.tv/sync: Slow down'), 'api.trakt.tv is limiting requests (HTTP 429): Slow down');
+  assert.equal(plainDetail('HTTP 404 for https://api.trakt.tv/x: . Try again.'), 'api.trakt.tv couldn’t find what was asked for (HTTP 404). Try again.');
+  assert.equal(plainDetail('The download finished, but the only video file in it is 48 MB.'), 'The download finished, but the only video file in it is 48 MB.');
 });
 
 test('attention items dedupe and resolve', { skip }, async () => {
