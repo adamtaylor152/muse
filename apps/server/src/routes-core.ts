@@ -861,10 +861,17 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.get('/api/attention/summary', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view attention items' });
     const [totalsRes, byKindRes, previewRes] = await Promise.all([
-      db.query<{ total: number; problems: number; info: number }>(
+      db.query<{ total: number; problems: number; info: number; suggested: number }>(
         `select count(*)::int as total,
                 count(*) filter (where tone = 'problem')::int as problems,
-                count(*) filter (where tone <> 'problem')::int as info
+                count(*) filter (where tone <> 'problem')::int as info,
+                count(*) filter (
+                  where kind = 'unmatched-folder'
+                    and exists (
+                      select 1 from jsonb_array_elements(coalesce(actions, '[]'::jsonb)) as a
+                      where a->>'action' = 'match-folder'
+                    )
+                )::int as suggested
          from attention where resolved_at is null`,
       ),
       db.query<{ kind: string; count: number; tone: 'problem' | 'info' }>(
@@ -881,11 +888,12 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
          limit 5`,
       ),
     ]);
-    const t = totalsRes.rows[0] ?? { total: 0, problems: 0, info: 0 };
+    const t = totalsRes.rows[0] ?? { total: 0, problems: 0, info: 0, suggested: 0 };
     return {
       total: t.total,
       problems: t.problems,
       info: t.info,
+      suggestedCount: t.suggested,
       byKind: byKindRes.rows.map((r) => ({
         ...r,
         canAutoMatch: r.kind === 'metadata-deleted' || r.kind === 'unmatched-folder',
@@ -920,6 +928,12 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
     });
     if (result.error) return reply.code(400).send({ error: result.error, status: result.status });
     return result;
+  });
+
+  app.post('/api/attention/bulk-accept-suggestions', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can accept suggested matches' });
+    const { startBulkAcceptSuggestions } = await import('./attention-bulk.ts');
+    return startBulkAcceptSuggestions(db);
   });
 
   app.post('/api/attention/bulk-cancel', async (req, reply) => {

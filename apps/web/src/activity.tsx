@@ -71,12 +71,14 @@ type AttentionSummary = {
   total: number;
   problems: number;
   info: number;
+  suggestedCount?: number;
   byKind: { kind: string; count: number; tone: 'problem' | 'info'; canAutoMatch: boolean }[];
   preview: { id: string; kind: string; tone: 'problem' | 'info'; title: string }[];
 };
 type BulkRematchStatus = {
   running: boolean;
   cancelled: boolean;
+  mode?: 'rematch' | 'accept-suggestions';
   kind: 'metadata-deleted' | 'unmatched-folder' | 'all';
   onUnmatched: 'keep' | 'dismiss';
   total: number;
@@ -112,6 +114,7 @@ export function Attention() {
   const [page, setPage] = useState(0);
   const [autoDismissUnmatched, setAutoDismissUnmatched] = useState(false);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
+  const [confirmAcceptSuggested, setConfirmAcceptSuggested] = useState(false);
   const [busyBulk, setBusyBulk] = useState(false);
   const [bulk, setBulk] = useState<BulkRematchStatus | null>(null);
 
@@ -138,6 +141,7 @@ export function Attention() {
       setPage(0);
     }
     setConfirmDismiss(false);
+    setConfirmAcceptSuggested(false);
   }, [selectedKind, summary]);
 
   const activeTotal = selectedKind === 'all'
@@ -153,6 +157,27 @@ export function Attention() {
     : (summary?.byKind.filter((k) => k.canAutoMatch).reduce((acc, k) => acc + k.count, 0) ?? 0);
   const autoMatchKind: 'metadata-deleted' | 'unmatched-folder' | 'all' =
     selectedKind === 'metadata-deleted' || selectedKind === 'unmatched-folder' ? selectedKind : 'all';
+  const suggestedCount = (selectedKind === 'all' || selectedKind === 'unmatched-folder') ? (summary?.suggestedCount ?? 0) : 0;
+
+  const acceptAllSuggested = async () => {
+    if (suggestedCount > 10 && !confirmAcceptSuggested) {
+      setConfirmAcceptSuggested(true);
+      return;
+    }
+    setBusyBulk(true);
+    try {
+      const res = await api<{ started: boolean; alreadyRunning: boolean; status: BulkRematchStatus }>('/attention/bulk-accept-suggestions', {
+        method: 'POST',
+      });
+      setConfirmAcceptSuggested(false);
+      setBulk(res.status);
+      toast(res.alreadyRunning ? 'A bulk match task is already running.' : `Accepting ${res.status.total.toLocaleString()} suggested matches in the background…`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusyBulk(false);
+    }
+  };
 
   const startAutoMatch = async () => {
     setBusyBulk(true);
@@ -241,10 +266,10 @@ export function Attention() {
             <div>
               <strong>
                 {bulk.running
-                  ? `Auto-matching ${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()} (${pct}%)`
+                  ? `${bulk.mode === 'accept-suggestions' ? 'Accepting suggested matches' : 'Auto-matching'} ${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()} (${pct}%)`
                   : bulk.cancelled
-                    ? `Auto-match stopped (${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()})`
-                    : `Auto-match complete (${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()})`}
+                    ? `${bulk.mode === 'accept-suggestions' ? 'Bulk accept stopped' : 'Auto-match stopped'} (${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()})`
+                    : `${bulk.mode === 'accept-suggestions' ? 'Suggested matches accepted' : 'Auto-match complete'} (${bulk.processed.toLocaleString()} / ${bulk.total.toLocaleString()})`}
               </strong>
               {bulk.currentTitle && bulk.running && (
                 <div className="muted" style={{ fontSize: '0.85rem', marginTop: '0.2rem' }}>{bulk.currentTitle}</div>
@@ -300,10 +325,36 @@ export function Attention() {
                     disabled={busyBulk || Boolean(bulk?.running)}
                     onClick={startAutoMatch}
                   >
-                    {bulk?.running
+                    {bulk?.running && bulk.mode !== 'accept-suggestions'
                       ? `Auto-matching (${pct}%)…`
                       : `Auto-match all (${autoMatchableCount.toLocaleString()})`}
                   </button>
+                  {suggestedCount > 0 && (
+                    confirmAcceptSuggested ? (
+                      <>
+                        <button
+                          className="pill pill-white"
+                          disabled={busyBulk || Boolean(bulk?.running)}
+                          onClick={acceptAllSuggested}
+                        >
+                          Confirm accept {suggestedCount.toLocaleString()} suggestions
+                        </button>
+                        <button className="pill pill-glass" onClick={() => setConfirmAcceptSuggested(false)}>
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        className="pill pill-glass"
+                        disabled={busyBulk || Boolean(bulk?.running)}
+                        onClick={acceptAllSuggested}
+                      >
+                        {bulk?.running && bulk.mode === 'accept-suggestions'
+                          ? `Accepting (${pct}%)…`
+                          : `Accept all suggested matches (${suggestedCount.toLocaleString()})`}
+                      </button>
+                    )
+                  )}
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', cursor: 'pointer' }} className="muted">
                     <input
                       type="checkbox"

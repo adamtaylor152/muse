@@ -218,6 +218,62 @@ test('Needs attention summary, pagination, bulk auto-match (TVDB, title+year, du
     // Direct rematchWork helper also returns skipped on merged work
     const skipped = await rematchWork(db, staleDupId, tmdb);
     assert.equal(skipped.status, 'skipped');
+
+    // Bulk accept suggested matches: accepts all unmatched-folder rows with a "Use <Title>" action in one click (zero TMDB calls).
+    const tvRootId = (await db.query<{ id: string }>(`insert into root_folder (path, kind) values ('/media/tv-bulk', 'series') returning id`)).rows[0]!.id;
+    await raise(db, {
+      kind: 'unmatched-folder',
+      title: 'Couldn’t identify “mixed-ish”',
+      detail: 'Closest match is mixed-ish (2019).',
+      actions: [
+        { label: 'Use mixed-ish', action: 'match-folder', payload: { dir: '/media/tv-bulk/mixed-ish', rootId: tvRootId, type: 'tv', tmdbId: 90260 } },
+        { label: 'Ignore', action: 'dismiss' },
+      ],
+      dedupeKey: 'unmatched:/media/tv-bulk/mixed-ish',
+    });
+    await raise(db, {
+      kind: 'unmatched-folder',
+      title: 'Couldn’t identify “dinnerladies”',
+      detail: 'Closest match is dinnerladies (1998).',
+      actions: [
+        { label: 'Use dinnerladies', action: 'match-folder', payload: { dir: '/media/tv-bulk/dinnerladies', rootId: tvRootId, type: 'tv', tmdbId: 4512 } },
+        { label: 'Ignore', action: 'dismiss' },
+      ],
+      dedupeKey: 'unmatched:/media/tv-bulk/dinnerladies',
+    });
+    await raise(db, {
+      kind: 'unmatched-folder',
+      title: 'Couldn’t identify “NoSuggestionFolder”',
+      detail: 'No TMDB match found.',
+      actions: [{ label: 'Ignore', action: 'dismiss' }],
+      dedupeKey: 'unmatched:/media/tv-bulk/NoSuggestionFolder',
+    });
+
+    const sumBeforeAccept = (await app.inject({ url: '/api/attention/summary' })).json();
+    assert.equal(sumBeforeAccept.suggestedCount, 2, 'summary reports exact number of ready suggested matches');
+
+    const acceptStart = (await app.inject({ method: 'POST', url: '/api/attention/bulk-accept-suggestions' })).json();
+    assert.equal(acceptStart.started, true);
+    assert.equal(acceptStart.status.mode, 'accept-suggestions');
+    assert.equal(acceptStart.status.total, 2);
+
+    const acceptDone = await waitForBulkAttention(db);
+    assert.equal(acceptDone.running, false);
+    assert.equal(acceptDone.matched, 2);
+    assert.equal(acceptDone.failed, 0);
+
+    const matchedTvWorks = (await db.query<{ title: string; path: string }>(
+      `select title, path from work where root_folder_id = $1 order by title asc`,
+      [tvRootId],
+    )).rows;
+    assert.deepEqual(matchedTvWorks, [
+      { title: 'dinnerladies', path: '/media/tv-bulk/dinnerladies' },
+      { title: 'mixed-ish', path: '/media/tv-bulk/mixed-ish' },
+    ]);
+
+    const sumAfterAccept = (await app.inject({ url: '/api/attention/summary' })).json();
+    assert.equal(sumAfterAccept.suggestedCount, 0, 'all suggested matches resolved');
+    assert.equal(sumAfterAccept.total, 2, 'non-suggested folder + shared-folder remain open');
   } finally {
     await app.close();
   }
