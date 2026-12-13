@@ -1,17 +1,17 @@
 // First-time guided setup wizard (#/setup): adapts to fresh installs, existing libraries, *arr migrations, and Desktop vs Docker.
 import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { absolute, api, ApiError, useApi } from './api.ts';
+import { absolute, api, ApiError, bytes, useApi } from './api.ts';
 import { canDo, plexPopup, useMe } from './auth.tsx';
 import { desktopBridge, type MuseDesktopInfo } from './desktop.ts';
 import {
+  enqueueAllStagedServices,
   ImportCelebrationHost,
   ImportQueueBanner,
   ImportQueuePanel,
   ServiceQueueCollector,
-  stagedToEnqueuePayload,
   useImportQueue,
-  type ImportQueueItem,
+  usePersistedStagedImports,
   type ImportQueueSnapshot,
   type StagedImportService,
 } from './import-queue.tsx';
@@ -28,8 +28,31 @@ export type WizardState = {
   path: WizardPath | null;
   step: string;
   media: WizardMedia[];
+  openInteractiveImport?: boolean;
   revision?: number;
   updatedAt: string;
+};
+
+export type OnboardingFolder = {
+  id: string;
+  path: string;
+  kind: string;
+  works: number;
+  exists?: boolean;
+  readable?: boolean;
+  status?: string;
+  errorCode?: string;
+  suggestedPath?: string;
+};
+
+export type OnboardingClient = {
+  id: string;
+  name: string;
+  implementation: string;
+  enabled: boolean;
+  category?: string | null;
+  url?: string | null;
+  needsAuth?: boolean;
 };
 
 export type OnboardingState = {
@@ -58,11 +81,11 @@ export type OnboardingState = {
     users: number;
   };
   summary?: {
-    folders: { id: string; path: string; kind: string; works: number }[];
+    folders: OnboardingFolder[];
     servers: { id: string; kind: string; name: string; machineId?: string | null }[];
     targets: { id: string; name: string; isDefault: boolean; isMusicDefault?: boolean; kind: string | null }[];
     indexers: { id: string; name: string; implementation: string; enabled: boolean }[];
-    clients: { id: string; name: string; implementation: string; enabled: boolean }[];
+    clients: OnboardingClient[];
   };
 };
 
@@ -119,22 +142,109 @@ type Preset = {
   [key: string]: unknown;
 };
 
-type HardlinkReport = {
-  roots: { id: string; path: string; kind: string; exists: boolean; dev: number | null }[];
-  mappings: { id: string; clientId: string | null; clientName: string; remote: string; local: string; exists: boolean; dev: number | null }[];
-  checks: {
-    mappingId: string;
-    clientName: string;
-    remotePath: string;
-    localPath: string;
-    rootId: string;
-    rootPath: string;
-    rootKind: string;
-    sameFilesystem: boolean;
-    status: 'hardlink-ready' | 'copy-warning' | 'missing-path';
-    message: string;
+type LocalPathProbe = {
+  path: string;
+  exists: boolean;
+  readable: boolean;
+  writable: boolean;
+  isDirectory: boolean;
+  dev: number | null;
+  status: 'readable' | 'permission-denied' | 'broken-symlink' | 'not-a-directory' | 'missing';
+  errorCode?: string;
+  symlinkTarget?: string;
+  caseMatch?: string;
+  visibleParent?: string;
+  visibleSiblings?: string[];
+};
+
+type ClientDiagnostic = {
+  code: string;
+  severity: 'error' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  suggestion?: string;
+};
+
+type StorageAuditDirectory = {
+  remotePath: string;
+  localPath: string;
+  mapped: boolean;
+  status: 'readable' | 'unreadable' | 'permission-denied' | 'not-a-directory';
+  errorCode?: string;
+  hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
+  insideLibraryRoot?: string;
+  suggestedMapping?: { remote: string; local: string };
+};
+
+type StorageAuditClient = {
+  id: string;
+  name: string;
+  implementation: string;
+  protocol: string;
+  enabled: boolean;
+  category: string | null;
+  url: string | null;
+  needsCredentials: boolean;
+  hasSecret: boolean;
+  reachable: boolean;
+  version: string | null;
+  error: string | null;
+  paused: boolean;
+  freeSpaceBytes: number | null;
+  defaultDownloadDir: string | null;
+  categoryDownloadDir: string | null;
+  directories: StorageAuditDirectory[];
+  diagnostics: ClientDiagnostic[];
+};
+
+type StorageAuditReport = {
+  checkedAt: string;
+  environment: {
+    inContainer: boolean;
+    isDesktop: boolean;
+    platform: string;
+    uid: number | null;
+    gid: number | null;
+    mounts: { mountPoint: string; dev: number | null; readOnly: boolean }[];
+  };
+  summary: {
+    status: 'ready' | 'warnings' | 'action-required';
+    errors: number;
+    warnings: number;
+    passed: number;
+    unreachableRoots: number;
+    clientsNeedingAuth: number;
+    unreachableDownloadDirs: number;
+    crossFsPairs: number;
+  };
+  roots: {
+    id: string;
+    path: string;
+    kind: string;
+    works: number;
+    probe: LocalPathProbe;
+    suggestedPath?: string;
   }[];
-  allRootsSameFilesystem: boolean;
+  clients: StorageAuditClient[];
+  mappings: {
+    id: string;
+    clientId: string | null;
+    clientName: string;
+    remote: string;
+    local: string;
+    probe: LocalPathProbe;
+    hardlinkStatus: 'hardlink-ready' | 'copy-warning' | 'missing-path' | 'no-roots';
+  }[];
+  dockerRecommendations: {
+    id: string;
+    severity: 'error' | 'warning' | 'info';
+    code: string;
+    title: string;
+    detail: string;
+    composeSnippet?: string;
+    unraidHint?: string;
+    canFixInApp?: boolean;
+  }[];
 };
 
 type StepId = 'start' | 'import' | 'server' | 'library' | 'downloads' | 'ready';
@@ -195,13 +305,14 @@ export function SetupWizard() {
   const { data: onboarding, error: onboardingError, reload: reloadOnboarding } = useApi<OnboardingState>(admin ? '/system/onboarding' : null, ['activity']);
   const { data: presets } = useApi<Preset[]>(admin ? '/quality/presets' : null);
   const { queue: importQueue, setQueue: setImportQueue } = useImportQueue(admin);
+  const { staged: stagedImports, setStaged: setStagedImports } = usePersistedStagedImports(admin);
 
   const [hydrated, setHydrated] = useState(false);
   const [path, setPath] = useState<WizardPath>('fresh');
   const [step, setStep] = useState<StepId>('start');
   const [media, setMedia] = useState<WizardMedia[]>(['movie', 'tv', 'music']);
-  const [stagedImports, setStagedImports] = useState<StagedImportService[]>([]);
   const [openInteractiveImport, setOpenInteractiveImport] = useState(false);
+  const [savingProgress, setSavingProgress] = useState(false);
   const [detected, setDetected] = useState<DetectedLocalService[]>([]);
   const [probing, setProbing] = useState(false);
   const [finishing, setFinishing] = useState(false);
@@ -233,6 +344,7 @@ export function SetupWizard() {
       const nextPath: WizardPath = w.path === 'migrate' ? 'migrate' : 'fresh';
       setPath(nextPath);
       if (w.media?.length) setMedia(w.media);
+      if (typeof w.openInteractiveImport === 'boolean') setOpenInteractiveImport(w.openInteractiveImport);
       const allowed = stepsFor(nextPath);
       if ((w.status === 'in_progress' || w.status === 'skipped') && allowed.includes(w.step as StepId)) {
         setStep(w.step as StepId);
@@ -271,9 +383,10 @@ export function SetupWizard() {
   const stepIdx = Math.max(0, steps.indexOf(step));
 
   const saveWizardPatch = useCallback(
-    (patch: Partial<{ status: WizardStatus; path: WizardPath | null; step: string; media: WizardMedia[]; reopen: boolean }>, isTerminal = false): Promise<WizardState | null> => {
+    (patch: Partial<{ status: WizardStatus; path: WizardPath | null; step: string; media: WizardMedia[]; openInteractiveImport: boolean; reopen: boolean }>, isTerminal = false): Promise<WizardState | null> => {
       const run = async (): Promise<WizardState | null> => {
         if (!isTerminal && terminatingRef.current) return null;
+        setSavingProgress(true);
         const body = {
           ...patch,
           ...(revisionRef.current !== undefined ? { expectedRevision: revisionRef.current } : {}),
@@ -307,6 +420,7 @@ export function SetupWizard() {
               const nextPath: WizardPath = fw.path === 'migrate' ? 'migrate' : 'fresh';
               setPath(nextPath);
               if (fw.media?.length) setMedia(fw.media);
+              if (typeof fw.openInteractiveImport === 'boolean') setOpenInteractiveImport(fw.openInteractiveImport);
               const allowed = stepsFor(nextPath);
               const syncedStep: StepId = allowed.includes(fw.step as StepId) ? (fw.step as StepId) : 'start';
               setStep(syncedStep);
@@ -321,6 +435,8 @@ export function SetupWizard() {
             }
           }
           return null;
+        } finally {
+          setSavingProgress(false);
         }
       };
       const chained = writeChainRef.current.then(run, run);
@@ -331,7 +447,7 @@ export function SetupWizard() {
   );
 
   const persistProgress = useCallback(
-    (patch: Partial<{ path: WizardPath | null; step: string; media: WizardMedia[] }>) => {
+    (patch: Partial<{ path: WizardPath | null; step: string; media: WizardMedia[]; openInteractiveImport: boolean }>) => {
       if (terminatingRef.current) return;
       void saveWizardPatch(patch, false).catch(() => undefined);
     },
@@ -499,9 +615,21 @@ export function SetupWizard() {
           })}
         </nav>
 
-        <button type="button" className="pill pill-glass pill-sm" disabled={exitDisabled} onClick={() => void runTerminalExit('skipped')}>
-          {finishing ? 'Saving…' : 'Skip to Muse 360'}
-        </button>
+        <div className="toolbar">
+          {hydrated && (
+            <span
+              className="wizard-save-badge"
+              title="Every step is saved automatically to Muse 360. You can safely edit Docker volumes, restart the container, and refresh to resume right here."
+            >
+              <StatusPill tone={savingProgress ? 'info' : 'ok'}>
+                {savingProgress ? 'Saving…' : 'Progress saved'}
+              </StatusPill>
+            </span>
+          )}
+          <button type="button" className="pill pill-glass pill-sm" disabled={exitDisabled} onClick={() => void runTerminalExit('skipped')}>
+            {finishing ? 'Saving…' : 'Skip to Muse 360'}
+          </button>
+        </div>
       </header>
 
       <ImportQueueBanner
@@ -644,7 +772,10 @@ export function SetupWizard() {
                 presets={presets ?? []}
                 inContainer={Boolean(env?.inContainer)}
                 openInteractiveImport={openInteractiveImport}
-                onToggleInteractiveImport={setOpenInteractiveImport}
+                onToggleInteractiveImport={(on) => {
+                  setOpenInteractiveImport(on);
+                  persistProgress({ openInteractiveImport: on });
+                }}
                 onChanged={() => { reloadOnboarding(); void reloadLibrary(); }}
                 onBack={() => goStep('server')}
                 onNext={() => goStep('downloads')}
@@ -856,15 +987,12 @@ function ImportStep({
       return;
     }
     const snapshot = staged;
-    const sentIds = new Set(snapshot.map((s) => s.localId));
     setLaunchingNext(true);
     setLaunchError(undefined);
     try {
       const shouldStartNow = !(hasLiveWork && queue?.paused);
-      const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot }>('/import/queue', {
-        json: { items: stagedToEnqueuePayload(snapshot), startImmediately: shouldStartNow },
-      });
-      onStagedChange(staged.filter((s) => !sentIds.has(s.localId)));
+      const res = await enqueueAllStagedServices(snapshot, shouldStartNow);
+      onStagedChange(res.remaining);
       onQueueChange(res.queue);
       toast(
         shouldStartNow
@@ -1437,7 +1565,7 @@ function LibraryAndQualityStep({
   onNext,
 }: {
   media: WizardMedia[];
-  folders: { id: string; path: string; kind: string; works: number }[];
+  folders: OnboardingFolder[];
   servers: { id: string; kind: string; name: string }[];
   targets: { id: string; name: string; isDefault: boolean; isMusicDefault?: boolean; kind: string | null }[];
   presets: Preset[];
@@ -1453,15 +1581,57 @@ function LibraryAndQualityStep({
   const [folderKind, setFolderKind] = useState<'movie' | 'series' | 'music'>(() => (media.includes('movie') ? 'movie' : media.includes('tv') ? 'series' : 'music'));
   const [folderHint, setFolderHint] = useState<string>();
   const [browserOpen, setBrowserOpen] = useState(false);
+  const [browserMode, setBrowserMode] = useState<'add' | { remapId: string }>('add');
   const [browseData, setBrowseData] = useState<BrowseResult | null>(null);
   const [showAllDirs, setShowAllDirs] = useState(false);
   const [detectedSubs, setDetectedSubs] = useState<DetectedSubfolder[] | null>(null);
   const [selectedSubs, setSelectedSubs] = useState<Record<string, boolean>>({});
   const [serverFolders, setServerFolders] = useState<{ serverId: string; serverName: string; data: ServerFoldersRes } | null>(null);
+  const [remappingId, setRemappingId] = useState<string | null>(null);
+  const [remapPath, setRemapPath] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string>();
   const browseReqRef = useRef(0);
   const folderInputRef = useRef<HTMLInputElement>(null);
+
+  const remapRootFolder = async (folderId: string, targetPath: string) => {
+    if (!targetPath.trim()) return;
+    setBusy(`remap:${folderId}`);
+    setError(undefined);
+    try {
+      const res = await api<{ path: string; worksUpdated: number; filesUpdated: number; merged: boolean }>(
+        `/root-folders/${folderId}/remap`,
+        { json: { path: targetPath.trim() } },
+      );
+      toast(
+        res.merged
+          ? `Merged into ${res.path} (${res.worksUpdated} titles, ${res.filesUpdated} files updated).`
+          : `Remapped to ${res.path} (${res.worksUpdated} titles, ${res.filesUpdated} files updated).`,
+      );
+      setRemappingId(null);
+      setRemapPath('');
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeRootFolder = async (folderId: string, pathLabel: string) => {
+    setBusy(`del:${folderId}`);
+    setError(undefined);
+    try {
+      await api(`/root-folders/${folderId}`, { method: 'DELETE' });
+      toast(`Removed ${pathLabel}.`);
+      if (remappingId === folderId) setRemappingId(null);
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const primaryServer = servers.find((s) => s.kind !== 'subsonic');
 
@@ -1475,8 +1645,9 @@ function LibraryAndQualityStep({
     return () => { live = false; };
   }, [primaryServer?.id, primaryServer?.name, folders.length]);
 
-  const loadBrowse = async (target?: string) => {
+  const loadBrowse = async (target?: string, mode: 'add' | { remapId: string } = browserMode) => {
     const reqId = ++browseReqRef.current;
+    setBrowserMode(mode);
     setBusy('browse');
     setError(undefined);
     try {
@@ -1488,6 +1659,16 @@ function LibraryAndQualityStep({
       setBrowserOpen(true);
     } catch (err) {
       if (browseReqRef.current !== reqId) return;
+      if (target) {
+        const fallback = await api<BrowseResult>('/library-import/browse').catch(() => null);
+        if (browseReqRef.current !== reqId) return;
+        if (fallback) {
+          setBrowseData(fallback);
+          setShowAllDirs(false);
+          setBrowserOpen(true);
+          return;
+        }
+      }
       setError((err as Error).message);
     } finally {
       if (browseReqRef.current === reqId) setBusy(null);
@@ -1671,21 +1852,101 @@ function LibraryAndQualityStep({
                 Choose folder…
               </button>
             )}
-            <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'browse'} onClick={() => void loadBrowse(folderPath || undefined)}>
+            <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'browse'} onClick={() => void loadBrowse(folderPath || undefined, 'add')}>
               {browserOpen ? 'Refresh browser' : 'Browse folders'}
             </button>
           </div>
         </div>
 
         {folders.length > 0 && (
-          <div className="wizard-done-list">
-            {folders.map((f) => (
-              <div key={f.id} className="wizard-done-item">
-                <KindTag kind={f.kind} />
-                <code>{f.path}</code>
-                <small className="muted">{f.works} {f.works === 1 ? 'title' : 'titles'}</small>
-              </div>
-            ))}
+          <div className="wizard-folder-list">
+            {folders.map((f) => {
+              const bad = f.readable === false;
+              const isRemapping = remappingId === f.id;
+              return (
+                <div key={f.id} className={`wizard-folder-row${bad ? ' is-bad' : ''}`}>
+                  <div className="wizard-folder-main">
+                    <KindTag kind={f.kind} />
+                    <code>{f.path}</code>
+                    <StatusPill tone={bad ? 'bad' : 'ok'}>
+                      {bad ? (f.status === 'permission-denied' ? 'Permission denied' : 'Not found in Muse') : 'Reachable'}
+                    </StatusPill>
+                    <small className="muted">{f.works} {f.works === 1 ? 'title' : 'titles'}</small>
+                  </div>
+                  <div className="toolbar">
+                    {bad && f.suggestedPath && !isRemapping && (
+                      <button
+                        type="button"
+                        className="pill pill-brand pill-sm"
+                        disabled={busy !== null}
+                        onClick={() => void remapRootFolder(f.id, f.suggestedPath!)}
+                      >
+                        {busy === `remap:${f.id}` ? 'Remapping…' : `Use ${f.suggestedPath}`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        if (isRemapping) {
+                          setRemappingId(null);
+                        } else {
+                          setRemappingId(f.id);
+                          setRemapPath(f.suggestedPath ?? '');
+                        }
+                      }}
+                    >
+                      {isRemapping ? 'Cancel' : 'Remap path'}
+                    </button>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      disabled={busy !== null}
+                      onClick={() => void removeRootFolder(f.id, f.path)}
+                    >
+                      {busy === `del:${f.id}` ? 'Removing…' : 'Remove'}
+                    </button>
+                  </div>
+                  {bad && !isRemapping && (
+                    <small className="muted" style={{ gridColumn: '1 / -1' }}>
+                      {f.suggestedPath
+                        ? `Radarr/Sonarr uses ${f.path}, while Muse 360 sees ${f.suggestedPath}. Click “Use ${f.suggestedPath}” to rewrite imported paths cleanly, or align your Docker volume mount.`
+                        : `Muse 360 cannot see ${f.path}${inContainer ? ' inside this container' : ''}. Remap it to a folder Muse can see, or mount it in Docker and restart (your progress is saved).`}
+                    </small>
+                  )}
+                  {isRemapping && (
+                    <form
+                      className="wizard-inline-add"
+                      style={{ gridColumn: '1 / -1', marginTop: 4 }}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void remapRootFolder(f.id, remapPath);
+                      }}
+                    >
+                      <input
+                        className="input-mono"
+                        value={remapPath}
+                        onChange={(e) => setRemapPath(e.target.value)}
+                        placeholder={f.suggestedPath ?? (inContainer ? '/media/movies' : '/path/to/movies')}
+                        aria-label={`New Muse path for ${f.path}`}
+                      />
+                      <button
+                        type="button"
+                        className="pill pill-glass pill-sm"
+                        disabled={busy === 'browse'}
+                        onClick={() => void loadBrowse(remapPath || f.suggestedPath || undefined, { remapId: f.id })}
+                      >
+                        Browse…
+                      </button>
+                      <button className="pill pill-brand pill-sm" disabled={!remapPath.trim() || busy !== null}>
+                        {busy === `remap:${f.id}` ? 'Remapping…' : 'Save & remap'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -1703,11 +1964,15 @@ function LibraryAndQualityStep({
           </div>
         )}
 
-        {!inContainer && serverPathSuggestions.length > 0 && (
+        {serverPathSuggestions.length > 0 && (
           <div className="wizard-subpanel">
             <div className="subcard-head">
               <strong>Folders found on {serverFolders?.serverName}</strong>
-              <small className="muted">Click one to prefill below, confirm its media type, and add</small>
+              <small className="muted">
+                {inContainer
+                  ? 'Click one to prefill below (if Muse uses a different Docker mount like /media, use Browse folders instead)'
+                  : 'Click one to prefill below, confirm its media type, and add'}
+              </small>
             </div>
             <div className="wizard-suggest-chips">
               {serverPathSuggestions.slice(0, 8).map((s) => (
@@ -1748,18 +2013,29 @@ function LibraryAndQualityStep({
               <div className="toolbar">
                 {browseData.path && (
                   <>
-                    <button
-                      type="button"
-                      className="pill pill-glass pill-sm"
-                      disabled={busy === 'detect'}
-                      onClick={() => { setFolderPath(browseData.path); void detectUnder(browseData.path); closeBrowser(); }}
-                    >
-                      Auto-detect subfolders
-                    </button>
+                    {browserMode === 'add' && (
+                      <button
+                        type="button"
+                        className="pill pill-glass pill-sm"
+                        disabled={busy === 'detect'}
+                        onClick={() => { setFolderPath(browseData.path); void detectUnder(browseData.path); closeBrowser(); }}
+                      >
+                        Auto-detect subfolders
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="pill pill-brand pill-sm"
-                      onClick={() => { setFolderPath(browseData.path); setFolderHint(undefined); closeBrowser(); }}
+                      onClick={() => {
+                        if (browserMode !== 'add') {
+                          setRemappingId(browserMode.remapId);
+                          setRemapPath(browseData.path);
+                        } else {
+                          setFolderPath(browseData.path);
+                          setFolderHint(undefined);
+                        }
+                        closeBrowser();
+                      }}
                     >
                       Use this folder
                     </button>
@@ -1949,7 +2225,7 @@ function LibraryAndQualityStep({
   );
 }
 
-// ---------- Step 4: Automation (Indexers, Download Clients & Hardlink Check) ----------
+// ---------- Step 4: Automation (Indexers, Download Clients, Live API & Docker Storage Audit) ----------
 
 function DownloadsStep({
   media,
@@ -1965,7 +2241,7 @@ function DownloadsStep({
 }: {
   media: WizardMedia[];
   indexers: { id: string; name: string; implementation: string; enabled: boolean }[];
-  clients: { id: string; name: string; implementation: string; enabled: boolean }[];
+  clients: OnboardingClient[];
   folderCount: number;
   detectedIndexers: DetectedLocalService[];
   detectedClients: DetectedLocalService[];
@@ -1994,6 +2270,14 @@ function DownloadsStep({
   const activeClient = visibleClients.find((c) => c.id === clientImpl) ?? null;
   const detectedClientMatch = detectedClients.find((d) => d.kind === clientImpl);
 
+  // Inline credential / edit drawer for existing (or *arr-imported paused/masked) download clients
+  const [editingClient, setEditingClient] = useState<OnboardingClient | null>(null);
+  const [editUrl, setEditUrl] = useState('');
+  const [editUser, setEditUser] = useState('');
+  const [editPass, setEditPass] = useState('');
+  const [editKey, setEditKey] = useState('');
+  const [editCat, setEditCat] = useState('muse');
+
   const [cliName, setCliName] = useState('');
   const [cliUrl, setCliUrl] = useState('');
   const [cliUser, setCliUser] = useState('');
@@ -2002,15 +2286,20 @@ function DownloadsStep({
   const [cliCat, setCliCat] = useState('muse');
   const cliUrlTouchedRef = useRef(false);
 
-  const [hardlinks, setHardlinks] = useState<HardlinkReport | null>(null);
-  const [hardlinkError, setHardlinkError] = useState<string>();
-  const [hardlinkLoading, setHardlinkLoading] = useState(false);
-  const hardlinkReqRef = useRef(0);
+  const [audit, setAudit] = useState<StorageAuditReport | null>(null);
+  const [auditError, setAuditError] = useState<string>();
+  const [auditLoading, setAuditLoading] = useState(false);
+  const auditReqRef = useRef(0);
 
+  const [mapClientId, setMapClientId] = useState<string>('');
   const [mapRemote, setMapRemote] = useState('');
   const [mapLocal, setMapLocal] = useState('');
+  const [mappingError, setMappingError] = useState<{ message: string; swapped?: boolean; caseMatch?: string } | null>(null);
+  const [mapBrowseOpen, setMapBrowseOpen] = useState(false);
+  const [mapBrowseData, setMapBrowseData] = useState<BrowseResult | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string>();
+  const mapRemoteInputRef = useRef<HTMLInputElement>(null);
 
   // Prefill Prowlarr URL if local detection completes after mount.
   useEffect(() => {
@@ -2023,7 +2312,7 @@ function DownloadsStep({
   const detectedClientsRef = useRef(detectedClients);
   detectedClientsRef.current = detectedClients;
 
-  // Reset the client form only when the owner picks a different download client implementation.
+  // Reset the new-client form only when the owner picks a different download client implementation.
   useEffect(() => {
     const selected = DOWNLOAD_CLIENTS.find((c) => c.id === clientImpl) ?? null;
     if (!selected) return;
@@ -2044,34 +2333,75 @@ function DownloadsStep({
     }
   }, [clientImpl, detectedClientMatch?.url]);
 
-  const refreshHardlinks = useCallback(async () => {
-    if (!folderCount || !clients.length) {
-      hardlinkReqRef.current += 1;
-      setHardlinks(null);
-      setHardlinkError(undefined);
-      setHardlinkLoading(false);
+  const clientsKey = clients.map((c) => `${c.id}:${c.enabled ? 1 : 0}:${c.category ?? ''}`).join(',');
+
+  const refreshAudit = useCallback(async () => {
+    if (!folderCount && !clients.length) {
+      auditReqRef.current += 1;
+      setAudit(null);
+      setAuditError(undefined);
+      setAuditLoading(false);
       return;
     }
-    const reqId = ++hardlinkReqRef.current;
-    // Clear stale report immediately so an outdated green verdict never persists on failure.
-    setHardlinks(null);
-    setHardlinkError(undefined);
-    setHardlinkLoading(true);
+    const reqId = ++auditReqRef.current;
+    setAuditError(undefined);
+    setAuditLoading(true);
     try {
-      const r = await api<HardlinkReport>('/system/hardlinks');
-      if (hardlinkReqRef.current !== reqId) return;
-      setHardlinks(r);
+      const r = await api<StorageAuditReport>('/system/storage-audit');
+      if (auditReqRef.current !== reqId) return;
+      setAudit(r);
     } catch (err) {
-      if (hardlinkReqRef.current !== reqId) return;
-      setHardlinkError((err as Error).message || 'Could not verify hardlinks.');
+      if (auditReqRef.current !== reqId) return;
+      setAuditError((err as Error).message || 'Could not audit download clients and storage paths.');
     } finally {
-      if (hardlinkReqRef.current === reqId) setHardlinkLoading(false);
+      if (auditReqRef.current === reqId) setAuditLoading(false);
     }
-  }, [folderCount, clients.length]);
+  }, [folderCount, clientsKey]);
 
   useEffect(() => {
-    void refreshHardlinks();
-  }, [refreshHardlinks]);
+    void refreshAudit();
+  }, [refreshAudit]);
+
+  const openEditClient = (c: OnboardingClient) => {
+    setClientImpl(null);
+    setEditingClient(c);
+    setEditUrl(c.url ?? '');
+    setEditUser('');
+    setEditPass('');
+    setEditKey('');
+    setEditCat(c.category ?? 'muse');
+    setError(undefined);
+  };
+
+  const saveEditClient = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingClient) return;
+    setBusy(`edit-client:${editingClient.id}`);
+    setError(undefined);
+    try {
+      const settings: Record<string, string> = {};
+      if (editUrl.trim()) settings.url = editUrl.trim();
+      if (editUser.trim()) settings.username = editUser.trim();
+      if (editPass) settings.password = editPass;
+      if (editKey.trim()) settings.apiKey = editKey.trim();
+      await api(`/download-clients/${editingClient.id}`, {
+        method: 'PATCH',
+        json: {
+          enabled: true,
+          category: editCat.trim() || undefined,
+          ...(Object.keys(settings).length ? { settings } : {}),
+        },
+      });
+      toast(`Connected & audited ${editingClient.name}.`);
+      setEditingClient(null);
+      onChanged();
+      void refreshAudit();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const importProwlarr = async (e: FormEvent) => {
     e.preventDefault();
@@ -2145,11 +2475,59 @@ function DownloadsStep({
       const res = await api<{ version?: string; warnings?: { title: string }[] }>('/download-clients', {
         json: { name: cliName.trim(), implementation: activeClient.id, category: cliCat.trim() || undefined, settings },
       });
-      toast(res.warnings?.length ? `Connected ${cliName} (${res.warnings.length} configuration warning${res.warnings.length === 1 ? '' : 's'} — review in Settings).` : `Connected ${cliName}.`);
+      toast(
+        res.warnings?.length
+          ? `Connected ${cliName} — review ${res.warnings.length} audit item${res.warnings.length === 1 ? '' : 's'} below.`
+          : `Connected ${cliName}. Auditing paths & hardlinks…`,
+      );
       setClientImpl(null);
       onChanged();
+      void refreshAudit();
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const loadMapBrowser = async (target?: string) => {
+    setBusy('map-browse');
+    setMappingError(null);
+    try {
+      const qs = target ? `?path=${encodeURIComponent(target)}` : '';
+      const res = await api<BrowseResult>(`/library-import/browse${qs}`);
+      setMapBrowseData(res);
+      setMapBrowseOpen(true);
+    } catch {
+      const fallback = await api<BrowseResult>('/library-import/browse').catch(() => null);
+      if (fallback) {
+        setMapBrowseData(fallback);
+        setMapBrowseOpen(true);
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const savePathMapping = async (clientId: string | null, remote: string, local: string) => {
+    setBusy('mapping');
+    setMappingError(null);
+    try {
+      await api('/path-mappings', { json: { clientId, remote: remote.trim(), local: local.trim() } });
+      toast(`Saved path mapping (${remote.trim()} → ${local.trim()}).`);
+      setMapRemote('');
+      setMapLocal('');
+      setMapClientId('');
+      setMapBrowseOpen(false);
+      await refreshAudit();
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      const body = (apiErr?.body ?? null) as { swapped?: boolean; probe?: { caseMatch?: string } } | null;
+      setMappingError({
+        message: (err as Error).message || 'Could not save path mapping.',
+        swapped: Boolean(body?.swapped),
+        caseMatch: body?.probe?.caseMatch,
+      });
     } finally {
       setBusy(null);
     }
@@ -2158,26 +2536,16 @@ function DownloadsStep({
   const addPathMapping = async (e: FormEvent) => {
     e.preventDefault();
     if (!mapRemote.trim() || !mapLocal.trim()) return;
-    setBusy('mapping');
-    try {
-      await api('/path-mappings', { json: { clientId: null, remote: mapRemote.trim(), local: mapLocal.trim() } });
-      toast('Saved path mapping.');
-      setMapRemote('');
-      setMapLocal('');
-      void refreshHardlinks();
-    } catch (err) {
-      toast((err as Error).message);
-    } finally {
-      setBusy(null);
-    }
+    await savePathMapping(mapClientId || null, mapRemote, mapLocal);
   };
 
   const removePathMapping = async (id: string) => {
     setBusy(`mapping:${id}`);
+    setMappingError(null);
     try {
       await api(`/path-mappings/${id}`, { method: 'DELETE' });
       toast('Removed path mapping.');
-      void refreshHardlinks();
+      await refreshAudit();
     } catch (err) {
       toast((err as Error).message);
     } finally {
@@ -2185,30 +2553,20 @@ function DownloadsStep({
     }
   };
 
-  const enabledClients = clients.filter((c) => c.enabled);
-  const hardlinkMappings = hardlinks?.mappings ?? [];
-  const hasGlobalMapping = hardlinkMappings.some((m) => m.clientId === null);
-  const mappedClientIds = new Set(hardlinkMappings.map((m) => m.clientId).filter((id): id is string => Boolean(id)));
-  const uncheckedClients = enabledClients.filter((c) => !hasGlobalMapping && !mappedClientIds.has(c.id));
+  const editClientMeta = editingClient
+    ? DOWNLOAD_CLIENTS.find((c) => c.id === editingClient.implementation.toLowerCase()) ?? { id: editingClient.implementation, name: editingClient.name, auth: 'user' as const, placeholder: 'http://127.0.0.1:8080' }
+    : null;
 
-  const badChecks = (hardlinks?.checks ?? []).filter((c) => c.status !== 'hardlink-ready');
-  const goodChecks = (hardlinks?.checks ?? []).filter((c) => c.status === 'hardlink-ready');
-  const showPathMappingEditor = Boolean(
-    hardlinks && clients.length > 0 && (inContainer || badChecks.length > 0 || hardlinkMappings.length > 0),
-  );
-  const showHardlinkBlock = Boolean(
-    hardlinkError
-    || hardlinkLoading
-    || (hardlinks && (goodChecks.length > 0 || badChecks.length > 0 || showPathMappingEditor)),
-  );
+  const showAuditBlock = Boolean(auditError || auditLoading || audit || clients.length > 0 || folderCount > 0);
+  const auditVerdict = audit?.summary.status;
 
   return (
     <section className="wizard-card wizard-card-wide" aria-labelledby="wiz-dl-title">
       <div className="wizard-head">
-        <span className="page-kicker">Automation · Optional</span>
-        <h1 id="wiz-dl-title">Indexers &amp; download clients</h1>
+        <span className="page-kicker">Automation &amp; Storage Audit</span>
+        <h1 id="wiz-dl-title">Indexers, download clients &amp; path audit</h1>
         <p className="muted">
-          Hook these up if you want Muse 360 to search and grab missing titles automatically. If you’re only managing an existing library for now, feel free to skip this step.
+          Connect your download client APIs so Muse 360 can inspect their real download paths, check hardlinks, and tell you the exact Docker or path-mapping changes needed so imports work on day one.
         </p>
       </div>
 
@@ -2339,27 +2697,101 @@ function DownloadsStep({
       {/* Download Clients */}
       <div className="wizard-block">
         <h2 className="wizard-subhead">
-          Download clients {clients.length > 0 && <StatusPill tone="ok">{clients.length} ready</StatusPill>}
+          Download clients
+          {clients.length > 0 && (
+            <StatusPill tone={clients.some((c) => !c.enabled) ? 'warn' : 'ok'}>
+              {clients.filter((c) => c.enabled).length}/{clients.length} active
+            </StatusPill>
+          )}
         </h2>
 
         {clients.length > 0 && (
-          <div className="wizard-done-list">
+          <div className="wizard-folder-list">
             {clients.map((c) => (
-              <div key={c.id} className="wizard-done-item">
-                <StatusPill tone={c.enabled ? 'ok' : 'warn'}>{c.enabled ? 'Connected' : 'Paused'}</StatusPill>
-                <strong>{c.name}</strong>
-                <small className="muted">{c.implementation}</small>
+              <div key={c.id} className={`wizard-folder-row${!c.enabled ? ' is-warn' : ''}`}>
+                <div className="wizard-folder-main">
+                  <StatusPill tone={c.enabled ? 'ok' : 'warn'}>
+                    {c.enabled ? 'Connected' : c.needsAuth ? 'Needs password / API key' : 'Paused'}
+                  </StatusPill>
+                  <strong>{c.name}</strong>
+                  <small className="muted">{c.implementation}{c.url ? ` · ${c.url}` : ''}{c.category ? ` · cat: ${c.category}` : ''}</small>
+                </div>
+                <div className="toolbar">
+                  <button
+                    type="button"
+                    className={!c.enabled ? 'pill pill-brand pill-sm' : 'pill pill-glass pill-sm'}
+                    disabled={busy !== null}
+                    onClick={() => openEditClient(c)}
+                  >
+                    {!c.enabled ? 'Enter credentials & audit' : 'Edit / Re-test'}
+                  </button>
+                </div>
               </div>
             ))}
           </div>
         )}
 
-        <div className="chips" role="group" aria-label="Download client">
+        {editingClient && editClientMeta && (
+          <form className="wizard-subpanel form" onSubmit={saveEditClient}>
+            <div className="subcard-head">
+              <strong>{editingClient.enabled ? `Update ${editingClient.name}` : `Connect & audit ${editingClient.name}`}</strong>
+              <StatusPill tone="info">{editingClient.implementation}</StatusPill>
+            </div>
+            {!editingClient.enabled && (
+              <small className="muted">
+                Imported from *arr with hidden credentials. Enter your {editClientMeta.auth === 'key' ? 'API key' : 'username/password'} so Muse 360 can query its API and verify download paths.
+              </small>
+            )}
+            <div className="field-grid">
+              <label className="field">
+                <span className="field-label">Address</span>
+                <input type="url" value={editUrl} onChange={(e) => setEditUrl(e.target.value)} placeholder={editClientMeta.placeholder} required />
+              </label>
+              {editClientMeta.auth === 'user' && (
+                <label className="field">
+                  <span className="field-label">Username</span>
+                  <input value={editUser} onChange={(e) => setEditUser(e.target.value)} placeholder="Leave blank to keep saved" />
+                </label>
+              )}
+              {editClientMeta.auth === 'key' ? (
+                <label className="field">
+                  <span className="field-label">API key</span>
+                  <input type="password" value={editKey} onChange={(e) => setEditKey(e.target.value)} required={Boolean(editingClient.needsAuth)} />
+                </label>
+              ) : (
+                <label className="field">
+                  <span className="field-label">Password</span>
+                  <input type="password" value={editPass} onChange={(e) => setEditPass(e.target.value)} placeholder={editingClient.enabled ? 'Leave blank to keep saved' : ''} />
+                </label>
+              )}
+              <label className="field">
+                <span className="field-label">Category</span>
+                <input value={editCat} onChange={(e) => setEditCat(e.target.value)} placeholder="muse" />
+              </label>
+            </div>
+            <div className="form-actions">
+              <button className="pill pill-brand" disabled={busy !== null}>
+                {busy === `edit-client:${editingClient.id}` ? 'Connecting & auditing…' : 'Test API, enable & audit'}
+              </button>
+              <button type="button" className="pill pill-glass" onClick={() => setEditingClient(null)}>Cancel</button>
+            </div>
+          </form>
+        )}
+
+        <div className="chips" role="group" aria-label="Add download client">
           {visibleClients.map((c) => {
             const hit = detectedClients.some((d) => d.kind === c.id);
             return (
-              <button key={c.id} type="button" aria-pressed={clientImpl === c.id} onClick={() => setClientImpl(clientImpl === c.id ? null : c.id)}>
-                {c.name}{hit ? ' ●' : ''}
+              <button
+                key={c.id}
+                type="button"
+                aria-pressed={clientImpl === c.id}
+                onClick={() => {
+                  setEditingClient(null);
+                  setClientImpl(clientImpl === c.id ? null : c.id);
+                }}
+              >
+                + {c.name}{hit ? ' ●' : ''}
               </button>
             );
           })}
@@ -2409,7 +2841,7 @@ function DownloadsStep({
               </label>
             </div>
             <div className="form-actions">
-              <button className="pill pill-white" disabled={busy === 'client'}>{busy === 'client' ? 'Testing…' : 'Test & connect'}</button>
+              <button className="pill pill-white" disabled={busy === 'client'}>{busy === 'client' ? 'Testing API…' : 'Test API & connect'}</button>
               <button type="button" className="pill pill-glass" onClick={() => setClientImpl(null)}>Cancel</button>
             </div>
           </form>
@@ -2418,74 +2850,353 @@ function DownloadsStep({
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>
 
-      {/* Automatic Hardlink & Path Sanity Check */}
-      {showHardlinkBlock && (
+      {/* Live Downloader API, Path Mapping & Docker Configuration Audit */}
+      {showAuditBlock && (
         <div className="wizard-block">
-          <h2 className="wizard-subhead">Hardlink &amp; path check</h2>
-          {hardlinkLoading ? (
-            <p className="muted">Checking filesystems between downloads and library folders…</p>
-          ) : hardlinkError ? (
+          <div className="wizard-block-head">
+            <h2 className="wizard-subhead">
+              Downloader API, path &amp; Docker audit
+              {auditVerdict && (
+                <StatusPill tone={auditVerdict === 'ready' ? 'ok' : auditVerdict === 'warnings' ? 'warn' : 'bad'}>
+                  {auditVerdict === 'ready' ? 'All checks passed' : auditVerdict === 'warnings' ? 'Warnings' : 'Action needed'}
+                </StatusPill>
+              )}
+            </h2>
+            <button type="button" className="pill pill-glass pill-sm" disabled={auditLoading} onClick={() => void refreshAudit()}>
+              {auditLoading ? 'Auditing…' : 'Re-run audit'}
+            </button>
+          </div>
+
+          {auditLoading && !audit ? (
+            <p className="muted">Querying download client APIs, checking container mounts, and testing hardlinks…</p>
+          ) : auditError ? (
             <div className="callout callout-warn">
-              <strong>Couldn’t verify hardlinks</strong>
-              <small>{hardlinkError}</small>
+              <strong>Couldn’t run storage &amp; downloader audit</strong>
+              <small>{auditError}</small>
               <div className="toolbar">
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshHardlinks()}>Retry check</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshAudit()}>Retry audit</button>
               </div>
             </div>
-          ) : (
+          ) : audit ? (
             <>
-              {badChecks.length > 0 ? (
-                <div className="callout callout-warn">
-                  <strong>{badChecks[0]!.status === 'missing-path' ? 'Path not reachable' : 'Different filesystems detected'}</strong>
-                  <small>{badChecks[0]!.message}</small>
-                </div>
-              ) : goodChecks.length > 0 ? (
+              {/* Overall verdict banner */}
+              {auditVerdict === 'ready' && (audit.clients.some((c) => c.enabled) || audit.mappings.length > 0) && (
                 <div className="callout">
-                  <strong>{uncheckedClients.length === 0 ? 'Instant hardlinks ready ✓' : 'Mapped folders are hardlink-ready'}</strong>
+                  <strong>Storage, downloader APIs &amp; hardlinks verified ✓</strong>
                   <small className="muted">
-                    {uncheckedClients.length === 0
-                      ? 'Your download folder and media library share the same filesystem — imports won’t double disk usage while seeding.'
-                      : `Your mapped download folders share a filesystem with your media library. ${uncheckedClients.map((c) => c.name).join(', ')} ${uncheckedClients.length === 1 ? 'has' : 'have'} no path mapping yet and ${uncheckedClients.length === 1 ? 'was' : 'were'} not checked.`}
+                    Muse 360 can read every connected downloader’s folders and share the same filesystem with your media library — imports will be instant and won’t double disk usage while seeding.
                   </small>
                 </div>
-              ) : null}
+              )}
 
-              {showPathMappingEditor && (
-                <div className="wizard-subpanel">
-                  {hardlinkMappings.length > 0 && (
-                    <div className="wizard-done-list" style={{ marginBottom: '0.75rem' }}>
-                      {hardlinkMappings.map((m) => (
-                        <div key={m.id} className="wizard-done-item">
-                          <StatusPill tone={m.exists ? 'info' : 'warn'}>{m.clientName}</StatusPill>
-                          <code>{m.remote} → {m.local}</code>
-                          <button
-                            type="button"
-                            className="link-btn"
-                            disabled={busy !== null}
-                            onClick={() => void removePathMapping(m.id)}
-                          >
-                            {busy === `mapping:${m.id}` ? 'Removing…' : 'Remove'}
-                          </button>
+              {/* Live Per-Client API Audit Cards */}
+              {audit.clients.filter((c) => c.enabled).length > 0 && (
+                <div className="wizard-audit-list">
+                  {audit.clients.filter((c) => c.enabled).map((c) => (
+                    <div key={c.id} className="wizard-subpanel settings-stack">
+                      <div className="subcard-head">
+                        <div className="toolbar">
+                          <strong>{c.name}</strong>
+                          <StatusPill tone={c.reachable ? 'ok' : 'bad'}>
+                            {c.reachable ? `API connected${c.version ? ` (${c.version})` : ''}` : 'Unreachable'}
+                          </StatusPill>
+                          {c.freeSpaceBytes !== null && <small className="muted">{bytes(c.freeSpaceBytes)} free</small>}
+                          {c.category && <small className="muted">Category: <code>{c.category}</code></small>}
                         </div>
-                      ))}
+                      </div>
+
+                      {c.directories.length > 0 && (
+                        <div className="wizard-audit-dirs">
+                          {c.directories.map((d) => {
+                            const okDir = d.status === 'readable' && !d.insideLibraryRoot;
+                            const pillTone = !okDir ? 'bad' : d.hardlinkStatus === 'different-filesystem' ? 'warn' : 'ok';
+                            const pillText = d.insideLibraryRoot
+                              ? 'Overlaps library'
+                              : d.status === 'permission-denied'
+                                ? 'Permission denied'
+                                : d.status !== 'readable'
+                                  ? 'Not found in Muse'
+                                  : d.hardlinkStatus === 'same-filesystem'
+                                    ? 'Hardlink ready ✓'
+                                    : d.hardlinkStatus === 'different-filesystem'
+                                      ? 'Copy warning (cross-volume)'
+                                      : 'Readable ✓';
+                            return (
+                              <div key={`${d.remotePath}:${d.localPath}`} className="wizard-audit-dir-row">
+                                <div className="wizard-audit-dir-paths">
+                                  <StatusPill tone={pillTone}>{pillText}</StatusPill>
+                                  <span>
+                                    <small className="muted">{c.name} reports </small>
+                                    <code>{d.remotePath}</code>
+                                    {d.mapped && (
+                                      <>
+                                        <small className="muted"> → Muse reads </small>
+                                        <code>{d.localPath}</code>
+                                      </>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="toolbar">
+                                  {d.status !== 'readable' && d.suggestedMapping && (
+                                    <button
+                                      type="button"
+                                      className="pill pill-brand pill-sm"
+                                      disabled={busy !== null}
+                                      onClick={() => void savePathMapping(c.id, d.suggestedMapping!.remote, d.suggestedMapping!.local)}
+                                    >
+                                      Apply mapping ({d.suggestedMapping.remote} → {d.suggestedMapping.local})
+                                    </button>
+                                  )}
+                                  {d.status !== 'readable' && !d.suggestedMapping && (
+                                    <button
+                                      type="button"
+                                      className="pill pill-glass pill-sm"
+                                      onClick={() => {
+                                        setMapClientId(c.id);
+                                        setMapRemote(d.remotePath);
+                                        setMappingError(null);
+                                        void loadMapBrowser();
+                                        mapRemoteInputRef.current?.focus();
+                                      }}
+                                    >
+                                      Map this path…
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {c.diagnostics.length > 0 && (
+                        <div className="wizard-diag-list">
+                          {c.diagnostics.map((diag, i) => (
+                            <div
+                              key={`${diag.code}-${i}`}
+                              className={`callout${diag.severity === 'error' ? ' callout-bad' : diag.severity === 'warning' ? ' callout-warn' : ''}`}
+                            >
+                              <strong>{diag.title}</strong>
+                              <small>{diag.detail}{diag.suggestion ? ` ${diag.suggestion}` : ''}</small>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  )}
-                  <p className="muted" style={{ marginBottom: '0.6rem' }}>
-                    {inContainer
-                      ? <>Running in Docker? If your download client uses a different folder path than Muse 360 (for example <code>/downloads</code> vs <code>/data/downloads</code>), map or update it here:</>
-                      : <>Map a download client folder to the path Muse 360 sees, then re-check hardlinks:</>}
-                  </p>
-                  <form className="wizard-inline-add" onSubmit={addPathMapping}>
-                    <input className="input-mono" value={mapRemote} onChange={(e) => setMapRemote(e.target.value)} placeholder="Client path (e.g. /downloads)" />
-                    <input className="input-mono" value={mapLocal} onChange={(e) => setMapLocal(e.target.value)} placeholder="Muse path (e.g. /data/downloads)" />
-                    <button className="pill pill-glass" disabled={!mapRemote.trim() || !mapLocal.trim() || busy !== null}>
-                      {busy === 'mapping' ? 'Saving…' : 'Save mapping'}
-                    </button>
-                  </form>
+                  ))}
                 </div>
               )}
+
+              {/* Recommended Docker / Unraid Configuration Changes */}
+              {audit.dockerRecommendations.length > 0 && (
+                <div className="wizard-docker-panel">
+                  <div className="subcard-head">
+                    <strong>Recommended {inContainer ? 'Docker / container' : 'storage'} configuration changes</strong>
+                    <StatusPill tone="info">Safe to restart — progress saved</StatusPill>
+                  </div>
+                  <small className="muted">
+                    If you edit <code>compose.yaml</code> or your Unraid container template to fix mounts below, restart Muse 360 and refresh this page — you’ll resume right on this step and the audit will re-verify automatically.
+                  </small>
+                  {audit.dockerRecommendations.map((rec) => (
+                    <div key={rec.id} className={`callout${rec.severity === 'error' ? ' callout-bad' : rec.severity === 'warning' ? ' callout-warn' : ''}`}>
+                      <strong>{rec.title}</strong>
+                      <small>{rec.detail}</small>
+                      {rec.composeSnippet && (
+                        <div style={{ marginTop: 8 }}>
+                          <CopyBox value={rec.composeSnippet} label="Docker Compose snippet" />
+                        </div>
+                      )}
+                      {rec.unraidHint && (
+                        <small className="muted" style={{ marginTop: 4 }}>{rec.unraidHint}</small>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Path Mapping Editor with Folder Browser & Swapped-Field Recovery */}
+              <div className="wizard-subpanel settings-stack">
+                <div className="subcard-head">
+                  <strong>Download folder path mappings</strong>
+                  {audit.environment.mounts.filter((m) => m.mountPoint !== '/config' && m.mountPoint !== '/cache').length > 0 && (
+                    <small className="muted">
+                      Container mounts seen: {audit.environment.mounts.filter((m) => m.mountPoint !== '/config' && m.mountPoint !== '/cache').map((m) => m.mountPoint).join(', ')}
+                    </small>
+                  )}
+                </div>
+
+                {audit.mappings.length > 0 && (
+                  <div className="wizard-folder-list">
+                    {audit.mappings.map((m) => (
+                      <div key={m.id} className={`wizard-folder-row${!m.probe.readable ? ' is-bad' : m.hardlinkStatus === 'copy-warning' ? ' is-warn' : ''}`}>
+                        <div className="wizard-folder-main">
+                          <StatusPill tone={!m.probe.readable ? 'bad' : m.hardlinkStatus === 'copy-warning' ? 'warn' : 'ok'}>
+                            {!m.probe.readable
+                              ? (m.probe.status === 'permission-denied' ? 'Permission denied' : 'Not found')
+                              : m.hardlinkStatus === 'hardlink-ready'
+                                ? 'Hardlink ready'
+                                : m.hardlinkStatus === 'copy-warning'
+                                  ? 'Cross-volume'
+                                  : 'Readable'}
+                          </StatusPill>
+                          <small className="muted">{m.clientName}</small>
+                          <code>{m.remote} → {m.local}</code>
+                        </div>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          disabled={busy !== null}
+                          onClick={() => void removePathMapping(m.id)}
+                        >
+                          {busy === `mapping:${m.id}` ? 'Removing…' : 'Remove'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <p className="muted" style={{ margin: 0 }}>
+                  {inContainer
+                    ? <>If your download client reports a different path than Muse 360 sees (for example client says <code>/downloads</code> while Muse sees <code>/media/downloads</code>), map it here. Use <strong>Browse…</strong> to pick Muse’s exact container folder:</>
+                    : <>Map a download client’s reported folder to the folder Muse 360 reads:</>}
+                </p>
+
+                <form className="form" onSubmit={addPathMapping}>
+                  <div className="field-grid">
+                    {clients.length > 0 && (
+                      <label className="field">
+                        <span className="field-label">Download client</span>
+                        <select value={mapClientId} onChange={(e) => setMapClientId(e.target.value)}>
+                          <option value="">All download clients</option>
+                          {clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <label className="field">
+                      <span className="field-label">Client path (what downloader reports)</span>
+                      <input
+                        ref={mapRemoteInputRef}
+                        className="input-mono"
+                        value={mapRemote}
+                        onChange={(e) => { setMapRemote(e.target.value); setMappingError(null); }}
+                        placeholder="e.g. /downloads"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Muse path (inside Muse container)</span>
+                      <div className="toolbar">
+                        <input
+                          className="input-mono"
+                          style={{ flex: 1 }}
+                          value={mapLocal}
+                          onChange={(e) => { setMapLocal(e.target.value); setMappingError(null); }}
+                          placeholder={inContainer ? 'e.g. /media/downloads' : 'e.g. /data/downloads'}
+                        />
+                        <button
+                          type="button"
+                          className="pill pill-glass pill-sm"
+                          disabled={busy === 'map-browse'}
+                          onClick={() => void loadMapBrowser(mapLocal || undefined)}
+                        >
+                          {busy === 'map-browse' ? 'Loading…' : 'Browse…'}
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+                  <div className="form-actions">
+                    <button className="pill pill-white" disabled={!mapRemote.trim() || !mapLocal.trim() || busy !== null}>
+                      {busy === 'mapping' ? 'Verifying & saving…' : 'Save path mapping'}
+                    </button>
+                  </div>
+                </form>
+
+                {mappingError && (
+                  <div className="callout callout-bad" role="alert">
+                    <strong>Couldn’t save path mapping</strong>
+                    <small>{mappingError.message}</small>
+                    {(mappingError.swapped || mappingError.caseMatch) && (
+                      <div className="toolbar" style={{ marginTop: 6 }}>
+                        {mappingError.swapped && (
+                          <button
+                            type="button"
+                            className="pill pill-brand pill-sm"
+                            onClick={() => {
+                              const prevRemote = mapRemote;
+                              setMapRemote(mapLocal);
+                              setMapLocal(prevRemote);
+                              setMappingError(null);
+                            }}
+                          >
+                            Swap paths ({mapLocal} → {mapRemote})
+                          </button>
+                        )}
+                        {mappingError.caseMatch && (
+                          <button
+                            type="button"
+                            className="pill pill-brand pill-sm"
+                            onClick={() => {
+                              setMapLocal(mappingError.caseMatch!);
+                              setMappingError(null);
+                            }}
+                          >
+                            Use {mappingError.caseMatch}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {mapBrowseOpen && mapBrowseData && (
+                  <div className="wizard-subpanel">
+                    <div className="subcard-head">
+                      <div className="toolbar">
+                        {mapBrowseData.parent && (
+                          <button type="button" className="pill pill-glass pill-sm" onClick={() => void loadMapBrowser(mapBrowseData.parent!)}>↑ Up</button>
+                        )}
+                        <code>{mapBrowseData.path || 'Drives'}</code>
+                      </div>
+                      <div className="toolbar">
+                        {mapBrowseData.path && (
+                          <button
+                            type="button"
+                            className="pill pill-brand pill-sm"
+                            onClick={() => {
+                              setMapLocal(mapBrowseData.path);
+                              setMappingError(null);
+                              setMapBrowseOpen(false);
+                            }}
+                          >
+                            Use this folder
+                          </button>
+                        )}
+                        <button type="button" className="pill pill-glass pill-sm" onClick={() => setMapBrowseOpen(false)}>Close</button>
+                      </div>
+                    </div>
+                    {mapBrowseData.quick.length > 0 && (
+                      <div className="chips" style={{ marginTop: 6 }}>
+                        {mapBrowseData.quick.map((q) => (
+                          <button key={q.path} type="button" onClick={() => void loadMapBrowser(q.path)}>{q.label}</button>
+                        ))}
+                      </div>
+                    )}
+                    {mapBrowseData.entries.length > 0 && (
+                      <ul className="libimp-dir-grid" style={{ marginTop: 6 }}>
+                        {mapBrowseData.entries.slice(0, 48).map((e) => (
+                          <li key={e.path}>
+                            <button type="button" className="libimp-dir-btn" onClick={() => void loadMapBrowser(e.path)}>
+                              <span className="libimp-dir-icon" aria-hidden="true">▸</span>
+                              <span className="libimp-dir-name">{e.name}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -2539,6 +3250,7 @@ function ReadyStep({
   const desktop = desktopBridge();
   const counts = onboarding?.counts;
   const env = onboarding?.environment;
+  const { data: storageAudit } = useApi<StorageAuditReport>('/system/storage-audit');
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [makingInvite, setMakingInvite] = useState(false);
   const [tmdbKey, setTmdbKey] = useState('');
@@ -2602,12 +3314,16 @@ function ReadyStep({
 
   const iqSummary = importQueue?.summary;
   const iqActive = (iqSummary?.running ?? 0) + (iqSummary?.queued ?? 0) + (iqSummary?.paused ?? 0);
-  const summaryRows: { label: string; ok: boolean; value: string; jump: StepId }[] = [
-    { label: 'Media focus', ok: true, value: media.map((m) => (m === 'movie' ? 'Movies' : m === 'tv' ? 'TV' : 'Music')).join(' · '), jump: 'start' },
+  const badRoots = (onboarding?.summary?.folders ?? []).filter((f) => f.readable === false).length;
+  const storageIssues = storageAudit ? storageAudit.summary.errors : badRoots;
+  const storageWarnings = storageAudit ? storageAudit.summary.warnings : 0;
+  const summaryRows: { label: string; tone: 'ok' | 'warn' | 'bad' | 'muted'; badge: string; value: string; jump: StepId }[] = [
+    { label: 'Media focus', tone: 'ok', badge: 'Ready', value: media.map((m) => (m === 'movie' ? 'Movies' : m === 'tv' ? 'TV' : 'Music')).join(' · '), jump: 'start' },
     ...(path === 'migrate' || (iqSummary?.total ?? 0) > 0
       ? [{
           label: 'Background imports',
-          ok: (iqSummary?.total ?? 0) > 0 && (iqSummary?.failed ?? 0) === 0,
+          tone: ((iqSummary?.failed ?? 0) > 0 ? 'bad' : (iqSummary?.total ?? 0) > 0 ? 'ok' : 'muted') as 'ok' | 'bad' | 'muted',
+          badge: (iqSummary?.failed ?? 0) > 0 ? 'Check' : (iqSummary?.total ?? 0) > 0 ? 'Ready' : 'Later',
           value: iqActive > 0
             ? `${iqSummary!.completed}/${iqSummary!.total - iqSummary!.cancelled} done · ${iqSummary!.pct}%`
             : (iqSummary?.completed ?? 0) > 0
@@ -2616,16 +3332,33 @@ function ReadyStep({
           jump: 'import' as StepId,
         }]
       : []),
-    { label: 'Media servers', ok: (counts?.servers ?? 0) > 0, value: counts?.servers ? `${counts.servers} connected` : 'Skipped (connect anytime)', jump: 'server' },
-    { label: 'Library folders', ok: (counts?.folders ?? 0) > 0, value: counts?.folders ? `${counts.folders} folder${counts.folders === 1 ? '' : 's'}` : 'Skipped (add anytime)', jump: 'library' },
-    { label: 'Quality defaults', ok: true, value: qualitySummary || '1080p Balanced', jump: 'library' },
     {
-      label: 'Automation',
-      ok: (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0,
-      value: (counts?.indexers ?? 0) || (counts?.clients ?? 0)
-        ? `${counts?.indexers ?? 0} indexer${counts?.indexers === 1 ? '' : 's'} · ${counts?.clients ?? 0} client${counts?.clients === 1 ? '' : 's'}`
-        : 'Skipped (optional)',
-      jump: 'downloads',
+      label: 'Media servers',
+      tone: (counts?.servers ?? 0) > 0 ? 'ok' : 'muted',
+      badge: (counts?.servers ?? 0) > 0 ? 'Ready' : 'Later',
+      value: counts?.servers ? `${counts.servers} connected` : 'Skipped (connect anytime)',
+      jump: 'server',
+    },
+    {
+      label: 'Library folders',
+      tone: badRoots > 0 ? 'bad' : (counts?.folders ?? 0) > 0 ? 'ok' : 'muted',
+      badge: badRoots > 0 ? `${badRoots} unreachable` : (counts?.folders ?? 0) > 0 ? 'Ready' : 'Later',
+      value: counts?.folders
+        ? `${counts.folders} folder${counts.folders === 1 ? '' : 's'}${badRoots > 0 ? ` · ${badRoots} need remapping` : ''}`
+        : 'Skipped (add anytime)',
+      jump: 'library',
+    },
+    { label: 'Quality defaults', tone: 'ok', badge: 'Ready', value: qualitySummary || '1080p Balanced', jump: 'library' },
+    {
+      label: 'Automation & storage',
+      tone: storageIssues > 0 ? 'bad' : storageWarnings > 0 ? 'warn' : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'ok' : 'muted',
+      badge: storageIssues > 0 ? `${storageIssues} fix${storageIssues === 1 ? '' : 'es'} needed` : storageWarnings > 0 ? `${storageWarnings} warning${storageWarnings === 1 ? '' : 's'}` : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'Verified' : 'Later',
+      value: storageIssues > 0
+        ? 'Path or Docker mount fixes needed — click to review'
+        : (counts?.indexers ?? 0) || (counts?.clients ?? 0)
+          ? `${counts?.indexers ?? 0} indexer${counts?.indexers === 1 ? '' : 's'} · ${counts?.clients ?? 0} client${counts?.clients === 1 ? '' : 's'}`
+          : 'Skipped (optional)',
+      jump: badRoots > 0 && (counts?.clients ?? 0) === 0 ? 'library' : 'downloads',
     },
   ];
 
@@ -2645,12 +3378,26 @@ function ReadyStep({
         <ImportQueuePanel queue={importQueue} onChanged={onImportQueueChange} compact />
       )}
 
+      {storageAudit && storageAudit.summary.status === 'action-required' && (
+        <div className="callout callout-bad">
+          <strong>Fix storage or Docker mappings before finishing</strong>
+          <small>
+            {storageAudit.dockerRecommendations[0]?.title ?? `${storageAudit.summary.errors} path issue${storageAudit.summary.errors === 1 ? '' : 's'} found.`} Click below to resolve or review Docker volume instructions — your progress stays saved across restarts.
+          </small>
+          <div className="toolbar">
+            <button type="button" className="pill pill-brand pill-sm" onClick={() => onJumpStep(badRoots > 0 ? 'library' : 'downloads')}>
+              Review path &amp; Docker audit →
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="wizard-summary-grid">
         {summaryRows.map((r) => (
           <button key={r.label} type="button" className="wizard-summary-tile" disabled={disableActions} onClick={() => onJumpStep(r.jump)}>
             <span className="wizard-summary-head">
               <small className="muted">{r.label}</small>
-              <StatusPill tone={r.ok ? 'ok' : 'muted'}>{r.ok ? 'Ready' : 'Later'}</StatusPill>
+              <StatusPill tone={r.tone}>{r.badge}</StatusPill>
             </span>
             <strong>{r.value}</strong>
           </button>

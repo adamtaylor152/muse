@@ -12,6 +12,7 @@ import {
   streamLidarr,
   streamRadarr,
   streamSonarr,
+  type ArrProbeDownloadClient,
   type ArrProbeResult,
   type Fetch,
   type StreamControl,
@@ -27,6 +28,7 @@ import {
   applyTautulli,
   applyWorkBatch,
   IMPL,
+  normalizeRootFolderMap,
   probeSeerrConfig,
   probeTautulliDb,
   raiseSharedFolders,
@@ -36,6 +38,7 @@ import {
   streamTautulliDb,
 } from './routes-import.ts';
 import { sealFields } from './secrets.ts';
+import { detectContainerMounts, probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
 
 export type ImportApp = 'sonarr' | 'radarr' | 'lidarr' | 'seerr' | 'tautulli';
 export type ImportQueueStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
@@ -83,6 +86,53 @@ type StoredSourceConfig = {
   originalFilename?: string;
   serverId?: string;
   userMap?: Record<string, string>;
+  rootFolderMap?: Record<string, string>;
+};
+
+export type RootFolderProbeAudit = {
+  sourcePath: string;
+  existsInMuse: boolean;
+  readableInMuse: boolean;
+  status: string;
+  errorCode?: string;
+  suggestedMusePath?: string;
+};
+
+type StoredStagedService = {
+  id: string;
+  app: ImportApp;
+  label: string;
+  from: string;
+  version?: string;
+  config: StoredSourceConfig;
+  keepSyncing: boolean;
+  counts: Record<string, number>;
+  rootFolders?: string[];
+  downloadClients?: ArrProbeDownloadClient[];
+  remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
+  maskedSecrets: number;
+  unsupported: string[];
+  warnings: string[];
+  createdAt: string;
+};
+
+export type PublicStagedService = {
+  id: string;
+  app: ImportApp;
+  label: string;
+  from: string;
+  version?: string;
+  keepSyncing: boolean;
+  counts: Record<string, number>;
+  rootFolders?: string[];
+  rootFolderAudit?: RootFolderProbeAudit[];
+  rootFolderMap?: Record<string, string>;
+  downloadClients?: ArrProbeDownloadClient[];
+  remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
+  maskedSecrets: number;
+  unsupported: string[];
+  warnings: string[];
+  createdAt: string;
 };
 
 type ImportQueueRow = {
@@ -200,6 +250,7 @@ export type EnqueueServiceInput = {
   originalFilename?: string;
   serverId?: string;
   userMap?: Record<string, string>;
+  rootFolderMap?: Record<string, string>;
   keepSyncing?: boolean;
   estimatedCounts?: Record<string, number>;
   maskedSecrets?: number;
@@ -218,6 +269,7 @@ const APP_DEFAULT_LABELS: Record<ImportApp, string> = {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PAUSED_SETTING_KEY = 'importQueue.paused';
 const CELEBRATION_SETTING_KEY = 'importQueue.celebration';
+const STAGED_SETTING_KEY = 'importQueue.staged';
 const ENQUEUE_LOCK_KEY = 'muse:import_queue:enqueue';
 
 const queueWake = new EventEmitter();
@@ -590,7 +642,8 @@ async function prepareServiceRow(db: pg.Pool, input: EnqueueServiceInput): Promi
     const url = validateAndSanitizeHttpUrl(input.url ?? '', defaultLabel);
     const apiKey = input.apiKey?.trim() ?? '';
     if (!apiKey) throw new Error(`Enter the API key for ${defaultLabel}.`);
-    config = { url, apiKey };
+    const rootFolderMap = normalizeRootFolderMap(input.rootFolderMap);
+    config = { url, apiKey, ...(rootFolderMap ? { rootFolderMap } : {}) };
   } else if (app === 'seerr') {
     const configDirPath = input.configDir?.trim() ?? '';
     if (!configDirPath) throw new Error('Enter the Seerr / Overseerr config folder containing settings.json.');
@@ -741,13 +794,19 @@ export async function recoverStuckImportQueue(db: pg.Pool): Promise<number> {
   return rowCount ?? 0;
 }
 
-/** Removes abandoned staged tautulli.db uploads older than 24h that are not referenced by any queue entry. */
+/** Removes abandoned staged tautulli.db uploads older than 24h that are not referenced by any queue or staged entry. */
 export async function pruneOrphanStagedImports(db: pg.Pool, maxAgeMs = 24 * 60 * 60 * 1000): Promise<number> {
   const dir = uploadsDir();
   const entries = await readdir(dir).catch(() => []);
   if (!entries.length) return 0;
-  const { rows } = await db.query<{ source_config: StoredSourceConfig }>(`select source_config from import_queue`);
-  const referenced = new Set(rows.map((r) => r.source_config?.stagedFile).filter((f): f is string => Boolean(f)));
+  const [{ rows }, persistedStaged] = await Promise.all([
+    db.query<{ source_config: StoredSourceConfig }>(`select source_config from import_queue`),
+    getSetting<StoredStagedService[]>(db, STAGED_SETTING_KEY),
+  ]);
+  const referenced = new Set([
+    ...rows.map((r) => r.source_config?.stagedFile),
+    ...(persistedStaged ?? []).map((s) => s.config?.stagedFile),
+  ].filter((f): f is string => Boolean(f)));
   const cutoff = Date.now() - maxAgeMs;
   let removed = 0;
   for (const name of entries) {
@@ -867,7 +926,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
             if (totalFilesEstimate > 0) progress.totalFiles = Math.max(progress.totalFiles, totalFilesEstimate);
             if (!progress.checkpoint?.settingsApplied) {
               await persistProgress('settings', true);
-              settingsCtx = await applyPlanSettings(db, plan);
+              settingsCtx = await applyPlanSettings(db, plan, { rootFolderMap: cfg.rootFolderMap });
               progress.indexers += settingsCtx.indexers;
               progress.downloadClients += settingsCtx.downloadClients;
               if (settingsCtx.unsupported.length) progress.unsupported = settingsCtx.unsupported;
@@ -875,7 +934,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
               progress.checkpoint = { ...progress.checkpoint, settingsApplied: true };
               await persistProgress('importing', true);
             } else {
-              settingsCtx = await applyPlanSettings(db, plan);
+              settingsCtx = await applyPlanSettings(db, plan, { rootFolderMap: cfg.rootFolderMap });
               await persistProgress('importing', true);
             }
           },
@@ -885,6 +944,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
               roots: settingsCtx.roots,
               targets: settingsCtx.targets,
               sharedFolders,
+              rootFolderMap: settingsCtx.rootFolderMap,
             });
             progress.totalItems = totalItems;
             progress.processedItems = processedItems;
@@ -1031,6 +1091,7 @@ export async function processNextImportQueueItem(db: pg.Pool, fetchImpl?: Fetch)
           apiKey: cfg.apiKey,
           configDir: cfg.configDir,
           databaseUrlSecret: cfg.databaseUrlSecret,
+          rootFolderMap: cfg.rootFolderMap,
         });
       }
       await cleanupStagedFile(cfg);
@@ -1175,6 +1236,7 @@ const SERVICE_ITEM_SCHEMA = {
     originalFilename: { type: 'string', maxLength: 120 },
     serverId: { type: 'string', format: 'uuid' },
     userMap: { type: 'object', additionalProperties: { type: 'string', maxLength: 120 } },
+    rootFolderMap: { type: 'object', additionalProperties: { type: 'string', maxLength: 1000 } },
     keepSyncing: { type: 'boolean' },
     estimatedCounts: { type: 'object', additionalProperties: { type: 'number' } },
     maskedSecrets: { type: 'integer', minimum: 0 },
@@ -1182,6 +1244,67 @@ const SERVICE_ITEM_SCHEMA = {
     warnings: { type: 'array', items: { type: 'string', maxLength: 500 }, maxItems: 100 },
   },
 } as const;
+
+async function auditArrRootFolders(
+  db: pg.Pool,
+  app: ImportApp,
+  rootPaths: string[],
+): Promise<RootFolderProbeAudit[]> {
+  if (!rootPaths.length) return [];
+  const kind = app === 'radarr' ? 'movie' : app === 'lidarr' ? 'music' : 'series';
+  const mounts = await detectContainerMounts();
+  return Promise.all(
+    rootPaths.map(async (sourcePath) => {
+      const probe = await probeLocalDirectory(sourcePath);
+      const suggestedMusePath = !probe.readable && probe.status === 'missing'
+        ? (probe.caseMatch ?? (await suggestLocalPathForRemote(db, sourcePath, { kind, mounts })))
+        : undefined;
+      return {
+        sourcePath,
+        existsInMuse: probe.exists,
+        readableInMuse: probe.readable,
+        status: probe.status,
+        ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
+        ...(suggestedMusePath ? { suggestedMusePath } : {}),
+      };
+    }),
+  );
+}
+
+async function readStoredStaged(db: pg.Pool): Promise<StoredStagedService[]> {
+  const raw = await getSetting<StoredStagedService[]>(db, STAGED_SETTING_KEY);
+  return Array.isArray(raw) ? raw : [];
+}
+
+async function writeStoredStaged(db: pg.Pool, items: StoredStagedService[]): Promise<void> {
+  await setSetting(db, STAGED_SETTING_KEY, sealFields(items));
+}
+
+async function toPublicStagedList(db: pg.Pool, stored: StoredStagedService[]): Promise<PublicStagedService[]> {
+  return Promise.all(
+    stored.map(async (s) => {
+      const rootFolderAudit = s.rootFolders?.length ? await auditArrRootFolders(db, s.app, s.rootFolders) : undefined;
+      return {
+        id: s.id,
+        app: s.app,
+        label: s.label,
+        from: s.from,
+        ...(s.version ? { version: s.version } : {}),
+        keepSyncing: s.keepSyncing,
+        counts: s.counts ?? {},
+        ...(s.rootFolders ? { rootFolders: s.rootFolders } : {}),
+        ...(rootFolderAudit ? { rootFolderAudit } : {}),
+        ...(s.config.rootFolderMap ? { rootFolderMap: s.config.rootFolderMap } : {}),
+        ...(s.downloadClients ? { downloadClients: s.downloadClients } : {}),
+        ...(s.remotePathMappings ? { remotePathMappings: s.remotePathMappings } : {}),
+        maskedSecrets: s.maskedSecrets ?? 0,
+        unsupported: s.unsupported ?? [],
+        warnings: s.warnings ?? [],
+        createdAt: s.createdAt,
+      };
+    }),
+  );
+}
 
 export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { db: pg.Pool; fetch?: Fetch }) {
   const requireAdmin = (req: { user?: Parameters<typeof can>[0] }, reply: { code: (n: number) => { send: (body: unknown) => unknown } }) => {
@@ -1231,6 +1354,8 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
         const cleanUrl = validateAndSanitizeHttpUrl(b.url, APP_DEFAULT_LABELS[b.app]);
         const fn = b.app === 'sonarr' ? probeSonarr : b.app === 'radarr' ? probeRadarr : probeLidarr;
         const res = await fn({ url: cleanUrl, apiKey: b.apiKey.trim(), fetch: fetchImpl });
+        const rootPaths = (res.rootFolders ?? []).map((r) => r.path);
+        const rootFolderAudit = await auditArrRootFolders(db, b.app, rootPaths);
         return {
           ok: true,
           app: b.app,
@@ -1238,6 +1363,10 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
           version: res.version,
           from: cleanUrl,
           counts: res.counts,
+          rootFolders: rootPaths,
+          rootFolderAudit,
+          downloadClients: res.downloadClients ?? [],
+          remotePathMappings: res.remotePathMappings ?? [],
           maskedSecrets: res.maskedSecrets,
           unsupported: unsupportedFromProbe(res),
           warnings: res.warnings,
@@ -1274,6 +1403,211 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
       };
     } catch (err) {
       return reply.code(400).send({ error: sanitizeError(err, { apiKey: b.apiKey, databaseUrlSecret: b.databaseUrl }) });
+    }
+  });
+
+  /** Persisted staged import services (sealed in Postgres so users can safely restart Docker at any step). */
+  app.get('/api/import/staged', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const stored = await readStoredStaged(db);
+    return { items: await toPublicStagedList(db, stored) };
+  });
+
+  app.post<{
+    Body: EnqueueServiceInput & {
+      version?: string;
+      rootFolders?: string[];
+      downloadClients?: ArrProbeDownloadClient[];
+      remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
+    };
+  }>('/api/import/staged', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['app'],
+        additionalProperties: false,
+        properties: {
+          ...SERVICE_ITEM_SCHEMA.properties,
+          version: { type: 'string', maxLength: 60 },
+          rootFolders: { type: 'array', items: { type: 'string', maxLength: 1000 }, maxItems: 50 },
+          downloadClients: { type: 'array', maxItems: 50 },
+          remotePathMappings: { type: 'array', maxItems: 100 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    try {
+      const prepared = await prepareServiceRow(db, req.body);
+      const current = await readStoredStaged(db);
+      const key = normalizeSourceKey(prepared.app, prepared.config);
+      if (current.some((x) => normalizeSourceKey(x.app, x.config) === key)) {
+        return reply.code(409).send({ error: `${prepared.label} (${sourceDisplayFrom(prepared.app, prepared.config)}) is already staged.` });
+      }
+      const entry: StoredStagedService = {
+        id: randomUUID(),
+        app: prepared.app,
+        label: prepared.label,
+        from: sourceDisplayFrom(prepared.app, prepared.config),
+        ...(req.body.version ? { version: req.body.version } : {}),
+        config: prepared.config,
+        keepSyncing: prepared.keepSyncing,
+        counts: req.body.estimatedCounts ?? {},
+        ...(req.body.rootFolders?.length ? { rootFolders: req.body.rootFolders } : {}),
+        ...(req.body.downloadClients?.length ? { downloadClients: req.body.downloadClients } : {}),
+        ...(req.body.remotePathMappings?.length ? { remotePathMappings: req.body.remotePathMappings } : {}),
+        maskedSecrets: req.body.maskedSecrets ?? 0,
+        unsupported: req.body.unsupported ?? [],
+        warnings: req.body.warnings ?? [],
+        createdAt: new Date().toISOString(),
+      };
+      const next = [...current, entry];
+      await writeStoredStaged(db, next);
+      const pub = await toPublicStagedList(db, next);
+      return reply.code(201).send({ item: pub[pub.length - 1], items: pub });
+    } catch (err) {
+      return reply.code(400).send({ error: sanitizeError(err) });
+    }
+  });
+
+  app.patch<{
+    Params: { id: string };
+    Body: { label?: string; keepSyncing?: boolean; rootFolderMap?: Record<string, string> };
+  }>('/api/import/staged/:id', {
+    schema: {
+      params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          label: { type: 'string', minLength: 1, maxLength: 80 },
+          keepSyncing: { type: 'boolean' },
+          rootFolderMap: { type: 'object', additionalProperties: { type: 'string', maxLength: 1000 } },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const current = await readStoredStaged(db);
+    const idx = current.findIndex((x) => x.id === req.params.id);
+    if (idx < 0) return reply.code(404).send({ error: 'Staged service not found' });
+    const target = current[idx]!;
+    const nextMap = req.body.rootFolderMap !== undefined
+      ? normalizeRootFolderMap(req.body.rootFolderMap)
+      : target.config.rootFolderMap;
+    const nextConfig: StoredSourceConfig = { ...target.config };
+    if (nextMap) nextConfig.rootFolderMap = nextMap;
+    else delete nextConfig.rootFolderMap;
+    const updated: StoredStagedService = {
+      ...target,
+      ...(req.body.label ? { label: req.body.label.trim().slice(0, 80) } : {}),
+      ...(req.body.keepSyncing !== undefined && target.app !== 'tautulli' ? { keepSyncing: req.body.keepSyncing } : {}),
+      config: nextConfig,
+    };
+    const next = [...current];
+    next[idx] = updated;
+    await writeStoredStaged(db, next);
+    const pub = await toPublicStagedList(db, next);
+    return { item: pub[idx], items: pub };
+  });
+
+  app.post<{ Body: { ids: string[] } }>('/api/import/staged/reorder', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['ids'],
+        additionalProperties: false,
+        properties: { ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', format: 'uuid' } } },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const current = await readStoredStaged(db);
+    const byId = new Map(current.map((s) => [s.id, s]));
+    const reordered: StoredStagedService[] = [];
+    const seen = new Set<string>();
+    for (const id of req.body.ids) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(id)) {
+        reordered.push(hit);
+        seen.add(id);
+      }
+    }
+    for (const s of current) {
+      if (!seen.has(s.id)) reordered.push(s);
+    }
+    await writeStoredStaged(db, reordered);
+    return { items: await toPublicStagedList(db, reordered) };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/import/staged/:id', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const current = await readStoredStaged(db);
+    const victim = current.find((x) => x.id === req.params.id);
+    if (!victim) return reply.code(404).send({ error: 'Staged service not found' });
+    const next = current.filter((x) => x.id !== req.params.id);
+    await writeStoredStaged(db, next);
+    await cleanupStagedFile(victim.config);
+    return { items: await toPublicStagedList(db, next) };
+  });
+
+  app.post<{ Body?: { startImmediately?: boolean; ids?: string[] } }>('/api/import/staged/enqueue', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          startImmediately: { type: 'boolean' },
+          ids: { type: 'array', items: { type: 'string', format: 'uuid' }, maxItems: 50 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const current = await readStoredStaged(db);
+    const pickIds = req.body?.ids?.length ? new Set(req.body.ids) : null;
+    const toEnqueue = pickIds ? current.filter((s) => pickIds.has(s.id)) : current;
+    if (!toEnqueue.length) return reply.code(400).send({ error: 'No staged services to enqueue.' });
+
+    const inputs: EnqueueServiceInput[] = toEnqueue.map((s) => {
+      const stageId = s.config.stagedFile
+        ? s.config.stagedFile.replace(/^.*[\\/]/, '').replace(/\.db$/, '')
+        : undefined;
+      return {
+        app: s.app,
+        label: s.label,
+        ...(s.config.url ? { url: s.config.url } : {}),
+        ...(s.config.apiKey ? { apiKey: s.config.apiKey } : {}),
+        ...(s.config.configDir ? { configDir: s.config.configDir } : {}),
+        ...(s.config.databaseUrlSecret ? { databaseUrl: s.config.databaseUrlSecret } : {}),
+        ...(s.config.dbPath ? { dbPath: s.config.dbPath } : {}),
+        ...(stageId ? { stageId } : {}),
+        ...(s.config.originalFilename ? { originalFilename: s.config.originalFilename } : {}),
+        ...(s.config.serverId ? { serverId: s.config.serverId } : {}),
+        ...(s.config.userMap ? { userMap: s.config.userMap } : {}),
+        ...(s.config.rootFolderMap ? { rootFolderMap: s.config.rootFolderMap } : {}),
+        keepSyncing: s.keepSyncing,
+        estimatedCounts: s.counts,
+        maskedSecrets: s.maskedSecrets,
+        unsupported: s.unsupported,
+        warnings: s.warnings,
+      };
+    });
+
+    try {
+      const result = await enqueueImportServices(db, inputs, { startImmediately: req.body?.startImmediately });
+      const sentIds = new Set(toEnqueue.map((s) => s.id));
+      const remaining = current.filter((s) => !sentIds.has(s.id));
+      await writeStoredStaged(db, remaining);
+      return reply.code(201).send({
+        ...result,
+        items: await toPublicStagedList(db, remaining),
+      });
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode ?? 400;
+      return reply.code(code).send({ error: sanitizeError(err) });
     }
   });
 
@@ -1316,9 +1650,12 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
     if (!requireAdmin(req, reply)) return;
     if (!UUID_RE.test(req.params.stageId)) return reply.code(400).send({ error: 'Invalid stage ID' });
     const target = stagedPathFor(req.params.stageId);
-    const { rows } = await db.query<{ source_config: StoredSourceConfig }>(`select source_config from import_queue`);
-    if (rows.some((r) => r.source_config?.stagedFile === target)) {
-      return reply.code(409).send({ error: 'Uploaded file is attached to a queued import.' });
+    const [{ rows }, persistedStaged] = await Promise.all([
+      db.query<{ source_config: StoredSourceConfig }>(`select source_config from import_queue`),
+      readStoredStaged(db),
+    ]);
+    if (rows.some((r) => r.source_config?.stagedFile === target) || persistedStaged.some((s) => s.config?.stagedFile === target)) {
+      return reply.code(409).send({ error: 'Uploaded file is attached to a queued or staged import.' });
     }
     await rm(target, { force: true }).catch(() => undefined);
     return reply.code(204).send();

@@ -158,14 +158,58 @@ export type PlanSettingsContext = {
   indexers: number;
   downloadClients: number;
   unsupported: string[];
+  rootFolderMap?: Record<string, string>;
 };
 
+/** Normalizes a `{ sourceRoot -> museRoot }` mapping object by trimming trailing slashes and dropping empty/identity entries. */
+export function normalizeRootFolderMap(raw?: Record<string, string> | null): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const from = normalizeRootPath(k);
+    const to = normalizeRootPath(v);
+    if (!from || !to || from === to) continue;
+    out[from] = to;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Rewrites an imported *arr path using the longest matching `rootFolderMap` prefix (handles `/` and `\` cleanly). */
+export function remapImportPath(rawPath: string, rootFolderMap?: Record<string, string>): string {
+  if (!rootFolderMap) return rawPath;
+  const entries = Object.entries(rootFolderMap)
+    .map(([from, to]) => [from.replace(/\\/g, '/').replace(/\/+$/, ''), to.replace(/\\/g, '/').replace(/\/+$/, '')] as const)
+    .filter(([from, to]) => Boolean(from && to && from !== to))
+    .sort((a, b) => b[0].length - a[0].length);
+  if (!entries.length) return rawPath;
+
+  const norm = rawPath.replace(/\\/g, '/');
+  const isWin = rawPath.includes('\\') || /^[a-zA-Z]:/.test(rawPath);
+  const normLower = norm.toLowerCase();
+  for (const [from, to] of entries) {
+    const fromLower = from.toLowerCase();
+    const matched = isWin || /^[a-zA-Z]:/.test(from)
+      ? normLower === fromLower || normLower.startsWith(`${fromLower}/`)
+      : norm === from || norm.startsWith(`${from}/`);
+    if (matched) {
+      const tail = norm.slice(from.length).replace(/^\/+/, '');
+      return tail ? `${to}/${tail}` : to;
+    }
+  }
+  return rawPath;
+}
+
 /** Applies root folders, quality targets, indexers, download clients, and remote path mappings idempotently. */
-export async function applyPlanSettings(db: pg.Pool, plan: ImportPlan): Promise<PlanSettingsContext> {
+export async function applyPlanSettings(
+  db: pg.Pool,
+  plan: ImportPlan,
+  opts: { rootFolderMap?: Record<string, string> } = {},
+): Promise<PlanSettingsContext> {
   const kind = plan.source.app === 'radarr' ? 'movie' : plan.source.app === 'lidarr' ? 'music' : 'series';
+  const rootFolderMap = normalizeRootFolderMap(opts.rootFolderMap);
   const roots = new Map<string, string>();
   for (const r of plan.rootFolders) {
-    const path = normalizeRootPath(r.path);
+    const path = normalizeRootPath(remapImportPath(r.path, rootFolderMap));
     const { rows: [row] } = await db.query<{ id: string }>(
       `insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set path = excluded.path returning id`,
       [path, kind],
@@ -241,7 +285,7 @@ export async function applyPlanSettings(db: pg.Pool, plan: ImportPlan): Promise<
     if (addedMapping) await setSetting(db, 'pathMappings', nextMappings);
   }
 
-  return { roots, targets, indexers, downloadClients, unsupported };
+  return { roots, targets, indexers, downloadClients, unsupported, ...(rootFolderMap ? { rootFolderMap } : {}) };
 }
 
 const FILE_INSERT_CHUNK = 500;
@@ -250,7 +294,7 @@ const FILE_INSERT_CHUNK = 500;
 export async function applyWorkBatch(
   db: pg.Pool,
   works: PlanWork[],
-  ctx: { roots: Map<string, string>; targets: Map<number, string>; sharedFolders: string[] },
+  ctx: { roots: Map<string, string>; targets: Map<number, string>; sharedFolders: string[]; rootFolderMap?: Record<string, string> },
 ): Promise<{ created: number; matched: number; files: number }> {
   const rootEntries = [...ctx.roots];
   const rootFor = (p?: string) => rootEntries.find(([r]) => p && isPathInside(r, p))?.[1] ?? null;
@@ -261,7 +305,7 @@ export async function applyWorkBatch(
 
   for (const w of works) {
     const parentId = w.parent ? await workForAliases(db, [w.parent]) : undefined;
-    let path = w.kind === 'album' ? null : (w.path ? normalizeRootPath(w.path) : null);
+    let path = w.kind === 'album' ? null : (w.path ? normalizeRootPath(remapImportPath(w.path, ctx.rootFolderMap)) : null);
     // The old app let two titles share one folder (usually a duplicate entry). MUSE keeps one title per folder: the
     // later one comes in without a folder instead of stopping the whole import.
     if (path) {
@@ -309,7 +353,7 @@ export async function applyWorkBatch(
          select $1, p, s, r, f::jsonb, coalesce(d, now()) from unnest($2::text[], $3::bigint[], $4::text[], $5::text[], $6::timestamptz[]) as t(p, s, r, f, d) on conflict (path) do nothing`,
         [
           upserted.id,
-          slice.map((f) => f.path),
+          slice.map((f) => remapImportPath(f.path, ctx.rootFolderMap)),
           slice.map((f) => f.size),
           slice.map((f) => f.sceneName ?? basename(f.path)),
           slice.map((f) => JSON.stringify({ ...parse(f.sceneName || basename(f.path).replace(/\.[^.]+$/, '')), ...(f.releaseGroup ? { releaseGroup: f.releaseGroup } : {}) })),
@@ -461,10 +505,15 @@ export async function applySeerrData(
 }
 
 /** Applies an import plan. Idempotent: re-running matches existing works by alias and skips integrations already present by name. */
-export async function applyPlan(db: pg.Pool, plan: ImportPlan): Promise<ApplyResult> {
-  const settings = await applyPlanSettings(db, plan);
+export async function applyPlan(db: pg.Pool, plan: ImportPlan, opts: { rootFolderMap?: Record<string, string> } = {}): Promise<ApplyResult> {
+  const settings = await applyPlanSettings(db, plan, opts);
   const sharedFolders: string[] = [];
-  const worksRes = await applyWorkBatch(db, plan.works, { roots: settings.roots, targets: settings.targets, sharedFolders });
+  const worksRes = await applyWorkBatch(db, plan.works, {
+    roots: settings.roots,
+    targets: settings.targets,
+    sharedFolders,
+    rootFolderMap: settings.rootFolderMap,
+  });
   await raiseSharedFolders(db, plan.source.app, sharedFolders, plan.warnings);
   const seerrRes = await applySeerrData(db, plan);
 
@@ -781,6 +830,7 @@ export type PreviewBody = {
   databaseUrlSecret?: string;
   dbPath?: string;
   serverId?: string;
+  rootFolderMap?: Record<string, string>;
 };
 
 /** Registers or refreshes a side-by-side read-only sync source (credentials sealed at rest). */
@@ -788,12 +838,14 @@ export async function registerSyncSource(db: pg.Pool, src: PreviewBody) {
   if (src.app === 'tautulli') return;
   const list = (await getSetting<SyncSource[]>(db, 'import.sync')) ?? [];
   const label = src.url ?? src.configDir ?? src.app;
+  const rootFolderMap = normalizeRootFolderMap(src.rootFolderMap);
   const stored: SyncSource = {
     app: src.app,
     ...(src.url ? { url: src.url } : {}),
     ...(src.apiKey ? { apiKey: src.apiKey } : {}),
     ...(src.configDir ? { configDir: src.configDir } : {}),
     ...(src.databaseUrl || src.databaseUrlSecret ? { databaseUrlSecret: src.databaseUrlSecret ?? src.databaseUrl } : {}),
+    ...(rootFolderMap ? { rootFolderMap } : {}),
     id: randomUUID(),
     lastSyncAt: null,
     lastError: null,
@@ -972,7 +1024,7 @@ export async function syncImportSources(db: pg.Pool, fetchImpl?: Fetch) {
   for (const src of snapshot) {
     let lastError: string | null = null;
     try {
-      const r = await applyPlan(db, await readSource(src, fetchImpl));
+      const r = await applyPlan(db, await readSource(src, fetchImpl), { rootFolderMap: src.rootFolderMap });
       if (r.works.created || r.files) await logActivity(db, { kind: 'import', message: `Synced from ${src.app}: ${r.works.created} new titles, ${r.files} files` });
     } catch (err) {
       lastError = (err as Error).message.slice(0, 200);

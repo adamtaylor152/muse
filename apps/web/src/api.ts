@@ -3,10 +3,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  body?: unknown;
+  constructor(message: string, status: number, body?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -30,7 +32,7 @@ export async function api<T>(path: string, init?: RequestInit & { json?: unknown
   if (res.status === 401 && !NO_SIGNOUT_401.some((p) => p.test(path))) window.dispatchEvent(new Event('muse:signed-out'));
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
-    throw new ApiError(body.error ?? body.message ?? `Request failed (${res.status})`, res.status);
+    throw new ApiError(body.error ?? body.message ?? `Request failed (${res.status})`, res.status, body);
   }
   return (res.status === 204 || res.status === 202 && res.headers.get('content-length') === '0' ? undefined : await res.json()) as T;
 }

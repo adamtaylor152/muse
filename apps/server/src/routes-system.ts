@@ -12,6 +12,8 @@ import { accountToken } from './identity.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
 import { isRunningInContainer } from './paths.ts';
+import { redactUrlCredentials } from './secrets.ts';
+import { buildStorageAudit, detectContainerMounts, probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
 
 export type WizardStatus = 'in_progress' | 'completed' | 'skipped';
 export type WizardPath = 'fresh' | 'migrate';
@@ -21,6 +23,7 @@ export type WizardState = {
   path: WizardPath | null;
   step: string;
   media: WizardMedia[];
+  openInteractiveImport?: boolean;
   revision: number;
   updatedAt: string;
 };
@@ -217,9 +220,10 @@ function normalizeWizardState(raw: unknown): WizardState | null {
   const step = typeof o.step === 'string' && o.step.trim() ? o.step.trim() : 'start';
   const mediaRaw = Array.isArray(o.media) ? o.media.filter((m): m is WizardMedia => m === 'movie' || m === 'tv' || m === 'music') : [];
   const media: WizardMedia[] = mediaRaw.length ? [...new Set(mediaRaw)] : ['movie', 'tv', 'music'];
+  const openInteractiveImport = typeof o.openInteractiveImport === 'boolean' ? o.openInteractiveImport : undefined;
   const revision = typeof o.revision === 'number' && Number.isInteger(o.revision) && o.revision >= 1 ? o.revision : 1;
   const updatedAt = typeof o.updatedAt === 'string' ? o.updatedAt : new Date().toISOString();
-  return { status, path, step, media, revision, updatedAt };
+  return { status, path, step, media, ...(openInteractiveImport !== undefined ? { openInteractiveImport } : {}), revision, updatedAt };
 }
 
 export const SYSTEM_TASKS = [
@@ -543,6 +547,12 @@ export function systemRoutes(
     };
   });
 
+  /** Admin: comprehensive Storage, Root Folder, Live Downloader API, Hardlink, and Docker Volume Audit. */
+  app.get('/api/system/storage-audit', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    return buildStorageAudit(db, { fetch: f });
+  });
+
   /** Admin: test any two local paths to check if hardlinks / atomic moves are possible between them. */
   app.post<{ Body: { sourcePath: string; targetPath: string } }>('/api/system/hardlinks/check', {
     schema: {
@@ -741,11 +751,42 @@ export function systemRoutes(
       db.query<{ id: string; name: string; implementation: string; enabled: boolean }>(
         `select id, name, implementation, enabled from indexer order by priority, name`,
       ),
-      db.query<{ id: string; name: string; implementation: string; enabled: boolean }>(
-        `select id, name, implementation, enabled from download_client order by name`,
+      db.query<{ id: string; name: string; implementation: string; enabled: boolean; category: string | null; settings: Record<string, unknown> | null }>(
+        `select id, name, implementation, enabled, category, settings from download_client order by name`,
       ),
     ]);
     const c = counts.rows[0]!;
+    const mounts = await detectContainerMounts();
+    const summaryFolders = await Promise.all(
+      foldersRes.rows.map(async (folder) => {
+        const probe = await probeLocalDirectory(folder.path);
+        const suggestedPath = probe.status === 'missing'
+          ? (probe.caseMatch ?? (await suggestLocalPathForRemote(db, folder.path, { kind: folder.kind, mounts })))
+          : undefined;
+        return {
+          ...folder,
+          exists: probe.exists,
+          readable: probe.readable,
+          status: probe.status,
+          ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
+          ...(suggestedPath ? { suggestedPath } : {}),
+        };
+      }),
+    );
+    const summaryClients = clientsRes.rows.map((cli) => {
+      const settings = cli.settings ?? {};
+      const url = typeof settings.url === 'string' && settings.url ? redactUrlCredentials(settings.url) : null;
+      const hasSecret = ['password', 'apiKey', 'token'].some((k) => typeof settings[k] === 'string' && (settings[k] as string).trim().length > 0);
+      return {
+        id: cli.id,
+        name: cli.name,
+        implementation: cli.implementation,
+        enabled: cli.enabled,
+        category: cli.category ?? null,
+        url,
+        needsAuth: !cli.enabled && !hasSecret,
+      };
+    });
     const steps = [
       { id: 'folders', title: 'Import or add a library folder', detail: 'Scan existing Movies, TV, or Music folders and match every title automatically.', done: c.folders > 0, to: '/library-import', optional: false },
       { id: 'server', title: 'Connect Plex, Jellyfin, or Emby', detail: 'Sync watch history, live streams, and instant library scans.', done: c.servers > 0, to: '/settings?s=servers', optional: false },
@@ -781,11 +822,11 @@ export function systemRoutes(
       },
       counts: c,
       summary: {
-        folders: foldersRes.rows,
+        folders: summaryFolders,
         servers: serversRes.rows,
         targets: summaryTargets,
         indexers: indexersRes.rows,
-        clients: clientsRes.rows,
+        clients: summaryClients,
       },
     };
   });
@@ -797,6 +838,7 @@ export function systemRoutes(
       path?: WizardPath | null;
       step?: string;
       media?: WizardMedia[];
+      openInteractiveImport?: boolean;
       expectedRevision?: number;
       reopen?: boolean;
     };
@@ -810,6 +852,7 @@ export function systemRoutes(
           path: { anyOf: [{ enum: ['fresh', 'migrate'] }, { type: 'null' }] },
           step: { type: 'string', minLength: 1, maxLength: 40 },
           media: { type: 'array', minItems: 1, maxItems: 3, items: { enum: ['movie', 'tv', 'music'] } },
+          openInteractiveImport: { type: 'boolean' },
           expectedRevision: { type: 'integer', minimum: 0 },
           reopen: { type: 'boolean' },
         },
@@ -843,11 +886,13 @@ export function systemRoutes(
         return prev;
       }
       const nextStatus: WizardStatus = req.body.status ?? prev.status;
+      const nextOpenImport = req.body.openInteractiveImport !== undefined ? req.body.openInteractiveImport : prev.openInteractiveImport;
       const next: WizardState = {
         status: nextStatus,
         path: req.body.path !== undefined ? req.body.path : prev.path,
         step: req.body.step ?? prev.step,
         media: req.body.media ? [...new Set(req.body.media)] : prev.media,
+        ...(nextOpenImport !== undefined ? { openInteractiveImport: nextOpenImport } : {}),
         revision: prev.revision + 1,
         updatedAt: new Date().toISOString(),
       };

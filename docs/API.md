@@ -135,7 +135,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
 | POST | `/api/works/:id/match` | `{ type, tmdbId }` (movie/tv) or `{ type, mbid }` (artist/album): identify a title MUSE couldn't match. |
 | PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
-| GET, POST | `/api/root-folders` | List; add `{ path, kind: movie/series/music }`. |
+| GET, POST | `/api/root-folders` | List; add `{ path, kind: movie/series/music }` (validates readability with permission, broken-symlink, and case-mismatch diagnostics). |
+| POST | `/api/root-folders/:id/remap` | Admin. `{ path }`: atomically remap a root folder (e.g. from Radarr/Sonarr `/movies` to Muse `/media/movies`), rewriting `work.path`, `work.root_folder_id`, and `file.path` prefixes (merging cleanly if the destination root already exists). |
 | DELETE | `/api/root-folders/:id` | Remove a root folder. |
 | POST | `/api/root-folders/:id/scan` | Rescan it. |
 | GET | `/api/activity` | `?before&limit`: history, newest first. |
@@ -302,7 +303,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST, DELETE | `/api/search/bulk` | Admin. Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
 | GET | `/api/blocklist` | `?limit&offset&q`. |
 | POST | `/api/blocklist/remove` | `{ ids? \| all?, search? }`. |
-| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }`. |
+| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }` (trims whitespace, normalizes trailing slashes, detects swapped client/local fields, case mismatches, broken symlinks, and permission errors). |
 | DELETE | `/api/path-mappings/:id` | Remove one. |
 | GET | `/api/import-files/roots` | Suggested quick-pick folders (root folders and local path-mapping targets) for manual folder import. |
 | POST | `/api/import-files/scan` | `{ path }`: what's in a folder (video and audio files) and what it matches, including `downgradeWarning` if a video file is lower resolution than the existing library file. |
@@ -429,11 +430,14 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 ### Moving from Sonarr, Radarr, Lidarr, Seerr and Tautulli (`routes-import.ts`, `import-queue.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/api/import/probe` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId?, label? }`: fast connection verification and lightweight library counts (~1 s even for 300k+ episode libraries, never pulls per-series/per-artist file lists). |
+| POST | `/api/import/probe` | Admin. `{ app: sonarr/radarr/lidarr/seerr/tautulli, url+apiKey \| configDir \| databaseUrl \| dbPath, serverId?, label? }`: fast connection verification and lightweight library counts (~1 s even for 300k+ episode libraries, never pulls per-series/per-artist file lists). For Sonarr/Radarr/Lidarr also returns `rootFolders`, `rootFolderAudit` (checking each *arr path against Muse's container filesystem with auto-suggested Muse equivalents), `downloadClients`, and `remotePathMappings`. |
+| GET, POST | `/api/import/staged` | Admin. Read or persist verified staged import services in PostgreSQL (credentials sealed at rest, never returned in plaintext; `GET` re-evaluates `rootFolderAudit` against current container mounts so users can safely restart Docker at any step). |
+| PATCH, DELETE | `/api/import/staged/:id` | Admin. Update `rootFolderMap`, `keepSyncing`, or `label` on a persisted staged service, or remove it (cleaning up any staged `tautulli.db`). |
+| POST | `/api/import/staged/reorder`, `/enqueue` | Admin. Reorder persisted staged services (`{ ids }`) or atomically move them into the sequential `import_queue` (`{ startImmediately?, ids? }`) using their server-side sealed credentials. |
 | POST | `/api/import/tautulli/stage` | Admin. `?serverId&filename`: upload a raw `tautulli.db` (`application/octet-stream`), stage it on persistent storage, and return a fast SQLite probe + `stageId` ready for the sequential import queue. |
 | DELETE | `/api/import/tautulli/stage/:stageId` | Admin. Dispose an unclaimed staged `tautulli.db` upload if the user cancels before queuing. |
 | GET | `/api/import/queue` | Admin. Current sequential background import queue snapshot (`{ revision, paused, activeId, celebration, connectedServers, summary, items }`), updated live via SSE `import-queue` (credentials are never returned). |
-| POST | `/api/import/queue` | Admin. Queue one service or a batch (`{ items: [...], startImmediately? }`) in PostgreSQL `import_queue` (credentials encrypted at rest). Services stream in bounded chunks strictly one after another in a dedicated background runner that never blocks the main job worker. |
+| POST | `/api/import/queue` | Admin. Queue one service or a batch (`{ items: [...], startImmediately? }`) in PostgreSQL `import_queue` (credentials encrypted at rest; optional `rootFolderMap` rewrites *arr root, work, and file paths during import and 30-minute side-by-side sync). Services stream in bounded chunks strictly one after another in a dedicated background runner that never blocks the main job worker. |
 | POST | `/api/import/queue/pause`, `/resume` | Admin. Pause the sequential import queue at the next safe batch checkpoint or resume it. |
 | POST | `/api/import/queue/reorder` | Admin. `{ ids: uuid[] }`: reorder queued services so smaller or priority libraries import first. |
 | DELETE | `/api/import/queue/completed` | Admin. Clear finished (`completed`, `failed`, `cancelled`) entries from the queue view. |
@@ -472,7 +476,9 @@ Admins see everyone's plays. Everyone else sees their own, plus people who turne
 | GET | `/api/system/recycle-bin` | Admin. List recycled files across configured recycle bin(s) with size, original path, and deletion timestamp. |
 | POST | `/api/system/recycle-bin/restore` | Admin. `{ path, destination? }`: restore a recycled file back to its original library path and trigger a folder scan. |
 | DELETE | `/api/system/recycle-bin` | Admin. `{ path? }`: permanently delete one recycled file, or empty all recycle bins when omitted. |
-| GET | `/api/system/onboarding` | Admin. Live first-run setup checklist (`dismissed`, `complete`, `doneCount`, `totalRequired`, `steps`). |
+| GET | `/api/system/storage-audit` | Admin. Comprehensive storage, root folder reachability, live download client API audit (including flagging masked/paused imported clients), path mapping & hardlink check, detected Linux container mounts, and copy-ready Docker Compose / Unraid volume recommendations. |
+| GET | `/api/system/onboarding` | Admin. Live first-run setup checklist (`dismissed`, `complete`, `doneCount`, `totalRequired`, `steps`), persisted `wizard` state (`status`, `path`, `step`, `media`, `openInteractiveImport`, `revision`), environment context, and folder reachability + download client auth summaries. |
+| PUT | `/api/system/onboarding/wizard` | Admin. Persist setup wizard progress (`status`, `path`, `step`, `media`, `openInteractiveImport`, optimistic `expectedRevision`, `reopen`) at every step so users can safely restart Docker and resume where they left off. |
 | POST | `/api/system/onboarding/dismiss` | Admin. `{ dismissed }`: hide or re-show the first-run setup checklist on Home. |
 | GET | `/api/system/logs` | Admin. `?level&q&limit`: live in-memory log ring buffer (newest first, secrets automatically redacted). Live entries also stream over `/api/events` as `log` events. |
 | GET | `/api/system/diagnostics` | Admin. Download a strictly secret-free `muse-diagnostics.json` support bundle (version, runtime, tool status, applied migrations, counts, anonymized integration health, recent failed jobs, recent redacted logs). |

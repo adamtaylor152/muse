@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
-import { defaultQualityTargets, targetFor } from '../src/acquire.ts';
+import { defaultQualityTargets, guessMapping, targetFor } from '../src/acquire.ts';
 import { buildApp } from '../src/app.ts';
 import { setAccountToken } from '../src/identity.ts';
+import { processNextImportQueueItem } from '../src/import-queue.ts';
 import { migrate } from '../src/migrate.ts';
 import { probeLocalServices } from '../src/routes-system.ts';
+import { remapImportPath } from '../src/routes-import.ts';
 
 const url = process.env.DATABASE_URL;
 const jsonRes = (body: unknown, status = 200) =>
@@ -368,4 +373,311 @@ test('GET /api/plex/servers sanitizes upstream Plex errors and probeFetch bypass
 
     await app.close();
   });
+});
+
+test('remapImportPath rewrites matching *arr root prefixes without colliding on sibling prefixes', () => {
+  const map = { '/movies': '/media/movies', '/data/media/tv/': '/media/tv' };
+  assert.equal(remapImportPath('/movies', map), '/media/movies');
+  assert.equal(remapImportPath('/movies/Inception (2010)/Inception.mkv', map), '/media/movies/Inception (2010)/Inception.mkv');
+  assert.equal(remapImportPath('/movies-4k/Dune/Dune.mkv', map), '/movies-4k/Dune/Dune.mkv');
+  assert.equal(remapImportPath('/data/media/tv/Severance/Season 01/S01E01.mkv', map), '/media/tv/Severance/Season 01/S01E01.mkv');
+});
+
+test('Path mapping diagnostics, guessMapping single-segment match, root folder remap, persisted staged imports, and storage audit', { skip: !url && 'DATABASE_URL not set' }, async () => {
+  const base = await mkdtemp(join(tmpdir(), 'muse-wiz-audit-'));
+  const mediaMovies = join(base, 'movies');
+  const mediaDownloads = join(base, 'downloads');
+  const brokenLink = join(base, 'broken-dl');
+  await mkdir(mediaMovies, { recursive: true });
+  await mkdir(mediaDownloads, { recursive: true });
+  await symlink(join(base, 'does-not-exist-target'), brokenLink);
+
+  const arrFetch: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    // Mock Radarr API
+    if (u.hostname === 'radarr.local') {
+      if (u.pathname.endsWith('/system/status')) return jsonRes({ appName: 'Radarr', instanceName: 'Radarr HD', version: '5.14.0' });
+      if (u.pathname.endsWith('/tag')) return jsonRes([]);
+      if (u.pathname.endsWith('/rootfolder')) return jsonRes([{ path: '/movies', freeSpace: 500_000_000_000 }]);
+      if (u.pathname.endsWith('/qualityprofile')) return jsonRes([]);
+      if (u.pathname.endsWith('/customformat')) return jsonRes([]);
+      if (u.pathname.endsWith('/indexer')) return jsonRes([]);
+      if (u.pathname.endsWith('/downloadclient')) {
+        return jsonRes([
+          {
+            id: 1,
+            name: 'qBittorrent',
+            implementation: 'QBittorrent',
+            protocol: 'torrent',
+            enable: true,
+            fields: [
+              { name: 'host', value: 'qbt.local' },
+              { name: 'port', value: 8080 },
+              { name: 'username', value: 'admin' },
+              { name: 'password', value: '********' },
+              { name: 'movieCategory', value: 'muse' },
+            ],
+          },
+        ]);
+      }
+      if (u.pathname.endsWith('/remotepathmapping')) return jsonRes([]);
+      if (u.pathname.endsWith('/collection')) return jsonRes([]);
+      if (u.pathname.endsWith('/exclusions/paged')) return jsonRes({ page: 1, pageSize: 250, totalRecords: 0, records: [] });
+      if (u.pathname.endsWith('/exclusions')) return jsonRes([]);
+      if (u.pathname.endsWith('/movie')) {
+        return jsonRes([
+          {
+            id: 101,
+            title: 'Arrival',
+            year: 2016,
+            tmdbId: 329865,
+            monitored: true,
+            path: '/movies/Arrival (2016)',
+            rootFolderPath: '/movies',
+            hasFile: true,
+            movieFile: {
+              path: '/movies/Arrival (2016)/Arrival.2016.1080p.WEB-DL.mkv',
+              size: 4_200_000_000,
+              sceneName: 'Arrival.2016.1080p.WEB-DL',
+            },
+          },
+        ]);
+      }
+      return jsonRes([]);
+    }
+
+    // Mock qBittorrent WebUI API v2
+    if (u.hostname === 'qbt.local') {
+      if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=test-sid; Path=/' } });
+      if (u.pathname.endsWith('/app/version')) return new Response('v5.0.3', { status: 200 });
+      if (u.pathname.endsWith('/app/webapiVersion')) return new Response('2.11.0', { status: 200 });
+      if (u.pathname.endsWith('/app/preferences')) {
+        return jsonRes({ save_path: '/downloads', auto_tmm_enabled: true });
+      }
+      if (u.pathname.endsWith('/torrents/categories')) {
+        return jsonRes({ muse: { name: 'muse', savePath: '/downloads' } });
+      }
+      if (u.pathname.endsWith('/sync/maindata')) {
+        return jsonRes({ server_state: { free_space_on_disk: 250_000_000_000 } });
+      }
+      if (u.pathname.endsWith('/transfer/info')) return jsonRes({ connection_status: 'connected' });
+      return jsonRes({});
+    }
+
+    throw new Error(`Unexpected URL ${u.href}`);
+  };
+
+  try {
+    await withDb(async (db) => {
+      const app = buildApp({ db, fetch: arrFetch });
+
+      const setupRes = await app.inject({
+        method: 'POST',
+        url: '/api/auth/setup',
+        payload: { username: 'owner', password: 'password123' },
+      });
+      assert.equal(setupRes.statusCode, 201);
+      const adminCookie = setupRes.headers['set-cookie']!.toString().split(';')[0]!;
+
+      // 1. Wizard persists openInteractiveImport across reloads
+      const wizUpd = await app.inject({
+        method: 'PUT',
+        url: '/api/system/onboarding/wizard',
+        headers: { cookie: adminCookie },
+        payload: { path: 'migrate', step: 'import', openInteractiveImport: true },
+      });
+      assert.equal(wizUpd.statusCode, 200);
+      assert.equal(wizUpd.json().openInteractiveImport, true);
+
+      // 2. Path mapping validation: swapped fields, broken symlink, whitespace trimming, and guessMapping single-segment match
+      const swappedRes = await app.inject({
+        method: 'POST',
+        url: '/api/path-mappings',
+        headers: { cookie: adminCookie },
+        payload: { clientId: null, remote: mediaDownloads, local: '/nonexistent-downloads' },
+      });
+      assert.equal(swappedRes.statusCode, 400);
+      assert.equal(swappedRes.json().swapped, true);
+      assert.match(swappedRes.json().error, /swapped/i);
+
+      const symlinkRes = await app.inject({
+        method: 'POST',
+        url: '/api/path-mappings',
+        headers: { cookie: adminCookie },
+        payload: { clientId: null, remote: '/downloads', local: brokenLink },
+      });
+      assert.equal(symlinkRes.statusCode, 400);
+      assert.match(symlinkRes.json().error, /broken symbolic link/i);
+
+      const trimmedRes = await app.inject({
+        method: 'POST',
+        url: '/api/path-mappings',
+        headers: { cookie: adminCookie },
+        payload: { clientId: null, remote: ' /downloads/ ', local: ` ${mediaDownloads}/ ` },
+      });
+      assert.equal(trimmedRes.statusCode, 201);
+      assert.equal(trimmedRes.json().remote, '/downloads');
+      assert.equal(trimmedRes.json().local, mediaDownloads);
+
+      // guessMapping handles single-segment /downloads when extra base contains downloads/
+      const guessed = await guessMapping(db, '/downloads', [base]);
+      assert.deepEqual(guessed, { remote: '/downloads', local: mediaDownloads });
+
+      // Remove temporary mapping so we test live audit detection cleanly later
+      await app.inject({ method: 'DELETE', url: `/api/path-mappings/${trimmedRes.json().id}`, headers: { cookie: adminCookie } });
+
+      // 3. Probe Radarr -> returns rootFolders, rootFolderAudit, downloadClients
+      const probeRes = await app.inject({
+        method: 'POST',
+        url: '/api/import/probe',
+        headers: { cookie: adminCookie },
+        payload: { app: 'radarr', url: 'http://radarr.local:7878', apiKey: 'secret-radarr-key' },
+      });
+      assert.equal(probeRes.statusCode, 200);
+      const probeBody = probeRes.json();
+      assert.deepEqual(probeBody.rootFolders, ['/movies']);
+      assert.equal(probeBody.rootFolderAudit.length, 1);
+      assert.equal(probeBody.rootFolderAudit[0].sourcePath, '/movies');
+      assert.equal(probeBody.downloadClients.length, 1);
+      assert.equal(probeBody.downloadClients[0].masked, true);
+
+      // 4. Persist staged import server-side (credentials sealed, never returned in plaintext), update rootFolderMap, then enqueue
+      const stageRes = await app.inject({
+        method: 'POST',
+        url: '/api/import/staged',
+        headers: { cookie: adminCookie },
+        payload: {
+          app: 'radarr',
+          label: 'Radarr HD',
+          url: 'http://radarr.local:7878',
+          apiKey: 'secret-radarr-key',
+          rootFolders: probeBody.rootFolders,
+          downloadClients: probeBody.downloadClients,
+          keepSyncing: true,
+          estimatedCounts: probeBody.counts,
+          maskedSecrets: probeBody.maskedSecrets,
+        },
+      });
+      assert.equal(stageRes.statusCode, 201);
+      const stagedId = stageRes.json().item.id as string;
+      assert.ok(!JSON.stringify(stageRes.json()).includes('secret-radarr-key'), 'API key must never be leaked');
+
+      // Patch rootFolderMap to remap Radarr /movies -> mediaMovies
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/import/staged/${stagedId}`,
+        headers: { cookie: adminCookie },
+        payload: { rootFolderMap: { '/movies': mediaMovies } },
+      });
+      assert.equal(patchRes.statusCode, 200);
+      assert.deepEqual(patchRes.json().item.rootFolderMap, { '/movies': mediaMovies });
+
+      // Simulate restart/reload: GET /api/import/staged still has our persisted service & rootFolderMap
+      const reloadStaged = await app.inject({ method: 'GET', url: '/api/import/staged', headers: { cookie: adminCookie } });
+      assert.equal(reloadStaged.statusCode, 200);
+      assert.equal(reloadStaged.json().items.length, 1);
+      assert.deepEqual(reloadStaged.json().items[0].rootFolderMap, { '/movies': mediaMovies });
+
+      // Enqueue from persisted staged services and execute one queue item
+      const enqRes = await app.inject({
+        method: 'POST',
+        url: '/api/import/staged/enqueue',
+        headers: { cookie: adminCookie },
+        payload: { startImmediately: true },
+      });
+      assert.equal(enqRes.statusCode, 201);
+      assert.equal(enqRes.json().items.length, 0);
+
+      const worked = await processNextImportQueueItem(db, arrFetch);
+      assert.equal(worked, true);
+
+      // Verify Radarr root folder, work path, and file path were rewritten to mediaMovies!
+      const { rows: rootsAfter } = await db.query<{ id: string; path: string }>(`select id, path from root_folder`);
+      assert.equal(rootsAfter.length, 1);
+      assert.equal(rootsAfter[0]!.path, mediaMovies);
+      const { rows: worksAfter } = await db.query<{ path: string; root_folder_id: string }>(`select path, root_folder_id from work where title = 'Arrival'`);
+      assert.equal(worksAfter[0]!.path, join(mediaMovies, 'Arrival (2016)'));
+      assert.equal(worksAfter[0]!.root_folder_id, rootsAfter[0]!.id);
+      const { rows: filesAfter } = await db.query<{ path: string }>(`select path from file`);
+      assert.equal(filesAfter[0]!.path, join(mediaMovies, 'Arrival (2016)', 'Arrival.2016.1080p.WEB-DL.mkv'));
+
+      // 5. Storage audit detects the paused/masked qBittorrent client imported from Radarr
+      const audit1 = await app.inject({ method: 'GET', url: '/api/system/storage-audit', headers: { cookie: adminCookie } });
+      assert.equal(audit1.statusCode, 200);
+      const a1 = audit1.json();
+      assert.equal(a1.summary.clientsNeedingAuth, 1);
+      assert.equal(a1.clients[0].needsCredentials, true);
+      assert.ok(a1.dockerRecommendations.some((r: { code: string }) => r.code === 'clients-need-credentials'));
+
+      // Unlock & enable qBittorrent via PATCH /api/download-clients/:id
+      const qbtId = a1.clients[0].id as string;
+      const unlockRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/download-clients/${qbtId}`,
+        headers: { cookie: adminCookie },
+        payload: { enabled: true, settings: { password: 'real-password' } },
+      });
+      assert.equal(unlockRes.statusCode, 200);
+
+      // Now storage audit queries qBittorrent's live API -> sees /downloads (unmapped, suggests mapping or Docker volume!)
+      const audit2 = await app.inject({ method: 'GET', url: '/api/system/storage-audit', headers: { cookie: adminCookie } });
+      assert.equal(audit2.statusCode, 200);
+      const a2 = audit2.json();
+      assert.equal(a2.clients[0].reachable, true);
+      assert.equal(a2.clients[0].version, 'v5.0.3');
+      assert.equal(a2.clients[0].directories[0].remotePath, '/downloads');
+      assert.equal(a2.clients[0].directories[0].status, 'unreadable');
+      assert.deepEqual(a2.clients[0].directories[0].suggestedMapping, { remote: '/downloads', local: mediaDownloads });
+
+      // Apply the suggested mapping -> audit turns completely green & hardlink-ready!
+      const applyMap = await app.inject({
+        method: 'POST',
+        url: '/api/path-mappings',
+        headers: { cookie: adminCookie },
+        payload: { clientId: qbtId, ...a2.clients[0].directories[0].suggestedMapping },
+      });
+      assert.equal(applyMap.statusCode, 201);
+
+      const audit3 = await app.inject({ method: 'GET', url: '/api/system/storage-audit', headers: { cookie: adminCookie } });
+      assert.equal(audit3.statusCode, 200);
+      const a3 = audit3.json();
+      assert.equal(a3.summary.status, 'ready');
+      assert.equal(a3.clients[0].directories[0].status, 'readable');
+      assert.equal(a3.clients[0].directories[0].hardlinkStatus, 'same-filesystem');
+
+      // 6. POST /api/root-folders/:id/remap safely remaps an unreachable root folder & rewrites its works/files (and merges if target exists)
+      const { rows: [badRoot] } = await db.query<{ id: string }>(
+        `insert into root_folder (path, kind) values ('/stale-movies', 'movie') returning id`,
+      );
+      const { rows: [staleWork] } = await db.query<{ id: string }>(
+        `insert into work (kind, title, path, root_folder_id, added_at) values ('movie', 'Dune', '/stale-movies/Dune (2021)', $1, now()) returning id`,
+        [badRoot!.id],
+      );
+      await db.query(
+        `insert into file (work_id, path, size) values ($1, '/stale-movies/Dune (2021)/Dune.mkv', 1000)`,
+        [staleWork!.id],
+      );
+
+      const remapRes = await app.inject({
+        method: 'POST',
+        url: `/api/root-folders/${badRoot!.id}/remap`,
+        headers: { cookie: adminCookie },
+        payload: { path: mediaMovies },
+      });
+      assert.equal(remapRes.statusCode, 200);
+      assert.equal(remapRes.json().merged, true);
+      assert.equal(remapRes.json().worksUpdated, 1);
+      assert.equal(remapRes.json().filesUpdated, 1);
+
+      const { rows: [duneAfter] } = await db.query<{ path: string; root_folder_id: string }>(`select path, root_folder_id from work where id = $1`, [staleWork!.id]);
+      assert.equal(duneAfter!.path, join(mediaMovies, 'Dune (2021)'));
+      assert.equal(duneAfter!.root_folder_id, rootsAfter[0]!.id);
+      const { rows: [duneFile] } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [staleWork!.id]);
+      assert.equal(duneFile!.path, join(mediaMovies, 'Dune (2021)', 'Dune.mkv'));
+
+      await app.close();
+    });
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 });

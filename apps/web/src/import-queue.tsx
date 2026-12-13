@@ -9,6 +9,26 @@ export type ImportAppId = 'sonarr' | 'radarr' | 'lidarr' | 'seerr' | 'tautulli';
 
 export type TautulliUser = { userId: string; username: string; friendlyName?: string; plays: number };
 
+export type RootFolderProbeAudit = {
+  sourcePath: string;
+  existsInMuse: boolean;
+  readableInMuse: boolean;
+  status: string;
+  errorCode?: string;
+  suggestedMusePath?: string;
+};
+
+export type ArrProbeDownloadClient = {
+  name: string;
+  implementation: string;
+  url?: string;
+  host?: string;
+  port?: number;
+  category?: string;
+  enabled: boolean;
+  masked: boolean;
+};
+
 export type ImportProbeRes = {
   ok: true;
   app: ImportAppId;
@@ -18,6 +38,10 @@ export type ImportProbeRes = {
   stageId?: string;
   serverId?: string;
   counts: Record<string, number>;
+  rootFolders?: string[];
+  rootFolderAudit?: RootFolderProbeAudit[];
+  downloadClients?: ArrProbeDownloadClient[];
+  remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
   span?: { from: string; to: string };
   unmatchedUsers?: TautulliUser[];
   maskedSecrets: number;
@@ -27,6 +51,7 @@ export type ImportProbeRes = {
 
 export type StagedImportService = {
   localId: string;
+  persisted?: boolean;
   app: ImportAppId;
   label: string;
   from: string;
@@ -40,12 +65,57 @@ export type StagedImportService = {
   originalFilename?: string;
   serverId?: string;
   userMap?: Record<string, string>;
+  rootFolders?: string[];
+  rootFolderAudit?: RootFolderProbeAudit[];
+  rootFolderMap?: Record<string, string>;
+  downloadClients?: ArrProbeDownloadClient[];
+  remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
   keepSyncing: boolean;
   counts: Record<string, number>;
   maskedSecrets: number;
   unsupported: string[];
   warnings: string[];
 };
+
+type PublicStagedServiceRes = {
+  id: string;
+  app: ImportAppId;
+  label: string;
+  from: string;
+  version?: string;
+  keepSyncing: boolean;
+  counts: Record<string, number>;
+  rootFolders?: string[];
+  rootFolderAudit?: RootFolderProbeAudit[];
+  rootFolderMap?: Record<string, string>;
+  downloadClients?: ArrProbeDownloadClient[];
+  remotePathMappings?: { host: string; remotePath: string; localPath: string }[];
+  maskedSecrets: number;
+  unsupported: string[];
+  warnings: string[];
+  createdAt: string;
+};
+
+function fromPublicStaged(s: PublicStagedServiceRes): StagedImportService {
+  return {
+    localId: s.id,
+    persisted: true,
+    app: s.app,
+    label: s.label,
+    from: s.from,
+    version: s.version,
+    keepSyncing: s.keepSyncing,
+    counts: s.counts ?? {},
+    rootFolders: s.rootFolders,
+    rootFolderAudit: s.rootFolderAudit,
+    rootFolderMap: s.rootFolderMap,
+    downloadClients: s.downloadClients,
+    remotePathMappings: s.remotePathMappings,
+    maskedSecrets: s.maskedSecrets ?? 0,
+    unsupported: s.unsupported ?? [],
+    warnings: s.warnings ?? [],
+  };
+}
 
 export type ImportQueueStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
@@ -334,6 +404,35 @@ export function useImportQueue(enabled = true) {
   return { queue: data, error, reload, setQueue: applySnapshot };
 }
 
+/** Persisted staged import services hydrated from Postgres so Docker restarts & browser refreshes never lose staged apps. */
+export function usePersistedStagedImports(enabled = true) {
+  const [staged, setStaged] = useState<StagedImportService[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  const reload = useCallback(async () => {
+    if (!enabled) return;
+    try {
+      const res = await api<{ items: PublicStagedServiceRes[] }>('/import/staged');
+      setStaged((res.items ?? []).map(fromPublicStaged));
+    } catch {
+      // Keep current list on transient error.
+    } finally {
+      setLoaded(true);
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled) {
+      setStaged([]);
+      setLoaded(false);
+      return;
+    }
+    void reload();
+  }, [enabled, reload]);
+
+  return { staged, setStaged, loaded, reload };
+}
+
 export function stagedToEnqueuePayload(items: StagedImportService[]) {
   return items.map((s) => ({
     app: s.app,
@@ -347,12 +446,43 @@ export function stagedToEnqueuePayload(items: StagedImportService[]) {
     ...(s.originalFilename ? { originalFilename: s.originalFilename } : {}),
     ...(s.serverId ? { serverId: s.serverId } : {}),
     ...(s.userMap && Object.keys(s.userMap).length ? { userMap: s.userMap } : {}),
+    ...(s.rootFolderMap && Object.keys(s.rootFolderMap).length ? { rootFolderMap: s.rootFolderMap } : {}),
     keepSyncing: s.keepSyncing,
     estimatedCounts: s.counts,
     maskedSecrets: s.maskedSecrets,
     unsupported: s.unsupported,
     warnings: s.warnings,
   }));
+}
+
+/** Enqueues all staged services (using server-side sealed credentials for persisted items). */
+export async function enqueueAllStagedServices(
+  items: StagedImportService[],
+  startImmediately: boolean,
+): Promise<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot; remaining: StagedImportService[] }> {
+  const persisted = items.filter((s) => s.persisted);
+  const localOnly = items.filter((s) => !s.persisted);
+  let lastQueue: ImportQueueSnapshot | null = null;
+  const added: ImportQueueItem[] = [];
+  let remaining: StagedImportService[] = [];
+
+  if (persisted.length > 0) {
+    const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot; items?: PublicStagedServiceRes[] }>('/import/staged/enqueue', {
+      json: { startImmediately, ids: persisted.map((s) => s.localId) },
+    });
+    added.push(...res.added);
+    lastQueue = res.queue;
+    remaining = (res.items ?? []).map(fromPublicStaged);
+  }
+  if (localOnly.length > 0) {
+    const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot }>('/import/queue', {
+      json: { items: stagedToEnqueuePayload(localOnly), startImmediately },
+    });
+    added.push(...res.added);
+    lastQueue = res.queue;
+  }
+  if (!lastQueue) throw new Error('No staged services to enqueue.');
+  return { added, queue: lastQueue, remaining };
 }
 
 /**
@@ -490,7 +620,53 @@ export function ServiceQueueCollector({
     }
   };
 
-  const appendVerifiedService = (entry: StagedImportService) => {
+  const [savingStagedId, setSavingStagedId] = useState<string | null>(null);
+  const [mapDrafts, setMapDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [browseTarget, setBrowseTarget] = useState<{ itemId: string; sourcePath: string } | null>(null);
+  const [browseData, setBrowseData] = useState<{ path: string; parent: string | null; entries: { name: string; path: string }[]; quick: { path: string; label: string }[] } | null>(null);
+  const [browsing, setBrowsing] = useState(false);
+
+  const openPathBrowser = async (itemId: string, sourcePath: string, initialPath?: string) => {
+    setBrowseTarget({ itemId, sourcePath });
+    setBrowsing(true);
+    try {
+      const qs = initialPath ? `?path=${encodeURIComponent(initialPath)}` : '';
+      const res = await api<{ path: string; parent: string | null; entries: { name: string; path: string }[]; quick: { path: string; label: string }[] }>(`/library-import/browse${qs}`);
+      setBrowseData(res);
+    } catch {
+      const res = await api<{ path: string; parent: string | null; entries: { name: string; path: string }[]; quick: { path: string; label: string }[] }>('/library-import/browse').catch(() => null);
+      setBrowseData(res);
+    } finally {
+      setBrowsing(false);
+    }
+  };
+
+  const persistStagedRootMap = async (item: StagedImportService, nextMap: Record<string, string>) => {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(nextMap)) {
+      const trimmed = v.trim();
+      if (trimmed && trimmed !== k) clean[k] = trimmed;
+    }
+    setSavingStagedId(item.localId);
+    try {
+      if (item.persisted) {
+        const res = await api<{ items: PublicStagedServiceRes[] }>(`/import/staged/${encodeURIComponent(item.localId)}`, {
+          method: 'PATCH',
+          json: { rootFolderMap: clean },
+        });
+        onStagedChange((res.items ?? []).map(fromPublicStaged));
+      } else {
+        onStagedChange(staged.map((s) => (s.localId === item.localId ? { ...s, rootFolderMap: Object.keys(clean).length ? clean : undefined } : s)));
+      }
+      toast(`Saved folder mapping for ${item.label}.`);
+    } catch (err) {
+      toast((err as Error).message || 'Could not save folder mapping.');
+    } finally {
+      setSavingStagedId(null);
+    }
+  };
+
+  const appendVerifiedService = async (entry: StagedImportService) => {
     const dup = staged.some(
       (x) => x.app === entry.app && x.from.replace(/\/+$/, '').toLowerCase() === entry.from.replace(/\/+$/, '').toLowerCase(),
     );
@@ -498,10 +674,30 @@ export function ServiceQueueCollector({
       setError(`${entry.label} (${entry.from}) is already staged below.`);
       return;
     }
-    const next = [...staged, entry];
+    // Auto-populate suggested Muse paths for any *arr root folders that don't match container paths.
+    const autoMap: Record<string, string> = { ...(entry.rootFolderMap ?? {}) };
+    for (const r of entry.rootFolderAudit ?? []) {
+      if (!r.readableInMuse && r.suggestedMusePath && !autoMap[r.sourcePath]) {
+        autoMap[r.sourcePath] = r.suggestedMusePath;
+      }
+    }
+    const payload = {
+      ...stagedToEnqueuePayload([{ ...entry, rootFolderMap: Object.keys(autoMap).length ? autoMap : undefined }])[0]!,
+      ...(entry.version ? { version: entry.version } : {}),
+      ...(entry.rootFolders?.length ? { rootFolders: entry.rootFolders } : {}),
+      ...(entry.downloadClients?.length ? { downloadClients: entry.downloadClients } : {}),
+      ...(entry.remotePathMappings?.length ? { remotePathMappings: entry.remotePathMappings } : {}),
+    };
+    const saved = await api<{ item: PublicStagedServiceRes; items: PublicStagedServiceRes[] }>('/import/staged', { json: payload });
+    const next = (saved.items ?? []).map(fromPublicStaged);
     onStagedChange(next);
     const summary = formatCountsSummary(entry.counts, 2);
-    toast(`Verified ${entry.label}${summary ? ` (${summary})` : ''} — added to queue.`);
+    const unmapped = (entry.rootFolderAudit ?? []).filter((r) => !r.readableInMuse && !autoMap[r.sourcePath]).length;
+    toast(
+      unmapped > 0
+        ? `Verified & saved ${entry.label} — map ${unmapped} folder path${unmapped === 1 ? '' : 's'} below before starting.`
+        : `Verified & saved ${entry.label}${summary ? ` (${summary})` : ''} — ready to queue.`,
+    );
     advanceToNextService(entry.app, next);
   };
 
@@ -543,7 +739,7 @@ export function ServiceQueueCollector({
         return;
       }
 
-      appendVerifiedService({
+      await appendVerifiedService({
         localId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         app: res.app,
         label: res.label,
@@ -556,6 +752,10 @@ export function ServiceQueueCollector({
             : { url: url.trim(), apiKey: apiKey.trim() }),
         keepSyncing: activeApp === 'tautulli' ? false : keepSyncing,
         counts: res.counts,
+        rootFolders: res.rootFolders,
+        rootFolderAudit: res.rootFolderAudit,
+        downloadClients: res.downloadClients,
+        remotePathMappings: res.remotePathMappings,
         maskedSecrets: res.maskedSecrets,
         unsupported: res.unsupported,
         warnings: res.warnings,
@@ -595,7 +795,7 @@ export function ServiceQueueCollector({
         setCustomUserMap({});
         return;
       }
-      appendVerifiedService({
+      await appendVerifiedService({
         localId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         app: 'tautulli',
         label: label.trim() || probe.label,
@@ -616,7 +816,7 @@ export function ServiceQueueCollector({
     }
   };
 
-  const confirmPendingTautulli = () => {
+  const confirmPendingTautulli = async () => {
     if (!pendingTautulli) return;
     const { probe, dbPath: pPath, stageId, originalFilename } = pendingTautulli;
     const cleanMap = Object.fromEntries(
@@ -624,26 +824,34 @@ export function ServiceQueueCollector({
         .map(([k, v]): [string, string] => [k, v.trim()])
         .filter(([, v]) => v.length > 0),
     );
-    appendVerifiedService({
-      localId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      app: 'tautulli',
-      label: label.trim() || probe.label,
-      from: originalFilename || probe.from,
-      ...(pPath ? { dbPath: pPath } : {}),
-      ...(stageId ? { stageId } : {}),
-      ...(originalFilename ? { originalFilename } : {}),
-      serverId: probe.serverId ?? effectiveServerId,
-      userMap: cleanMap,
-      keepSyncing: false,
-      counts: probe.counts,
-      maskedSecrets: 0,
-      unsupported: [],
-      warnings: probe.warnings,
-    });
-    setPendingTautulli(null);
+    setProbing(true);
+    setError(undefined);
+    try {
+      await appendVerifiedService({
+        localId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        app: 'tautulli',
+        label: label.trim() || probe.label,
+        from: originalFilename || probe.from,
+        ...(pPath ? { dbPath: pPath } : {}),
+        ...(stageId ? { stageId } : {}),
+        ...(originalFilename ? { originalFilename } : {}),
+        serverId: probe.serverId ?? effectiveServerId,
+        userMap: cleanMap,
+        keepSyncing: false,
+        counts: probe.counts,
+        maskedSecrets: 0,
+        unsupported: [],
+        warnings: probe.warnings,
+      });
+      setPendingTautulli(null);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setProbing(false);
+    }
   };
 
-  const moveStaged = (idx: number, dir: -1 | 1) => {
+  const moveStaged = async (idx: number, dir: -1 | 1) => {
     if (locked) return;
     const target = idx + dir;
     if (target < 0 || target >= staged.length) return;
@@ -651,11 +859,30 @@ export function ServiceQueueCollector({
     const [moved] = next.splice(idx, 1);
     next.splice(target, 0, moved!);
     onStagedChange(next);
+    if (next.every((s) => s.persisted)) {
+      try {
+        const res = await api<{ items: PublicStagedServiceRes[] }>('/import/staged/reorder', {
+          json: { ids: next.map((s) => s.localId) },
+        });
+        onStagedChange((res.items ?? []).map(fromPublicStaged));
+      } catch (err) {
+        toast((err as Error).message);
+      }
+    }
   };
 
-  const removeStaged = (localId: string) => {
+  const removeStaged = async (localId: string) => {
     if (locked) return;
     const victim = staged.find((x) => x.localId === localId);
+    if (victim?.persisted) {
+      try {
+        const res = await api<{ items: PublicStagedServiceRes[] }>(`/import/staged/${encodeURIComponent(localId)}`, { method: 'DELETE' });
+        onStagedChange((res.items ?? []).map(fromPublicStaged));
+      } catch (err) {
+        toast((err as Error).message);
+      }
+      return;
+    }
     if (victim?.stageId) disposeStage(victim.stageId);
     onStagedChange(staged.filter((x) => x.localId !== localId));
   };
@@ -670,10 +897,8 @@ export function ServiceQueueCollector({
     try {
       // Preserve paused state when appending to an explicitly paused queue.
       const shouldStartNow = !(hasLiveQueue && queuePaused);
-      const res = await api<{ added: ImportQueueItem[]; queue: ImportQueueSnapshot }>('/import/queue', {
-        json: { items: stagedToEnqueuePayload(staged), startImmediately: shouldStartNow },
-      });
-      onStagedChange([]);
+      const res = await enqueueAllStagedServices(staged, shouldStartNow);
+      onStagedChange(res.remaining);
       toast(
         shouldStartNow
           ? `Queued ${res.added.length} service${res.added.length === 1 ? '' : 's'} — importing one after another in the background.`
@@ -789,7 +1014,9 @@ export function ServiceQueueCollector({
               })}
             </div>
             <div className="form-actions">
-              <button type="button" className="pill pill-white" disabled={locked} onClick={confirmPendingTautulli}>Add Tautulli to queue</button>
+              <button type="button" className="pill pill-white" disabled={probing || locked} onClick={() => void confirmPendingTautulli()}>
+                {probing ? 'Saving…' : 'Add Tautulli to queue'}
+              </button>
               <button
                 type="button"
                 className="pill pill-glass"
@@ -936,55 +1163,184 @@ export function ServiceQueueCollector({
           </div>
 
           <ol className="import-queue-list">
-            {staged.map((item, idx) => (
-              <li key={item.localId} className="import-queue-item is-staged">
-                <span className="import-queue-pos" aria-hidden="true">#{idx + 1}</span>
-                <div className="import-queue-body">
-                  <div className="import-queue-head">
-                    <strong>{item.label}</strong>
-                    <StatusPill tone="ok">Verified{item.version ? ` v${item.version}` : ''}</StatusPill>
-                    {item.keepSyncing && <StatusPill tone="muted">30m sync</StatusPill>}
+            {staged.map((item, idx) => {
+              const auditRows = item.rootFolderAudit ?? [];
+              const needsRootMap = auditRows.some((r) => !r.readableInMuse);
+              const draftMap = mapDrafts[item.localId] ?? item.rootFolderMap ?? {};
+              const maskedClients = (item.downloadClients ?? []).filter((c) => c.masked);
+              return (
+                <li key={item.localId} className="import-queue-item is-staged">
+                  <span className="import-queue-pos" aria-hidden="true">#{idx + 1}</span>
+                  <div className="import-queue-body">
+                    <div className="import-queue-head">
+                      <strong>{item.label}</strong>
+                      <StatusPill tone="ok">Verified{item.version ? ` v${item.version}` : ''}</StatusPill>
+                      {item.persisted && <StatusPill tone="muted">Saved</StatusPill>}
+                      {item.keepSyncing && <StatusPill tone="muted">30m sync</StatusPill>}
+                    </div>
+                    <small className="muted">{item.from}</small>
+                    {formatCountsSummary(item.counts) && (
+                      <small className="import-queue-counts">{formatCountsSummary(item.counts)}</small>
+                    )}
+                    {item.maskedSecrets > 0 && (
+                      <small className="s-warn">
+                        {item.maskedSecrets} indexer/client password{item.maskedSecrets === 1 ? '' : 's'} hidden by {item.app} — will import paused
+                        {maskedClients.length > 0 ? ` (${maskedClients.map((c) => c.name).join(', ')} can be unlocked on the Downloads step)` : ''}.
+                      </small>
+                    )}
+
+                    {/* Inline *arr -> Muse root folder remapping when container path structures differ */}
+                    {needsRootMap && (
+                      <div className="wizard-pathmap-box">
+                        <div className="subcard-head">
+                          <strong>Map {item.label} folders to Muse 360’s paths</strong>
+                          <StatusPill tone={auditRows.every((r) => r.readableInMuse || Boolean(item.rootFolderMap?.[r.sourcePath])) ? 'ok' : 'warn'}>
+                            {auditRows.every((r) => r.readableInMuse || Boolean(item.rootFolderMap?.[r.sourcePath])) ? 'Mapped' : 'Action needed'}
+                          </StatusPill>
+                        </div>
+                        <small className="muted">
+                          {item.label} uses container paths Muse 360 can’t see directly. Map each folder to the path Muse sees (e.g. <code>/media/movies</code>) so imported titles &amp; files match immediately, or update your Docker mounts and restart — this list is saved.
+                        </small>
+                        <div className="wizard-pathmap-rows">
+                          {auditRows.map((row) => {
+                            const mappedVal = draftMap[row.sourcePath] ?? '';
+                            const isBrowsingThis = browseTarget?.itemId === item.localId && browseTarget?.sourcePath === row.sourcePath;
+                            if (row.readableInMuse) {
+                              return (
+                                <div key={row.sourcePath} className="wizard-pathmap-row is-ok">
+                                  <code>{row.sourcePath}</code>
+                                  <StatusPill tone="ok">Matches Muse ✓</StatusPill>
+                                </div>
+                              );
+                            }
+                            return (
+                              <div key={row.sourcePath} className="wizard-pathmap-row">
+                                <div className="wizard-pathmap-pair">
+                                  <span className="wizard-pathmap-from">
+                                    <small className="muted">{item.label} path</small>
+                                    <code>{row.sourcePath}</code>
+                                  </span>
+                                  <span className="wizard-pathmap-arrow" aria-hidden="true">→</span>
+                                  <label className="wizard-pathmap-to">
+                                    <small className="muted">Muse 360 path</small>
+                                    <div className="toolbar">
+                                      <input
+                                        className="input-mono"
+                                        value={mappedVal}
+                                        placeholder={row.suggestedMusePath ?? '/media/movies'}
+                                        onChange={(e) => {
+                                          const v = e.target.value;
+                                          setMapDrafts((prev) => ({
+                                            ...prev,
+                                            [item.localId]: { ...(prev[item.localId] ?? item.rootFolderMap ?? {}), [row.sourcePath]: v },
+                                          }));
+                                        }}
+                                      />
+                                      <button
+                                        type="button"
+                                        className="pill pill-glass pill-sm"
+                                        disabled={browsing || locked}
+                                        onClick={() => void openPathBrowser(item.localId, row.sourcePath, mappedVal || row.suggestedMusePath || undefined)}
+                                      >
+                                        Browse…
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="pill pill-white pill-sm"
+                                        disabled={savingStagedId === item.localId || locked || !mappedVal.trim()}
+                                        onClick={() => void persistStagedRootMap(item, { ...draftMap, [row.sourcePath]: mappedVal })}
+                                      >
+                                        {savingStagedId === item.localId ? 'Saving…' : 'Save'}
+                                      </button>
+                                    </div>
+                                  </label>
+                                </div>
+                                {isBrowsingThis && browseData && (
+                                  <div className="wizard-subpanel" style={{ marginTop: 8 }}>
+                                    <div className="subcard-head">
+                                      <div className="toolbar">
+                                        {browseData.parent && (
+                                          <button type="button" className="pill pill-glass pill-sm" disabled={browsing} onClick={() => void openPathBrowser(item.localId, row.sourcePath, browseData.parent!)}>↑ Up</button>
+                                        )}
+                                        <code>{browseData.path || 'Drives'}</code>
+                                      </div>
+                                      <div className="toolbar">
+                                        {browseData.path && (
+                                          <button
+                                            type="button"
+                                            className="pill pill-brand pill-sm"
+                                            onClick={() => {
+                                              const nextMap = { ...draftMap, [row.sourcePath]: browseData.path };
+                                              setMapDrafts((prev) => ({ ...prev, [item.localId]: nextMap }));
+                                              setBrowseTarget(null);
+                                              void persistStagedRootMap(item, nextMap);
+                                            }}
+                                          >
+                                            Use this folder
+                                          </button>
+                                        )}
+                                        <button type="button" className="pill pill-glass pill-sm" onClick={() => setBrowseTarget(null)}>Close</button>
+                                      </div>
+                                    </div>
+                                    {browseData.quick.length > 0 && (
+                                      <div className="chips" style={{ marginTop: 6 }}>
+                                        {browseData.quick.map((q) => (
+                                          <button key={q.path} type="button" onClick={() => void openPathBrowser(item.localId, row.sourcePath, q.path)}>{q.label}</button>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {browseData.entries.length > 0 && (
+                                      <ul className="libimp-dir-grid" style={{ marginTop: 6 }}>
+                                        {browseData.entries.slice(0, 36).map((e) => (
+                                          <li key={e.path}>
+                                            <button type="button" className="libimp-dir-btn" onClick={() => void openPathBrowser(item.localId, row.sourcePath, e.path)}>
+                                              <span className="libimp-dir-icon" aria-hidden="true">▸</span>
+                                              <span className="libimp-dir-name">{e.name}</span>
+                                            </button>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <small className="muted">{item.from}</small>
-                  {formatCountsSummary(item.counts) && (
-                    <small className="import-queue-counts">{formatCountsSummary(item.counts)}</small>
-                  )}
-                  {item.maskedSecrets > 0 && (
-                    <small className="s-warn">
-                      {item.maskedSecrets} indexer/client password{item.maskedSecrets === 1 ? '' : 's'} hidden by {item.app} — will import paused.
-                    </small>
-                  )}
-                </div>
-                <div className="import-queue-actions">
-                  <button
-                    type="button"
-                    className="pill pill-glass pill-sm"
-                    disabled={idx === 0 || locked}
-                    aria-label={`Move ${item.label} up`}
-                    onClick={() => moveStaged(idx, -1)}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    className="pill pill-glass pill-sm"
-                    disabled={idx === staged.length - 1 || locked}
-                    aria-label={`Move ${item.label} down`}
-                    onClick={() => moveStaged(idx, 1)}
-                  >
-                    ↓
-                  </button>
-                  <button
-                    type="button"
-                    className="pill pill-glass pill-sm"
-                    disabled={locked}
-                    onClick={() => removeStaged(item.localId)}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </li>
-            ))}
+                  <div className="import-queue-actions">
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      disabled={idx === 0 || locked}
+                      aria-label={`Move ${item.label} up`}
+                      onClick={() => void moveStaged(idx, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      disabled={idx === staged.length - 1 || locked}
+                      aria-label={`Move ${item.label} down`}
+                      onClick={() => void moveStaged(idx, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      disabled={locked}
+                      onClick={() => void removeStaged(item.localId)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
           </ol>
         </div>
       )}

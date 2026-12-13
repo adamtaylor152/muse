@@ -1626,16 +1626,41 @@ const exists = (p: string) => access(p).then(() => true, () => false);
  */
 export async function guessMapping(db: pg.Pool, remote: string, extra: string[] = []): Promise<{ remote: string; local: string } | undefined> {
   const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => r.path);
-  const bases = [...new Set([...extra, ...roots.flatMap((r) => [dirname(r), dirname(dirname(r))]), '/downloads', '/data', '/mnt', '/media', '/srv', '/share', '/volume1'])]
+  const bases = [...new Set([...extra, ...roots.flatMap((r) => [dirname(r), dirname(dirname(r))]), '/media', '/data', '/downloads', '/mnt', '/srv', '/share', '/volume1'])]
     .filter((b) => b && b !== '/' && b !== '.');
-  const parts = remote.replace(/\\/g, '/').split('/').filter(Boolean);
-  // Longest tail first: /downloads/complete/Show → complete/Show, then Show.
-  for (let i = 1; i < parts.length; i++) {
+  const norm = remote.replace(/\\/g, '/').replace(/\/+$/, '');
+  const isWin = remote.includes('\\') || /^[a-zA-Z]:/.test(remote);
+  const parts = norm.split('/').filter(Boolean);
+  if (!parts.length) return undefined;
+
+  // 1. Longest suffix match (including full single-segment names like /downloads -> /media/downloads).
+  for (let i = 0; i < parts.length; i++) {
     const tail = parts.slice(i).join('/');
     for (const base of bases) {
-      if (await exists(join(base, tail))) {
-        const prefix = remote.replace(/\\/g, '/').split('/').slice(0, remote.replace(/\\/g, '/').split('/').length - (parts.length - i)).join('/') || '/';
-        return { remote: remote.includes('\\') ? prefix.replace(/\//g, '\\') : prefix, local: base };
+      const candidate = join(base, tail);
+      if (candidate === norm) continue;
+      if (await exists(candidate)) {
+        if (i === 0) {
+          // Entire remote path (e.g. /downloads or /downloads/complete) lives under `base` (e.g. /media/downloads).
+          return { remote: isWin ? norm.replace(/\//g, '\\') : norm, local: candidate };
+        }
+        const prefix = isWin
+          ? parts.slice(0, i).join('\\')
+          : `/${parts.slice(0, i).join('/')}`;
+        return { remote: prefix, local: base };
+      }
+    }
+  }
+
+  // 2. Fallback: first segment matches a folder under a common mount (e.g. /downloads/complete -> /media/downloads when complete/ doesn't exist yet).
+  if (parts.length > 1) {
+    const head = parts[0]!;
+    for (const base of bases) {
+      const candidate = join(base, head);
+      if (candidate === `/${head}`) continue;
+      if (await exists(candidate)) {
+        const prefix = isWin ? head : `/${head}`;
+        return { remote: prefix, local: candidate };
       }
     }
   }
