@@ -21,7 +21,7 @@ import {
 import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
 import { desktopBridge } from './desktop.ts';
 import { MusicCarModeOverlay } from './music-car-mode.tsx';
-import { useMusicMiniPlayer, type MusicPipTrackSnapshot } from './music-pip.tsx';
+import { PlayerGlyph, useMusicMiniPlayer, type MusicPipTrackSnapshot } from './music-pip.tsx';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
@@ -3348,167 +3348,185 @@ export function MusicPreviewBar() {
           </div>
         </div>
         <div className="preview-bar" role="region" aria-label="Music player">
-          {cur.coverUrl ? (
-            <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
-              <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />
-            </button>
-          ) : (
-            <button type="button" className="preview-art-btn preview-art preview-art-ph" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">♪</button>
-          )}
-          <div className="preview-meta">
-            <div className="preview-title-row">
-              <strong className="preview-title">{cur.title}</strong>
+          <div className="player-head">
+            {cur.coverUrl ? (
+              <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
+                <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />
+              </button>
+            ) : (
+              <button type="button" className="preview-art-btn preview-art preview-art-ph" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">♪</button>
+            )}
+            <div className="preview-meta">
+              <div className="preview-title-row">
+                <strong className="preview-title">{cur.title}</strong>
+                <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`} style={{ fontSize: 10 }}>
+                  {formatQualityLabel(cur)}
+                </span>
+              </div>
+              <small className={`preview-sub ${cur.error ? 's-problem' : 'muted'}`}>
+                {cur.error ?? `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`}
+              </small>
+            </div>
+            <div className="player-head-actions">
               <button
                 type="button"
-                className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+                className={`player-btn${liked ? ' is-liked' : ''}`}
                 aria-pressed={liked}
                 aria-label={liked ? `Remove ${cur.title} from Liked Songs` : `Save ${cur.title} to Liked Songs`}
                 title={liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
                 onClick={() => void toggleTrackLike(cur)}
               >
-                {liked ? '♥' : '♡'}
+                <PlayerGlyph name={liked ? 'heartFilled' : 'heart'} />
               </button>
-              <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`} style={{ fontSize: 10 }}>
-                {formatQualityLabel(cur)}
-              </span>
-            </div>
-            <small className={cur.error ? 's-problem' : 'muted'}>
-              {cur.error ?? `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`}
-            </small>
-            <div className="preview-scrub">
-              <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
-              <WaveformScrubber
-                peaks={analysis?.waveformPeaks}
-                seed={cur.key}
-                currentTimeSec={cur.currentTimeSec}
-                durationSec={cur.durationSec}
-                introEndSec={analysis?.introEndSec}
-                outroStartSec={analysis?.outroStartSec}
-                showFadeCues={cur.crossfadeSec === 'sweet'}
-                accentRgb={accentRgb}
-                disabled={Boolean(cur.error)}
-                height={26}
-                onSeek={seekMusicPlayer}
-              />
-              <span className="preview-time">{fmtClock(cur.durationSec)}</span>
+              {miniPlayer.supported && (
+                <button
+                  type="button"
+                  className="player-btn"
+                  aria-pressed={miniPlayer.isOpen}
+                  aria-label={miniPlayer.isDesktop ? 'Toggle Desktop Mini Player (P)' : 'Toggle Picture-in-Picture Mini Player (P)'}
+                  title={miniPlayer.isDesktop ? 'Desktop Mini Player (P · auto-opens when minimized)' : 'Picture-in-Picture Mini Player (P · auto-opens when switching tabs)'}
+                  onClick={() => void miniPlayer.toggleMiniPlayer()}
+                >
+                  <PlayerGlyph name="pip" />
+                </button>
+              )}
+              <button type="button" className="player-btn" aria-label="Full-Screen Stage (F)" title="Full-Screen Stage (F)" onClick={() => togglePlayerStage(true)}>
+                <PlayerGlyph name="expand" />
+              </button>
+              <button type="button" className="player-btn" aria-label="Close player" title="Close player" onClick={stopMusicPreview}>
+                <PlayerGlyph name="close" />
+              </button>
             </div>
           </div>
-          <div className="preview-controls">
-            {hasQueue && (
+          <div className="preview-scrub">
+            <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
+            <WaveformScrubber
+              peaks={analysis?.waveformPeaks}
+              seed={cur.key}
+              currentTimeSec={cur.currentTimeSec}
+              durationSec={cur.durationSec}
+              introEndSec={analysis?.introEndSec}
+              outroStartSec={analysis?.outroStartSec}
+              showFadeCues={cur.crossfadeSec === 'sweet'}
+              accentRgb={accentRgb}
+              disabled={Boolean(cur.error)}
+              height={26}
+              onSeek={seekMusicPlayer}
+            />
+            <span className="preview-time">{fmtClock(cur.durationSec)}</span>
+          </div>
+          <div className="player-transport-row">
+            <div className="player-side">
+              {cur.isFullTrack && (
+                <select
+                  className="player-xfade-select"
+                  aria-label="Track transition crossfade"
+                  title="Gapless preload, adaptive Sweet Fades, or smooth crossfade duration"
+                  value={String(cur.crossfadeSec)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setPlayerCrossfade(v === 'sweet' ? 'sweet' : (Number(v) as CrossfadeMode));
+                  }}
+                >
+                  <option value="0">Gapless</option>
+                  <option value="sweet">Sweet Fades</option>
+                  <option value="2">Fade 2s</option>
+                  <option value="4">Fade 4s</option>
+                  <option value="6">Fade 6s</option>
+                  <option value="8">Fade 8s</option>
+                </select>
+              )}
+            </div>
+            <div className="player-transport">
+              {hasQueue && (
+                <button
+                  type="button"
+                  className="player-btn"
+                  aria-pressed={cur.shuffle}
+                  aria-label={cur.shuffle ? 'Disable shuffle' : 'Enable shuffle'}
+                  title={cur.shuffle ? 'Shuffle on' : 'Shuffle off'}
+                  onClick={togglePlayerShuffle}
+                >
+                  <PlayerGlyph name="shuffle" />
+                </button>
+              )}
+              {hasQueue && (
+                <button type="button" className="player-btn" aria-label="Previous track" title="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>
+                  <PlayerGlyph name="prev" />
+                </button>
+              )}
               <button
                 type="button"
-                className={`pill ${cur.shuffle ? 'pill-white' : 'pill-glass'} pill-sm`}
-                aria-pressed={cur.shuffle}
-                title={cur.shuffle ? 'Shuffle on' : 'Shuffle off'}
-                onClick={togglePlayerShuffle}
+                className="player-play"
+                aria-label={cur.playing ? 'Pause' : cur.error ? 'Retry' : 'Play'}
+                title={cur.error ? 'Retry' : 'Play or pause (Space)'}
+                onClick={() => void toggleCurrentPlayback()}
               >
-                ⇄
+                {cur.loading ? '…' : <PlayerGlyph name={cur.playing ? 'pause' : cur.error ? 'retry' : 'play'} size={18} />}
               </button>
-            )}
-            {hasQueue && (
-              <button type="button" className="pill pill-glass pill-sm" aria-label="Previous track" disabled={!hasPrev} onClick={prevMusicTrack}>
-                ‹‹
-              </button>
-            )}
-            <button
-              type="button"
-              className="pill pill-white pill-sm"
-              onClick={() => void toggleCurrentPlayback()}
-              title="Play or pause (Space)"
-            >
-              {cur.loading ? '…' : cur.playing ? 'Pause' : cur.error ? 'Retry' : 'Play'}
-            </button>
-            {hasQueue && (
-              <button type="button" className="pill pill-glass pill-sm" aria-label="Next track" disabled={!hasNext} onClick={nextMusicTrack}>
-                ››
-              </button>
-            )}
-            <button
-              type="button"
-              className={`pill ${cur.repeat !== 'off' ? 'pill-white' : 'pill-glass'} pill-sm`}
-              aria-pressed={cur.repeat !== 'off'}
-              title={`Repeat: ${cur.repeat}`}
-              onClick={cyclePlayerRepeat}
-            >
-              {cur.repeat === 'one' ? '↻1' : '↻'}
-            </button>
-            {cur.isFullTrack && (
-              <select
-                className="player-xfade-select"
-                aria-label="Track transition crossfade"
-                title="Gapless preload, adaptive Sweet Fades, or smooth crossfade duration"
-                value={String(cur.crossfadeSec)}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setPlayerCrossfade(v === 'sweet' ? 'sweet' : (Number(v) as CrossfadeMode));
-                }}
-              >
-                <option value="0">Gapless</option>
-                <option value="sweet">Sweet Fades</option>
-                <option value="2">Fade 2s</option>
-                <option value="4">Fade 4s</option>
-                <option value="6">Fade 6s</option>
-                <option value="8">Fade 8s</option>
-              </select>
-            )}
-            <span className="player-volume-wrap">
+              {hasQueue && (
+                <button type="button" className="player-btn" aria-label="Next track" title="Next track" disabled={!hasNext} onClick={nextMusicTrack}>
+                  <PlayerGlyph name="next" />
+                </button>
+              )}
               <button
                 type="button"
-                className="queue-icon-btn"
-                aria-label={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
-                title={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
-                onClick={togglePlayerMute}
+                className="player-btn"
+                aria-pressed={cur.repeat !== 'off'}
+                aria-label={`Repeat: ${cur.repeat}`}
+                title={`Repeat: ${cur.repeat}`}
+                onClick={cyclePlayerRepeat}
               >
-                {cur.muted || cur.volume === 0 ? '🔇' : cur.volume < 0.5 ? '🔉' : '🔊'}
+                <PlayerGlyph name="repeat" />
+                {cur.repeat === 'one' && <span className="player-btn-badge">1</span>}
               </button>
-              <input
-                type="range"
-                aria-label="Player volume"
-                className="player-volume-range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={cur.muted ? 0 : cur.volume}
-                onChange={(e) => setPlayerVolume(Number(e.target.value))}
-              />
-            </span>
-            <button type="button" className={`pill ${cur.connectOpen ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={Boolean(cur.connectOpen)} title="Multi-room speakers, Muse Connect & Jam" onClick={() => togglePlayerConnect()}>
-              Devices
+            </div>
+            <div className="player-side player-side-end">
+              <span className="player-volume-wrap">
+                <button
+                  type="button"
+                  className="player-btn"
+                  aria-label={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+                  title={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+                  onClick={togglePlayerMute}
+                >
+                  <PlayerGlyph name={cur.muted || cur.volume === 0 ? 'volumeMuted' : cur.volume < 0.5 ? 'volumeLow' : 'volume'} />
+                </button>
+                <input
+                  type="range"
+                  aria-label="Player volume"
+                  className="player-volume-range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={cur.muted ? 0 : cur.volume}
+                  onChange={(e) => setPlayerVolume(Number(e.target.value))}
+                />
+              </span>
+            </div>
+          </div>
+          <div className="player-tools">
+            <button type="button" className="player-chip" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
+              Queue{cur.queue.length > 1 ? ` · ${cur.queue.length}` : ''}
             </button>
-            <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.queueOpen} onClick={togglePlayerQueue}>
-              Queue{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
-            </button>
-            <button type="button" className={`pill ${(cur.eqOpen || isEqActive(cur.eq ?? eqConfig)) ? 'pill-white' : 'pill-glass'} pill-sm`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
-              EQ
-            </button>
-            <button type="button" className="pill pill-glass pill-sm" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
+            <button type="button" className="player-chip" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
               Lyrics
             </button>
+            <button type="button" className={`player-chip${isEqActive(cur.eq ?? eqConfig) ? ' is-on' : ''}`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
+              EQ
+            </button>
+            <button type="button" className="player-chip" aria-pressed={Boolean(cur.connectOpen)} title="Multi-room speakers, Muse Connect & Jam" onClick={() => togglePlayerConnect()}>
+              Devices
+            </button>
             <button
               type="button"
-              className={`pill ${carModeOpen ? 'pill-white' : 'pill-glass'} pill-sm`}
+              className="player-chip"
               aria-pressed={carModeOpen}
               title="Car / Driving Mode (large high-contrast controls & screen wake lock)"
               onClick={() => setCarModeOpen(true)}
             >
               Car
             </button>
-            {miniPlayer.supported && (
-              <button
-                type="button"
-                className={`pill ${miniPlayer.isOpen ? 'pill-white' : 'pill-glass'} pill-sm`}
-                aria-pressed={miniPlayer.isOpen}
-                aria-label={miniPlayer.isDesktop ? 'Toggle Desktop Mini Player (P)' : 'Toggle Picture-in-Picture Mini Player (P)'}
-                title={miniPlayer.isDesktop ? 'Desktop Mini Player (P · auto-opens when minimized)' : 'Picture-in-Picture Mini Player (P · auto-opens when switching tabs)'}
-                onClick={() => void miniPlayer.toggleMiniPlayer()}
-              >
-                ⧉
-              </button>
-            )}
-            <button type="button" className="pill pill-glass pill-sm" aria-label="Full-Screen Stage (F)" title="Full-Screen Stage (F)" onClick={() => togglePlayerStage(true)}>
-              ⤢
-            </button>
-            <button type="button" className="pill pill-glass pill-sm" aria-label="Close player" onClick={stopMusicPreview}>×</button>
           </div>
         </div>
       </div>
