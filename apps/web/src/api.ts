@@ -32,7 +32,9 @@ export async function api<T>(path: string, init?: RequestInit & { json?: unknown
   if (res.status === 401 && !NO_SIGNOUT_401.some((p) => p.test(path))) window.dispatchEvent(new Event('muse:signed-out'));
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
-    throw new ApiError(body.error ?? body.message ?? `Request failed (${res.status})`, res.status, body);
+    const raw = body.error ?? body.message ?? `Request failed (${res.status})`;
+    // The server passes Node's bare "fetch failed" through when it can't reach another app at all.
+    throw new ApiError(raw === 'fetch failed' ? 'Couldn’t reach that address. Check it’s right and that the app is running.' : raw, res.status, body);
   }
   return (res.status === 204 || res.status === 202 && res.headers.get('content-length') === '0' ? undefined : await res.json()) as T;
 }

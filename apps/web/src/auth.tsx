@@ -162,12 +162,11 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
   }
 
   return (
-    <div className="signin">
+    <div className={`signin${setup ? ' is-setup' : ''}`}>
       <form className="signin-card" onSubmit={submit}>
         <span className="wordmark"><Logo height={30} label="Muse 360" /></span>
-        {setup && <span className="page-kicker">First-time setup · Owner account</span>}
         <h1>{setup ? 'Welcome to Muse 360' : invite ? 'You’re invited' : 'Sign in'}</h1>
-        <p className="muted">{setup ? 'Create the owner account to begin. Next, we’ll help you connect your media in about two minutes — or skip straight in.' : invite ? 'Pick a username and password, or continue with Plex if you have an account.' : 'Use your Muse 360 account, or the one you already use for Plex.'}</p>
+        <p className="muted">{setup ? 'Create the owner account to begin. Setup comes next: connect your media step by step, or skip it and come back later.' : invite ? 'Pick a username and password, or continue with Plex if you have an account.' : 'Use your Muse 360 account, or the one you already use for Plex.'}</p>
         {!setup && !invite && methods.jellyfin && (
           <div className="chips" role="group" aria-label="Account type">
             <button type="button" aria-pressed={via === 'local'} onClick={() => setVia('local')}>Muse 360</button>

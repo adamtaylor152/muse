@@ -951,7 +951,7 @@ export function ServiceQueueCollector({
           <div>
             <strong>Connect {activeMeta.name}</strong>
             <small className="muted" style={{ display: 'block', marginTop: 2 }}>
-              Quick verification only — takes ~1 second even for 300,000+ episode libraries.
+              This only checks the connection, which takes about a second. The import itself runs in the background.
             </small>
           </div>
           {detectedForApp && <StatusPill tone="ok">{detectedForApp.detail ?? 'Detected locally'}</StatusPill>}
@@ -1054,7 +1054,7 @@ export function ServiceQueueCollector({
               </label>
               {error && <p className="form-error" role="alert">{error}</p>}
               <div className="toolbar">
-                <button className="pill pill-white" disabled={probing || locked}>{probing ? 'Verifying…' : 'Verify & add to queue'}</button>
+                <button className="pill pill-white" disabled={probing || locked}>{probing ? 'Checking…' : 'Check and add to queue'}</button>
                 <label className="pill pill-glass file-pick">
                   Upload tautulli.db instead
                   <input type="file" accept=".db,.sqlite,.sqlite3" disabled={probing || locked} onChange={(e) => e.target.files?.[0] && void uploadTautulli(e.target.files[0])} />
@@ -1084,7 +1084,7 @@ export function ServiceQueueCollector({
             </label>
             {error && <p className="form-error" role="alert">{error}</p>}
             <div className="form-actions">
-              <button className="pill pill-white" disabled={probing || locked}>{probing ? 'Verifying…' : 'Verify & add to queue'}</button>
+              <button className="pill pill-white" disabled={probing || locked}>{probing ? 'Checking…' : 'Check and add to queue'}</button>
             </div>
           </form>
         ) : (
@@ -1119,12 +1119,12 @@ export function ServiceQueueCollector({
                   onChange={(e) => setLabel(e.target.value)}
                   placeholder={`e.g. ${activeMeta.name} or ${activeMeta.name} 4K`}
                 />
-                <small className="muted">Helpful if you run multiple {activeMeta.name} instances (HD, 4K, Anime).</small>
+                <small className="muted">Only needed if you run more than one {activeMeta.name}, for example a separate 4K one.</small>
               </label>
               <label className="setting-row is-switch switch" style={{ alignSelf: 'end' }}>
                 <span className="setting-row-main">
                   <span className="setting-row-title">Keep syncing every 30 min</span>
-                  <small className="muted">Read-only side-by-side mode until you switch over.</small>
+                  <small className="muted">Muse 360 only reads from it, so you can keep using both until you switch over.</small>
                 </span>
                 <input type="checkbox" checked={keepSyncing} onChange={(e) => setKeepSyncing(e.target.checked)} />
               </label>
@@ -1132,7 +1132,7 @@ export function ServiceQueueCollector({
             {error && <p className="form-error" role="alert">{error}</p>}
             <div className="form-actions">
               <button className="pill pill-white" disabled={probing || locked}>
-                {probing ? 'Verifying connection…' : 'Verify & add to queue'}
+                {probing ? 'Checking…' : 'Check and add to queue'}
               </button>
             </div>
           </form>
