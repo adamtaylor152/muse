@@ -54,10 +54,29 @@ export type TautulliPlan = {
   warnings: string[];
 };
 
+const MAX_PG_INT4 = 2_147_483_647;
+const MAX_SENSIBLE_WATCH_MS = 86_400_000; // 24 hours; caps corrupted/abandoned sessions left open for days
+
 const num = (v: unknown): number | undefined => {
   if (v === null || v === undefined || v === '') return undefined;
   const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
+};
+const clampInt4 = (v: number | undefined): number | undefined => {
+  if (v === undefined || !Number.isFinite(v)) return undefined;
+  const r = Math.round(v);
+  if (r < 0) return 0;
+  return r > MAX_PG_INT4 ? MAX_PG_INT4 : r;
+};
+const clampOptionalIndex = (v: number | undefined): number | undefined => {
+  if (v === undefined || !Number.isFinite(v)) return undefined;
+  const r = Math.round(v);
+  if (r < 0 || r > MAX_PG_INT4) return undefined;
+  return r;
+};
+const toUnixSeconds = (v: number | undefined): number | undefined => {
+  if (v === undefined || !Number.isFinite(v)) return undefined;
+  return Math.round(Math.abs(v) > 1e12 ? v / 1000 : v);
 };
 const str = (v: unknown): string | undefined => {
   if (v === null || v === undefined) return undefined;
@@ -123,8 +142,8 @@ export function readTautulli(input: TautulliInput): TautulliPlan {
       skipped++;
       continue;
     }
-    const startedAt = num(h.started);
-    const stoppedAt = num(h.stopped) ?? startedAt;
+    const startedAt = toUnixSeconds(num(h.started));
+    const stoppedAt = toUnixSeconds(num(h.stopped)) ?? startedAt;
     if (startedAt === undefined || stoppedAt === undefined) {
       skipped++;
       continue;
@@ -136,20 +155,28 @@ export function readTautulli(input: TautulliInput): TautulliPlan {
     const uRow = userById.get(rawUid);
     const accountName = str(uRow?.friendly_name) || str(uRow?.username) || str(h.user) || 'Local';
     const accountThumb = str(uRow?.custom_avatar_url) || str(uRow?.thumb);
-    const pausedSec = num(h.paused_counter) ?? 0;
+    const durationMs = clampInt4(num(meta.duration));
+    const pausedSec = Math.max(num(h.paused_counter) ?? 0, 0);
     const watchedSec = Math.max(stoppedAt - startedAt - pausedSec, 0);
-    const watchedMs = Math.round(watchedSec * 1000);
-    const durationMs = num(meta.duration);
-    // Tautulli stores view_offset in seconds (or ms on some older builds if > duration/1000).
-    const rawOffset = num(h.view_offset) ?? 0;
-    const positionMs = durationMs && rawOffset > durationMs / 1000 + 60 ? Math.round(rawOffset) : Math.round(rawOffset * 1000);
+    const rawWatchedMs = Math.round(watchedSec * 1000);
+    // Cap corrupted/runaway sessions left paused or unstopped for days so stats stay accurate and never overflow Postgres INT4.
+    const maxWatchCap = Math.min(Math.max(durationMs ?? 0, MAX_SENSIBLE_WATCH_MS), MAX_PG_INT4);
+    const watchedMs = clampInt4(Math.min(rawWatchedMs, maxWatchCap)) ?? 0;
+    // Tautulli stores view_offset in seconds on newer builds, or milliseconds on older builds/entries
+    // (including entries missing metadata.duration, where values > 86,400 cannot plausibly be seconds).
+    const rawOffset = Math.max(num(h.view_offset) ?? 0, 0);
+    const offsetAlreadyMs =
+      (durationMs !== undefined && rawOffset > durationMs / 1000 + 60)
+      || rawOffset > 86_400
+      || (rawOffset >= 1000 && rawOffset % 1000 === 0 && watchedSec > 0 && Math.abs(rawOffset / 1000 - watchedSec) < Math.abs(rawOffset - watchedSec));
+    const positionMs = clampInt4(offsetAlreadyMs ? rawOffset : rawOffset * 1000) ?? 0;
 
     const title = str(meta.title) || str(meta.full_title) || 'Untitled';
     const showTitle = rawType === 'episode' || rawType === 'track' ? str(meta.grandparent_title) : undefined;
     const albumTitle = rawType === 'track' ? str(meta.parent_title) : undefined;
-    const season = rawType === 'episode' ? num(meta.parent_media_index) : undefined;
-    const episode = rawType === 'episode' || rawType === 'track' ? num(meta.media_index) : undefined;
-    const year = num(meta.year);
+    const season = rawType === 'episode' ? clampOptionalIndex(num(meta.parent_media_index)) : undefined;
+    const episode = rawType === 'episode' || rawType === 'track' ? clampOptionalIndex(num(meta.media_index)) : undefined;
+    const year = clampOptionalIndex(num(meta.year));
     const ratingKey = str(h.rating_key) ?? String(id);
     const aliases = parseTautulliGuid(str(meta.guid), rawType);
     const decision = normalizeDecision(str(info.transcode_decision));
