@@ -290,7 +290,13 @@ export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetc
   const autoByVotes = needsInitialVote && autoApproveVotes > 0 && 1 >= autoApproveVotes;
   let approved = auto;
   if (auto) {
-    await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
+    try {
+      await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
+    } catch (err) {
+      // Don't leave an approved request behind when adding the title failed: every retry would be refused as a duplicate.
+      await db.query(`delete from request where id = $1`, [r!.id]).catch(() => undefined);
+      throw err;
+    }
   } else if (autoByVotes) {
     await approveWork(db, tmdb, workId, type, tmdbId, seasons, episodes, rule);
     const upd = await db.query(
@@ -1072,7 +1078,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
                 required: ['p256dh', 'auth'],
                 additionalProperties: false,
                 properties: {
-                  p256dh: { type: 'string', minLength: 16, maxLength: 300 },
+                  p256dh: { type: 'string', minLength: 16, maxLength: 300, pattern: '^[A-Za-z0-9_+/=-]+$' },
                   auth: { type: 'string', minLength: 8, maxLength: 100 },
                 },
               },

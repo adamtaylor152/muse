@@ -54,8 +54,8 @@ type KindHint = {
 type PerItemOverride = {
   targetId?: string | null;
   monitored?: boolean;
-  monitorPreset?: MonitorPreset;
-  ordering?: EpisodeOrdering;
+  monitorPreset?: MonitorPreset | null;
+  ordering?: EpisodeOrdering | null;
   duplicateMode?: DuplicateMode;
   tags?: string[];
 };
@@ -836,7 +836,8 @@ function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFi
           onFinishedRef.current?.();
         }
       } catch {
-        // Ignore transient errors on background polling
+        // A transient error must not end the polling: try again, a little slower.
+        if (live) timer = setTimeout(() => void poll(), 4000);
       }
     };
     void poll();
@@ -2307,7 +2308,7 @@ export function LibraryImportPage() {
                             <label>Quality target</label>
                             <select
                               value={ov?.targetId ?? ''}
-                              onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { targetId: e.target.value || undefined } } })}
+                              onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { targetId: e.target.value || null } } })}
                             >
                               <option value="">Use import default</option>
                               {targets?.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
@@ -2319,7 +2320,7 @@ export function LibraryImportPage() {
                                 <label>Monitor preset</label>
                                 <select
                                   value={ov?.monitorPreset ?? ''}
-                                  onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { monitorPreset: (e.target.value || undefined) as MonitorPreset | undefined } } })}
+                                  onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { monitorPreset: (e.target.value || null) as MonitorPreset | null } } })}
                                 >
                                   <option value="">Use import default</option>
                                   {MONITOR_PRESETS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
@@ -2329,7 +2330,7 @@ export function LibraryImportPage() {
                                 <label>Episode ordering</label>
                                 <select
                                   value={ov?.ordering ?? ''}
-                                  onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { ordering: (e.target.value || undefined) as EpisodeOrdering | undefined } } })}
+                                  onChange={(e) => void sendEditDelta({ perItem: { [it.id]: { ordering: (e.target.value || null) as EpisodeOrdering | null } } })}
                                 >
                                   <option value="">Auto ({it.episodeAnalysis?.suggestedOrdering === 'absolute' ? 'Absolute' : 'Aired'})</option>
                                   <option value="aired">Aired (S01E01)</option>

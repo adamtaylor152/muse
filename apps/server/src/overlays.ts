@@ -405,7 +405,7 @@ export async function applyOverlays(
               if (dl) originalBytes = dl.bytes;
             } else {
               await withPlex(db, server, opts.fetch, async (p) => {
-                const info = await p.mediaInfo(row.itemKey!).catch(() => null);
+                const info = await p.mediaInfo(row.itemKey!); // a Plex error fails this item: falling back to TMDB art would save the wrong “original”
                 if (info?.thumb) {
                   originalUrl = info.thumb;
                   const dl = await p.downloadThumb(info.thumb);

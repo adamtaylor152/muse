@@ -87,7 +87,7 @@ const AUDIO: [AudioCodec, RegExp][] = [
   ['dts-hd', audio('dts-?hd(?![ ._-]?ma)')],
   ['dts', audio('dts(?![ ._-]?(?:hd|x(?!\\d)))')],
   ['ddp', audio('ddp|dd\\+|e-?ac-?3')],
-  ['dd', new RegExp(`${B}(?:dd|ac-?3)(?![a-z+])`, 'i')],
+  ['dd', new RegExp(`${B}(?:dd|(?<!e-?)ac-?3)(?![a-z+])`, 'i')], // not the tail of "E-AC-3"
   ['aac', audio('aac')],
   ['flac', audio('flac')],
   ['opus', audio('opus')],
@@ -147,7 +147,7 @@ const LANGUAGES: [string, RegExp][] = [
   ['korean', tag('korean')],
   ['hindi', tag('hindi')],
 ];
-const NOT_GROUPS = /^(?:dl|hd|ma|sbs|ou|rip|x|web|dts|[xh]26[45]|hevc|avc)$/i;
+const NOT_GROUPS = /^(?:dl|hd|ma|sbs|ou|rip|ray|x|web|dts|[xh]26[45]|hevc|avc)$/i;
 const EXTENSION = /\.(?:mkv|mp4|m4v|avi|wmv|mov|webm|ts|iso)$/i;
 
 const firstOf = <T>(list: [T, RegExp][], s: string) => list.find(([, re]) => re.test(s))?.[0];
@@ -254,6 +254,12 @@ export function parse(input: string): Release {
     const to = pack[2] ?? pack[4];
     if (to && Number(to) > from) r.seasons = range(from, Number(to));
     else r.season = from;
+    // Fansub "Show S2 - 05": the bare season plus an episode is one episode of that season, not a season pack.
+    if (anime && r.season !== undefined) {
+      r.seasonPack = false;
+      r.episodes = [Number(anime[1])];
+      delete r.absoluteEpisodes;
+    }
   }
   if (epWord && !r.episodes?.length && !r.absoluteEpisodes?.length) {
     const first = Number(epWord[1]);

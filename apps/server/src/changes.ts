@@ -27,10 +27,12 @@ export async function mergeWorks(db: pg.Pool, fromId: string, intoId: string, re
     const { rows: aliases } = await client.query<{ provider: string; namespace: string; value: string }>(
       `update external_id set work_id = $2 where work_id = $1 returning provider, namespace, value`, [fromId, intoId],
     );
-    const { rows: [w] } = await client.query<{ title: string; added: boolean }>(
-      `update work set status = 'merged', merged_into = $2, added_at = null, updated_at = now() where id = $1 returning title, added_at is not null as added`, [fromId, intoId],
+    // The survivor joins the library only if the duplicate was in it (RETURNING would see the already-cleared added_at).
+    const { rows: [src] } = await client.query<{ added: boolean }>(`select added_at is not null as added from work where id = $1`, [fromId]);
+    const { rows: [w] } = await client.query<{ title: string }>(
+      `update work set status = 'merged', merged_into = $2, added_at = null, updated_at = now() where id = $1 returning title`, [fromId, intoId],
     );
-    await client.query(`update work set added_at = coalesce(added_at, now()) where id = $1`, [intoId]);
+    if (src?.added) await client.query(`update work set added_at = coalesce(added_at, now()) where id = $1`, [intoId]);
     await client.query('commit');
     await logActivity(db, { kind: 'merged', workId: intoId, message: `Merged a duplicate of ${w?.title ?? 'a title'} (${reason})`, undo: { action: 'unmerge', from: fromId, into: intoId, moved, aliases } });
   } catch (err) {

@@ -61,6 +61,11 @@ test('setup → sign in → roles guard writes → requests with approval, quota
   const kid = { cookie: cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'KID', password: 'kidpassword' } })) };
   assert.equal((await app.inject({ method: 'GET', url: '/api/me', headers: kid })).json().username, 'kid');
   assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', headers: kid, payload: { path: '/tmp', kind: 'movie' } })).statusCode, 403, 'settings are admin-only');
+  assert.equal((await app.inject({ method: 'GET', url: '/%61pi/library' })).statusCode, 401, 'a percent-encoded path is guarded like the route it reaches');
+  assert.equal((await app.inject({ method: 'POST', url: '/%61pi/users', payload: { username: 'sneak', roles: ['admin'] } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/media-servers', headers: kid, payload: { kind: 'plex', name: 'x', settings: {} } })).statusCode, 403, '/api/me writes don’t open /api/media-servers');
+  assert.equal((await app.inject({ method: 'POST', url: '/api/users', headers: admin, payload: { username: 'kid' } })).statusCode, 409, 'a taken username is a conflict, not a crash');
+  assert.equal((await app.inject({ url: '/api/tmdb/movie/550', headers: kid })).statusCode, 403, 'the raw TMDB proxy honours the cap for a single title');
 
   assert.match((await app.inject({ method: 'POST', url: '/api/requests', headers: kid, payload: { type: 'movie', tmdbId: 550 } })).json().error, /rated R/);
   // Browsing: the kid sees only what's rated within their cap (unrated titles too are left out); people stay.

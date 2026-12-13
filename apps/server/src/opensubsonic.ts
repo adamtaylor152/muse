@@ -379,18 +379,22 @@ export async function buildDailyMixes(db: pg.Pool, userId: string | null): Promi
     year: r.year,
   });
 
+  // A signed-in user's mixes come from their own listening only (no user: the whole household, e.g. smart-home scenes).
+  const MINE = `($1::uuid is null or account in (select a from app_user, unnest(array[plex_id, jellyfin_id, 'muse:' || id::text]) a where a is not null and id = $1::uuid))`;
   const [recentPlaysRes, olderPlaysRes, lovedRes] = await Promise.all([
     db.query<{ work_id: string; plays: number }>(
       `select work_id, count(*)::int as plays from play_history
-        where media_type = 'track' and work_id is not null and started_at >= now() - interval '30 days'
+        where media_type = 'track' and work_id is not null and started_at >= now() - interval '30 days' and ${MINE}
         group by work_id order by plays desc limit 40`,
+      [userId],
     ).catch(() => ({ rows: [] as { work_id: string; plays: number }[] })),
     db.query<{ work_id: string; last_played: string }>(
       `select work_id, max(started_at)::text as last_played from play_history
-        where media_type = 'track' and work_id is not null
+        where media_type = 'track' and work_id is not null and ${MINE}
         group by work_id
         having max(started_at) < now() - interval '30 days'
         order by count(*) desc limit 40`,
+      [userId],
     ).catch(() => ({ rows: [] as { work_id: string; last_played: string }[] })),
     userId
       ? db.query<{ work_id: string }>(
@@ -797,9 +801,16 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
 
   const handleSubsonic = async (req: FastifyRequest<{ Params: { op: string } }>, reply: FastifyReply) => {
     const op = req.params.op.replace(/\.view$/i, '');
-    const q = (req.query ?? {}) as Record<string, string | undefined>;
-    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, string | undefined>;
-    const params: Record<string, string | undefined> = { ...q, ...b };
+    // Repeated query keys arrive as arrays and JSON bodies can hold anything: keep the first string so handlers never see a non-string.
+    const params: Record<string, string | undefined> = {};
+    for (const src of [req.query, req.body]) {
+      if (!src || typeof src !== 'object') continue;
+      for (const [k, v] of Object.entries(src)) {
+        const one: unknown = Array.isArray(v) ? v[0] : v;
+        if (typeof one === 'string') params[k] = one;
+        else if (typeof one === 'number' || typeof one === 'boolean') params[k] = String(one);
+      }
+    }
 
     const user = await authenticateSubsonic(params, req);
     if (!user) {
@@ -982,17 +993,26 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           const album = String(r.work_meta?.albumTitle ?? r.work_title ?? '').toLowerCase();
           return title.includes(query) || artist.includes(query) || album.includes(query);
         });
-        const song = matchedSongs.slice(0, Number(params.songCount ?? 20) || 20).map(toSubsonicSong);
+        // Clients page with <kind>Count / <kind>Offset; a count of 0 means "none of these".
+        const page = <T>(all: T[], kind: 'song' | 'album' | 'artist'): T[] => {
+          const count = Number(params[`${kind}Count`] ?? 20);
+          const offset = Number(params[`${kind}Offset`] ?? 0);
+          const from = Number.isInteger(offset) && offset > 0 ? offset : 0;
+          return all.slice(from, from + (Number.isInteger(count) && count >= 0 ? count : 20));
+        };
         const albumMap = new Map<string, ReturnType<typeof toSubsonicSong>>();
         const artistMap = new Map<string, { id: string; name: string; albumCount: number }>();
-        for (const s of song) {
-          if (!albumMap.has(s.albumId)) albumMap.set(s.albumId, s);
-          const ar = artistMap.get(s.artistId) ?? { id: s.artistId, name: s.artist, albumCount: 0 };
-          ar.albumCount++;
-          artistMap.set(s.artistId, ar);
+        for (const s of matchedSongs.map(toSubsonicSong)) {
+          if (!albumMap.has(s.albumId)) {
+            albumMap.set(s.albumId, s);
+            const ar = artistMap.get(s.artistId) ?? { id: s.artistId, name: s.artist, albumCount: 0 };
+            ar.albumCount++;
+            artistMap.set(s.artistId, ar);
+          }
         }
-        const album = [...albumMap.values()].map((s) => ({ id: s.albumId, name: s.album, artist: s.artist, artistId: s.artistId, coverArt: s.coverArt, songCount: 1, duration: s.duration }));
-        const artist = [...artistMap.values()];
+        const song = page(matchedSongs, 'song').map(toSubsonicSong);
+        const album = page([...albumMap.values()], 'album').map((s) => ({ id: s.albumId, name: s.album, artist: s.artist, artistId: s.artistId, coverArt: s.coverArt, songCount: 1, duration: s.duration }));
+        const artist = page([...artistMap.values()], 'artist');
         return sendSubsonic(reply, params, op === 'search2' ? { searchResult2: { artist, album, song } } : { searchResult3: { artist, album, song } });
       }
 
@@ -1171,6 +1191,10 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
     }
   };
 
-  app.get<{ Params: { op: string } }>('/rest/:op', handleSubsonic);
-  app.post<{ Params: { op: string } }>('/rest/:op', handleSubsonic);
+  // Own scope so the form parser (the advertised formPost extension) stays off the cookie-authenticated /api routes.
+  void app.register(async (rest) => {
+    rest.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string', bodyLimit: 64 * 1024 }, (_req, body, done) => done(null, Object.fromEntries(new URLSearchParams(body as string))));
+    rest.get<{ Params: { op: string } }>('/rest/:op', handleSubsonic);
+    rest.post<{ Params: { op: string } }>('/rest/:op', handleSubsonic);
+  });
 }

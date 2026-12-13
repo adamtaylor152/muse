@@ -207,7 +207,7 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` to set your timezone (`TZ`), file ownership (`PUID`, `PGID`, `UMASK` — defaults `1000:1000` / `002`; Unraid typically uses `PUID=99`, `PGID=100`, `UMASK=002`), database password, and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
+   Edit `.env` to set your timezone (`TZ`), file ownership (`PUID`, `PGID`, `UMASK` — defaults `1000:1000` / `002`; Unraid typically uses `PUID=99`, `PGID=100`, `UMASK=002`), database password (`POSTGRES_PASSWORD`, before the first start), and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
 
 2. **Start PostgreSQL 17 and Muse 360 (prebuilt multi-arch `amd64`/`arm64` image from GHCR):**
    ```bash
@@ -255,7 +255,7 @@ pnpm dev
 | `pnpm typecheck` | Type-check all server, package, and web TypeScript projects |
 | `pnpm test` | Run unit & integration test suites across `packages/*` and `apps/*` |
 | `pnpm e2e` | Run Playwright end-to-end tests (`e2e/`) |
-| `pnpm verify:importers` | Verify non-destructive importers against fixture data |
+| `pnpm verify:importers` | Verify the importers against real Sonarr, Radarr, Lidarr, Overseerr and Seerr containers (needs Docker and pulls their images) |
 | `pnpm perf` / `pnpm perf:scan` | Run API latency and filesystem scanner benchmarks |
 
 ---

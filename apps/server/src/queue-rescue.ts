@@ -8,7 +8,7 @@ import type { IndexerRelease } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { allClientCategories, AUDIO, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
+import { allClientCategories, AUDIO, canSafelyDeleteDownloadData, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, pathMappings, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, logActivity, publish, resolve as resolveAttention } from './jobs.ts';
@@ -541,9 +541,10 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can blocklist and retry grabs' });
     const { rows: [g] } = await db.query<{
-      id: string; work_id: string; client_id: string | null; client_item_id: string | null; release: IndexerRelease;
-    }>(`select id, work_id, client_id, client_item_id, release from grab where id = $1`, [req.params.grabId]);
+      id: string; status: string; work_id: string; client_id: string | null; client_item_id: string | null; release: IndexerRelease;
+    }>(`select id, status, work_id, client_id, client_item_id, release from grab where id = $1`, [req.params.grabId]);
     if (!g) return reply.code(404).send({ error: 'Grab not found' });
+    if (g.status === 'imported') return reply.code(409).send({ error: 'Cannot retry an already imported download' });
 
     const reason = req.body?.reason?.trim() || 'Rejected via Queue Rescue';
     await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, reason]);
@@ -558,7 +559,19 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         `select id, name, implementation, settings, options, enabled, category from download_client where id = $1`,
         [g.client_id],
       );
-      if (dc) await clientFor(dc, f).remove(g.client_item_id, true).catch(() => undefined);
+      if (dc) {
+        // Same rule as the queue's own retry: only delete the data when it can't be a library file imported in place.
+        const cli = clientFor(dc, f);
+        const [items, mappings, files, roots] = await Promise.all([
+          cli.list().catch(() => []),
+          pathMappings(db),
+          db.query<{ path: string }>(`select path from file`),
+          db.query<{ path: string }>(`select path from root_folder`),
+        ]);
+        const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
+        const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.client_id, hit, [...files.rows, ...roots.rows].map((r) => r.path)) : false;
+        await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
+      }
     }
     await resolveAttention(db, `import:${g.id}`).catch(() => undefined);
     await enqueue(db, 'search-work', { workId: g.work_id, manual: true }, { dedupeKey: `search-work:${g.work_id}:retry:${g.id}` });

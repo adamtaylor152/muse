@@ -273,7 +273,8 @@ function upgradeBlocker(current: CurrentFile, cand: Candidate, candKey: number[]
   const f = current.release;
   const sameQuality = c.resolution === f.resolution && c.source === f.source;
   const propers = ctx.propers ?? 'preferAndUpgrade';
-  if (propers === 'preferAndUpgrade' && sameQuality && (c.proper || c.repack) && !(f.proper || f.repack)) return undefined;
+  // A proper/repack replaces the same quality outright, but only when it isn't otherwise worse (HDR, audio, group): the last key is the proper bonus.
+  if (propers === 'preferAndUpgrade' && sameQuality && (c.proper || c.repack) && !(f.proper || f.repack) && compareKeys(candKey.slice(0, -1), cur.sortKey.slice(0, -1)) >= 0) return undefined;
   const stop = t.upgrade?.stopAfterDays;
   if (stop === 0) return 'Upgrades are off for this target';
   if (stop !== undefined && current.firstImportedDaysAgo !== undefined && current.firstImportedDaysAgo >= stop) {

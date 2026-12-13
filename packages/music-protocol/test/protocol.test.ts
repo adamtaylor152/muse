@@ -127,3 +127,15 @@ test('encodeQrMatrix produces valid ISO/IEC 18004 finder, timing, and dark-modul
   // Rejects oversized payloads cleanly
   assert.throws(() => encodeQrMatrix('x'.repeat(300)), /too long/i);
 });
+
+test('QR versions 7+ draw the alignment patterns that sit on the timing rows', () => {
+  const m = encodeQrMatrix('x'.repeat(150)); // over 134 bytes: version 7, alignment centres at 6, 22, 38
+  assert.equal(m.length, 45);
+  for (const [r, c] of [[6, 22], [22, 6]] as const) {
+    for (let dr = -2; dr <= 2; dr++) {
+      for (let dc = -2; dc <= 2; dc++) {
+        assert.equal(m[r + dr]![c + dc], Math.max(Math.abs(dr), Math.abs(dc)) !== 1, `alignment module at ${r + dr},${c + dc}`);
+      }
+    }
+  }
+});

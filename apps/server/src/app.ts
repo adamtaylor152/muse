@@ -333,6 +333,11 @@ export function buildApp({
       ),
     );
     if (!cap) return data;
+    // A single title (and its videos, images, seasons) gets the same check as /api/title: lists are filtered below.
+    const single = /^(movie|tv)\/(\d+)(\/|$)/.exec(path);
+    if (single && !withinCap(certification(await titleRecord(single[1] as 'movie' | 'tv', Number(single[2])).catch(() => ({}))), cap)) {
+      return reply.code(403).send({ error: `This is outside your limit of ${cap}` });
+    }
     // A person's page keeps the person, but only their titles within the cap.
     const cc = data?.combined_credits;
     if (cc) return { ...data, combined_credits: { ...cc, cast: await capped(cc.cast ?? [], cap, (r) => r.media_type), crew: await capped(cc.crew ?? [], cap, (r) => r.media_type) } };

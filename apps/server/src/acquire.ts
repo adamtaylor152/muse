@@ -2269,6 +2269,12 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
   const to = planned && !media.renameOnImport ? join(dirname(planned), basename(file)) : planned;
   if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
   const subs = extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : [];
+  // An upgrade that lands on the same name would overwrite the old file in place: send that one to the recycle bin first.
+  const [src, prior] = await Promise.all([stat(file), stat(to).catch(() => undefined)]);
+  if (prior && !(prior.ino === src.ino && prior.dev === src.dev)) {
+    const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
+    await recycle(db, to, root?.path ?? null);
+  }
   await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
   for (const sub of subs) {
     await place(join(dirname(file), sub), to.replace(/\.[^.]+$/, '') + sub.slice(basename(file, extname(file)).length), hardlinkOnly, 0, mode === 'move').catch(() => undefined);
@@ -2368,11 +2374,17 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     }
     files.splice(0, files.length, matched[0]!);
   }
+  if (w.kind === 'movie' && files.length > 1) {
+    // Every video would land on the one movie file name (last one wins): the film is the largest, the rest are extras.
+    const sized = await Promise.all(files.map(async (file) => ({ file, size: (await stat(file)).size })));
+    files = [sized.reduce((a, b) => (b.size > a.size ? b : a)).file];
+  }
   const priorAlbumFiles = isMusicKind(w.kind)
     ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
     : [];
   const releaseFacts = parse(g.release.title);
   const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
+  const { renameOnImport } = await getConfig(db, 'media');
   const imported: string[] = [];
   for (const file of files) {
     // Facts come from the release name (richest), with the file name filling episode numbers for season packs.
@@ -2399,6 +2411,8 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
         }
       }
     }
+    // In a multi-file download a file with no episode number can't be placed: they would all take the same "S01E" name.
+    if (w.kind === 'series' && files.length > 1 && !mappedEpisodes?.length && renameOnImport) continue;
     const facts = {
       ...releaseFacts,
       ...(mappedEpisodes ? { season: mappedSeason, episodes: mappedEpisodes } : {}),
@@ -2417,6 +2431,12 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
       return;
     }
+  }
+  if (!imported.length) {
+    const reason = `Couldn’t tell which episodes the ${files.length} files in ${path} are. Import them manually.`;
+    await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, reason]);
+    await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: reason, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+    return;
   }
   if (isMusicKind(w.kind)) {
     // Map album tracks first so we know exactly which track units the new download covers before recycling old files.
@@ -2484,6 +2504,10 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   }
   // If a media server that confirms this kind of title is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
   await finalizeImportedWorkRequests(db, w, releaseFacts);
+  } catch (err) {
+    // Don't leave the grab stuck in "importing" (which blocks every later search for it) when something unexpected throws.
+    await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status = 'importing'`, [grabId, (err as Error).message]).catch(() => undefined);
+    throw err;
   } finally {
     await unpacked?.cleanup();
   }
@@ -2536,9 +2560,15 @@ export async function renamePlan(db: pg.Pool, workId: string) {
   if (!w) return [];
   const { rows } = await db.query<{ id: string; path: string; facts: ReturnType<typeof parse> }>(`select id, path, facts from file where work_id = $1 order by path`, [workId]);
   const out = [];
+  // Never plan a rename onto another file: extras or numberless episodes can resolve to the same name, and rename() would overwrite.
+  const taken = new Set(rows.map((r) => r.path));
   for (const f of rows) {
     const to = await plannedPath(db, w, f.facts, extname(f.path));
-    if (to && to !== f.path) out.push({ fileId: f.id, from: f.path, to });
+    if (!to || to === f.path || taken.has(to)) continue;
+    const [src, dst] = await Promise.all([stat(f.path).catch(() => undefined), stat(to).catch(() => undefined)]);
+    if (dst && !(src && src.ino === dst.ino && src.dev === dst.dev)) continue; // an untracked file is already there (same inode: a case-only rename)
+    taken.add(to);
+    out.push({ fileId: f.id, from: f.path, to });
   }
   return out;
 }

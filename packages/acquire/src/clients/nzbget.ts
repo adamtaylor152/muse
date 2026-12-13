@@ -319,14 +319,15 @@ export class NzbgetClient implements DownloadClient {
     const done = history
       .filter((h) => {
         const kind = h.Kind ?? 'NZB';
-        if (h.Status.startsWith('DELETED')) return false;
+        // Only a manual delete is the user's own doing; DELETED/HEALTH, /BAD and /DUPE are failures Muse must see to blocklist and move on.
+        if (h.Status === 'DELETED/MANUAL') return false;
         if (kind === 'NZB') return true;
         // Surface failed URL fetches (e.g. broken indexer download link) so Muse can blocklist and retry!
         return kind === 'URL' && h.Status.startsWith('FAILURE');
       })
       .map((h): QueueItem => {
         const size = big(h.FileSizeLo, h.FileSizeHi);
-        const failed = h.Status.startsWith('FAILURE') || FATAL_WARNINGS.has(h.Status);
+        const failed = h.Status.startsWith('FAILURE') || h.Status.startsWith('DELETED') || FATAL_WARNINGS.has(h.Status);
         const item: QueueItem = {
           id: String(h.NZBID),
           name: h.Name,

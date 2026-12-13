@@ -1244,7 +1244,7 @@ export async function runDockerAutoConfig(
             added++;
           }
           // Also save Prowlarr live sync config so it stays synced automatically.
-          await setSetting(db, 'indexer.prowlarrSync', sealFields({ url: effectiveUrl, apiKey, enabled: true }));
+          await setSetting(db, 'prowlarr.sync', sealFields({ url: effectiveUrl, apiKey, enabled: true }));
           indexersAdded += added;
           configuredCount++;
           results.push({

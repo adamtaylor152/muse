@@ -281,6 +281,7 @@ export class ListenBrainz {
         authorization: `Token ${token.trim()}`,
       },
       body: JSON.stringify({ listen_type: payload.length === 1 ? 'single' : 'import', payload }),
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) throw new Error(`ListenBrainz scrobble failed (${res.status})`);
     return payload.length;
