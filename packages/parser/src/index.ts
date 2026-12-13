@@ -217,8 +217,13 @@ export function parse(input: string): Release {
   }
   let titleEnd = marks.length ? Math.min(...marks) : name.length;
 
-  // Year: last year in the title region that isn't the first word ("1917.2019...").
-  const years = [...name.slice(0, titleEnd).matchAll(YEAR)].filter((m) => m.index > 0);
+  // Year: last realistic release year (1900..currentYear+2) in the title region that isn't the first word ("1917.2019...").
+  // Leaves future/sci-fi years in titles like "Blade Runner 2049" or "Cyberpunk 2077" intact.
+  const maxYear = new Date().getFullYear() + 2;
+  const years = [...name.slice(0, titleEnd).matchAll(YEAR)].filter((m) => {
+    const y = Number(m[1]);
+    return m.index > 0 && y >= 1900 && y <= maxYear;
+  });
   const year = years.at(-1);
   if (year) {
     r.year = Number(year[1]);

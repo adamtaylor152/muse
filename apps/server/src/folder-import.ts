@@ -8,6 +8,7 @@ import { parseMusic } from '@muse/quality';
 import type pg from 'pg';
 import { ALT_TITLES_SQL, AUDIO, importFile, qualityLabel, refreshHook, VIDEO, workInfo, type ImportMode } from './acquire.ts';
 import { logActivity, raise } from './jobs.ts';
+import { stripOrderPrefix, stripSplitPartSuffix } from './library-import.ts';
 import { mapMusicFiles } from './music.ts';
 
 export type Proposal = {
@@ -128,11 +129,21 @@ export async function proposeImports(db: pg.Pool, dir: string): Promise<{ files:
     // Only a file named without a title ("S01E02.mkv", "01.mkv") takes it (and the year) from the folders above.
     const own = parse(basename(path, extname(path)));
     const sources = own.title && /\p{L}/u.test(own.title) ? [own] : [folder, grand];
-    const named = sources.find((p) => p.title && byTitle.has(norm(p.title)));
+    const resolveTitleHit = (rawTitle?: string): string | undefined => {
+      if (!rawTitle) return undefined;
+      if (byTitle.has(norm(rawTitle))) return norm(rawTitle);
+      const cleaned = stripSplitPartSuffix(stripOrderPrefix(rawTitle).stripped);
+      if (cleaned && byTitle.has(norm(cleaned))) return norm(cleaned);
+      const loose = cleaned.match(/^\s*(?!007\b)\d{1,3}\s+(.+)$/)?.[1]?.trim();
+      if (loose && byTitle.has(norm(loose))) return norm(loose);
+      return undefined;
+    };
+    const named = sources.find((p) => Boolean(resolveTitleHit(p.title)));
+    const namedKey = resolveTitleHit(named?.title);
     const year = named?.year ?? own.year ?? folder.year;
     const base = { path, size, mediaKind: 'video' as const, quality: qualityLabel(facts), inLibrary: known.has(path) };
     const title = named?.title ?? sources.find((p) => p.title)?.title;
-    const cands = named ? byTitle.get(norm(named.title))! : [];
+    const cands = namedKey ? byTitle.get(namedKey)! : [];
     const ofKind = cands.filter((w) => (w.kind === 'series') === tv);
     const pick = [...(ofKind.length ? ofKind : cands)].sort((a, b) => Math.abs((a.year ?? 0) - (year ?? 0)) - Math.abs((b.year ?? 0) - (year ?? 0)))[0];
     if (!pick) {
