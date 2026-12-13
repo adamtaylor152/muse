@@ -6,14 +6,14 @@ import {
   ImportQueuePanel,
   ServiceQueueCollector,
   useImportQueue,
+  usePersistedStagedImports,
   type DetectedImportApp,
-  type StagedImportService,
 } from './import-queue.tsx';
 import { toast } from './library.ts';
 import { Panel, StatusPill } from './settings.tsx';
 
 export function Import() {
-  const [staged, setStaged] = useState<StagedImportService[]>([]);
+  const { staged, setStaged } = usePersistedStagedImports(true);
   const [detected, setDetected] = useState<DetectedImportApp[]>([]);
   const { queue, setQueue } = useImportQueue(true);
   const { data: syncing, reload: reloadSyncing } = useApi<

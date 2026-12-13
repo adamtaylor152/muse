@@ -4,7 +4,7 @@
 // unifies indexer health/budgets/Jackett /all/ checks, and syncs Needs Attention alerts automatically.
 import { constants as fsConstants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
-import { resolve as resolvePath } from 'node:path';
+import { dirname, resolve as resolvePath } from 'node:path';
 import {
   isJackettAllUrl,
   prowlarrInspect,
@@ -212,6 +212,32 @@ export async function checkClientDirectories(
         });
       } else {
         const suggested = await guessMapping(db, remotePath);
+        // Check whether a mapped parent folder exists (e.g. /media/downloads exists, while /media/downloads/muse hasn't been created by the first download yet).
+        const parentDir = dirname(localPath);
+        const parentStat = mapped && parentDir && parentDir !== '/' && parentDir !== localPath
+          ? await access(parentDir, fsConstants.R_OK).then(() => stat(parentDir), () => null)
+          : null;
+        if (parentStat?.isDirectory()) {
+          const pDev = Number(parentStat.dev);
+          let hardlinkStatus: DirectoryCheck['hardlinkStatus'] = 'unknown';
+          if (existingRoots.length > 0) {
+            hardlinkStatus = existingRoots.every((r) => r.dev === pDev) ? 'same-filesystem' : 'different-filesystem';
+          }
+          directories.push({
+            remotePath,
+            localPath,
+            mapped,
+            status: 'readable',
+            hardlinkStatus,
+          });
+          diagnostics.push({
+            code: 'download-dir-subdir-pending',
+            severity: 'info',
+            title: `${clientRow.name} category subfolder ${localPath} doesn’t exist yet`,
+            detail: `Parent folder ${parentDir} is readable by Muse (${hardlinkStatus === 'same-filesystem' ? 'hardlink-ready' : hardlinkStatus === 'different-filesystem' ? 'different filesystem from library' : 'mounted'}). ${clientRow.name} will create ${localPath} on its first download.`,
+          });
+          continue;
+        }
         directories.push({
           remotePath,
           localPath,

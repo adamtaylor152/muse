@@ -1626,16 +1626,37 @@ const exists = (p: string) => access(p).then(() => true, () => false);
  */
 export async function guessMapping(db: pg.Pool, remote: string, extra: string[] = []): Promise<{ remote: string; local: string } | undefined> {
   const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => r.path);
-  const bases = [...new Set([...extra, ...roots.flatMap((r) => [dirname(r), dirname(dirname(r))]), '/downloads', '/data', '/mnt', '/media', '/srv', '/share', '/volume1'])]
+  const bases = [...new Set([...extra, ...roots.flatMap((r) => [dirname(r), dirname(dirname(r))]), '/media', '/data', '/downloads', '/mnt', '/srv', '/share', '/volume1'])]
     .filter((b) => b && b !== '/' && b !== '.');
-  const parts = remote.replace(/\\/g, '/').split('/').filter(Boolean);
-  // Longest tail first: /downloads/complete/Show → complete/Show, then Show.
+  const norm = remote.replace(/\\/g, '/').replace(/\/+$/, '');
+  const isWin = remote.includes('\\') || /^[a-zA-Z]:/.test(remote);
+  const parts = norm.split('/').filter(Boolean);
+  if (!parts.length) return undefined;
+
+  // 1. Longest trailing match under a candidate base (e.g. /downloads/complete/Show -> base /mnt/data/downloads).
   for (let i = 1; i < parts.length; i++) {
     const tail = parts.slice(i).join('/');
     for (const base of bases) {
-      if (await exists(join(base, tail))) {
-        const prefix = remote.replace(/\\/g, '/').split('/').slice(0, remote.replace(/\\/g, '/').split('/').length - (parts.length - i)).join('/') || '/';
-        return { remote: remote.includes('\\') ? prefix.replace(/\//g, '\\') : prefix, local: base };
+      const candidate = join(base, tail);
+      if (candidate === norm) continue;
+      if (await exists(candidate)) {
+        const prefix = isWin ? parts.slice(0, i).join('\\') : `/${parts.slice(0, i).join('/')}`;
+        return { remote: prefix, local: base };
+      }
+    }
+  }
+
+  // 2. Full-path or top-segment match under a shared parent mount (e.g. /downloads -> /media/downloads, or /downloads/complete/Show -> /media/downloads).
+  const head = parts[0]!;
+  for (const base of bases) {
+    const fullCandidate = join(base, parts.join('/'));
+    if (fullCandidate !== norm && await exists(fullCandidate)) {
+      return { remote: isWin ? head : `/${head}`, local: join(base, head) };
+    }
+    if (parts.length > 1) {
+      const headCandidate = join(base, head);
+      if (headCandidate !== `/${head}` && await exists(headCandidate)) {
+        return { remote: isWin ? head : `/${head}`, local: headCandidate };
       }
     }
   }

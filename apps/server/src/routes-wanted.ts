@@ -7,6 +7,8 @@ import { label, parseMusic, upgradesWanted, type QualityTarget } from '@muse/qua
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { availableFrom, currentFileFromRow, defaultQualityTargets, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
+import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
+import { formatPathProbeError, probeLocalDirectory } from './storage-audit.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { proposeImports, type ImportItem } from './folder-import.ts';
@@ -352,8 +354,10 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   });
 
   const addMapping = async (m: Omit<PathMapping, 'id'>) => {
-    const list = (await pathMappings(db)).filter((x) => !(x.clientId === m.clientId && x.remote === m.remote));
-    const row = { id: randomUUID(), clientId: m.clientId, remote: m.remote.trim(), local: m.local.trim() };
+    const remote = normalizeRootPath(m.remote);
+    const local = normalizeRootPath(m.local);
+    const list = (await pathMappings(db)).filter((x) => !(x.clientId === m.clientId && normalizeRootPath(x.remote) === remote));
+    const row = { id: randomUUID(), clientId: m.clientId, remote, local };
     await setSetting(db, 'pathMappings', [...list, row]);
     return row;
   };
@@ -366,23 +370,33 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         properties: {
           clientId: { anyOf: [{ type: 'string', format: 'uuid' }, { type: 'null' }] },
           remote: { type: 'string', minLength: 1, maxLength: 1000 },
-          local: { type: 'string', minLength: 1, maxLength: 1000, pattern: '^(/|[a-zA-Z]:[\\\\/]|\\\\\\\\)' },
+          local: { type: 'string', minLength: 1, maxLength: 1000 },
         },
       },
     },
   }, async (req, reply) => {
-    const { access, constants } = await import('node:fs/promises');
-    const local = req.body.local.trim();
-    try {
-      await access(local, constants.R_OK);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'EACCES' || code === 'EPERM') {
-        return reply.code(400).send({ error: `MUSE can see ${local}, but doesn’t have permission to read it (${code}). Check folder ownership or PUID/PGID.` });
-      }
-      return reply.code(400).send({ error: `MUSE can’t see a folder at ${local}.` });
+    const remote = normalizeRootPath(req.body.remote);
+    const local = normalizeRootPath(req.body.local);
+    if (!remote) return reply.code(400).send({ error: 'Enter the folder path reported by your download client (for example /downloads).' });
+    if (!local || !isAbsoluteCrossPlatform(local)) {
+      return reply.code(400).send({ error: process.platform === 'win32' ? 'Muse path must be a full path, like D:\\Downloads' : 'Muse path must be a full path starting with /, like /media/downloads' });
     }
-    const saved = await addMapping({ clientId: req.body.clientId ?? null, remote: req.body.remote, local });
+    const probe = await probeLocalDirectory(local);
+    if (!probe.readable) {
+      let swappedRemote: string | undefined;
+      if (probe.status === 'missing' && remote !== local && isAbsoluteCrossPlatform(remote)) {
+        const remoteProbe = await probeLocalDirectory(remote);
+        if (remoteProbe.readable) swappedRemote = remote;
+      }
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+      return reply.code(400).send({
+        error: formatPathProbeError(probe, { swappedRemote, uid, gid }),
+        probe,
+        ...(swappedRemote ? { swapped: true } : {}),
+      });
+    }
+    const saved = await addMapping({ clientId: req.body.clientId ?? null, remote, local });
     if (req.body.clientId) {
       await resolve(db, `path-mismatch:${req.body.clientId}`).catch(() => undefined);
       await resolve(db, `client-dir:${req.body.clientId}`).catch(() => undefined);

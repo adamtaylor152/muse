@@ -12,11 +12,25 @@ export type ArrOptions = {
   retryDelayMs?: number;
 };
 
+export type ArrProbeDownloadClient = {
+  name: string;
+  implementation: string;
+  url?: string;
+  host?: string;
+  port?: number;
+  category?: string;
+  enabled: boolean;
+  masked: boolean;
+};
+
 export type ArrProbeResult = {
   app: 'sonarr' | 'radarr' | 'lidarr';
   version: string;
   instanceName?: string;
   counts: Record<string, number>;
+  rootFolders: { path: string; freeSpace?: number }[];
+  remotePathMappings: { host: string; remotePath: string; localPath: string }[];
+  downloadClients: ArrProbeDownloadClient[];
   maskedSecrets: number;
   providers: { name: string; implementation: string; kind: 'indexer' | 'downloadClient' }[];
   warnings: string[];
@@ -353,11 +367,37 @@ export function buildArrProbe(
     ...plan.indexers.map((p) => ({ name: p.name, implementation: p.implementation, kind: 'indexer' as const })),
     ...plan.downloadClients.map((p) => ({ name: p.name, implementation: p.implementation, kind: 'downloadClient' as const })),
   ];
+  const downloadClients: ArrProbeDownloadClient[] = plan.downloadClients.map((p) => {
+    const s = p.settings as Record<string, unknown>;
+    const host = typeof s.host === 'string' && s.host.trim() ? s.host.trim() : undefined;
+    const port = typeof s.port === 'number' && Number.isFinite(s.port)
+      ? s.port
+      : typeof s.port === 'string' && /^\d+$/.test(s.port.trim())
+        ? Number(s.port.trim())
+        : undefined;
+    const urlBase = typeof s.urlBase === 'string' && s.urlBase.trim() ? `/${s.urlBase.trim().replace(/^\/+|\/+$/g, '')}` : '';
+    const url = host ? `${s.useSsl ? 'https' : 'http'}://${host}${port ? `:${port}` : ''}${urlBase}` : undefined;
+    const catRaw = s.tvCategory ?? s.movieCategory ?? s.musicCategory ?? s.category;
+    const category = typeof catRaw === 'string' && catRaw.trim() ? catRaw.trim() : undefined;
+    return {
+      name: p.name,
+      implementation: p.implementation,
+      ...(url ? { url } : {}),
+      ...(host ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(category ? { category } : {}),
+      enabled: p.enabled,
+      masked: maskedFields(p).length > 0,
+    };
+  });
   return {
     app,
     version: status.version,
     ...(status.instanceName ? { instanceName: status.instanceName } : {}),
     counts,
+    rootFolders: plan.rootFolders.map((r) => ({ path: r.path, ...(r.freeSpace !== undefined ? { freeSpace: r.freeSpace } : {}) })),
+    remotePathMappings: (plan.remotePathMappings ?? []).map((m) => ({ host: m.host, remotePath: m.remotePath, localPath: m.localPath })),
+    downloadClients,
     maskedSecrets,
     providers,
     warnings: plan.warnings,

@@ -15,6 +15,7 @@ import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
+import { formatPathProbeError, probeLocalDirectory } from './storage-audit.ts';
 
 type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
 
@@ -75,15 +76,131 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
   app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
     schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
   }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can add root folders' });
     if (!req.body.path.trim()) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
     const path = normalizeRootPath(req.body.path);
     if (!isAbsoluteCrossPlatform(path)) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
-    const s = await stat(path).catch(() => undefined);
-    if (!s?.isDirectory()) return reply.code(400).send({ error: `MUSE can’t see a folder at ${path}. Check the path and that MUSE has permission to read it.` });
+    const probe = await probeLocalDirectory(path);
+    if (!probe.readable) {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+      return reply.code(400).send({ error: formatPathProbeError(probe, { uid, gid }), probe });
+    }
     const { rows: [row] } = await db.query(`insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set kind = excluded.kind returning id, path, kind`, [path, req.body.kind]);
     await enqueue(db, 'scan-root', { rootId: row.id }, { dedupeKey: `scan-root:${row.id}` });
     app.watchRoots?.();
     return reply.code(201).send(row);
+  });
+
+  /** Admin: safely remap an existing root folder (e.g. from Radarr/Sonarr `/movies`) to the path Muse sees (`/media/movies`), rewriting work & file paths atomically. */
+  app.post<{ Params: { id: string }; Body: { path: string } }>('/api/root-folders/:id/remap', {
+    schema: {
+      params: uuidParam,
+      body: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1, maxLength: 1000 } } },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can remap root folders' });
+    const newPath = normalizeRootPath(req.body.path);
+    if (!newPath || !isAbsoluteCrossPlatform(newPath)) {
+      return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
+    }
+    const probe = await probeLocalDirectory(newPath);
+    if (!probe.readable) {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+      return reply.code(400).send({ error: formatPathProbeError(probe, { uid, gid }), probe });
+    }
+
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      const { rows: [oldRoot] } = await client.query<{ id: string; path: string; kind: string }>(
+        `select id, path, kind from root_folder where id = $1 for update`,
+        [req.params.id],
+      );
+      if (!oldRoot) {
+        await client.query('rollback');
+        return reply.code(404).send({ error: 'Folder not found' });
+      }
+      const oldPath = normalizeRootPath(oldRoot.path);
+      if (oldPath === newPath) {
+        await client.query('commit');
+        return { id: oldRoot.id, path: oldPath, kind: oldRoot.kind, worksUpdated: 0, filesUpdated: 0, merged: false };
+      }
+
+      const { rows: [existingTarget] } = await client.query<{ id: string; path: string; kind: string }>(
+        `select id, path, kind from root_folder where path = $1 and id <> $2 for update`,
+        [newPath, oldRoot.id],
+      );
+      const targetRootId = existingTarget?.id ?? oldRoot.id;
+      const oldPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
+      const newPrefix = newPath === '/' ? '/' : `${newPath}/`;
+
+      // Rewrite work.path + root_folder_id safely (avoiding unique work.path collisions if destination path is already owned).
+      const { rows: worksToUpdate } = await client.query<{ id: string; path: string | null }>(
+        `select id, path from work
+         where root_folder_id = $1
+            or path = $2
+            or left(path, length($3)) = $3`,
+        [oldRoot.id, oldPath, oldPrefix],
+      );
+      let worksUpdated = 0;
+      for (const w of worksToUpdate) {
+        let nextWorkPath = w.path;
+        if (w.path === oldPath) nextWorkPath = newPath;
+        else if (w.path && w.path.startsWith(oldPrefix)) nextWorkPath = newPrefix + w.path.slice(oldPrefix.length);
+        if (nextWorkPath && nextWorkPath !== w.path) {
+          const dup = await client.query<{ id: string }>(`select id from work where path = $1 and id <> $2 limit 1`, [nextWorkPath, w.id]);
+          if (dup.rowCount) {
+            await client.query(`update work set root_folder_id = $2, updated_at = now() where id = $1`, [w.id, targetRootId]);
+            continue;
+          }
+        }
+        await client.query(`update work set path = $2, root_folder_id = $3, updated_at = now() where id = $1`, [w.id, nextWorkPath, targetRootId]);
+        worksUpdated++;
+      }
+
+      // Rewrite file.path prefix safely (skipping files whose new path already exists in the file table).
+      const { rows: filesToUpdate } = await client.query<{ id: string; path: string }>(
+        `select id, path from file where left(path, length($1)) = $1`,
+        [oldPrefix],
+      );
+      let filesUpdated = 0;
+      for (const f of filesToUpdate) {
+        const nextFilePath = newPrefix + f.path.slice(oldPrefix.length);
+        const dup = await client.query<{ id: string }>(`select id from file where path = $1 and id <> $2 limit 1`, [nextFilePath, f.id]);
+        if (dup.rowCount) continue;
+        await client.query(`update file set path = $2 where id = $1`, [f.id, nextFilePath]);
+        filesUpdated++;
+      }
+
+      if (existingTarget) {
+        await client.query(`delete from root_folder where id = $1`, [oldRoot.id]);
+      } else {
+        await client.query(`update root_folder set path = $2 where id = $1`, [oldRoot.id, newPath]);
+      }
+
+      await client.query('commit');
+      await enqueue(db, 'scan-root', { rootId: targetRootId }, { dedupeKey: `scan-root:${targetRootId}` });
+      app.watchRoots?.();
+      await logActivity(db, {
+        kind: 'config',
+        message: `Remapped library folder ${oldPath} → ${newPath} (${worksUpdated} titles, ${filesUpdated} files updated)`,
+      });
+      return {
+        id: targetRootId,
+        path: newPath,
+        kind: existingTarget?.kind ?? oldRoot.kind,
+        worksUpdated,
+        filesUpdated,
+        merged: Boolean(existingTarget),
+      };
+    } catch (err) {
+      await client.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   });
 
   app.delete<{ Params: { id: string } }>('/api/root-folders/:id', { schema: { params: uuidParam } }, async (req, reply) => {

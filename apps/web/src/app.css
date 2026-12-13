@@ -3150,6 +3150,94 @@ span.row-poster { display: block; }
   padding: 7px 12px; border-radius: 12px;
   background: var(--surface-2); border: 1px solid var(--hairline); font-size: 13.5px;
 }
+.wizard-save-badge { display: inline-flex; align-items: center; }
+.wizard-folder-list { display: grid; gap: 8px; }
+.wizard-folder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+}
+.wizard-folder-row.is-bad {
+  border-color: rgb(255 69 58 / 0.45);
+  background: rgb(255 69 58 / 0.08);
+}
+.wizard-folder-row.is-warn {
+  border-color: rgb(255 159 10 / 0.45);
+  background: rgb(255 159 10 / 0.08);
+}
+.wizard-folder-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wizard-pathmap-box {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgb(255 159 10 / 0.08);
+  border: 1px solid rgb(255 159 10 / 0.35);
+}
+.wizard-pathmap-rows { display: grid; gap: 8px; }
+.wizard-pathmap-row {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-1);
+  border: 1px solid var(--hairline);
+}
+.wizard-pathmap-row.is-ok {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.wizard-pathmap-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.4fr);
+  align-items: end;
+  gap: 10px;
+}
+@media (max-width: 680px) {
+  .wizard-pathmap-pair { grid-template-columns: 1fr; }
+  .wizard-pathmap-arrow { display: none; }
+}
+.wizard-pathmap-from, .wizard-pathmap-to { display: grid; gap: 4px; min-width: 0; }
+.wizard-pathmap-arrow { color: var(--muted); padding-bottom: 8px; font-weight: 600; }
+.wizard-audit-list, .wizard-audit-dirs, .wizard-diag-list, .wizard-docker-panel { display: grid; gap: 10px; }
+.wizard-audit-dir-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+}
+.wizard-audit-dir-paths {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wizard-docker-panel {
+  padding: 16px;
+  border-radius: 14px;
+  background: rgb(100 210 255 / 0.06);
+  border: 1px solid rgb(100 210 255 / 0.25);
+}
 .wizard-quick-extras {
   display: grid; gap: 8px; padding: 14px 16px; border-radius: 14px;
   background: rgb(100 210 255 / 0.07); border: 1px solid rgb(100 210 255 / 0.22);

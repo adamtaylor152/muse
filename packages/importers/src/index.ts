@@ -2,6 +2,7 @@ export type * from './types.ts';
 export {
   ArrError,
   type ArrOptions,
+  type ArrProbeDownloadClient,
   type ArrProbeResult,
   type Fetch,
   type StreamCallbacks,
