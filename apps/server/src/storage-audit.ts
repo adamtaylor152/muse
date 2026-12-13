@@ -3,11 +3,12 @@
 // container mount points, filesystem device IDs for hardlinks, and generates actionable Docker/Unraid fixes.
 import { constants as fsConstants } from 'node:fs';
 import { access, lstat, readdir, readFile, readlink, stat } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import type pg from 'pg';
 import { mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
 import { auditDownloadClient, type DirectoryCheck, type DownloadClientHealthReport } from './integration-health.ts';
-import { isRunningInContainer, normalizeRootPath } from './paths.ts';
+import { getSetting } from './jobs.ts';
+import { isPathInside, isRunningInContainer, normalizeRootPath } from './paths.ts';
 import { redactUrlCredentials } from './secrets.ts';
 
 export type LocalPathStatus =
@@ -56,7 +57,33 @@ export type ClientStorageAudit = DownloadClientHealthReport & {
 export type MappingAudit = PathMapping & {
   clientName: string;
   probe: LocalPathProbe;
-  hardlinkStatus: 'hardlink-ready' | 'copy-warning' | 'missing-path' | 'no-roots';
+  hardlinkStatus: 'hardlink-ready' | 'copy-warning' | 'missing-path' | 'no-roots' | 'overlaps-library';
+  overlapsLibraryRoot?: string;
+};
+
+export type StorageRequiredFixAction =
+  | { kind: 'remove-mapping'; mappingId: string; label: string }
+  | { kind: 'apply-mapping'; clientId: string | null; remote: string; local: string; label: string }
+  | { kind: 'open-map-form'; clientId: string; remote: string; label: string }
+  | { kind: 'edit-client'; clientId: string; label: string }
+  | { kind: 'manual' };
+
+export type StorageRequiredFix = {
+  id: string;
+  severity: 'error' | 'warning';
+  category: 'bad-mapping' | 'missing-mapping' | 'missing-mount' | 'client-config' | 'permissions' | 'credentials' | 'root-folder';
+  title: string;
+  instruction: string;
+  detail?: string;
+  action?: StorageRequiredFixAction;
+};
+
+export type StorageOptionalNote = {
+  id: string;
+  code: string;
+  title: string;
+  detail: string;
+  unraidHint?: string;
 };
 
 export type DockerRecommendation = {
@@ -93,6 +120,8 @@ export type StorageAuditReport = {
   roots: RootFolderAudit[];
   clients: ClientStorageAudit[];
   mappings: MappingAudit[];
+  requiredFixes: StorageRequiredFix[];
+  optionalOptimizations: StorageOptionalNote[];
   dockerRecommendations: DockerRecommendation[];
 };
 
@@ -381,13 +410,14 @@ export async function buildStorageAudit(
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
   const gid = typeof process.getgid === 'function' ? process.getgid() : null;
 
-  const [mounts, rootsRes, clientsRes, mappings] = await Promise.all([
+  const [mounts, rootsRes, clientsRes, mappings, hardlinkOnly] = await Promise.all([
     detectContainerMounts(),
     db.query<{ id: string; path: string; kind: string; works: number }>(
       `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
     ),
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client order by name`),
     pathMappings(db),
+    getSetting<boolean>(db, 'hardlinkOnly'),
   ]);
 
   // 1. Audit library root folders
@@ -428,13 +458,45 @@ export async function buildStorageAudit(
     }),
   );
 
-  // 3. Audit saved path mappings
+  // 3. Audit saved path mappings (including poisoned mappings that redirect downloads into a library folder)
+  const overlappingMappingMeta = new Map<string, { rootPath: string; fallbackLocal?: string; clients: Set<string> }>();
+  for (const c of clients) {
+    for (const d of c.directories) {
+      if (d.insideLibraryRoot && d.overlappingMapping) {
+        const prev = overlappingMappingMeta.get(d.overlappingMapping.id);
+        if (prev) {
+          prev.clients.add(c.name);
+          if (!prev.fallbackLocal && d.overlappingMapping.fallbackLocal) {
+            prev.fallbackLocal = d.overlappingMapping.fallbackLocal;
+          }
+        } else {
+          overlappingMappingMeta.set(d.overlappingMapping.id, {
+            rootPath: d.insideLibraryRoot,
+            fallbackLocal: d.overlappingMapping.fallbackLocal,
+            clients: new Set([c.name]),
+          });
+        }
+      }
+    }
+  }
+
   const clientNameById = new Map(clientsRes.rows.map((c) => [c.id, c.name]));
   const mappingAudits: MappingAudit[] = await Promise.all(
     mappings.map(async (m) => {
       const probe = await probeLocalDirectory(m.local);
+      const resLocal = resolvePath(m.local);
+      const directOverlap = overlappingMappingMeta.get(m.id)?.rootPath
+        ?? roots.find((r) => isPathInside(resolvePath(r.path), resLocal))?.path
+        ?? (roots.length > 0
+          && roots.every((r) => dirname(resolvePath(r.path)) === resLocal)
+          && /(download|complete|torrent|usenet|nzb|sab|qbt|deluge|transmission)/i.test(m.remote)
+          ? roots[0]!.path
+          : undefined);
+
       let hardlinkStatus: MappingAudit['hardlinkStatus'] = 'no-roots';
-      if (!probe.readable) {
+      if (directOverlap) {
+        hardlinkStatus = 'overlaps-library';
+      } else if (!probe.readable) {
         hardlinkStatus = 'missing-path';
       } else if (readableRoots.length > 0) {
         const same = readableRoots.every((r) => r.probe.dev === probe.dev);
@@ -445,12 +507,20 @@ export async function buildStorageAudit(
         clientName: m.clientId ? (clientNameById.get(m.clientId) ?? 'Download client') : 'All clients',
         probe,
         hardlinkStatus,
+        ...(directOverlap ? { overlapsLibraryRoot: directOverlap } : {}),
       };
     }),
   );
 
-  // 4. Generate concrete Docker / Unraid configuration recommendations
+  // 4. Generate concrete Docker / Unraid configuration recommendations + unified Required Fixes & Optional Optimizations
   const dockerRecommendations: DockerRecommendation[] = [];
+  const requiredFixes: StorageRequiredFix[] = [];
+  const optionalOptimizations: StorageOptionalNote[] = [];
+
+  const visibleUserMounts = mounts
+    .map((m) => m.mountPoint)
+    .filter((mp) => mp !== '/config' && mp !== '/cache');
+  const visibleMountsText = visibleUserMounts.length > 0 ? visibleUserMounts.join(', ') : null;
 
   const unreachableRoots = roots.filter((r) => !r.probe.readable);
   const readOnlyRoots = roots.filter((r) => r.probe.readable && !r.probe.writable);
@@ -465,22 +535,47 @@ export async function buildStorageAudit(
     ...clients.flatMap((c) => c.directories.filter((d) => d.status === 'permission-denied').map((d) => d.localPath)),
   ];
 
+  // (0) Poisoned / overlapping saved path mappings (top-priority 1-click fix!)
+  const overlappingMappings = mappingAudits.filter((m) => Boolean(m.overlapsLibraryRoot));
+  for (const m of overlappingMappings) {
+    const meta = overlappingMappingMeta.get(m.id);
+    const fallbackNote = meta?.fallbackLocal
+      ? ` Removing it lets downloads resolve cleanly to ${meta.fallbackLocal}.`
+      : '';
+    requiredFixes.push({
+      id: `bad-mapping:${m.id}`,
+      severity: 'error',
+      category: 'bad-mapping',
+      title: `Remove bad path mapping: ${m.remote} → ${m.local}`,
+      instruction: `${m.clientName}’s mapping sends downloads into library folder ${m.overlapsLibraryRoot}.${fallbackNote}`,
+      action: { kind: 'remove-mapping', mappingId: m.id, label: 'Remove bad mapping' },
+    });
+  }
+
   if (readOnlyRoots.length > 0 || readOnlyClientDirs.length > 0) {
     const paths = [
       ...readOnlyRoots.map((r) => r.path),
       ...readOnlyClientDirs.map((x) => x.dir.localPath),
     ];
+    const uidHint = `PUID=${uid ?? 1000}, PGID=${gid ?? 1000}, UMASK=002`;
+    requiredFixes.push({
+      id: 'fix-readonly-paths',
+      severity: readOnlyRoots.length > 0 ? 'error' : 'warning',
+      category: 'permissions',
+      title: `Grant Read/Write access to ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` (+${paths.length - 3} more)` : ''}`,
+      instruction: inContainer
+        ? `Set the volume Access Mode to Read/Write (not :ro) in Docker / Unraid and align ${uidHint} (Unraid default: PUID=99, PGID=100).`
+        : `Grant the Muse user write permission on ${paths.slice(0, 3).join(', ')}.`,
+      action: { kind: 'manual' },
+    });
     dockerRecommendations.push({
       id: 'storage-readonly-permission',
       severity: readOnlyRoots.length > 0 ? 'error' : 'warning',
       code: 'storage-readonly-permission',
       title: `Muse 360 has read-only access to ${paths.length} folder${paths.length === 1 ? '' : 's'}`,
       detail: `Muse can read ${paths.slice(0, 4).join(', ')}${paths.length > 4 ? ` (+${paths.length - 4} more)` : ''}, but cannot write to ${paths.length === 1 ? 'it' : 'them'}. Importing, renaming, and hardlinking new downloads require read + write permissions.`,
-      composeSnippet: inContainer
-        ? `services:\n  muse:\n    environment:\n      - PUID=${uid ?? 1000}\n      - PGID=${gid ?? 1000}\n      - UMASK=002\n    volumes:\n      - /path/on/host/data:/media   # ensure mount is NOT :ro`
-        : undefined,
       unraidHint: inContainer
-        ? 'On Unraid, set the Muse360 volume Access Mode to Read/Write (not Read Only) and ensure PUID=99, PGID=100, UMASK=002.'
+        ? `In Unraid / Docker, set Access Mode to Read/Write on ${paths[0]} and match ${uidHint} (Unraid: PUID=99, PGID=100, UMASK=002).`
         : undefined,
       canFixInApp: false,
     });
@@ -494,99 +589,235 @@ export async function buildStorageAudit(
       const examples = mappable.map((r) => `${r.path} → ${r.suggestedPath}`).join(', ');
       const arrParent = commonParentOf(mappable.map((r) => r.path));
       const museParent = commonParentOf(mappable.map((r) => r.suggestedPath!));
+      requiredFixes.push({
+        id: 'fix-arr-root-mismatch',
+        severity: 'error',
+        category: 'root-folder',
+        title: `Remap ${mappable.length} library folder${mappable.length === 1 ? '' : 's'} (${examples})`,
+        instruction: `Open the Folders step to remap ${examples} in one click, or change your Muse container mount from ${museParent} to ${arrParent}.`,
+        action: { kind: 'manual' },
+      });
       dockerRecommendations.push({
         id: 'arr-root-mismatch',
         severity: 'error',
         code: 'arr-root-mismatch',
         title: `${mappable.length} library folder${mappable.length === 1 ? '' : 's'} use a different path than Muse 360 sees`,
-        detail: `Muse found matching folders inside this container (${examples}). You can either remap them in one click on the Folders step (rewriting imported paths), or align your Docker volume mount so Muse uses ${arrParent} like Radarr/Sonarr.`,
-        composeSnippet: inContainer
-          ? `services:\n  muse:\n    volumes:\n      - /path/on/host:${arrParent}   # match Radarr/Sonarr (currently mounted at ${museParent})`
-          : undefined,
+        detail: `Muse found matching folders inside this container (${examples}). Remap them in one click on the Folders step, or align your Docker Container Path from ${museParent} to ${arrParent}.`,
         unraidHint: inContainer
-          ? `On Unraid, set Container Path to ${arrParent} (matching Sonarr/Radarr) with the same Host Path (e.g. /mnt/user/data) — or click “Remap” on each folder in Muse.`
+          ? `On Unraid, set Container Path to ${arrParent} (matching Sonarr/Radarr) — or click “Remap” on each folder in Muse.`
           : undefined,
         canFixInApp: true,
       });
     }
     if (missingMounts.length > 0) {
       const pathsList = missingMounts.map((r) => r.path).join(', ');
-      const mountLines = [...new Set(missingMounts.map((r) => {
-        const top = `/${r.path.replace(/^\/+/, '').split('/')[0] || 'media'}`;
-        return `      - /path/on/host${top}:${top}`;
-      }))].join('\n');
+      requiredFixes.push({
+        id: 'fix-missing-root-mounts',
+        severity: 'error',
+        category: 'missing-mount',
+        title: `Mount missing library folder${missingMounts.length === 1 ? '' : 's'}: ${pathsList}`,
+        instruction: inContainer
+          ? `Add a Path / Volume mapping in Docker or Unraid with Container Path ${commonParentOf(missingMounts.map((r) => r.path))} pointing to your media share, then restart Muse 360.${visibleMountsText ? ` Currently mounted: ${visibleMountsText}.` : ''}`
+          : `Create or mount ${pathsList} so Muse 360 can read it.`,
+        action: { kind: 'manual' },
+      });
       dockerRecommendations.push({
         id: 'missing-root-mounts',
         severity: 'error',
         code: 'missing-root-mounts',
         title: `${missingMounts.length} library folder${missingMounts.length === 1 ? ' is' : 's are'} not mounted inside Muse 360`,
         detail: `Muse cannot see ${pathsList}. Add the missing volume mount to your Docker config and restart Muse 360 — your setup progress is saved automatically.`,
-        composeSnippet: `services:\n  muse:\n    volumes:\n${mountLines}`,
         unraidHint: `On Unraid, edit the Muse360 container template and add a Path mapping whose Container Path covers ${pathsList}.`,
         canFixInApp: false,
       });
     }
   }
 
-  // (b) Unreachable download client directories (from live downloader API audit!)
+  // (b) Unreachable / overlapping download client directories (from live downloader API audit!)
   const unreadableClientDirs: { client: ClientStorageAudit; dir: DirectoryCheck }[] = [];
   const crossFsClientDirs: { client: ClientStorageAudit; dir: DirectoryCheck }[] = [];
+  const unmappedOverlapDirs: { client: ClientStorageAudit; dir: DirectoryCheck }[] = [];
   for (const c of clients) {
     if (!c.enabled || !c.reachable) continue;
     for (const d of c.directories) {
       if (d.status !== 'readable') unreadableClientDirs.push({ client: c, dir: d });
-      else if (d.hardlinkStatus === 'different-filesystem') crossFsClientDirs.push({ client: c, dir: d });
+      else {
+        if (d.insideLibraryRoot && !d.overlappingMapping) unmappedOverlapDirs.push({ client: c, dir: d });
+        if (d.hardlinkStatus === 'different-filesystem') crossFsClientDirs.push({ client: c, dir: d });
+      }
     }
+  }
+
+  for (const { client, dir } of unmappedOverlapDirs) {
+    requiredFixes.push({
+      id: `overlap-dir:${client.id}:${dir.remotePath}`,
+      severity: 'error',
+      category: 'client-config',
+      title: `Move ${client.name}’s save folder out of ${dir.insideLibraryRoot}`,
+      instruction: `${client.name} saves downloads to ${dir.remotePath} (Muse sees ${dir.localPath}), which overlaps your library folder ${dir.insideLibraryRoot}. Point ${client.name} to a separate downloads folder.`,
+      action: { kind: 'manual' },
+    });
   }
 
   if (unreadableClientDirs.length > 0) {
     const withSuggestion = unreadableClientDirs.filter((x) => x.dir.suggestedMapping);
     const withoutSuggestion = unreadableClientDirs.filter((x) => !x.dir.suggestedMapping && x.dir.status !== 'permission-denied');
 
+    // Deduplicate suggested mappings per (clientId, remote, local) so 3 categories -> ONE crisp fix!
+    const seenSuggested = new Map<string, { client: ClientStorageAudit; remote: string; local: string; dirs: string[] }>();
+    for (const x of withSuggestion) {
+      const sug = x.dir.suggestedMapping!;
+      const key = `${x.client.id}:${sug.remote}:${sug.local}`;
+      const cur = seenSuggested.get(key);
+      if (cur) cur.dirs.push(x.dir.remotePath);
+      else seenSuggested.set(key, { client: x.client, remote: sug.remote, local: sug.local, dirs: [x.dir.remotePath] });
+    }
+    for (const [key, item] of seenSuggested) {
+      requiredFixes.push({
+        id: `apply-map:${key}`,
+        severity: 'error',
+        category: 'missing-mapping',
+        title: `Map ${item.remote} → ${item.local} for ${item.client.name}`,
+        instruction: `${item.client.name} reports ${item.dirs.slice(0, 3).join(', ')}${item.dirs.length > 3 ? ` (+${item.dirs.length - 3} more)` : ''}. Muse found the matching folder at ${item.local}.`,
+        action: {
+          kind: 'apply-mapping',
+          clientId: item.client.id,
+          remote: item.remote,
+          local: item.local,
+          label: `Apply (${item.remote} → ${item.local})`,
+        },
+      });
+    }
+
     if (withSuggestion.length > 0) {
-      const pairs = withSuggestion.map((x) => `${x.client.name}: ${x.dir.suggestedMapping!.remote} → ${x.dir.suggestedMapping!.local}`).join('; ');
+      const pairs = [...seenSuggested.values()].map((x) => `${x.client.name}: ${x.remote} → ${x.local}`).join('; ');
       dockerRecommendations.push({
         id: 'downloader-path-mapping-needed',
         severity: 'error',
         code: 'downloader-path-mapping-needed',
         title: `Download client path differs from Muse’s container path`,
-        detail: `Muse queried your download client API and found a matching folder locally (${pairs}). Click “Apply mapping” below to fix it immediately, or unify both containers on one shared Docker volume.`,
+        detail: `Muse queried your download client API and found a matching folder locally (${pairs}). Click “Apply” in Required Fixes to fix it in one click.`,
         canFixInApp: true,
+      });
+    }
+
+    // Deduplicate missing mounts per (clientId, topRemotePrefix)
+    const seenMissing = new Map<string, { client: ClientStorageAudit; topPrefix: string; dirs: string[] }>();
+    for (const x of withoutSuggestion) {
+      const top = `/${x.dir.remotePath.replace(/\\/g, '/').replace(/^\/+/, '').split('/')[0] || 'downloads'}`;
+      const key = `${x.client.id}:${top}`;
+      const cur = seenMissing.get(key);
+      if (cur) cur.dirs.push(x.dir.remotePath);
+      else seenMissing.set(key, { client: x.client, topPrefix: top, dirs: [x.dir.remotePath] });
+    }
+    for (const [key, item] of seenMissing) {
+      requiredFixes.push({
+        id: `missing-dl:${key}`,
+        severity: 'error',
+        category: 'missing-mount',
+        title: `Map or mount ${item.client.name}’s folder ${item.topPrefix}`,
+        instruction: inContainer
+          ? `${item.client.name} saves to ${item.dirs.slice(0, 3).join(', ')}, which Muse cannot see.${visibleMountsText ? ` Visible mounts in Muse: ${visibleMountsText}.` : ''} Either map ${item.topPrefix} to one of those folders, or add a Docker / Unraid Path mapping with Container Path ${item.topPrefix} pointing to ${item.client.name}’s host download folder.`
+          : `${item.client.name} saves to ${item.dirs.slice(0, 3).join(', ')}, which doesn’t exist on this machine. Map ${item.topPrefix} to the local download folder below.`,
+        action: { kind: 'open-map-form', clientId: item.client.id, remote: item.topPrefix, label: 'Map path…' },
       });
     }
 
     if (withoutSuggestion.length > 0) {
       const sample = withoutSuggestion[0]!;
-      const clientRoot = `/${sample.dir.remotePath.replace(/^\/+/, '').split('/')[0] || 'downloads'}`;
-      const museMediaBase = readableRoots.length ? commonParentOf(readableRoots.map((r) => r.path)) : '/media';
-      const unifiedBase = museMediaBase.startsWith('/data') ? '/data' : '/media';
+      const clientRoot = `/${sample.dir.remotePath.replace(/\\/g, '/').replace(/^\/+/, '').split('/')[0] || 'downloads'}`;
       dockerRecommendations.push({
         id: 'downloader-mount-missing',
         severity: 'error',
         code: 'downloader-mount-missing',
         title: `Muse cannot see ${sample.client.name}’s download folder (${sample.dir.remotePath})`,
-        detail: `${sample.client.name}’s API reports saving completed downloads to ${sample.dir.remotePath}${sample.dir.mapped ? ` (mapped to ${sample.dir.localPath})` : ''}, which does not exist in Muse’s container. Mount your shared parent folder (containing both downloads and media) into BOTH containers so imports and hardlinks work.`,
-        composeSnippet: `services:\n  muse:\n    volumes:\n      - /path/on/host/data:${unifiedBase}          # contains ${unifiedBase}/downloads and ${unifiedBase}/movies\n  ${sample.client.implementation}:\n    volumes:\n      - /path/on/host/data:${unifiedBase}          # use ${unifiedBase}/downloads instead of ${clientRoot}`,
-        unraidHint: `On Unraid, give both Muse360 and ${sample.client.name} ONE shared Path: Host Path /mnt/user/data → Container Path /data (or /media), then point ${sample.client.name}’s download folder to ${unifiedBase}/downloads.`,
+        detail: `${sample.client.name}’s API reports saving completed downloads to ${sample.dir.remotePath}${sample.dir.mapped ? ` (mapped to ${sample.dir.localPath})` : ''}, which does not exist in Muse’s container.${visibleMountsText ? ` Muse currently sees these mounts: ${visibleMountsText}.` : ''}`,
+        unraidHint: `In Unraid / Docker, either map ${clientRoot} to your mounted downloads folder in Muse, or add a Path mapping on Muse360 with Container Path ${clientRoot} pointing to the same Host Path ${sample.client.name} uses for ${clientRoot}.`,
         canFixInApp: false,
       });
     }
   }
 
-  // (c) Cross-filesystem hardlink warning (separate Docker volumes like /downloads + /movies!)
+  // (b2) Critical client config errors (auto-remove, KeepHistory=0, no Usenet servers, etc.) + optional client notes
+  const HANDLED_DIR_DIAG_CODES = new Set([
+    'download-dir-unreadable',
+    'download-dir-permission',
+    'download-dir-not-dir',
+    'download-dir-readonly',
+    'download-dir-inside-library',
+    'download-dir-cross-fs',
+    'download-dir-subdir-pending',
+    'client-needs-credentials',
+  ]);
+  for (const c of clients) {
+    if (!c.enabled) continue;
+    if (!c.reachable) {
+      requiredFixes.push({
+        id: `client-unreachable:${c.id}`,
+        severity: 'error',
+        category: 'credentials',
+        title: `Cannot reach ${c.name}`,
+        instruction: c.error || `Verify ${c.name} is running and reachable from Muse 360.`,
+        action: { kind: 'edit-client', clientId: c.id, label: `Configure ${c.name}` },
+      });
+      continue;
+    }
+    for (const diag of c.diagnostics) {
+      if (diag.code === 'download-dir-cross-fs') {
+        if (diag.severity === 'error') {
+          requiredFixes.push({
+            id: `hardlink-only:${c.id}`,
+            severity: 'error',
+            category: 'client-config',
+            title: diag.title,
+            instruction: `${diag.detail} ${diag.suggestion ?? ''}`.trim(),
+            action: { kind: 'manual' },
+          });
+        }
+        continue;
+      }
+      if (HANDLED_DIR_DIAG_CODES.has(diag.code)) continue;
+      if (diag.severity === 'error') {
+        requiredFixes.push({
+          id: `client-diag:${c.id}:${diag.code}`,
+          severity: 'error',
+          category: 'client-config',
+          title: `${c.name}: ${diag.title}`,
+          instruction: diag.suggestion || diag.detail,
+          detail: diag.suggestion ? diag.detail : undefined,
+          action: { kind: 'manual' },
+        });
+      } else {
+        optionalOptimizations.push({
+          id: `opt-diag:${c.id}:${diag.code}`,
+          code: diag.code,
+          title: `${c.name}: ${diag.title}`,
+          detail: `${diag.detail}${diag.suggestion ? ` ${diag.suggestion}` : ''}`,
+        });
+      }
+    }
+  }
+
+  // (c) Cross-filesystem hardlink note (non-blocking optimization unless hardlinkOnly is enabled!)
   const crossFsMappings = mappingAudits.filter((m) => m.hardlinkStatus === 'copy-warning');
   const crossFsPairs = crossFsClientDirs.length + crossFsMappings.length;
-  if (crossFsPairs > 0) {
+  if (crossFsPairs > 0 && !hardlinkOnly) {
     const dlPath = crossFsClientDirs[0]?.dir.localPath ?? crossFsMappings[0]?.local ?? '/downloads';
     const libPath = readableRoots[0]?.path ?? '/media/movies';
+    optionalOptimizations.push({
+      id: 'opt-cross-volume-hardlinks',
+      code: 'docker-unified-volume-hardlinks',
+      title: `Downloads (${dlPath}) and media (${libPath}) are on different volumes`,
+      detail: `Imports work normally by copying files across volumes. If you intentionally keep downloads on a separate NVMe/cache pool from your media array, no change is needed. To enable instant zero-space hardlinks, place downloads and media on the same drive/share under one shared container mount.`,
+      unraidHint: 'Unraid tip: If downloads are on a separate ZFS/NVMe pool (e.g. /mnt/cache/downloads) and media is on the array (/mnt/user/data/media), copying is expected and works cleanly.',
+    });
     dockerRecommendations.push({
       id: 'docker-unified-volume-hardlinks',
       severity: 'warning',
       code: 'docker-unified-volume-hardlinks',
-      title: 'Downloads and media are on different Docker volumes — hardlinks disabled',
-      detail: `Muse sees downloads at ${dlPath} and your library at ${libPath} on different filesystems. Separate Docker volume mounts (even pointing to the same host drive!) prevent instant hardlinks and double disk usage while seeding.`,
-      composeSnippet: `services:\n  muse:\n    volumes:\n      - /path/on/host/data:/data   # single parent volume for both /data/downloads and /data/media\n  # Remove separate - /host/downloads:/downloads and - /host/movies:/movies mounts`,
-      unraidHint: 'On Unraid, replace separate /movies, /tv, and /downloads container paths with ONE shared share mount: /mnt/user/data → /data in Muse360, your download clients, and Plex/Jellyfin.',
+      title: 'Downloads and media are on different volumes — imports will copy instead of hardlinking',
+      detail: `Muse sees downloads at ${dlPath} and your library at ${libPath} on different filesystems. This works fine (especially if downloads live on a separate NVMe/cache pool), though files are copied instead of hardlinked.`,
+      unraidHint: 'Optional on Unraid: to enable hardlinks, keep both downloads and media on one share and mount that single parent path into Muse360, your download clients, and Plex/Jellyfin.',
       canFixInApp: false,
     });
   }
@@ -595,20 +826,39 @@ export async function buildStorageAudit(
   if (permDeniedPaths.length > 0) {
     const uniquePerm = [...new Set(permDeniedPaths)];
     const uidStr = uid !== null ? `${uid}:${gid ?? uid}` : '1000:1000';
+    requiredFixes.push({
+      id: 'fix-docker-permissions',
+      severity: 'error',
+      category: 'permissions',
+      title: `Fix folder permissions on ${uniquePerm.join(', ')}`,
+      instruction: inContainer
+        ? `Muse 360 is running as UID:GID ${uidStr} and was denied access. Match PUID/PGID to your folder owner (Unraid default: PUID=99, PGID=100, UMASK=002).`
+        : `Grant the Muse user read/write access to ${uniquePerm.join(', ')}.`,
+      action: { kind: 'manual' },
+    });
     dockerRecommendations.push({
       id: 'docker-permissions',
       severity: 'error',
       code: 'docker-permissions',
       title: `Permission denied reading ${uniquePerm.length} folder${uniquePerm.length === 1 ? '' : 's'}`,
-      detail: `Muse 360 is running as UID:GID ${uidStr} and was denied read access to ${uniquePerm.join(', ')}. Match Muse’s container user to the owner of your media/downloads folders.`,
-      composeSnippet: `services:\n  muse:\n    user: "1000:1000"   # set to your host media owner UID:GID (e.g. 99:100 on Unraid)`,
-      unraidHint: 'On Unraid, set Extra Parameters to --user 99:100 (or run Tools → New Permissions on your media share) so Muse matches nobody:users.',
+      detail: `Muse 360 is running as UID:GID ${uidStr} and was denied read access to ${uniquePerm.join(', ')}. Match Muse’s container user (PUID/PGID) to the owner of your media/downloads folders.`,
+      unraidHint: 'On Unraid, set PUID=99, PGID=100, UMASK=002 on Muse360 (or run Tools → New Permissions on your media share) so Muse matches nobody:users.',
       canFixInApp: false,
     });
   }
 
   // (e) Paused/masked imported download clients needing API credentials
   const clientsNeedingAuth = clients.filter((c) => c.needsCredentials).length;
+  for (const c of clients.filter((x) => x.needsCredentials)) {
+    requiredFixes.push({
+      id: `client-auth:${c.id}`,
+      severity: 'warning',
+      category: 'credentials',
+      title: `Unlock ${c.name} (enter password or API key)`,
+      instruction: `${c.name} was imported paused because *arr masks credentials. Enter its password/API key so Muse can verify its download folders.`,
+      action: { kind: 'edit-client', clientId: c.id, label: `Unlock ${c.name}` },
+    });
+  }
   if (clientsNeedingAuth > 0) {
     const names = clients.filter((c) => c.needsCredentials).map((c) => c.name).join(', ');
     dockerRecommendations.push({
@@ -625,18 +875,18 @@ export async function buildStorageAudit(
   const clientErrors = clients.flatMap((c) => c.diagnostics).filter((d) => d.severity === 'error').length;
   const clientWarnings = clients.flatMap((c) => c.diagnostics).filter((d) => d.severity === 'warning').length;
   const rootErrors = unreachableRoots.length;
-  const mappingErrors = mappingAudits.filter((m) => !m.probe.readable).length;
+  const mappingErrors = mappingAudits.filter((m) => !m.probe.readable || Boolean(m.overlapsLibraryRoot)).length;
   const errors = rootErrors + mappingErrors + clientErrors;
   const warnings = clientWarnings + (crossFsMappings.length > 0 && crossFsClientDirs.length === 0 ? crossFsMappings.length : 0);
   const passed =
     readableRoots.length
-    + clients.filter((c) => c.enabled && c.reachable && c.directories.every((d) => d.status === 'readable')).length
+    + clients.filter((c) => c.enabled && c.reachable && c.directories.every((d) => d.status === 'readable' && !d.insideLibraryRoot)).length
     + mappingAudits.filter((m) => m.hardlinkStatus === 'hardlink-ready').length;
 
   const status: StorageAuditReport['summary']['status'] =
-    errors > 0 || dockerRecommendations.some((r) => r.severity === 'error')
+    errors > 0 || requiredFixes.some((f) => f.severity === 'error') || dockerRecommendations.some((r) => r.severity === 'error')
       ? 'action-required'
-      : warnings > 0 || dockerRecommendations.some((r) => r.severity === 'warning')
+      : warnings > 0 || requiredFixes.length > 0 || dockerRecommendations.some((r) => r.severity === 'warning')
         ? 'warnings'
         : 'ready';
 
@@ -663,6 +913,8 @@ export async function buildStorageAudit(
     roots,
     clients,
     mappings: mappingAudits,
+    requiredFixes,
+    optionalOptimizations,
     dockerRecommendations,
   };
 }

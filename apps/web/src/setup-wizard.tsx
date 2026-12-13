@@ -259,6 +259,12 @@ type StorageAuditDirectory = {
   errorCode?: string;
   hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
   insideLibraryRoot?: string;
+  overlappingMapping?: {
+    id: string;
+    remote: string;
+    local: string;
+    fallbackLocal?: string;
+  };
   suggestedMapping?: { remote: string; local: string };
 };
 
@@ -341,7 +347,7 @@ type VerifiedMediaLocation = {
 };
 
 type VerifiedDownloadClient = StorageAuditClient & {
-  readWriteStatus: 'read-write' | 'read-only' | 'unreadable' | 'paused' | 'unreachable';
+  readWriteStatus: 'read-write' | 'read-only' | 'unreadable' | 'overlap' | 'paused' | 'unreachable';
   hardlinkReady: boolean | null;
 };
 
@@ -373,6 +379,31 @@ type ClientInspectRes = {
   categoryDirs?: Record<string, string>;
   suggested: ClientCategories;
   defaultDownloadDir?: string | null;
+};
+
+type StorageRequiredFixAction =
+  | { kind: 'remove-mapping'; mappingId: string; label: string }
+  | { kind: 'apply-mapping'; clientId: string | null; remote: string; local: string; label: string }
+  | { kind: 'open-map-form'; clientId: string; remote: string; label: string }
+  | { kind: 'edit-client'; clientId: string; label: string }
+  | { kind: 'manual' };
+
+type StorageRequiredFix = {
+  id: string;
+  severity: 'error' | 'warning';
+  category: 'bad-mapping' | 'missing-mapping' | 'missing-mount' | 'client-config' | 'permissions' | 'credentials' | 'root-folder';
+  title: string;
+  instruction: string;
+  detail?: string;
+  action?: StorageRequiredFixAction;
+};
+
+type StorageOptionalNote = {
+  id: string;
+  code: string;
+  title: string;
+  detail: string;
+  unraidHint?: string;
 };
 
 type StorageAuditReport = {
@@ -411,8 +442,11 @@ type StorageAuditReport = {
     remote: string;
     local: string;
     probe: LocalPathProbe;
-    hardlinkStatus: 'hardlink-ready' | 'copy-warning' | 'missing-path' | 'no-roots';
+    hardlinkStatus: 'hardlink-ready' | 'copy-warning' | 'missing-path' | 'no-roots' | 'overlaps-library';
+    overlapsLibraryRoot?: string;
   }[];
+  requiredFixes?: StorageRequiredFix[];
+  optionalOptimizations?: StorageOptionalNote[];
   dockerRecommendations: {
     id: string;
     severity: 'error' | 'warning' | 'info';
@@ -1265,7 +1299,7 @@ function CrossAppVerifierCard({
           {report.downloadClients.filter((c) => c.enabled).map((cli) => (
             <div
               key={cli.id}
-              className={`wizard-verify-row${cli.readWriteStatus === 'unreadable' || cli.readWriteStatus === 'unreachable' ? ' is-bad' : cli.readWriteStatus === 'read-only' ? ' is-warn' : ''}`}
+              className={`wizard-verify-row${cli.readWriteStatus === 'unreadable' || cli.readWriteStatus === 'unreachable' || cli.readWriteStatus === 'overlap' ? ' is-bad' : cli.readWriteStatus === 'read-only' ? ' is-warn' : ''}`}
             >
               <div className="wizard-verify-row-head">
                 <div className="wizard-verify-row-title">
@@ -1277,11 +1311,13 @@ function CrossAppVerifierCard({
                   <StatusPill tone={cli.readWriteStatus === 'read-write' ? 'ok' : cli.readWriteStatus === 'read-only' ? 'warn' : 'bad'}>
                     {cli.readWriteStatus === 'read-write'
                       ? 'Downloads R/W ✓'
-                      : cli.readWriteStatus === 'read-only'
-                        ? 'Read-only'
-                        : cli.readWriteStatus === 'unreachable'
-                          ? 'Unreachable'
-                          : 'Path missing'}
+                      : cli.readWriteStatus === 'overlap'
+                        ? 'Overlaps library'
+                        : cli.readWriteStatus === 'read-only'
+                          ? 'Read-only'
+                          : cli.readWriteStatus === 'unreachable'
+                            ? 'Unreachable'
+                            : 'Path missing'}
                   </StatusPill>
                   {cli.hardlinkReady !== null && (
                     <StatusPill tone={cli.hardlinkReady ? 'ok' : 'warn'}>
@@ -1296,8 +1332,14 @@ function CrossAppVerifierCard({
                     <strong>Completed:</strong>
                     <code>{d.remotePath}</code>
                     {d.mapped && <span>→ <code>{d.localPath}</code></span>}
-                    <StatusPill tone={d.status !== 'readable' ? 'bad' : d.writable === false ? 'warn' : 'ok'}>
-                      {d.status !== 'readable' ? 'Not found in Muse' : d.writable === false ? 'Read-only' : 'R/W ✓'}
+                    <StatusPill tone={d.status !== 'readable' || d.insideLibraryRoot ? 'bad' : d.writable === false ? 'warn' : 'ok'}>
+                      {d.insideLibraryRoot
+                        ? `Overlaps ${d.insideLibraryRoot}`
+                        : d.status !== 'readable'
+                          ? 'Not found in Muse'
+                          : d.writable === false
+                            ? 'Read-only'
+                            : 'R/W ✓'}
                     </StatusPill>
                   </div>
                 ))}
@@ -3474,6 +3516,9 @@ function DownloadsStep({
   const cliUrlTouchedRef = useRef(false);
 
   const [audit, setAudit] = useState<StorageAuditReport | null>(null);
+  const [stackReport, setStackReport] = useState<StackVerificationReport | null>(null);
+  const [selectedStackRoots, setSelectedStackRoots] = useState<Record<string, boolean>>({});
+  const [manualMediaPaths, setManualMediaPaths] = useState<Record<string, string>>({});
   const [auditError, setAuditError] = useState<string>();
   const [auditLoading, setAuditLoading] = useState(false);
   const auditReqRef = useRef(0);
@@ -3531,6 +3576,7 @@ function DownloadsStep({
     if (!folderCount && !clients.length) {
       auditReqRef.current += 1;
       setAudit(null);
+      setStackReport(null);
       setAuditError(undefined);
       setAuditLoading(false);
       return;
@@ -3539,9 +3585,24 @@ function DownloadsStep({
     setAuditError(undefined);
     setAuditLoading(true);
     try {
-      const r = await api<StorageAuditReport>('/system/storage-audit');
+      const [auditRes, stackRes] = await Promise.all([
+        api<StorageAuditReport>('/system/storage-audit'),
+        api<StackVerificationReport>('/system/verify-stack', { method: 'POST' }).catch(() => null),
+      ]);
       if (auditReqRef.current !== reqId) return;
-      setAudit(r);
+      setAudit(auditRes);
+      if (stackRes) {
+        setStackReport(stackRes);
+        setSelectedStackRoots((prev) => {
+          const next = { ...prev };
+          for (const loc of stackRes.mediaLocations) {
+            if (loc.musePath && !loc.alreadyRootFolder && next[loc.id] === undefined) {
+              next[loc.id] = true;
+            }
+          }
+          return next;
+        });
+      }
     } catch (err) {
       if (auditReqRef.current !== reqId) return;
       setAuditError((err as Error).message || 'Could not audit download clients and storage paths.');
@@ -3831,26 +3892,100 @@ function DownloadsStep({
     }
   };
 
+  const applyVerifiedMediaMappings = async (startStagedImports: boolean) => {
+    if (!stackReport || busy !== null) return;
+    setBusy('apply-stack');
+    try {
+      const addRootFolders: { path: string; kind: 'movie' | 'series' | 'music' }[] = [];
+      const mediaServerMappings: { serverId: string; from: string; to: string }[] = [];
+      const arrRootFolderMaps: { stagedId: string; remotePath: string; musePath: string }[] = [];
+      const downloadPathMappings: { clientId: string | null; remote: string; local: string }[] = [];
+
+      for (const loc of stackReport.mediaLocations) {
+        const effectiveMuse = (manualMediaPaths[loc.id]?.trim() || loc.musePath || '').trim();
+        if (!effectiveMuse) continue;
+        if (!loc.alreadyRootFolder && selectedStackRoots[loc.id] !== false) {
+          addRootFolders.push({ path: effectiveMuse, kind: loc.kind });
+        }
+        for (const ms of loc.mediaServers) {
+          if (effectiveMuse !== ms.remotePath && !ms.mapped) {
+            mediaServerMappings.push({ serverId: ms.serverId, from: effectiveMuse, to: ms.remotePath });
+          }
+        }
+        for (const arr of loc.arrApps) {
+          if (effectiveMuse !== arr.remotePath && !arr.mapped) {
+            arrRootFolderMaps.push({ stagedId: arr.stagedId, remotePath: arr.remotePath, musePath: effectiveMuse });
+          }
+        }
+      }
+      for (const cli of stackReport.downloadClients) {
+        for (const d of cli.directories) {
+          if (d.status !== 'readable' && d.suggestedMapping) {
+            downloadPathMappings.push({ clientId: cli.id, remote: d.suggestedMapping.remote, local: d.suggestedMapping.local });
+          }
+        }
+      }
+      const res = await api<{
+        rootsAdded: number;
+        serverMappingsSaved: number;
+        arrMapsUpdated: number;
+        downloadMappingsSaved: number;
+        stagedImportsStarted: number;
+      }>('/system/verify-stack/apply', {
+        json: { addRootFolders, mediaServerMappings, arrRootFolderMaps, downloadPathMappings, startStagedImports },
+      });
+      const parts: string[] = [];
+      if (res.rootsAdded > 0) parts.push(`${res.rootsAdded} library folder${res.rootsAdded === 1 ? '' : 's'} added`);
+      if (res.serverMappingsSaved > 0) parts.push(`${res.serverMappingsSaved} media server mapping${res.serverMappingsSaved === 1 ? '' : 's'}`);
+      if (res.arrMapsUpdated > 0) parts.push(`${res.arrMapsUpdated} *arr path map${res.arrMapsUpdated === 1 ? '' : 's'}`);
+      if (res.downloadMappingsSaved > 0) parts.push(`${res.downloadMappingsSaved} download mapping${res.downloadMappingsSaved === 1 ? '' : 's'}`);
+      if (res.stagedImportsStarted > 0) parts.push(`${res.stagedImportsStarted} import${res.stagedImportsStarted === 1 ? '' : 's'} started`);
+      toast(parts.length ? `Applied verified paths: ${parts.join(' · ')}.` : 'All verified mappings are already applied.');
+      onChanged();
+      await refreshAudit();
+    } catch (err) {
+      toast((err as Error).message || 'Could not apply verified mappings.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const editClientMeta = editingClient
     ? DOWNLOAD_CLIENTS.find((c) => c.id === editingClient.implementation.toLowerCase()) ?? { id: editingClient.implementation, name: editingClient.name, auth: 'user' as const, placeholder: 'http://127.0.0.1:8080' }
     : null;
 
-  const auditVerdict = audit?.summary.status;
+  const requiredFixes = audit?.requiredFixes ?? [];
+  const optionalOptimizations = audit?.optionalOptimizations ?? [];
+  const unmatchedMediaLocs = (stackReport?.mediaLocations ?? []).filter((l) => !l.musePath || !l.readable);
+  const readOnlyMediaLocs = (stackReport?.mediaLocations ?? []).filter((l) => l.readWriteStatus === 'read-only' || l.readWriteStatus === 'permission-denied');
+  const pendingMediaApply = Boolean(
+    stackReport && (
+      stackReport.mediaLocations.some((loc) => {
+        const eff = (manualMediaPaths[loc.id]?.trim() || loc.musePath || '').trim();
+        if (!eff) return false;
+        return (!loc.alreadyRootFolder && selectedStackRoots[loc.id] !== false)
+          || loc.mediaServers.some((ms) => eff !== ms.remotePath && !ms.mapped)
+          || loc.arrApps.some((a) => eff !== a.remotePath && !a.mapped);
+      })
+    ),
+  );
+  const totalRequiredCount = requiredFixes.length + unmatchedMediaLocs.length + readOnlyMediaLocs.length;
+  const hasBlockingErrors = requiredFixes.some((f) => f.severity === 'error') || unmatchedMediaLocs.length > 0 || readOnlyMediaLocs.length > 0;
   const pausedClientsCount = clients.filter((c) => !c.enabled).length;
   const auditBadgeText = auditLoading && !audit
     ? 'Checking…'
-    : auditVerdict === 'action-required'
-      ? `${audit?.summary.errors ?? 1} fix${(audit?.summary.errors ?? 1) === 1 ? '' : 'es'}`
-      : auditVerdict === 'warnings'
-        ? `${audit?.summary.warnings ?? 1} warn`
-        : auditVerdict === 'ready' && (clients.length > 0 || (audit?.mappings.length ?? 0) > 0)
+    : totalRequiredCount > 0
+      ? `${totalRequiredCount} fix${totalRequiredCount === 1 ? '' : 'es'}`
+      : pendingMediaApply
+        ? 'Apply'
+        : audit && (clients.length > 0 || audit.mappings.length > 0 || (stackReport?.mediaLocations.length ?? 0) > 0)
           ? 'Verified'
           : 'Audit';
-  const auditBadgeClass = auditVerdict === 'action-required'
+  const auditBadgeClass = hasBlockingErrors
     ? ' is-bad'
-    : auditVerdict === 'warnings'
+    : totalRequiredCount > 0 || pendingMediaApply
       ? ' is-warn'
-      : auditVerdict === 'ready' && (clients.length > 0 || (audit?.mappings.length ?? 0) > 0)
+      : audit && (clients.length > 0 || audit.mappings.length > 0 || (stackReport?.mediaLocations.length ?? 0) > 0)
         ? ' is-ok'
         : '';
 
@@ -4192,35 +4327,31 @@ function DownloadsStep({
         </div>
       )}
 
-      {/* TAB 3: Live Cross-App Verification, Storage, Path Mapping & Hardlink Audit */}
+      {/* TAB 3: Unified Required Fixes, Verified Paths, Path Mappings & Optional Optimizations */}
       {dlTab === 'audit' && (
         <div className="wizard-block">
-          <CrossAppVerifierCard
-            autoRun
-            onApplied={() => {
-              onChanged();
-              void refreshAudit();
-            }}
-          />
-
-          <div className="wizard-block-head" style={{ marginTop: 6 }}>
+          <div className="wizard-block-head">
             <div className="toolbar">
-              <strong style={{ fontSize: 15 }}>Detailed storage &amp; Docker audit</strong>
-              {auditVerdict && (
-                <StatusPill tone={auditVerdict === 'ready' ? 'ok' : auditVerdict === 'warnings' ? 'warn' : 'bad'}>
-                  {auditVerdict === 'ready' ? 'All checks passed' : auditVerdict === 'warnings' ? 'Warnings' : 'Action needed'}
+              <strong style={{ fontSize: 15 }}>Paths, permissions &amp; hardlinks</strong>
+              {audit && (
+                <StatusPill tone={hasBlockingErrors ? 'bad' : totalRequiredCount > 0 || pendingMediaApply ? 'warn' : 'ok'}>
+                  {totalRequiredCount > 0
+                    ? `${totalRequiredCount} required fix${totalRequiredCount === 1 ? '' : 'es'}`
+                    : pendingMediaApply
+                      ? 'Mappings ready to apply'
+                      : 'All verified ✓'}
                 </StatusPill>
               )}
             </div>
-            <button type="button" className="pill pill-glass pill-sm" disabled={auditLoading} onClick={() => void refreshAudit()}>
-              {auditLoading ? 'Auditing…' : 'Re-run audit'}
+            <button type="button" className="pill pill-white pill-sm" disabled={auditLoading || busy !== null} onClick={() => void refreshAudit()}>
+              {auditLoading ? 'Verifying…' : 'Re-verify all'}
             </button>
           </div>
 
           {!clients.length && !folderCount ? (
             <div className="wizard-subpanel">
               <p className="muted" style={{ margin: 0 }}>
-                Connect at least one download client first so Muse 360 can inspect its real download folders and verify hardlinks.
+                Connect at least one download client first so Muse 360 can inspect its real download folders and verify permissions.
               </p>
               <div className="toolbar">
                 <button type="button" className="pill pill-white pill-sm" onClick={() => setDlTab('clients')}>
@@ -4229,147 +4360,381 @@ function DownloadsStep({
               </div>
             </div>
           ) : auditLoading && !audit ? (
-            <p className="muted">Querying download client APIs, checking container mounts, and testing hardlinks…</p>
+            <p className="muted">Verifying media files across apps, querying download client APIs, and checking Read/Write permissions…</p>
           ) : auditError ? (
             <div className="callout callout-warn">
-              <strong>Couldn’t run storage &amp; downloader audit</strong>
+              <strong>Couldn’t verify paths &amp; download clients</strong>
               <small>{auditError}</small>
               <div className="toolbar">
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshAudit()}>Retry audit</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshAudit()}>Retry verification</button>
               </div>
             </div>
           ) : audit ? (
             <>
-              {auditVerdict === 'ready' && (audit.clients.some((c) => c.enabled) || audit.mappings.length > 0) && (
-                <div className="callout">
-                  <strong>Storage, downloader APIs &amp; hardlinks verified ✓</strong>
+              {/* 1. REQUIRED FIXES checklist (top of tab — exact full paths + 1-click fixes) */}
+              {totalRequiredCount > 0 ? (
+                <div className={`wizard-required-fixes${hasBlockingErrors ? ' is-bad' : ' is-warn'}`}>
+                  <div className="wizard-required-fixes-head">
+                    <div>
+                      <span className="wizard-required-kicker">REQUIRED FIXES ({totalRequiredCount})</span>
+                      <small className="muted">
+                        Complete these items so imports work reliably. Setup progress is saved automatically if you restart Docker.
+                      </small>
+                    </div>
+                  </div>
+                  <ol className="wizard-required-list">
+                    {requiredFixes.map((fix) => (
+                      <li key={fix.id} className={`wizard-required-item${fix.severity === 'error' ? ' is-bad' : ' is-warn'}`}>
+                        <div className="wizard-required-body">
+                          <div className="wizard-required-title">
+                            <span className="wizard-required-tag">REQUIRED FIX:</span>{' '}
+                            <strong>{fix.title}</strong>
+                          </div>
+                          <small className="wizard-required-instruction">{fix.instruction}</small>
+                          {fix.detail && <small className="muted">{fix.detail}</small>}
+                        </div>
+                        {fix.action && fix.action.kind !== 'manual' && (
+                          <div className="wizard-required-action">
+                            {fix.action.kind === 'remove-mapping' && (
+                              <button
+                                type="button"
+                                className="pill pill-brand pill-sm"
+                                disabled={busy !== null}
+                                onClick={() => void removePathMapping(fix.action!.kind === 'remove-mapping' ? fix.action!.mappingId : '')}
+                              >
+                                {busy === `mapping:${fix.action.mappingId}` ? 'Removing…' : fix.action.label}
+                              </button>
+                            )}
+                            {fix.action.kind === 'apply-mapping' && (
+                              <button
+                                type="button"
+                                className="pill pill-brand pill-sm"
+                                disabled={busy !== null}
+                                onClick={() => {
+                                  if (fix.action?.kind === 'apply-mapping') {
+                                    void savePathMapping(fix.action.clientId, fix.action.remote, fix.action.local);
+                                  }
+                                }}
+                              >
+                                {busy === 'mapping' ? 'Applying…' : fix.action.label}
+                              </button>
+                            )}
+                            {fix.action.kind === 'open-map-form' && (
+                              <button
+                                type="button"
+                                className="pill pill-white pill-sm"
+                                onClick={() => {
+                                  if (fix.action?.kind !== 'open-map-form') return;
+                                  setShowManualMapForm(true);
+                                  setMapClientId(fix.action.clientId);
+                                  setMapRemote(fix.action.remote);
+                                  setMappingError(null);
+                                  void loadMapBrowser();
+                                  setTimeout(() => mapRemoteInputRef.current?.focus(), 0);
+                                }}
+                              >
+                                {fix.action.label}
+                              </button>
+                            )}
+                            {fix.action.kind === 'edit-client' && (
+                              <button
+                                type="button"
+                                className="pill pill-brand pill-sm"
+                                onClick={() => {
+                                  const act = fix.action;
+                                  if (act?.kind !== 'edit-client') return;
+                                  const target = clients.find((c) => c.id === act.clientId);
+                                  setDlTab('clients');
+                                  if (target) openEditClient(target);
+                                }}
+                              >
+                                {fix.action.label}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </li>
+                    ))}
+
+                    {unmatchedMediaLocs.map((loc) => (
+                      <li key={`media-unmatched:${loc.id}`} className="wizard-required-item is-bad">
+                        <div className="wizard-required-body">
+                          <div className="wizard-required-title">
+                            <span className="wizard-required-tag">REQUIRED FIX:</span>{' '}
+                            <strong>Mount or map library “{loc.displayName}”</strong>
+                          </div>
+                          <small className="wizard-required-instruction">
+                            Muse could not find a local folder matching{' '}
+                            {[...loc.mediaServers.map((m) => m.remotePath), ...loc.arrApps.map((a) => a.remotePath)].join(', ')}.
+                            Enter its Muse container path in Media Libraries below, or mount it in Docker / Unraid.
+                          </small>
+                        </div>
+                      </li>
+                    ))}
+
+                    {readOnlyMediaLocs.map((loc) => (
+                      <li key={`media-ro:${loc.id}`} className="wizard-required-item is-bad">
+                        <div className="wizard-required-body">
+                          <div className="wizard-required-title">
+                            <span className="wizard-required-tag">REQUIRED FIX:</span>{' '}
+                            <strong>Grant Read/Write access to {loc.musePath ?? loc.displayName}</strong>
+                          </div>
+                          <small className="wizard-required-instruction">
+                            {loc.readWriteStatus === 'permission-denied'
+                              ? 'Muse was denied access to this library folder. Check PUID/PGID and folder permissions.'
+                              : 'This library folder is currently Read-only. Change the Docker / Unraid Access Mode to Read/Write.'}
+                          </small>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ) : (
+                <div className="wizard-verified-banner">
+                  <strong>All required paths &amp; permissions verified ✓</strong>
                   <small className="muted">
-                    Muse 360 can read every configured category folder and shares the same filesystem with your media library for instant hardlinks.
+                    Muse 360 has Read/Write access to every verified media library and download folder.
                   </small>
                 </div>
               )}
 
-              {audit.clients.filter((c) => c.enabled).length > 0 && (
-                <div className="wizard-audit-list">
-                  {audit.clients.filter((c) => c.enabled).map((c) => (
-                    <div key={c.id} className="wizard-subpanel settings-stack">
-                      <div className="subcard-head">
-                        <div className="toolbar">
-                          <strong>{c.name}</strong>
-                          <StatusPill tone={c.reachable ? 'ok' : 'bad'}>
-                            {c.reachable ? `Connected${c.version ? ` · ${c.version}` : ''}` : 'Unreachable'}
-                          </StatusPill>
-                          {c.freeSpaceBytes !== null && <small className="muted">{bytes(c.freeSpaceBytes)} free</small>}
-                        </div>
-                        <ClientCategoryTags categories={c.categories} fallback={c.category} />
-                      </div>
+              {stackReport && stackReport.warnings.length > 0 && (
+                <div className="callout callout-warn">
+                  <strong>Some apps couldn’t be sampled</strong>
+                  <small>{stackReport.warnings.join(' · ')}</small>
+                </div>
+              )}
 
-                      {c.directories.length > 0 && (
-                        <div className="wizard-audit-dirs">
+              {/* 2. Unified Media Libraries (from live file-signature verification) */}
+              {stackReport && stackReport.mediaLocations.length > 0 && (
+                <div className="wizard-verify-list">
+                  {stackReport.mediaLocations.map((loc) => {
+                    const bad = loc.readWriteStatus === 'missing' || loc.readWriteStatus === 'permission-denied';
+                    const ro = loc.readWriteStatus === 'read-only';
+                    const confLabel = loc.confidence === 'file-verified'
+                      ? `File-verified (${loc.matchedFiles} file${loc.matchedFiles === 1 ? '' : 's'})`
+                      : loc.confidence === 'folder-verified'
+                        ? `Folder-verified (${loc.matchedTitles.length} title${loc.matchedTitles.length === 1 ? '' : 's'})`
+                        : loc.confidence === 'docker-mount'
+                          ? 'Docker mount match'
+                          : loc.confidence === 'exact-path'
+                            ? 'Direct path'
+                            : 'Unmatched';
+                    return (
+                      <div key={loc.id} className={`wizard-verify-row${bad ? ' is-bad' : ro ? ' is-warn' : ''}`}>
+                        <div className="wizard-verify-row-head">
+                          <div className="wizard-verify-row-title">
+                            {loc.musePath && !loc.alreadyRootFolder && (
+                              <input
+                                type="checkbox"
+                                checked={selectedStackRoots[loc.id] !== false}
+                                onChange={(e) => setSelectedStackRoots((cur) => ({ ...cur, [loc.id]: e.target.checked }))}
+                                title="Add this folder as a Muse 360 library root"
+                              />
+                            )}
+                            <KindTag kind={loc.kind} />
+                            <strong>{loc.displayName}</strong>
+                            {loc.isCustomLibrary && !loc.alreadyRootFolder && (
+                              <StatusPill tone="info">Custom library</StatusPill>
+                            )}
+                            {loc.musePath ? <code>{loc.musePath}</code> : <small className="muted">Not matched inside Muse yet</small>}
+                          </div>
+                          <div className="wizard-verify-badges">
+                            <StatusPill tone={loc.confidence === 'unmatched' ? 'bad' : 'ok'}>{confLabel}</StatusPill>
+                            <StatusPill tone={loc.readWriteStatus === 'read-write' ? 'ok' : ro ? 'warn' : 'bad'}>
+                              {loc.readWriteStatus === 'read-write'
+                                ? 'R/W ✓'
+                                : ro
+                                  ? 'Read-only'
+                                  : loc.readWriteStatus === 'permission-denied'
+                                    ? 'No permission'
+                                    : 'Missing'}
+                            </StatusPill>
+                          </div>
+                        </div>
+                        {(loc.mediaServers.length > 0 || loc.arrApps.length > 0 || loc.matchedTitles.length > 0) && (
+                          <div className="wizard-verify-links">
+                            {loc.mediaServers.map((ms) => (
+                              <div key={`${ms.serverId}:${ms.remotePath}`} className="wizard-verify-link-line">
+                                <strong>{ms.serverName} ({ms.libraryName}):</strong>
+                                <code>{ms.remotePath}</code>
+                                {loc.musePath && ms.remotePath !== loc.musePath && (
+                                  <span>→ <code>{loc.musePath}</code> {ms.mapped ? '(mapped ✓)' : '(will map)'}</span>
+                                )}
+                              </div>
+                            ))}
+                            {loc.arrApps.map((arr) => (
+                              <div key={`${arr.stagedId}:${arr.remotePath}`} className="wizard-verify-link-line">
+                                <strong>{arr.label}:</strong>
+                                <code>{arr.remotePath}</code>
+                                {loc.musePath && arr.remotePath !== loc.musePath && (
+                                  <span>→ <code>{loc.musePath}</code> {arr.mapped ? '(mapped ✓)' : '(will remap)'}</span>
+                                )}
+                              </div>
+                            ))}
+                            {loc.matchedTitles.length > 0 && (
+                              <div className="wizard-verify-link-line">
+                                <span>Matched samples: {loc.matchedTitles.slice(0, 4).join(', ')}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {!loc.musePath && (
+                          <div className="wizard-inline-add">
+                            <input
+                              className="input-mono"
+                              value={manualMediaPaths[loc.id] ?? ''}
+                              onChange={(e) => setManualMediaPaths((cur) => ({ ...cur, [loc.id]: e.target.value }))}
+                              placeholder="Enter Muse container path (e.g. /data/media/cartoons)"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {(pendingMediaApply || (stackReport.summary.stagedImportsWaiting ?? 0) > 0) && (
+                    <div className="toolbar" style={{ justifyContent: 'flex-end' }}>
+                      {pendingMediaApply && (
+                        <button
+                          type="button"
+                          className="pill pill-white pill-sm"
+                          disabled={busy !== null || auditLoading}
+                          onClick={() => void applyVerifiedMediaMappings(false)}
+                        >
+                          {busy === 'apply-stack' ? 'Applying…' : 'Apply verified media mappings'}
+                        </button>
+                      )}
+                      {stackReport.summary.stagedImportsWaiting > 0 && (
+                        <button
+                          type="button"
+                          className="pill pill-brand pill-sm"
+                          disabled={busy !== null || auditLoading}
+                          onClick={() => void applyVerifiedMediaMappings(true)}
+                        >
+                          {busy === 'apply-stack'
+                            ? 'Applying & starting…'
+                            : `Start ${stackReport.summary.stagedImportsWaiting} staged import${stackReport.summary.stagedImportsWaiting === 1 ? '' : 's'} →`}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 3. Unified Download Clients (ONE compact card per client — no duplicates!) */}
+              {audit.clients.filter((c) => c.enabled).length > 0 && (
+                <div className="wizard-verify-list">
+                  {audit.clients.filter((c) => c.enabled).map((c) => {
+                    const hasBadDir = c.directories.some((d) => d.status !== 'readable' || Boolean(d.insideLibraryRoot));
+                    const hasRoDir = c.directories.some((d) => d.status === 'readable' && d.writable === false);
+                    const hasClientErr = !c.reachable || c.diagnostics.some((d) => d.severity === 'error');
+                    const clientTone = !c.reachable || hasBadDir || hasClientErr ? 'bad' : hasRoDir ? 'warn' : 'ok';
+                    const clientStatusText = !c.reachable
+                      ? 'Unreachable'
+                      : c.directories.some((d) => Boolean(d.insideLibraryRoot))
+                        ? 'Overlaps library'
+                        : c.directories.some((d) => d.status !== 'readable')
+                          ? 'Path missing'
+                          : hasRoDir
+                            ? 'Read-only'
+                            : hasClientErr
+                              ? 'Config fix needed'
+                              : 'Downloads R/W ✓';
+                    return (
+                      <div key={c.id} className={`wizard-verify-row${clientTone === 'bad' ? ' is-bad' : clientTone === 'warn' ? ' is-warn' : ''}`}>
+                        <div className="wizard-verify-row-head">
+                          <div className="wizard-verify-row-title">
+                            <strong>{c.name}</strong>
+                            <small className="muted">
+                              {c.implementation}
+                              {c.version ? ` · ${c.version}` : ''}
+                              {c.freeSpaceBytes !== null ? ` · ${bytes(c.freeSpaceBytes)} free` : ''}
+                            </small>
+                            <ClientCategoryTags categories={c.categories} fallback={c.category} />
+                          </div>
+                          <div className="wizard-verify-badges">
+                            <StatusPill tone={clientTone}>{clientStatusText}</StatusPill>
+                          </div>
+                        </div>
+
+                        <div className="wizard-verify-links">
                           {c.directories.map((d) => {
                             const okDir = d.status === 'readable' && !d.insideLibraryRoot;
-                            const pillTone = !okDir ? 'bad' : d.hardlinkStatus === 'different-filesystem' ? 'warn' : 'ok';
+                            const pillTone = !okDir ? 'bad' : d.writable === false ? 'warn' : 'ok';
                             const pillText = d.insideLibraryRoot
-                              ? 'Overlaps library'
+                              ? `Overlaps ${d.insideLibraryRoot}`
                               : d.status === 'permission-denied'
                                 ? 'Permission denied'
                                 : d.status !== 'readable'
                                   ? 'Not found in Muse'
-                                  : d.hardlinkStatus === 'same-filesystem'
-                                    ? 'Hardlink ready ✓'
-                                    : d.hardlinkStatus === 'different-filesystem'
-                                      ? 'Cross-volume copy'
-                                      : 'Readable ✓';
+                                  : d.writable === false
+                                    ? 'Read-only'
+                                    : d.hardlinkStatus === 'same-filesystem'
+                                      ? 'R/W · Hardlink ✓'
+                                      : 'R/W ✓';
                             return (
-                              <div key={`${d.remotePath}:${d.localPath}`} className="wizard-audit-dir-row">
-                                <div className="wizard-audit-dir-paths">
-                                  <StatusPill tone={pillTone}>{pillText}</StatusPill>
-                                  <span>
-                                    <code>{d.remotePath}</code>
-                                    {d.mapped && (
-                                      <>
-                                        <small className="muted"> → </small>
-                                        <code>{d.localPath}</code>
-                                      </>
-                                    )}
-                                  </span>
-                                </div>
-                                <div className="toolbar">
-                                  {d.status !== 'readable' && d.suggestedMapping && (
-                                    <button
-                                      type="button"
-                                      className="pill pill-brand pill-sm"
-                                      disabled={busy !== null}
-                                      onClick={() => void savePathMapping(c.id, d.suggestedMapping!.remote, d.suggestedMapping!.local)}
-                                    >
-                                      Apply ({d.suggestedMapping.remote} → {d.suggestedMapping.local})
-                                    </button>
-                                  )}
-                                  {d.status !== 'readable' && !d.suggestedMapping && (
-                                    <button
-                                      type="button"
-                                      className="pill pill-glass pill-sm"
-                                      onClick={() => {
-                                        setShowManualMapForm(true);
-                                        setMapClientId(c.id);
-                                        setMapRemote(d.remotePath);
-                                        setMappingError(null);
-                                        void loadMapBrowser();
-                                        mapRemoteInputRef.current?.focus();
-                                      }}
-                                    >
-                                      Map path…
-                                    </button>
-                                  )}
-                                </div>
+                              <div key={`${d.remotePath}:${d.localPath}`} className="wizard-verify-link-line">
+                                <strong>Completed:</strong>
+                                <code>{d.remotePath}</code>
+                                {d.mapped && <span>→ <code>{d.localPath}</code></span>}
+                                <StatusPill tone={pillTone}>{pillText}</StatusPill>
+                                {d.overlappingMapping && (
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    disabled={busy !== null}
+                                    onClick={() => void removePathMapping(d.overlappingMapping!.id)}
+                                  >
+                                    Remove bad mapping
+                                  </button>
+                                )}
+                                {d.status !== 'readable' && d.suggestedMapping && (
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    disabled={busy !== null}
+                                    onClick={() => void savePathMapping(c.id, d.suggestedMapping!.remote, d.suggestedMapping!.local)}
+                                  >
+                                    Apply ({d.suggestedMapping.remote} → {d.suggestedMapping.local})
+                                  </button>
+                                )}
                               </div>
                             );
                           })}
-                        </div>
-                      )}
-
-                      {c.diagnostics.length > 0 && (
-                        <div className="wizard-diag-list">
-                          {c.diagnostics.map((diag, i) => (
-                            <div
-                              key={`${diag.code}-${i}`}
-                              className={`callout${diag.severity === 'error' ? ' callout-bad' : diag.severity === 'warning' ? ' callout-warn' : ''}`}
-                            >
-                              <strong>{diag.title}</strong>
-                              <small>{diag.detail}{diag.suggestion ? ` ${diag.suggestion}` : ''}</small>
+                          {c.incompleteDirCheck && (
+                            <div className="wizard-verify-link-line">
+                              <strong>Temp / Incomplete:</strong>
+                              <code>{c.incompleteDirCheck.remotePath}</code>
+                              {c.incompleteDirCheck.mapped && <span>→ <code>{c.incompleteDirCheck.localPath}</code></span>}
+                              <StatusPill
+                                tone={
+                                  c.incompleteDirCheck.insideLibraryRoot
+                                    ? 'bad'
+                                    : c.incompleteDirCheck.sameFsAsComplete === false
+                                      ? 'warn'
+                                      : 'info'
+                                }
+                              >
+                                {c.incompleteDirCheck.insideLibraryRoot
+                                  ? `Overlaps ${c.incompleteDirCheck.insideLibraryRoot}!`
+                                  : c.incompleteDirCheck.sameFsAsComplete === true
+                                    ? 'Same drive as complete ✓'
+                                    : c.incompleteDirCheck.sameFsAsComplete === false
+                                      ? 'Different drive from complete'
+                                      : c.incompleteDirCheck.visibleInMuse
+                                        ? (c.incompleteDirCheck.writable ? 'R/W ✓' : 'Read-only')
+                                        : 'Client-only temp dir'}
+                              </StatusPill>
                             </div>
-                          ))}
+                          )}
                         </div>
-                      )}
-                    </div>
-                  ))}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
-              {audit.dockerRecommendations.length > 0 && (
-                <div className="wizard-docker-panel">
-                  <div className="subcard-head">
-                    <strong>Recommended {inContainer ? 'Docker / container' : 'storage'} fixes</strong>
-                    <StatusPill tone="info">Safe to restart</StatusPill>
-                  </div>
-                  <small className="muted">
-                    Update your volumes, restart Muse 360, and refresh — setup resumes right on this step.
-                  </small>
-                  {audit.dockerRecommendations.map((rec) => (
-                    <div key={rec.id} className={`callout${rec.severity === 'error' ? ' callout-bad' : rec.severity === 'warning' ? ' callout-warn' : ''}`}>
-                      <strong>{rec.title}</strong>
-                      <small>{rec.detail}</small>
-                      {rec.composeSnippet && (
-                        <div style={{ marginTop: 8 }}>
-                          <CopyBox value={rec.composeSnippet} label="Docker Compose snippet" />
-                        </div>
-                      )}
-                      {rec.unraidHint && <small className="muted" style={{ marginTop: 4 }}>{rec.unraidHint}</small>}
-                    </div>
-                  ))}
-                </div>
-              )}
-
+              {/* 4. Path Mappings (compact strip + inline Add form) */}
               <div className="wizard-subpanel settings-stack">
                 <div className="subcard-head">
                   <strong>Path mappings{audit.mappings.length > 0 ? ` (${audit.mappings.length})` : ''}</strong>
@@ -4384,31 +4749,36 @@ function DownloadsStep({
 
                 {audit.mappings.length > 0 && (
                   <div className="wizard-folder-list">
-                    {audit.mappings.map((m) => (
-                      <div key={m.id} className={`wizard-folder-row${!m.probe.readable ? ' is-bad' : m.hardlinkStatus === 'copy-warning' ? ' is-warn' : ''}`}>
-                        <div className="wizard-folder-main">
-                          <StatusPill tone={!m.probe.readable ? 'bad' : m.hardlinkStatus === 'copy-warning' ? 'warn' : 'ok'}>
-                            {!m.probe.readable
-                              ? (m.probe.status === 'permission-denied' ? 'Permission denied' : 'Not found')
-                              : m.hardlinkStatus === 'hardlink-ready'
-                                ? 'Hardlink ready'
-                                : m.hardlinkStatus === 'copy-warning'
-                                  ? 'Cross-volume'
-                                  : 'Readable'}
-                          </StatusPill>
-                          <small className="muted">{m.clientName}</small>
-                          <code>{m.remote} → {m.local}</code>
+                    {audit.mappings.map((m) => {
+                      const isBad = !m.probe.readable || Boolean(m.overlapsLibraryRoot);
+                      return (
+                        <div key={m.id} className={`wizard-folder-row${isBad ? ' is-bad' : ''}`}>
+                          <div className="wizard-folder-main">
+                            <StatusPill tone={isBad ? 'bad' : m.hardlinkStatus === 'hardlink-ready' ? 'ok' : 'info'}>
+                              {m.overlapsLibraryRoot
+                                ? 'Overlaps library'
+                                : !m.probe.readable
+                                  ? (m.probe.status === 'permission-denied' ? 'Permission denied' : 'Not found')
+                                  : m.hardlinkStatus === 'hardlink-ready'
+                                    ? 'Hardlink ready'
+                                    : m.hardlinkStatus === 'copy-warning'
+                                      ? 'Readable (copy)'
+                                      : 'Readable'}
+                            </StatusPill>
+                            <small className="muted">{m.clientName}</small>
+                            <code>{m.remote} → {m.local}</code>
+                          </div>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            disabled={busy !== null}
+                            onClick={() => void removePathMapping(m.id)}
+                          >
+                            {busy === `mapping:${m.id}` ? 'Removing…' : 'Remove'}
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          className="link-btn"
-                          disabled={busy !== null}
-                          onClick={() => void removePathMapping(m.id)}
-                        >
-                          {busy === `mapping:${m.id}` ? 'Removing…' : 'Remove'}
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -4550,6 +4920,25 @@ function DownloadsStep({
                   </>
                 )}
               </div>
+
+              {/* 5. Optional optimizations (collapsed by default so non-blocking notes never clutter the screen) */}
+              {optionalOptimizations.length > 0 && (
+                <details className="wizard-optional-details">
+                  <summary>
+                    <span>Optional optimizations &amp; notes ({optionalOptimizations.length})</span>
+                    <small className="muted">Non-blocking — your setup works as-is</small>
+                  </summary>
+                  <div className="wizard-optional-body">
+                    {optionalOptimizations.map((opt) => (
+                      <div key={opt.id} className="wizard-optional-item">
+                        <strong>{opt.title}</strong>
+                        <small className="muted">{opt.detail}</small>
+                        {opt.unraidHint && <small className="muted">{opt.unraidHint}</small>}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
             </>
           ) : null}
         </div>

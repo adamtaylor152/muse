@@ -593,3 +593,74 @@ test('Multi-category inspect resolves every category dir and availableCategories
   assert.equal(missingDiags.length, 1);
   assert.match(missingDiags[0]!.title, /missing-cat/);
 });
+
+test('qBittorrent and NZBGet resolve relative category savePath/DestDir against default download dir', async () => {
+  const qbtStub = stubFetch((req) => {
+    const u = new URL(req.url);
+    if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=1; Path=/' } });
+    if (u.pathname.endsWith('/app/version')) return new Response('v5.1.4');
+    if (u.pathname.endsWith('/app/webapiVersion')) return new Response('2.11.4');
+    if (u.pathname.endsWith('/app/preferences')) {
+      return json({
+        save_path: '/downloads/torrents',
+        temp_path_enabled: true,
+        temp_path: 'incomplete',
+        auto_tmm_enabled: true,
+      });
+    }
+    if (u.pathname.endsWith('/torrents/categories')) {
+      return json({
+        movies: { name: 'movies', savePath: 'movies' },
+        tv: { name: 'tv', savePath: './tv' },
+        lidarr: { name: 'lidarr', savePath: 'lidarr' },
+        abs: { name: 'abs', savePath: '/custom/abs' },
+      });
+    }
+    if (u.pathname.endsWith('/transfer/info')) return json({ connection_status: 'connected' });
+    if (u.pathname.endsWith('/sync/maindata')) return json({ server_state: { free_space_on_disk: 500 * 1024 * 1024 * 1024 } });
+    return new Response('', { status: 404 });
+  });
+
+  const qbt = new QBittorrentClient({ url: 'http://qbt:8080', username: 'admin', password: 'pw', fetch: qbtStub.fetch });
+  const qbtInfo = await qbt.inspect(['movies', 'tv', 'lidarr']);
+  assert.deepEqual(qbtInfo.categoryDirs, {
+    movies: '/downloads/torrents/movies',
+    tv: '/downloads/torrents/tv',
+    lidarr: '/downloads/torrents/lidarr',
+    abs: '/custom/abs',
+  });
+  assert.deepEqual(qbtInfo.downloadDirs, [
+    '/downloads/torrents/movies',
+    '/downloads/torrents/tv',
+    '/downloads/torrents/lidarr',
+    '/downloads/torrents',
+  ]);
+  assert.equal(qbtInfo.incompleteDownloadDir, '/downloads/torrents/incomplete');
+
+  const nzbStub = stubFetch(async (req) => {
+    const { method } = await req.json();
+    if (method === 'version') return json({ result: '24.3' });
+    if (method === 'status') return json({ result: { DownloadPaused: false, FreeDiskSpaceMB: 50_000, NewsServers: [{ ID: 1, Active: true }] } });
+    if (method === 'config') {
+      return json({
+        result: [
+          { Name: 'DestDir', Value: '/downloads/complete' },
+          { Name: 'AppendCategoryDir', Value: 'yes' },
+          { Name: 'Category1.Name', Value: 'movies' },
+          { Name: 'Category1.DestDir', Value: 'movies' },
+          { Name: 'Category2.Name', Value: 'tv' },
+          { Name: 'Category2.DestDir', Value: '/abs/tv' },
+        ],
+      });
+    }
+    return json({ result: null });
+  });
+
+  const ng = new NzbgetClient({ url: 'http://nzbget:6789', username: 'u', password: 'p', fetch: nzbStub.fetch });
+  const ngInfo = await ng.inspect(['movies', 'tv']);
+  assert.deepEqual(ngInfo.categoryDirs, {
+    movies: '/downloads/complete/movies',
+    tv: '/abs/tv',
+  });
+  assert.deepEqual(ngInfo.downloadDirs, ['/downloads/complete/movies', '/abs/tv', '/downloads/complete']);
+});

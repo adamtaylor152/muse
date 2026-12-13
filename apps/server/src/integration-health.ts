@@ -15,7 +15,7 @@ import {
 import type { JellyfinServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { allClientCategories, clientCategories, clientFor, clientOptions, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
+import { allClientCategories, clientCategories, clientFor, clientOptions, findMatchingPathMapping, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
 import type { ClientCategories } from './config.ts';
 import { can } from './auth.ts';
 import { detectDockerSocketInfo } from './docker-discovery.ts';
@@ -34,6 +34,12 @@ export type DirectoryCheck = {
   errorCode?: string;
   hardlinkStatus: 'same-filesystem' | 'different-filesystem' | 'unknown';
   insideLibraryRoot?: string;
+  overlappingMapping?: {
+    id: string;
+    remote: string;
+    local: string;
+    fallbackLocal?: string;
+  };
   suggestedMapping?: { remote: string; local: string };
 };
 
@@ -179,6 +185,7 @@ export async function checkClientDirectories(
   const inContainer = isRunningInContainer();
 
   for (const remotePath of uniqueDirs) {
+    const matchedMapping = findMatchingPathMapping(mappings, clientRow.id, remotePath);
     const localPath = mapPath(mappings, clientRow.id, remotePath);
     const mapped = localPath !== remotePath;
 
@@ -236,7 +243,8 @@ export async function checkClientDirectories(
         const parentStat = mapped && parentDir && parentDir !== '/' && parentDir !== localPath
           ? await access(parentDir, fsConstants.R_OK).then(() => stat(parentDir), () => null)
           : null;
-        if (parentStat?.isDirectory()) {
+        const parentOverlap = rootStats.find((r) => isPathInside(r.path, resolvePath(localPath)) || isPathInside(resolvePath(localPath), r.path));
+        if (parentStat?.isDirectory() && !parentOverlap) {
           const pDev = Number(parentStat.dev);
           const parentWritable = await access(parentDir, fsConstants.W_OK).then(() => true, () => false);
           let hardlinkStatus: DirectoryCheck['hardlinkStatus'] = 'unknown';
@@ -299,13 +307,46 @@ export async function checkClientDirectories(
     }
     const resolvedLocal = resolvePath(localPath);
     const overlap = rootStats.find((r) => isPathInside(r.path, resolvedLocal) || isPathInside(resolvedLocal, r.path));
+    let overlappingMapping: DirectoryCheck['overlappingMapping'];
     if (overlap) {
+      if (matchedMapping) {
+        const withoutBad = mappings.filter((m) => m.id !== matchedMapping.id);
+        const fallbackPath = mapPath(withoutBad, clientRow.id, remotePath);
+        const fallbackResolved = resolvePath(fallbackPath);
+        const fallbackOverlaps = rootStats.some((r) => isPathInside(r.path, fallbackResolved) || isPathInside(fallbackResolved, r.path));
+        let fallbackLocal: string | undefined;
+        if (!fallbackOverlaps) {
+          const fallbackOk = await access(fallbackPath, fsConstants.R_OK)
+            .then(() => stat(fallbackPath).then((s) => s.isDirectory()), () => false);
+          if (fallbackOk) {
+            fallbackLocal = fallbackPath;
+          } else {
+            const parent = dirname(fallbackPath);
+            const parentOk = parent && parent !== '/' && parent !== fallbackPath
+              ? await access(parent, fsConstants.R_OK).then(() => stat(parent).then((s) => s.isDirectory()), () => false)
+              : false;
+            if (parentOk) fallbackLocal = fallbackPath;
+          }
+        }
+        overlappingMapping = {
+          id: matchedMapping.id,
+          remote: matchedMapping.remote,
+          local: matchedMapping.local,
+          ...(fallbackLocal ? { fallbackLocal } : {}),
+        };
+      }
       diagnostics.push({
         code: 'download-dir-inside-library',
         severity: 'error',
-        title: `${clientRow.name}’s download folder overlaps a library root folder`,
-        detail: `${localPath} overlaps library folder ${overlap.path} (${overlap.kind}). Downloading directly into a library folder causes media servers to scan incomplete files and breaks clean imports.`,
-        suggestion: 'Keep downloads in a separate folder (e.g. /data/downloads) alongside your library folders (e.g. /data/media).',
+        title: overlappingMapping
+          ? `Bad path mapping sends ${clientRow.name} downloads into a library folder`
+          : `${clientRow.name}’s download folder overlaps a library root folder`,
+        detail: overlappingMapping
+          ? `Path mapping ${overlappingMapping.remote} → ${overlappingMapping.local} maps ${remotePath} to ${localPath}, which overlaps library folder ${overlap.path} (${overlap.kind}).`
+          : `${localPath} overlaps library folder ${overlap.path} (${overlap.kind}). Downloading directly into a library folder causes media servers to scan incomplete files and breaks clean imports.`,
+        suggestion: overlappingMapping
+          ? `Remove the path mapping ${overlappingMapping.remote} → ${overlappingMapping.local}${overlappingMapping.fallbackLocal ? ` so ${remotePath} resolves to ${overlappingMapping.fallbackLocal}` : ''}.`
+          : 'Keep downloads in a separate folder (e.g. /data/downloads) alongside your library folders (e.g. /data/media).',
       });
     }
 
@@ -341,6 +382,7 @@ export async function checkClientDirectories(
       writable,
       hardlinkStatus,
       ...(overlap ? { insideLibraryRoot: overlap.path } : {}),
+      ...(overlappingMapping ? { overlappingMapping } : {}),
     });
   }
 
