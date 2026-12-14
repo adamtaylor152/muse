@@ -1,5 +1,6 @@
 // Watchlists: what each person means to watch. Added in MUSE or on Plex, kept in step both ways while Plex is linked,
 // and (for people who turn it on) turned into requests.
+import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
 import type { Tmdb } from '@muse/metadata';
 import { HttpError, plexMatch, plexWatchlistCheck, plexWatchlistSet, type Fetch } from '@muse/mediaserver';
@@ -107,7 +108,7 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
         await syncTraktWatchlist(db, t, u.user_id);
         await resolve(db, `watchlist-trakt:${u.user_id}`);
       } catch (err) {
-        await raise(db, { kind: 'watchlist', title: `Can’t reach ${u.username}’s Trakt watchlist`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist-trakt:${u.user_id}` });
+        await raise(db, { kind: 'watchlist', title: `Can’t reach ${u.username}’s Trakt watchlist`, cause: err, detail: explainFailure(err, 'trakt'), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist-trakt:${u.user_id}` });
       }
     }
   }
@@ -121,7 +122,7 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
       await resolve(db, `watchlist:${u.id}`);
     } catch (err) {
       if (!(err instanceof HttpError) && !(err instanceof TypeError)) throw err; // TypeError: plex.tv unreachable
-      await raise(db, { kind: 'watchlist', title: `Can’t reach ${u.username}’s Plex watchlist`, detail: `${(err as Error).message}. Signing in with Plex again usually fixes this.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist:${u.id}` });
+      await raise(db, { kind: 'watchlist', title: `Can’t reach ${u.username}’s Plex watchlist`, cause: err, detail: explainFailure(err, 'plex-user'), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `watchlist:${u.id}` });
     }
   }
   if (!tmdb) return;

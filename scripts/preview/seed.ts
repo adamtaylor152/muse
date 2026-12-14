@@ -27,6 +27,9 @@ import { coreHandlers } from '../../apps/server/src/worker.ts';
 
 const pg = createRequire(new URL('../../apps/server/package.json', import.meta.url))('pg') as typeof import('pg').default;
 if (!process.env.DATABASE_URL) throw new Error('Run with --env-file=.env');
+// The preview seals its stand-in tokens with its own fixed key, the same one the "preview-server" launch config sets,
+// so the database opens on any checkout whatever secret.key this machine has. Nothing real is sealed with it.
+process.env.MUSE_SECRET_KEY = 'muse-preview-throwaway-secret-key';
 const ROOT = resolve(import.meta.dirname, '../../.preview');
 const FAKES = 'http://127.0.0.1:4180';
 const GB = 1024 ** 3;
@@ -107,7 +110,8 @@ await db.query(`insert into root_folder (path, kind) values ($1, 'movie'), ($2, 
 await db.query(
   `insert into indexer (name, implementation, settings, priority) values
      ('Usenet Central', 'newznab', $1, 10), ('Open Tracker', 'torznab', $2, 25)`,
-  [{ url: `${FAKES}/newznab`, apiKey: 'preview' }, { url: `${FAKES}/torznab`, apiKey: 'preview' }],
+  // The full /api path: the server takes a URL ending in /newznab or /torznab as the endpoint itself and adds nothing.
+  [{ url: `${FAKES}/newznab/api`, apiKey: 'preview' }, { url: `${FAKES}/torznab/api`, apiKey: 'preview' }],
 );
 await db.query(
   `insert into download_client (name, implementation, settings, category) values ('SABnzbd', 'sabnzbd', $1, 'muse'), ('qBittorrent', 'qbittorrent', $2, 'muse')`,

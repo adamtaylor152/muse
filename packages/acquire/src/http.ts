@@ -19,8 +19,9 @@ export async function send(fetchFn: FetchFn, url: string, init: RequestInit = {}
     return await fetchFn(url, { signal: AbortSignal.timeout(TIMEOUT_MS), ...init });
   } catch (e) {
     const name = (e as { name?: string }).name;
-    if (name === 'TimeoutError' || name === 'AbortError') throw new Error(`Timed out waiting for ${hostPort(url)}`);
-    throw new Error(`Can't reach ${hostPort(url)}`);
+    // `cause` keeps the real reason (refused, unknown host, certificate) for whoever explains this to a person.
+    if (name === 'TimeoutError' || name === 'AbortError') throw new Error(`Timed out waiting for ${hostPort(url)}`, { cause: e });
+    throw new Error(`Can't reach ${hostPort(url)}`, { cause: e });
   }
 }
 

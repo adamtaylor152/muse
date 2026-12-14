@@ -1,4 +1,5 @@
 import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, normalizeClientCategories, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
+import { explainFailure } from './explain.ts';
 import { jackettIndexers, prowlarrInspect, type IndexerRelease } from '@muse/acquire';
 import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
@@ -58,11 +59,11 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
           ).catch(() => undefined);
           await recordIndexerOutcome(db, r.id, { ok: true, latencyMs: lat }).catch(() => undefined);
         }
-        return res;
+        return res.ok ? res : { ...res, error: explainFailure(res.error, r.implementation, r.name) };
       }
       const report = await auditDownloadClient(db, { ...r, enabled: true }, f);
       if (!report.reachable) {
-        return { ok: false as const, error: report.error ?? `Can’t reach ${r.name}` };
+        return { ok: false as const, error: explainFailure(report.error ?? '', r.implementation, r.name) };
       }
       return {
         ok: true as const,
@@ -82,7 +83,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
         },
       };
     } catch (err) {
-      return { ok: false as const, error: (err as Error).message };
+      return { ok: false as const, error: explainFailure(err, r.implementation, r.name) };
     }
   };
   const cols = table === 'indexer' ? 'id, name, implementation, settings, options, enabled, priority, last_ok_at as "lastOkAt", last_error as "lastError", latency_ms as "latencyMs", failures, disabled_until as "disabledUntil"' : 'id, name, implementation, settings, options, enabled, category';
@@ -278,10 +279,10 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
           };
         }
         const res = await cli.test();
-        if (!res.ok) return reply.code(400).send({ error: res.error });
+        if (!res.ok) return reply.code(400).send({ error: explainFailure(res.error, impl) });
         return { ok: true, version: res.version ?? null, categories: [], categoryDirs: {}, suggested: {}, defaultDownloadDir: null, diagnostics: res.warnings ?? [] };
       } catch (err) {
-        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+        return reply.code(400).send({ error: explainFailure(err, impl) });
       }
     });
   }

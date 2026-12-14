@@ -373,7 +373,6 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   };
   const filtered = JSON.stringify(f) !== JSON.stringify(NO_FILTERS);
   const title = { movie: 'Movies', tv: 'TV', music: 'Music' }[type];
-  const kicker = { movie: 'Library · Films', tv: 'Library · Series', music: 'Library · Audio' }[type];
   const noun = type === 'movie' ? 'movie' : type === 'music' ? 'music' : 'TV';
   const loading = !offline && (!c || (!sample && !page));
   const emptyText = filtered ? 'Nothing matches these filters. Clear them to see everything.'
@@ -383,7 +382,6 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
     <div className="page">
       <div className="page-head">
         <div className="page-title-block">
-          <span className={`page-kicker kicker-${type}`}>{kicker}</span>
           <h1 className="page-title">{title}</h1>
         </div>
         {type === 'movie' && !offline && (
@@ -769,7 +767,6 @@ function AnimeWatchOrderSection({ data, onChanged }: { data?: AnimeRelationsData
     <section className="title-band anime-band" aria-labelledby="anime-order-heading">
       <div className="band-head">
         <div className="band-title-group">
-          <span className="section-kicker">Anime · Franchise &amp; watch order</span>
           <h2 id="anime-order-heading">Watch order &amp; AniList</h2>
         </div>
         {hasMeta && (
@@ -1001,7 +998,6 @@ export function Title() {
       {info && (
         <section className="title-section about" aria-labelledby="about-title">
           <div className="band-title-group">
-            <span className="section-kicker">Details · Reference</span>
             <h2 id="about-title">About</h2>
           </div>
           <div className={info.watch || info.links.length > 0 ? 'about-bento' : 'about-bento about-bento-single'}>
@@ -1100,7 +1096,6 @@ function SeasonPicker({ tmdbId, title, seasons, canRequest, can4k }: { tmdbId: n
 
   return (
     <section className="title-section seasons" aria-labelledby="seasons-title">
-      <span className="section-kicker">TV · Seasons</span>
       <h2 id="seasons-title">Seasons</h2>
       <ul>
         {seasons.map((s) => {

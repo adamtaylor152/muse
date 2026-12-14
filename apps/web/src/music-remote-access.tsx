@@ -139,7 +139,6 @@ export function RemoteAccessCard({ onUpdated }: { onUpdated?: () => void }) {
     <section className="card" style={{ padding: '1.15rem 1.25rem', marginBottom: '1.25rem', display: 'grid', gap: '1rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <span className="page-kicker kicker-music">Away From Home · Direct Self-Hosted</span>
           <h2 style={{ margin: '2px 0 0', fontSize: 19 }}>Remote Access (WAN / Cellular)</h2>
           <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
             Stream your lossless library anywhere using your own reverse proxy, Tailscale, or Cloudflare Tunnel.

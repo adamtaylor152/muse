@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type pg from 'pg';
+import { sanitizeErrorMessage } from './secrets.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type HandlerMeta = { attempts: number; maxAttempts: number };
@@ -110,14 +111,53 @@ export async function logActivity(db: Db, a: { kind: string; message: string; wo
 export type AttentionAction = { label: string; action: string; payload?: Record<string, unknown> };
 export const healthHook: { onRaise?: (db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info' }) => void } = {};
 
-export async function raise(db: Db, a: { kind: string; title: string; detail?: string; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
+/**
+ * What a person reads in Needs attention. Callers pass error messages straight through, and the HTTP clients'
+ * read `HTTP 401 for https://host/path?query: {"Error":…}`: say which service answered and how, and drop the URL
+ * and the response body. The log keeps the original.
+ */
+export function plainDetail(detail: string) {
+  return detail
+    .replace(/HTTP (\d{3}) for (https?:\/\/\S+?): ([{[<].*[}\]>]|[{[<].*$)?/s, (_m, code: string, url: string, markup?: string) => {
+      const status = Number(code);
+      let host = 'The service';
+      try { host = new URL(url).hostname; } catch { /* keep the generic name */ }
+      const what = status === 401 || status === 403 ? 'rejected the sign-in'
+        : status === 404 ? 'couldn’t find what was asked for'
+        : status === 429 ? 'is limiting requests'
+        : status >= 500 ? 'had a problem of its own'
+        : 'answered with an error';
+      // A plain-text body is usually the service's own explanation: keep it after a colon.
+      return `${host} ${what} (HTTP ${status})${markup === undefined ? ': ' : ''}`;
+    })
+    .replace(/: (?=\.|$)/, '');
+}
+
+/**
+ * The original error as it may be logged: the status, address and wording, but never the response body. A body is another
+ * machine's text in any format (JSON, XML, HTML) and can echo credentials under any name, so it is cut, not filtered.
+ */
+export function diagnostic(cause: unknown) {
+  // An HTTP error object is rebuilt from its status and address, so no part of the body is used whatever its format.
+  const http = cause as { status?: unknown; url?: unknown } | null;
+  if (typeof http?.status === 'number' && typeof http.url === 'string') return sanitizeErrorMessage(`HTTP ${http.status} for ${http.url} [response body omitted]`, 400);
+  // Text only: cut everything after an HTTP status (and its address), and anything that starts like JSON, XML or HTML.
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '');
+  return sanitizeErrorMessage(raw
+    .replace(/(\bHTTP \d{3} for \S+?):(?=\s|$).*$/s, '$1 [response body omitted]')
+    .replace(/(\(HTTP \d{3}\)|\bHTTP \d{3}):.*$/s, '$1 [response body omitted]')
+    .replace(/\s*(?:\{|<|\[\s*[{"\d]).*$/s, ' [response body omitted]'), 400);
+}
+
+/** `cause` is the original error behind a detail that was rewritten for people: it goes to the log (secrets removed), never to the alert. */
+export async function raise(db: Db, a: { kind: string; title: string; detail?: string; cause?: unknown; workId?: string | null; tone?: 'problem' | 'info'; actions?: AttentionAction[]; dedupeKey: string }) {
   await db.query(
     `insert into attention (kind, tone, work_id, title, detail, actions, dedupe_key) values ($1, $2, $3, $4, $5, $6, $7)
      on conflict (dedupe_key) do update set title = excluded.title, detail = excluded.detail, actions = excluded.actions, resolved_at = null`,
-    [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, a.detail ?? '', JSON.stringify(a.actions ?? []), a.dedupeKey],
+    [a.kind, a.tone ?? 'problem', a.workId ?? null, a.title, plainDetail(a.detail ?? ''), JSON.stringify(a.actions ?? []), a.dedupeKey],
   );
   publish('attention', { dedupeKey: a.dedupeKey });
-  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, a.detail ? `${a.title} — ${a.detail}` : a.title);
+  logHook.record?.(a.tone === 'info' ? 'warn' : 'error', `attention:${a.kind}`, `${a.detail ? `${a.title} — ${a.detail}` : a.title}${a.cause ? ` (original error: ${diagnostic(a.cause)})` : ''}`);
   if (a.tone !== 'info') healthHook.onRaise?.(db, a);
 }
 

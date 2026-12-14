@@ -181,7 +181,6 @@ export function Settings() {
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
       <div className="page-title-block">
-        <span className="page-kicker">System · Configuration</span>
         <h1 className="page-title">Settings</h1>
       </div>
       <div className="settings-grid">

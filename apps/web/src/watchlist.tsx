@@ -88,7 +88,6 @@ export function WatchlistPage() {
     <div className="page">
       <div className="page-head">
         <div className="page-title-block">
-          <span className="page-kicker">Library · Saved</span>
           <h1 className="page-title">Watchlist</h1>
         </div>
         <div className="chips" role="tablist" aria-label="Saved media">

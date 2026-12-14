@@ -1866,7 +1866,7 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
   );
 }
 
-export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline = false }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean; inline?: boolean }) {
+export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline = false, hideTrack = false }: { track: PlayableTrack; currentTimeSec: number; isFullTrack: boolean; inline?: boolean; /** The caller shows the title and artist itself. */ hideTrack?: boolean }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const qs = useMemo(() => new URLSearchParams({
@@ -2000,12 +2000,14 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
     <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer'} role="region" aria-label={`Lyrics for ${track.title}`}>
       <div className="lyrics-drawer-head">
         <div>
-          <strong>{track.title}</strong>
+          {!hideTrack && <strong>{track.title}</strong>}
           <small className="muted">
-            {' · '}{track.artist}
-            {hasWordSync ? ' · Word-synced ELRC' : parsed.length > 0 ? ' · Synced lyrics' : ''}
-            {lyrics?.source === 'local' ? ' · Local .lrc' : ''}
-            {offsetUnavailable ? ' · Sync offset unavailable' : ''}
+            {[
+              !hideTrack && `${' '}· ${track.artist}`,
+              hasWordSync ? 'Word-synced ELRC' : parsed.length > 0 ? 'Synced lyrics' : '',
+              lyrics?.source === 'local' ? 'Local .lrc' : '',
+              offsetUnavailable ? 'Sync offset unavailable' : '',
+            ].filter(Boolean).join(' · ')}
           </small>
         </div>
         <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -3778,7 +3780,6 @@ export function ArtistConcertsBand({ mbid, artistName }: { mbid: string; artistN
     <section className="title-band" aria-labelledby="concerts-heading">
       <div className="band-head">
         <div className="band-title-group">
-          <span className="section-kicker kicker-music">Music · Live</span>
           <div className="band-title-row">
             <h2 id="concerts-heading">Upcoming shows</h2>
             <span className="band-meta muted">{data?.upcomingCount ?? shows.length} scheduled for {artistName}</span>
@@ -4042,7 +4043,6 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
         <div className="panel song-lyrics-card">
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <div>
-              <span className="section-kicker kicker-music">Lyrics · LRCLIB</span>
               <h3 style={{ margin: '0.15rem 0 0' }}>Lyrics</h3>
             </div>
             <div className="row-actions">
@@ -4092,7 +4092,6 @@ export function SongLyricsAndCredits({ artistName, title, albumTitle, lengthMs, 
 
         {credits.length > 0 && (
           <div className="panel song-credits-card">
-            <span className="section-kicker kicker-music">Credits · MusicBrainz</span>
             <h3 style={{ margin: '0.15rem 0 0.75rem' }}>Credits</h3>
             <dl className="credits-list">
               {[...Map.groupBy(credits, (c) => c.role).entries()].slice(0, 12).map(([role, people]) => (

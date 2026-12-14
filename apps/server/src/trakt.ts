@@ -1,6 +1,7 @@
 // Trakt for each person: signing in (OAuth 2.0 + PKCE via the MUSE aggregator's callback relay, with device-code
 // fallback for older aggregators), their own lists, watchlist and recommendations read straight from Trakt with their
 // token, and their watchlist kept in step.
+import { explainFailure } from './explain.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Aggregator } from '@muse/cache';
 import { cachedJson } from '@muse/cache';
@@ -512,7 +513,7 @@ export async function sendAllTraktHistory(db: pg.Pool, t: TraktClient) {
         await raise(db, { kind: 'watchlist', title: `Trakt didn’t recognise ${missing.length} of ${u.username}’s plays`, detail: `Not added to their Trakt history: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.`, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt-history-missing:${u.user_id}` });
       }
     } catch (err) {
-      await raise(db, { kind: 'watchlist', title: `Can’t send ${u.username}’s plays to Trakt`, detail: (err as Error).message, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt-history:${u.user_id}` });
+      await raise(db, { kind: 'watchlist', title: `Can’t send ${u.username}’s plays to Trakt`, cause: err, detail: explainFailure(err, 'trakt'), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `trakt-history:${u.user_id}` });
     }
   }
 }

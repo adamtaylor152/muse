@@ -90,7 +90,6 @@ export function Credits() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">About · Sources</span>
         <h1 className="page-title">Credits</h1>
       </div>
       <p className="muted">Muse 360 builds on these sources. Thank you to everyone who keeps them going.</p>

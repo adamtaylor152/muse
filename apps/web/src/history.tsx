@@ -163,23 +163,15 @@ function PlayRow({ p }: { p: Play }) {
   const name = p.username ?? p.accountName ?? 'Someone';
   const pct = p.durationMs ? Math.min(100, Math.round((p.positionMs / p.durationMs) * 100)) : null;
   return (
-    <li className="play-row">
-      <Face name={name} avatar={p.avatar ?? p.accountThumb} size={36} />
-      <div className="row-main">
-        <span className="row-title">
-          {name} · {p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{itemLabel(p)}</Link> : itemLabel(p)}
-        </span>
-        <small className="muted row-sub">
-          {p.complete ? 'Finished' : pct !== null ? `Stopped at ${pct}%` : 'Watched'}
-          {(p.source === 'live' || p.source === 'tautulli') && p.watchedMs > 0 && ` · ${duration(p.watchedMs)}`}
-          {(p.player?.title || p.player?.product) && ` · ${p.player.title || p.player.product}`}
-          {p.decision && ` · ${DECISION[p.decision] ?? p.decision}`}
-          {p.source === 'plex_history' && ' · from Plex history'}
-          {p.source === 'tautulli' && ' · from Tautulli'}
-        </small>
-      </div>
-      <time className="muted" dateTime={p.startedAt} title={new Date(p.startedAt).toLocaleString()}>{ago(p.startedAt)}</time>
-    </li>
+    <tr>
+      <td><span className="cell-person"><Face name={name} avatar={p.avatar ?? p.accountThumb} size={22} />{name}</span></td>
+      <td className="col-main">{p.workId ? <Link to="/work/$id" params={{ id: p.workId }}>{itemLabel(p)}</Link> : itemLabel(p)}</td>
+      <td className="col-fit col-extra">{p.complete ? 'Finished' : pct !== null ? `Stopped at ${pct}%` : 'Watched'}</td>
+      <td className="col-fit num col-extra">{(p.source === 'live' || p.source === 'tautulli') && p.watchedMs > 0 ? duration(p.watchedMs) : ''}</td>
+      <td className="col-fit col-extra">{p.player?.title || p.player?.product || ''}</td>
+      <td className="col-fit col-extra">{p.decision ? DECISION[p.decision] ?? p.decision : p.source === 'plex_history' ? 'From Plex history' : p.source === 'tautulli' ? 'From Tautulli' : ''}</td>
+      <td className="col-fit num"><time dateTime={p.startedAt} title={new Date(p.startedAt).toLocaleString()}>{ago(p.startedAt)}</time></td>
+    </tr>
   );
 }
 
@@ -399,7 +391,6 @@ export function History() {
   return (
     <div className="page">
       <div className="page-title-block">
-        <span className="page-kicker">Playback · Log</span>
         <h1 className="page-title">History</h1>
       </div>
       <NowPlaying />
@@ -408,10 +399,10 @@ export function History() {
           {MEDIA_FILTERS.map(([id, label]) => <button key={id} aria-pressed={mediaType === id} onClick={() => setMediaType(id)}>{label}</button>)}
         </div>
         {people.length > 1 && (
-          <div className="chips chips-scroll" role="group" aria-label="Whose plays">
-            <button aria-pressed={!who} onClick={() => setWho('')}>Everyone</button>
-            {people.map(([acct, name]) => <button key={acct} aria-pressed={who === acct} onClick={() => setWho(acct)}>{name}</button>)}
-          </div>
+          <select aria-label="Whose plays" value={who} onChange={(e) => setWho(e.target.value)}>
+            <option value="">Everyone</option>
+            {people.map(([acct, name]) => <option key={acct} value={acct}>{name}</option>)}
+          </select>
         )}
       </div>
       {error && <p className="empty">{error}</p>}
@@ -421,7 +412,12 @@ export function History() {
           <p className="empty">Nothing watched yet. Plays show up here as people watch on your Plex servers; you can also bring in Plex’s own history from Settings, Plex and Jellyfin.</p>
         </div>
       )}
-      {plays && plays.length > 0 && <ol className="grouped plays">{plays.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} />)}</ol>}
+      {plays && plays.length > 0 && (
+        <table className="data data-page">
+          <thead><tr><th>Who</th><th>Title</th><th className="col-extra">Progress</th><th className="num col-extra">Watched</th><th className="col-extra">Device</th><th className="col-extra">Stream</th><th className="num">When</th></tr></thead>
+          <tbody>{plays.map((p) => <PlayRow key={`${p.serverId}:${p.id}`} p={p} />)}</tbody>
+        </table>
+      )}
       {more && <div className="toolbar"><button className="pill pill-glass" onClick={() => void load(plays?.at(-1)?.startedAt)}>Show more</button></div>}
     </div>
   );

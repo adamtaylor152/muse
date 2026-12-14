@@ -1,5 +1,6 @@
 // Sharing the owner's Plex and Jellyfin/Emby servers from MUSE: who can see which libraries, read live from the server
 // (nothing is kept here, so it can't drift), changed per person, provisioned or granted with an invite, and revoked with the account.
+import { explainFailure } from './explain.ts';
 import {
   HttpError,
   plexServerLibraries,
@@ -659,14 +660,14 @@ export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
         try {
           plexOk = await unsharePlex(db, f, person);
         } catch (e) {
-          errors.push((e as Error).message);
+          errors.push(explainFailure(e, 'plex'));
         }
       }
       if (r.jellyfinId) {
         try {
           jfOk = await disableJellyfinUser(db, f, r.jellyfinId, true);
         } catch (e) {
-          errors.push((e as Error).message);
+          errors.push(explainFailure(e, 'jellyfin'));
         }
       }
       if (errors.length > 0) {
@@ -674,7 +675,7 @@ export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
           kind: 'plex-expiry-failed',
           tone: 'info',
           title: `Couldn’t end expired media server access for ${r.username}`,
-          detail: errors.join('; '),
+          detail: errors.join(' '),
           actions: [{ label: 'Dismiss', action: 'dismiss' }],
           dedupeKey: `plex-expiry:${r.userId}`,
         });
@@ -712,7 +713,7 @@ export async function enforceShareExpiries(db: pg.Pool, f?: Fetch) {
           kind: 'plex-expiry-failed',
           tone: 'info',
           title: `Couldn’t end expired Plex invite access for ${inv.email}`,
-          detail: (e as Error).message,
+          cause: e, detail: explainFailure(e, 'plex'),
           actions: [{ label: 'Dismiss', action: 'dismiss' }],
           dedupeKey: `plex-invite-expiry:${inv.id}`,
         });

@@ -200,7 +200,6 @@ export function SetupChecklist() {
     <section className="panel" aria-labelledby="setup-checklist-title" style={{ margin: '0 auto 1.5rem', maxWidth: 'var(--max-w, 1280px)' }}>
       <div className="toolbar" style={{ marginBottom: '0.6rem' }}>
         <div>
-          <span className="section-kicker">Getting started</span>
           <h2 id="setup-checklist-title" style={{ margin: '0.15rem 0 0' }}>Set up Muse 360 ({data.doneCount} of {data.totalRequired} ready)</h2>
         </div>
         <div className="toolbar">

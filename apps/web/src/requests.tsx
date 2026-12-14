@@ -91,7 +91,6 @@ export function Requests() {
     <div className="page">
       <div className="page-head">
         <div className="page-title-block">
-          <span className="page-kicker">Household · Requests</span>
           <h1 className="page-title">Requests</h1>
         </div>
         <div className="chips" role="tablist">

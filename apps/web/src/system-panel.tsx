@@ -102,6 +102,17 @@ type IntegrationHealthReport = {
   globalDiagnostics: IntegrationDiag[];
 };
 
+// ponytail: folders with the same size and free space are treated as one disk. The API has no device id;
+// add one to /system/status if two different disks ever report identical numbers.
+const groupDisks = (disks: DiskRow[]) => {
+  const byDisk = new Map<string, DiskRow[]>();
+  for (const d of disks) {
+    const key = d.exists ? `${d.totalBytes}:${d.freeBytes}` : d.id;
+    byDisk.set(key, [...(byDisk.get(key) ?? []), d]);
+  }
+  return [...byDisk.values()];
+};
+
 const uptimeLabel = (sec: number) => {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
@@ -317,72 +328,57 @@ export function SystemHealthPanel() {
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
               </div>
             )}
-            <dl className="kpi-grid">
-              <div className="kpi-card">
-                <dt>Runtime</dt>
-                <dd>Node {status.runtime.nodeVersion} · {uptimeLabel(status.runtime.uptimeSeconds)}</dd>
-              </div>
-              <div className="kpi-card">
-                <dt>Memory</dt>
-                <dd>{bytes(status.runtime.memoryRssBytes)}</dd>
-              </div>
-              <div className="kpi-card">
-                <dt>MediaInfo (ffprobe)</dt>
-                <dd className={status.runtime.ffprobeAvailable ? 's-available' : 's-wanted'}>
-                  {status.runtime.ffprobeAvailable ? 'Active' : 'Not installed'}
-                </dd>
-              </div>
-              <div className="kpi-card">
-                <dt>Background worker</dt>
-                <dd className={status.runtime.workerEnabled ? 's-available' : 'muted'}>
-                  {status.runtime.workerEnabled ? 'Running' : 'Off'}
-                </dd>
-              </div>
-              <div className="kpi-card">
-                <dt>Indexers</dt>
-                <dd className={status.indexers.some((i) => i.failing) ? 's-problem' : 's-available'}>
-                  {status.indexers.filter((i) => i.enabled && !i.failing).length} / {status.indexers.length} healthy
-                </dd>
-              </div>
-              <div className="kpi-card">
-                <dt>Download clients</dt>
-                <dd className={integHealth && (integHealth.summary.clientsReachable < integHealth.summary.clientsTotal || integHealth.summary.errors > 0) ? 's-problem' : integHealth && integHealth.summary.warnings > 0 ? 's-wanted' : 's-available'}>
-                  {integHealth
-                    ? `${integHealth.summary.clientsReachable} / ${integHealth.summary.clientsTotal} reachable`
-                    : `${status.clients.filter((c) => c.enabled).length} enabled`}
-                </dd>
-              </div>
-            </dl>
+            <ul className="status-line">
+              <li><strong>Node {status.runtime.nodeVersion}</strong>, up {uptimeLabel(status.runtime.uptimeSeconds)}</li>
+              <li>{bytes(status.runtime.memoryRssBytes)} memory</li>
+              <li className={status.runtime.ffprobeAvailable ? undefined : 's-wanted'}>MediaInfo {status.runtime.ffprobeAvailable ? 'active' : 'not installed'}</li>
+              <li>Background worker {status.runtime.workerEnabled ? 'running' : 'off'}</li>
+              <li className={status.indexers.some((i) => i.failing) ? 's-problem' : undefined}>
+                {status.indexers.filter((i) => i.enabled && !i.failing).length} of {status.indexers.length} indexers healthy
+              </li>
+              <li className={integHealth && (integHealth.summary.clientsReachable < integHealth.summary.clientsTotal || integHealth.summary.errors > 0) ? 's-problem' : integHealth && integHealth.summary.warnings > 0 ? 's-wanted' : undefined}>
+                {integHealth
+                  ? `${integHealth.summary.clientsReachable} of ${integHealth.summary.clientsTotal} download clients reachable`
+                  : `${status.clients.filter((c) => c.enabled).length} download clients enabled`}
+              </li>
+            </ul>
 
             {status.disks.length === 0 ? (
               <div className="settings-empty">
                 <p>No root folders added yet. Add a Movies, TV, or Music folder under <a href="#/settings?s=folders" className="link-btn">Settings → Folders</a>.</p>
               </div>
             ) : (
-              <div className="panel-sub">
-                <h3 className="sub-label">Library storage</h3>
-                <ul className="rows">
-                  {status.disks.map((d) => (
-                    <li key={d.id} className="row">
-                      <div className="row-main">
-                        <div className="disk-head">
-                          <span className="row-title">
-                            <KindTag kind={d.kind} />
-                            <code>{d.path}</code>
-                          </span>
-                          <small className={d.lowSpace || !d.exists ? 's-problem' : 's-available'}>
-                            {!d.exists ? 'Folder unreachable' : `${bytes(d.freeBytes)} free of ${bytes(d.totalBytes)} (${d.usedPct}% used)`}
-                          </small>
-                        </div>
-                        <div className={d.lowSpace || !d.exists ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${d.path} disk usage`} aria-valuenow={d.usedPct} aria-valuemin={0} aria-valuemax={100}>
-                          <span style={{ width: `${d.usedPct}%` }} />
-                        </div>
-                        <small className="muted">{d.works.toLocaleString()} {d.works === 1 ? 'title' : 'titles'}</small>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+              <table className="data disk-table">
+                <thead><tr><th>Disk and its folders</th><th>Used</th><th className="num">Free</th><th className="num">Size</th></tr></thead>
+                <tbody>
+                  {groupDisks(status.disks).map((g) => {
+                    const d = g[0]!;
+                    const bad = g.some((f) => f.lowSpace);
+                    return (
+                      <tr key={d.id}>
+                        <td>
+                          {g.map((f) => (
+                            <div key={f.id} className="disk-folder">
+                              <KindTag kind={f.kind} />
+                              <code>{f.path}</code>
+                              <small className={f.exists ? 'muted' : 's-problem'}>{f.exists ? `${f.works.toLocaleString()} ${f.works === 1 ? 'title' : 'titles'}` : 'Folder unreachable'}</small>
+                            </div>
+                          ))}
+                        </td>
+                        <td>
+                          {d.exists && (
+                            <div className={bad ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${d.path} disk usage`} aria-valuenow={d.usedPct} aria-valuemin={0} aria-valuemax={100}>
+                              <span style={{ width: `${d.usedPct}%` }} />
+                            </div>
+                          )}
+                        </td>
+                        <td className={`num ${bad ? 's-problem' : ''}`}>{d.exists ? `${bytes(d.freeBytes)} (${100 - d.usedPct}%)` : ''}</td>
+                        <td className="num muted">{d.exists ? bytes(d.totalBytes) : ''}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             )}
           </>
         )}
