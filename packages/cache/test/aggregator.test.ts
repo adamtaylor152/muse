@@ -373,3 +373,56 @@ test('titlesBatch normalizes live aggregator array items into a keyed map, and t
   mode = 'tmdb-404';
   assert.equal((await tfKeyless('https://api.themoviedb.org/3/movie/999999?api_key=none')).status, 404);
 });
+
+test('aggregator tvdbSearch queries /v1/tvdb/search cleanly and handles 501 without tripping global TMDB breaker', async () => {
+  const seen: string[] = [];
+  let mode: 'ok' | '501' = 'ok';
+  const agg = aggregator('https://agg.test', {
+    token: 'tok',
+    fetch: (async (input: string | URL) => {
+      const u = String(input);
+      seen.push(u);
+      if (u.includes('/v1/tvdb/search')) {
+        if (mode === '501') {
+          return new Response(JSON.stringify({ message: 'Not Implemented' }), {
+            status: 501,
+            headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ results: [{ tvdb_id: '341164', name: 'Yellowstone', year: '2018', remote_ids: [{ id: 'tt4236770' }] }] }),
+          { status: 200, headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' } },
+        );
+      }
+      return new Response(JSON.stringify({ id: 550 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+      });
+    }) as typeof fetch,
+  });
+
+  const hits = await agg.tvdbSearch('Yellowstone', { type: 'series', limit: 5 });
+  assert.equal(hits?.length, 1);
+  assert.equal(hits?.[0]?.tvdb_id, '341164');
+  assert.match(seen[0]!, /\/v1\/tvdb\/search\?query=Yellowstone&type=series&limit=5/);
+
+  mode = '501';
+  const agg501 = aggregator('https://agg.test', {
+    token: 'tok',
+    fetch: (async (input: string | URL) => {
+      const u = String(input);
+      if (u.includes('/v1/tvdb/search')) {
+        return new Response(JSON.stringify({ message: 'Route GET:/v1/tvdb/search not found' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 550 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(await agg501.tvdbSearch('Yellowstone', { type: 'series' }), undefined);
+  assert.equal((await agg501.json<{ id: number }>('/v1/tmdb/movie/550')).id, 550, 'missing /v1/tvdb/search must not trip global breaker');
+});

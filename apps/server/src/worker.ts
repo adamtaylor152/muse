@@ -56,14 +56,14 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
   return {
     'scan-root': async ({ rootId }) => {
       const r = await root(db, rootId);
-      if (r) await scanRoot(db, tmdb, r);
+      if (r) await scanRoot(db, tmdb, r, { agg });
     },
     'scan-folder': async ({ rootId, dir }) => {
       const r = await root(db, rootId);
-      if (r) await scanFolder(db, tmdb, r, String(dir));
+      if (r) await scanFolder(db, tmdb, r, String(dir), undefined, { agg });
     },
     'scan-all': async () => {
-      for (const r of (await db.query<RootFolder>(`select id, path, kind from root_folder`)).rows) await scanRoot(db, tmdb, r);
+      for (const r of (await db.query<RootFolder>(`select id, path, kind from root_folder`)).rows) await scanRoot(db, tmdb, r, { agg });
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
     // A few titles per run, so indexers aren't flooded: missing ones first, then upgrades, longest-unsearched first.

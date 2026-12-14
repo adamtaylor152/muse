@@ -293,6 +293,17 @@ const getHeaderValue = (headers: HeadersInit | undefined, name: string): string 
 
 const hasAuthHeader = (headers?: HeadersInit) => getHeaderValue(headers, 'authorization') !== undefined;
 
+export type TvdbSearchHit = {
+  tvdb_id?: string | number;
+  id?: string;
+  name?: string;
+  year?: string;
+  country?: string;
+  translations?: Record<string, string>;
+  aliases?: string[];
+  remote_ids?: { id: string; sourceName?: string }[];
+};
+
 export type AggregatorArtwork = {
   kind: 'movie' | 'tv' | 'artist' | 'album';
   id: string;
@@ -570,6 +581,39 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const res = await ask(`${root}/v1/tvdb/series/${seriesId}/episodes/${encodeURIComponent(order)}?page=${page}`);
       if (!res || !res.ok) return undefined;
       return (await res.json()) as { episodes: Record<string, unknown>[]; hasMore: boolean };
+    },
+    /** Searches TheTVDB v4 through the aggregator's TVDB key & shared cache (no local TVDB_API_KEY needed). */
+    async tvdbSearch(
+      query: string,
+      searchOpts: { type?: 'series' | 'movie'; year?: number; limit?: number } = {},
+    ): Promise<TvdbSearchHit[] | undefined> {
+      const key = '/v1/tvdb/search';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const clean = query.trim();
+      if (!clean) return [];
+      const qs = new URLSearchParams({ query: clean });
+      if (searchOpts.type) qs.set('type', searchOpts.type);
+      if (searchOpts.year) qs.set('year', String(searchOpts.year));
+      if (searchOpts.limit) qs.set('limit', String(searchOpts.limit));
+      const res = await ask(`${root}${key}?${qs.toString()}`, undefined, {
+        allow501: true,
+        tripBreaker: false,
+        tripOnTimeout: false,
+        tripOn429: false,
+        tripOn403: false,
+      });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      try {
+        const parsed = (await res.json()) as { results?: unknown };
+        return Array.isArray(parsed?.results) ? (parsed.results as TvdbSearchHit[]) : undefined;
+      } catch {
+        return undefined;
+      }
     },
     /** Looks up Anime ID crosswalk mappings (AniDB ↔ TVDB ↔ TMDB ↔ MAL ↔ AniList ↔ Kitsu ↔ IMDb). */
     async animeMap(provider: string, id: string): Promise<{ matches: Record<string, unknown>[] } | undefined> {

@@ -1,12 +1,14 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join, relative, sep } from 'node:path';
+import type { Aggregator } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
 import { upsertWork, type Alias } from './library.ts';
 import {
+  buildMediaServerIndex,
   canonicalize,
   compileIgnorePatterns,
   extractEmbeddedIds,
@@ -14,10 +16,13 @@ import {
   getIgnoredPaths,
   getIgnorePatterns,
   isSystemJunkDir,
+  lookupMediaServerHint,
   matchesIgnorePattern,
   matchVideoItem,
   parseEpisodeInContext,
   parseNfoContent,
+  summarizeSeriesFiles,
+  type MediaServerIndex,
 } from './library-import.ts';
 import { mediaInfoPatch, mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
@@ -66,7 +71,20 @@ async function readNfoAliases(dir: string, kind: RootFolder['kind']): Promise<{ 
   return { aliases: [] };
 }
 
-async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, sampleFile?: string): Promise<string | undefined> {
+export type ScanOptions = {
+  agg?: Aggregator;
+  mediaServerIndex?: MediaServerIndex;
+};
+
+async function identify(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  root: RootFolder,
+  dir: string,
+  sampleFile?: string,
+  filePaths: string[] = [],
+  opts: ScanOptions = {},
+): Promise<string | undefined> {
   const name = basename(dir);
   const kind = root.kind === 'movie' ? 'movie' : root.kind === 'series' ? 'series' : 'artist';
   const nfo = await readNfoAliases(dir, root.kind);
@@ -85,6 +103,30 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
       await enqueue(db, 'refresh-metadata', { workId: work.id }, { dedupeKey: `refresh-metadata:${work.id}` });
     } else if (root.kind === 'music') {
       await enqueue(db, 'identify-artist', { workId: work.id }, { dedupeKey: `identify-artist:${work.id}` });
+    }
+    return work.id;
+  }
+
+  // Zero-API-call match from connected Plex/Jellyfin/Emby media_item table (resolves yearless TV remakes immediately).
+  const msIndex = opts.mediaServerIndex ?? (await buildMediaServerIndex(db, root.kind));
+  const mediaServerHint = lookupMediaServerHint(msIndex, { path: dir, name, primaryFile: sampleFile ?? null });
+  if (mediaServerHint?.aliases.length) {
+    const work = await upsertWork(db, {
+      kind,
+      title: mediaServerHint.title || title,
+      year: mediaServerHint.year ?? year,
+      aliases: mediaServerHint.aliases,
+      path: dir,
+      rootFolderId: root.id,
+    });
+    if (root.kind === 'movie' || root.kind === 'series') {
+      const hasTmdb = mediaServerHint.aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
+      if (work.created || !hasTmdb) {
+        await enqueue(db, 'refresh-metadata', { workId: work.id }, { dedupeKey: `refresh-metadata:${work.id}` });
+      }
+    } else if (root.kind === 'music') {
+      const hasMb = mediaServerHint.aliases.some((a) => a.provider === 'musicbrainz');
+      if (!hasMb) await enqueue(db, 'identify-artist', { workId: work.id }, { dedupeKey: `identify-artist:${work.id}` });
     }
     return work.id;
   }
@@ -126,7 +168,12 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
       nfoSource: false,
       nfoTitle: nfo.title ?? null,
       nfoYear: nfo.year ?? null,
-    }, { primaryFile: sampleFile });
+    }, {
+      agg: opts.agg,
+      primaryFile: sampleFile,
+      mediaServerHint,
+      seriesDiskStats: root.kind === 'series' ? summarizeSeriesFiles(filePaths) : null,
+    });
     if ((outcome.confidence === 'exact' || outcome.confidence === 'high') && outcome.match) {
       const m = outcome.match;
       const work = await upsertWork(db, {
@@ -268,7 +315,7 @@ export async function withScannerExclusion<T>(workId: string, fn: () => Promise<
 }
 
 /** Scans one title folder: identifies it, records new or changed files, forgets files gone from disk. Never deletes anything on disk. */
-export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, probeRunner?: ProbeRunner): Promise<ScanResult> {
+export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, probeRunner?: ProbeRunner, opts: ScanOptions = {}): Promise<ScanResult> {
   const result: ScanResult = { added: 0, removed: 0, unchanged: 0 };
   const media = root.kind === 'music' ? AUDIO : VIDEO;
   const files = [];
@@ -284,7 +331,7 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   if (workId && isWorkExcludedFromScan(workId)) return result;
   if (!workId && files.length) {
     const largest = [...files].sort((a, b) => b.size - a.size)[0]?.path;
-    workId = await identify(db, tmdb, root, dir, largest);
+    workId = await identify(db, tmdb, root, dir, largest, files.map((f) => f.path), opts);
   }
   if (!workId || isWorkExcludedFromScan(workId)) return result;
   result.workId = workId;
@@ -343,10 +390,11 @@ export function fileFacts(path: string) {
 const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length) && v !== false));
 
 /** Scans every title folder in a root folder (and flags loose movie files at its top level for Library import). */
-export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder) {
+export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, opts: { agg?: Aggregator } = {}) {
   const entries = await readdir(root.path, { withFileTypes: true });
   const ignored = new Set(await getIgnoredPaths(db));
   const ignorePatterns = compileIgnorePatterns(await getIgnorePatterns(db));
+  const mediaServerIndex = await buildMediaServerIndex(db, root.kind);
   let added = 0, removed = 0, folders = 0;
   const looseVideos: string[] = [];
   for (const e of entries) {
@@ -354,7 +402,7 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
     const full = join(root.path, e.name);
     if (ignored.has(full) || matchesIgnorePattern(e.name, ignorePatterns)) continue;
     if (e.isDirectory()) {
-      const r = await scanFolder(db, tmdb, root, full);
+      const r = await scanFolder(db, tmdb, root, full, undefined, { agg: opts.agg, mediaServerIndex });
       folders++;
       added += r.added;
       removed += r.removed;
