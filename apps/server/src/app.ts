@@ -293,25 +293,31 @@ export function buildApp({
   const titleRecord = async (kind: 'movie' | 'tv', id: number, query: Record<string, string> = {}) => {
     const qs = new URLSearchParams(query).toString();
     const tmdbCoolingDown = metadataCooldownRemainingMs(db) > 0 && !canDirectTmdb;
+    if (tmdbCoolingDown) {
+      // Check api_cache first (full assembled title); if absent, serve saved source_record directly WITHOUT
+      // writing a slim summary into api_cache under the permanent `title:` key.
+      const cacheKey = `title:/${kind}/${id}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
+      const { rows: [hit] } = await db.query<{ body: Record<string, unknown> }>(
+        `select body from api_cache where key = $1`,
+        [cacheKey],
+      ).catch(() => ({ rows: [] as { body: Record<string, unknown> }[] }));
+      if (hit?.body) return hit.body;
+      const saved = await localSourceRecord(kind, id);
+      if (saved) return saved;
+      if (agg) {
+        const cached = await agg.titlesBatch<Record<string, unknown>>([{ kind, id }], { cacheOnly: true }).catch(() => undefined);
+        const batchHit = cached?.items?.[`${kind}:${id}`];
+        if (batchHit && typeof batchHit.id === 'number') return batchHit;
+      }
+    }
     try {
-      const record = await cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, async () => {
-        if (tmdbCoolingDown) {
-          const saved = await localSourceRecord(kind, id);
-          if (saved) return saved;
-          if (agg) {
-            const cached = await agg.titlesBatch<Record<string, unknown>>([{ kind, id }], { cacheOnly: true }).catch(() => undefined);
-            const hit = cached?.items?.[`${kind}:${id}`];
-            if (hit && typeof hit.id === 'number') return hit;
-          }
-        }
-        return viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
-          const ownKeys = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys'));
-          const omdbKey = ownKeys.omdb ?? process.env.OMDB_API_KEY;
-          const tvdbKey = ownKeys.tvdb ?? process.env.TVDB_API_KEY;
-          const tvdb = tvdbKey ? new Tvdb({ apiKey: tvdbKey, fetch: fetchImpl }) : undefined;
-          return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
-        });
-      }, 'title', { preferStale: tmdbCoolingDown });
+      const record = await cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
+        const ownKeys = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys'));
+        const omdbKey = ownKeys.omdb ?? process.env.OMDB_API_KEY;
+        const tvdbKey = ownKeys.tvdb ?? process.env.TVDB_API_KEY;
+        const tvdb = tvdbKey ? new Tvdb({ apiKey: tvdbKey, fetch: fetchImpl }) : undefined;
+        return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
+      }), 'title', { preferStale: tmdbCoolingDown });
       if (record && typeof record.id === 'number') {
         void db.query(
           `insert into source_record (provider, namespace, value, payload)
@@ -387,34 +393,43 @@ export function buildApp({
     const isInteractiveSearch = path.startsWith('search/');
     const tmdbCoolingDown = metadataCooldownRemainingMs(db) > 0 && !canDirectTmdb;
     const directTitleMatch = /^(movie|tv)\/(\d+)$/.exec(path);
-    let data: { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
-    try {
-      data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(
-        db,
-        `/${path}`,
-        req.query,
-        async () => {
-          if (tmdbCoolingDown && directTitleMatch) {
-            const saved = await localSourceRecord(directTitleMatch[1] as 'movie' | 'tv', Number(directTitleMatch[2]));
-            if (saved) return saved as { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
-          }
-          return viaAggregator(
+    let data: { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } } | undefined;
+    if (tmdbCoolingDown && directTitleMatch) {
+      const cacheKey = `tmdb:/${path}?${new URLSearchParams(Object.entries(req.query).sort(([a], [b]) => a.localeCompare(b)))}`;
+      const { rows: [hit] } = await db.query<{ body: { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } } }>(
+        `select body from api_cache where key = $1`,
+        [cacheKey],
+      ).catch(() => ({ rows: [] as { body: { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } } }[] }));
+      if (hit?.body) {
+        data = hit.body;
+      } else {
+        const saved = await localSourceRecord(directTitleMatch[1] as 'movie' | 'tv', Number(directTitleMatch[2]));
+        if (saved) data = saved as { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
+      }
+    }
+    if (!data) {
+      try {
+        data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(
+          db,
+          `/${path}`,
+          req.query,
+          () => viaAggregator(
             `/v1/tmdb/${path}${qs ? `?${qs}` : ''}`,
             () => needTmdb().get(`/${path}`, req.query, isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' }, attempts: 1 } : undefined),
             isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' } } : undefined,
-          );
-        },
-        'tmdb',
-        { preferStale: tmdbCoolingDown },
-      );
-    } catch (err) {
-      const status = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
-      if (status !== 404 && directTitleMatch) {
-        const saved = await localSourceRecord(directTitleMatch[1] as 'movie' | 'tv', Number(directTitleMatch[2]));
-        if (saved) data = saved as { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
-        else throw err;
-      } else {
-        throw err;
+          ),
+          'tmdb',
+          { preferStale: tmdbCoolingDown },
+        );
+      } catch (err) {
+        const status = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
+        if (status !== 404 && directTitleMatch) {
+          const saved = await localSourceRecord(directTitleMatch[1] as 'movie' | 'tv', Number(directTitleMatch[2]));
+          if (saved) data = saved as { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
+          else throw err;
+        } else {
+          throw err;
+        }
       }
     }
     if (!cap) return data;

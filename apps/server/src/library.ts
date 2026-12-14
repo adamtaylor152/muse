@@ -1977,9 +1977,10 @@ export async function syncEpisodes(
         await finishSync(seen);
         return 'tvdb';
       }
-    } catch {
-      // If TVDB is unreachable or doesn't have this show, fall back to TMDB when available.
-      if (!tmdb || !tmdbRow) throw new Error(`TVDB episode sync failed for series ${tvdbId}`);
+    } catch (err) {
+      // If TVDB is unreachable or doesn't have this show, fall back to TMDB when available;
+      // otherwise rethrow the original error so transient 429/503 status codes trigger backoff.
+      if (!tmdb || !tmdbRow) throw err;
     }
   }
 

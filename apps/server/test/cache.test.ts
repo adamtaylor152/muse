@@ -102,8 +102,8 @@ test('a TMDB page is fetched once, historical records stay forever, airing shows
   await pruneApiCache(db);
   assert.deepEqual(
     (await db.query(`select key from api_cache order by key`)).rows.map((r) => r.key),
-    ['title:/movie/550?', 'tmdb:/movie/550?', 'tmdb:/tv/1?append_to_response=credits&language=en-US', 'tmdb:/tv/2?'],
-    'cleanup drops old lists only and keeps title records forever',
+    ['tmdb:/tv/1?append_to_response=credits&language=en-US', 'tmdb:/tv/2?'],
+    'cleanup drops old lists only, keeps title records forever, and cooldown source_record fallbacks do not pollute api_cache',
   );
   await app.close();
 });
