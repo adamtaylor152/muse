@@ -103,6 +103,27 @@ export const img = (url: string, opts?: { w?: number; fallback?: string | null }
 export const tmdbImg = (size: string, path: string) =>
   path.startsWith('http://') || path.startsWith('https://') ? img(path) : img(`${IMG}/${size}${path}`);
 
+/**
+ * Progressive fallback when an image URL fails in the browser:
+ * 1. Direct aggregator CDN URL (`https://<agg>/v1/img?u=...`) -> local server proxy (`api/img?proxy=1&u=...`)
+ * 2. Local server proxy for public TMDB CDN (`api/img?...u=https://image.tmdb.org/...`) -> direct `https://image.tmdb.org/...`
+ */
+export function nextImageFallback(src: string): string | null {
+  try {
+    const base = typeof window !== 'undefined' ? window.location.href : 'http://localhost/';
+    const u = new URL(src, base);
+    if (u.pathname.endsWith('/v1/img')) {
+      const target = u.searchParams.get('u');
+      if (target) return `api/img?proxy=1&u=${encodeURIComponent(target)}`;
+    }
+    if (u.pathname.endsWith('/api/img')) {
+      const target = u.searchParams.get('u');
+      if (target && target.startsWith('https://image.tmdb.org/t/p/')) return target;
+    }
+  } catch { /* ignore malformed URL */ }
+  return null;
+}
+
 function hash(s: string): number {
   let h = 2166136261;
   for (const ch of s) h = Math.imul(h ^ ch.codePointAt(0)!, 16777619);

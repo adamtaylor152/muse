@@ -236,3 +236,26 @@ test('imageFetch and titlesBatch 429/403 responses never trip the shared keyless
   assert.equal(batchOk?.hydrated, 1);
   assert.equal((await tf('https://api.themoviedb.org/3/movie/550?api_key=none')).status, 200);
 });
+
+test('imageFetch falls back to direct upstream on aggregator 404, and cachedImage still serves bytes when disk cache is unwritable', async () => {
+  const { cachedImage } = await import('../src/index.ts');
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  let directHits = 0;
+  const agg = aggregator('https://agg.test', {
+    token: 'tok',
+    fetch: (async () => new Response('not found', { status: 404, headers: { [AGGREGATOR_HEADER]: '1' } })) as typeof fetch,
+    fallbackFetch: (async () => {
+      directHits++;
+      return new Response(jpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+    }) as typeof fetch,
+  });
+
+  // Pass a file path (not a directory) as cache dir so mkdir/writeFile fails with EEXIST/ENOTDIR — bytes must still be served!
+  const img = await cachedImage('/dev/null/impossible-cache-dir', 'https://image.tmdb.org/t/p/w185/cast.jpg', agg.imageFetch);
+  assert.equal(directHits, 1, 'aggregator 404 fell back to direct image host');
+  assert.equal(img.status, 200);
+  if (img.status === 200) {
+    assert.equal(img.type, 'image/jpeg');
+    assert.equal(img.body.length, jpeg.length);
+  }
+});

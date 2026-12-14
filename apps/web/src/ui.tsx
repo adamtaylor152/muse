@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { hue, img, STATUS_LABEL, type Item, type Status } from './data.ts';
+import { hue, img, nextImageFallback, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { api, useApi } from './api.ts';
 import type { QueueRow } from './activity.tsx';
 import { canDo, useMe } from './auth.tsx';
@@ -46,10 +46,26 @@ export const Icon = {
 
 // ---------- Artwork with generated fallback ----------
 export function Art({ item, kind, className = '' }: { item: Item; kind: 'poster' | 'backdrop'; className?: string }) {
-  const src = kind === 'poster' ? item.poster : item.backdrop ?? item.poster;
+  const initial = kind === 'poster' ? item.poster : item.backdrop ?? item.poster;
+  const [src, setSrc] = useState(initial);
   const [broken, setBroken] = useState(false);
-  useEffect(() => { setBroken(false); }, [src]);
-  if (src && !broken) return <img className={`art ${className}`} src={src} alt="" loading="lazy" decoding="async" onError={() => setBroken(true)} />;
+  useEffect(() => { setSrc(initial); setBroken(false); }, [initial]);
+  if (src && !broken) {
+    return (
+      <img
+        className={`art ${className}`}
+        src={src}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        onError={() => {
+          const next = nextImageFallback(src);
+          if (next && next !== src) setSrc(next);
+          else setBroken(true);
+        }}
+      />
+    );
+  }
   return (
     <div className={`art art-fallback art-${kind} ${className}`} style={{ '--h': hue(item.title) } as CSSProperties} aria-hidden="true">
       <span>{item.title}</span>

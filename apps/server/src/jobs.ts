@@ -147,7 +147,7 @@ export function startWorker(
        from (
          select distinct on (coalesce(dedupe_key, id::text)) id
          from job f
-         where f.status = 'failed' and f.kind = 'refresh-metadata'
+         where f.status = 'failed' and f.kind in ('refresh-metadata', 'sync-episodes')
            and (f.error ~* '429|503|403|rate limit|unavailable|timeout|timed out|fetch failed|ECONNRESET|ETIMEDOUT')
            and (f.dedupe_key is null or not exists (
              select 1 from job q where q.dedupe_key = f.dedupe_key and q.status in ('queued', 'running')
