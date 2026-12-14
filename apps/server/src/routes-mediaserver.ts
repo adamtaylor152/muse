@@ -11,7 +11,7 @@ import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './
 import { notifyHook } from './acquire.ts';
 import { can } from './auth.ts';
 import { accountToken, plexClientId, setAccountToken } from './identity.ts';
-import { REDACT_KEYS, sanitizeErrorMessage, seal, sealFields, SECRET_KEYS, unseal } from './secrets.ts';
+import { REDACT_KEYS, redactUrlCredentials, sanitizeErrorMessage, seal, sealFields, SECRET_KEYS, unseal } from './secrets.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
 import { isAbsoluteCrossPlatform } from './paths.ts';
 import { pokeActivity } from './plays.ts';
@@ -25,13 +25,16 @@ export type ServerRow = {
 
 export { SECRET_KEYS } from './secrets.ts';
 /** Settings as the browser sees them: secrets replaced recursively by a flag. */
+const URL_FIELD_RE = /^(url|proxyUrl|flaresolverrUrl|brokerUrl)$/i;
 function redactValue(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(redactValue);
   if (v && typeof v === 'object') {
     return Object.fromEntries(
-      Object.entries(v as Record<string, unknown>).map(([k, val]) =>
-        REDACT_KEYS.test(k) && val ? [k, { set: true }] : [k, redactValue(val)],
-      ),
+      Object.entries(v as Record<string, unknown>).map(([k, val]) => {
+        if (REDACT_KEYS.test(k) && val) return [k, { set: true }];
+        if (URL_FIELD_RE.test(k) && typeof val === 'string') return [k, redactUrlCredentials(val)];
+        return [k, redactValue(val)];
+      }),
     );
   }
   return v;

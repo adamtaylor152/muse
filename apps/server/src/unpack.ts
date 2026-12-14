@@ -254,10 +254,27 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
   return extracted;
 }
 
-/** Pre-inspects an archive with external listing tools to reject path traversal, symlinks, or oversized zip bombs before extraction. */
-async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: boolean; reason?: string }> {
+function isUnsafeArchivePath(entryPath: string): boolean {
+  const p = entryPath.trim();
+  if (!p) return false;
+  if (p.startsWith('/') || p.startsWith('\\')) return true;
+  if (/^[a-zA-Z]:/.test(p)) return true; // Windows drive-letter absolute path
+  if (/(^|[\\/])\.\.([\\/]|$)/.test(p)) return true;
+  return false;
+}
+
+/** Pre-inspects an archive with external listing tools to reject path traversal, symlinks, or oversized zip bombs before extraction. Fails closed if no inspector succeeds. */
+async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: boolean; missingAllTools?: boolean; encrypted?: boolean; corrupt?: boolean; reason?: string }> {
+  const ext = extname(archivePath).toLowerCase();
   const sevenZ = resolve7zCandidates();
+  let attempted = 0;
+  let missingCount = 0;
+  let sawEncrypted = false;
+  let sawCorrupt = false;
+  let lastError: string | undefined;
+
   for (const bin of sevenZ) {
+    attempted++;
     try {
       const { stdout } = await runBin(bin, ['l', '-slt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
       let totalSize = 0;
@@ -266,7 +283,7 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
         if (!pathMatch) continue;
         const entryPath = pathMatch[1]!.trim();
         if (entryPath === archivePath) continue;
-        if (entryPath.startsWith('/') || entryPath.startsWith('\\') || /(^|[\\/])\.\.([\\/]|$)/.test(entryPath)) {
+        if (isUnsafeArchivePath(entryPath)) {
           return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
         }
         const modeMatch = /^Mode\s*=\s*(.+)$/m.exec(block);
@@ -285,17 +302,152 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
       }
       return { unsafe: false };
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      // Password-protected or unreadable archive; let extraction fallback decide or reject.
-      return { unsafe: false };
+      const e = err as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+      if (e.code === 'ENOENT') { missingCount++; continue; }
+      const combined = `${e.message ?? ''} ${e.stderr ?? ''} ${e.stdout ?? ''}`;
+      lastError = e.message;
+      if (ENCRYPTED_ERR_RE.test(combined)) sawEncrypted = true;
+      else if (CORRUPT_ERR_RE.test(combined)) sawCorrupt = true;
     }
   }
-  return { unsafe: false };
+
+  // Fallback preflight for .rar via `unrar lt -p-`
+  if (ext === '.rar') {
+    const unrar = resolveBin('unrar');
+    attempted++;
+    try {
+      const { stdout } = await runBin(unrar, ['lt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
+      let totalSize = 0;
+      for (const block of stdout.split(/\r?\n\r?\n+/)) {
+        const nameMatch = /^\s*Name:\s*(.+)$/m.exec(block);
+        if (!nameMatch) continue;
+        const entryPath = nameMatch[1]!.trim();
+        if (isUnsafeArchivePath(entryPath)) {
+          return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
+        }
+        const typeMatch = /^\s*Type:\s*(.+)$/m.exec(block);
+        if (typeMatch && /symlink|link/i.test(typeMatch[1]!)) {
+          return { unsafe: true, reason: `Blocked symlink entry: ${entryPath}` };
+        }
+        const sizeMatch = /^\s*Size:\s*(\d+)/m.exec(block);
+        if (sizeMatch) {
+          totalSize += Number(sizeMatch[1]);
+          if (totalSize > MAX_EXTERNAL_TOTAL_BYTES) {
+            return { unsafe: true, reason: 'Archive exceeds maximum safe uncompressed size' };
+          }
+        }
+      }
+      return { unsafe: false };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+      if (e.code === 'ENOENT') missingCount++;
+      else {
+        const combined = `${e.message ?? ''} ${e.stderr ?? ''} ${e.stdout ?? ''}`;
+        lastError = e.message;
+        if (ENCRYPTED_ERR_RE.test(combined)) sawEncrypted = true;
+        else if (CORRUPT_ERR_RE.test(combined)) sawCorrupt = true;
+      }
+    }
+  }
+
+  // Fallback preflight for .zip via `unzip -Z -1` (or `unzip -l`)
+  if (ext === '.zip') {
+    const unzip = resolveBin('unzip');
+    attempted++;
+    try {
+      const { stdout } = await runBin(unzip, ['-Z', '-l', archivePath], 30_000, 8 * 1024 * 1024);
+      let totalSize = 0;
+      for (const line of stdout.split(/\r?\n/)) {
+        const m = /^([dl\-][rwxstST\-]{9})\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line.trim());
+        if (!m) continue;
+        const [, perms, sizeStr, entryPath] = m;
+        if (isUnsafeArchivePath(entryPath!)) {
+          return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
+        }
+        if (perms!.startsWith('l')) {
+          return { unsafe: true, reason: `Blocked symlink entry: ${entryPath}` };
+        }
+        totalSize += Number(sizeStr);
+        if (totalSize > MAX_EXTERNAL_TOTAL_BYTES) {
+          return { unsafe: true, reason: 'Archive exceeds maximum safe uncompressed size' };
+        }
+      }
+      return { unsafe: false };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+      if (e.code === 'ENOENT') missingCount++;
+      else {
+        const combined = `${e.message ?? ''} ${e.stderr ?? ''} ${e.stdout ?? ''}`;
+        lastError = e.message;
+        if (ENCRYPTED_ERR_RE.test(combined)) sawEncrypted = true;
+        else if (CORRUPT_ERR_RE.test(combined)) sawCorrupt = true;
+      }
+    }
+  }
+
+  // Final fallback preflight via `bsdtar -tvf`
+  const bsdtar = resolveBin('bsdtar');
+  attempted++;
+  try {
+    const { stdout } = await runBin(bsdtar, ['-tvf', archivePath], 30_000, 8 * 1024 * 1024);
+    let totalSize = 0;
+    for (const line of stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('l')) {
+        return { unsafe: true, reason: `Blocked symlink entry in archive` };
+      }
+      const m = /^\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(trimmed);
+      if (!m) continue;
+      const [, sizeStr, entryPath] = m;
+      if (isUnsafeArchivePath(entryPath!)) {
+        return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
+      }
+      totalSize += Number(sizeStr);
+      if (totalSize > MAX_EXTERNAL_TOTAL_BYTES) {
+        return { unsafe: true, reason: 'Archive exceeds maximum safe uncompressed size' };
+      }
+    }
+    return { unsafe: false };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+    if (e.code === 'ENOENT') missingCount++;
+    else {
+      const combined = `${e.message ?? ''} ${e.stderr ?? ''} ${e.stdout ?? ''}`;
+      lastError = e.message;
+      if (ENCRYPTED_ERR_RE.test(combined)) sawEncrypted = true;
+      else if (CORRUPT_ERR_RE.test(combined)) sawCorrupt = true;
+    }
+  }
+
+  // Fail closed: never extract an archive that no preflight inspector could verify.
+  if (missingCount === attempted) {
+    return { unsafe: true, missingAllTools: true, reason: 'No archive inspection tool available' };
+  }
+  return {
+    unsafe: true,
+    encrypted: sawEncrypted,
+    corrupt: sawCorrupt,
+    reason: sawEncrypted
+      ? 'Archive is password-protected'
+      : sawCorrupt
+        ? 'Archive failed integrity inspection'
+        : (lastError || 'Archive could not be preflight-verified'),
+  };
 }
 
 async function tryExternalExtract(archivePath: string, destDir: string): Promise<{ ok: boolean; missingAllTools: boolean; rejected?: boolean; encrypted?: boolean; corrupt?: boolean; error?: string }> {
   const pre = await preflightExternalArchive(archivePath);
-  if (pre.unsafe) return { ok: false, missingAllTools: false, rejected: true, error: pre.reason };
+  if (pre.unsafe) {
+    return {
+      ok: false,
+      missingAllTools: Boolean(pre.missingAllTools),
+      rejected: !pre.missingAllTools && !pre.encrypted && !pre.corrupt,
+      encrypted: pre.encrypted,
+      corrupt: pre.corrupt,
+      error: pre.reason,
+    };
+  }
 
   const ext = extname(archivePath).toLowerCase();
   const sevenZ = resolve7zCandidates();

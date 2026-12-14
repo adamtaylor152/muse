@@ -451,6 +451,7 @@ test('Feature 5: expiring Plex shares, inactive user detection, enforcement & gu
       unshared.push(shareId);
       return new Response('');
     }
+    if (u.pathname === '/api/v2/pins' && m === 'POST') return Response.json({ id: 555, code: 'bob-code' });
     if (u.pathname === '/api/v2/pins/555') return Response.json({ authToken: 'bob-tok' });
     if (u.pathname === '/api/v2/user') return Response.json({ id: 9011, uuid: 'u-bob', username: 'bob', email: 'bob@example.com' });
     return new Response('<MediaContainer/>');
@@ -543,7 +544,14 @@ test('Feature 5: expiring Plex shares, inactive user detection, enforcement & gu
   });
   assert.equal(aliceInv.statusCode, 201);
   const aliceToken = (aliceInv.json() as { token: string }).token;
-  const bobRedeem = await app.inject({ method: 'GET', url: `/api/auth/plex/555?invite=${encodeURIComponent(aliceToken)}` });
+  const bobPin = await app.inject({ method: 'POST', url: '/api/auth/plex' });
+  const bobPinId = (bobPin.json() as { id: number }).id;
+  const bobPinCookie = String(bobPin.headers['set-cookie'] ?? '').split(';')[0]!;
+  const bobRedeem = await app.inject({
+    method: 'POST',
+    url: `/api/auth/plex/${bobPinId}?invite=${encodeURIComponent(aliceToken)}`,
+    headers: { cookie: bobPinCookie },
+  });
   assert.equal(bobRedeem.statusCode, 200);
   const { rows: [bobUser] } = await db.query<{ id: string }>(`select id from app_user where plex_id = '9011'`);
   await db.query(`update plex_share_expiry set expires_at = now() - interval '1 hour' where user_id = $1`, [bobUser!.id]);

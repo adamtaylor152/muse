@@ -7,6 +7,31 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { healthHook, logActivity } from './jobs.ts';
 import { isAbsoluteCrossPlatform } from './paths.ts';
+import { openFields, redactUrlCredentials, sealFields } from './secrets.ts';
+
+const SAFE_SCRIPT_ENV_KEYS = ['PATH', 'HOME', 'TZ', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP', 'USER', 'SHELL', 'SystemRoot', 'ComSpec', 'PATHEXT'];
+
+function buildSafeScriptEnv(eventEnv: Record<string, string>): Record<string, string> {
+  const base: Record<string, string> = {};
+  for (const key of SAFE_SCRIPT_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined) base[key] = val;
+  }
+  return { ...base, ...eventEnv };
+}
+
+function redactHookConfig(raw: AutomationHook['config'] | null | undefined): AutomationHook['config'] {
+  if (!raw || typeof raw !== 'object') return {};
+  const opened = openFields(raw) as AutomationHook['config'];
+  const out: AutomationHook['config'] = { ...opened };
+  if (typeof out.url === 'string') out.url = redactUrlCredentials(out.url);
+  if (out.headers && typeof out.headers === 'object') {
+    out.headers = Object.fromEntries(
+      Object.entries(out.headers).map(([k, v]) => [k, v ? '***' : '']),
+    );
+  }
+  return out;
+}
 
 type Db = pg.Pool | pg.ClientBase;
 
@@ -91,7 +116,7 @@ const defaultScriptRunner: ScriptRunner = (scriptPath, args, env, timeoutMs) =>
     let settled = false;
     let timedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
-    const mergedEnv = { ...process.env, ...env };
+    const mergedEnv = buildSafeScriptEnv(env);
     const inv = buildScriptInvocation(scriptPath, args, process.platform, mergedEnv);
     const child = execFile(
       inv.file,
@@ -371,7 +396,7 @@ export function hookRoutes(
     events: r.events,
     enabled: r.enabled,
     filters: r.filters ?? {},
-    config: r.config ?? {},
+    config: redactHookConfig(r.config),
     timeoutMs: r.timeout_ms,
     createdAt: r.created_at.toISOString(),
     updatedAt: r.updated_at.toISOString(),
@@ -404,7 +429,7 @@ export function hookRoutes(
     const { rows: [created] } = await db.query(
       `insert into automation_hook (name, kind, events, enabled, filters, config, timeout_ms)
        values ($1, $2, $3, $4, $5, $6, $7) returning *`,
-      [b.name.trim(), b.kind, [...new Set(b.events)], b.enabled ?? true, JSON.stringify(b.filters ?? {}), JSON.stringify(b.config ?? {}), b.timeoutMs ?? 15_000],
+      [b.name.trim(), b.kind, [...new Set(b.events)], b.enabled ?? true, JSON.stringify(b.filters ?? {}), JSON.stringify(sealFields(b.config ?? {})), b.timeoutMs ?? 15_000],
     );
     await logActivity(db, { kind: 'hook', message: `Created automation hook “${b.name.trim()}” (${b.kind})` });
     return reply.code(201).send(mapRow(created));
@@ -417,7 +442,20 @@ export function hookRoutes(
     const { rows: [cur] } = await db.query(`select * from automation_hook where id = $1`, [req.params.id]);
     if (!cur) return reply.code(404).send({ error: 'Hook not found' });
     const kind = req.body.kind ?? cur.kind;
-    const config = req.body.config ?? cur.config;
+    const curConfig = openFields(cur.config ?? {}) as AutomationHook['config'];
+    let config = req.body.config ? { ...req.body.config } : curConfig;
+    if (req.body.config) {
+      if (typeof config.url === 'string' && typeof curConfig.url === 'string' && config.url === redactUrlCredentials(curConfig.url)) {
+        config.url = curConfig.url;
+      }
+      if (config.headers && curConfig.headers) {
+        const mergedHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(config.headers)) {
+          mergedHeaders[k] = v === '***' && curConfig.headers[k] ? curConfig.headers[k]! : v;
+        }
+        config.headers = mergedHeaders;
+      }
+    }
     if (kind === 'webhook' && (!config?.url || !isAllowedWebhookUrl(config.url))) {
       return reply.code(400).send({ error: 'Webhook hook requires a valid http(s) URL' });
     }
@@ -434,7 +472,7 @@ export function hookRoutes(
         [...new Set(req.body.events ?? cur.events)],
         req.body.enabled ?? cur.enabled,
         JSON.stringify(req.body.filters ?? cur.filters ?? {}),
-        JSON.stringify(config ?? {}),
+        JSON.stringify(sealFields(config ?? {})),
         req.body.timeoutMs ?? cur.timeout_ms,
       ],
     );

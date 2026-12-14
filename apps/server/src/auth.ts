@@ -47,13 +47,90 @@ export async function checkPassword(pw: string, stored: string | null) {
 
 const SESSION_DAYS = 30;
 const COOKIE = 'muse_session';
-const sessionCookie = (req: FastifyRequest) => req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
+const PLEX_PIN_COOKIE = 'muse_plex_pin';
+const OIDC_COOKIE = 'muse_oidc_nonce';
+const readCookie = (req: FastifyRequest, name: string) =>
+  req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
+const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
 export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
-async function startSession(db: pg.Pool, reply: FastifyReply, userId: string) {
+function shouldSetSecureCookie(req?: FastifyRequest): boolean {
+  if (process.env.COOKIE_SECURE === 'true') return true;
+  if (!req) return false;
+  if (req.protocol === 'https') return true;
+  const xfProto = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0]?.trim().toLowerCase()
+    : '';
+  return xfProto === 'https';
+}
+
+function appendSetCookie(reply: FastifyReply, cookie: string) {
+  const prev = reply.getHeader('set-cookie');
+  if (!prev) {
+    reply.header('set-cookie', cookie);
+  } else if (Array.isArray(prev)) {
+    reply.header('set-cookie', [...prev, cookie]);
+  } else {
+    reply.header('set-cookie', [String(prev), cookie]);
+  }
+}
+
+function hashEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  return {
+    check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+      const cutoff = now - windowMs;
+      const arr = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
+      if (arr.length >= maxAttempts) {
+        const oldest = arr[0] ?? now;
+        const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+        hits.set(key, arr);
+        return { allowed: false, retryAfterSec };
+      }
+      arr.push(now);
+      hits.set(key, arr);
+      if (hits.size > 2000) {
+        for (const [k, v] of hits) {
+          if (v.every((ts) => ts <= cutoff)) hits.delete(k);
+        }
+      }
+      return { allowed: true, retryAfterSec: 0 };
+    },
+  };
+}
+
+function authClientIp(req: FastifyRequest): string {
+  const peer = (req.ip || '').trim();
+  const isLocalPeer = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
+    || peer.startsWith('10.') || peer.startsWith('192.168.') || /^::ffff:(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(peer)
+    || /^172\.(1[6-9]|2\d|3[01])\./.test(peer);
+  if (isLocalPeer) {
+    if ((req.headers['cf-ray'] || process.env.MUSE_TRUST_CLOUDFLARE === '1') && typeof req.headers['cf-connecting-ip'] === 'string') {
+      const cf = req.headers['cf-connecting-ip'].trim();
+      if (cf) return cf;
+    }
+    if (typeof req.headers['x-forwarded-for'] === 'string') {
+      const parts = req.headers['x-forwarded-for'].split(',').map((s) => s.trim()).filter(Boolean);
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const ip = parts[i]!;
+        if (!/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$)/.test(ip)) return ip;
+      }
+      if (parts.length) return parts[parts.length - 1]!;
+    }
+  }
+  return peer || 'unknown';
+}
+
+async function startSession(db: pg.Pool, reply: FastifyReply, userId: string, req?: FastifyRequest) {
   const token = randomBytes(32).toString('base64url');
   await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + make_interval(days => $3))`, [hashToken(token), userId, SESSION_DAYS]);
-  reply.header('set-cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${process.env.COOKIE_SECURE === 'true' ? '; Secure' : ''}`);
+  appendSetCookie(reply, `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
 }
 
 const userCount = async (db: Q) => (await db.query<{ n: number }>(`select count(*)::int as n from app_user`)).rows[0]!.n;
@@ -285,8 +362,19 @@ export async function verifyIdToken(token: string, cfg: OidcConfig, d: Discovery
   if (!h || !p || !s) throw new Error('Malformed ID token');
   const header = JSON.parse(Buffer.from(h, 'base64url').toString()) as { alg: string; kid?: string };
   const claims = JSON.parse(Buffer.from(p, 'base64url').toString()) as Record<string, unknown>;
-  const jwks = (await (await f(d.jwks_uri)).json()) as { keys: (JsonWebKey & { kid?: string })[] };
-  const jwk = jwks.keys.find((k) => !header.kid || k.kid === header.kid);
+  const jwksUrl = new URL(d.jwks_uri);
+  const issuerUrl = new URL(d.issuer);
+  if (jwksUrl.protocol !== 'https:' && jwksUrl.origin !== issuerUrl.origin) {
+    throw new Error('OIDC JWKS endpoint must use HTTPS or match the issuer origin');
+  }
+  const jwksRes = await f(jwksUrl.href);
+  if (!jwksRes.ok) throw new Error(`OIDC JWKS fetch failed (${jwksRes.status})`);
+  const jwks = (await jwksRes.json()) as { keys: (JsonWebKey & { kid?: string })[] };
+  if (!Array.isArray(jwks.keys) || jwks.keys.length === 0) throw new Error('No matching signing key');
+  if (jwks.keys.length > 1 && !header.kid) throw new Error('ID token missing key identifier (kid)');
+  const jwk = header.kid
+    ? jwks.keys.find((k) => k.kid === header.kid)
+    : jwks.keys[0];
   if (!jwk) throw new Error('No matching signing key');
   const key = createPublicKey({ key: jwk, format: 'jwk' });
   const data = Buffer.from(`${h}.${p}`);
@@ -305,6 +393,14 @@ export async function verifyIdToken(token: string, cfg: OidcConfig, d: Discovery
 export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl }: { db: pg.Pool; fetch?: Fetch; aggregatorUrl?: string | null }) {
   const f = fx ?? fetch;
   authGuard(app, db);
+  const loginLimiter = createAuthRateLimiter(20, 15 * 60_000);
+  const pinLimiter = createAuthRateLimiter(10, 15 * 60_000);
+  const authPinNonces = new Map<number, { nonceHash: string; expiresAt: number }>();
+  const mePinOwners = new Map<number, { userId: string; expiresAt: number }>();
+  const prunePins = (now = Date.now()) => {
+    for (const [k, v] of authPinNonces) if (v.expiresAt <= now) authPinNonces.delete(k);
+    for (const [k, v] of mePinOwners) if (v.expiresAt <= now) mePinOwners.delete(k);
+  };
 
   app.get('/api/auth/status', async (req) => {
     const n = await userCount(db);
@@ -359,19 +455,24 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     }
     await initWizardIfNew();
     authEvents.emit('setup-complete');
-    await startSession(db, reply, userId);
+    await startSession(db, reply, userId, req);
     return reply.code(201).send({ ok: true });
   });
 
   app.post<{ Body: { username: string; password: string } }>('/api/auth/login', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string' }, password: { type: 'string' } } } },
   }, async (req, reply) => {
+    const rate = loginLimiter.check(`login:${authClientIp(req)}`);
+    if (!rate.allowed) {
+      reply.header('retry-after', String(rate.retryAfterSec));
+      return reply.code(429).send({ error: 'Too many sign-in attempts. Please try again later.' });
+    }
     const { rows: [u] } = await db.query<{ id: string; password_hash: string | null }>(
       // Emails aren't unique (a linked Plex account can share one): take an account that has a password, the username match first.
       `select id, password_hash from app_user where (lower(username) = lower($1) or lower(email) = lower($1)) and password_hash is not null
        order by (lower(username) = lower($1)) desc, created_at limit 1`, [req.body.username]);
     if (!u || !(await checkPassword(req.body.password, u.password_hash))) return reply.code(401).send({ error: 'Wrong username or password' });
-    await startSession(db, reply, u.id);
+    await startSession(db, reply, u.id, req);
     return { ok: true };
   });
 
@@ -382,14 +483,21 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       await db.query(`delete from session where token = $1`, [tokenHash]);
       authEvents.emit('session-revoked', tokenHash);
     }
-    reply.header('set-cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    appendSetCookie(reply, `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
     return { ok: true };
   });
 
   // Plex sign-in: the owner becomes admin on first run; afterwards, people the owner shares their server with can sign in.
   const plexClientId = () => installClientId(db);
-  app.post('/api/auth/plex', async () => {
+  app.post('/api/auth/plex', async (req, reply) => {
+    prunePins();
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
+    const pinNonce = b64url(randomBytes(24));
+    authPinNonces.set(pin.id, { nonceHash: hashToken(pinNonce), expiresAt: Date.now() + 10 * 60_000 });
+    appendSetCookie(
+      reply,
+      `${PLEX_PIN_COOKIE}=${pinNonce}; Path=/api/auth/plex; HttpOnly; SameSite=Lax; Max-Age=600${shouldSetSecureCookie(req) ? '; Secure' : ''}`,
+    );
     return { id: pin.id, authUrl: pin.authUrl };
   });
   /** People the owner shares Plex with: friends plus Plex Home members. */
@@ -397,31 +505,62 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const [friends, home] = await Promise.all([plexFriends(ownerToken, { fetch: f }), plexHomeUsers(ownerToken, { fetch: f })]);
     return [...friends, ...home.filter((h) => !friends.some((fr) => fr.id === h.id))];
   };
-  app.get<{ Params: { id: string }; Querystring: { invite?: string } }>('/api/auth/plex/:id', async (req, reply) => {
-    const token = await checkPin(Number(req.params.id), { clientId: await plexClientId(), fetch: f });
+  app.post<{ Params: { id: string }; Querystring: { invite?: string } }>('/api/auth/plex/:id', async (req, reply) => {
+    prunePins();
+    const pinId = Number(req.params.id);
+    const pinEntry = Number.isInteger(pinId) ? authPinNonces.get(pinId) : undefined;
+    const pinCookie = readCookie(req, PLEX_PIN_COOKIE);
+    if (!pinEntry || !pinCookie || !hashEqual(hashToken(pinCookie), pinEntry.nonceHash)) {
+      return reply.code(403).send({ error: 'Plex sign-in session expired or did not start in this browser. Try signing in again.' });
+    }
+    const token = await checkPin(pinId, { clientId: await plexClientId(), fetch: f });
     if (!token) return { done: false };
+    authPinNonces.delete(pinId);
+    appendSetCookie(reply, `${PLEX_PIN_COOKIE}=; Path=/api/auth/plex; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
     const pu = await plexUser(token, { fetch: f });
     let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
+    let firstRunCreated = false;
     if (!id) {
-      const n = await userCount(db);
-      const ownerToken = await accountToken(db);
       const plexAccount = { username: pu.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? null };
-      if (n === 0) {
-        id = await addUser(db, { ...plexAccount, roles: ['admin'] });
+      const c = await db.connect();
+      try {
+        await c.query('begin');
+        await c.query(`select pg_advisory_xact_lock(72819401)`);
+        const found = (await c.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0];
+        if (found) {
+          id = found.id;
+          await c.query('commit');
+        } else if ((await userCount(c)) === 0) {
+          id = await addUser(c, { ...plexAccount, roles: ['admin'] });
+          await c.query('commit');
+          firstRunCreated = true;
+        } else {
+          await c.query('commit');
+        }
+      } catch (e) {
+        await c.query('rollback').catch(() => undefined);
+        throw e;
+      } finally {
+        c.release();
+      }
+      if (firstRunCreated) {
         await setAccountToken(db, token);
         await initWizardIfNew();
-      } else if (req.query.invite) {
+        authEvents.emit('setup-complete');
+      } else if (!id && req.query.invite) {
         id = await redeemInvite(db, req.query.invite, (c, inv) => addUser(c, { ...plexAccount, email: plexAccount.email ?? inv.email, roles: inv.roles }));
         if (!id) return reply.code(410).send({ error: INVITE_GONE });
-      } else {
+      } else if (!id) {
+        const ownerToken = await accountToken(db);
         const shared = ownerToken ? (await plexPeople(ownerToken)).some((p) => p.id === pu.id) : false;
         if (!shared) return reply.code(403).send({ error: 'This Plex account doesn’t have access to the server. Ask the owner to share it with you, or for an invite link.' });
         id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'] }));
       }
     }
+    if (!id) return reply.code(500).send({ error: 'Could not resolve Plex account' });
     // Kept server-side, encrypted, for watchlist sync (never returned to the browser); refreshed on every Plex sign-in.
     await savePlexToken(db, id, token, pu);
-    await startSession(db, reply, id);
+    await startSession(db, reply, id, req);
     return { done: true };
   });
 
@@ -501,20 +640,29 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const id = await redeemInvite(db, req.params.token, async (c, inv) =>
       addUser(c, { username: req.body.username, email: inv.email, passwordHash: await hashPassword(req.body.password), roles: inv.roles, exactUsername: true }));
     if (!id) return reply.code(410).send({ error: INVITE_GONE });
-    await startSession(db, reply, id);
+    await startSession(db, reply, id, req);
     return reply.code(201).send({ ok: true });
   });
 
   // ---------- Linking Plex to an existing account ----------
   app.post('/api/me/plex', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    prunePins();
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
+    mePinOwners.set(pin.id, { userId: req.user.id, expiresAt: Date.now() + 10 * 60_000 });
     return { id: pin.id, authUrl: pin.authUrl };
   });
-  app.get<{ Params: { id: string } }>('/api/me/plex/:id', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/me/plex/:id', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
-    const token = await checkPin(Number(req.params.id), { clientId: await plexClientId(), fetch: f });
+    prunePins();
+    const pinId = Number(req.params.id);
+    const owner = Number.isInteger(pinId) ? mePinOwners.get(pinId) : undefined;
+    if (!owner || owner.userId !== req.user.id) {
+      return reply.code(403).send({ error: 'That Plex link request did not belong to your session. Start linking again.' });
+    }
+    const token = await checkPin(pinId, { clientId: await plexClientId(), fetch: f });
     if (!token) return { done: false };
+    mePinOwners.delete(pinId);
     const pu = await plexUser(token, { fetch: f });
     const other = (await db.query(`select 1 from app_user where plex_id = $1 and id <> $2`, [String(pu.id), req.user.id])).rowCount;
     if (other) return reply.code(409).send({ error: 'That Plex account is already linked to someone else’s MUSE account.' });
@@ -635,6 +783,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: '^\\d{1,12}$' } } }, body: { type: ['object', 'null'], additionalProperties: false, properties: { pin: { type: 'string', pattern: '^\\d{4}$' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const rate = pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`);
+    if (!rate.allowed) {
+      reply.header('retry-after', String(rate.retryAfterSec));
+      return reply.code(429).send({ error: 'Too many PIN attempts. Please wait a few minutes.' });
+    }
     const profile = (await homeOf(req.user.id)).find((h) => String(h.id) === req.params.id);
     if (!profile) return reply.code(404).send({ error: 'That profile isn’t in your Plex Home.' });
     if (profile.pin && !req.body?.pin) return reply.code(400).send({ error: `Enter ${profile.username}’s PIN.` });
@@ -658,7 +811,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       await db.query(`delete from session where token = $1`, [oldHash]);
       authEvents.emit('session-revoked', oldHash);
     }
-    await startSession(db, reply, id);
+    await startSession(db, reply, id, req);
     return { ok: true, username: pu.username || profile.username };
   });
 
@@ -671,9 +824,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     schema: { body: { type: 'object', required: ['password'], properties: { password: { type: 'string', minLength: 8 }, current: { type: 'string' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const rate = loginLimiter.check(`me-pw:${req.user.id}:${authClientIp(req)}`);
+    if (!rate.allowed) {
+      reply.header('retry-after', String(rate.retryAfterSec));
+      return reply.code(429).send({ error: 'Too many password attempts. Please try again later.' });
+    }
     const { rows: [u] } = await db.query<{ password_hash: string | null }>(`select password_hash from app_user where id = $1`, [req.user.id]);
     if (u?.password_hash && !(await checkPassword(req.body.current ?? '', u.password_hash))) return reply.code(401).send({ error: 'Your current password is wrong' });
     await db.query(`update app_user set password_hash = $2 where id = $1`, [req.user.id, await hashPassword(req.body.password)]);
+    // Revoke all other browser sessions and mobile device tokens on password change.
+    const currentHash = req.sessionTokenHash ?? '';
+    await db.query(`delete from session where user_id = $1 and token <> $2`, [req.user.id, currentHash]);
+    await db.query(`update mobile_device set revoked_at = now() where user_id = $1 and revoked_at is null`, [req.user.id]);
+    authEvents.emit('user-revoked', req.user.id);
     return { ok: true };
   });
 
@@ -733,6 +896,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
 
   /** Shared completion flow for Jellyfin/Emby password login and Quick Connect login. */
   const completeJellyfinSignIn = async (
+    req: FastifyRequest,
     reply: FastifyReply,
     srv: { kind: 'jellyfin' | 'emby'; settings: { url: string } },
     jfClient: JellyfinServer,
@@ -817,13 +981,18 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       }
     }
     if (auth.token) await saveJellyfinToken(db, id, auth.token, { username: auth.user.name || fallbackUsername });
-    await startSession(db, reply, id);
+    await startSession(db, reply, id, req);
     return { ok: true };
   };
 
   app.post<{ Body: { username: string; password: string }; Querystring: { invite?: string } }>('/api/auth/jellyfin', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string' } } } },
   }, async (req, reply) => {
+    const rate = loginLimiter.check(`jf:${authClientIp(req)}`);
+    if (!rate.allowed) {
+      reply.header('retry-after', String(rate.retryAfterSec));
+      return reply.code(429).send({ error: 'Too many sign-in attempts. Please try again later.' });
+    }
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(`select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
     if (!srv) return reply.code(400).send({ error: 'No Jellyfin or Emby server is connected' });
     const jfClient = new JellyfinServer({ url: srv.settings.url, flavor: srv.kind, username: req.body.username, password: req.body.password, fetch: f });
@@ -833,7 +1002,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     } catch {
       return reply.code(401).send({ error: 'Wrong username or password' });
     }
-    return completeJellyfinSignIn(reply, srv, jfClient, auth, req.body.username, req.query.invite);
+    return completeJellyfinSignIn(req, reply, srv, jfClient, auth, req.body.username, req.query.invite);
   });
 
   // ---------- Jellyfin Quick Connect sign-in ----------
@@ -886,7 +1055,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       const check = await jf.quickConnectCheck(req.body.secret);
       if (!check.authenticated) return { done: false };
       const auth = await jf.authenticateWithQuickConnect(req.body.secret);
-      const res = await completeJellyfinSignIn(reply, srv, jf, auth, auth.user.name || 'jellyfin', req.body.invite);
+      const res = await completeJellyfinSignIn(req, reply, srv, jf, auth, auth.user.name || 'jellyfin', req.body.invite);
       if (res && typeof res === 'object' && 'ok' in res) return { done: true };
       return res;
     } catch (e) {
@@ -900,14 +1069,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     }
   });
 
-  app.get('/api/auth/oidc/start', async (_req, reply) => {
+  app.get('/api/auth/oidc/start', async (req, reply) => {
     const cfg = await getSetting<OidcConfig>(db, 'oidc');
     if (!cfg?.issuer) return reply.code(400).send({ error: 'Single sign-on isn’t set up' });
     const d = await discover(cfg, f);
     const state = b64url(randomBytes(16));
     const nonce = b64url(randomBytes(16));
     const verifier = b64url(randomBytes(32));
-    await setSetting(db, `oidc:state:${state}`, { nonce, verifier, at: Date.now() });
+    const browserToken = b64url(randomBytes(24));
+    await setSetting(db, `oidc:state:${state}`, { nonce, verifier, browserHash: hashToken(browserToken), at: Date.now() });
+    appendSetCookie(
+      reply,
+      `${OIDC_COOKIE}=${browserToken}; Path=/api/auth/oidc/callback; HttpOnly; SameSite=Lax; Max-Age=600${shouldSetSecureCookie(req) ? '; Secure' : ''}`,
+    );
     const redirect = `${(await getSetting<string>(db, 'publicUrl')) ?? ''}/api/auth/oidc/callback`;
     const q = new URLSearchParams({ response_type: 'code', client_id: cfg.clientId, redirect_uri: redirect, scope: 'openid profile email', state, nonce, code_challenge: b64url(createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256' });
     return reply.redirect(`${d.authorization_endpoint}?${q}`);
@@ -916,12 +1090,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.get<{ Querystring: { code?: string; state?: string } }>('/api/auth/oidc/callback', async (req, reply) => {
     const cfg = await getSetting<OidcConfig>(db, 'oidc');
     const st = req.query.state
-      ? (await db.query<{ value: { nonce: string; verifier: string; at: number } }>(
+      ? (await db.query<{ value: { nonce: string; verifier: string; browserHash?: string; at: number } }>(
         `delete from setting where key = $1 returning value`,
         [`oidc:state:${req.query.state}`],
       )).rows[0]?.value
       : undefined;
-    if (!cfg || !st || !req.query.code || Date.now() - st.at > 10 * 60_000) return reply.code(400).send({ error: 'Sign-in expired. Try again.' });
+    const browserCookie = readCookie(req, OIDC_COOKIE);
+    appendSetCookie(reply, `${OIDC_COOKIE}=; Path=/api/auth/oidc/callback; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
+    if (
+      !cfg || !st || !req.query.code || Date.now() - st.at > 10 * 60_000
+      || !st.browserHash || !browserCookie || !hashEqual(hashToken(browserCookie), st.browserHash)
+    ) {
+      return reply.code(400).send({ error: 'Sign-in expired. Try again.' });
+    }
     const d = await discover(cfg, f);
     const redirect = `${(await getSetting<string>(db, 'publicUrl')) ?? ''}/api/auth/oidc/callback`;
     const res = await f(d.token_endpoint, {
@@ -942,7 +1123,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       });
       u = { id: createdId };
     }
-    await startSession(db, reply, u!.id);
+    await startSession(db, reply, u!.id, req);
     return reply.redirect(`${(await getSetting<string>(db, 'publicUrl')) ?? ''}/`);
   });
 
@@ -1002,7 +1183,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
           b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
       );
-      if (r.rowCount && b.roles !== undefined) authEvents.emit('user-revoked', req.params.id);
+      if (r.rowCount && b.password) {
+        const keepHash = req.user?.id === req.params.id ? (req.sessionTokenHash ?? '') : '';
+        await db.query(`delete from session where user_id = $1 and token <> $2`, [req.params.id, keepHash]);
+        await db.query(`update mobile_device set revoked_at = now() where user_id = $1 and revoked_at is null`, [req.params.id]);
+        authEvents.emit('user-revoked', req.params.id);
+      } else if (r.rowCount && b.roles !== undefined) {
+        authEvents.emit('user-revoked', req.params.id);
+      }
       return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });

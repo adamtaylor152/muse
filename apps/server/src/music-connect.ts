@@ -50,6 +50,7 @@ type HardwareStreamToken = {
   fileId?: string;
   tempFilePath?: string;
   remoteRelayUrl?: string;
+  allowedSubUrls?: Set<string>;
   contentType?: string;
   playerId: string;
   format?: TranscodeFormat;
@@ -1217,7 +1218,11 @@ export function musicConnectRoutes(
     let validatedAudioUrl: string | undefined;
     if (rawAudioUrl) {
       try {
-        validatedAudioUrl = (await assertSafeSpeakerUrl(rawAudioUrl, { allowLoopback: allowLoopbackSpeakers })).href;
+        const isAdmin = !req.user || can(req.user, 'admin');
+        validatedAudioUrl = (await assertSafeSpeakerUrl(rawAudioUrl, {
+          allowLoopback: allowLoopbackSpeakers,
+          publicOnly: !isAdmin,
+        })).href;
       } catch (err) {
         return reply.code(400).send({ error: (err as Error).message });
       }
@@ -1343,13 +1348,20 @@ export function musicConnectRoutes(
       return reply.code(404).send({ error: 'Stream token expired or invalid' });
     }
     if (entry.remoteRelayUrl) {
-      const targetUrl = typeof req.query.sub === 'string' && req.query.sub.trim()
-        ? req.query.sub.trim()
-        : entry.remoteRelayUrl;
+      const requestedSub = typeof req.query.sub === 'string' && req.query.sub.trim() ? req.query.sub.trim() : null;
+      if (requestedSub && !entry.allowedSubUrls?.has(requestedSub)) {
+        reply.header('cache-control', 'no-store');
+        return reply.code(403).send({ error: 'Requested sub-stream URL is not part of this relay playlist' });
+      }
+      const targetUrl = requestedSub ?? entry.remoteRelayUrl;
       return relayRemoteAudioStream(req, reply, targetUrl, {
         allowLoopback: allowLoopbackSpeakers,
         relayPrefix: `/api/music/players/stream/${entry.token}.m3u8?sub=`,
         streamMode: 'jukebox-relay',
+        onRewrittenUrl: (absUrl) => {
+          entry.allowedSubUrls ??= new Set();
+          if (entry.allowedSubUrls.size < 2048) entry.allowedSubUrls.add(absUrl);
+        },
       });
     }
     if (entry.tempFilePath) {

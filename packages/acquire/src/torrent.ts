@@ -33,30 +33,79 @@ export function magnetInfoHash(uri: string): string | undefined {
   return undefined;
 }
 
-function isBlockedMetadataIp(rawIp: string): boolean {
-  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
-  // IPv4 cloud metadata & link-local (169.254.0.0/16) and Alibaba Cloud metadata (100.100.100.200).
-  if (ip.startsWith('169.254.') || ip === '100.100.100.200') return true;
-  // IPv6 cloud metadata (AWS IMDSv2) and link-local fe80::/10 (fe80..febf).
-  if (ip === 'fd00:ec2::254' || /^fe[89ab][0-9a-f]:/i.test(ip)) return true;
-  // IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254 or WHATWG canonical ::ffff:a9fe:a9fe).
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length);
-    if (mapped.startsWith('169.254.') || mapped === '100.100.100.200') return true;
-    const hexParts = mapped.split(':');
-    if (hexParts.length === 2) {
-      const hi = parseInt(hexParts[0]!, 16);
-      const lo = parseInt(hexParts[1]!, 16);
-      if (Number.isFinite(hi) && Number.isFinite(lo)) {
-        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-        if (ipv4.startsWith('169.254.') || ipv4 === '100.100.100.200') return true;
+function parseIpv6Hextets(raw: string): number[] | null {
+  const addr = raw.split('%')[0] ?? raw;
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1 || isIP(tok) !== 4) return null;
+        const octets = tok.split('.').map(Number);
+        if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(parseInt(tok, 16));
       }
     }
+    return out;
+  };
+  const left = parseSide(halves[0]!);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(halves[1]!);
+  if (!right) return null;
+  const fill = 8 - left.length - right.length;
+  if (fill < 1) return null;
+  return [...left, ...new Array<number>(fill).fill(0), ...right];
+}
+
+function isBlockedMetadataIp(rawIp: string, blockLoopback = false): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  const version = isIP(ip);
+  if (version === 4) {
+    const [a, b, c, d] = ip.split('.').map(Number);
+    if (a == null || b == null || c == null || d == null) return true;
+    // Unspecified 0.0.0.0/8
+    if (a === 0) return true;
+    // Loopback 127.0.0.0/8 (blocked on cross-origin redirects)
+    if (a === 127) return blockLoopback;
+    // Cloud metadata & link-local (169.254.0.0/16) and Alibaba Cloud metadata (100.100.100.200).
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    return false;
+  }
+  if (version === 6) {
+    const h = parseIpv6Hextets(ip);
+    if (!h) return true;
+    // ::/128 unspecified
+    if (h.every((x) => x === 0)) return true;
+    // ::1/128 loopback
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1) {
+      return blockLoopback;
+    }
+    // ::ffff:0:0/96 IPv4-mapped IPv6 (compressed or uncompressed, hex or dotted-quad)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
+      return isBlockedMetadataIp(v4, blockLoopback);
+    }
+    // fe80::/10 link-local
+    if ((h[0]! & 0xffc0) === 0xfe80) return true;
+    // fd00:ec2::254 AWS EC2 IPv6 IMDSv2
+    if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 0x0254) {
+      return true;
+    }
+    return false;
   }
   return false;
 }
 
-export function assertSafeTorrentUrl(raw: string): URL {
+export function assertSafeTorrentUrl(raw: string, opts: { blockLoopback?: boolean } = {}): URL {
   let u: URL;
   try {
     u = new URL(raw);
@@ -69,7 +118,8 @@ export function assertSafeTorrentUrl(raw: string): URL {
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   // Block cloud metadata & link-local addresses while keeping LAN/Docker indexers working.
   if (
-    isBlockedMetadataIp(host)
+    isBlockedMetadataIp(host, opts.blockLoopback)
+    || (opts.blockLoopback && (host === 'localhost' || host === 'localhost.localdomain' || host.endsWith('.localhost')))
     || host === 'metadata.google.internal'
     || host === 'metadata.goog'
     || host === 'metadata'
@@ -80,7 +130,7 @@ export function assertSafeTorrentUrl(raw: string): URL {
   return u;
 }
 
-async function assertResolvedHostSafe(u: URL): Promise<void> {
+async function assertResolvedHostSafe(u: URL, opts: { blockLoopback?: boolean } = {}): Promise<void> {
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host || isIP(host) !== 0) return;
   let addrs: { address: string }[];
@@ -90,7 +140,7 @@ async function assertResolvedHostSafe(u: URL): Promise<void> {
     return; // Let fetch surface standard DNS failure.
   }
   for (const a of addrs) {
-    if (isBlockedMetadataIp(a.address)) {
+    if (isBlockedMetadataIp(a.address, opts.blockLoopback)) {
       throw new Error(`Blocked link-local or metadata host: ${host} (${a.address})`);
     }
   }
@@ -256,14 +306,22 @@ export async function resolveTorrent(req: AddRequest, fetchFn: FetchFn): Promise
   if (req.torrentFile) return { kind: 'file', data: req.torrentFile, hash: torrentInfoHash(req.torrentFile) };
   let url = req.url;
   if (!url) throw new Error('A torrent URL or file is required');
+  let initialOrigin: string | null = null;
+  try {
+    const parsedInit = new URL(url);
+    if (parsedInit.protocol === 'http:' || parsedInit.protocol === 'https:') initialOrigin = parsedInit.origin;
+  } catch { /* handled inside loop */ }
   for (let hop = 0; hop < 6; hop++) {
     if (url.startsWith('magnet:')) {
       const hash = magnetInfoHash(url);
       if (!hash) throw new Error("The magnet link doesn't contain an info hash");
       return { kind: 'magnet', uri: url, hash };
     }
-    const safeUrl = assertSafeTorrentUrl(url);
-    if (isLiveFetch(fetchFn)) await assertResolvedHostSafe(safeUrl);
+    const blockLoopback = hop > 0 && isLiveFetch(fetchFn) && (() => {
+      try { return new URL(url).origin !== initialOrigin; } catch { return true; }
+    })();
+    const safeUrl = assertSafeTorrentUrl(url, { blockLoopback });
+    if (isLiveFetch(fetchFn)) await assertResolvedHostSafe(safeUrl, { blockLoopback });
     const res = await send(fetchFn, safeUrl.toString(), { redirect: 'manual' });
     const location = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && location) {

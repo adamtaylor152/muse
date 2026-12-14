@@ -4,7 +4,7 @@ import { StrictMode, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, Attention, Calendar, Queue } from './activity.tsx';
 import { SeedingPage } from './ecosystem-panels.tsx';
-import { AuthGate } from './auth.tsx';
+import { AuthGate, canDo, useMe } from './auth.tsx';
 import { desktopBridge } from './desktop.ts';
 import { History } from './history.tsx';
 import { StatsPage } from './stats.tsx';
@@ -58,6 +58,24 @@ const page = (path: string, component: () => JSX.Element) => createRoute({ getPa
 const hub = createRoute({ getParentRoute: () => root, id: 'activity-hub', component: ActivityHub });
 const hubPage = (path: string, component: () => JSX.Element) => createRoute({ getParentRoute: () => hub, path, component });
 
+function AdminOnly({ children }: { children: JSX.Element }) {
+  const me = useMe();
+  if (!canDo(me, 'admin')) {
+    return (
+      <div className="page">
+        <div className="page-title-block">
+          <h1 className="page-title">Admin access required</h1>
+        </div>
+        <p className="muted">Only server administrators can view or manage this page.</p>
+      </div>
+    );
+  }
+  return children;
+}
+
+const adminPage = (path: string, Component: () => JSX.Element) => page(path, () => <AdminOnly><Component /></AdminOnly>);
+const adminHubPage = (path: string, Component: () => JSX.Element) => hubPage(path, () => <AdminOnly><Component /></AdminOnly>);
+
 const routeTree = root.addChildren([
   page('/', Home),
   page('/movies', () => <Library type="movie" />),
@@ -80,17 +98,17 @@ const routeTree = root.addChildren([
   page('/history', History),
   page('/stats', StatsPage),
   page('/settings', Settings),
-  page('/setup', SetupWizard),
+  adminPage('/setup', SetupWizard),
   page('/credits', Credits),
   hub.addChildren([
     hubPage('/downloads', Queue),
-    hubPage('/seeding', SeedingPage),
-    hubPage('/wanted', Wanted),
-    hubPage('/attention', Attention),
-    hubPage('/blocklist', Blocklist),
-    hubPage('/library-import', LibraryImportPage),
-    hubPage('/import-files', ImportFiles),
-    hubPage('/activity', Activity),
+    adminHubPage('/seeding', SeedingPage),
+    adminHubPage('/wanted', Wanted),
+    adminHubPage('/attention', Attention),
+    adminHubPage('/blocklist', Blocklist),
+    adminHubPage('/library-import', LibraryImportPage),
+    adminHubPage('/import-files', ImportFiles),
+    adminHubPage('/activity', Activity),
   ]),
 ]);
 

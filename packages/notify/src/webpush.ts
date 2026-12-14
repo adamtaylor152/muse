@@ -87,7 +87,7 @@ export async function sendWebPush(o: WebPushOptions): Promise<void> {
   };
   if (o.urgency) headers.urgency = o.urgency;
   try {
-    await request(o.fetch ?? fetch, 'The browser push service', o.subscription.endpoint, { method: 'POST', headers, body: new Uint8Array(body) });
+    await request(o.fetch ?? fetch, 'The browser push service', o.subscription.endpoint, { method: 'POST', headers, body: new Uint8Array(body), redirect: 'error' });
   } catch (err) {
     if (err instanceof NotifyError && (err.code === 'http_404' || err.code === 'http_410')) {
       throw new NotifyError('This browser subscription has expired. Turn notifications on again in that browser.', 'gone');

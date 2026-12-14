@@ -55,7 +55,7 @@ const sleepAbortable = (ms: number, signal?: AbortSignal) =>
 export async function plexPopup<T extends { done: boolean }>(
   start: string,
   check: (id: number) => string,
-  opts?: { signal?: AbortSignal; onOpen?: (authUrl: string) => void },
+  opts?: { signal?: AbortSignal; onOpen?: (authUrl: string) => void; checkMethod?: 'GET' | 'POST' },
 ): Promise<T> {
   const pin = await api<{ id: number; authUrl: string }>(start, { method: 'POST', signal: opts?.signal });
   opts?.onOpen?.(pin.authUrl);
@@ -63,7 +63,7 @@ export async function plexPopup<T extends { done: boolean }>(
   try {
     for (let i = 0; i < 120; i++) {
       await sleepAbortable(2000, opts?.signal);
-      const r = await api<T>(check(pin.id), { signal: opts?.signal });
+      const r = await api<T>(check(pin.id), { method: opts?.checkMethod ?? 'GET', signal: opts?.signal });
       if (r.done) return r;
     }
     throw new Error('Plex sign-in timed out. Try again.');
@@ -137,7 +137,7 @@ function SignIn({ setup = false, methods, invite }: { setup?: boolean; methods: 
     void run(() => plexPopup(
       '/auth/plex',
       (id) => `/auth/plex/${id}${invite ? `?invite=${invite}` : ''}`,
-      { signal: ctrl.signal, onOpen: (url) => setPlexUrl(url) },
+      { signal: ctrl.signal, onOpen: (url) => setPlexUrl(url), checkMethod: 'POST' },
     ));
   };
   const cancelPlex = () => {

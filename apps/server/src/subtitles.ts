@@ -609,11 +609,12 @@ export function subtitleRoutes(
       return p;
     };
 
+    const isAdmin = !req.user || can(req.user, 'admin');
     const items = await Promise.all(files.map(async (file) => {
       const dir = dirname(file.path);
       const stem = basename(file.path, extname(file.path));
       const entries = await readDirOnce(dir);
-      const sidecars: { path: string; name: string; language: string; format: string; size: number }[] = [];
+      const sidecars: { path?: string; name: string; language: string; format: string; size: number }[] = [];
       for (const name of entries) {
         if (!SUB_EXT.test(name) || !name.startsWith(`${stem}.`)) continue;
         const full = join(dir, name);
@@ -622,7 +623,7 @@ export function subtitleRoutes(
         const rest = name.slice(stem.length).replace(/\.[^.]+$/, '');
         const langMatch = rest.match(/\.([a-z]{2,3})(?:\.|$)/i);
         sidecars.push({
-          path: full,
+          ...(isAdmin ? { path: full } : {}),
           name,
           language: (langMatch?.[1] ?? 'und').toLowerCase(),
           format: extname(name).slice(1).toLowerCase(),
@@ -632,7 +633,7 @@ export function subtitleRoutes(
       const mi = file.facts?.mediaInfo;
       return {
         fileId: file.id,
-        path: file.path,
+        ...(isAdmin ? { path: file.path } : {}),
         name: basename(file.path),
         season: file.season,
         episode: file.episode,

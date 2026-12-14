@@ -64,16 +64,17 @@ export function unseal(value: string) {
 export const isSealed = (value: string) => value.startsWith(PREFIX);
 
 // Keys and passwords inside integration settings (media servers, indexers, download clients, notification channels, settings).
-export const SECRET_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$/i;
+export const SECRET_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$|^auth$|^headers$|^urls$|^key$/i;
 // Additional keys that are secrets inside integration/notification configs when redacting API responses.
-export const REDACT_KEYS = /token|password|apikey|api_key|secret|private_?key|webhook_?url|user_?key|database_?url|^p256dh$|^auth$|^headers$|^urls$|^key$/i;
+export const REDACT_KEYS = SECRET_KEYS;
 // URL fields that may embed credentials (userinfo or query secrets) and should be sealed when sensitive and redacted on read.
-const SENSITIVE_URL_KEYS = /^(url|proxyUrl|flaresolverrUrl)$/i;
+const SENSITIVE_URL_KEYS = /^(url|proxyUrl|flaresolverrUrl|brokerUrl)$/i;
 const SENSITIVE_QUERY_PARAM = /^(apikey|api_key|token|password|secret|pass|key)$/i;
+const URL_WITH_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/** Returns true if a URL string embeds HTTP Basic credentials or sensitive query parameters. */
+/** Returns true if a URL string embeds userinfo credentials or sensitive query parameters (any scheme). */
 export function hasUrlCredentials(raw: string): boolean {
-  if (!/^https?:\/\//i.test(raw)) return false;
+  if (!URL_WITH_SCHEME_RE.test(raw)) return false;
   try {
     const u = new URL(raw);
     if (u.username || u.password) return true;
@@ -86,9 +87,9 @@ export function hasUrlCredentials(raw: string): boolean {
   }
 }
 
-/** Redacts embedded password/userinfo and sensitive query parameters from a URL string for safe API output. */
+/** Redacts embedded password/userinfo and sensitive query parameters from any URL string for safe API output. */
 export function redactUrlCredentials(raw: string): string {
-  if (!/^https?:\/\//i.test(raw)) return raw;
+  if (!URL_WITH_SCHEME_RE.test(raw)) return raw;
   try {
     const u = new URL(raw);
     let changed = false;
@@ -171,10 +172,11 @@ export function unsealRecord<T extends Record<string, string | undefined>>(rec: 
   return out as T;
 }
 
-/** Strips sensitive query parameters and bearer/basic tokens from error strings before logging or persisting. */
+/** Strips sensitive URL userinfo, query parameters, bearer/basic tokens, and JSON credential fields from error strings before logging or persisting. */
 export function sanitizeErrorMessage(err: unknown, maxLen = 200): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   return raw
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+)(?::[^/\s@]+)?@/gi, '$1***:***@')
     .replace(/([?&](?:X-Plex-Token|api_key|apikey|token|secret|pin|password|key)=)[^&\s)'"]+/gi, '$1[redacted]')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     // A response body can echo credentials back as JSON fields: "api_key":"…", "AccessToken": "…".

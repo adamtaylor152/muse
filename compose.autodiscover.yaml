@@ -1,0 +1,8 @@
+# Opt-in Docker Compose override for temporary 1-click Docker auto-discovery during first-time setup.
+# WARNING: Mounting /var/run/docker.sock grants full Docker Engine API access to the container.
+# Once initial setup completes, switch back to `docker compose --profile app up -d` without this file,
+# or use `MUSE_DOCKER_HOST` with a read-only socket proxy (e.g. tecnativa/docker-socket-proxy, CONTAINERS=1 POST=0).
+services:
+  muse:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
