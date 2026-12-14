@@ -74,12 +74,13 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   test.setTimeout(120_000);
   await signIn(page);
   await page.goto('/#/settings?s=indexers');
-  await page.getByRole('button', { name: 'Add one by hand' }).click();
+  await page.getByRole('button', { name: /Advanced: add a direct/ }).click();
+  await page.getByLabel('Protocol').selectOption('torznab');
   await page.getByLabel('Name', { exact: true }).fill('Mock indexer');
-  await page.getByLabel('Address').fill('http://127.0.0.1:4200/torznab/api');
+  await page.getByLabel('Endpoint URL').fill('http://127.0.0.1:4200/torznab/api');
   await page.getByLabel('API key').fill('e2e');
   await page.getByRole('button', { name: 'Test and add' }).click();
-  await expect(page.getByText('Torrent, 127.0.0.1:4200')).toBeVisible();
+  await expect(page.getByText('Direct · Torrent · 127.0.0.1:4200')).toBeVisible();
 
   await page.goto('/#/settings?s=clients');
   await page.getByRole('button', { name: 'qBittorrent' }).click();
