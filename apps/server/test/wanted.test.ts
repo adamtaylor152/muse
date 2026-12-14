@@ -181,20 +181,19 @@ test('folder names: the client’s path maps to MUSE’s; a download MUSE can’
   const { rows: [w] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at, monitored) values ('movie', 'Heat', 1995, now(), true) returning id`);
   const { rows: [c] } = await db.query<{ id: string }>(`select id from download_client`);
   const { rows: [g] } = await db.query<{ id: string }>(`insert into grab (work_id, release, client_id, client_item_id, status) values ($1, $2, $3, 'h', 'importing') returning id`, [w!.id, { title: name, guid: 'g', protocol: 'torrent' }, c!.id]);
-  // The guess looks in the library folders' parents and the usual mounts; here the library sits next to the downloads.
-  await db.query(`update root_folder set path = $1`, [join(local, 'library')]);
-  await importDownload(db, g!.id, `/downloads/complete/${name}`);
-  const app = buildApp({ db });
-  const issue = (await app.inject({ url: '/api/attention' })).json().find((a: { kind: string }) => a.kind === 'path-mismatch');
-  assert.ok(issue, 'raised in Needs attention');
-  assert.match(issue.actions[0].label, /^Use .*downloads for \/downloads$/);
+  // With the library sitting next to the downloads, importDownload self-heals the path mapping and imports directly!
   await db.query(`update root_folder set path = $1`, [movies]);
-  const r = await app.inject({ method: 'POST', url: `/api/attention/${issue.id}/actions/0` });
-  assert.equal(r.statusCode, 200, r.body);
+  const app = buildApp({ db });
+  await importDownload(db, g!.id, `/downloads/complete/${name}`);
   assert.deepEqual((await app.inject({ url: '/api/path-mappings' })).json().map((m: { remote: string }) => m.remote), ['/downloads']);
-  while (await runOne(db, coreHandlers(db, undefined)));
   assert.equal((await db.query(`select status from grab where id = $1`, [g!.id])).rows[0].status, 'imported');
   assert.deepEqual(await readdir(join(movies, 'Heat (1995)')), ['Heat (1995) [1080p WEB-DL].mkv']);
+
+  // When a download cannot be found on disk at all, Needs attention is raised with a path-mismatch alert.
+  const { rows: [gMissing] } = await db.query<{ id: string }>(`insert into grab (work_id, release, client_id, client_item_id, status) values ($1, $2, $3, 'h2', 'importing') returning id`, [w!.id, { title: 'Ghost.2025.1080p-GRP', guid: 'g2', protocol: 'torrent' }, c!.id]);
+  await importDownload(db, gMissing!.id, '/unmounted-share/complete/Ghost.2025.1080p-GRP');
+  const issue = (await app.inject({ url: '/api/attention' })).json().find((a: { kind: string }) => a.kind === 'path-mismatch');
+  assert.ok(issue, 'raised in Needs attention when download cannot be located on disk');
   await app.close();
 });
 

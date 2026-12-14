@@ -219,7 +219,7 @@ export function buildApp({
   importRoutes(app, { db, fetch: fetchImpl });
   libraryImportRoutes(app, { db, tmdb, agg, fetch: fetchImpl, musicFetch });
   acquireRoutes(app, { db, fetch: fetchImpl });
-  wantedRoutes(app, { db });
+  wantedRoutes(app, { db, fetch: fetchImpl });
   peopleRoutes(app, { db, tmdb, fetch: fetchImpl, musicFetch });
   // Trakt for each person (sign-in goes through the aggregator), their watchlist kept in step, and lists.
   const t = trakt(db, agg, fetchImpl);

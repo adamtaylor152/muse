@@ -311,7 +311,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST, DELETE | `/api/search/bulk` | Admin. Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
 | GET | `/api/blocklist` | `?limit&offset&q`. |
 | POST | `/api/blocklist/remove` | `{ ids? \| all?, search? }`. |
-| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }` (trims whitespace, normalizes trailing slashes, detects swapped client/local fields, case mismatches, broken symlinks, and permission errors). |
+| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }` (trims whitespace, normalizes trailing slashes, detects swapped client/local fields, case mismatches, broken symlinks, and permission errors; client-specific rules override global rules of equal prefix length and retry stuck path-mismatch downloads). |
+| POST | `/api/path-mappings/auto-detect` | Admin. Scans enabled download clients' reported files against Muse's visible non-library mounts/folders to automatically discover, verify, and save client-specific path mappings, resolve `path-mismatch` alerts, and retry stuck imports (`{ checkedClients, healed, retriedGrabs, mappings }`). |
 | DELETE | `/api/path-mappings/:id` | Remove one. |
 | GET | `/api/import-files/roots` | Suggested quick-pick folders (root folders and local path-mapping targets) for manual folder import. |
 | POST | `/api/import-files/scan` | `{ path }`: what's in a folder (video and audio files) and what it matches, including `downgradeWarning` if a video file is lower resolution than the existing library file. |

@@ -62,7 +62,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
         }
         return res.ok ? res : { ...res, error: explainFailure(res.error, r.implementation, r.name) };
       }
-      const report = await auditDownloadClient(db, { ...r, enabled: true }, f);
+      const report = await auditDownloadClient(db, { ...r, enabled: true }, f, { autoHeal: Boolean(r.id) });
       if (!report.reachable) {
         return { ok: false as const, error: explainFailure(report.error ?? '', r.implementation, r.name) };
       }
@@ -70,6 +70,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
         ok: true as const,
         ...(report.version ? { version: report.version } : {}),
         ...(report.diagnostics.length ? { warnings: report.diagnostics } : {}),
+        ...(report.autoHealedMapping ? { autoHealedMapping: report.autoHealedMapping } : {}),
         info: {
           version: report.version ?? undefined,
           apiVersion: report.apiVersion ?? undefined,
@@ -140,6 +141,17 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     const { rows: [row] } = table === 'indexer'
       ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, req.body.priority ?? 25])
       : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, category]);
+    if (
+      table === 'download_client'
+      && 'info' in result
+      && result.info
+      && 'directories' in result.info
+      && Array.isArray(result.info.directories)
+      && result.info.directories.some((d) => d.status === 'unreadable')
+    ) {
+      const healed = await test({ ...r, id: row.id }).catch(() => null);
+      if (healed?.ok) result = healed;
+    }
     return reply.code(201).send({ id: row.id, ...result });
   });
 

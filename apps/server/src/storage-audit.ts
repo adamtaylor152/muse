@@ -747,6 +747,7 @@ export async function buildStorageAudit(
     'download-dir-inside-library',
     'download-dir-cross-fs',
     'download-dir-subdir-pending',
+    'download-dir-auto-mapped',
     'client-needs-credentials',
   ]);
   for (const c of clients) {

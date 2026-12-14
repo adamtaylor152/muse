@@ -5,7 +5,7 @@
 import { explainFailure } from './explain.ts';
 import { constants as fsConstants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
-import { dirname, resolve as resolvePath } from 'node:path';
+import { basename, dirname, resolve as resolvePath } from 'node:path';
 import {
   isJackettAllUrl,
   prowlarrInspect,
@@ -16,13 +16,21 @@ import {
 import type { JellyfinServer, SubsonicServer } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { allClientCategories, clientCategories, clientFor, clientOptions, findMatchingPathMapping, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
+import { allClientCategories, clientCategories, clientFor, clientOptions, downloadRemotePath, findMatchingPathMapping, guessMapping, mapPath, pathMappings, type IntegrationRow } from './acquire.ts';
 import type { ClientCategories } from './config.ts';
 import { can } from './auth.ts';
 import { detectDockerSocketInfo } from './docker-discovery.ts';
 import { listIndexerHealth } from './indexer-health.ts';
 import { getProwlarrSyncConfig } from './indexer-ops.ts';
 import { getSetting, raise, resolve as resolveAttention } from './jobs.ts';
+import {
+  applySelfHealedPathMapping,
+  discoverClientPathMapping,
+  DOWNLOAD_FOLDER_HINT_RE,
+  readContainerUserMounts,
+  type AutoHealedMapping,
+  type DownloadItemPathSample,
+} from './path-healing.ts';
 import { isPathInside, isRunningInContainer } from './paths.ts';
 import { connect, folderFor, toServerPath, withPlex, type ServerRow } from './routes-mediaserver.ts';
 
@@ -76,6 +84,7 @@ export type DownloadClientHealthReport = {
   categoryDownloadDir: string | null;
   incompleteDownloadDir: string | null;
   incompleteDirCheck?: IncompleteDirCheck | null;
+  autoHealedMapping?: AutoHealedMapping;
   directories: DirectoryCheck[];
   diagnostics: ClientDiagnostic[];
 };
@@ -167,10 +176,11 @@ export async function checkClientDirectories(
   const uniqueDirs = [...new Set(remoteDirs.map((d) => d.trim()).filter(Boolean))];
   if (!uniqueDirs.length) return { directories: [], diagnostics: [] };
 
-  const [mappings, rootsRes, hardlinkOnly] = await Promise.all([
+  const [mappings, rootsRes, hardlinkOnly, containerMounts] = await Promise.all([
     pathMappings(db),
     db.query<{ id: string; path: string; kind: string }>(`select id, path, kind from root_folder order by path`),
     getSetting<boolean>(db, 'hardlinkOnly'),
+    readContainerUserMounts(),
   ]);
 
   const rootStats = await Promise.all(
@@ -180,6 +190,15 @@ export async function checkClientDirectories(
     }),
   );
   const existingRoots = rootStats.filter((r) => r.exists && r.dev !== null);
+  const resolvedMounts = containerMounts.map((m) => resolvePath(m));
+
+  // Pre-probe mapped paths so category subfolders whose sibling default dir is readable know their parent is live.
+  const preReadableDirs: string[] = [];
+  for (const rp of uniqueDirs) {
+    const lp = mapPath(mappings, clientRow.id, rp);
+    const ok = await access(lp, fsConstants.R_OK).then(() => stat(lp).then((s) => s.isDirectory()), () => false);
+    if (ok) preReadableDirs.push(resolvePath(lp));
+  }
 
   const directories: DirectoryCheck[] = [];
   const diagnostics: ClientDiagnostic[] = [];
@@ -239,15 +258,36 @@ export async function checkClientDirectories(
         });
       } else {
         const suggested = await guessMapping(db, remotePath);
-        // Check whether a mapped parent folder exists (e.g. /media/downloads exists, while /media/downloads/muse hasn't been created by the first download yet).
-        const parentDir = dirname(localPath);
-        const parentStat = mapped && parentDir && parentDir !== '/' && parentDir !== localPath
-          ? await access(parentDir, fsConstants.R_OK).then(() => stat(parentDir), () => null)
-          : null;
+        // Check whether a valid parent folder exists (e.g. /downloads or /downloads/complete is mounted/mapped,
+        // while /downloads/complete/tv hasn't been created by the first download yet). Works for both mapped and unmapped paths.
         const parentOverlap = rootStats.find((r) => isPathInside(r.path, resolvePath(localPath)) || isPathInside(resolvePath(localPath), r.path));
-        if (parentStat?.isDirectory() && !parentOverlap) {
-          const pDev = Number(parentStat.dev);
-          const parentWritable = await access(parentDir, fsConstants.W_OK).then(() => true, () => false);
+        let validParentDir: string | null = null;
+        let validParentStat: Awaited<ReturnType<typeof stat>> | null = null;
+        if (!parentOverlap) {
+          let cursor = dirname(localPath);
+          for (let depth = 0; depth < 2; depth++) {
+            if (!cursor || cursor === '/' || cursor === localPath) break;
+            const resCursor = resolvePath(cursor);
+            const st = await access(cursor, fsConstants.R_OK).then(() => stat(cursor), () => null);
+            if (st?.isDirectory()) {
+              const insideMapped = Boolean(mapped && matchedMapping && isPathInside(resolvePath(matchedMapping.local), resCursor));
+              const insideMount = resolvedMounts.some((m) => isPathInside(m, resCursor));
+              const insideReadableClientDir = preReadableDirs.some((d) => isPathInside(d, resCursor));
+              const nativeDownloadParent = !inContainer && DOWNLOAD_FOLDER_HINT_RE.test(basename(cursor));
+              if (insideMapped || insideMount || insideReadableClientDir || nativeDownloadParent) {
+                validParentDir = cursor;
+                validParentStat = st;
+                break;
+              }
+            }
+            const next = dirname(cursor);
+            if (next === cursor) break;
+            cursor = next;
+          }
+        }
+        if (validParentDir && validParentStat) {
+          const pDev = Number(validParentStat.dev);
+          const parentWritable = await access(validParentDir, fsConstants.W_OK).then(() => true, () => false);
           let hardlinkStatus: DirectoryCheck['hardlinkStatus'] = 'unknown';
           if (existingRoots.length > 0) {
             hardlinkStatus = existingRoots.every((r) => r.dev === pDev) ? 'same-filesystem' : 'different-filesystem';
@@ -263,8 +303,8 @@ export async function checkClientDirectories(
           diagnostics.push({
             code: 'download-dir-subdir-pending',
             severity: 'info',
-            title: `${clientRow.name} category subfolder ${localPath} doesn’t exist yet`,
-            detail: `Parent folder ${parentDir} is readable${parentWritable ? ' & writable' : ' (read-only)'} by Muse (${hardlinkStatus === 'same-filesystem' ? 'hardlink-ready' : hardlinkStatus === 'different-filesystem' ? 'different filesystem from library' : 'mounted'}). ${clientRow.name} will create ${localPath} on its first download.`,
+            title: `${clientRow.name} subfolder ${localPath} doesn’t exist yet`,
+            detail: `Parent folder ${validParentDir} is readable${parentWritable ? ' & writable' : ' (read-only)'} by Muse (${hardlinkStatus === 'same-filesystem' ? 'hardlink-ready' : hardlinkStatus === 'different-filesystem' ? 'different filesystem from library' : 'mounted'}). ${clientRow.name} will create ${localPath} on its first download.`,
           });
           continue;
         }
@@ -395,6 +435,7 @@ export async function auditDownloadClient(
   db: pg.Pool,
   row: IntegrationRow,
   f?: typeof fetch,
+  opts: { autoHeal?: boolean; extraBases?: string[] } = {},
 ): Promise<DownloadClientHealthReport> {
   const cli = clientFor(row, f);
   const t0 = Date.now();
@@ -477,9 +518,65 @@ export async function auditDownloadClient(
   base.latencyMs = Math.max(1, Date.now() - t0);
 
   if (info?.downloadDirs.length) {
-    const dirCheck = await checkClientDirectories(db, row, info.downloadDirs);
+    const preDirDiagCount = base.diagnostics.length;
+    let dirCheck = await checkClientDirectories(db, row, info.downloadDirs);
+    const hasUnreadable = dirCheck.directories.some((d) => d.status === 'unreadable');
+    const hasPending = dirCheck.diagnostics.some((d) => d.code === 'download-dir-subdir-pending');
+    if (hasUnreadable || hasPending) {
+      const liveItems = await cli.list().catch(() => []);
+      // Prefer completed/seeding items first so finished folders on disk are checked before transient queue items.
+      const sortedItems = [...liveItems].sort((a, b) => {
+        const rank = (s: string) => (s === 'completed' || s === 'seeding' ? 0 : s === 'downloading' ? 1 : 2);
+        return rank(a.state) - rank(b.state);
+      });
+      const samples: DownloadItemPathSample[] = [];
+      for (const item of sortedItems) {
+        const remote = downloadRemotePath(item);
+        if (!remote) continue;
+        samples.push({ remotePath: remote, name: item.name, sizeBytes: item.sizeBytes });
+      }
+      const discovered = await discoverClientPathMapping(db, row.id, samples, {
+        remoteDirs: info.downloadDirs,
+        extraBases: opts.extraBases,
+      });
+      if (discovered) {
+        if (opts.autoHeal && row.id && !discovered.ambiguous) {
+          const healed = await applySelfHealedPathMapping(db, {
+            clientId: row.id,
+            clientName: row.name,
+            discovered,
+          });
+          base.autoHealedMapping = healed;
+          dirCheck = await checkClientDirectories(db, row, info.downloadDirs);
+          dirCheck.diagnostics.unshift({
+            code: 'download-dir-auto-mapped',
+            severity: 'info',
+            title: `Auto-mapped ${row.name}’s download folder`,
+            detail: discovered.confidence === 'direct-path-override'
+              ? `Muse mapped ${healed.mapping.remote} → ${healed.mapping.local} for ${row.name} (verified directly on disk, overriding a conflicting global mapping).`
+              : `Muse matched ${discovered.matchedFiles} ${discovered.matchedFiles === 1 ? 'download' : 'downloads'} on disk and mapped ${healed.mapping.remote} → ${healed.mapping.local} for ${row.name}.`,
+            suggestion: 'Review or remove this mapping anytime in Settings → Download clients → Folder names.',
+          });
+        } else if (hasUnreadable) {
+          for (const d of dirCheck.directories) {
+            if (d.status === 'unreadable') {
+              d.suggestedMapping = { remote: discovered.remote, local: discovered.local };
+            }
+          }
+          for (const diag of dirCheck.diagnostics) {
+            if (diag.code === 'download-dir-unreadable') {
+              const proof = discovered.confidence === 'direct-path-override'
+                ? `Muse can read ${discovered.local} directly (a global path mapping is rewriting it).`
+                : `Muse matched ${discovered.matchedFiles} ${discovered.matchedFiles === 1 ? 'download' : 'downloads'} from ${row.name} under ${discovered.local}.`;
+              diag.detail = `${diag.detail} ${proof}`;
+              diag.suggestion = `Map ${discovered.remote} → ${discovered.local} for ${row.name}.`;
+            }
+          }
+        }
+      }
+    }
     base.directories = dirCheck.directories;
-    base.diagnostics.push(...dirCheck.diagnostics);
+    base.diagnostics.splice(preDirDiagCount, base.diagnostics.length - preDirDiagCount, ...dirCheck.diagnostics);
   }
 
   // Audit temporary / incomplete download directory separately (clients almost always use a separate temp dir).
@@ -539,8 +636,8 @@ export async function auditDownloadClient(
     }
   }
 
-  const opts = clientOptions(row);
-  if (row.implementation.toLowerCase() === 'rtorrent' && opts.removeCompleted) {
+  const cliOpts = clientOptions(row);
+  if (row.implementation.toLowerCase() === 'rtorrent' && cliOpts.removeCompleted) {
     base.diagnostics.push({
       code: 'rtorrent-remove-completed-keeps-files',
       severity: 'info',
@@ -779,8 +876,9 @@ export async function auditMediaServer(
 /** Runs a comprehensive health audit across all download clients, download directories, indexers, media servers, and Prowlarr sync. */
 export async function auditIntegrations(
   db: pg.Pool,
-  opts: { fetch?: typeof fetch; updateAttention?: boolean } = {},
+  opts: { fetch?: typeof fetch; updateAttention?: boolean; autoHeal?: boolean } = {},
 ): Promise<IntegrationHealthReport> {
+  const autoHeal = opts.autoHeal ?? Boolean(opts.updateAttention);
   const [clientRowsRes, indexerRowsRes, mediaServerRowsRes, rootRowsRes, healthRows, prowlarrCfg] = await Promise.all([
     db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client order by name`),
     db.query<{
@@ -799,7 +897,7 @@ export async function auditIntegrations(
   ]);
 
   const [clients, mediaServers] = await Promise.all([
-    Promise.all(clientRowsRes.rows.map((row) => auditDownloadClient(db, row, opts.fetch))),
+    Promise.all(clientRowsRes.rows.map((row) => auditDownloadClient(db, row, opts.fetch, { autoHeal }))),
     Promise.all(mediaServerRowsRes.rows.map((row) => auditMediaServer(db, row, rootRowsRes.rows, opts.fetch))),
   ]);
 
@@ -1012,7 +1110,8 @@ export async function auditIntegrations(
 
       const badDir = c.directories.find((d) => d.status !== 'readable' || Boolean(d.insideLibraryRoot));
       if (badDir) {
-        const diag = c.diagnostics.find((d) => d.code.startsWith('download-dir-'));
+        const diag = c.diagnostics.find((d) => d.code.startsWith('download-dir-') && d.severity === 'error')
+          ?? c.diagnostics.find((d) => d.code.startsWith('download-dir-'));
         await raise(db, {
           kind: 'path-mismatch',
           title: diag?.title ?? `Muse can’t read ${c.name}’s download folder`,
